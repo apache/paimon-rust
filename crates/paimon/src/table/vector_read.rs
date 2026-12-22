@@ -230,7 +230,7 @@ impl BatchVectorRead {
                     }
                 }
                 let index_entries =
-                    super::search_scan_split::global_entries_from_splits(plan.splits())?;
+                    super::search_scan_split::global_entries_from_splits(plan.splits(), false)?;
                 let work = super::de_vector_scan::DeVectorScanPlan {
                     next_row_id: plan.snapshot().and_then(|snapshot| snapshot.next_row_id()),
                     skip_search: plan.snapshot().is_none() || plan.splits().is_empty(),

@@ -18,8 +18,7 @@
 use super::cursor::AvroCursor;
 use super::decode::{neg_count_to_usize, AvroRecordDecode};
 use super::decode_helpers::{
-    extract_record_schema, normalize_partition, read_bytes_field, read_int_field, read_long_field,
-    read_nullable_string_field, read_string_field, EMPTY_PARTITION,
+    extract_record_schema, read_int_field, read_long_field, EMPTY_PARTITION,
 };
 use super::schema::{skip_nullable_field, FieldSchema, WriterSchema};
 use crate::spec::index_manifest::IndexManifestEntry;
@@ -30,71 +29,210 @@ use std::collections::HashMap;
 
 impl AvroRecordDecode for IndexManifestEntry {
     fn decode(cursor: &mut AvroCursor, writer_schema: &WriterSchema) -> crate::Result<Self> {
-        let mut version: Option<i32> = None;
-        let mut kind: Option<FileKind> = None;
-        let mut partition: Option<Vec<u8>> = None;
-        let mut bucket: Option<i32> = None;
-        let mut index_type: Option<String> = None;
-        let mut file_name: Option<String> = None;
-        let mut file_size: Option<i64> = None;
-        let mut row_count: Option<i64> = None;
-        let mut deletion_vectors_ranges: Option<IndexMap<String, DeletionVectorMeta>> = None;
-        let mut external_path: Option<String> = None;
-        let mut global_index_meta: Option<GlobalIndexMeta> = None;
-
-        for field in &writer_schema.fields {
-            match field.name.as_str() {
-                "_VERSION" => version = Some(read_int_field(cursor, field.nullable)?),
-                "_KIND" => {
-                    let v = read_int_field(cursor, field.nullable)?;
-                    kind = Some(match v {
-                        0 => FileKind::Add,
-                        1 => FileKind::Delete,
-                        _ => {
-                            return Err(crate::Error::UnexpectedError {
-                                message: format!("unknown FileKind: {v}"),
-                                source: None,
-                            })
-                        }
-                    });
-                }
-                "_PARTITION" => partition = Some(read_bytes_field(cursor, field.nullable)?),
-                "_BUCKET" => bucket = Some(read_int_field(cursor, field.nullable)?),
-                "_INDEX_TYPE" => index_type = Some(read_string_field(cursor, field.nullable)?),
-                "_FILE_NAME" => file_name = Some(read_string_field(cursor, field.nullable)?),
-                "_FILE_SIZE" => file_size = Some(read_long_field(cursor, field.nullable)?),
-                "_ROW_COUNT" => row_count = Some(read_long_field(cursor, field.nullable)?),
-                "_DELETIONS_VECTORS_RANGES" | "_DELETION_VECTORS_RANGES" => {
-                    deletion_vectors_ranges =
-                        decode_nullable_dv_ranges(cursor, field.nullable, &field.schema)?;
-                }
-                "_EXTERNAL_PATH" => {
-                    external_path = read_nullable_string_field(cursor, field.nullable)?;
-                }
-                "_GLOBAL_INDEX" => {
-                    global_index_meta =
-                        decode_nullable_global_index(cursor, field.nullable, &field.schema)?;
-                }
-                _ => skip_nullable_field(cursor, &field.schema, field.nullable)?,
-            }
-        }
-
-        Ok(IndexManifestEntry {
-            version: version.unwrap_or(1),
-            kind: kind.unwrap_or(FileKind::Add),
-            partition: normalize_partition(partition),
-            bucket: bucket.unwrap_or(0),
-            index_file: IndexFileMeta {
-                index_type: index_type.unwrap_or_default(),
-                file_name: file_name.unwrap_or_default(),
-                file_size: file_size.unwrap_or(0),
-                row_count: row_count.unwrap_or(0),
-                deletion_vectors_ranges,
-                external_path,
-                global_index_meta,
-            },
+        // The generic OCF decoder already consumed the top-level union.
+        decode_index_manifest_entry_filtered::<
+            fn(&IndexManifestEntryCandidate<'_>) -> crate::Result<bool>,
+        >(cursor, writer_schema, false, false, DvReadMode::Read, None)?
+        .ok_or_else(|| crate::Error::UnexpectedError {
+            message: "unfiltered index manifest decode unexpectedly returned None".into(),
+            source: None,
         })
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct IndexManifestEntryCandidate<'a> {
+    pub kind: FileKind,
+    pub partition: &'a [u8],
+    pub bucket: i32,
+    pub index_type: &'a str,
+    pub index_field_id: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DvReadMode {
+    Skip,
+    Read,
+    /// For DELETION_VECTORS only, the filter can decide from the kind, partition,
+    /// bucket and index type without waiting for the global index field ID.
+    FilterByLocation,
+}
+
+impl DvReadMode {
+    pub(super) fn for_schema(self, schema: &WriterSchema) -> Self {
+        if self == Self::FilterByLocation {
+            // A writer can reorder fields. Defer filtering if any input is still
+            // unread at the first range array. Missing fields use their defaults.
+            let mut saw_ranges = false;
+            for field in &schema.fields {
+                match field.name.as_str() {
+                    "_DELETIONS_VECTORS_RANGES" | "_DELETION_VECTORS_RANGES" => saw_ranges = true,
+                    "_KIND" | "_PARTITION" | "_BUCKET" | "_INDEX_TYPE" if saw_ranges => {
+                        return Self::Read;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Decode an `IndexManifestEntry` with optional zero-copy early filtering and
+/// optional skipping of `_DELETIONS_VECTORS_RANGES`.
+///
+/// Decode ranges in place when the filter can decide before the array.
+/// Otherwise bookmark them until the complete candidate is available.
+pub(crate) fn decode_index_manifest_entry_filtered<'a, F>(
+    cursor: &mut AvroCursor<'a>,
+    writer_schema: &WriterSchema,
+    is_union_wrapped: bool,
+    only_add: bool,
+    dv_mode: DvReadMode,
+    mut keep: Option<&mut F>,
+) -> crate::Result<Option<IndexManifestEntry>>
+where
+    F: FnMut(&IndexManifestEntryCandidate<'_>) -> crate::Result<bool>,
+{
+    if is_union_wrapped && cursor.read_union_index()? == 0 {
+        return Err(crate::Error::UnexpectedError {
+            message: "avro decode: unexpected null in top-level union".into(),
+            source: None,
+        });
+    }
+
+    let mut version: i32 = 1;
+    let mut kind = FileKind::Add;
+    let mut discard = false;
+    let mut partition: &'a [u8] = EMPTY_PARTITION;
+    let mut bucket: i32 = 0;
+    let mut index_type: &'a str = "";
+    let mut file_name: &'a str = "";
+    let mut file_size: i64 = 0;
+    let mut row_count: i64 = 0;
+    let mut deletion_vectors_ranges: Option<IndexMap<String, DeletionVectorMeta>> = None;
+    let mut dv_bookmark: Option<(usize, bool, &FieldSchema)> = None;
+    let mut external_path: Option<&'a str> = None;
+    let mut global_index_meta: Option<DecodedGlobalIndex<'a>> = None;
+
+    for field in &writer_schema.fields {
+        if discard {
+            skip_nullable_field(cursor, &field.schema, field.nullable)?;
+            continue;
+        }
+        match field.name.as_str() {
+            "_VERSION" => version = read_int_field(cursor, field.nullable)?,
+            "_KIND" => {
+                let v = read_int_field(cursor, field.nullable)?;
+                kind = match v {
+                    0 => FileKind::Add,
+                    1 => FileKind::Delete,
+                    _ => {
+                        return Err(crate::Error::UnexpectedError {
+                            message: format!("unknown FileKind: {v}"),
+                            source: None,
+                        })
+                    }
+                };
+                if only_add && kind != FileKind::Add {
+                    discard = true;
+                }
+            }
+            "_PARTITION" => {
+                if !field.nullable || cursor.read_union_index()? != 0 {
+                    let bytes = cursor.read_bytes()?;
+                    if bytes.len() >= 4 {
+                        partition = bytes;
+                    }
+                }
+            }
+            "_BUCKET" => bucket = read_int_field(cursor, field.nullable)?,
+            "_INDEX_TYPE" => {
+                if !field.nullable || cursor.read_union_index()? != 0 {
+                    index_type = cursor.read_string()?;
+                }
+            }
+            "_FILE_NAME" => {
+                if !field.nullable || cursor.read_union_index()? != 0 {
+                    file_name = cursor.read_string()?;
+                }
+            }
+            "_FILE_SIZE" => file_size = read_long_field(cursor, field.nullable)?,
+            "_ROW_COUNT" => row_count = read_long_field(cursor, field.nullable)?,
+            "_DELETIONS_VECTORS_RANGES" | "_DELETION_VECTORS_RANGES" => {
+                if dv_mode == DvReadMode::FilterByLocation && index_type == "DELETION_VECTORS" {
+                    // Consume the callback for this entry only. A retained array
+                    // can now be decoded without first walking it to skip it.
+                    if let Some(filter) = keep.take() {
+                        discard = !filter(&IndexManifestEntryCandidate {
+                            kind,
+                            partition,
+                            bucket,
+                            index_type,
+                            index_field_id: None,
+                        })?;
+                    }
+                }
+                if discard || dv_mode == DvReadMode::Skip {
+                    skip_nullable_field(cursor, &field.schema, field.nullable)?;
+                } else if keep.is_none() {
+                    deletion_vectors_ranges =
+                        decode_nullable_dv_ranges(cursor, field.nullable, &field.schema)?;
+                } else {
+                    dv_bookmark = Some((cursor.position(), field.nullable, &field.schema));
+                    skip_nullable_field(cursor, &field.schema, field.nullable)?;
+                }
+            }
+            "_EXTERNAL_PATH" => {
+                if !field.nullable || cursor.read_union_index()? != 0 {
+                    external_path = Some(cursor.read_string()?);
+                }
+            }
+            "_GLOBAL_INDEX" => {
+                global_index_meta =
+                    decode_nullable_global_index_borrowed(cursor, field.nullable, &field.schema)?;
+            }
+            _ => skip_nullable_field(cursor, &field.schema, field.nullable)?,
+        }
+    }
+
+    if discard {
+        return Ok(None);
+    }
+
+    if let Some(keep) = keep {
+        let candidate = IndexManifestEntryCandidate {
+            kind,
+            partition,
+            bucket,
+            index_type,
+            index_field_id: global_index_meta.as_ref().map(|m| m.index_field_id),
+        };
+        if !keep(&candidate)? {
+            return Ok(None);
+        }
+    }
+
+    if let Some((pos, nullable, schema)) = dv_bookmark {
+        let mut dv_cursor = cursor.fork_at(pos);
+        deletion_vectors_ranges = decode_nullable_dv_ranges(&mut dv_cursor, nullable, schema)?;
+    }
+
+    Ok(Some(IndexManifestEntry {
+        version,
+        kind,
+        partition: partition.to_vec(),
+        bucket,
+        index_file: IndexFileMeta {
+            index_type: index_type.to_owned(),
+            file_name: file_name.to_owned(),
+            file_size,
+            row_count,
+            deletion_vectors_ranges,
+            external_path: external_path.map(str::to_owned),
+            global_index_meta: global_index_meta.map(DecodedGlobalIndex::into_owned),
+        },
+    }))
 }
 
 #[derive(Debug)]
@@ -275,11 +413,33 @@ fn visit_nullable_dv_ranges<'a>(
     Ok(true)
 }
 
-fn decode_nullable_global_index(
-    cursor: &mut AvroCursor,
+struct DecodedGlobalIndex<'a> {
+    row_range_start: i64,
+    row_range_end: i64,
+    index_field_id: i32,
+    extra_field_ids: Option<Vec<i32>>,
+    index_meta: Option<&'a [u8]>,
+    source_meta: Option<&'a [u8]>,
+}
+
+impl DecodedGlobalIndex<'_> {
+    fn into_owned(self) -> GlobalIndexMeta {
+        GlobalIndexMeta {
+            row_range_start: self.row_range_start,
+            row_range_end: self.row_range_end,
+            index_field_id: self.index_field_id,
+            extra_field_ids: self.extra_field_ids,
+            index_meta: self.index_meta.map(<[u8]>::to_vec),
+            source_meta: self.source_meta.map(<[u8]>::to_vec),
+        }
+    }
+}
+
+fn decode_nullable_global_index_borrowed<'a>(
+    cursor: &mut AvroCursor<'a>,
     nullable: bool,
     schema: &super::schema::FieldSchema,
-) -> crate::Result<Option<GlobalIndexMeta>> {
+) -> crate::Result<Option<DecodedGlobalIndex<'a>>> {
     if nullable {
         let idx = cursor.read_union_index()?;
         if idx == 0 {
@@ -312,13 +472,13 @@ fn decode_nullable_global_index(
             "_EXTRA_FIELD_IDS" => {
                 extra_field_ids = decode_nullable_int_array(cursor, field.nullable)?
             }
-            "_INDEX_META" => index_meta = read_optional_bytes(cursor, field.nullable)?,
-            "_SOURCE_META" => source_meta = read_optional_bytes(cursor, field.nullable)?,
+            "_INDEX_META" => index_meta = read_optional_bytes_borrowed(cursor, field.nullable)?,
+            "_SOURCE_META" => source_meta = read_optional_bytes_borrowed(cursor, field.nullable)?,
             _ => skip_nullable_field(cursor, &field.schema, field.nullable)?,
         }
     }
 
-    Ok(Some(GlobalIndexMeta {
+    Ok(Some(DecodedGlobalIndex {
         row_range_start,
         row_range_end,
         index_field_id,
@@ -328,11 +488,14 @@ fn decode_nullable_global_index(
     }))
 }
 
-fn read_optional_bytes(cursor: &mut AvroCursor, nullable: bool) -> crate::Result<Option<Vec<u8>>> {
+fn read_optional_bytes_borrowed<'a>(
+    cursor: &mut AvroCursor<'a>,
+    nullable: bool,
+) -> crate::Result<Option<&'a [u8]>> {
     if nullable && cursor.read_union_index()? == 0 {
         return Ok(None);
     }
-    Ok(Some(cursor.read_bytes()?.to_vec()))
+    Ok(Some(cursor.read_bytes()?))
 }
 
 fn decode_nullable_int_array(
@@ -359,4 +522,36 @@ fn decode_nullable_int_array(
         }
     }
     Ok(Some(ids))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_dv_ranges_are_decoded_on_the_main_cursor() {
+        let schema = WriterSchema::parse(
+            r#"{"type":"record","name":"entry","fields":[
+                {"name":"_INDEX_TYPE","type":"string"},
+                {"name":"_DELETION_VECTORS_RANGES","type":{"type":"array","items":{
+                    "type":"record","name":"range","fields":[{"name":"f0","type":"string"}]
+                }}}
+            ]}"#,
+        )
+        .unwrap();
+        // One range with invalid UTF-8. An in-place decode stops at the file name.
+        // Skipping and rewinding would already have consumed the array terminator.
+        let mut cursor = AvroCursor::new(b"\x20DELETION_VECTORS\x02\x02\xff\x00");
+        let err = decode_index_manifest_entry_filtered(
+            &mut cursor,
+            &schema,
+            false,
+            true,
+            DvReadMode::FilterByLocation.for_schema(&schema),
+            Some(&mut |_: &IndexManifestEntryCandidate<'_>| Ok(true)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"));
+        assert_eq!(cursor.remaining(), 1);
+    }
 }

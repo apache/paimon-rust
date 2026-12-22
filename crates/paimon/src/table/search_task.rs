@@ -243,18 +243,8 @@ impl SearchTask {
             "pk-vector-bucket" => {
                 super::pk_vector_read::execute_bucket(&pinned, &self.payload).await?
             }
-            "vector-index"
-            | "vector-range-index"
-            | "vector-range-index-centroid-bitmap"
-            | "vector-range-rows"
-            | "vector-index-filtered"
-            | "vector-index-centroid"
-            | "vector-index-centroid-bitmap"
-            | "vector-index-multivector"
-            | "vector-rows"
-            | "vector-list-rows" => {
-                super::de_vector_read::execute_search_task(&pinned, &self.kind, &self.payload)
-                    .await?
+            kind if kind.starts_with("vector-") => {
+                super::de_vector_read::execute_search_task(&pinned, kind, &self.payload).await?
             }
             kind if kind.starts_with("fulltext-") => {
                 super::full_text_search_builder::execute_search_task(&pinned, kind, &self.payload)

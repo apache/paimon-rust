@@ -91,6 +91,19 @@ pub(crate) fn partition_array(
                     source: Some(Box::new(error)),
                 })?,
         ),
+        (
+            Datum::Decimal256 {
+                unscaled, scale, ..
+            },
+            DataType::Decimal(decimal),
+        ) => Arc::new(
+            arrow_array::Decimal256Array::from(vec![Some(unscaled); num_rows])
+                .with_precision_and_scale(decimal.precision() as u8, scale as i8)
+                .map_err(|error| Error::DataInvalid {
+                    message: format!("Invalid decimal partition: {error}"),
+                    source: Some(Box::new(error)),
+                })?,
+        ),
         (Datum::Date(value), DataType::Date(_)) => {
             Arc::new(Date32Array::from(vec![Some(value); num_rows]))
         }
@@ -185,6 +198,14 @@ mod tests {
     fn partition_columns_preserve_nulls_decimals_and_timestamp_precision() {
         let values = [
             (None, DataType::VarChar(VarCharType::string_type())),
+            (
+                Some(Datum::Decimal256 {
+                    unscaled: "9".repeat(76).parse().unwrap(),
+                    precision: 76,
+                    scale: 38,
+                }),
+                DataType::Decimal(DecimalType::new(76, 38).unwrap()),
+            ),
             (Some(Datum::Int(-7)), DataType::Int(IntType::new())),
             (
                 Some(Datum::Decimal {

@@ -49,7 +49,7 @@ pub(super) trait Scan: Sync {
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct VectorScanPlan {
     snapshot: Option<Snapshot>,
-    splits: Vec<SearchScanSplit>,
+    pub(super) splits: Vec<SearchScanSplit>,
     /// DE range scans select different sources from ordinary Top-K scans.
     #[serde(skip_serializing_if = "Option::is_none")]
     planned_for_range: Option<bool>,
@@ -95,7 +95,7 @@ impl VectorScanPlan {
             });
         }
         if !primary_key {
-            super::search_scan_split::global_entries_from_splits(&splits)?;
+            super::search_scan_split::global_entries_from_splits(&splits, false)?;
         }
         if let Some(snapshot) = &snapshot {
             for split in &splits {
@@ -311,7 +311,7 @@ impl PlanContext {
 
 /// Creates query-independent plans for DE or primary-key vector search.
 pub struct VectorScan {
-    table: Table,
+    pub(super) table: Table,
     context: PlanContext,
     scan: VectorScanKind,
     options: HashMap<String, String>,

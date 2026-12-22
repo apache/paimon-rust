@@ -25,6 +25,7 @@ use datafusion::catalog::Session;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result as DFResult;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::DataField;
 use paimon::table::{AuditLogTable as PaimonAuditLogTable, Table};
@@ -36,22 +37,40 @@ use crate::runtime::await_with_runtime;
 use crate::table::{datafusion_arrow_schema, PaimonScanBuilder};
 
 pub(super) fn build(table: Table) -> DFResult<Arc<dyn TableProvider>> {
+    build_log(table, false)
+}
+
+pub(super) fn build_binlog(table: Table) -> DFResult<Arc<dyn TableProvider>> {
+    build_log(table, true)
+}
+
+fn build_log(table: Table, binlog: bool) -> DFResult<Arc<dyn TableProvider>> {
     let fields = PaimonAuditLogTable::new(table.clone())
         .fields()
         .map_err(to_datafusion_error)?;
-    let schema = datafusion_arrow_schema(&fields, true)?;
+    // Plan reads against the scalar audit fields even when the output uses lists.
+    let schema = if binlog {
+        let read = table
+            .new_system_read("binlog")
+            .map_err(to_datafusion_error)?;
+        datafusion_arrow_schema(&read.read_type(), true)?
+    } else {
+        datafusion_arrow_schema(&fields, true)?
+    };
     Ok(Arc::new(AuditLogTable {
         table,
         fields,
         schema,
+        binlog,
     }))
 }
 
 #[derive(Debug)]
-struct AuditLogTable {
+pub(super) struct AuditLogTable {
     table: Table,
     fields: Vec<DataField>,
     schema: SchemaRef,
+    binlog: bool,
 }
 
 #[async_trait]
@@ -96,29 +115,45 @@ impl TableProvider for AuditLogTable {
             read_builder.with_limit(limit);
         }
         let scan = read_builder.new_audit_scan();
-        let plan = await_with_runtime(scan.plan())
+        let plans = await_with_runtime(scan.plan_branches())
             .await
             .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
 
-        let scan = PaimonScanBuilder {
-            table: &self.table,
-            schema: &self.schema,
-            plan,
-            projection,
-            pushed_predicate: filter_analysis.pushed_predicate,
-            limit: pushed_limit,
-            target_partitions: state.config_options().execution.target_partitions,
-            filter_exact: false,
-            case_sensitive: true,
+        let mut inputs: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
+        for (table, plan) in plans {
+            let scan = PaimonScanBuilder {
+                table: &table,
+                schema: &self.schema,
+                plan,
+                projection,
+                pushed_predicate: filter_analysis.pushed_predicate.clone(),
+                limit: pushed_limit,
+                target_partitions: state.config_options().execution.target_partitions,
+                filter_exact: false,
+                case_sensitive: true,
+            }
+            .build_scan(scan.branch_read_type(&table, &self.fields))?;
+            inputs.push(Arc::new(PaimonAuditLogScan::new(scan, self.binlog)));
         }
-        .build_scan(self.fields.clone())?;
-        Ok(Arc::new(PaimonAuditLogScan::new(scan)))
+        UnionExec::try_new(inputs)
     }
 
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        // Resolve partition ownership before pruning by value. A predicate
+        // on binlog lists also cannot be evaluated on the scalar inputs.
+        let options = self.table.schema().options();
+        if self.binlog
+            || options.contains_key("scan.primary-branch")
+            || options.contains_key("scan.fallback-branch")
+        {
+            return Ok(vec![
+                TableProviderFilterPushDown::Unsupported;
+                filters.len()
+            ]);
+        }
         let read_builder = self.table.new_read_builder();
         Ok(filters
             .iter()

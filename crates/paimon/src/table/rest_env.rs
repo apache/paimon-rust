@@ -412,6 +412,26 @@ impl RESTEnv {
         initial_token: Option<RESTToken>,
         fuse_resolver: Arc<FusePathResolver>,
     ) -> Result<Table> {
+        if response
+            .schema
+            .as_ref()
+            .is_some_and(|schema| CoreOptions::new(schema.options()).is_object_table())
+        {
+            let uuid = response.id.clone();
+            return Self::build_object_table(
+                identifier,
+                response,
+                api,
+                options,
+                data_token_enabled,
+                local_cache,
+                file_io_cache,
+                initial_token,
+                fuse_resolver,
+            )
+            .await
+            .map(|object| Table::from_object_table(object, uuid));
+        }
         let identifier = response_identifier(identifier, &response)?;
         let schema = response.schema.ok_or_else(|| Error::DataInvalid {
             message: format!("Table {} response missing schema", identifier.full_name()),
@@ -469,7 +489,7 @@ impl RESTEnv {
             source: None,
         })?;
 
-        let file_io = Self::build_file_io_with_token(
+        let file_io = Self::build_file_io(
             &identifier,
             &table_path,
             api.clone(),
@@ -514,7 +534,7 @@ impl RESTEnv {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn build_object_table(
+    async fn build_object_table(
         identifier: &Identifier,
         response: crate::api::GetTableResponse,
         api: Arc<RESTApi>,
@@ -522,9 +542,11 @@ impl RESTEnv {
         data_token_enabled: bool,
         local_cache: Option<Arc<LocalCache>>,
         file_io_cache: FileIOCacheContext,
+        initial_token: Option<RESTToken>,
         fuse_resolver: Arc<FusePathResolver>,
     ) -> Result<ObjectTable> {
         let identifier = response_identifier(identifier, &response)?;
+        ObjectTable::validate_identifier(&identifier)?;
         let schema = response.schema.ok_or_else(|| Error::DataInvalid {
             message: format!("Table {} response missing schema", identifier.full_name()),
             source: None,
@@ -567,6 +589,7 @@ impl RESTEnv {
             data_token_enabled && !is_external,
             local_cache,
             file_io_cache,
+            initial_token,
             (!is_external).then_some(fuse_resolver.as_ref()),
         )
         .await?;
@@ -576,32 +599,6 @@ impl RESTEnv {
 
     #[allow(clippy::too_many_arguments)]
     async fn build_file_io(
-        identifier: &Identifier,
-        path: &str,
-        api: Arc<RESTApi>,
-        options: &Options,
-        use_data_token: bool,
-        local_cache: Option<Arc<LocalCache>>,
-        file_io_cache: FileIOCacheContext,
-        fuse_resolver: Option<&FusePathResolver>,
-    ) -> Result<FileIO> {
-        Self::build_file_io_with_token(
-            identifier,
-            path,
-            api,
-            options,
-            use_data_token,
-            local_cache,
-            file_io_cache,
-            None,
-            fuse_resolver,
-        )
-        .await
-    }
-
-    // Match the existing FileIO builder while passing through the optional initial token.
-    #[allow(clippy::too_many_arguments)]
-    async fn build_file_io_with_token(
         identifier: &Identifier,
         path: &str,
         api: Arc<RESTApi>,
@@ -906,7 +903,7 @@ mod tests {
                 )]),
                 i64::MAX,
             );
-            let file_io = RESTEnv::build_file_io_with_token(
+            let file_io = RESTEnv::build_file_io(
                 &Identifier::new("default", "t"),
                 directory.path().to_str().unwrap(),
                 api,
@@ -977,6 +974,7 @@ mod tests {
             None,
             file_io_cache.clone(),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -988,6 +986,7 @@ mod tests {
             false,
             None,
             file_io_cache,
+            None,
             None,
         )
         .await

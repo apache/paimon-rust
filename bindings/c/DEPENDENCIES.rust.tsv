@@ -269,9 +269,9 @@ ordered-multimap@0.7.3											X
 ownedbytes@0.9.0											X							
 paimon@0.7.0		X																
 paimon-c@0.7.0		X																
-paimon-ftindex-core@0.2.0		X																
+paimon-ftindex-core@0.3.0		X																
 paimon-mosaic-core@0.3.0		X																
-paimon-vindex-core@0.6.0		X																
+paimon-vindex-core@0.7.0		X																
 parquet@59.3.3		X																
 paste@1.0.15		X									X							
 pbkdf2@0.12.2		X									X							

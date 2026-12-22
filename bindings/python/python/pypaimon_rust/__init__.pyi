@@ -58,11 +58,30 @@ class TableSchema:
     def options(self) -> Dict[str, str]: ...
     def comment(self) -> Optional[str]: ...
 
+class SplitFile:
+    """A physical data file referenced by a split."""
+    @property
+    def path(self) -> str: ...
+    @property
+    def file_size(self) -> int: ...
+
 class Split:
     def __init__(self, state: bytes) -> None: ...
     @staticmethod
-    def deserialize(state: bytes) -> "Split":
-        """Decode a Java-compatible SplitSerializer v1 frame."""
+    def deserialize(state: bytes, *, schema: Optional[TableSchema] = None) -> "Split":
+        """Decode a Java SplitSerializer v1 frame. Supply the source schema for named partitions."""
+        ...
+    def files(self) -> List[SplitFile]:
+        """Data files in read order, with resolved paths and physical sizes in bytes."""
+        ...
+    def total_size(self) -> int:
+        """Sum of known data file sizes in bytes, including whole files for row selections."""
+        ...
+    def partition(self) -> Dict[str, str]:
+        """Partition spec in key order, or {} for unpartitioned splits.
+
+        Raises ValueError for partitioned wire splits decoded without a schema.
+        """
         ...
     def row_count(self) -> int: ...
     def is_streaming(self) -> bool: ...
@@ -408,8 +427,10 @@ class ReadBuilder:
 
         ``mode`` accepts ``delta``, ``changelog`` or ``auto``. Delta reads APPEND
         manifests; changelog reads physical changelog manifests; auto follows the
-        table's changelog-producer option. Diff is not representable as one
-        split list and is rejected. Snapshot IDs are used, not timestamps. The
+        table's changelog-producer option. Data Evolution tables also support
+        ``diff``, which returns inserted or changed rows visible at the end.
+        Comparison uses all data columns before projection and filtering.
+        Snapshot IDs are used, not timestamps. The
         end snapshot must exist. Row-position slicing and sharding use the
         combined delta batch as their position space.
         """
@@ -645,6 +666,12 @@ class GlobalIndexBuildBuilder:
     def append_shards(self) -> int:
         """Index uncovered rows in partitions that already have a centroid index."""
         ...
+    def add_fields(self) -> int:
+        """Add centroid scalar indexes from extra_fields and return the new file count."""
+        ...
+    def drop_fields(self) -> int:
+        """Drop centroid scalar indexes from extra_fields and return the retired file count."""
+        ...
 
 class GlobalIndexDropBuilder:
     @staticmethod
@@ -688,6 +715,12 @@ class CommitMessage:
         ...
     def serialize(self) -> bytes:
         """Java CommitMessageSerializer v14 body, without a version header."""
+        ...
+
+class TwoPhaseCommitMessage(CommitMessage):
+    """Staged Format Table file. Transfer it between workers with pickle."""
+    def target_path(self) -> str:
+        """Final path after the commit publishes this file."""
         ...
 
 class BatchTableWrite:
@@ -1273,6 +1306,14 @@ class PaimonCatalog:
 class VectorSearchBuilder:
     def with_vector_column(self, name: str) -> "VectorSearchBuilder": ...
     def with_limit(self, limit: int) -> "VectorSearchBuilder": ...
+    def with_distance_range(
+        self, min_distance: Optional[float] = None, max_distance: Optional[float] = None
+    ) -> "VectorSearchBuilder":
+        """Match inclusive distance bounds. Use with_limit() to keep the best K matches.
+
+        On DE tables, set the range before new_vector_search_scan().
+        """
+        ...
     def with_query_vector(self, vector: Sequence[float]) -> "VectorSearchBuilder": ...
     def with_multi_vector(
         self, vectors: Sequence[Sequence[float]]
@@ -1290,6 +1331,14 @@ class VectorSearchBuilder:
 class BatchVectorSearchBuilder:
     def with_vector_column(self, name: str) -> "BatchVectorSearchBuilder": ...
     def with_limit(self, limit: int) -> "BatchVectorSearchBuilder": ...
+    def with_distance_range(
+        self, min_distance: Optional[float] = None, max_distance: Optional[float] = None
+    ) -> "BatchVectorSearchBuilder":
+        """Match inclusive distance bounds. Use with_limit() to keep the best K per query.
+
+        On DE tables, set the range before new_vector_search_scan().
+        """
+        ...
     def with_query_vectors(self, vectors: Sequence[Sequence[float]]) -> "BatchVectorSearchBuilder": ...
     def with_option(self, key: str, value: str) -> "BatchVectorSearchBuilder": ...
     def with_options(self, options: Dict[str, str]) -> "BatchVectorSearchBuilder": ...

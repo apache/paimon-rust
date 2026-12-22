@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken};
 use paimon::io::FileIO;
-use paimon::spec::TableSchema;
+use paimon::spec::{TableSchema, TableType};
 use paimon::Options;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
@@ -58,6 +58,21 @@ impl PyTable {
         FileIO::from_path(location)
             .and_then(|builder| builder.with_props(properties).build())
             .map_err(to_py_err)
+    }
+
+    fn resolved_file_io_path<'a>(schema: &'a TableSchema, location: &'a str) -> &'a str {
+        if matches!(
+            schema.core_options().table_type(),
+            Ok(TableType::ObjectTable)
+        ) {
+            return schema
+                .options()
+                .get("path")
+                .map(String::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .unwrap_or(location);
+        }
+        location
     }
 
     fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
@@ -129,6 +144,12 @@ impl PyTable {
         let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
         let schema = execute(py, schemas.latest())?
             .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
+        let io_path = Self::resolved_file_io_path(&schema, &location);
+        let file_io = if io_path != location {
+            Self::path_file_io(io_path, options)?
+        } else {
+            file_io
+        };
         let table = paimon::table::Table::from_resolved_schema(
             file_io,
             Identifier::new("default", "table"),
@@ -160,7 +181,8 @@ impl PyTable {
             resolved_table_identifier(&Identifier::new(database, table), branch)?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
-        let file_io = Self::path_file_io(&location, options)?;
+        let io_path = Self::resolved_file_io_path(&schema, &location);
+        let file_io = Self::path_file_io(io_path, options)?;
         let table = paimon::table::Table::from_resolved_schema(
             file_io, identifier, location, schema, branch,
         )
@@ -337,6 +359,21 @@ impl PyTable {
     fn new_system_read(&self, name: &str) -> PyResult<crate::system_table::PySystemRead> {
         Ok(crate::system_table::PySystemRead {
             inner: self.inner.new_system_read(name).map_err(to_py_err)?,
+        })
+    }
+
+    fn _new_system_read_with_catalog_location(
+        &self,
+        name: &str,
+        catalog_location: &str,
+    ) -> PyResult<crate::system_table::PySystemRead> {
+        Ok(crate::system_table::PySystemRead {
+            inner: paimon::table::internal::new_system_read_with_catalog_location(
+                &self.inner,
+                name,
+                catalog_location,
+            )
+            .map_err(to_py_err)?,
         })
     }
 

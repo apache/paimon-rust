@@ -24,6 +24,7 @@
 //! - Java `PartitionPathUtils` for path escaping and assembly
 
 use crate::common::date_time::{format_time, format_timestamp};
+use crate::common::decimal::format_decimal_plain;
 use crate::common::number::format_java_float as format_java_floating;
 use crate::error::*;
 use crate::spec::types::DataType;
@@ -375,7 +376,7 @@ fn assemble_partition_path(part_values: &[(String, String)]) -> String {
 }
 
 /// Format a single partition field value to its string representation.
-fn format_partition_value(
+pub(crate) fn format_partition_value(
     row: &BinaryRow,
     pos: usize,
     data_type: &DataType,
@@ -428,6 +429,9 @@ fn format_partition_value(
             }
         }
 
+        DataType::Decimal(d) if d.is_wide() => {
+            format_decimal_plain(row.get_decimal256_unscaled(pos)?, d.scale())
+        }
         DataType::Decimal(d) => {
             let unscaled = row.get_decimal_unscaled(pos, d.precision())?;
             format_decimal_plain(unscaled, d.scale())
@@ -573,55 +577,6 @@ fn format_date(epoch_days: i32) -> String {
     let date = NaiveDate::from_num_days_from_ce_opt(epoch_days + 719_163)
         .unwrap_or(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
     date.format("%Y-%m-%d").to_string()
-}
-
-/// Format an unscaled i128 value with the given scale to a plain decimal string.
-///
-/// Matches Java `BigDecimal.toPlainString()` semantics: no scientific notation,
-/// with correct sign, leading zeros, and decimal point placement.
-fn format_decimal_plain(unscaled: i128, scale: u32) -> String {
-    if scale == 0 {
-        return unscaled.to_string();
-    }
-
-    let negative = unscaled < 0;
-    let abs = if unscaled == i128::MIN {
-        // i128::MIN.abs() would overflow; handle via wrapping.
-        (i128::MAX as u128) + 1
-    } else {
-        unscaled.unsigned_abs()
-    };
-
-    let digits = abs.to_string();
-    let scale = scale as usize;
-
-    let result = if digits.len() <= scale {
-        // Need leading zeros: e.g. unscaled=5, scale=3 → "0.005"
-        let mut s = String::with_capacity(scale + 2);
-        s.push_str("0.");
-        for _ in 0..(scale - digits.len()) {
-            s.push('0');
-        }
-        s.push_str(&digits);
-        s
-    } else {
-        // Insert decimal point: e.g. unscaled=12345, scale=3 → "12.345"
-        let int_len = digits.len() - scale;
-        let mut s = String::with_capacity(digits.len() + 1);
-        s.push_str(&digits[..int_len]);
-        s.push('.');
-        s.push_str(&digits[int_len..]);
-        s
-    };
-
-    if negative {
-        let mut s = String::with_capacity(result.len() + 1);
-        s.push('-');
-        s.push_str(&result);
-        s
-    } else {
-        result
-    }
 }
 
 /// Convert epoch millis + nano_of_milli to `NaiveDateTime`.

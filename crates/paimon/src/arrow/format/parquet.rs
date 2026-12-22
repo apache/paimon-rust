@@ -1105,6 +1105,14 @@ impl FormatFileReader for ParquetFormatReader {
             crate::arrow::residual::widen_scan_fields(read_fields, predicates)
         };
 
+        let missing = if all_enforced {
+            Vec::new()
+        } else {
+            crate::arrow::residual::missing_scan_fields(&scan_fields, |name| {
+                batch_stream_builder.schema().index_of(name).is_ok()
+            })?
+        };
+
         // Build the MAP plan before the projection mask: a selected-key MAP
         // can then decode only __field_mapping plus the direct/overflow
         // children which may contain the requested keys.
@@ -1447,8 +1455,11 @@ impl FormatFileReader for ParquetFormatReader {
                             None => batch,
                         };
                         let batch = match &residual {
-                            Some(predicates) => crate::arrow::residual::filter_record_batch_by_predicates(
-                                batch, predicates, &scan_fields,
+                            Some(predicates) => crate::arrow::residual::filter_record_batch_with_missing_columns(
+                                batch,
+                                predicates,
+                                &scan_fields,
+                                &missing,
                             )?,
                             None => batch,
                         };
@@ -1492,10 +1503,11 @@ impl FormatFileReader for ParquetFormatReader {
                 Some(plan) => plan.assemble_batch(&batch)?,
                 None => batch,
             };
-            crate::arrow::residual::filter_record_batch_by_predicates(
+            crate::arrow::residual::filter_record_batch_with_missing_columns(
                 batch,
                 &residual_predicates,
                 &scan_fields,
+                &missing,
             )
         });
         Ok(stream.boxed())
@@ -2095,7 +2107,10 @@ fn parquet_row_filter_literals_supported(
     file_data_type: &DataType,
 ) -> crate::Result<bool> {
     match op {
-        PredicateOperator::IsNaN | PredicateOperator::BBoxIntersects => Ok(false),
+        PredicateOperator::IsNaN
+        | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll => Ok(false),
         PredicateOperator::IsNull | PredicateOperator::IsNotNull => Ok(true),
         PredicateOperator::Eq
         | PredicateOperator::NotEq
@@ -2950,20 +2965,12 @@ fn parquet_stats_to_datum(
         (ParquetStatistics::Int32(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
                 .copied()
-                .map(|unscaled| Datum::Decimal {
-                    unscaled: unscaled as i128,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|unscaled| Datum::decimal(unscaled.into(), d))
         }
         (ParquetStatistics::Int64(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
                 .copied()
-                .map(|unscaled| Datum::Decimal {
-                    unscaled: unscaled as i128,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|unscaled| Datum::decimal(unscaled.into(), d))
         }
         (ParquetStatistics::Int64(stats), DataType::Timestamp(ts)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
@@ -3003,21 +3010,13 @@ fn parquet_stats_to_datum(
         }
         (ParquetStatistics::ByteArray(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
-                .and_then(|value| signed_be_bytes_to_i128(value.data()))
-                .map(|unscaled| Datum::Decimal {
-                    unscaled,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|value| crate::common::decimal::decode_decimal256(value.data()))
+                .and_then(|unscaled| Datum::decimal(unscaled, d))
         }
         (ParquetStatistics::FixedLenByteArray(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
-                .and_then(|value| signed_be_bytes_to_i128(value.data()))
-                .map(|unscaled| Datum::Decimal {
-                    unscaled,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|value| crate::common::decimal::decode_decimal256(value.data()))
+                .and_then(|unscaled| Datum::decimal(unscaled, d))
         }
         _ => None,
     }
@@ -3041,16 +3040,6 @@ fn timestamp_datum_from_parquet_i64(
     } else {
         Some(Datum::Timestamp { millis, nanos })
     }
-}
-
-fn signed_be_bytes_to_i128(bytes: &[u8]) -> Option<i128> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        return None;
-    }
-    let sign_extend = if bytes[0] & 0x80 == 0 { 0 } else { 0xff };
-    let mut padded = [sign_extend; 16];
-    padded[16 - bytes.len()..].copy_from_slice(bytes);
-    Some(i128::from_be_bytes(padded))
 }
 
 fn exact_parquet_value<'a, T>(
@@ -8212,10 +8201,17 @@ mod tests {
         let file_size = input.metadata().await.unwrap().size;
         let reader_input = input.reader().await.unwrap();
 
+        // A format table can declare columns absent from this physical file.
+        let mut file_fields = id_name_age_file_fields();
+        file_fields.push(residual_test_field(
+            3,
+            "score",
+            DataType::Int(IntType::new()),
+        ));
         let predicates = FilePredicates {
             predicates: vec![predicate],
             row_filter_factory: None,
-            file_fields: id_name_age_file_fields(),
+            file_fields,
         };
 
         let reader = ParquetFormatReader::default();
@@ -8243,6 +8239,22 @@ mod tests {
             names.extend((0..col.len()).map(|i| col.value(i).to_string()));
         }
         names
+    }
+
+    #[tokio::test]
+    async fn test_parquet_missing_partition_column() {
+        crate::arrow::format::missing_column_tests::check_missing_partition_column("parquet").await;
+    }
+
+    #[tokio::test]
+    async fn test_parquet_filter_on_missing_column() {
+        let fields = id_name_age_file_fields();
+        let predicate = |op| residual_leaf("score", 3, DataType::Int(IntType::new()), op, vec![]);
+        let read = &fields[1..2];
+        let all = read_names_under_predicate(read, predicate(PredicateOperator::IsNull)).await;
+        assert_eq!(all, ["a", "b", "c", "d", "e"]);
+        let none = read_names_under_predicate(read, predicate(PredicateOperator::IsNotNull)).await;
+        assert!(none.is_empty());
     }
 
     #[tokio::test]

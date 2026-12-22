@@ -3086,11 +3086,8 @@ async fn test_load_table_constructs_native_object_table() {
     ctx.server
         .add_table_with_schema("default", "objects", schema, &object_location);
 
-    let loaded = ctx
-        .catalog
-        .load_table(&Identifier::new("default", "objects"))
-        .await
-        .unwrap();
+    let identifier = Identifier::new("default", "objects");
+    let loaded = ctx.catalog.load_table(&identifier).await.unwrap();
     let LoadedTable::Object(table) = loaded else {
         panic!("expected a native object table, got {loaded:?}");
     };
@@ -3106,6 +3103,26 @@ async fn test_load_table_constructs_native_object_table() {
             .collect::<Vec<_>>(),
         vec!["object.txt"]
     );
+
+    let table = ctx.catalog.get_table(&identifier).await.unwrap();
+    assert_eq!(table.location(), object_location);
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    assert!(plan.splits()[0].data_files().is_empty());
+    assert_eq!(plan.splits()[0].merged_row_count(), None);
+    #[cfg(not(windows))]
+    {
+        let batches: Vec<_> = builder
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_rows(), 1);
+    }
 }
 
 #[tokio::test]

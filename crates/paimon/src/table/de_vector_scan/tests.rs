@@ -375,6 +375,96 @@ async fn prepared_de_scalar_filter_can_be_reused_by_batch_search() {
 }
 
 #[tokio::test]
+async fn prepared_fast_filter_ignores_scalar_scan_range_limit() {
+    use crate::spec::{Datum, PredicateBuilder};
+    use arrow_array::{types::Float32Type, ListArray};
+
+    for kind in ["btree", "bitmap"] {
+        let table = vector_test_table().copy_with_options(HashMap::from([
+            ("row-tracking.enabled".into(), "true".into()),
+            ("data-evolution.enabled".into(), "true".into()),
+            ("scalar-index.prefilter.search-mode".into(), "fast".into()),
+            ("ivf-flat.dimension".into(), "2".into()),
+            ("ivf-flat.nlist".into(), "1".into()),
+            ("ivf-flat.metric".into(), "l2".into()),
+        ]));
+        // The nearest match (6) is covered only by the vector index.
+        for (ids, column, index) in [(0..6, "id", kind), (6..8, "embedding", "ivf-flat")] {
+            let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
+                ids.clone().map(|id| Some([Some(id as f32), Some(0.0)])),
+            );
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                ),
+                ("embedding", Arc::new(vectors) as ArrayRef),
+            ])
+            .unwrap();
+            let mut writer = TableWrite::new(&table, "test".into()).unwrap();
+            writer.write_arrow_batch(&batch).await.unwrap();
+            TableCommit::new(table.clone(), "test".into())
+                .commit(writer.prepare_commit().await.unwrap())
+                .await
+                .unwrap();
+            table
+                .new_global_index_build_builder()
+                .with_index_column(column)
+                .with_index_type(index)
+                .execute()
+                .await
+                .unwrap();
+        }
+        let filter = PredicateBuilder::new(table.schema().fields())
+            .is_in("id", [0, 2, 4, 6].map(Datum::Int).to_vec())
+            .unwrap();
+        for limit in [None, Some("0"), Some("2"), Some("1"), Some("-1")] {
+            let table = table.copy_with_options(
+                limit
+                    .into_iter()
+                    .map(|v| (SCALAR_INDEX_MAX_SELECTION_RANGES.into(), v.into()))
+                    .collect(),
+            );
+            let prepared = table
+                .prepare_vector_search_filter(filter.clone())
+                .await
+                .unwrap();
+            let snapshot = prepared.table().travel_snapshot().unwrap();
+            let pinned = table.copy_with_pinned_snapshot(Some(snapshot));
+            assert_eq!(
+                prepared.table().schema().options(),
+                pinned.schema().options()
+            );
+            assert_eq!(
+                prepared.include_row_ids().iter().collect::<Vec<_>>(),
+                [0, 2, 4],
+                "{kind} {limit:?}"
+            );
+            for (k, expected) in [(1, &[4][..]), (4, &[4, 2, 0])] {
+                let mut search = table.new_batch_vector_search_builder();
+                search
+                    .with_vector_column("embedding")
+                    .with_query_vectors(vec![vec![6.0, 0.0]])
+                    .with_limit(k);
+                let direct = search.with_filter(filter.clone()).execute().await.unwrap();
+                let actual = search
+                    .with_prepared_filter(prepared.clone())
+                    .execute()
+                    .await
+                    .unwrap();
+                assert_eq!(direct[0].snapshot_id(), Some(snapshot.id()));
+                assert_eq!(actual[0].snapshot_id(), Some(snapshot.id()));
+                let direct = direct[0].row_ids().unwrap();
+                let actual = actual[0].row_ids().unwrap();
+                assert_eq!(direct.row_ids, expected, "{kind} {limit:?} k={k}");
+                assert_eq!(actual.row_ids, direct.row_ids, "{kind} {limit:?} k={k}");
+                assert_eq!(actual.scores, direct.scores);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn prepared_filter_from_different_table_is_rejected() {
     let prepared = PreparedVectorSearchFilter {
         table: vector_test_table_at("memory:/prepared_filter_source"),

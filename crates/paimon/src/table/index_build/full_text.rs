@@ -18,6 +18,7 @@
 //! Native full-text archives over an ordered, possibly sparse row-ID stream.
 use super::copy_local_file_to_output;
 use super::IndexPayload;
+pub(in crate::table) use crate::ftindex::native_full_text_options;
 use crate::io::OutputFile;
 use crate::spec::ROW_ID_FIELD_NAME;
 use crate::table::{ArrowRecordBatchStream, RowRange};
@@ -29,7 +30,6 @@ use futures::TryStreamExt;
 use paimon_ftindex_core::io::PosWriter;
 use paimon_ftindex_core::{FullTextIndexConfig, FullTextIndexWriter};
 use std::collections::HashMap;
-const FULL_TEXT_OPTION_PREFIX: &str = "full-text.";
 
 pub(in crate::table) async fn write_payload(
     mut stream: ArrowRecordBatchStream,
@@ -57,6 +57,17 @@ pub(in crate::table) async fn write_payload(
         return Ok(None);
     }
 
+    finish(writer, output).await?;
+    Ok(Some(IndexPayload {
+        row_count: cursor.row_count,
+        index_meta,
+    }))
+}
+
+pub(in crate::table) async fn finish(
+    mut writer: FullTextIndexWriter,
+    output: OutputFile,
+) -> Result<()> {
     let local_index = run_blocking(move || {
         let mut file = tempfile::NamedTempFile::new().map_err(|e| Error::UnexpectedError {
             message: format!("Failed to create temporary full-text index file: {e}"),
@@ -75,12 +86,9 @@ pub(in crate::table) async fn write_payload(
     })
     .await?;
 
-    copy_local_file_to_output(local_index.path(), output).await?;
-    Ok(Some(IndexPayload {
-        row_count: cursor.row_count,
-        index_meta,
-    }))
+    copy_local_file_to_output(local_index.path(), output).await
 }
+
 /// Walks one shard's read batches in row-id order and turns them into
 /// shard-relative `(row_id, text)` documents, like the loop in Java
 /// `GenericIndexTopoBuilder.BuildIndexOperator#processElement`.
@@ -198,18 +206,6 @@ impl<'a> TextColumn<'a> {
     }
 }
 
-pub(in crate::table) fn native_full_text_options(
-    options: &HashMap<String, String>,
-) -> HashMap<String, String> {
-    options
-        .iter()
-        .filter_map(|(key, value)| {
-            key.strip_prefix(FULL_TEXT_OPTION_PREFIX)
-                .map(|native_key| (native_key.to_string(), value.clone()))
-        })
-        .collect()
-}
-
 pub(in crate::table) fn full_text_config(
     native_options: &HashMap<String, String>,
 ) -> Result<FullTextIndexConfig> {
@@ -222,7 +218,9 @@ pub(in crate::table) fn full_text_config(
 /// JSON object. Keys are sorted so the metadata is deterministic.
 pub(in crate::table) use super::serialize_options as serialize_index_meta;
 
-fn full_text_error(error: impl std::error::Error + Send + Sync + 'static) -> Error {
+pub(in crate::table) fn full_text_error(
+    error: impl std::error::Error + Send + Sync + 'static,
+) -> Error {
     Error::UnexpectedError {
         message: "Full-text index error".into(),
         source: Some(Box::new(error)),

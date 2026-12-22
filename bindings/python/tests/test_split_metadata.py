@@ -1,0 +1,149 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+import json
+import pickle
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from pypaimon_rust import PaimonCatalog, Plan, Split, Table
+from pypaimon_rust.datafusion import SQLContext
+
+
+def _format_table(root, partitions=(), options=None):
+    columns = [("id", "INT"), *partitions]
+    schema = {
+        "version": 3,
+        "id": 0,
+        "fields": [{"id": i, "name": name, "type": typ} for i, (name, typ) in enumerate(columns)],
+        "highestFieldId": len(columns) - 1,
+        "partitionKeys": [name for name, _ in partitions],
+        "primaryKeys": [],
+        "options": {"type": "format-table", "file.format": "parquet", **(options or {})},
+        "timeMillis": 1,
+    }
+    return Table.from_resolved_schema(str(root), json.dumps(schema))
+
+
+def test_format_split_keeps_the_planned_partition_and_file(tmp_path):
+    table = _format_table(tmp_path, [("pt", "STRING")])
+    path = tmp_path / "pt=a%2Fb" / "file.parquet"
+    path.parent.mkdir()
+    pq.write_table(pa.table({"id": pa.array([42], pa.int32())}), path)
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    [split] = plan.splits()
+    [file] = split.files()
+    assert file.path == str(path)
+    assert file.file_size == split.total_size() == path.stat().st_size
+    assert split.partition() == {"pt": "a/b"}
+    restored = pickle.loads(pickle.dumps(split))
+    assert restored.partition() == split.partition()
+    [batch] = builder.new_read().read([restored])
+    assert batch.to_pylist() == [{"id": 42, "pt": "a/b"}]
+
+    wire = split.serialize()
+    decoded = Split.deserialize(wire)
+    assert decoded.files()[0].path == file.path
+    with pytest.raises(ValueError, match="schema"):
+        decoded.partition()
+    decoded = Split.deserialize(wire, schema=table.schema())
+    assert decoded.partition() == split.partition()
+    assert decoded.serialize() == wire
+
+
+def test_partition_uses_the_scan_options(tmp_path):
+    table = _format_table(tmp_path, [("dt", "DATE")], {"format-table.partition-path-only-value": "true"})
+    path = tmp_path / "2024-01-01" / "file.parquet"
+    path.parent.mkdir()
+    pq.write_table(pa.table({"id": pa.array([42], pa.int32())}), path)
+    [legacy] = table.new_read_builder().new_scan().plan().splits()
+    builder = table.new_read_builder({"partition.legacy-name": "false"})
+    [current] = builder.new_scan().plan().splits()
+    assert current.partition() == {"dt": "2024-01-01"}
+    assert legacy.partition() == {"dt": "19723"}
+    assert current.serialize() == legacy.serialize()
+
+
+def test_unpartitioned_format_file(tmp_path):
+    table = _format_table(tmp_path)
+    path = tmp_path / "file.parquet"
+    pq.write_table(pa.table({"id": pa.array([42], pa.int32())}), path)
+    plan = table.new_read_builder().new_scan().plan()
+    [split] = plan.splits()
+    [file] = split.files()
+    assert (file.path, file.file_size) == (str(path), path.stat().st_size)
+    assert split.partition() == {}
+    assert Split.deserialize(split.serialize()).partition() == {}
+
+
+def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, dt STRING, hr INT) PARTITIONED BY (dt, hr) "
+            "WITH ('write-only'='true')")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 'a/b', 7)")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (2, 'a/b', 7)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    [split] = plan.splits()
+    paths = list(Path(table.location()).rglob("*.parquet"))
+    assert len(paths) == len(split.files()) == 2
+    assert {file.path: file.file_size for file in split.files()} == {
+        str(path): path.stat().st_size for path in paths
+    }
+    assert split.total_size() == sum(path.stat().st_size for path in paths)
+    assert split.total_size() == plan.stats().planned_data_file_bytes
+    assert list(split.partition().items()) == [("dt", "a/b"), ("hr", "7")]
+    [restored] = Plan(plan.snapshot_id(), [pickle.loads(pickle.dumps(split))]).splits()
+    assert restored.partition() == split.partition()
+    assert [f.path for f in restored.files()] == [f.path for f in split.files()]
+    rows = pa.Table.from_batches(builder.new_read().read([restored])).to_pylist()
+    assert sorted(row["id"] for row in rows) == [1, 2]
+
+    for other in (
+        builder.new_scan().plan_all(),
+        builder.new_stream_scan().plan(),
+        builder.new_incremental_scan(0, 2).plan(),
+    ):
+        assert other.splits()
+        assert all(s.partition() == split.partition() for s in other.splits())
+
+
+def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (
+        id INT, embedding VECTOR<FLOAT, 2>, body STRING, pt STRING, PRIMARY KEY (pt, id)
+    ) PARTITIONED BY (pt) WITH (
+        'bucket'='1', 'deletion-vectors.enabled'='true', 'pk-full-text.index.columns'='body',
+        'pk-vector.index.columns'='embedding', 'fields.embedding.pk-vector.index.type'='ivf-flat'
+    )""")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, CAST([1, 2] AS VECTOR<FLOAT, 2>), 'text', 'a')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    text = table.new_full_text_search_builder().with_query("body", "text").with_limit(5)
+    vector = (table.new_vector_search_builder().with_vector_column("embedding")
+              .with_query_vector([1, 2]).with_limit(5))
+    for scan in (text.new_full_text_scan(), vector.new_vector_search_scan()):
+        [source] = pickle.loads(pickle.dumps(scan.scan())).splits()
+        assert source.data_split().partition() == {"pt": "a"}

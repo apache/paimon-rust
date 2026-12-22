@@ -15,23 +15,30 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import math
+from pathlib import Path
+
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Table, VectorScanPlan
 from pypaimon_rust.datafusion import SQLContext
 
 
-@pytest.fixture
-def table(tmp_path):
+def _create_de_table(tmp_path, index_option):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.db")
     ctx.sql("CREATE TABLE paimon.db.t (id INT, embedding FLOAT[], pt INT) "
             "PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
             "'row-tracking.enabled'='true', 'global-index.enabled'='true', "
-            "'vector-index.search-mode'='full')")
-    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+            f"{index_option})")
+    return PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+
+
+@pytest.fixture
+def table(tmp_path):
+    table = _create_de_table(tmp_path, "'vector-index.search-mode'='full'")
     _write(table, [1, 2, 3, 4], [[1, 0], [0, 1], [1, 0], None], [0, 0, 1, 1])
     return table
 
@@ -51,6 +58,214 @@ def _write(table, ids, vectors, partitions):
 
 def _single(table):
     return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector([1, 0]).with_limit(10)
+
+
+def _assert_ranked_hits(result, ids, scores):
+    rows = pa.Table.from_batches(result.new_read_builder().with_projection(['id']).read())
+    assert rows.column('id').to_pylist() == ids
+    assert rows.column('__paimon_search_score').to_pylist() == pytest.approx(scores)
+
+
+def _de_search(table, batch):
+    if batch:
+        return (table.new_batch_vector_search_builder().with_vector_column('embedding')
+                .with_query_vectors([[1, 0], [6, 0]]))
+    return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector([1, 0])
+
+
+def _read_with_executor(table, search, plan, batch):
+    executed = 0
+
+    def execute(context, tasks):
+        nonlocal executed
+        executed += len(tasks)
+        return [table._execute_search_task(task, context) for task in tasks]
+
+    if batch:
+        results = search.new_batch_vector_search_read()._read_batch_plan_with_executor(plan, execute)
+    else:
+        results = [search.new_vector_search_read()._read_plan_with_executor(plan, execute)]
+    assert executed > 0
+    return results
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_de_distance_range_mixed_sources(tmp_path, batch):
+    table = _create_de_table(tmp_path, "'ivf-flat.metric'='l2'")
+    _write(table, [1, 3, 6], [[1, 0], [3, 0], [6, 0]], [0, 0, 0])
+    (table.new_global_index_build_builder().with_index_column('embedding')
+     .with_index_type('ivf-flat').with_options({'dimension': '2', 'nlist': '1'}).execute())
+    _write(table, [2, 5], [[2, 0], [5, 0]], [0, 0])
+
+    # From either end, a raw hit ranks ahead of the indexed hit and another follows it.
+    for limit in (None, 2):
+        search = _de_search(table, batch).with_distance_range(1, 16)
+        if limit is not None:
+            search.with_limit(limit)
+        plan = search.new_vector_search_scan().scan()
+        direct = search.execute() if batch else [search.execute()]
+        scheduled = _read_with_executor(table, search, plan, batch)
+        assert [r.row_ids() for r in scheduled] == [r.row_ids() for r in direct]
+        fast = search.with_option('vector-index.search-mode', 'fast').execute()
+        assert len(direct) == (2 if batch else 1)
+        for i, result in enumerate(direct):
+            ids = [2, 3, 5] if i == 0 else [5, 3, 2]
+            scores = [0.5, 1 / 5 if i == 0 else 1 / 10, 1 / 17]
+            _assert_ranked_hits(result, ids[:limit], scores[:limit])
+            _assert_ranked_hits(fast[i] if batch else fast, [3], [scores[1]])
+
+
+def test_de_cosine_distance_range_with_filters(table):
+    _write(table, [5, 6, 7], [[0, 1], [-1, 0], [0, 1]], [1, 1, 1])
+    table = table.copy({'fields.embedding.index-options': '{"metric":"cosine"}'})
+    # Partition pruning excludes 2, the scalar filter excludes 7, and distance excludes 3.
+    result = (_de_search(table, False).with_distance_range(1, 2)
+              .with_filter({'method': 'lessThan', 'field': 'id', 'literals': [7]})
+              .with_partition_filter({'method': 'equal', 'field': 'pt', 'literals': [1]})
+              .execute())
+    _assert_ranked_hits(result, [5, 6], [0.0, -1.0])
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+@pytest.mark.parametrize('batch', [False, True])
+def test_de_distance_range_before_limit(table, indexed, batch):
+    _write(table, [5, 6], [[3, 0], [4, 0]], [0, 1])
+    if indexed:
+        (table.new_global_index_build_builder().with_index_column('embedding')
+         .with_index_type('ivf-flat').with_options({'dimension': '2', 'nlist': '1', 'metric': 'l2'})
+         .execute())
+        table = table.copy({'vector-index.search-mode': 'fast'})
+
+    search = _de_search(table, batch).with_distance_range(2, 9)
+    hits = search.execute()
+    _assert_ranked_hits(hits[0] if batch else hits, [2, 5, 6], [1 / 3, 1 / 5, 1 / 10])
+    if batch:
+        assert len(hits) == 2
+        _assert_ranked_hits(hits[1], [6, 5], [1 / 5, 1 / 10])
+
+    # The first query's two nearest rows are outside the interval.
+    limit_first = _de_search(table, batch).with_limit(1).with_distance_range(2, 9)
+    for limited in (search.with_limit(1), limit_first):
+        hits = limited.execute()
+        _assert_ranked_hits(hits[0] if batch else hits, [2], [1 / 3])
+        if batch:
+            _assert_ranked_hits(hits[1], [6], [1 / 5])
+    empty = search.with_distance_range(3, 3).execute()
+    if batch:
+        assert [len(r) for r in empty] == [0, 0]
+    else:
+        assert len(empty) == 0
+
+
+def test_distance_range_preserves_double_bounds_and_negative_distances(table):
+    search = _de_search(table, False)
+    assert len(search.with_distance_range(-1e40, 1e40).execute()) == 3
+    assert len(search.with_distance_range(min_distance=1e40).execute()) == 0
+    assert len(search.with_distance_range(max_distance=-1e40).execute()) == 0
+    # Rounding this upper bound to float32 would include the row at distance 2.
+    assert len(search.with_distance_range(max_distance=math.nextafter(2.0, 0.0)).execute()) == 2
+    hits = (search.with_option('fields.embedding.index-options', '{"metric":"inner_product"}')
+            .with_distance_range(max_distance=-0.75).execute())
+    assert sorted(hits.row_ids().values()) == [1.0, 1.0]
+
+
+def test_de_distance_range_plan_transport_and_reuse(table):
+    import pickle
+
+    search = _de_search(table, False)
+    top_k = search.new_vector_search_scan().scan()
+    search.with_distance_range(min_distance=2)
+    plan = search.new_vector_search_scan().scan()
+    reader = search.new_vector_search_read()
+    batch = _de_search(table, True).with_limit(1)
+    top_k_reader = batch.new_batch_vector_search_read()
+    batch.with_distance_range(0, 0)
+    batch_reader = batch.new_batch_vector_search_read()
+    batch_plan = batch.new_vector_search_scan().scan()
+    _assert_ranked_hits(reader.read_plan(batch_plan), [2], [1 / 3])
+
+    for source in (top_k, pickle.loads(pickle.dumps(top_k))):
+        with pytest.raises(ValueError, match='with_distance_range before new_scan'):
+            reader.read_plan(source)
+    for source in (plan, pickle.loads(pickle.dumps(plan))):
+        with pytest.raises(ValueError, match='with_distance_range before new_scan'):
+            top_k_reader.read_batch_plan(source)
+        _assert_ranked_hits(reader.read_plan(source), [2], [1 / 3])
+        first, second = batch_reader.read_batch_plan(source)
+        assert list(first.row_ids().values()) == [1.0]
+        assert len(second) == 0
+
+    explicit = VectorScanPlan(plan.splits(), plan.snapshot())
+    assert reader.read_plan(explicit).row_ids() == reader.read_plan(plan).row_ids()
+    assert len(top_k_reader.read_batch_plan(explicit)[0]) == 1
+
+
+@pytest.fixture
+def pk_table():
+    fixture = Path(__file__).resolve().parents[3] / 'crates/paimon/testdata/pkvector/pk_vector_ivf_flat'
+    return Table.from_path(fixture.as_uri())
+
+
+def test_pk_distance_range_with_scalar_filter(pk_table):
+    search = (pk_table.new_vector_search_builder().with_vector_column('embedding')
+              .with_query_vector([0, 0]).with_distance_range(1, 9)
+              .with_filter({'method': 'greaterThan', 'field': 'id', 'literals': [1]}))
+    _assert_ranked_hits(search.execute(), [2, 3], [0.2, 0.1])
+    _assert_ranked_hits(search.with_limit(1).execute(), [2], [0.2])
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_pk_distance_range_and_pickled_plan(pk_table, batch):
+    import pickle
+
+    # The Java fixture stores [id, 0] for IDs 0 through 4.
+    search = (pk_table.new_batch_vector_search_builder().with_query_vectors([[0, 0], [4, 0]])
+              if batch else pk_table.new_vector_search_builder().with_query_vector([0, 0]))
+    search.with_vector_column('embedding').with_distance_range(1, 9)
+    plan = pickle.loads(pickle.dumps(search.new_vector_search_scan().scan()))
+    for limit in (None, 2):
+        if limit is not None:
+            search.with_limit(limit)
+        if batch:
+            direct = search.execute()
+            planned = search.new_batch_vector_search_read().read_batch_plan(plan)
+        else:
+            direct = [search.execute()]
+            planned = [search.new_vector_search_read().read_plan(plan)]
+        assert len(direct) == len(planned) == (2 if batch else 1)
+        scheduled = _read_with_executor(pk_table, search, plan, batch)
+        assert [r.positions() for r in scheduled] == [r.positions() for r in direct]
+        for i, result in enumerate(planned):
+            ids = [1, 2, 3] if i == 0 else [3, 2, 1]
+            scores = [0.5, 0.2, 0.1][:limit]
+            assert result.positions() == direct[i].positions()
+            assert [pos[-1] for pos in result.positions()] == pytest.approx(scores)
+            _assert_ranked_hits(result, ids[:limit], scores)
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_invalid_distance_range_preserves_previous_bounds(table, batch):
+    search = _de_search(table, batch)
+    with pytest.raises(ValueError, match='Limit must be set'):
+        search.execute()
+    search.with_distance_range(2, 2)
+    for bounds in [(None, None), (math.nan, None), (None, math.inf), (-math.inf, None), (2, 1)]:
+        with pytest.raises(ValueError):
+            search.with_distance_range(*bounds)
+    hits = search.execute()
+    _assert_ranked_hits(hits[0] if batch else hits, [2], [1 / 3])
+    with pytest.raises(ValueError, match='limit must be positive'):
+        search.with_limit(0).execute()
+
+
+def test_distance_range_rejects_multi_vector(table):
+    vectors = [[1, 0], [0, 1]]
+    with pytest.raises(NotImplementedError, match='single-vector column'):
+        (table.new_vector_search_builder().with_vector_column('embedding')
+         .with_multi_vector(vectors).with_distance_range(max_distance=1).execute())
+    with pytest.raises(NotImplementedError, match='single-vector column'):
+        (table.new_vector_search_builder().with_vector_column('embedding')
+         .with_distance_range(max_distance=1).with_multi_vector(vectors).execute())
 
 
 @pytest.mark.parametrize('mode', ['full', 'detail'])
@@ -285,6 +500,338 @@ def test_centroid_bitmap_plan_keeps_scalar_coverage_when_pickled(table):
     assert len(reader.read_plan(explicit)) == 1
 
 
+def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
+    table = _create_de_table(tmp_path, "'ivf-flat.metric'='l2', 'scalar-index.search-mode'='fast', "
+                             "'vector-index.post-filter.candidates-factor'='1'")
+    _write(table, [0, 1, 2], [[0, 1], [0.2, 0.8], [1, 0]], [0, 0, 0])
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    indexed = {"method": "equal", "field": "id", "literals": [2]}
+    missing = {"method": "isNull", "field": "embedding"}
+    either = {"method": "or", "children": [indexed, missing]}
+
+    def search(predicate):
+        return (_single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate))
+
+    assert list(search(either).execute().row_ids()) == [2]
+    guarded = {"method": "and", "children": [either, dict(indexed, literals=[1])]}
+    assert not search(guarded).execute().row_ids()
+    nearer = {"method": "or", "children": [indexed, dict(missing, method="isNotNull")]}
+    assert list(search(nearer).execute().row_ids()) == [0]
+    batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+             .with_query_vectors([[0, 1], [1, 0]]).with_limit(1).with_filter(either))
+    plan = batch.new_vector_search_scan().scan()
+    for results in [batch.execute(), _read_with_executor(table, batch, plan, True)]:
+        assert [list(result.row_ids()) for result in results] == [[2], [2]]
+
+
+def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
+    import json
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, embedding FLOAT[], tags INT[], pt INT)
+        PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true',
+        'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
+        'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.record_batch({
+            "id": pa.array([0, 1, 2], pa.int32()),
+            "embedding": pa.array([[0, 1], [0.2, 0.8], [1, 0]], pa.list_(pa.float32())),
+            "tags": pa.array([None, [2], [7]], pa.list_(pa.int32())),
+            "pt": pa.array([0, 0, 0], pa.int32()),
+        }))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("tags").with_index_type("multivalue").execute()
+    member = {"method": "arrayContains", "field": "tags", "literals": [7]}
+    present = {"method": "isNotNull", "field": "tags"}
+    missing = {"method": "equal", "field": "id", "literals": [999]}
+    either = {"method": "or", "children": [member, missing]}
+    guarded = {"method": "and", "children": [present, either]}
+    nested = {"method": "or", "children": [{"method": "and", "children": [present, member]}, missing]}
+    for predicate in (guarded, nested):
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [2]
+
+    batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+             .with_query_vectors([[0, 1], [1, 0]]).with_limit(1).with_filter(guarded)
+             .with_partition_filter({"method": "equal", "field": "pt", "literals": [0]}))
+    plan = batch.new_vector_search_scan().scan()
+    filter_counts = []
+
+    def execute(context, tasks):
+        for task in tasks:
+            payload = json.loads(task)["task"]["payload"]
+            filter_counts.append((len(payload["queries"]["filters"]), bool(payload.get("proven"))))
+        return [table._execute_search_task(task, context) for task in tasks]
+
+    results = batch.new_batch_vector_search_read()._read_batch_plan_with_executor(plan, execute)
+    assert [list(result.row_ids()) for result in results] == [[2], [2]]
+    # One worker reuses the ANN reader. The constraint and exact hits
+    # are each shared across the batch, including the fallback query.
+    assert filter_counts == [(1, True)]
+
+    # The indexed id arm cannot discharge the guard for its NULL array.
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    either["children"] = [member, dict(missing, literals=[0]), {"method": "isNull", "field": "embedding"}]
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(guarded)
+    assert list(search.execute().row_ids()) == [2]
+
+    # Evidence may come from a different OR, in either traversal order.
+    unknown = {"method": "isNull", "field": "embedding"}
+    by_tag = {"method": "or", "children": [member, unknown]}
+    by_id = {"method": "and", "children": [present, dict(missing, literals=[2])]}
+    guarded_id = {"method": "or", "children": [by_id, unknown]}
+    for children in ([by_tag, guarded_id], [guarded_id, by_tag]):
+        predicate = {"method": "and", "children": children}
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [2]
+
+    # The tag lookup proves that row 2 has a non-null array even though the
+    # complete conjunction cannot match any row.
+    disjoint = {"method": "and", "children": [member, dict(missing, literals=[1])]}
+    for children in ([disjoint, by_id, unknown], [by_id, disjoint, unknown]):
+        predicate = {"method": "or", "children": children}
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [2]
+
+
+def _bitmap_range_table(tmp_path, shards):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, embedding FLOAT[], pt INT, price INT, tags INT[])
+        PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true',
+        'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
+        'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    for start, prices in shards:
+        append(table, id=ints(start, start + 1, start + 2),
+               embedding=pa.array([[0, 1], [1, 0], [0.2, 0.8]], pa.list_(pa.float32())),
+               pt=ints(0, 0, 0), price=ints(*prices),
+               tags=pa.array([None, [7], [2]], pa.list_(pa.int32())))
+        table.new_global_index_build_builder().with_index_column("price").with_index_type("bitmap").execute()
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    table.new_global_index_build_builder().with_index_column("tags").with_index_type("multivalue").execute()
+    sizes = [p.stat().st_size for p in tmp_path.rglob("bitmap-global-index-*.index")]
+    assert len(sizes) == len(shards)
+    return table.copy({"bitmap-index.fallback-scan-max-size": f"{max(sizes)} b",
+                       "global-index.filter.refine-from-data": "false"})
+
+
+@pytest.mark.parametrize("case", ["siblings", "reversed", "closed", "guard", "between_guard"])
+def test_partial_or_shares_bounded_hits_across_branches(tmp_path, case):
+    # Only the middle shard fits a bounded probe. Either one-sided scan
+    # exceeds the budget. Row 4 is outside the ANN candidate window.
+    table = _bitmap_range_table(tmp_path, [(1, [1, 2, 3]), (4, [9, 15, 30]), (7, [35, 40, 45])])
+
+    def leaf(field, op, *values):
+        return {"field": field, "method": op, "literals": list(values)}
+
+    def both(*arms):
+        return {"method": "and", "children": list(arms)}
+
+    def either(*arms):
+        return {"method": "or", "children": list(arms)}
+
+    unknown = leaf("embedding", "isNull")
+    lower = leaf("price", "greaterOrEqual", 10)
+    upper = leaf("price", "lessOrEqual", 20)
+    first = either(upper, unknown)
+    second = either(leaf("price", "lessOrEqual", 14), leaf("id", "equal", 5))
+    guard = leaf("tags", "isNotNull")
+    member = both(leaf("tags", "arrayContains", 7), leaf("id", "equal", 1))
+    predicate = {
+        "siblings": both(lower, first, second),
+        "reversed": both(lower, second, first),
+        "closed": both(leaf("price", "between", 10, 25), first),
+        "guard": either(both(lower, upper, guard), member, unknown),
+        "between_guard": either(both(leaf("price", "between", 10, 20), guard), member, unknown),
+    }[case]
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+    assert list(search.execute().row_ids()) == [4]
+    batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
+             .with_query_vectors([[0, 1]]).with_limit(1).with_filter(predicate))
+    assert list(batch.execute()[0].row_ids()) == [4]
+
+
+def test_partial_or_keeps_bitmap_range_bounds_together(tmp_path):
+    # The bounded lookup needs just the first shard. The lower bound alone
+    # would require both shards and exceed the fallback budget.
+    table = _bitmap_range_table(tmp_path, [(1, [1, 15, 30]), (4, [35, 40, 45])])
+    either = {"method": "or", "children": [
+        {"method": "equal", "field": "id", "literals": [2]},
+        {"method": "isNull", "field": "embedding"},
+    ]}
+    lower = {"method": "greaterOrEqual", "field": "price", "literals": [10]}
+    upper = {"method": "lessOrEqual", "field": "price", "literals": [20]}
+    between = {"method": "between", "field": "price", "literals": [10, 20]}
+    partial = {"method": "or", "children": [upper, {"method": "isNull", "field": "embedding"}]}
+    guarded = [lower, upper, {"method": "isNotNull", "field": "tags"},
+               {"method": "or", "children": [
+                   {"method": "arrayContains", "field": "tags", "literals": [7]},
+                   {"method": "isNull", "field": "embedding"},
+               ]}]
+    for children in ([between, either], [lower, either, upper], [lower, partial], guarded):
+        predicate = {"method": "and", "children": children}
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [1]
+
+
+@pytest.mark.parametrize("index_type,other", [
+    ("bitmap", None), ("fm", None), ("bitmap", "btree"), ("bitmap", "fm"),
+])
+def test_partial_or_exact_string_matches(tmp_path, index_type, other):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, embedding FLOAT[], name STRING, pt INT)
+        PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true',
+        'row-tracking.enabled'='true', 'global-index.enabled'='true', 'ivf-flat.metric'='l2',
+        'scalar-index.search-mode'='fast', 'global-index.filter.refine-from-data'='false',
+        'vector-index.post-filter.candidates-factor'='1', 'fm-index.sa-sample-rate'='1',
+        'fm-index.locate-cost-ratio'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    for pt, kind in enumerate([index_type, other] if other else [index_type]):
+        append(table, id=ints(3 * pt, 3 * pt + 1, 3 * pt + 2),
+               embedding=pa.array([[0, 1], [0.2, 0.8], [1, 0]], pa.list_(pa.float32())),
+               name=pa.array(["aa", "zz", "match" if pt == 0 else "other"]), pt=ints(pt, pt, pt))
+        (table.new_global_index_build_builder().with_index_column("name").with_index_type(kind)
+         .with_partition_filter({"method": "equal", "field": "pt", "literals": [pt]}).execute())
+    (table.new_global_index_build_builder().with_index_column("embedding")
+     .with_index_type("ivf-flat").with_options({"dimension": "2", "nlist": "1"}).execute())
+    if other:
+        table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    cases = [("contains", "atc")]
+    if index_type == "bitmap" and not other:
+        cases.extend([("endsWith", "tch"), ("like", "%atc%")])
+    for op, value in cases:
+        leaf = {"method": op, "field": "name", "literals": [value]}
+        for row_id in ([2, 5] if other else [2]):
+            # A lossy reader on another partition cannot invalidate an
+            # exact match, and its own non-null candidates are not proofs.
+            arm = {"method": "and", "children": [
+                leaf, {"method": "equal", "field": "id", "literals": [row_id]},
+            ]} if other else leaf
+            predicate = {"method": "or", "children": [
+                arm, {"method": "isNull", "field": "embedding"},
+            ]}
+            search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+            assert list(search.execute().row_ids()) == ([2] if row_id == 2 else [])
+
+
+@pytest.mark.parametrize("raw_second", [True, False])
+def test_partial_or_bitmap_budget_per_range(tmp_path, raw_second):
+    from test_row_id_rewrite import append, ints
+
+    # The raw-only range has a larger bitmap than the indexed range's
+    # budget, so it must be excluded even with per-range accounting.
+    shards = [(1, [9, 15, 30]), (4, [5, 25, 45])]
+    table = _bitmap_range_table(tmp_path, [(1, [9, 15, 9])] if raw_second else shards)
+    if raw_second:
+        append(table, id=ints(4, 5, 6),
+               embedding=pa.array([[0, 1], [1, 0], [0.2, 0.8]], pa.list_(pa.float32())),
+               pt=ints(0, 0, 0), price=ints(5, 25, 45),
+               tags=pa.array([None, [7], [2]], pa.list_(pa.int32())))
+        table.new_global_index_build_builder().with_index_column("price").with_index_type("bitmap").execute()
+    predicate = {"method": "or", "children": [
+        {"method": "between", "field": "price", "literals": [10, 20]},
+        {"method": "isNull", "field": "embedding"},
+    ]}
+    for mode in ("fast", "full", "detail"):
+        selected = table.copy({"vector-index.search-mode": mode})
+        search = _single(selected).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [1]
+
+
+def test_partial_or_nested_and_inherits_range(tmp_path):
+    table = _bitmap_range_table(tmp_path, [(1, [1, 2, 3]), (4, [9, 15, 9]), (7, [35, 40, 45])])
+    # Only the middle file fits. An unbounded lookup of either leaf declines.
+    sizes = [p.stat().st_size for p in tmp_path.rglob("bitmap-global-index-*.index")]
+    table = table.copy({"bitmap-index.fallback-scan-max-size": f"{min(sizes)} b"})
+    lower = {"method": "greaterOrEqual", "field": "price", "literals": [10]}
+    upper = {"method": "lessOrEqual", "field": "price", "literals": [20]}
+    unknown = {"method": "isNull", "field": "embedding"}
+    by_id = {"method": "equal", "field": "id", "literals": [5]}
+    inner = {"method": "and", "children": [upper, {"method": "or", "children": [by_id, unknown]}]}
+    predicate = {"method": "and", "children": [
+        lower, {"method": "or", "children": [upper, dict(by_id, literals=[99])]},
+        {"method": "or", "children": [inner, unknown]},
+    ]}
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+    assert list(search.execute().row_ids()) == [4]
+
+
+def test_partial_or_maxsim_trims_each_token_before_union(tmp_path):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, embeddings FLOAT[][])
+        WITH ('bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true',
+        'global-index.enabled'='true', 'vector-index.search-mode'='fast',
+        'scalar-index.search-mode'='fast', 'vector-index.post-filter.candidates-factor'='1')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    vectors = [[[1, 0], [0.95, 0.2]], [[0, 1]], [[1, 1]]]
+    append(table, id=ints(0, 1, 2), embeddings=pa.array(vectors, pa.list_(pa.list_(pa.float32()))))
+    (table.new_global_index_build_builder().with_index_column("embeddings").with_index_type("ivf-flat")
+     .with_options({"ivf-flat.dimension": "2", "ivf-flat.nlist": "1"}).execute())
+    table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
+    for value in (999, 2):
+        # Row 2 has the best combined score but loses both token-level top-1 searches.
+        predicate = {"method": "or", "children": [
+            {"method": "equal", "field": "id", "literals": [value]},
+            {"method": "isNotNull", "field": "embeddings"},
+        ]}
+        search = (table.new_vector_search_builder().with_vector_column("embeddings")
+                  .with_multi_vector(vectors=[(1, 0), (0, 1)]).with_limit(1)
+                  .with_option("refine_factor", "1").with_filter(predicate))
+        assert list(search.execute().row_ids()) == [0]
+        plan = search.new_vector_search_scan().scan()
+        result, = _read_with_executor(table, search, plan, False)
+        assert list(result.row_ids()) == [0]
+
+
+def test_centroid_full_text_precedes_top_k(tmp_path):
+    import pickle
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.docs (id INT, embedding FLOAT[], content STRING) "
+            "WITH ('bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true', "
+            "'global-index.enabled'='true', 'vector-index.post-filter.candidates-factor'='1')")
+    ctx.sql("INSERT INTO paimon.db.docs (id, embedding, content) VALUES (0, [1.0, 0.0], NULL), "
+            "(1, [0.0, 1.0], 'lake storage'), (2, [0.0, 0.0], 'cloud')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.docs")
+    build = table.new_global_index_build_builder().with_index_column('embedding').with_index_type('ivf-flat')
+    build.with_options({'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.metric': 'l2',
+                        'ivf-flat.sharding': 'centroid', 'ivf-flat.centroid.nlist': '1',
+                        'extra_fields': '{"id":"bitmap"}'}).execute()
+    assert build.with_options({'extra_fields': '{"content":"full-text"}'}).add_fields() == 1
+    search = _single(table).with_limit(1).with_filter({'method': 'or', 'children': [
+        {'method': 'matchAll', 'field': 'content', 'literals': ['lake storage', '{}']},
+        {'method': 'matchAny', 'field': 'content', 'literals': ['absent']}]})
+    plan = pickle.loads(pickle.dumps(search.new_vector_search_scan().scan()))
+    result = search.new_vector_search_read().read_plan(plan)
+    assert list(result.row_ids()) == [1]
+    assert build.drop_fields() == 1
+
+
 def test_batch_order_empty_results_and_scan_reuse(table):
     queries = [[1, 0], [0, 1], [1, 0]]
     builder = (table.new_batch_vector_search_builder().with_vector_column('embedding')
@@ -424,3 +971,104 @@ def test_external_result_uses_same_scan_type_without_search_context(table):
         external.new_read_builder().read()
     with pytest.raises(TypeError):
         builder.new_scan().with_global_index_result(found.row_ids())
+
+def _partial_range_query(tmp_path, index_type, shards, raw=None, delete_last=False):
+    scalar_mode = 'full' if raw else 'fast'
+    table = _create_de_table(tmp_path, f"""'scalar-index.search-mode'='{scalar_mode}',
+        'vector-index.search-mode'='fast', 'ivf-flat.metric'='l2',
+        'deletion-vectors.enabled'='{str(delete_last).lower()}',
+        'vector-index.post-filter.candidates-factor'='1'""")
+    for ids in shards:
+        vectors = [[0, 1]] * (len(ids) - 1) + [[1, 0]]
+        if len(ids) == 3:
+            vectors = [[0.2, 0.8], [1, 0], [0.3, 0.7]]
+        _write(table, ids, vectors, [0] * len(ids))
+        table.new_global_index_build_builder().with_index_column('id').with_index_type(index_type).execute()
+    if raw:
+        _write(table, raw, [[0, 1], [1, 0], [0.5, 0.5]], [0] * len(raw))
+    (table.new_global_index_build_builder().with_index_column('embedding')
+     .with_index_type('ivf-flat').with_options({'dimension': '2', 'nlist': '1'}).execute())
+    sizes = [p.stat().st_size for p in tmp_path.rglob(f'{index_type}-global-index-*.index')]
+    assert len(sizes) == len(shards)
+    budget = max(sizes) + 1
+    if delete_last:
+        b = table.new_batch_write_builder()
+        b.new_commit().commit(b.new_update().delete_by_predicate(
+            {'field': 'id', 'method': 'in', 'literals': shards[-1]}))
+        budget = min(sizes) + 1
+        assert budget < max(sizes)
+    return table.copy({f'{index_type}-index.fallback-scan-max-size': f'{budget} b',
+                       'global-index.filter.refine-from-data': 'false'})
+
+
+@pytest.mark.parametrize('middle', [15, 21])
+def test_bitmap_budget_preserves_unindexed_scalar_rows(tmp_path, middle):
+    table = _partial_range_query(tmp_path, 'bitmap', [[9, middle, 30], [5, 25, 45]], raw=[12, 33, 55])
+    leaf = {'field': 'id', 'method': 'between', 'literals': [10, 20]}
+    for predicate in [leaf, {'method': 'or', 'children': [
+            leaf, {'field': 'id', 'method': 'equal', 'literals': [999]}]}]:
+        search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+        assert list(search.execute().row_ids()) == [6]
+
+
+@pytest.mark.parametrize('deleted', [True, False])
+def test_partial_or_only_budgets_live_ranges(tmp_path, deleted):
+    if deleted:
+        table = _partial_range_query(tmp_path, 'bitmap', [[9] * 8 + [15], [5, 25, 45, 46, 47, 48, 49, 50, 51]],
+                                     delete_last=True)
+    else:
+        table = _partial_range_query(tmp_path, 'btree', [[9, 15, 30], [5, 25, 45]])
+    predicate = {'method': 'or', 'children': [
+        {'field': 'id', 'method': 'between', 'literals': [10, 20]},
+        {'field': 'embedding', 'method': 'isNull'},
+    ]}
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+    assert list(search.execute().row_ids()) == ([8] if deleted else [1])
+
+
+def test_partial_or_does_not_fetch_confirmed_blob(tmp_path):
+    from test_blob_uri_reader import descriptor
+    from test_row_id_rewrite import append, blobs, ints, make_table
+
+    catalog = PaimonCatalog({'warehouse': str(tmp_path)})
+    catalog.create_database('d')
+    table = make_table(catalog, {'id': 'INT', 'embedding': dict(type='ARRAY', element='FLOAT'), 'payload': 'BLOB'},
+                       {'global-index.enabled': 'true', 'ivf-flat.metric': 'l2', 'scalar-index.search-mode': 'fast',
+                        'vector-index.search-mode': 'fast', 'vector-index.post-filter.candidates-factor': '1',
+                        'blob-descriptor-field': 'payload'})
+    append(table, id=ints(9, 8, 7), embedding=pa.array([[0, 1], [1, 0], [0.2, 0.8]], pa.list_(pa.float32())),
+           payload=blobs(*([descriptor(0, 4)] * 3)))
+    table.new_global_index_build_builder().with_index_column('id').with_index_type('bitmap').execute()
+    (table.new_global_index_build_builder().with_index_column('embedding')
+     .with_index_type('ivf-flat').with_options({'dimension': '2', 'nlist': '1'}).execute())
+    predicate = {'method': 'or', 'children': [
+        {'field': 'id', 'method': 'equal', 'literals': [9]}, {'field': 'payload', 'method': 'isNull'}]}
+    search = _single(table).with_query_vector([0, 1]).with_limit(1).with_filter(predicate)
+    assert list(search.execute().row_ids()) == [0]
+    batch = (table.new_batch_vector_search_builder().with_vector_column('embedding')
+             .with_query_vectors([[0, 1], [0, 1]]).with_limit(1).with_filter(predicate))
+    plan = batch.new_vector_search_scan().scan()
+    for results in [batch.execute(), _read_with_executor(table, batch, plan, True)]:
+        assert [list(result.row_ids()) for result in results] == [[0], [0]]
+
+
+def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
+    table = _create_de_table(tmp_path, "'ivf-flat.metric'='l2', 'scalar-index.search-mode'='fast', "
+                             "'vector-index.post-filter.candidates-factor'='1'")
+    _write(table, [10, 20, 30, 40], [[0, 1], [0.1, 0.9], [0.9, 0.1], [1, 0]], [0] * 4)
+    (table.new_global_index_build_builder().with_index_column('embedding').with_index_type('ivf-flat')
+     .with_options({'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.sharding': 'centroid',
+                    'ivf-flat.centroid.nlist': '2', 'ivf-flat.metric': 'l2'}).execute())
+    table.new_global_index_build_builder().with_index_column('id').with_index_type('bitmap').execute()
+    predicate = {'method': 'or', 'children': [
+        {'field': 'id', 'method': 'in', 'literals': [10, 30]},
+        {'field': 'embedding', 'method': 'isNull'},
+    ]}
+    # The unfiltered search returns rows 0 and 1, and the exact search
+    # returns rows 0 and 2. Row 0 must only consume one slot.
+    search = (_single(table).with_query_vector([0, 1]).with_limit(2)
+              .with_option('centroid.nprobe', '2').with_filter(predicate))
+    result = search.execute()
+    assert sorted(result.row_ids()) == [0, 2]
+    rows = pa.Table.from_batches(result.new_read_builder().with_projection(['id']).read())
+    assert rows.column('id').to_pylist() == [10, 30]

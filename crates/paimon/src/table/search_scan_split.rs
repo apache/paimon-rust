@@ -20,7 +20,9 @@
 use super::bucket_filter::split_partition_and_data_predicates;
 use super::centroid_index::Descriptor;
 use super::global_index_scanner::unindexed_ranges_for_global_index_entries;
-use super::global_index_types::normalize_queryable_global_index_type;
+use super::global_index_types::{
+    normalize_queryable_global_index_type, FULL_TEXT_GLOBAL_INDEX_TYPE,
+};
 use super::row_id_predicate::intersect_sorted_ranges;
 use super::vector_search_common::resolve_vector_search_options;
 use super::{find_field_id_by_name, merge_row_ranges, DataSplit, RowRange, Table};
@@ -113,8 +115,13 @@ pub(super) async fn global_search_splits(
         .filter(|entry| entry.kind == FileKind::Add)
         .map(|entry| &entry.index_file)
         .filter(|file| {
-            normalize_queryable_global_index_type(&file.index_type).is_some()
-                && file.global_index_meta.is_some()
+            file.global_index_meta.as_ref().is_some_and(|meta| {
+                normalize_queryable_global_index_type(&file.index_type).is_some()
+                    // A later reader may supply a term filter on another column. The
+                    // search column's own index is already attached as a ranking source.
+                    || (file.index_type.eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                        && meta.index_field_id != field_id)
+            })
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -126,14 +133,18 @@ pub(super) async fn global_search_splits(
             .or_default()
             .push(entry.index_file.clone());
     }
-    let intersecting_scalar = |ranges: &[RowRange]| {
+    let intersecting_scalar = |ranges: &[RowRange], include_full_text: bool| {
         scalar_files
             .iter()
             .filter(|file| {
                 let meta = file.global_index_meta.as_ref().unwrap();
-                ranges
-                    .iter()
-                    .any(|range| range.overlaps_inclusive(meta.row_range_start, meta.row_range_end))
+                (include_full_text
+                    || !file
+                        .index_type
+                        .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE))
+                    && ranges.iter().any(|range| {
+                        range.overlaps_inclusive(meta.row_range_start, meta.row_range_end)
+                    })
             })
             .cloned()
             .collect::<Vec<_>>()
@@ -144,7 +155,7 @@ pub(super) async fn global_search_splits(
             let row_range = RowRange::new(from, to);
             SearchScanSplit::Index {
                 column: column.into(),
-                scalar_index_files: intersecting_scalar(std::slice::from_ref(&row_range)),
+                scalar_index_files: intersecting_scalar(std::slice::from_ref(&row_range), true),
                 row_range,
                 index_files: files.clone(),
             }
@@ -202,7 +213,11 @@ pub(super) async fn global_search_splits(
                 );
                 scalar_ranges = intersect_sorted_ranges(&scalar_ranges, &indexed);
             }
-            if grouped.values().flatten().any(Descriptor::has_bitmaps) {
+            if grouped
+                .values()
+                .flatten()
+                .any(Descriptor::has_scalar_fields)
+            {
                 scalar_prefilter_ranges = super::source::exclude_row_ranges(
                     &merge_row_ranges(scalar_ranges.clone()),
                     &merge_row_ranges(raw_ranges.clone()),
@@ -215,7 +230,7 @@ pub(super) async fn global_search_splits(
     if !raw_ranges.is_empty() {
         let mut populated_type = None;
         for file in grouped.values().flatten() {
-            if full_text || !super::centroid_index::Descriptor::is_empty_router(file)? {
+            if full_text || !Descriptor::is_router(file) {
                 populated_type = Some(file.index_type.clone());
                 break;
             }
@@ -236,7 +251,7 @@ pub(super) async fn global_search_splits(
             }
         };
         result.push(SearchScanSplit::Raw {
-            scalar_index_files: intersecting_scalar(&raw_ranges),
+            scalar_index_files: intersecting_scalar(&raw_ranges, false),
             row_ranges: raw_ranges,
             index_type,
         });
@@ -256,11 +271,12 @@ fn invalid_source(message: impl Into<String>) -> crate::Error {
 /// and vector readers use the persisted global metadata instead.
 pub(super) fn global_entries_from_splits(
     splits: &[SearchScanSplit],
+    full_text_ranking: bool,
 ) -> crate::Result<Vec<IndexManifestEntry>> {
     let mut entries = Vec::new();
     let mut scalar_files = Vec::<IndexFileMeta>::new();
     for split in splits {
-        let scalar = match split {
+        let (scalar, ranking) = match split {
             SearchScanSplit::Index {
                 row_range,
                 index_files,
@@ -292,7 +308,7 @@ pub(super) fn global_entries_from_splits(
                         index_file: file.clone(),
                     });
                 }
-                scalar_index_files
+                (scalar_index_files, Some((row_range, index_files)))
             }
             SearchScanSplit::Raw {
                 row_ranges,
@@ -305,7 +321,7 @@ pub(super) fn global_entries_from_splits(
                 {
                     return Err(invalid_source("Invalid global search raw row range"));
                 }
-                scalar_index_files
+                (scalar_index_files, None)
             }
             SearchScanSplit::PrimaryKey { .. } => {
                 return Err(invalid_source(
@@ -314,7 +330,12 @@ pub(super) fn global_entries_from_splits(
             }
         };
         for file in scalar {
-            if normalize_queryable_global_index_type(&file.index_type).is_none() {
+            let scalar_index = normalize_queryable_global_index_type(&file.index_type).is_some();
+            let text_index = ranking.is_some_and(|(_, files)| !files.is_empty())
+                && file
+                    .index_type
+                    .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE);
+            if !scalar_index && !text_index {
                 return Err(invalid_source(format!(
                     "Scalar search source '{}' has unsupported index type '{}'",
                     file.file_name, file.index_type
@@ -328,6 +349,29 @@ pub(super) fn global_entries_from_splits(
             })?;
             if meta.row_range_start < 0 || meta.row_range_end < meta.row_range_start {
                 return Err(invalid_source("Invalid scalar search index range"));
+            }
+            // Full-text prefilter files can restrict an indexed search split. Only
+            // its explicit ranking sources and raw splits may contribute scored rows.
+            if text_index
+                && ranking.is_some_and(|(range, files)| {
+                    !range.overlaps_inclusive(meta.row_range_start, meta.row_range_end)
+                        || files.iter().any(|ranked| {
+                            (if full_text_ranking {
+                                ranked.index_type != FULL_TEXT_GLOBAL_INDEX_TYPE
+                            } else {
+                                !is_vindex_index_type(&ranked.index_type)
+                            }) || ranked
+                                .global_index_meta
+                                .as_ref()
+                                .is_some_and(|ranked_meta| {
+                                    ranked_meta.index_field_id == meta.index_field_id
+                                })
+                        })
+                })
+            {
+                return Err(invalid_source(
+                    "Full-text prefilter must overlap a search index on another field",
+                ));
             }
             if !scalar_files.contains(file) {
                 scalar_files.push(file.clone());
@@ -457,25 +501,29 @@ mod tests {
             .build()
     }
 
+    fn index_file(index_type: &str, field_id: i32, from: i64, to: i64) -> IndexFileMeta {
+        IndexFileMeta {
+            index_type: index_type.into(),
+            file_name: format!("index-{field_id}-{from}-{to}"),
+            file_size: 1,
+            row_count: to - from + 1,
+            deletion_vectors_ranges: None,
+            external_path: None,
+            global_index_meta: Some(GlobalIndexMeta {
+                row_range_start: from,
+                row_range_end: to,
+                index_field_id: field_id,
+                extra_field_ids: None,
+                index_meta: None,
+                source_meta: None,
+            }),
+        }
+    }
+
     fn raw_source_with_scalar(index_type: &str) -> SearchScanSplit {
         SearchScanSplit::Raw {
             row_ranges: vec![RowRange::new(1, 1)],
-            scalar_index_files: vec![IndexFileMeta {
-                index_type: index_type.into(),
-                file_name: "scalar-index".into(),
-                file_size: 1,
-                row_count: 3,
-                deletion_vectors_ranges: None,
-                external_path: None,
-                global_index_meta: Some(GlobalIndexMeta {
-                    row_range_start: 0,
-                    row_range_end: 2,
-                    index_field_id: 1,
-                    extra_field_ids: None,
-                    index_meta: None,
-                    source_meta: None,
-                }),
-            }],
+            scalar_index_files: vec![index_file(index_type, 1, 0, 2)],
             index_type: None,
         }
     }
@@ -495,6 +543,39 @@ mod tests {
             assert!(serde_json::from_value::<VectorScanPlan>(wire.clone()).is_err());
             assert!(crate::table::FullTextScanPlan::new(Some(snapshot()), vec![source]).is_err());
             assert!(serde_json::from_value::<crate::table::FullTextScanPlan>(wire).is_err());
+        }
+    }
+
+    #[test]
+    fn term_prefilter_requires_an_overlapping_ranking_source_on_another_field() {
+        use crate::table::FullTextScanPlan;
+
+        let ranked = index_file("full-text", 1, 1, 1);
+        let other_field = index_file("full-text", 2, 0, 2);
+        let same_field = index_file("full-text", 1, 0, 2);
+        let disjoint = index_file("full-text", 2, 2, 3);
+        let split = |index_files, prefilter| SearchScanSplit::Index {
+            column: "content".into(),
+            row_range: RowRange::new(1, 1),
+            index_files,
+            scalar_index_files: vec![prefilter],
+        };
+        let valid = split(vec![ranked.clone()], other_field.clone());
+        assert!(VectorScanPlan::new(Some(snapshot()), vec![valid.clone()]).is_err());
+        let vector = split(vec![index_file("ivf-flat", 1, 1, 1)], other_field.clone());
+        assert!(VectorScanPlan::new(Some(snapshot()), vec![vector.clone()]).is_ok());
+        assert!(FullTextScanPlan::new(Some(snapshot()), vec![vector]).is_err());
+        let plan = FullTextScanPlan::new(Some(snapshot()), vec![valid]).unwrap();
+        assert!(
+            serde_json::from_value::<FullTextScanPlan>(serde_json::to_value(plan).unwrap()).is_ok()
+        );
+
+        for invalid in [
+            split(vec![ranked.clone()], same_field),
+            split(vec![ranked], disjoint),
+            split(vec![], other_field),
+        ] {
+            assert!(FullTextScanPlan::new(Some(snapshot()), vec![invalid]).is_err());
         }
     }
 

@@ -568,10 +568,18 @@ struct ColumnUpdateSelection {
 pub struct DataSplit {
     snapshot_id: i64,
     partition: Arc<BinaryRow>,
+    /// Optional named values captured by bindings for transport to workers.
+    /// The reader and the Java wire format only use the binary partition.
+    #[cfg(feature = "internal-api")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) partition_spec: Option<Arc<[(String, String)]>>,
     bucket: i32,
     bucket_path: Arc<str>,
     total_buckets: Option<i32>,
     data_files: Arc<[DataFileMeta]>,
+    /// A directory to list when reading an object table split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_location: Option<Arc<str>>,
     /// Deletion file for each data file, same order as `data_files`.
     /// `None` at index `i` means no deletion file for `data_files[i]` (matches Java getDeletionFiles() / List<DeletionFile> with null elements).
     data_deletion_files: Option<Arc<[Option<DeletionFile>]>>,
@@ -606,6 +614,22 @@ pub struct DataSplit {
 }
 
 impl DataSplit {
+    pub(super) fn for_object_location(location: &str) -> crate::Result<Self> {
+        let mut split = Self::builder()
+            .with_partition(BinaryRow::new(0))
+            .with_bucket(0)
+            .with_bucket_path(String::new())
+            .with_data_files(Vec::new())
+            .with_raw_convertible(false)
+            .build()?;
+        split.object_location = Some(location.into());
+        Ok(split)
+    }
+
+    pub(super) fn object_location(&self) -> Option<&str> {
+        self.object_location.as_deref()
+    }
+
     /// Whether files contain change events rather than a materialized snapshot.
     pub fn is_streaming(&self) -> bool {
         self.is_streaming
@@ -679,6 +703,14 @@ impl DataSplit {
 
     pub fn data_files(&self) -> &[DataFileMeta] {
         &self.data_files
+    }
+
+    /// Physical bytes of the data files, even when the split selects only some rows.
+    /// Unknown (negative) sizes contribute zero, as in [`Plan::planned_data_file_bytes`].
+    pub fn total_size(&self) -> u64 {
+        self.data_files.iter().fold(0_u64, |total, file| {
+            total.saturating_add(u64::try_from(file.file_size).unwrap_or(0))
+        })
     }
 
     /// Deletion files for each data file (same order as `data_files`); `None` = no deletion file for that data file.
@@ -905,7 +937,7 @@ impl DataSplit {
     /// False for splits planned without a manifest (`type=format-table`), where
     /// the only honest answer about row counts is "unknown".
     pub fn row_counts_known(&self) -> bool {
-        self.data_files.iter().all(DataFileMeta::row_count_known)
+        self.object_location.is_none() && self.data_files.iter().all(DataFileMeta::row_count_known)
     }
 
     /// Returns the merged row count if it can be computed.
@@ -937,6 +969,9 @@ impl DataSplit {
     }
 
     fn merged_row_count_impl(&self, for_limit: bool) -> Option<i64> {
+        if self.object_location.is_some() {
+            return None;
+        }
         if self
             .query_auth_grant
             .as_ref()
@@ -953,6 +988,15 @@ impl DataSplit {
             return None;
         }
         if let Some(ranges) = &self.row_ranges {
+            // As in Java IndexedSplit, a DV's cardinality cannot tell us
+            // which deleted rows overlap the selected ranges.
+            if self
+                .data_deletion_files
+                .as_ref()
+                .is_some_and(|files| files.iter().any(Option::is_some))
+            {
+                return None;
+            }
             return Some(ranges.iter().map(RowRange::count).sum());
         }
         if !self.row_counts_known() {
@@ -1042,6 +1086,11 @@ impl DataSplit {
     /// A bare DataSplit frame has no authorization marker and must refuse.
     /// SplitSerializer can instead transport the Java QueryAuthSplit wrapper.
     fn ensure_serializable_without_grant(&self) -> crate::Result<()> {
+        if self.object_location.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Object table splits require native serialization".into(),
+            });
+        }
         if self.query_auth_required {
             return Err(crate::table::query_auth::unsupported(
                 "a split of such a table cannot be serialized to the cross-language \
@@ -1844,10 +1893,13 @@ impl DataSplitBuilder {
             query_auth_response: None,
             snapshot_id: self.snapshot_id,
             partition: Arc::new(partition),
+            #[cfg(feature = "internal-api")]
+            partition_spec: None,
             bucket: self.bucket,
             bucket_path: bucket_path.into(),
             total_buckets: Some(self.total_buckets),
             data_files: data_files.into(),
+            object_location: None,
             data_deletion_files: self.data_deletion_files.map(Into::into),
             row_ranges: self.row_ranges.map(Into::into),
             column_update_selection: None,
@@ -1871,7 +1923,7 @@ impl Default for DataSplitBuilder {
 /// Reference: [org.apache.paimon.table.source.PlanImpl](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/PlanImpl.java)
 #[derive(Debug, Clone)]
 pub struct Plan {
-    splits: Vec<DataSplit>,
+    pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
 }
@@ -1930,15 +1982,15 @@ impl Plan {
     }
 
     fn refresh_final_stats(&mut self) {
-        let (files, bytes) = self.splits.iter().flat_map(DataSplit::data_files).fold(
-            (0, 0_u64),
-            |(files, bytes), file| {
+        let (files, bytes) = self
+            .splits
+            .iter()
+            .fold((0, 0_u64), |(files, bytes), split| {
                 (
-                    files + 1,
-                    bytes.saturating_add(u64::try_from(file.file_size).unwrap_or(0)),
+                    files + split.data_files().len(),
+                    bytes.saturating_add(split.total_size()),
                 )
-            },
-        );
+            });
         self.scan_stats.final_splits = self.splits.len();
         self.scan_stats.splits_after_limit = self.splits.len();
         self.scan_stats.final_files = files;
@@ -2085,6 +2137,7 @@ mod tests {
 
         let plan = Plan::new(vec![split(vec![first, second, overflow, unknown], true)]);
 
+        assert_eq!(plan.splits()[0].total_size(), u64::MAX);
         assert_eq!(plan.planned_data_file_bytes(), u64::MAX);
         assert_eq!(plan.stats().final_files, 4);
         assert_eq!(plan.stats().planned_data_file_bytes, u64::MAX);
@@ -3085,8 +3138,21 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(split.row_count(), 7);
-        assert_eq!(split.merged_row_count(), Some(7));
+        // The second file has a DV. Its overlap with the selected ranges is unknown.
+        assert_eq!(split.merged_row_count(), None);
+        assert_eq!(split.row_count_for_limit(), None);
         assert_eq!(split.serialize_split_v1().unwrap(), expected);
+    }
+
+    #[test]
+    fn indexed_split_with_only_empty_deletion_slots_has_exact_count() {
+        let split = v1_data_split_builder()
+            .with_data_deletion_files(vec![None, None])
+            .with_row_ranges(vec![RowRange::new(1, 4), RowRange::new(11, 13)])
+            .build()
+            .unwrap();
+        assert_eq!(split.merged_row_count(), Some(7));
+        assert_eq!(split.row_count_for_limit(), Some(7));
     }
 
     #[test]

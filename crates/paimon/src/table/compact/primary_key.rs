@@ -283,7 +283,7 @@ fn new_merge_function(
     }
     let aggregate_functions = match config.merge_engine {
         MergeEngine::PartialUpdate => crate::spec::PartialUpdateConfig::new(&config.table_options)
-            .validated_aggregate_functions(&config.table_fields, &config.primary_keys)?
+            .validated_aggregate_functions(&config.table_fields, &config.table_primary_keys)?
             .into_values()
             .collect::<Vec<_>>(),
         MergeEngine::Aggregation => {
@@ -403,6 +403,7 @@ fn new_reader_with_projection(
             read_type,
             predicates: vec![],
             primary_keys: schema.trimmed_primary_keys(),
+            partition_fields: schema.partition_fields(),
             table_primary_keys: schema.primary_keys().to_vec(),
             delete_not_null_fields,
             merge_engine,

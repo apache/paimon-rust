@@ -26,6 +26,7 @@ use super::global_index_types::normalize_queryable_global_index_type;
 use super::key_normalization::canonical_partition_key;
 use super::source::exclude_row_ranges;
 use super::{DataSplit, RowRange, Table};
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
     BinaryRow, DataEvolutionIndexSourceMeta, DataField, DataFileMeta, FileKind,
     GlobalIndexColumnUpdateAction, IndexManifest, IndexManifestEntry, ManifestEntry, Snapshot,
@@ -41,7 +42,7 @@ pub(super) async fn stale_centroid_groups(
     entries: &[IndexManifestEntry],
     field: &DataField,
 ) -> crate::Result<Vec<IndexManifestEntry>> {
-    // A vector-only range build counts Bitmap groups as indexed coverage.
+    // A vector-only range build counts scalar groups as indexed coverage.
     // Refresh requires the same set of indexed fields as the existing group.
     let groups = centroid_index::group(entries)?;
     let partitioned = !table.schema().partition_keys().is_empty();
@@ -80,9 +81,9 @@ pub(super) async fn stale_centroid_groups(
     Ok(stale)
 }
 
-/// Find R-tree files whose indexed column was updated after their build snapshot.
+/// Find single-column files whose indexed column was updated after their build snapshot.
 /// Files without a Data Evolution source snapshot need an explicit drop and rebuild.
-pub(super) async fn stale_rtree_files(
+pub(super) async fn stale_single_column_index_files(
     table: &Table,
     data: &[ManifestEntry],
     entries: &[&IndexManifestEntry],
@@ -221,7 +222,7 @@ fn centroid_source_ranges(group: &Generation<'_>) -> crate::Result<Vec<(RowRange
     let mut sources = Vec::with_capacity(group.batches.len());
     for (range, batch) in &group.batches {
         let range = range.row_range(meta)?;
-        let sources_in_batch = batch.shards.values().chain(batch.bitmaps.values());
+        let sources_in_batch = batch.shards.values().chain(batch.scalars.values());
         let mut earliest = i64::MAX;
         for entry in sources_in_batch {
             let source =
@@ -270,7 +271,19 @@ pub(super) async fn indexed_columns_unchanged(
         return Ok(true);
     };
     let path = table.snapshot_manager().manifest_path(manifest);
-    let entries = IndexManifest::read(table.file_io(), &path).await?;
+    let entries = IndexManifest::read_filtered(
+        table.file_io(),
+        &path,
+        true,
+        DvReadMode::Skip,
+        |candidate| {
+            Ok(
+                normalize_queryable_global_index_type(candidate.index_type).is_some()
+                    && candidate.index_field_id.is_some(),
+            )
+        },
+    )
+    .await?;
     let fields = table.schema().fields();
     let partition_fields = table.schema().partition_fields();
     let mut indexes = Vec::new();
@@ -707,7 +720,7 @@ mod tests {
         )];
 
         assert_eq!(
-            stale_rtree_files(
+            stale_single_column_index_files(
                 &table,
                 &filtered,
                 &[&indexes[0], &indexes[1]],

@@ -117,6 +117,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableRead>()?;
     m.add_class::<read::PyRecordBatchReader>()?;
     m.add_class::<read::PySplit>()?;
+    m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
@@ -141,6 +142,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyBatchTableCommit>()?;
     m.add_class::<write::PyStreamTableCommit>()?;
     m.add_class::<write::PyCommitMessage>()?;
+    m.add_class::<write::PyTwoPhaseCommitMessage>()?;
     m.add_class::<commit_callback::PyCommitCallbackContext>()?;
     m.add_class::<commit_callback::PyManifestEntry>()?;
     m.add_class::<commit_callback::PyDataFileMeta>()?;

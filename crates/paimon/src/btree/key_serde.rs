@@ -21,6 +21,7 @@
 
 use crate::btree::var_len::{encode_var_int, try_decode_var_int_from_slice};
 use crate::spec::{DataType, Datum, VariantType};
+use arrow_buffer::i256;
 use std::cmp::Ordering;
 
 /// Timestamp precision <= 3 is compact (millis only).
@@ -33,35 +34,36 @@ const DECIMAL_COMPACT_PRECISION: u32 = 18;
 /// data predicate can compare the original value without losing precision.
 pub(crate) fn normalize_key_literal(literal: &mut Datum, data_type: &DataType) -> bool {
     match (literal, data_type) {
-        (
-            Datum::Decimal {
-                unscaled,
-                precision,
-                scale,
-            },
-            DataType::Decimal(ty),
-        ) => {
-            if *unscaled != 0 && *scale != ty.scale() {
-                let Some(factor) = 10i128.checked_pow(scale.abs_diff(ty.scale())) else {
+        (value, DataType::Decimal(ty)) => {
+            let Some((mut unscaled, scale)) = value.decimal_parts() else {
+                return false;
+            };
+            if unscaled != i256::ZERO && scale != ty.scale() {
+                let Some(factor) = i256::from(10).checked_pow(scale.abs_diff(ty.scale())) else {
                     return false;
                 };
-                if *scale < ty.scale() {
-                    let Some(value) = unscaled.checked_mul(factor) else {
+                if scale < ty.scale() {
+                    let Some(scaled) = unscaled.checked_mul(factor) else {
                         return false;
                     };
-                    *unscaled = value;
+                    unscaled = scaled;
                 } else {
-                    if *unscaled % factor != 0 {
+                    if unscaled % factor != i256::ZERO {
                         return false;
                     }
-                    *unscaled /= factor;
+                    unscaled /= factor;
                 }
             }
-            if ty.precision() <= DECIMAL_COMPACT_PRECISION && i64::try_from(*unscaled).is_err() {
+            if !arrow_data::decimal::is_validate_decimal256_precision(
+                unscaled,
+                ty.precision() as u8,
+            ) {
                 return false;
             }
-            *precision = ty.precision();
-            *scale = ty.scale();
+            let Some(normalized) = Datum::decimal(unscaled, ty) else {
+                return false;
+            };
+            *value = normalized;
             true
         }
         (Datum::Timestamp { nanos, .. }, DataType::Timestamp(ty)) => {
@@ -214,9 +216,10 @@ pub fn make_key_comparator(data_type: &DataType) -> KeyComparator {
             Box::new(|a: &[u8], b: &[u8]| compare_non_compact_timestamps(a, b))
         }
         DataType::Decimal(d) if d.precision() > DECIMAL_COMPACT_PRECISION => {
-            // Non-compact Decimal keys use Java BigInteger.toByteArray() bytes.
-            Box::new(|a: &[u8], b: &[u8]| {
-                Ok(decode_java_big_integer_i128(a)?.cmp(&decode_java_big_integer_i128(b)?))
+            // Both widths use Java BigInteger.toByteArray() bytes.
+            let width = if d.is_wide() { 32 } else { 16 };
+            Box::new(move |a, b| {
+                Ok(decode_java_big_integer(a, width)?.cmp(&decode_java_big_integer(b, width)?))
             })
         }
         // Compact Timestamp/LocalZonedTimestamp (precision <= 3): millis as i64 LE
@@ -287,6 +290,9 @@ pub fn serialize_datum(datum: &Datum, data_type: &DataType) -> Vec<u8> {
                 encode_java_big_integer_i128(*unscaled)
             }
         }
+        Datum::Decimal256 { unscaled, .. } => {
+            crate::common::decimal::minimal_bytes(&unscaled.to_be_bytes()).to_vec()
+        }
         Datum::Bytes(v) => v.clone(),
         Datum::Variant { value, metadata } => {
             VariantType::validate_payload(value, metadata)
@@ -301,49 +307,17 @@ pub fn serialize_datum(datum: &Datum, data_type: &DataType) -> Vec<u8> {
 }
 
 fn encode_java_big_integer_i128(value: i128) -> Vec<u8> {
-    let bytes = value.to_be_bytes();
-    let mut start = 0;
-    while start < bytes.len() - 1 {
-        let current = bytes[start];
-        let next = bytes[start + 1];
-        if (current == 0x00 && next & 0x80 == 0) || (current == 0xff && next & 0x80 != 0) {
-            start += 1;
-        } else {
-            break;
-        }
-    }
-    bytes[start..].to_vec()
+    crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
 }
 
-/// Read the Java `BigInteger.toByteArray()` bytes of a non-compact DECIMAL key.
-///
-/// Anything outside 1..=16 bytes cannot be one: [`encode_java_big_integer_i128`] never
-/// emits an empty slice, and more than 16 bytes does not fit the `i128` unscaled value.
-/// Such a key belongs to the type the column had when the index was built.
-///
-/// The bound is all this arm can check, and 1..=16 covers every fixed-width key this
-/// module writes, so a stale `INT` or `BIGINT` key is accepted here and read as a
-/// big-endian magnitude -- `numeric` to `DECIMAL(p > 18)` is an implicit cast, so that
-/// is reachable. It gives a wrong ordering rather than a panic, which puts it in the
-/// same undetectable class as `INT` to `FLOAT`: telling a foreign key from a real one
-/// needs the type the index was built with, and no index file records it.
-fn decode_java_big_integer_i128(bytes: &[u8]) -> crate::Result<i128> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        return Err(crate::Error::DataInvalid {
-            message: format!(
-                "Global index key of {} byte(s) cannot be a non-compact DECIMAL key of 1 to 16; \
-                 the index was built before the column's type changed and cannot be used",
-                bytes.len()
-            ),
+fn decode_java_big_integer(bytes: &[u8], width: usize) -> crate::Result<i256> {
+    // The index may have been written with a different column type.
+    crate::common::decimal::decode_decimal256(bytes)
+        .filter(|_| bytes.len() <= width)
+        .ok_or_else(|| crate::Error::DataInvalid {
+            message: format!("Invalid non-compact DECIMAL key length: {}", bytes.len()),
             source: None,
-        });
-    }
-    let negative = bytes[0] & 0x80 != 0;
-    let mut value = if negative { -1 } else { 0 };
-    for &byte in bytes {
-        value = (value << 8) | i128::from(byte);
-    }
-    Ok(value)
+        })
 }
 
 #[cfg(test)]

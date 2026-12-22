@@ -16,13 +16,12 @@
 // under the License.
 
 use super::{
-    execute_vector_file_probes, execute_vector_file_work, matching_row_ids_for_filter, post_filter,
-    sorted_row_ids_to_row_ranges, IndexSearchTiming, RangeReadLimiter, RawVectorMetric,
-    VectorIndexWork, VectorMetricCheck, VectorSearchEvaluation,
+    execute_vector_file_probes, execute_vector_file_work, post_filter, IndexSearchTiming,
+    RangeReadLimiter, RawVectorMetric, VectorIndexWork, VectorMetricCheck, VectorSearchEvaluation,
 };
 use crate::spec::{IndexManifestEntry, VectorIndexOptions};
-use crate::table::centroid_bitmap::{relative_rows, rows_for_centroid, BitmapPredicate};
 use crate::table::centroid_index::{self, Descriptor, Generation, Role, Router};
+use crate::table::centroid_scalar::{relative_rows, rows_for_centroid, ScalarPredicate};
 use crate::table::RowRange;
 use crate::vector_search::{ScoredRowIds, VectorSearch};
 use crate::vindex::reader::VindexVectorGlobalIndexReader;
@@ -135,12 +134,12 @@ pub(super) fn search_file<S: SeekRead + 'static>(
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct BitmapWork {
-    pub(super) predicate: BitmapPredicate,
+pub(super) struct ScalarWork {
+    pub(super) predicate: ScalarPredicate,
     pub(super) deleted: Vec<RowRange>,
 }
 
-impl BitmapWork {
+impl ScalarWork {
     fn shard_rows(
         &self,
         rows: &RoaringTreemap,
@@ -175,10 +174,17 @@ pub(super) async fn execute_work(
     range_read_limiter: RangeReadLimiter,
     batch_parallelism: usize,
 ) -> Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
-    let allow_buffered_read =
-        work.queries.len() > 1 || work.filter.is_some() || work.bitmap.is_some();
+    // A proven OR arm carries its filter entirely in the included row IDs,
+    // including after the task has been serialized and restored.
+    let allow_buffered_read = work.queries.len() > 1
+        || work.filter.is_some()
+        || work.centroid_filter.is_some()
+        || work
+            .queries
+            .iter()
+            .any(|query| query.effective_include_row_ids().is_some());
     if work.centroid_files.is_empty() {
-        if Descriptor::is_wrapped(&work.entry.index_file) || work.bitmap.is_some() {
+        if Descriptor::is_wrapped(&work.entry.index_file) || work.centroid_filter.is_some() {
             return Err(centroid_index::invalid(
                 "Expected a complete centroid generation",
             ));
@@ -213,15 +219,19 @@ pub(super) async fn execute_work(
         ));
     }
     let meta = group.router.index_file.global_index_meta.as_ref().unwrap();
-    if work.bitmap.as_ref().is_some_and(|bitmap| {
-        bitmap.deleted.iter().any(|range| {
-            range.from() < meta.row_range_start
-                || range.to() > meta.row_range_end
-                || range.from() > range.to()
+    if work
+        .centroid_filter
+        .as_ref()
+        .is_some_and(|centroid_filter| {
+            centroid_filter.deleted.iter().any(|range| {
+                range.from() < meta.row_range_start
+                    || range.to() > meta.row_range_end
+                    || range.from() > range.to()
+            })
         })
-    }) {
+    {
         return Err(centroid_index::invalid(
-            "Invalid deletion range for centroid Bitmap task",
+            "Invalid deletion range for centroid scalar task",
         ));
     }
     let Role::Router(nlist) = group.descriptor.role else {
@@ -233,10 +243,7 @@ pub(super) async fn execute_work(
             IndexSearchTiming::default(),
         ));
     }
-    let configuration = work
-        .resolved
-        .as_ref()
-        .ok_or_else(|| centroid_index::invalid("Missing configuration for centroid search"))?;
+    let configuration = &work.resolved;
     let explicit_width = configuration
         .options
         .get("centroid.nprobe")
@@ -287,7 +294,7 @@ pub(super) async fn execute_work(
         && nlist == ROUTER_LISTS
         && router.metric == MetricType::L2
         && work.filter.is_none()
-        && work.bitmap.is_none()
+        && work.centroid_filter.is_none()
         && matches!(
             work.entry.index_file.index_type.as_str(),
             "ivf-flat" | "ivf-pq"
@@ -310,7 +317,7 @@ pub(super) async fn execute_work(
         batch_parallelism,
         allow_buffered_read,
         joint_enabled,
-        bitmap: work.bitmap.as_ref(),
+        centroid_filter: work.centroid_filter.as_ref(),
     };
     let Some(predicate) = work.filter else {
         let mut timing = IndexSearchTiming::default();
@@ -340,26 +347,43 @@ pub(super) async fn execute_work(
         .chunks(batch_size)
         .zip(targets.chunks(batch_size))
     {
-        let candidates = search.execute_batch(queries, &mut timing).await?;
+        let mut candidates = search.execute_batch(queries, &mut timing).await?;
+        let from = meta.row_range_start as u64;
+        if let Some(extra) =
+            post_filter::additional_queries(queries, targets, work.proven.as_ref(), |i, ids| {
+                let hits = &candidates[i].row_ids;
+                hits.len() as u64 >= ids.len() && {
+                    let found: RoaringTreemap = hits.iter().copied().collect();
+                    ids.iter().all(|id| found.contains(from + id))
+                }
+            })
+        {
+            let additional = search.execute_batch(&extra, &mut timing).await?;
+            for (hits, more) in candidates.iter_mut().zip(additional) {
+                *hits = hits.or(&more);
+            }
+        }
         let candidate_ids: RoaringTreemap = candidates
             .iter()
             .flat_map(|hits| hits.row_ids.iter().copied())
             .collect();
-        let matching = if candidate_ids.is_empty() {
-            candidate_ids
-        } else {
-            let ranges = sorted_row_ids_to_row_ranges(candidate_ids.iter())?;
-            matching_row_ids_for_filter(table, &predicate, Some(ranges)).await?
-        };
+        let matching = post_filter::matching_candidates(
+            table,
+            &predicate,
+            from,
+            work.proven.as_deref(),
+            candidate_ids,
+        )
+        .await?;
         results.extend(candidates.into_iter().zip(targets).map(|(hits, &target)| {
             let (ids, scores) = hits
                 .row_ids
                 .into_iter()
                 .zip(hits.scores)
                 .filter(|(id, _)| matching.contains(*id))
-                .take(target)
                 .unzip();
-            ScoredRowIds::new(ids, scores)
+            // A hit returned by both searches occupies only one Top-K slot.
+            ScoredRowIds::new(ids, scores).top_k(target)
         }));
     }
     Ok((results, timing))
@@ -376,7 +400,7 @@ struct RoutedSearch<'a> {
     batch_parallelism: usize,
     allow_buffered_read: bool,
     joint_enabled: bool,
-    bitmap: Option<&'a BitmapWork>,
+    centroid_filter: Option<&'a ScalarWork>,
 }
 
 impl RoutedSearch<'_> {
@@ -443,8 +467,8 @@ impl RoutedSearch<'_> {
                     .push((range, batch, shard));
             }
         }
-        let mut bitmap_matches = HashMap::new();
-        let mut shard_bitmap_matches = HashMap::new();
+        let mut scalar_matches = HashMap::new();
+        let mut shard_scalar_matches = HashMap::new();
         let include_ordinals = include_filter_ordinals(queries);
         let mut localized_includes = HashMap::new();
         loop {
@@ -497,24 +521,24 @@ impl RoutedSearch<'_> {
                     }) {
                         continue;
                     }
-                    if let Some(bitmap) = self.bitmap {
+                    if let Some(centroid_filter) = self.centroid_filter {
                         let table = self.evaluation.table.ok_or_else(|| {
-                            centroid_index::invalid("Centroid Bitmap search requires table context")
+                            centroid_index::invalid("Centroid scalar search requires table context")
                         })?;
-                        let rows = match bitmap_matches.entry(range) {
+                        let rows = match scalar_matches.entry(range) {
                             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                             std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                                bitmap
+                                centroid_filter
                                     .predicate
                                     .matching(table, batch, range.size as u64)
                                     .await?,
                             ),
                         };
                         let shard_range = range.row_range(meta)?;
-                        let filter = shard_bitmap_matches
+                        let filter = shard_scalar_matches
                             .entry((range, centroid))
                             .or_insert_with(|| {
-                                Arc::new(bitmap.shard_rows(rows, &shard_range, centroid))
+                                Arc::new(centroid_filter.shard_rows(rows, &shard_range, centroid))
                             });
                         if filter.is_empty() {
                             continue;
@@ -535,11 +559,12 @@ impl RoutedSearch<'_> {
                         }
                     }
                     let shard = VectorIndexWork {
+                        proven: None,
                         entry: entry.clone(),
                         centroid_files: vec![],
-                        bitmap: None,
+                        centroid_filter: None,
                         queries: shard_queries,
-                        resolved: Some(self.configuration.clone()),
+                        resolved: self.configuration.clone(),
                         filter: None,
                         top_ks: vec![],
                     };

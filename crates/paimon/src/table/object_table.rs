@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::Arc;
+
 use crate::catalog::Identifier;
-use crate::io::FileIO;
+use crate::io::{FileIO, FileIOProvider};
 use crate::spec::{
     BigIntType, CoreOptions, DataField, DataType, Schema, TableSchema, TableType, VarCharType,
     PATH_OPTION,
@@ -68,7 +70,20 @@ pub struct ObjectTable {
     file_io: FileIO,
     identifier: Identifier,
     location: String,
-    comment: Option<String>,
+    schema: Arc<TableSchema>,
+}
+
+/// Keep generic file-store managers away from the object directory.
+#[derive(Debug)]
+struct ObjectTableMetadata;
+
+#[async_trait::async_trait]
+impl FileIOProvider for ObjectTableMetadata {
+    async fn create(&self, _path: &str) -> Result<(opendal::Operator, String)> {
+        Err(Error::Unsupported {
+            message: "Object tables do not have file-store metadata".into(),
+        })
+    }
 }
 
 impl ObjectTable {
@@ -98,12 +113,22 @@ impl ObjectTable {
         Self::try_new_with_default_location(file_io, identifier, schema, None)
     }
 
+    pub(super) fn validate_identifier(identifier: &Identifier) -> Result<()> {
+        if identifier.parsed_object_name()?.branch().is_some() {
+            return Err(Error::Unsupported {
+                message: "Object tables do not support branch reads".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_new_with_default_location(
         file_io: FileIO,
         identifier: Identifier,
         schema: &TableSchema,
         default_location: Option<&str>,
     ) -> Result<Self> {
+        Self::validate_identifier(&identifier)?;
         let options = CoreOptions::new(schema.options());
         if options.table_type()? != TableType::ObjectTable {
             return Err(Error::Unsupported {
@@ -114,9 +139,8 @@ impl ObjectTable {
             });
         }
         options.ensure_engine_can_serve(&identifier.full_name())?;
-        let location = options
-            .path()
-            .filter(|path| !path.trim().is_empty())
+        let configured_path = options.path().filter(|path| !path.trim().is_empty());
+        let location = configured_path
             .or_else(|| default_location.filter(|path| !path.trim().is_empty()))
             .ok_or_else(|| Error::ConfigInvalid {
                 message: format!(
@@ -125,11 +149,17 @@ impl ObjectTable {
                 ),
             })?
             .to_string();
+        let schema = if configured_path.is_some() {
+            schema.clone()
+        } else {
+            // A captured legacy schema needs the effective path on the worker.
+            schema.copy_with_options([(PATH_OPTION.to_string(), location.clone())].into())
+        };
         Ok(Self {
             file_io,
             identifier,
             location,
-            comment: schema.comment().map(str::to_string),
+            schema: Arc::new(schema),
         })
     }
 
@@ -141,12 +171,23 @@ impl ObjectTable {
         &self.file_io
     }
 
+    pub(super) fn metadata_file_io(&self) -> FileIO {
+        self.file_io
+            .clone()
+            .with_internal_provider(Arc::new(ObjectTableMetadata), false)
+    }
+
     pub fn location(&self) -> &str {
         &self.location
     }
 
     pub fn comment(&self) -> Option<&str> {
-        self.comment.as_deref()
+        self.schema.comment()
+    }
+
+    /// Catalog metadata retained for clients that transport a resolved table to workers.
+    pub fn schema(&self) -> &TableSchema {
+        &self.schema
     }
 
     /// Fixed schema matching Java Paimon's `ObjectTable.SCHEMA`.
@@ -224,24 +265,35 @@ impl ObjectTable {
             .list_status_recursive_stream(&self.location, limit)
             .await?;
         let location = self.location.clone();
-        let location_path = normalized_path(&location);
+        // FileIO returns the original location followed by literal object keys.
+        // Parsing a key as a URL would escape spaces and truncate it at ? or #.
+        #[cfg(windows)]
+        let location = location.replace('\\', "/");
+        let prefix = format!("{}/", listing_path(&location).trim_end_matches('/'));
         Ok(statuses
             .map(move |status| {
-                status
-                    .and_then(|status| object_entry_from_status(&location, &location_path, status))
+                status.and_then(|status| object_entry_from_status(&location, &prefix, status))
             })
             .boxed())
     }
 }
 
+// The local backend can list a file:/// root as file:/. Compare the
+// filesystem components without interpreting escapes in the file name.
+fn listing_path(path: &str) -> &str {
+    path.strip_prefix("file://")
+        .filter(|path| path.starts_with('/'))
+        .or_else(|| path.strip_prefix("file:"))
+        .unwrap_or(path)
+}
+
 fn object_entry_from_status(
     location: &str,
-    location_path: &str,
+    prefix: &str,
     status: crate::io::FileStatus,
 ) -> Result<ObjectEntry> {
-    let status_path = normalized_path(&status.path);
-    let relative = status_path
-        .strip_prefix(location_path)
+    let relative = listing_path(&status.path)
+        .strip_prefix(prefix)
         .ok_or_else(|| Error::DataInvalid {
             message: format!(
                 "Object path '{}' is outside table location '{}'",
@@ -278,26 +330,47 @@ fn object_entry_from_status(
     })
 }
 
-fn normalized_path(value: &str) -> String {
-    url::Url::parse(value)
-        .map(|url| trim_trailing_slashes(url.path()))
-        .unwrap_or_else(|_| trim_trailing_slashes(value))
-}
-
-fn trim_trailing_slashes(value: &str) -> String {
-    let trimmed = value.trim_end_matches('/');
-    if trimmed.is_empty() && value.starts_with('/') {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
 
     use super::*;
+
+    #[test]
+    fn local_listing_paths_use_the_same_root() {
+        let root = listing_path("file:///tmp/objects");
+        let path = listing_path("file:/tmp/objects/图 %2F#one.txt");
+        assert_eq!(path.strip_prefix(root), Some("/图 %2F#one.txt"));
+    }
+
+    #[tokio::test]
+    async fn object_paths_keep_literal_file_name_characters() {
+        let location = "memory:/objects/";
+        let file_io = FileIO::from_path(location).unwrap().build().unwrap();
+        let name = "视频 %2F#1?.txt";
+        file_io
+            .new_output(&format!("{location}nested/{name}"))
+            .unwrap()
+            .write(Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        let schema = Schema::builder()
+            .option("type", "object-table")
+            .option(PATH_OPTION, location)
+            .build()
+            .unwrap();
+        let table = ObjectTable::try_new(
+            file_io,
+            Identifier::new("db", "objects"),
+            &TableSchema::new(0, &schema),
+        )
+        .unwrap();
+
+        let entries = table.list_objects().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path(), format!("nested/{name}"));
+        assert_eq!(entries[0].name(), name);
+    }
 
     #[tokio::test]
     async fn list_objects_with_limit_returns_at_most_limit_entries() {

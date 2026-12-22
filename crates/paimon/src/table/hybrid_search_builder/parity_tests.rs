@@ -225,7 +225,7 @@ async fn both_routes_filter_before_top_k_and_accumulate_predicates() {
 }
 
 #[tokio::test]
-async fn scalar_coverage_and_refinement_are_shared_by_both_routes() {
+async fn scalar_coverage_without_an_index_depends_on_the_route() {
     let table = table();
     append(&table, 0).await;
     index(&table, "ivf-flat", "embedding").await;
@@ -258,26 +258,49 @@ async fn scalar_coverage_and_refinement_are_shared_by_both_routes() {
             if mode == "fast" { 0 } else { 2 }
         );
     }
-    index(&table, "bitmap", "label").await;
-    let candidate = pb.contains("label", Datum::String("eep".into())).unwrap();
-    for refine in [false, true] {
-        let table = table.copy_with_options(HashMap::from([
-            (
-                "global-index.filter.refine-from-data".into(),
-                refine.to_string(),
-            ),
-            ("scalar-index.search-mode".into(), "fast".into()),
-        ]));
-        let mut ids = mixed_query(&table, 4)
-            .with_filter(candidate.clone())
-            .execute()
-            .await
-            .unwrap()
-            .into_row_ids()
-            .unwrap()
-            .row_ids;
-        ids.sort_unstable();
-        assert_eq!(ids, if refine { vec![1, 2] } else { vec![] });
+}
+
+#[tokio::test]
+async fn hybrid_contains_keeps_exact_bitmap_hits_but_requires_refinement_for_btree() {
+    for kind in ["bitmap", "btree"] {
+        let table = table();
+        append(&table, 0).await;
+        index(&table, "ivf-flat", "embedding").await;
+        index(&table, "full-text", "text").await;
+        index(&table, kind, "label").await;
+        let filter = PredicateBuilder::new(table.schema().fields())
+            .contains("label", Datum::String("eep".into()))
+            .unwrap();
+        for refine in [false, true] {
+            let table = table.copy_with_options(HashMap::from([
+                (
+                    "global-index.filter.refine-from-data".into(),
+                    refine.to_string(),
+                ),
+                ("scalar-index.search-mode".into(), "fast".into()),
+            ]));
+            // Java FilteredRowIdReader accepts Bitmap contains as exact.
+            // A BTree supplies only candidates until checked against the data.
+            let expected = if kind == "bitmap" || refine {
+                vec![1, 2]
+            } else {
+                vec![]
+            };
+            let mut builder = mixed_query(&table, 4);
+            builder.with_filter(filter.clone());
+            let pinned = builder.resolve_pinned_route_table().await.unwrap().unwrap();
+            let vector = builder
+                .vector_route_builder(&pinned, &builder.routes[0])
+                .execute()
+                .await
+                .unwrap();
+            let hybrid = builder.execute().await.unwrap();
+            for (route, result) in [("vector", vector), ("hybrid", hybrid)] {
+                let mut ids = result.into_row_ids().unwrap().row_ids;
+                ids.sort_unstable();
+                assert_eq!(ids, expected, "{route} {kind}, refine={refine}");
+            }
+        }
     }
 }
 

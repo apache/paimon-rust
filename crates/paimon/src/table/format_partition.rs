@@ -25,7 +25,10 @@ use chrono::NaiveDate;
 use super::parse_partition_spec_value;
 use crate::common::number::parse_java_float;
 use crate::io::FileIO;
-use crate::spec::{escape_path_name, is_java_whitespace_only, unescape_path_name, DataType, Datum};
+use crate::spec::{
+    escape_path_name, format_java_double, format_java_float, is_java_whitespace_only,
+    unescape_path_name, DataType, Datum,
+};
 
 const UNIX_EPOCH_DAYS_FROM_CE: i32 = 719_163;
 
@@ -300,7 +303,12 @@ pub fn parse_format_partition_value(value: &str, data_type: &DataType) -> Option
         DataType::Double(_) => parse_java_float(value, false).ok().map(Datum::Double),
         DataType::Char(_) | DataType::VarChar(_) => Some(Datum::String(value.to_string())),
         DataType::Date(_) => parse_partition_date(value).map(Datum::Date),
-        DataType::Time(_) => value.parse::<i32>().ok().map(Datum::Time),
+        DataType::Decimal(_)
+        | DataType::Time(_)
+        | DataType::Timestamp(_)
+        | DataType::LocalZonedTimestamp(_) => {
+            parse_partition_spec_value(value, data_type).ok().flatten()
+        }
         _ => None,
     }
 }
@@ -318,6 +326,8 @@ pub fn format_partition_value(
         (Datum::SmallInt(value), DataType::SmallInt(_)) => Some(value.to_string()),
         (Datum::Int(value), DataType::Int(_)) => Some(value.to_string()),
         (Datum::Long(value), DataType::BigInt(_)) => Some(value.to_string()),
+        (Datum::Float(value), DataType::Float(_)) => Some(format_java_float(*value)),
+        (Datum::Double(value), DataType::Double(_)) => Some(format_java_double(*value)),
         (Datum::String(value), DataType::Char(_) | DataType::VarChar(_)) => {
             // Fold to the default partition name exactly when Java
             // `InternalRowPartitionComputer` does (`isNullOrWhitespaceOnly`), so
@@ -336,7 +346,23 @@ pub fn format_partition_value(
                 format_partition_date(*value)
             }
         }
-        (Datum::Time(value), DataType::Time(_)) => Some(value.to_string()),
+        (Datum::Decimal { .. } | Datum::Decimal256 { .. }, DataType::Decimal(_))
+        | (Datum::Time(_), DataType::Time(_))
+        | (Datum::Timestamp { .. }, DataType::Timestamp(_))
+        | (Datum::LocalZonedTimestamp { .. }, DataType::LocalZonedTimestamp(_)) => {
+            // Writer, scan pruning and commit must agree on the same path,
+            // including the default time zone and legacy partition names.
+            let mut row = crate::spec::BinaryRowBuilder::new(1);
+            row.write_datum(0, datum, data_type);
+            crate::spec::format_row_partition_value(
+                &row.build(),
+                0,
+                data_type,
+                default_partition_name,
+                legacy_partition_name,
+            )
+            .ok()
+        }
         _ => None,
     }
 }
@@ -393,6 +419,37 @@ fn last_path_segment(path: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use crate::spec::{BooleanType, DateType, DoubleType, FloatType, VarCharType};
+
+    #[test]
+    fn temporal_format_partitions_round_trip() {
+        use crate::spec::{LocalZonedTimestampType, TimeType, TimestampType};
+        for (ty, value) in [
+            (DataType::Time(TimeType::new(3).unwrap()), "12:34:56.123"),
+            (
+                DataType::Timestamp(TimestampType::new(6).unwrap()),
+                "2024-01-01 00:00:00.123456",
+            ),
+            (
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(3).unwrap()),
+                "2024-01-01 12:34:56.123",
+            ),
+        ] {
+            let datum = parse_format_partition_value(value, &ty).unwrap();
+            assert_eq!(
+                format_partition_value(&datum, &ty, "DEFAULT", false).as_deref(),
+                Some(value)
+            );
+        }
+        let time = DataType::Time(TimeType::new(3).unwrap());
+        assert_eq!(
+            parse_format_partition_value("1001", &time),
+            Some(Datum::Time(1001))
+        );
+        assert_eq!(
+            format_partition_value(&Datum::Time(1001), &time, "DEFAULT", true).as_deref(),
+            Some("1001")
+        );
+    }
 
     #[test]
     fn test_parse_format_partition_value() {
@@ -566,6 +623,31 @@ mod tests {
                 source: Box::new(opendal::Error::new(kind, "test")),
             };
             assert_eq!(is_storage_not_found(&error), expected);
+        }
+    }
+
+    #[test]
+    fn test_format_floating_point_partition_values() {
+        let float = DataType::Float(FloatType::new());
+        let double = DataType::Double(DoubleType::new());
+        let default = "__DEFAULT_PARTITION__";
+        for (value, expected) in [
+            (0.1, "0.1"),
+            (0.0001, "1.0E-4"),
+            (1.0, "1.0"),
+            (-0.0, "-0.0"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(
+                format_partition_value(&Datum::Float(value as f32), &float, default, false),
+                Some(expected.to_string())
+            );
+            assert_eq!(
+                format_partition_value(&Datum::Double(value), &double, default, false),
+                Some(expected.to_string())
+            );
         }
     }
 

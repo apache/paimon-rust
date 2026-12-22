@@ -24,6 +24,7 @@ use datafusion::logical_expr::{
 };
 use paimon::spec::{DataField, DataType, Datum, Predicate, PredicateBuilder};
 
+use crate::full_text_match::{strip_string_casts, TextMatch};
 use crate::geospatial::functions::spatial_envelope;
 
 #[derive(Debug)]
@@ -36,7 +37,9 @@ pub(crate) struct FilterPushdownAnalysis {
 #[derive(Debug)]
 struct TranslatedPredicate {
     predicate: Predicate,
+    // Whether evaluating this predicate can differ from evaluating the SQL expression.
     requires_residual: bool,
+    // Use the predicate for planning, with SQL retaining its row filter.
     scan_only: bool,
 }
 
@@ -64,9 +67,9 @@ pub(crate) fn analyze_filters_with_spatial_envelope(
             requires_residual = true;
             continue;
         };
-        requires_residual |= translated.requires_residual;
-        // Drop the entire conjunct if it depends on a synthesized envelope,
-        // including any OR branch that cannot be evaluated independently.
+        requires_residual |= translated.requires_residual || translated.scan_only;
+        // DataFusion evaluates scan-only conjuncts on the candidates, including
+        // OR expressions that contain a scan-only branch.
         if !translated.scan_only {
             pushed_predicates.push(translated.predicate.clone());
         }
@@ -84,6 +87,17 @@ pub(crate) fn analyze_filters_with_spatial_envelope(
 #[cfg(test)]
 pub(crate) fn build_pushed_predicate(filters: &[Expr], fields: &[DataField]) -> Option<Predicate> {
     analyze_filters(filters, fields, true).pushed_predicate
+}
+
+pub(crate) fn ranked_full_text_predicate(
+    filter: &Expr,
+    fields: &[DataField],
+) -> Option<(Predicate, bool)> {
+    let translator = FilterTranslator::new(fields, true, false);
+    let translated = translator.translate(filter)?;
+    // With spatial translation disabled, a scan-only expression contains MATCH.
+    // Ranking needs the complete predicate and an exact row evaluator.
+    (!translated.requires_residual).then_some((translated.predicate, translated.scan_only))
 }
 
 pub(crate) fn classify_filter_pushdown<F>(
@@ -126,7 +140,7 @@ where
     // downgrade its classification.
     let translator = FilterTranslator::new(fields, case_sensitive, allow_spatial_envelope);
     if let Some(translated) = translator.translate(filter) {
-        if translated.requires_residual {
+        if translated.requires_residual || translated.scan_only {
             TableProviderFilterPushDown::Inexact
         } else if is_exact_filter_pushdown(&translated.predicate) {
             TableProviderFilterPushDown::Exact
@@ -187,7 +201,7 @@ impl<'a> FilterTranslator<'a> {
                 // conservative superset. Negating it would turn that into a
                 // subset and could remove rows before DataFusion's residual
                 // runs (notably for floating-array NaN payload semantics).
-                if inner.requires_residual {
+                if inner.requires_residual || inner.scan_only {
                     return None;
                 }
                 Some(TranslatedPredicate {
@@ -197,7 +211,9 @@ impl<'a> FilterTranslator<'a> {
                 })
             }
             Expr::IsTrue(inner) => match inner.as_ref() {
-                Expr::ScalarFunction(func) => self.translate_spatial_envelope(func),
+                Expr::ScalarFunction(func) => self
+                    .translate_text_match(func)
+                    .or_else(|| self.translate_spatial_envelope(func)),
                 _ => None,
             },
             Expr::IsNull(inner) => {
@@ -348,6 +364,9 @@ impl<'a> FilterTranslator<'a> {
     }
 
     fn translate_scalar_function(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
+        if let Some(text_match) = self.translate_text_match(func) {
+            return Some(text_match);
+        }
         if let Some(spatial) = self.translate_spatial_envelope(func) {
             return Some(spatial);
         }
@@ -405,6 +424,32 @@ impl<'a> FilterTranslator<'a> {
             _ => return None,
         };
         self.exact(predicate)
+    }
+
+    fn translate_text_match(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
+        let matcher = func.func.inner().downcast_ref::<TextMatch>()?;
+        let [column, query] = func.args.as_slice() else {
+            return None;
+        };
+        let field = self.resolve_field(strip_string_casts(column))?;
+        if !matches!(field.data_type(), DataType::VarChar(_)) {
+            return None;
+        }
+        let query = extract_scalar_literal(query)?.try_as_str()??;
+        let predicate = self
+            .predicate_builder
+            .text_match(
+                field.name(),
+                query,
+                matcher.all,
+                matcher.pushdown_options()?,
+            )
+            .ok()?;
+        Some(TranslatedPredicate {
+            predicate,
+            requires_residual: false,
+            scan_only: true,
+        })
     }
 
     fn translate_spatial_envelope(&self, func: &ScalarFunction) -> Option<TranslatedPredicate> {
@@ -774,22 +819,31 @@ pub(crate) fn scalar_to_datum(scalar: &ScalarValue, data_type: &DataType) -> Opt
         DataType::Time(_) => scalar_to_time_datum(scalar),
         DataType::Timestamp(_) => scalar_to_timestamp_datum(scalar),
         DataType::LocalZonedTimestamp(_) => scalar_to_local_zoned_timestamp_datum(scalar),
-        DataType::Decimal(decimal) => match scalar {
-            ScalarValue::Decimal128(Some(unscaled), precision, scale)
-                if u32::from(*precision) <= decimal.precision() && i32::from(*scale) >= 0 =>
+        DataType::Decimal(decimal) => {
+            let (unscaled, precision, scale) = match scalar {
+                ScalarValue::Decimal128(Some(v), p, s) => ((*v).into(), *p, *s),
+                ScalarValue::Decimal256(Some(v), p, s) => (*v, *p, *s),
+                _ => return None,
+            };
+            if u32::from(precision) > decimal.precision()
+                || u32::try_from(scale).ok()? != decimal.scale()
             {
-                let scale = u32::try_from(i32::from(*scale)).ok()?;
-                if scale != decimal.scale() {
-                    return None;
-                }
-                Some(Datum::Decimal {
-                    unscaled: *unscaled,
+                return None;
+            }
+            Some(if decimal.is_wide() {
+                Datum::Decimal256 {
+                    unscaled,
                     precision: decimal.precision(),
                     scale: decimal.scale(),
-                })
-            }
-            _ => None,
-        },
+                }
+            } else {
+                Datum::Decimal {
+                    unscaled: unscaled.to_i128()?,
+                    precision: decimal.precision(),
+                    scale: decimal.scale(),
+                }
+            })
+        }
         DataType::Binary(_) | DataType::VarBinary(_) => match scalar {
             ScalarValue::Binary(Some(value))
             | ScalarValue::BinaryView(Some(value))

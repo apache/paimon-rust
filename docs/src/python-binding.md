@@ -65,6 +65,23 @@ print(catalog.list_tables("default"))
 table = catalog.get_table("default.my_table")
 ```
 
+### Object tables
+
+`get_table` returns a read-only `Table` for object tables. Planning captures
+one directory split. Reading lists the files and yields PyArrow batches with
+the requested metadata columns.
+
+```python
+objects = catalog.get_table("default.objects")
+builder = objects.new_read_builder().with_projection(["path", "length"]).with_limit(10)
+splits = builder.new_scan().plan().splits()
+batches = builder.new_read().read(splits)
+```
+
+`table_from_rest_response` restores an object table from its captured REST
+response. `Table.from_resolved_schema` restores a filesystem object table from
+its location, `schema_json()` and storage options.
+
 ### Alibaba Cloud OSS
 
 ```python
@@ -214,6 +231,25 @@ for batch in batches:
 `plan.snapshot_id()` identifies the snapshot used for planning, including when
 filters or a zero limit produce no splits. It returns `None` when no snapshot
 exists or the scan is for a format table without Paimon snapshots.
+
+Inspect a split before scheduling it. Both regular and format tables expose the
+same metadata without another file listing.
+
+```python
+for split in splits:
+    print(split.partition(), split.total_size())
+    for file in split.files():
+        print(file.path, file.file_size)
+```
+
+A split can reference several files. Pass the original split to the reader so
+it can apply row selections, merges and deletions. `total_size()` sums known
+physical data file sizes in bytes, even for partial row selections.
+`partition()` returns string values in partition key order and `{}` for an
+unpartitioned table. Pickle preserves this information. Java split frames
+omit partition names and types, so use
+`Split.deserialize(data, schema=table.schema())` to recover named values
+with the source schema and partition options.
 
 Use an explicit snapshot range to plan a single incremental batch:
 
@@ -751,6 +787,45 @@ search). Reusable scan/read plans pin one snapshot; scalar and partition filters
 are applied before ranking. Projected reads can include `__paimon_search_score`
 in relevance order. Hybrid routes can also be configured and executed separately
 through `route_builders()` / `rank(...)`.
+
+### Vector distance ranges
+
+On Data Evolution (DE) and primary-key vector tables, use `with_distance_range`
+on a single-vector column with either or both inclusive bounds. Without
+`with_limit`, all matches returned by the active search mode and index are
+held in memory. A positive limit keeps the best matches within the range for
+each query.
+
+By default, range search includes eligible unindexed rows. Setting
+`vector-index.search-mode` to `"fast"` searches only indexed rows. Approximate
+search can miss matches, and quantized distances can include or exclude rows
+near a boundary. See
+[Vector distance range search](getting-started.md#vector-distance-range-search).
+
+```python
+matches = (
+    table.new_vector_search_builder()
+    .with_vector_column("embedding")
+    .with_query_vector([1.0, 0.0])
+    .with_distance_range(max_distance=4.0)
+    .execute()
+)
+results = (
+    table.new_batch_vector_search_builder()
+    .with_vector_column("embedding")
+    .with_query_vectors([[1.0, 0.0], [0.0, 1.0]])
+    .with_distance_range(min_distance=1.0, max_distance=4.0)
+    .with_limit(5)
+    .execute()
+)
+```
+
+Use finite bounds in the metric's distance units (squared L2, one minus cosine
+similarity, or negative inner product). On DE tables, set the range before
+`new_vector_search_scan()` so the planner selects the right sources.
+Use `pickle.dumps(plan)` and `pickle.loads(...)` to transport the complete plan.
+Range readers can reuse it with different bounds and limits. Create a new DE
+plan when switching between range search and ordinary Top-K.
 
 ## Table Maintenance
 

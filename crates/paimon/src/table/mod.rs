@@ -41,8 +41,8 @@ mod bucket_assigner_fixed;
 mod bucket_filter;
 mod bucket_function;
 mod bucket_router;
-mod centroid_bitmap;
 mod centroid_index;
+mod centroid_scalar;
 mod chunk_shuffle;
 mod column_defaults;
 mod commit_callback;
@@ -97,6 +97,7 @@ mod global_index_types;
 mod hybrid_search_builder;
 mod incremental_scan;
 mod index_build;
+pub(crate) use index_build::array_row::validate_array_row_index_options;
 pub(crate) mod index_file_path;
 mod inline_blob;
 mod instant;
@@ -117,6 +118,7 @@ pub(crate) mod merge_tree_split_generator;
 #[cfg(test)]
 mod mosaic_table_write_tests;
 mod object_table;
+mod object_table_read;
 #[cfg(test)]
 mod orc_write_tests;
 mod partition_filter;
@@ -222,7 +224,7 @@ use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
 pub use batch_vector_search_builder::BatchVectorSearchBuilder;
-pub use blob_resolver::{BlobReader, BlobStream};
+pub use blob_resolver::{BlobReader, BlobStream, PresignedBlob};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
 pub use column_defaults::column_default_value;
@@ -348,6 +350,7 @@ pub struct Table {
     /// replay a grant.
     query_auth_session: Option<u64>,
     rest_env: Option<RESTEnv>,
+    object_table: Option<ObjectTable>,
     // Retain the issuing catalog for BLOB view dependencies. A standalone
     // resolved table has no catalog and keeps the serialized view values.
     filesystem_catalog: Option<Arc<FileSystemCatalog>>,
@@ -385,6 +388,7 @@ impl Table {
             branch_reference: false,
             query_auth_session: None,
             rest_env,
+            object_table: None,
             filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
@@ -421,6 +425,20 @@ impl Table {
         identifier.validate()?;
         validate_branch_name(&branch)?;
         schema.validate_resolved_structure()?;
+        if schema.core_options().is_object_table() {
+            if branch != DEFAULT_MAIN_BRANCH {
+                return Err(crate::Error::Unsupported {
+                    message: "Object tables do not support branch reads".into(),
+                });
+            }
+            let object = ObjectTable::try_new_with_default_location(
+                file_io,
+                identifier,
+                &schema,
+                Some(&location),
+            )?;
+            return Ok(Self::from_object_table(object, None));
+        }
         let schema_manager = SchemaManager::new(file_io.clone(), location.clone());
         let schema_manager = if branch == DEFAULT_MAIN_BRANCH {
             schema_manager
@@ -440,12 +458,74 @@ impl Table {
             branch_reference,
             query_auth_session: None,
             rest_env: None,
+            object_table: None,
             filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
         })
+    }
+
+    pub(crate) fn from_object_table(object: ObjectTable, rest_uuid: Option<String>) -> Self {
+        let schema = object
+            .schema()
+            .clone()
+            .with_unkeyed_fields(ObjectTable::fields());
+        let mut table = Self::new(
+            object.metadata_file_io(),
+            object.identifier().clone(),
+            object.location().to_string(),
+            schema,
+            None,
+        );
+        table.external_rest_uuid = rest_uuid;
+        table.object_table = Some(object);
+        table
+    }
+
+    pub(crate) fn object_table(&self) -> Option<&ObjectTable> {
+        self.object_table.as_ref()
+    }
+
+    pub(super) fn object_table_for_read(&self) -> Result<&ObjectTable> {
+        let object = self
+            .object_table()
+            .ok_or_else(|| crate::Error::Unsupported {
+                message: "The table has no object directory".into(),
+            })?;
+        let options = self.schema.core_options();
+        options.ensure_engine_can_serve(&self.identifier.full_name())?;
+        if self.is_time_traveled() {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables do not support snapshot views".into(),
+            });
+        }
+        if self
+            .schema
+            .options()
+            .get("branch")
+            .is_some_and(|branch| branch != DEFAULT_MAIN_BRANCH)
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables do not support branch reads".into(),
+            });
+        }
+        if options.path() != Some(object.location()) {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables use the directory captured when the table was opened"
+                    .into(),
+            });
+        }
+        Ok(object)
+    }
+
+    pub(crate) fn into_loaded_table(mut self) -> crate::catalog::LoadedTable {
+        use crate::catalog::LoadedTable;
+        match self.object_table.take() {
+            Some(object) => LoadedTable::Object(object),
+            None => LoadedTable::Paimon(Box::new(self)),
+        }
     }
 
     /// Get the table's identifier.
@@ -750,7 +830,7 @@ impl Table {
 
     /// Read a small system table using this table's resolved environment.
     pub fn new_system_read(&self, name: &str) -> Result<SystemRead> {
-        SystemRead::new(self.clone(), name)
+        SystemRead::new(self.clone(), name, None)
     }
 
     /// Create a read builder for scan/read.
@@ -840,6 +920,7 @@ impl Table {
             branch_reference: self.branch_reference,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
@@ -863,15 +944,37 @@ impl Table {
     /// Changing a snapshot selector discards its cached resolution. Unchanged
     /// selectors retain a verified historical snapshot and its schema.
     pub fn copy_with_resolved_schema(&self, schema: TableSchema, branch: &str) -> Result<Self> {
+        if self.object_table.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Object tables do not support replacing their resolved schema".into(),
+            });
+        }
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
+        // A restored options-only view carries the caller's overrides too.
+        // Keep unchanged catalog defaults local to their owning branch.
+        let options_only = branch == self.branch && schema.has_same_definition(&self.schema);
+        let mut applied_dynamic_option_keys = HashSet::new();
+        if options_only {
+            for key in SCAN_SELECTORS.iter().copied().chain([
+                "scan.bucket",
+                "incremental-between-scan-mode",
+                "incremental-between-tag-to-snapshot",
+            ]) {
+                if let Some(value) = schema.options().get(key) {
+                    if self.applied_dynamic_option_keys.contains(key)
+                        || self.schema.options().get(key) != Some(value)
+                    {
+                        applied_dynamic_option_keys.insert(key.to_string());
+                    }
+                }
+            }
+        }
         // An options-only copy still reads the exact schema loaded by the
         // catalog. Preserve its stored options and any session through the
         // dynamic-option path when fields, IDs, keys, comments and branch match.
         // REST synthesizes creation times independently in different clients.
-        if (self.query_auth_session.is_some() || self.external_rest_uuid.is_some())
-            && branch == self.branch
-            && schema.has_same_definition(&self.schema)
+        if (self.query_auth_session.is_some() || self.external_rest_uuid.is_some()) && options_only
         {
             let schema = self
                 .schema
@@ -886,7 +989,7 @@ impl Table {
                 } else {
                     self.travel_snapshot.clone()
                 },
-                applied_dynamic_option_keys: HashSet::new(),
+                applied_dynamic_option_keys,
                 ..self.clone()
             });
         }
@@ -906,7 +1009,7 @@ impl Table {
             travel_snapshot: None,
             // Not the schema the catalog loaded, so not a handle it authorizes.
             query_auth_session: None,
-            applied_dynamic_option_keys: HashSet::new(),
+            applied_dynamic_option_keys,
             ..self.clone()
         })
     }
@@ -918,6 +1021,9 @@ impl Table {
     /// same snapshot. The snapshot's schema is loaded when it differs from the
     /// current table schema.
     pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
+        self.schema
+            .core_options()
+            .ensure_type_paimon_served(&self.identifier.full_name())?;
         let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
         if snapshot.schema_id() != self.schema.id() {
             table.use_snapshot_schema(snapshot.schema_id()).await?;
@@ -1068,6 +1174,11 @@ impl Table {
         extra: HashMap<String, String>,
         strict: bool,
     ) -> Result<Self> {
+        if self.object_table.is_some() {
+            let table = self.copy_with_options(extra);
+            table.object_table_for_read()?;
+            return Ok(table);
+        }
         // Resolution reads Paimon snapshot paths, so refuse before any IO.
         CoreOptions::new(self.schema.options())
             .ensure_type_paimon_served(&self.identifier.full_name())?;
@@ -1134,7 +1245,7 @@ impl Table {
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
-            BLOB_VIEW_FIELD_OPTION,
+            BLOB_VIEW_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
         // Canonical and fallback keys form one override group in Java
@@ -1144,6 +1255,7 @@ impl Table {
             &[BLOB_FIELD_OPTION][..],
             &[BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_DESCRIPTOR_FIELD_FALLBACK][..],
             &[BLOB_VIEW_FIELD_OPTION][..],
+            &[VIDEO_FRAME_FIELD_OPTION][..],
         ] {
             if keys
                 .iter()
@@ -1163,6 +1275,21 @@ impl Table {
     }
 
     pub async fn copy_with_branch(&self, branch_name: &str) -> Result<Self> {
+        self.try_copy_with_branch(branch_name, false)
+            .await?
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("Branch '{branch_name}' does not exist."),
+                source: None,
+            })
+    }
+
+    // An optional fallback may be absent. Keep invalid names and failed
+    // metadata reads distinct from a branch with no schema.
+    async fn try_copy_with_branch(
+        &self,
+        branch_name: &str,
+        optional: bool,
+    ) -> Result<Option<Self>> {
         // The branch schema replaces this one wholesale and could drop the
         // declared type, so refuse before any branch I/O.
         CoreOptions::new(self.schema.options())
@@ -1181,10 +1308,18 @@ impl Table {
             // Load their schema and identity through the same catalog. A table
             // copy retains the original FileIO, including its bound FUSE mount.
             let identifier = env.identifier().with_branch(&branch)?;
-            let (current, mut table) = tokio::try_join!(
-                env.current_table_identity_checked(),
-                env.get_table(&identifier)
-            )?;
+            let (current, table) = tokio::try_join!(env.current_table_identity_checked(), async {
+                match env.get_table(&identifier).await {
+                    Ok(table) => Ok(Some(table)),
+                    Err(
+                        crate::Error::TableNotExist { .. } | crate::Error::BranchNotExist { .. },
+                    ) if optional => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })?;
+            let Some(mut table) = table else {
+                return Ok(None);
+            };
             if current.path.as_deref() != Some(self.location())
                 || table.location() != self.location()
             {
@@ -1206,23 +1341,19 @@ impl Table {
             let mut options = table.schema.options().clone();
             options.insert("branch".to_string(), branch);
             table.schema = table.schema.copy_with_replaced_options(options);
-            return Ok(table);
+            return Ok(Some(table));
         }
         let schema_manager = if branch == DEFAULT_MAIN_BRANCH {
             SchemaManager::new(self.file_io.clone(), self.location.clone())
         } else {
             SchemaManager::new(self.file_io.clone(), self.location.clone()).with_branch(&branch)
         };
-        let schema = schema_manager
-            .latest()
-            .await?
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: format!("Branch '{branch}' does not exist."),
-                source: None,
-            })?;
+        let Some(schema) = schema_manager.latest().await? else {
+            return Ok(None);
+        };
         let mut options = schema.options().clone();
         options.insert("branch".to_string(), branch.clone());
-        Ok(Self {
+        Ok(Some(Self {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
@@ -1233,12 +1364,13 @@ impl Table {
             branch_reference: true,
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
+            object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
-        })
+        }))
     }
 
     /// Whether this copy has a time-traveled schema or an explicitly pinned
@@ -1267,6 +1399,9 @@ impl Table {
     /// Resolve the selected read view, reusing complete cached metadata or an
     /// explicitly empty view. Read latest only when no view has been captured.
     pub async fn resolve_read_snapshot(&self) -> Result<Option<Snapshot>> {
+        self.schema
+            .core_options()
+            .ensure_type_paimon_served(&self.identifier.full_name())?;
         time_travel::resolve_snapshot(self).await
     }
 

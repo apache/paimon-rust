@@ -30,6 +30,7 @@ pub(crate) use cast_text::{
 mod evolution_cast;
 pub(crate) use evolution_cast::{cast_decimal_to_floating, cast_numeric, supports_numeric_cast};
 mod evolution_decimal;
+pub(crate) use evolution_decimal::build_decimal_array;
 mod evolution_string;
 mod evolution_temporal;
 pub(crate) mod filtering;
@@ -98,7 +99,11 @@ pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType>
             let s = i8::try_from(d.scale() as i32).map_err(|_| crate::Error::Unsupported {
                 message: "Decimal scale out of i8 range".to_string(),
             })?;
-            ArrowDataType::Decimal128(p, s)
+            if d.is_wide() {
+                ArrowDataType::Decimal256(p, s)
+            } else {
+                ArrowDataType::Decimal128(p, s)
+            }
         }
         PaimonDataType::Array(a) => ArrowDataType::List(Arc::new(paimon_type_to_arrow_field(
             "element",
@@ -232,9 +237,9 @@ pub fn arrow_to_paimon_type(
                 nullable, precision,
             )?))
         }
-        ArrowDataType::Decimal128(p, s) => Ok(PaimonDataType::Decimal(DecimalType::with_nullable(
-            nullable, *p as u32, *s as u32,
-        )?)),
+        ArrowDataType::Decimal128(p, s) | ArrowDataType::Decimal256(p, s) => Ok(
+            PaimonDataType::Decimal(DecimalType::with_nullable(nullable, *p as u32, *s as u32)?),
+        ),
         ArrowDataType::List(field) | ArrowDataType::LargeList(field) => {
             let element = arrow_field_to_paimon_type(field)?;
             Ok(PaimonDataType::Array(ArrayType::with_nullable(
@@ -852,6 +857,21 @@ mod tests {
         let dec = PaimonDataType::Decimal(DecimalType::new(10, 2).unwrap());
         assert_paimon_to_arrow(&dec, &ArrowDataType::Decimal128(10, 2));
         assert_arrow_to_paimon(&ArrowDataType::Decimal128(10, 2), true, &dec);
+        for (p, s, arrow) in [
+            (38, 38, ArrowDataType::Decimal128(38, 38)),
+            (39, 0, ArrowDataType::Decimal256(39, 0)),
+            (76, 38, ArrowDataType::Decimal256(76, 38)),
+            (76, 76, ArrowDataType::Decimal256(76, 76)),
+        ] {
+            let ty = PaimonDataType::Decimal(DecimalType::with_nullable(false, p, s).unwrap());
+            assert_paimon_to_arrow(&ty, &arrow);
+            assert_arrow_to_paimon(&arrow, false, &ty);
+            let json = serde_json::to_string(&ty).unwrap();
+            assert_eq!(serde_json::from_str::<PaimonDataType>(&json).unwrap(), ty);
+        }
+        for text in ["DECIMAL(0, 0)", "DECIMAL(77, 38)", "DECIMAL(76, 77)"] {
+            assert!(text.parse::<DecimalType>().is_err());
+        }
     }
 
     #[test]

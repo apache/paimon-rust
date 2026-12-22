@@ -261,19 +261,12 @@ struct RuntimeDecoderFilterPlan {
     datafusion_filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
-/// Whether a conjunct reads a partition column whose values the data files do not hold.
-///
-/// A format table keeps partition values in its directory names only, so a decoder filter on such
-/// a column would read it as missing and drop every row. Those conjuncts are left to the runtime
-/// filters, which run on batches with the partition columns filled in.
-fn reads_partition_column_absent_from_files(
+/// Partition conjuncts run on batches with the split values restored.
+fn references_partition_column(
     conjunct: &Arc<dyn PhysicalExpr>,
     table: &Table,
     case_sensitive: bool,
 ) -> bool {
-    if !CoreOptions::new(table.schema().options()).is_format_table() {
-        return false;
-    }
     let partition_keys = table.schema().partition_keys();
     collect_columns(conjunct).iter().any(|column| {
         partition_keys.iter().any(|key| {
@@ -800,6 +793,18 @@ pub(crate) fn datum_to_scalar(value: Datum, data_type: &ArrowDataType) -> Option
             },
             ArrowDataType::Decimal128(_, _),
         ) => Some(ScalarValue::Decimal128(
+            Some(unscaled),
+            u8::try_from(precision).ok()?,
+            i8::try_from(scale).ok()?,
+        )),
+        (
+            Datum::Decimal256 {
+                unscaled,
+                precision,
+                scale,
+            },
+            ArrowDataType::Decimal256(_, _),
+        ) => Some(ScalarValue::Decimal256(
             Some(unscaled),
             u8::try_from(precision).ok()?,
             i8::try_from(scale).ok()?,
@@ -1392,7 +1397,7 @@ impl ExecutionPlan for PaimonTableScan {
                             conjunct,
                             self.table.schema().fields(),
                             self.case_sensitive,
-                        ) && !reads_partition_column_absent_from_files(
+                        ) && !references_partition_column(
                             conjunct,
                             &self.table,
                             self.case_sensitive,
@@ -3013,7 +3018,9 @@ mod tests {
         for audit in [false, true] {
             let (_dir, scan, estimate) = memory_scan_fixture();
             let plan: Arc<dyn ExecutionPlan> = if audit {
-                Arc::new(super::super::audit_log::PaimonAuditLogScan::new(scan))
+                Arc::new(super::super::audit_log::PaimonAuditLogScan::new(
+                    scan, false,
+                ))
             } else {
                 Arc::new(scan)
             };

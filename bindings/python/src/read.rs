@@ -27,6 +27,7 @@ use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
 use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
+use paimon::table::internal::SplitPartitions;
 use paimon::table::{
     ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, RowRange,
     StreamTableScan, Table,
@@ -372,6 +373,7 @@ impl PyReadBuilder {
                 .read_builder()?
                 .new_stream_scan()
                 .map_err(to_py_err)?,
+            partitions: SplitPartitions::new(self.table.schema()).map_err(to_py_err)?,
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState::default())),
         })
     }
@@ -379,6 +381,7 @@ impl PyReadBuilder {
     /// Plan physical changes in (start_snapshot_id, end_snapshot_id] as one
     /// ordinary split plan. Mode is `delta` by default; `changelog` reads
     /// changelog manifest files and `auto` follows the table's producer.
+    /// On Data Evolution tables, `diff` returns inserted and changed end rows.
     #[pyo3(signature = (start_snapshot_id, end_snapshot_id, mode = "delta"))]
     fn new_incremental_scan(
         &self,
@@ -391,7 +394,10 @@ impl PyReadBuilder {
         scan.incremental_scan = Some(PyIncrementalScan {
             start_snapshot_id,
             end_snapshot_id,
-            mode: parse_incremental_scan_mode(mode)?,
+            mode: parse_incremental_scan_mode(
+                mode,
+                self.table.schema().core_options().data_evolution_enabled(),
+            )?,
         });
         Ok(scan)
     }
@@ -442,11 +448,12 @@ struct PyIncrementalScan {
     mode: IncrementalScanMode,
 }
 
-fn parse_incremental_scan_mode(mode: &str) -> PyResult<IncrementalScanMode> {
+fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<IncrementalScanMode> {
     match mode.to_ascii_lowercase().as_str() {
         "delta" => Ok(IncrementalScanMode::Delta),
         "changelog" => Ok(IncrementalScanMode::Changelog),
         "auto" => Ok(IncrementalScanMode::Auto),
+        "diff" if data_evolution => Ok(IncrementalScanMode::Diff),
         "diff" => Err(PyValueError::new_err(
             "incremental mode 'diff' requires before/after split pairs and is not supported by TableScan.plan()",
         )),
@@ -551,6 +558,7 @@ impl PyTableScan {
 #[pyclass(name = "StreamTableScan", module = "pypaimon_rust")]
 pub struct PyStreamTableScan {
     scan: StreamTableScan,
+    partitions: SplitPartitions,
     bucket_filter: Arc<Mutex<PyBucketFilterState>>,
 }
 
@@ -628,6 +636,7 @@ impl PyStreamTableScan {
             .map(|filter| filter.clone_ref(py));
         let mut copy = Self {
             scan: self.scan.clone(),
+            partitions: self.partitions.clone(),
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState {
                 filter,
                 error: None,
@@ -697,7 +706,12 @@ impl PyStreamTableScan {
     }
 
     fn plan(&mut self, py: Python<'_>) -> PyResult<Option<PyPlan>> {
-        let plan = py.detach(|| runtime().block_on(self.scan.plan()));
+        let plan = py.detach(|| {
+            runtime()
+                .block_on(self.scan.plan())?
+                .map(|plan| self.partitions.capture_plan(plan))
+                .transpose()
+        });
         let error = self.bucket_filter.lock().unwrap().error.take();
         if let Some(error) = error {
             return Err(PyErr::from_value(error.into_bound(py).into_any()));
@@ -808,11 +822,20 @@ impl PyTableScan {
     /// Return a split Plan including L0 and all matching data-evolution column files.
     /// Scan filters and limits remain in effect; requires unrestricted query authorization.
     fn plan_all(&self, py: Python<'_>) -> PyResult<PyPlan> {
+        if self
+            .incremental_scan
+            .is_some_and(|scan| scan.mode == IncrementalScanMode::Diff)
+        {
+            return Err(PyValueError::new_err(
+                "plan_all cannot apply DIFF row selection. Use plan() instead",
+            ));
+        }
         py.detach(|| {
             runtime().block_on(async {
                 self.core_scan()?
                     .plan_all()
                     .await
+                    .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
                     .map(PyPlan::from)
                     .map_err(to_py_err)
             })
@@ -857,7 +880,9 @@ impl PyTableScan {
                     }
                     None => self.core_scan()?.plan().await,
                 };
-                plan.map(PyPlan::from).map_err(to_py_err)
+                plan.and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
+                    .map(PyPlan::from)
+                    .map_err(to_py_err)
             })
         })
     }
@@ -1323,6 +1348,13 @@ impl PyRowIdPlan {
     }
 }
 
+/// A physical data file referenced by a split.
+#[pyclass(name = "SplitFile", module = "pypaimon_rust", frozen, get_all)]
+pub struct PySplitFile {
+    path: String,
+    file_size: i64,
+}
+
 #[pyclass(name = "Split", module = "pypaimon_rust")]
 pub struct PySplit {
     pub(crate) inner: DataSplit,
@@ -1342,6 +1374,35 @@ impl PySplit {
 
 #[pymethods]
 impl PySplit {
+    /// Physical data files in split order, with external paths resolved.
+    fn files(&self) -> Vec<PySplitFile> {
+        self.inner
+            .data_files()
+            .iter()
+            .map(|file| PySplitFile {
+                path: self.inner.data_file_path(file),
+                file_size: file.file_size,
+            })
+            .collect()
+    }
+
+    /// Sum of known data file sizes in bytes, including whole files for row selections.
+    fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    /// Named partition values in key order, or an empty dict for unpartitioned splits.
+    fn partition<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let values = paimon::table::internal::split_partition(&self.inner).ok_or_else(|| {
+            PyValueError::new_err("Partition names require the source schema when decoding a split")
+        })?;
+        let spec = PyDict::new(py);
+        for (name, value) in values {
+            spec.set_item(name, value)?;
+        }
+        Ok(spec)
+    }
+
     /// Selected row count for IndexedSplit-compatible row ranges, otherwise
     /// the sum of physical data-file row counts.
     fn row_count(&self) -> i64 {
@@ -1366,11 +1427,20 @@ impl PySplit {
     /// This is deliberately separate from the constructor used by pickle:
     /// pickle bytes are an opaque Rust JSON encoding, while this method accepts
     /// Java/Python-compatible DataSplit and IndexedSplit frames, including scores.
+    /// Pass the source schema to enable partition() on partitioned splits.
     #[staticmethod]
-    fn deserialize(state: &Bound<'_, PyBytes>) -> PyResult<Self> {
-        Ok(Self {
-            inner: DataSplit::deserialize_split_v1(state.as_bytes()).map_err(to_py_err)?,
-        })
+    #[pyo3(signature = (state, *, schema=None))]
+    fn deserialize(
+        state: &Bound<'_, PyBytes>,
+        schema: Option<&crate::schema::PyTableSchema>,
+    ) -> PyResult<Self> {
+        let mut inner = DataSplit::deserialize_split_v1(state.as_bytes()).map_err(to_py_err)?;
+        if let Some(schema) = schema {
+            SplitPartitions::new(&schema.inner)
+                .and_then(|partitions| partitions.capture(&mut inner))
+                .map_err(to_py_err)?;
+        }
+        Ok(Self { inner })
     }
 
     /// Reduce to `Split(bytes)` for pickle/copy. The bytes are an opaque,

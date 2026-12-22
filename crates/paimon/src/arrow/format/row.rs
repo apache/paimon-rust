@@ -31,9 +31,9 @@ use crate::spec::{CoreOptions, DataField, DataType, IntType, VarBinaryType, Vari
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::Error;
 use arrow_array::builder::{
-    BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
-    Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder, LargeBinaryBuilder,
-    StringBuilder, Time32MillisecondBuilder, TimestampMicrosecondBuilder,
+    BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Decimal256Builder,
+    Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder,
+    LargeBinaryBuilder, StringBuilder, Time32MillisecondBuilder, TimestampMicrosecondBuilder,
     TimestampMillisecondBuilder, TimestampNanosecondBuilder, TimestampSecondBuilder,
 };
 use arrow_array::{
@@ -657,7 +657,10 @@ fn validate_arrow_type_for_row_field(
         (ArrowDataType::Timestamp(unit, tz), DataType::LocalZonedTimestamp(t)) => {
             *unit == timestamp_time_unit_for_precision(t.precision()) && tz.is_some()
         }
-        (ArrowDataType::Decimal128(precision, scale), DataType::Decimal(d)) => {
+        (ArrowDataType::Decimal128(precision, scale), DataType::Decimal(d)) if !d.is_wide() => {
+            u32::from(*precision) == d.precision() && u32::try_from(*scale).ok() == Some(d.scale())
+        }
+        (ArrowDataType::Decimal256(precision, scale), DataType::Decimal(d)) if d.is_wide() => {
             u32::from(*precision) == d.precision() && u32::try_from(*scale).ok() == Some(d.scale())
         }
         (ArrowDataType::List(child), DataType::Array(a)) => {
@@ -936,6 +939,13 @@ fn write_field_value(
         ),
         DataType::Timestamp(t) => write_timestamp(out, array, row_idx, t.precision())?,
         DataType::LocalZonedTimestamp(t) => write_timestamp(out, array, row_idx, t.precision())?,
+        DataType::Decimal(d) if d.is_wide() => {
+            let value = downcast::<arrow_array::Decimal256Array>(array, data_type)?.value(row_idx);
+            write_bytes(
+                out,
+                crate::common::decimal::minimal_bytes(&value.to_be_bytes()),
+            );
+        }
         DataType::Decimal(d) => {
             let value = downcast::<Decimal128Array>(array, data_type)?.value(row_idx);
             if d.precision() <= 18 {
@@ -1519,6 +1529,7 @@ enum ColumnBuilder {
     TimestampUs(TimestampMicrosecondBuilder),
     TimestampNs(TimestampNanosecondBuilder),
     Decimal(Decimal128Builder),
+    Decimal256(Decimal256Builder),
     Array {
         field: Arc<Field>,
         offsets: Vec<i32>,
@@ -1576,22 +1587,13 @@ impl ColumnBuilder {
             DataType::Time(_) => Self::Time(Time32MillisecondBuilder::with_capacity(capacity)),
             DataType::Timestamp(t) => timestamp_builder(t.precision(), false, capacity),
             DataType::LocalZonedTimestamp(t) => timestamp_builder(t.precision(), true, capacity),
-            DataType::Decimal(d) => Self::Decimal(
+            DataType::Decimal(d) if d.is_wide() => Self::Decimal256(
+                Decimal256Builder::with_capacity(capacity)
+                    .with_data_type(paimon_type_to_arrow(data_type)?),
+            ),
+            DataType::Decimal(_) => Self::Decimal(
                 Decimal128Builder::with_capacity(capacity)
-                    .with_precision_and_scale(
-                        u8::try_from(d.precision()).map_err(|e| Error::DataInvalid {
-                            message: "Decimal precision exceeds Arrow range".to_string(),
-                            source: Some(Box::new(e)),
-                        })?,
-                        i8::try_from(d.scale()).map_err(|e| Error::DataInvalid {
-                            message: "Decimal scale exceeds Arrow range".to_string(),
-                            source: Some(Box::new(e)),
-                        })?,
-                    )
-                    .map_err(|e| Error::DataInvalid {
-                        message: format!("Failed to create Decimal128Builder: {e}"),
-                        source: Some(Box::new(e)),
-                    })?,
+                    .with_data_type(paimon_type_to_arrow(data_type)?),
             ),
             DataType::Array(a) => Self::Array {
                 field: Arc::new(paimon_type_to_arrow_field("element", a.element_type())?),
@@ -1661,6 +1663,7 @@ impl ColumnBuilder {
             Self::TimestampUs(b) => b.append_null(),
             Self::TimestampNs(b) => b.append_null(),
             Self::Decimal(b) => b.append_null(),
+            Self::Decimal256(b) => b.append_null(),
             Self::Vector {
                 size,
                 validities,
@@ -1744,6 +1747,14 @@ impl ColumnBuilder {
             }
             (Self::TimestampNs(b), DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)) => {
                 b.append_value(read_timestamp_value(input, TimeUnit::Nanosecond)?);
+            }
+            (Self::Decimal256(b), DataType::Decimal(_)) => {
+                let value = crate::common::decimal::decode_decimal256(&input.read_bytes()?)
+                    .ok_or_else(|| Error::DataInvalid {
+                        message: "Invalid Decimal256 BigInteger bytes".into(),
+                        source: None,
+                    })?;
+                b.append_value(value);
             }
             (Self::Decimal(b), DataType::Decimal(d)) => {
                 let value = if d.precision() <= 18 {
@@ -1891,6 +1902,7 @@ impl ColumnBuilder {
             Self::TimestampUs(mut b) => Arc::new(b.finish()),
             Self::TimestampNs(mut b) => Arc::new(b.finish()),
             Self::Decimal(mut b) => Arc::new(b.finish()),
+            Self::Decimal256(mut b) => Arc::new(b.finish()),
             Self::Array {
                 field,
                 offsets,
@@ -2703,13 +2715,7 @@ fn overlapping_ranges(ranges: &[RowRange], start: usize, end: usize) -> &[RowRan
 }
 
 fn i128_to_java_bigint_bytes(value: i128) -> Vec<u8> {
-    let bytes = value.to_be_bytes();
-    let pad = if value < 0 { 0xff } else { 0x00 };
-    let mut idx = 0;
-    while idx + 1 < bytes.len() && bytes[idx] == pad && ((bytes[idx + 1] & 0x80) == (pad & 0x80)) {
-        idx += 1;
-    }
-    bytes[idx..].to_vec()
+    crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
 }
 
 fn java_bigint_bytes_to_i128(bytes: &[u8]) -> crate::Result<i128> {

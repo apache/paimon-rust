@@ -25,8 +25,9 @@
 
 use crate::error::*;
 use crate::spec::binary_row::BinaryRow;
-use crate::spec::types::DataType;
+use crate::spec::types::{DataType, DecimalType};
 use crate::spec::{is_row_tracking_column, DataField};
+use arrow_buffer::i256;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -88,6 +89,45 @@ pub enum Datum {
         value: Vec<u8>,
         metadata: Vec<u8>,
     },
+    /// Unscaled coefficient for DECIMAL with precision 39 through 76.
+    Decimal256 {
+        #[serde(with = "serde_with::As::<serde_with::DisplayFromStr>")]
+        unscaled: i256,
+        precision: u32,
+        scale: u32,
+    },
+}
+
+impl Datum {
+    pub(crate) fn decimal_parts(&self) -> Option<(i256, u32)> {
+        match self {
+            Self::Decimal {
+                unscaled, scale, ..
+            } => Some((i256::from(*unscaled), *scale)),
+            Self::Decimal256 {
+                unscaled, scale, ..
+            } => Some((*unscaled, *scale)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn decimal(unscaled: i256, ty: &DecimalType) -> Option<Self> {
+        let precision = ty.precision();
+        let scale = ty.scale();
+        Some(if ty.is_wide() {
+            Self::Decimal256 {
+                unscaled,
+                precision,
+                scale,
+            }
+        } else {
+            Self::Decimal {
+                unscaled: unscaled.to_i128()?,
+                precision,
+                scale,
+            }
+        })
+    }
 }
 
 impl fmt::Display for Datum {
@@ -106,6 +146,9 @@ impl fmt::Display for Datum {
             Self::Timestamp { millis, nanos } => write!(f, "TS({millis},{nanos})"),
             Self::LocalZonedTimestamp { millis, nanos } => write!(f, "LZTS({millis},{nanos})"),
             Self::Decimal {
+                unscaled, scale, ..
+            } => write!(f, "DEC({unscaled},s{scale})"),
+            Self::Decimal256 {
                 unscaled, scale, ..
             } => write!(f, "DEC({unscaled},s{scale})"),
             Self::Bytes(v) => write!(f, "BYTES(len={})", v.len()),
@@ -169,18 +212,11 @@ pub(crate) fn datum_cmp(lhs: &Datum, rhs: &Datum) -> Option<Ordering> {
                 nanos: nb,
             },
         ) => (ma, na).partial_cmp(&(mb, nb)),
-        (
-            Datum::Decimal {
-                unscaled: ua,
-                scale: sa,
-                ..
-            },
-            Datum::Decimal {
-                unscaled: ub,
-                scale: sb,
-                ..
-            },
-        ) => decimal_cmp(*ua, *sa, *ub, *sb),
+        (Datum::Decimal { .. } | Datum::Decimal256 { .. }, _) => {
+            let (a, sa) = lhs.decimal_parts()?;
+            let (b, sb) = rhs.decimal_parts()?;
+            Some(decimal_cmp(a, sa, b, sb))
+        }
         (Datum::Bytes(a), Datum::Bytes(b)) => Some(java_bytes_cmp(a, b)),
         (
             Datum::Variant {
@@ -202,61 +238,19 @@ pub(crate) fn datum_cmp(lhs: &Datum, rhs: &Datum) -> Option<Ordering> {
     }
 }
 
-/// Compare two decimals by mathematical value.
-///
-/// Compares the sign, decimal exponent, then significant digits. Padding the
-/// shorter significand with trailing zeroes is equivalent to normalizing both
-/// values to the larger scale, without overflowing `i128`.
-fn decimal_cmp(ua: i128, sa: u32, ub: i128, sb: u32) -> Option<Ordering> {
-    if sa == sb {
-        return Some(ua.cmp(&ub));
+/// Align scales exactly. If the scaled magnitude overflows it is larger than
+/// any representable coefficient of the same sign on the other side.
+fn decimal_cmp(a: i256, sa: u32, b: i256, sb: u32) -> Ordering {
+    if sa == sb || a == i256::ZERO || b == i256::ZERO {
+        return a.cmp(&b);
     }
-    let normalized = if sa < sb {
-        10_i128
-            .checked_pow(sb - sa)
-            .and_then(|factor| ua.checked_mul(factor))
-            .map(|scaled| scaled.cmp(&ub))
-    } else {
-        10_i128
-            .checked_pow(sa - sb)
-            .and_then(|factor| ub.checked_mul(factor))
-            .map(|scaled| ua.cmp(&scaled))
-    };
-    if normalized.is_some() {
-        return normalized;
+    if sa > sb {
+        return decimal_cmp(b, sb, a, sa).reverse();
     }
-
-    let sign_a = ua.signum();
-    let sign_b = ub.signum();
-    if sign_a != sign_b {
-        return Some(sign_a.cmp(&sign_b));
-    }
-    if sign_a == 0 {
-        return Some(Ordering::Equal);
-    }
-
-    let digits_a = ua.unsigned_abs().to_string();
-    let digits_b = ub.unsigned_abs().to_string();
-    let exponent_a = digits_a.len() as i64 - i64::from(sa);
-    let exponent_b = digits_b.len() as i64 - i64::from(sb);
-    let mut magnitude = exponent_a.cmp(&exponent_b);
-    if magnitude == Ordering::Equal {
-        let a = digits_a.as_bytes();
-        let b = digits_b.as_bytes();
-        for index in 0..a.len().max(b.len()) {
-            let digit_a = a.get(index).copied().unwrap_or(b'0');
-            let digit_b = b.get(index).copied().unwrap_or(b'0');
-            magnitude = digit_a.cmp(&digit_b);
-            if magnitude != Ordering::Equal {
-                break;
-            }
-        }
-    }
-    Some(if sign_a < 0 {
-        magnitude.reverse()
-    } else {
-        magnitude
-    })
+    i256::from(10)
+        .checked_pow(sb - sa)
+        .and_then(|factor| a.checked_mul(factor))
+        .map_or_else(|| a.cmp(&i256::ZERO), |scaled| scaled.cmp(&b))
 }
 
 /// Match Java `CompareUtils.compare(byte[], byte[])`, which compares bytes as
@@ -292,9 +286,15 @@ pub enum PredicateOperator {
     NotBetween,
     BBoxIntersects,
     IsNaN,
+    MatchAny,
+    MatchAll,
 }
 
 impl PredicateOperator {
+    pub(crate) fn is_text_match(self) -> bool {
+        matches!(self, Self::MatchAny | Self::MatchAll)
+    }
+
     /// The operator selecting the complement of the non-NULL rows, matching
     /// Java `LeafFunction.negate`. `None` when there is no such operator.
     fn negate(self) -> Option<Self> {
@@ -319,6 +319,8 @@ impl PredicateOperator {
             | Self::ArrayContainsAll
             | Self::BBoxIntersects
             | Self::IsNaN
+            | Self::MatchAny
+            | Self::MatchAll
             | Self::Like => return None,
         })
     }
@@ -353,6 +355,8 @@ impl fmt::Display for PredicateOperator {
             Self::StartsWith => write!(f, "STARTS_WITH"),
             Self::EndsWith => write!(f, "ENDS_WITH"),
             Self::Contains => write!(f, "CONTAINS"),
+            Self::MatchAny => write!(f, "MATCH_ANY"),
+            Self::MatchAll => write!(f, "MATCH_ALL"),
             Self::ArrayContains => write!(f, "ARRAY_CONTAINS"),
             Self::ArraysOverlap => write!(f, "ARRAYS_OVERLAP"),
             Self::ArrayContainsAll => write!(f, "ARRAY_CONTAINS_ALL"),
@@ -390,11 +394,11 @@ pub enum Predicate {
         /// multiple for In/NotIn).
         literals: Vec<Datum>,
     },
-    /// A comparison on a field inside a ROW. Like Java's NestedFieldTransform,
+    /// A comparison on a field inside a ROW or `ARRAY<ROW>`. Like Java's nested transforms,
     /// this is distinct from a top-level leaf: root-column statistics and file
     /// indexes cannot be used to prune it. Paths retain stable field identities.
     NestedLeaf {
-        /// Enclosing top-level ROW field in the predicate schema.
+        /// Enclosing top-level field in the predicate schema.
         root: Box<DataField>,
         /// Index of the root in the current evaluation schema.
         index: usize,
@@ -418,6 +422,17 @@ pub enum Predicate {
 }
 
 impl Predicate {
+    pub(crate) fn contains_text_match(&self) -> bool {
+        match self {
+            Self::Leaf { op, .. } | Self::NestedLeaf { op, .. } => op.is_text_match(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::contains_text_match)
+            }
+            Self::Not(inner) => inner.contains_text_match(),
+            Self::AlwaysTrue | Self::AlwaysFalse => false,
+        }
+    }
+
     /// Validate a nested reference against its original schema. Keeping the root,
     /// every field id and each type together prevents a remap from substituting
     /// a same-named but unrelated field.
@@ -981,6 +996,8 @@ fn rest_leaf_function(op: PredicateOperator) -> &'static str {
         PredicateOperator::StartsWith => "STARTS_WITH",
         PredicateOperator::EndsWith => "ENDS_WITH",
         PredicateOperator::Contains => "CONTAINS",
+        PredicateOperator::MatchAny => "MATCH_ANY",
+        PredicateOperator::MatchAll => "MATCH_ALL",
         PredicateOperator::ArrayContains => "ARRAY_CONTAINS",
         PredicateOperator::ArraysOverlap => "ARRAYS_OVERLAP",
         PredicateOperator::BBoxIntersects => "BBOX_INTERSECTS",
@@ -1092,8 +1109,17 @@ fn parse_rest_leaf(
 
     let function = str_prop(value, "function")?;
     let double = DataType::Double(Default::default());
+    let string = DataType::VarChar(crate::spec::VarCharType::string_type());
     let literal_data_type = match function {
         "BBOX_INTERSECTS" => &double,
+        "MATCH_ANY" | "MATCH_ALL" => {
+            if !matches!(data_type, DataType::Char(_) | DataType::VarChar(_)) {
+                return Err(rest_json_err(format!(
+                    "{function} requires a character string field, got {data_type:?}"
+                )));
+            }
+            &string
+        }
         "ARRAY_CONTAINS" | "ARRAYS_OVERLAP" | "ARRAY_CONTAINS_ALL" => match data_type {
             DataType::Array(array) => array.element_type(),
             other => {
@@ -1153,6 +1179,13 @@ fn parse_rest_leaf(
         "STARTS_WITH" => binary(one_literal()?, &|l| builder.starts_with(field, l)),
         "ENDS_WITH" => binary(one_literal()?, &|l| builder.ends_with(field, l)),
         "CONTAINS" => binary(one_literal()?, &|l| builder.contains(field, l)),
+        "MATCH_ANY" | "MATCH_ALL" => match literals.as_slice() {
+            [Some(Datum::String(query)), Some(Datum::String(options))] => {
+                builder.text_match(field, query, function == "MATCH_ALL", options)
+            }
+            [None, _] | [_, None] => Ok(Predicate::AlwaysFalse),
+            _ => Err(rest_json_err(format!("{function} needs two literals"))),
+        },
         "BBOX_INTERSECTS" => {
             let [Some(Datum::Double(a)), Some(Datum::Double(b)), Some(Datum::Double(c)), Some(Datum::Double(d))] =
                 literals.as_slice()
@@ -1296,7 +1329,7 @@ fn json_to_datum(value: &serde_json::Value, data_type: &DataType) -> Result<Datu
             .ok_or_else(type_err),
         DataType::Decimal(decimal) => value
             .as_str()
-            .and_then(|s| decimal_literal(s, decimal.precision(), decimal.scale()))
+            .and_then(|s| decimal_literal(s, decimal))
             .ok_or_else(type_err),
         other => Err(rest_json_err(format!(
             "literal conversion for type {other:?} is not supported"
@@ -1345,47 +1378,9 @@ fn millis_and_nanos(instant: chrono::DateTime<chrono::Utc>) -> (i64, i32) {
 
 /// `None` when the rounded value no longer fits `precision`, where Java gives a
 /// null literal.
-fn decimal_literal(text: &str, precision: u32, scale: u32) -> Option<Datum> {
-    let (negative, digits) = match text.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    if whole.is_empty() && fraction.is_empty()
-        || !whole
-            .chars()
-            .chain(fraction.chars())
-            .all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    let mut unscaled: i128 = 0;
-    for c in whole.chars().chain(fraction.chars()) {
-        unscaled = unscaled
-            .checked_mul(10)?
-            .checked_add(i128::from(c as u8 - b'0'))?;
-    }
-    let literal_scale = fraction.len() as u32;
-    if literal_scale > scale {
-        let divisor = 10i128.checked_pow(literal_scale - scale)?;
-        let (quotient, remainder) = (unscaled / divisor, unscaled % divisor);
-        // HALF_UP on the magnitude, before the sign is applied; `remainder * 2`
-        // can overflow at 38 digits.
-        unscaled = quotient + i128::from(remainder >= divisor - remainder);
-    } else {
-        unscaled = unscaled.checked_mul(10i128.checked_pow(scale - literal_scale)?)?;
-    }
-    let digit_count = unscaled.checked_ilog10().map_or(1, |log| log + 1);
-    // Java counts the digits of the rounded value, dropping leading zeros, so
-    // `0.05` at scale 2 has precision 1.
-    if digit_count > precision {
-        return None;
-    }
-    Some(Datum::Decimal {
-        unscaled: if negative { -unscaled } else { unscaled },
-        precision,
-        scale,
-    })
+fn decimal_literal(text: &str, ty: &DecimalType) -> Option<Datum> {
+    let value = crate::common::decimal::decimal_text(text, ty.precision(), ty.scale()).ok()??;
+    Datum::decimal(value, ty)
 }
 
 fn int_datum(value: &serde_json::Value, build: impl Fn(i64) -> Option<Datum>) -> Result<Datum> {
@@ -1902,7 +1897,9 @@ impl PredicateBuilder {
         })
     }
 
-    /// Resolve a nested ROW input independently of a predicate operator.
+    /// Resolve a nested ROW input or project one child of an `ARRAY<ROW>`.
+    /// For example, pass `builder.nested_field("items", &["id"])?` to
+    /// `array_contains` to test membership in the array of item IDs.
     /// Path components are separate names, so dots in real column names remain
     /// unambiguous. NULL at any parent yields NULL during evaluation.
     ///
@@ -1925,7 +1922,10 @@ impl PredicateBuilder {
             });
         }
         let root = self.fields[index].clone();
-        let mut current = root.data_type();
+        let mut current = match root.data_type() {
+            DataType::Array(array) if path.len() == 1 => array.element_type(),
+            ty => ty,
+        };
         let mut resolved = Vec::with_capacity(path.len());
         for name in path {
             let DataType::Row(row) = current else {
@@ -1949,8 +1949,14 @@ impl PredicateBuilder {
                     message: format!("Nested field '{name}' is missing or ambiguous"),
                 });
             }
-            resolved.push(field[0].clone());
             current = field[0].data_type();
+            let mut child = field[0].clone();
+            if matches!(root.data_type(), DataType::Array(_)) {
+                // A null ROW element also produces a null child value.
+                let element = current.copy_with_nullable(true)?;
+                child = child.with_data_type(DataType::Array(crate::spec::ArrayType::new(element)));
+            }
+            resolved.push(child);
         }
         Ok(FieldRef {
             root: Box::new(root),
@@ -1997,6 +2003,45 @@ impl PredicateBuilder {
         literal: Datum,
     ) -> Result<Predicate> {
         self.leaf(field, PredicateOperator::GtEq, vec![literal])
+    }
+
+    /// Match at least one query term using the default full-text analyzer.
+    pub fn match_any(&self, field: &str, query: &str) -> Result<Predicate> {
+        self.text_match(field, query, false, "{}")
+    }
+
+    /// Match every distinct query term using the default full-text analyzer.
+    pub fn match_all(&self, field: &str, query: &str) -> Result<Predicate> {
+        self.text_match(field, query, true, "{}")
+    }
+
+    /// Match analyzed terms in a CHAR or VARCHAR column. Use
+    /// [`CoreOptions::full_text_match_options`](crate::spec::CoreOptions::full_text_match_options)
+    /// to bind the table's analyzer settings to the predicate.
+    pub fn text_match(
+        &self,
+        field: &str,
+        query: &str,
+        all: bool,
+        options: &str,
+    ) -> Result<Predicate> {
+        let options: std::collections::BTreeMap<String, String> = serde_json::from_str(options)
+            .map_err(|error| Error::ConfigInvalid {
+                message: format!("Invalid full-text options: {error}"),
+            })?;
+        let op = if all {
+            PredicateOperator::MatchAll
+        } else {
+            PredicateOperator::MatchAny
+        };
+        self.leaf(
+            field,
+            op,
+            vec![
+                Datum::String(query.to_string()),
+                Datum::String(serde_json::json!(options).to_string()),
+            ],
+        )
     }
 
     /// Closed XY envelope intersection on a planar GEOMETRY field.
@@ -2386,7 +2431,10 @@ impl PredicateBuilder {
                 return Ok(());
             }
             PredicateOperator::ArraysOverlap | PredicateOperator::ArrayContainsAll => return Ok(()),
-            PredicateOperator::Between | PredicateOperator::NotBetween => (2, literals.len()),
+            PredicateOperator::Between
+            | PredicateOperator::NotBetween
+            | PredicateOperator::MatchAny
+            | PredicateOperator::MatchAll => (2, literals.len()),
             _ => (1, literals.len()),
         };
         if actual != expected {
@@ -2425,7 +2473,10 @@ pub(crate) fn validate_datum_matches_type(datum: &Datum, data_type: &DataType) -
                 Datum::LocalZonedTimestamp { .. },
                 DataType::LocalZonedTimestamp(_)
             )
-            | (Datum::Decimal { .. }, DataType::Decimal(_))
+            | (
+                Datum::Decimal { .. } | Datum::Decimal256 { .. },
+                DataType::Decimal(_)
+            )
             | (Datum::Bytes(_), DataType::Binary(_))
             | (Datum::Bytes(_), DataType::VarBinary(_))
             | (Datum::Bytes(_), DataType::Blob(_))
@@ -2516,16 +2567,7 @@ pub(crate) fn extract_datum(
             let (millis, nanos) = row.get_timestamp_raw(pos, ts.precision())?;
             Datum::LocalZonedTimestamp { millis, nanos }
         }
-        DataType::Decimal(dec) => {
-            let precision = dec.precision();
-            let scale = dec.scale();
-            let unscaled = row.get_decimal_unscaled(pos, precision)?;
-            Datum::Decimal {
-                unscaled,
-                precision,
-                scale,
-            }
-        }
+        DataType::Decimal(dec) => row.get_decimal(pos, dec)?,
         DataType::Binary(_) | DataType::VarBinary(_) | DataType::Geometry(_) => {
             Datum::Bytes(row.get_binary(pos)?.to_vec())
         }
@@ -2674,6 +2716,16 @@ fn java_eq(lhs: &Datum, rhs: &Datum) -> bool {
 }
 
 fn eval_row_leaf(op: PredicateOperator, datum: Option<&Datum>, literals: &[Datum]) -> Result<bool> {
+    if op.is_text_match() {
+        return match datum {
+            None => Ok(false),
+            Some(Datum::String(text)) => Ok(crate::ftindex::predicate_matcher(literals)?
+                .matches(text, op == PredicateOperator::MatchAll)),
+            _ => Err(Error::ConfigInvalid {
+                message: format!("{op} requires a string field"),
+            }),
+        };
+    }
     if op == PredicateOperator::BBoxIntersects {
         let invalid = |error| Error::DataInvalid {
             message: "Invalid bounding-box predicate or WKB geometry".into(),
@@ -2761,6 +2813,9 @@ fn eval_leaf(op: PredicateOperator, datum: Option<&Datum>, literals: &[Datum]) -
                     ),
                 },
                 PredicateOperator::BBoxIntersects => unreachable!("evaluated on WKB in eval_row_leaf"),
+                PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+                    unreachable!("term predicates use the full-text analyzer in eval_row_leaf")
+                }
                 PredicateOperator::Between => eval_between(val, literals),
                 PredicateOperator::NotBetween => !eval_between(val, literals),
                 PredicateOperator::ArrayContains
@@ -3646,6 +3701,35 @@ mod tests {
     }
 
     // ======================== Decimal equivalence ========================
+
+    #[test]
+    fn decimal256_compare_across_widths_and_scales() {
+        let one = Datum::Decimal {
+            unscaled: 1,
+            precision: 1,
+            scale: 0,
+        };
+        let two = Datum::Decimal {
+            unscaled: 2,
+            precision: 1,
+            scale: 0,
+        };
+        let almost_one = Datum::Decimal256 {
+            unscaled: "9".repeat(76).parse().unwrap(),
+            precision: 76,
+            scale: 76,
+        };
+        assert!(almost_one < one);
+        assert!(almost_one < two);
+        let wide = Datum::Decimal256 {
+            unscaled: i256::from(10).wrapping_pow(75),
+            precision: 76,
+            scale: 75,
+        };
+        assert_eq!(one, wide);
+        let json = serde_json::to_string(&wide).unwrap();
+        assert_eq!(serde_json::from_str::<Datum>(&json).unwrap(), wide);
+    }
 
     #[test]
     fn test_decimal_eq_same_scale() {
@@ -4886,6 +4970,27 @@ mod tests {
                 Predicate::from_rest_json(&json, &fields).is_err(),
                 "DATE literal must be rejected: {json}"
             );
+        }
+    }
+
+    #[test]
+    fn test_from_rest_json_text_match_null_literals() {
+        let fields = test_fields();
+        for function in ["MATCH_ANY", "MATCH_ALL"] {
+            for literals in [r#"[null,"{}"]"#, r#"["service",null]"#, "[null,null]"] {
+                let json = rest_leaf_json_typed(function, "name", "STRING", literals);
+                assert_eq!(
+                    Predicate::from_rest_json(&json, &fields).unwrap(),
+                    Predicate::AlwaysFalse,
+                    "{json}"
+                );
+            }
+            for literals in [r#"[null,"{}",null]"#, "[null,1]"] {
+                let json = rest_leaf_json_typed(function, "name", "STRING", literals);
+                assert!(Predicate::from_rest_json(&json, &fields).is_err(), "{json}");
+            }
+            let json = rest_leaf_json(function, "id", "[null,null]");
+            assert!(Predicate::from_rest_json(&json, &fields).is_err(), "{json}");
         }
     }
 

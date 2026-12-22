@@ -5180,9 +5180,9 @@ dependencies = [
 
 [[package]]
 name = "paimon-ftindex-core"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1535389a0dc1c5ee3ff33db20e115bf9cf8eaec5566b7c72113073331b4f64"
+checksum = "f8151dc78981d9081d46eed681d9df6c2ff517d73062cfb3011a93cfd27ee8d8"
 dependencies = [
  "icu_segmenter",
  "levenshtein_automata",
@@ -5261,9 +5261,9 @@ dependencies = [
 
 [[package]]
 name = "paimon-vindex-core"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c17442460f95709968b242a266fa0eb72332f5d8fb4b5412a2e569e9dac3292d"
+checksum = "127424e0df9ef3d9981e49a826353d4c0552fe80132c3d14f8ac03df58d9588a"
 dependencies = [
  "half",
  "matrixmultiply",

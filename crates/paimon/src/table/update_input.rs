@@ -25,11 +25,11 @@ use arrow_array::{
     GenericListArray, Int64Array, LargeListArray, ListArray, MapArray, OffsetSizeTrait,
     RecordBatch, StringArray, StructArray,
 };
-use arrow_buffer::OffsetBuffer;
+use arrow_buffer::{i256, OffsetBuffer};
 use arrow_schema::{DataType, Schema, TimeUnit};
 
 mod binary;
-mod decimal;
+pub(super) mod decimal;
 pub(super) mod encoded;
 
 /// PyPaimon distinguishes evaluated assignments (safe casts) from row-ID
@@ -914,7 +914,7 @@ fn cast_to_string(array: &ArrayRef, target: &DataType) -> crate::Result<ArrayRef
         .map_err(|error| invalid(error.to_string()))
 }
 
-fn parse_decimal_text(value: &str, precision: u8, scale: i8) -> crate::Result<i128> {
+fn parse_decimal_text(value: &str, precision: u8, scale: i8) -> crate::Result<i256> {
     let invalid_value = || invalid(format!("Invalid decimal assignment: {value}"));
     let (mantissa, exponent) = value
         .split_once(['e', 'E'])
@@ -945,14 +945,14 @@ fn parse_decimal_text(value: &str, precision: u8, scale: i8) -> crate::Result<i1
     }
     let significant = digits.trim_start_matches('0');
     if significant.is_empty() {
-        return Ok(0);
+        return Ok(i256::ZERO);
     }
     if significant.len() as i64 + shift.max(0) > i64::from(precision) {
         return Err(invalid("Decimal assignment exceeds target precision"));
     }
-    let mut unscaled = significant.parse::<i128>().map_err(|_| invalid_value())?;
+    let mut unscaled = significant.parse::<i256>().map_err(|_| invalid_value())?;
     if shift > 0 {
-        unscaled *= 10_i128.pow(shift as u32);
+        unscaled *= i256::from(10).wrapping_pow(shift as u32);
     }
     Ok(if negative { -unscaled } else { unscaled })
 }
@@ -1239,7 +1239,7 @@ fn constructor_accepts(source: &DataType, target: &DataType) -> bool {
 // Arrow C++ converts the binary mantissa using half-to-even rounding. Scaling
 // in f64 first (Arrow Rust's generic cast) introduces a second rounding step,
 // changing values such as 2.675 -> DECIMAL(10, 2) from 2.67 to 2.68.
-fn float_to_decimal(value: f64, single: bool, precision: u8, scale: i8) -> crate::Result<i128> {
+fn float_to_decimal(value: f64, single: bool, precision: u8, scale: i8) -> crate::Result<i256> {
     let overflow = || invalid("Floating update value exceeds decimal precision");
     if !value.is_finite() {
         return Err(overflow());
@@ -1254,31 +1254,36 @@ fn float_to_decimal(value: f64, single: bool, precision: u8, scale: i8) -> crate
     if absolute > limit {
         return Err(overflow());
     }
-    let round_shift = |value: u128, bits: u32| -> u128 {
+    let round_shift = |value: i256, bits: u32| {
         if bits == 0 {
             return value;
         }
-        if bits >= 128 {
-            return 0; // The intermediate values are bounded by 10^38.
-        }
+        let Ok(bits) = u8::try_from(bits) else {
+            return i256::ZERO;
+        };
         let whole = value >> bits;
-        let remainder = value & ((1_u128 << bits) - 1);
-        let half = 1_u128 << (bits - 1);
-        whole + u128::from(remainder > half || (remainder == half && whole & 1 != 0))
+        let remainder = value - (whole << bits);
+        let half = i256::ONE << (bits - 1);
+        if remainder > half || (remainder == half && whole & i256::ONE != i256::ZERO) {
+            whole + i256::ONE
+        } else {
+            whole
+        }
     };
     let unscaled = if scale < 0 {
         // C++ uses nearbyint in the floating domain for negative scales.
-        (absolute * 10_f64.powi(i32::from(scale))).round_ties_even() as u128
+        i256::from_f64((absolute * 10_f64.powi(i32::from(scale))).round_ties_even())
+            .ok_or_else(overflow)?
     } else if absolute == 0.0 {
-        0
+        i256::ZERO
     } else {
         let bits = absolute.to_bits();
         let raw_exponent = ((bits >> 52) & 0x7ff) as i32;
-        let mut mantissa = u128::from(bits & ((1_u64 << 52) - 1));
+        let mut mantissa = bits & ((1_u64 << 52) - 1);
         let mut exponent = if raw_exponent == 0 {
             -1074
         } else {
-            mantissa |= 1_u128 << 52;
+            mantissa |= 1_u64 << 52;
             raw_exponent - 1023 - 52
         };
         // Normalize subnormals just like frexp; float32 mantissas use 24 bits.
@@ -1290,54 +1295,64 @@ fn float_to_decimal(value: f64, single: bool, precision: u8, scale: i8) -> crate
             exponent += 29;
         }
         let scale = scale as u32;
+        let mantissa = i256::from_i128(i128::from(mantissa));
+        let pow10 = |exp| i256::from(10).wrapping_pow(exp);
         if exponent >= 0 {
-            let value = mantissa
-                .checked_mul(10_u128.pow(scale))
+            let value = mantissa.checked_mul(pow10(scale)).ok_or_else(overflow)?;
+            let factor = i256::from(2)
+                .checked_pow(exponent as u32)
                 .ok_or_else(overflow)?;
-            let factor = 1_u128.checked_shl(exponent as u32).ok_or_else(overflow)?;
             value.checked_mul(factor).ok_or_else(overflow)?
         } else {
             let mut right = (-exponent) as u32;
             // Match C++'s bounded decimal arithmetic and its rounding order
             // when the target scale is too large for a single multiplication.
-            let safe_scale = if single { 30 } else { 22 };
+            let max_precision = if precision <= arrow_schema::DECIMAL128_MAX_PRECISION {
+                arrow_schema::DECIMAL128_MAX_PRECISION
+            } else {
+                arrow_schema::DECIMAL256_MAX_PRECISION
+            };
+            // A 24-bit or 53-bit mantissa needs at most 8 or 16 decimal digits.
+            let safe_scale = u32::from(max_precision) - if single { 8 } else { 16 };
             let first = scale.min(safe_scale);
-            let mut value = mantissa * 10_u128.pow(first);
+            let mut value = mantissa * pow10(first);
             let mut remaining = scale - first;
-            let step = (38 - u32::from(precision)).max(1);
+            let step = u32::from(max_precision - precision).max(1);
             let mut total_exp = 0;
             let mut total_shift = 0;
             while remaining > 0 && right > 0 {
                 let exp = remaining.min(step);
                 total_exp += exp;
-                let bits = right.min(10_u128.pow(total_exp).ilog2() + 1 - total_shift);
+                let bits = right.min(256 - pow10(total_exp).leading_zeros() - total_shift);
                 total_shift += bits;
                 value = round_shift(value, bits);
                 right -= bits;
-                value = value.checked_mul(10_u128.pow(exp)).ok_or_else(overflow)?;
+                value = value.checked_mul(pow10(exp)).ok_or_else(overflow)?;
                 remaining -= exp;
             }
-            value = value
-                .checked_mul(10_u128.pow(remaining))
-                .ok_or_else(overflow)?;
+            value = value.checked_mul(pow10(remaining)).ok_or_else(overflow)?;
             round_shift(value, right)
         }
     };
-    if unscaled >= 10_u128.pow(u32::from(precision)) {
+    if !arrow_data::decimal::is_validate_decimal256_precision(unscaled, precision) {
         return Err(overflow());
     }
     Ok(if value.is_sign_negative() {
-        -(unscaled as i128)
+        -unscaled
     } else {
-        unscaled as i128
+        unscaled
     })
 }
 
-fn cast_float_decimal(array: &ArrayRef, precision: u8, scale: i8) -> crate::Result<ArrayRef> {
+fn float_decimal_values(
+    array: &ArrayRef,
+    precision: u8,
+    scale: i8,
+) -> crate::Result<Vec<Option<i256>>> {
     let single = *array.data_type() == DataType::Float32;
     let values = arrow_cast::cast(array.as_ref(), &DataType::Float64)
         .map_err(|error| invalid(error.to_string()))?;
-    let values = values
+    values
         .as_any()
         .downcast_ref::<Float64Array>()
         .unwrap()
@@ -1347,12 +1362,7 @@ fn cast_float_decimal(array: &ArrayRef, precision: u8, scale: i8) -> crate::Resu
                 .map(|v| float_to_decimal(v, single, precision, scale))
                 .transpose()
         })
-        .collect::<crate::Result<Vec<_>>>()?;
-    Ok(Arc::new(
-        arrow_array::Decimal128Array::from(values)
-            .with_precision_and_scale(precision, scale)
-            .map_err(|error| invalid(error.to_string()))?,
-    ))
+        .collect()
 }
 
 fn cast_primitive(array: &ArrayRef, target: &DataType, mode: CastMode) -> crate::Result<ArrayRef> {
@@ -1484,8 +1494,9 @@ fn cast_primitive(array: &ArrayRef, target: &DataType, mode: CastMode) -> crate:
             .collect::<crate::Result<Vec<_>>>()?;
         return Ok(Arc::new(arrow_array::BooleanArray::from(values)));
     }
-    if source.is_string() {
-        if let DataType::Decimal128(precision, scale) = target {
+    if let DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale) = target
+    {
+        if source.is_string() {
             let text = arrow_cast::cast_with_options(array.as_ref(), &DataType::Utf8, &options)
                 .map_err(|error| invalid(error.to_string()))?;
             let values = text
@@ -1499,20 +1510,15 @@ fn cast_primitive(array: &ArrayRef, target: &DataType, mode: CastMode) -> crate:
                         .transpose()
                 })
                 .collect::<crate::Result<Vec<_>>>()?;
-            return Ok(Arc::new(
-                arrow_array::Decimal128Array::from(values)
-                    .with_precision_and_scale(*precision, *scale)
-                    .map_err(|error| invalid(error.to_string()))?,
-            ));
+            return crate::arrow::build_decimal_array(values, target);
         }
-    }
-    if matches!(source, DataType::Float32 | DataType::Float64) {
-        if let DataType::Decimal128(precision, scale) = target {
-            return cast_float_decimal(array, *precision, *scale);
+        if matches!(source, DataType::Float32 | DataType::Float64) {
+            let values = float_decimal_values(array, *precision, *scale)?;
+            return crate::arrow::build_decimal_array(values, target);
         }
-    }
-    if source.is_decimal() && matches!(target, DataType::Decimal128(..)) {
-        return decimal::cast_exact_decimal(array, target);
+        if source.is_decimal() {
+            return decimal::cast_exact_decimal(array, target);
+        }
     }
     if source.is_decimal() && target.is_integer() {
         return decimal::cast_to_integer(array, target, mode == CastMode::Constructor);
@@ -2513,12 +2519,12 @@ mod tests {
         ] {
             assert_eq!(
                 float_to_decimal(value, false, precision, scale).unwrap(),
-                expected
+                i256::from_i128(expected)
             );
         }
         assert_eq!(
             float_to_decimal(f64::from(0.1_f32), true, 38, 20).unwrap(),
-            10_000_000_149_011_611_938
+            i256::from_i128(10_000_000_149_011_611_938)
         );
         for value in [
             f64::NAN,
@@ -2530,6 +2536,43 @@ mod tests {
         ] {
             assert!(float_to_decimal(value, false, 5, 2).is_err());
         }
+    }
+
+    #[test]
+    fn decimal256_float_assignments_use_half_even_rounding() {
+        use arrow_array::Decimal256Array;
+        let input: ArrayRef = Arc::new(Float64Array::from(vec![Some(2.25), Some(-2.75), None]));
+        for precision in [39, 76] {
+            let actual = cast_assignment(&input, &DataType::Decimal256(precision, 1)).unwrap();
+            let expected =
+                Decimal256Array::from(vec![Some(i256::from(22)), Some(i256::from(-28)), None])
+                    .with_precision_and_scale(precision, 1)
+                    .unwrap();
+            assert_eq!(actual.to_data(), expected.to_data());
+        }
+        let input: ArrayRef = Arc::new(Float64Array::from(vec![2.675]));
+        let actual = cast_assignment(&input, &DataType::Decimal256(39, 2)).unwrap();
+        assert_eq!(
+            actual
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .unwrap()
+                .value(0),
+            i256::from(267)
+        );
+
+        let input: ArrayRef = Arc::new(Float32Array::from(vec![0.5]));
+        let actual = cast_assignment(&input, &DataType::Decimal256(76, 76)).unwrap();
+        assert_eq!(
+            actual
+                .as_any()
+                .downcast_ref::<Decimal256Array>()
+                .unwrap()
+                .value(0),
+            i256::from(5) * i256::from(10).wrapping_pow(75)
+        );
+        let overflow: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
+        assert!(cast_assignment(&overflow, &DataType::Decimal256(76, 76)).is_err());
     }
 
     fn test_map_type(key: DataType, value: DataType) -> DataType {

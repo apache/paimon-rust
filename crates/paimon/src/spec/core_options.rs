@@ -32,6 +32,8 @@ const GLOBAL_INDEX_FILTER_REFINE_FROM_DATA_OPTION: &str = "global-index.filter.r
 const GLOBAL_INDEX_ENABLED_OPTION: &str = "global-index.enabled";
 const GLOBAL_INDEX_SEARCH_MODE_OPTION: &str = "global-index.search-mode";
 const SCALAR_INDEX_SEARCH_MODE_OPTION: &str = "scalar-index.search-mode";
+pub(crate) const SCALAR_INDEX_MAX_SELECTION_RANGES: &str =
+    "data-evolution.scalar-index.max-selection-ranges";
 const SCALAR_INDEX_PREFILTER_SEARCH_MODE_OPTION: &str = "scalar-index.prefilter.search-mode";
 const VECTOR_INDEX_SEARCH_MODE_OPTION: &str = "vector-index.search-mode";
 const FULL_TEXT_INDEX_SEARCH_MODE_OPTION: &str = "full-text-index.search-mode";
@@ -741,6 +743,9 @@ impl<'a> CoreOptions<'a> {
             None => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("delta") => Ok(IncrementalScanMode::Delta),
+            Some(mode) if mode.eq_ignore_ascii_case("diff") && self.data_evolution_enabled() => {
+                Ok(IncrementalScanMode::Diff)
+            }
             Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
                 Ok(IncrementalScanMode::Changelog)
             }
@@ -1162,6 +1167,11 @@ impl<'a> CoreOptions<'a> {
         matches!(self.table_type(), Ok(TableType::FormatTable))
     }
 
+    pub(crate) fn is_object_table(&self) -> bool {
+        self.table_type()
+            .is_ok_and(|kind| kind == TableType::ObjectTable)
+    }
+
     pub fn path(&self) -> Option<&str> {
         self.options.get(PATH_OPTION).map(String::as_str)
     }
@@ -1233,6 +1243,24 @@ impl<'a> CoreOptions<'a> {
             &[SCALAR_INDEX_SEARCH_MODE_OPTION],
             GlobalIndexSearchMode::Full,
         )
+    }
+
+    /// Maximum merged candidate ranges for Data Evolution scalar batch scans.
+    /// Zero disables the limit.
+    pub fn scalar_index_max_selection_ranges(&self) -> crate::Result<usize> {
+        let Some(raw) = self.options.get(SCALAR_INDEX_MAX_SELECTION_RANGES) else {
+            return Ok(0);
+        };
+        raw.trim()
+            .parse::<i32>()
+            .ok()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "Option '{SCALAR_INDEX_MAX_SELECTION_RANGES}' must be a non-negative integer, got: {raw}"
+                ),
+                source: None,
+            })
     }
 
     /// Resolves scalar prefilter coverage for vector and full-text searches.
@@ -2880,6 +2908,31 @@ mod tests {
             core_options.global_index_search_mode().unwrap(),
             GlobalIndexSearchMode::Detail
         );
+    }
+
+    #[test]
+    fn test_scalar_index_max_selection_ranges() {
+        let parse = |value: &str| {
+            CoreOptions::new(&HashMap::from([(
+                SCALAR_INDEX_MAX_SELECTION_RANGES.into(),
+                value.into(),
+            )]))
+            .scalar_index_max_selection_ranges()
+        };
+        assert_eq!(
+            CoreOptions::new(&HashMap::new())
+                .scalar_index_max_selection_ranges()
+                .unwrap(),
+            0
+        );
+        assert_eq!(parse("0").unwrap(), 0);
+        assert_eq!(parse("100000").unwrap(), 100000);
+        for value in ["-1", "2147483648", "invalid"] {
+            assert!(parse(value)
+                .unwrap_err()
+                .to_string()
+                .contains(SCALAR_INDEX_MAX_SELECTION_RANGES));
+        }
     }
 
     #[test]

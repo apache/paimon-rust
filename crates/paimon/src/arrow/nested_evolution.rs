@@ -252,10 +252,8 @@ pub(crate) fn evolve_column(
     source_type: &DataType,
     target_type: &DataType,
 ) -> crate::Result<ArrayRef> {
-    // DECIMAL has at most 38 digits in Paimon, but Arrow metadata may use the
-    // wider Decimal256 storage for the same logical type. Normalize storage
-    // before dispatching Java numeric executors, preserving precision/scale.
-    if matches!(source_type, DataType::Decimal(_))
+    // Parquet may use Decimal256 storage even for a Decimal128 logical type.
+    if matches!(source_type, DataType::Decimal(d) if !d.is_wide())
         && matches!(source.data_type(), ArrowDataType::Decimal256(_, _))
     {
         let source_arrow = paimon_type_to_arrow(source_type)?;
@@ -783,7 +781,7 @@ pub fn visible_generic_list<O: OffsetSizeTrait>(
     })
 }
 
-fn visible_list(source: &ArrayRef) -> crate::Result<ListArray> {
+pub(super) fn visible_list(source: &ArrayRef) -> crate::Result<ListArray> {
     if let Some(list) = source
         .as_any()
         .downcast_ref::<arrow_array::LargeListArray>()

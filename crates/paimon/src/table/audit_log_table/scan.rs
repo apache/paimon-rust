@@ -17,11 +17,11 @@
 
 //! Audit scan wrapper: retain row versions and only forward safe pruning.
 
-use super::{TableScan, TableScanKind};
-use crate::spec::MergeEngine;
+use super::{ScanTable, TableScan, TableScanKind};
+use crate::spec::{DataField, MergeEngine};
 use crate::table::kv_file_reader::retain_primary_key_conjuncts;
 use crate::table::merge_tree_split_generator::{merge_tree_split_for_batch, KeyComparator};
-use crate::table::{DataSplit, Plan, ReadBuilder};
+use crate::table::{DataSplit, Plan, ReadBuilder, Table};
 use std::collections::HashMap;
 
 /// Plans current-state audit reads over the wrapped table's files.
@@ -49,14 +49,112 @@ impl<'a> AuditLogScan<'a> {
         Self { scan }
     }
 
+    /// Resolve a projected audit schema by position after branch row-type
+    /// validation. Names exposed to the caller and metadata IDs stay unchanged.
+    pub fn branch_read_type(&self, branch: &Table, fields: &[DataField]) -> Vec<DataField> {
+        let TableScanKind::Paimon(inner) = &self.scan.0 else {
+            return fields.to_vec();
+        };
+        if inner.table.branch() == branch.branch() {
+            return fields.to_vec();
+        }
+        let ids: HashMap<_, _> = inner
+            .table
+            .schema()
+            .fields()
+            .iter()
+            .zip(branch.schema().fields())
+            .map(|(logical, physical)| (logical.id(), physical.id()))
+            .collect();
+        fields
+            .iter()
+            .cloned()
+            .map(|field| {
+                let id = ids.get(&field.id()).copied().unwrap_or(field.id());
+                field.with_id(id)
+            })
+            .collect()
+    }
+
+    /// Keep the owning table with each plan so audit readers resolve branch-local
+    /// schema IDs and deletion files against the correct metadata namespace.
+    pub async fn plan_branches(&self) -> crate::Result<Vec<(Table, Plan)>> {
+        let TableScanKind::Paimon(inner) = &self.scan.0 else {
+            return Err(crate::Error::Unsupported {
+                message: "Format tables do not support audit log batch scan".into(),
+            });
+        };
+        let table = &*inner.table;
+        let Some((mut first, mut second)) =
+            crate::table::system_table::branch_scan::branch_pair(table).await?
+        else {
+            return Ok(vec![(table.clone(), self.plan().await?)]);
+        };
+        // Keep the requested audit metadata consistent across branch readers.
+        let key = "table-read.sequence-number.enabled";
+        if let Some(enabled) = table.schema().options().get(key) {
+            let metadata = HashMap::from([(key.to_owned(), enabled.clone())]);
+            first = first.copy_with_options(metadata.clone());
+            second = second.copy_with_options(metadata);
+        }
+        let for_branch = |table: &Table| {
+            let mut scan = inner.clone();
+            // Leave residual filtering to the owning reader after selection.
+            scan.data_predicates.clear();
+            scan.bucket_predicate = None;
+            // A preferred branch with only unmerged L0 files must not hide
+            // the other branch's visible rows. Incremental scans keep L0.
+            scan.scan_all_files = !crate::table::system_table::branch_scan::skip_level_zero(table);
+            scan.table = ScanTable::Owned(std::sync::Arc::new(table.clone()));
+            Self {
+                // A projected ID from the original branch can refer to a
+                // different column after independent schema changes.
+                scan: TableScan(TableScanKind::Paimon(scan)).with_projected_read_field_ids(None),
+            }
+        };
+        let preferred = for_branch(&first);
+        let fallback = for_branch(&second);
+        // Include scan.bucket in each listing, but keep user predicates
+        // out of partition ownership, as in Java FallbackReadScan.
+        let (preferred, fallback) = tokio::try_join!(preferred.plan(), fallback.plan())?;
+        let owned: std::collections::HashSet<_> = preferred
+            .splits()
+            .iter()
+            .map(|s| s.partition().to_serialized_bytes())
+            .collect();
+        let fallback = fallback.map_splits(|mut splits| {
+            splits.retain(|s| !owned.contains(&s.partition().to_serialized_bytes()));
+            Ok(splits)
+        })?;
+        Ok(vec![(first, preferred), (second, fallback)])
+    }
+
     pub async fn plan(&self) -> crate::Result<Plan> {
+        let bucket = match &self.scan.0 {
+            TableScanKind::Paimon(inner) => inner.table.schema().core_options().scan_bucket()?,
+            _ => None,
+        };
+        self.plan_inner(bucket).await
+    }
+
+    async fn plan_inner(&self, bucket: Option<i32>) -> crate::Result<Plan> {
         let TableScanKind::Paimon(inner) = &self.scan.0 else {
             return Err(crate::Error::Unsupported {
                 message: "Format tables do not support audit log batch scan".to_string(),
             });
         };
-        let mut plan = self.scan.plan().await?;
         let options = inner.table.schema().core_options();
+        // Full-file scans normally ignore scan.bucket for maintenance. Audit
+        // reads still need the user's bucket selection while retaining L0.
+        let mut plan = match bucket {
+            Some(bucket) => self.scan.clone().with_bucket(bucket)?.plan().await?,
+            None => self.scan.plan().await?,
+        };
+        // Incremental splits already describe physical events. Regrouping by
+        // key would collapse versions and lose the streaming marker.
+        if plan.splits().iter().all(DataSplit::is_streaming) {
+            return Ok(plan);
+        }
         let engine = options.merge_engine()?;
         // Ordinary first-row and DV scans pack files without a key merge. Audit
         // reads need the existing merge-tree planner to retain overlapping versions.

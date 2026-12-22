@@ -114,6 +114,49 @@ impl GlobalIndexScanner {
         plan: &EntryQueryPlan,
         effective_predicates: &[(PredicateOperator, &[Datum], &DataType)],
     ) -> Result<EntryQueryResult> {
+        if entry.index_type == GlobalIndexFileKind::FullText {
+            let queries = plan
+                .matching_predicates
+                .iter()
+                .map(|&index| {
+                    let (op, literals, _) = effective_predicates[index];
+                    crate::ftindex::term_match_query(op, literals)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let input = self
+                .file_io
+                .new_input(&entry.resolved_path(&self.table_path))?;
+            let file_size = u64::try_from(entry.file_size).map_err(|error| Error::DataInvalid {
+                message: format!("Invalid size for full-text index '{}'", entry.file_name),
+                source: Some(Box::new(error)),
+            })?;
+            let reader = input.reader_with_size(file_size).await?;
+            let bitmap = crate::table::full_text_index_adapter::filter_full_text_index(
+                Box::new(reader),
+                entry.file_name.clone(),
+                queries,
+            )
+            .await?;
+            let max_offset = entry.row_range_end.checked_sub(entry.row_range_start);
+            if bitmap.max().is_some_and(|id| {
+                i64::try_from(id)
+                    .ok()
+                    .zip(max_offset)
+                    .is_none_or(|(id, max)| id > max)
+            }) {
+                return Err(Error::DataInvalid {
+                    message: format!(
+                        "Full-text index '{}' returned a row outside its shard",
+                        entry.file_name
+                    ),
+                    source: None,
+                });
+            }
+            return Ok(EntryQueryResult {
+                bitmap: Some(bitmap),
+                declined: false,
+            });
+        }
         let mut reader = if (plan.between_matches && plan.between_evaluated)
             || !plan.matching_predicates.is_empty()
         {
@@ -136,7 +179,9 @@ impl GlobalIndexScanner {
                 GlobalIndexFileKind::Bitmap | GlobalIndexFileKind::Multivalue => {
                     serialize_bitmap_datum
                 }
-                GlobalIndexFileKind::FM | GlobalIndexFileKind::RTree => {
+                GlobalIndexFileKind::FM
+                | GlobalIndexFileKind::RTree
+                | GlobalIndexFileKind::FullText => {
                     unreachable!("unsupported ordered range query")
                 }
             };
@@ -172,19 +217,8 @@ impl GlobalIndexScanner {
             file_result = Some(bitmap);
         }
 
-        // Datum literals are non-null. Only an equality that will actually be
-        // queried makes IS NOT NULL redundant; a declined query still declines
-        // the entire entry below, regardless of predicate order.
-        let has_btree_equality = entry.index_type == GlobalIndexFileKind::BTree
-            && plan.matching_predicates.iter().any(|&idx| {
-                let (op, literals, _) = &effective_predicates[idx];
-                *op == PredicateOperator::Eq && literals.len() == 1
-            });
         for &idx in &plan.matching_predicates {
             let (op, literals, data_type) = &effective_predicates[idx];
-            if has_btree_equality && *op == PredicateOperator::IsNotNull {
-                continue;
-            }
             #[cfg(test)]
             if let Some(probe) = &self.query_io_probe {
                 probe
@@ -345,6 +379,9 @@ impl GlobalIndexScanner {
                     message: format!("Failed to open FM global index file: {}", entry.file_name),
                     source: Some(Box::new(e)),
                 }),
+            GlobalIndexFileKind::FullText => {
+                unreachable!("full-text indexes use the native term filter")
+            }
         }
     }
 
@@ -427,25 +464,35 @@ impl GlobalIndexScanner {
         let mut bitmap_total = 0i64;
         let mut btree_valid = true;
         let mut bitmap_valid = true;
+        // Each Java OffsetGlobalIndexReader has its own budget. Files
+        // covering the same row range still share a single limit.
+        let mut sizes = std::collections::HashMap::new();
 
         for (entry, selected) in entries.iter().zip(selected) {
             if !selected {
                 continue;
             }
-            match entry.index_type {
+            let (total, valid, btree) = match entry.index_type {
                 GlobalIndexFileKind::BTree => {
                     plan.selected_btree += 1;
-                    btree_valid &= add_file_size(&mut btree_total, entry.file_size);
+                    (&mut btree_total, &mut btree_valid, true)
                 }
-                GlobalIndexFileKind::Bitmap => {
+                GlobalIndexFileKind::Bitmap | GlobalIndexFileKind::Multivalue => {
                     plan.selected_bitmap += 1;
-                    bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
+                    (&mut bitmap_total, &mut bitmap_valid, false)
                 }
-                GlobalIndexFileKind::Multivalue => {
-                    plan.selected_bitmap += 1;
-                    bitmap_valid &= add_file_size(&mut bitmap_total, entry.file_size);
-                }
-                GlobalIndexFileKind::FM | GlobalIndexFileKind::RTree => {}
+                GlobalIndexFileKind::FM
+                | GlobalIndexFileKind::RTree
+                | GlobalIndexFileKind::FullText => continue,
+            };
+            if self.vector_filter {
+                let size = sizes
+                    .entry((btree, entry.row_range_start, entry.row_range_end))
+                    .or_default();
+                *valid &= add_file_size(size, entry.file_size);
+                *total = (*total).max(*size);
+            } else {
+                *valid &= add_file_size(total, entry.file_size);
             }
         }
 

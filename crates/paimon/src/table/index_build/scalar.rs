@@ -16,6 +16,7 @@
 // under the License.
 
 //! Native scalar payload writing, independent of PK/DE source planning.
+use super::array_row::ArrayRowKeys;
 use super::extraction::collect_sorted_rows;
 use super::{error, IndexPayload};
 use crate::btree::key_serde::KeyComparator;
@@ -23,12 +24,13 @@ use crate::btree::{make_key_comparator, serialize_datum, BTreeIndexWriter};
 use crate::fm_index::{FMGlobalIndexWriter, FMOptions, FMWriteOptions};
 use crate::io::OutputFile;
 use crate::spec::{
-    extract_datum_from_arrow, CoreOptions, DataField, DataType, Datum, RowType, ROW_ID_FIELD_NAME,
+    extract_datum_from_arrow, CoreOptions, DataField, DataType, Datum, RowType, VarBinaryType,
+    ROW_ID_FIELD_NAME,
 };
 use crate::table::bitmap_global_index_format::{
     make_bitmap_key_comparator, serialize_bitmap_datum,
 };
-use crate::table::bitmap_global_index_writer::BitmapGlobalIndexWriter;
+use crate::table::bitmap_global_index_writer::{write_sorted_bitmap_file, BitmapGlobalIndexWriter};
 use crate::table::sorted_global_index_options::SortedIndexWriteOptions;
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::{Error, Result};
@@ -47,6 +49,7 @@ pub(in crate::table) struct ScalarIndexOptions {
     kind: &'static str,
     write: WriteOptions,
     buffer_size: usize,
+    array_row_keys: Option<ArrayRowKeys>,
 }
 impl ScalarIndexOptions {
     pub fn from_options(kind: &str, options: &HashMap<String, String>) -> Result<Self> {
@@ -59,18 +62,25 @@ impl ScalarIndexOptions {
                 kind,
                 write: WriteOptions::FM(FMOptions::from_options(options)?.write),
                 buffer_size: 0,
+                array_row_keys: None,
             })
         } else {
             Ok(Self {
                 kind,
                 write: WriteOptions::Sorted(SortedIndexWriteOptions::from_options(kind, options)?),
                 buffer_size: CoreOptions::new(options).write_buffer_size()?,
+                array_row_keys: None,
             })
         }
     }
 
     pub fn index_type(&self) -> &'static str {
         self.kind
+    }
+
+    pub(in crate::table) fn with_array_row_keys(mut self, keys: Option<ArrayRowKeys>) -> Self {
+        self.array_row_keys = keys;
+        self
     }
 }
 
@@ -98,7 +108,10 @@ pub(in crate::table) async fn write_payload(
     let kind = options.index_type();
     let count = super::row_count(&range)?;
     let composite = DataType::Row(RowType::new(fields.iter().map(|f| (*f).clone()).collect()));
-    let key_type = if fields.len() > 1 {
+    let binary = DataType::VarBinary(VarBinaryType::default());
+    let key_type = if options.array_row_keys.is_some() {
+        &binary
+    } else if fields.len() > 1 {
         &composite
     } else {
         super::fields::index_key_type(kind, fields[0])?
@@ -115,13 +128,13 @@ pub(in crate::table) async fn write_payload(
                 fields,
                 kind,
                 range,
+                options.array_row_keys.clone(),
                 serialize,
                 options.buffer_size,
                 cmp,
             )
             .await?;
-            let cmp = make_index_key_codec(codec, key_type).0;
-            let output = output.writer().await?;
+            let mut output = output.writer().await?;
             if kind == "btree" {
                 let mut writer = BTreeIndexWriter::with_comparator_and_options(
                     output,
@@ -129,7 +142,7 @@ pub(in crate::table) async fn write_payload(
                     write.compression_type,
                     write.compression_level,
                     write.bloom_filter_enabled,
-                    cmp,
+                    make_key_comparator(key_type),
                 )
                 .with_file_version(write.btree_file_version)
                 .map_err(error)?;
@@ -138,13 +151,19 @@ pub(in crate::table) async fn write_payload(
                 }
                 let result = writer.finish().await.map_err(error)?;
                 (result.row_count, result.meta.serialize())
+            } else if let Some(keys) = &options.array_row_keys {
+                let result =
+                    write_sorted_bitmap_file(output.as_mut(), rows, write, Some(count as u64))
+                        .await?;
+                output.close().await?;
+                (result.row_count, keys.metadata(result.meta.serialize()))
             } else {
                 let mut writer = BitmapGlobalIndexWriter::with_compression_level(
                     output,
                     write.block_size,
                     write.compression_type,
                     write.compression_level,
-                    cmp,
+                    make_bitmap_key_comparator(key_type),
                 );
                 while let Some((key, id)) = rows.next().await? {
                     if kind == "multivalue" {

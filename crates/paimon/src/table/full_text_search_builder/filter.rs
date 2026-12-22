@@ -18,7 +18,9 @@
 //! Java full-text scalar coverage and exact candidate refinement.
 
 use super::*;
-use crate::table::global_index_scanner::GlobalIndexScanner;
+use crate::table::global_index_scanner::{
+    is_array_row_multivalue, normalize_scan_index_type, GlobalIndexScanner,
+};
 use crate::table::global_index_schema::GlobalIndexSchema;
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
 use crate::table::global_index_types::normalize_queryable_global_index_type;
@@ -119,6 +121,12 @@ pub(super) async fn matching_indexed_rows(
 ) -> crate::Result<RoaringTreemap> {
     let core = CoreOptions::new(evaluation.table_options);
     let mode = core.scalar_prefilter_search_mode()?;
+    let term_filter = filter.contains_text_match();
+    let supports_index_type = if term_filter {
+        normalize_scan_index_type
+    } else {
+        normalize_queryable_global_index_type
+    };
     let covered_ranges = full_text_entries
         .iter()
         .map(|entry| {
@@ -131,7 +139,8 @@ pub(super) async fn matching_indexed_rows(
     let scalar_entries = entries
         .iter()
         .filter(|entry| {
-            normalize_queryable_global_index_type(&entry.index_file.index_type).is_some()
+            supports_index_type(&entry.index_file.index_type).is_some()
+                && !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -160,10 +169,10 @@ pub(super) async fn matching_indexed_rows(
         mode,
         evaluation.next_row_id,
         &detail,
-        |file| normalize_queryable_global_index_type(&file.index_type).is_some(),
+        |file| supports_index_type(&file.index_type).is_some(),
     );
     let mut unindexed = row_ids(&unindexed_ranges)? & &covered;
-    let decided = &covered - &unindexed;
+    let mut decided = &covered - &unindexed;
     let mut matched = RoaringTreemap::new();
     if !decided.is_empty() {
         // Java createForScalarFilters excludes multi-field definitions: search
@@ -205,21 +214,28 @@ pub(super) async fn matching_indexed_rows(
             Some(scanner) => {
                 scanner
                     .with_field_options(evaluation.table_options, &scalar_entries)?
-                    .matching_ranges_with_exactness(filter)
+                    .indexed_predicate_matches(filter)
                     .await?
             }
             None => None,
         };
         match answer {
-            Some((answer, exact, candidate_ranges)) => {
-                let answer = row_ids(&answer)? & &decided;
+            Some(answer) => {
+                if term_filter && mode != GlobalIndexSearchMode::Fast {
+                    // A shard built with different analyzer settings may cover the field
+                    // without covering this predicate. Read those rows from the snapshot.
+                    let indexed = row_ids(&answer.indexed_coverage)?;
+                    unindexed |= &decided - &indexed;
+                    decided &= &indexed;
+                }
+                let hits = row_ids(&answer.ranges)? & &decided;
                 // With an exact answer, only rows in `candidate_ranges` still need
                 // the data; the rest are proven matches.
-                let (proven, candidates) = if exact {
-                    let candidates = row_ids(&candidate_ranges)? & &answer;
-                    (&answer - &candidates, candidates)
+                let (proven, candidates) = if answer.exact {
+                    let candidates = row_ids(&answer.candidate_ranges)? & &hits;
+                    (&hits - &candidates, candidates)
                 } else {
-                    (RoaringTreemap::new(), answer)
+                    (RoaringTreemap::new(), hits)
                 };
                 if !proven.is_empty() {
                     matched |= if core.data_evolution_enabled() {

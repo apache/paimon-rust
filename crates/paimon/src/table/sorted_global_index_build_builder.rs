@@ -31,19 +31,24 @@ use super::global_index_build_common::{
     indexed_row_ranges, matching_index_meta, validate_existing_index_overlap, IndexColumns,
 };
 use super::global_index_schema::GlobalIndexSchema;
-use super::global_index_types::{normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE};
+use super::global_index_types::{
+    normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
+};
 #[cfg(test)]
 use super::global_index_types::{BITMAP_GLOBAL_INDEX_TYPE, FM_GLOBAL_INDEX_TYPE};
 #[cfg(test)]
 use crate::btree::{make_key_comparator, serialize_datum};
-use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
+use crate::spec::{
+    field_idx_to_partition_idx, BinaryRow, CoreOptions, GlobalIndexColumnUpdateAction, Predicate,
+};
 #[cfg(test)]
 use crate::spec::{DataType, Datum};
 #[cfg(test)]
 use crate::table::bitmap_global_index_format::serialize_bitmap_datum;
 #[cfg(test)]
 use crate::table::index_build::scalar::make_index_key_codec;
-use crate::table::index_build::scalar::ScalarIndexOptions;
+use crate::table::index_build::{array_row::array_row_keys, scalar::ScalarIndexOptions};
+use crate::table::partition_filter::PartitionFilter;
 use crate::table::{CommitMessage, RowRange, Table, TableCommit};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -140,6 +145,23 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         resolved_options.extend(self.options.clone());
         let core_options = CoreOptions::new(&resolved_options);
         super::global_index_build_common::validate_build_table(self.table)?;
+        let index_fields = super::global_index_build_common::resolve_index_fields(
+            self.table,
+            index_column,
+            index_type,
+        )?;
+        let index_field = index_fields[0];
+        let array_keys = if index_type == MULTIVALUE_GLOBAL_INDEX_TYPE {
+            array_row_keys(index_field, &resolved_options)?
+        } else {
+            None
+        };
+        let is_array_row = array_keys.is_some();
+        if !is_array_row {
+            for field in &index_fields {
+                index_key_type(index_type, field)?;
+            }
+        }
         let (records_per_range, write_options) =
             if index_type == super::global_index_types::RTREE_GLOBAL_INDEX_TYPE {
                 (
@@ -151,22 +173,13 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             } else {
                 (
                     core_options.sorted_index_records_per_range()?,
-                    ShardWriteOptions::Scalar(ScalarIndexOptions::from_options(
-                        index_type,
-                        &resolved_options,
-                    )?),
+                    ShardWriteOptions::Scalar(
+                        ScalarIndexOptions::from_options(index_type, &resolved_options)?
+                            .with_array_row_keys(array_keys),
+                    ),
                 )
             };
 
-        let index_fields = super::global_index_build_common::resolve_index_fields(
-            self.table,
-            index_column,
-            index_type,
-        )?;
-        for field in &index_fields {
-            index_key_type(index_type, field)?;
-        }
-        let index_field = index_fields[0];
         let extra_field_ids = index_fields
             .iter()
             .skip(1)
@@ -195,7 +208,7 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             )
             .is_some()
         };
-        let stale = if matches!(&write_options, ShardWriteOptions::RTree(_))
+        let stale = if (is_array_row || matches!(&write_options, ShardWriteOptions::RTree(_)))
             && self.table.schema().core_options().data_evolution_enabled()
             && core_options.global_index_column_update_action()?
                 == GlobalIndexColumnUpdateAction::Ignore
@@ -205,7 +218,7 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
                 .iter()
                 .filter(|entry| matches_definition(entry))
                 .collect();
-            super::global_index_freshness::stale_rtree_files(
+            super::global_index_freshness::stale_single_column_index_files(
                 self.table,
                 &manifest_entries,
                 &selected,
@@ -219,11 +232,37 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         let mut retained_indexes = Vec::new();
         let mut replaced_by_bucket = HashMap::new();
         let unpartitioned = self.table.schema().partition_keys().is_empty();
+        let replacement_filter = self
+            .partition_filter
+            .as_ref()
+            .filter(|_| is_array_row)
+            .map(|filter| {
+                let schema = self.table.schema();
+                let mapping = field_idx_to_partition_idx(schema.fields(), schema.partition_keys());
+                filter
+                    .remap_field_index(&mapping)
+                    .map(|predicate| {
+                        PartitionFilter::from_predicate(predicate, &schema.partition_fields())
+                    })
+                    .ok_or_else(|| Error::ConfigInvalid {
+                        message: "Partition filter must reference only partition keys".into(),
+                    })
+            })
+            .transpose()?;
         for entry in view.index_entries() {
             if matches_definition(entry)
                 && (stale.contains(entry.index_file.file_name.as_str())
                     || !index_schema.compatible(&entry.index_file).await)
             {
+                if let Some(filter) = &replacement_filter {
+                    if !filter.matches_entry_for_removal(
+                        &entry.partition,
+                        self.table.schema().partition_keys().len(),
+                    )? {
+                        retained_indexes.push(entry);
+                        continue;
+                    }
+                }
                 let partition = if unpartitioned {
                     Vec::new()
                 } else {
@@ -254,7 +293,7 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             records_per_range,
             &indexed,
         )?;
-        if shards.is_empty() {
+        if shards.is_empty() && !is_array_row {
             return Ok((Some(snapshot.id()), vec![]));
         }
 
@@ -299,6 +338,20 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
                 .unwrap_or_default();
             messages.push(message);
         }
+        if is_array_row {
+            // An incompatible file can outlive its source range. Publish its
+            // removal even when there is no replacement shard to build.
+            for ((partition, bucket), deleted_files) in replaced_by_bucket {
+                let partition = if unpartitioned {
+                    BinaryRow::new(0).to_serialized_bytes()
+                } else {
+                    partition
+                };
+                let mut message = CommitMessage::new(partition, bucket, vec![]);
+                message.deleted_index_files = deleted_files;
+                messages.push(message);
+            }
+        }
 
         Ok((Some(snapshot.id()), messages))
     }
@@ -306,6 +359,9 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod array_row_tests;
 
 #[cfg(test)]
 mod preparation_tests;

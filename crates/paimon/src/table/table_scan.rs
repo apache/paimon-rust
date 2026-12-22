@@ -20,12 +20,14 @@
 //! Reference: [pypaimon.read.table_scan.TableScan](https://github.com/apache/paimon/blob/release-1.3/paimon-python/pypaimon/read/table_scan.py)
 //! and [FullStartingScanner](https://github.com/apache/paimon/blob/release-1.3/paimon-python/pypaimon/read/scanner/full_starting_scanner.py).
 
-use super::bucket_filter::{compute_target_buckets, BucketSelector};
+use super::bucket_filter::{compute_target_buckets, exclude_partition_conjuncts, BucketSelector};
 use super::chunk_shuffle::{chunk_shuffle_splits, ChunkShuffle};
 use super::format_table_scan::FormatTableScan;
 use super::global_index_result::GlobalIndexResult;
-use super::global_index_scanner::RowRangeIndex;
-use super::global_index_types::normalize_queryable_global_index_type;
+use super::global_index_scanner::{
+    normalize_scan_index_type, IndexRows, RowRangeIndex, ScalarSelection,
+};
+use super::global_index_types::FULL_TEXT_GLOBAL_INDEX_TYPE;
 use super::kv_file_reader::retain_primary_key_conjuncts;
 use super::partition_filter::PartitionFilter;
 use super::row_position_selection::RowPositionSelection;
@@ -39,6 +41,7 @@ use super::stats_filter::{
 };
 use super::{find_field_id_by_name, Table};
 use crate::io::FileIO;
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
     avro::SharedSchemaCache, bucket_path, BinaryRow, BucketFunctionType, CommitKind, CoreOptions,
     DataField, DataFileMeta, FileKind, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry,
@@ -65,6 +68,7 @@ use std::sync::Arc;
 
 #[path = "audit_log_table/scan.rs"]
 mod audit;
+mod de_diff;
 pub use audit::AuditLogScan;
 
 #[path = "table_scan/restore_splits.rs"]
@@ -438,12 +442,6 @@ async fn read_all_manifest_entries(
                         }
                     }
                     if (!data_predicates.is_empty() || !key_predicates.is_empty())
-                        && !super::stats_filter::predicates_reference_unwritten_partitions(
-                            data_predicates,
-                            schema_fields,
-                            partition_fields,
-                            [(entry.file(), schema_fields)],
-                        )
                         && !data_file_matches_predicates_with_key_stats(
                             entry.file(),
                             data_predicates,
@@ -607,6 +605,7 @@ fn retain_manifest_entry_row_ranges(
 fn data_evolution_row_range_groups(
     data_files: Vec<DataFileMeta>,
     row_ranges: Option<&[RowRange]>,
+    group_candidates: Option<&IndexRows>,
 ) -> crate::Result<(Vec<Vec<DataFileMeta>>, usize)> {
     if data_files.is_empty() {
         return Ok((Vec::new(), 0));
@@ -617,18 +616,25 @@ fn data_evolution_row_range_groups(
             source: None,
         });
     }
-    let Some(row_ranges) = row_ranges else {
+    if row_ranges.is_none() && group_candidates.is_none() {
         return Ok((group_by_overlapping_row_id(data_files), 0));
-    };
+    }
     let row_id_groups = group_by_overlapping_row_id(data_files);
     let groups_before_pruning = row_id_groups.len();
 
     let retained = row_id_groups
         .into_iter()
         .filter(|group| {
-            group
-                .iter()
-                .any(|file| any_range_overlaps_file(row_ranges, file))
+            row_ranges.is_none_or(|ranges| {
+                group
+                    .iter()
+                    .any(|file| any_range_overlaps_file(ranges, file))
+            }) && group_candidates.is_none_or(|rows| {
+                group.iter().any(|file| {
+                    file.row_id_range()
+                        .is_none_or(|(from, to)| rows.intersects(from, to))
+                })
+            })
         })
         .collect::<Vec<_>>();
     let pruned = groups_before_pruning - retained.len();
@@ -676,15 +682,63 @@ fn scan_predicate_field_ids(predicates: &[Predicate], schema_fields: &[DataField
         .collect()
 }
 
+fn retain_index_manifest_kind_and_type(
+    kind: FileKind,
+    index_type: &str,
+    global_index_needed: bool,
+    deletion_vectors_needed: bool,
+) -> bool {
+    kind == FileKind::Add
+        && ((deletion_vectors_needed && index_type == DELETION_VECTORS_INDEX_TYPE)
+            || (global_index_needed && normalize_scan_index_type(index_type).is_some()))
+}
+
+#[cfg(test)]
 fn retain_index_manifest_entry(
     entry: &IndexManifestEntry,
     global_index_needed: bool,
     deletion_vectors_needed: bool,
 ) -> bool {
-    entry.kind == FileKind::Add
-        && ((deletion_vectors_needed && entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE)
-            || (global_index_needed
-                && normalize_queryable_global_index_type(&entry.index_file.index_type).is_some()))
+    retain_index_manifest_kind_and_type(
+        entry.kind,
+        &entry.index_file.index_type,
+        global_index_needed,
+        deletion_vectors_needed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retain_index_manifest_candidate(
+    kind: FileKind,
+    partition: &[u8],
+    index_type: &str,
+    index_field_id: Option<i32>,
+    global_index_needed: bool,
+    deletion_vectors_needed: bool,
+    partition_filter: Option<&PartitionFilter>,
+    predicate_field_ids: &HashSet<i32>,
+) -> crate::Result<bool> {
+    if !retain_index_manifest_kind_and_type(
+        kind,
+        index_type,
+        global_index_needed,
+        deletion_vectors_needed,
+    ) {
+        return Ok(false);
+    }
+    if let Some(filter) = partition_filter {
+        if !filter.matches_entry(partition)? {
+            return Ok(false);
+        }
+    }
+    if normalize_scan_index_type(index_type).is_none() {
+        return Ok(true);
+    }
+    let Some(field_id) = index_field_id else {
+        // Keep malformed entries so the scanner can preserve fail-loud validation.
+        return Ok(true);
+    };
+    Ok(predicate_field_ids.contains(&field_id))
 }
 
 fn retain_index_manifest_entry_for_scan(
@@ -694,22 +748,20 @@ fn retain_index_manifest_entry_for_scan(
     partition_filter: Option<&PartitionFilter>,
     predicate_field_ids: &HashSet<i32>,
 ) -> crate::Result<bool> {
-    if !retain_index_manifest_entry(entry, global_index_needed, deletion_vectors_needed) {
-        return Ok(false);
-    }
-    if let Some(filter) = partition_filter {
-        if !filter.matches_entry(&entry.partition)? {
-            return Ok(false);
-        }
-    }
-    if normalize_queryable_global_index_type(&entry.index_file.index_type).is_none() {
-        return Ok(true);
-    }
-    let Some(global_index) = entry.index_file.global_index_meta.as_ref() else {
-        // Keep malformed entries so the scanner can preserve fail-loud validation.
-        return Ok(true);
-    };
-    Ok(predicate_field_ids.contains(&global_index.index_field_id))
+    retain_index_manifest_candidate(
+        entry.kind,
+        &entry.partition,
+        &entry.index_file.index_type,
+        entry
+            .index_file
+            .global_index_meta
+            .as_ref()
+            .map(|meta| meta.index_field_id),
+        global_index_needed,
+        deletion_vectors_needed,
+        partition_filter,
+        predicate_field_ids,
+    )
 }
 
 /// A deletion-vector entry whose on-disk path is not resolved yet.
@@ -908,6 +960,7 @@ fn group_data_files_by_partition_bucket(entries: Vec<ManifestEntry>) -> Vec<Buck
 struct GlobalIndexScanSettings {
     search_mode: GlobalIndexSearchMode,
     thread_num: usize,
+    max_selection_ranges: usize,
 }
 
 fn global_index_detail_data_ranges(entries: &[ManifestEntry]) -> Vec<RowRange> {
@@ -936,7 +989,7 @@ fn should_use_global_index_row_range_optimization(
         && has_data_predicates
 }
 
-fn should_skip_level_zero_for_scan(
+pub(super) fn should_skip_level_zero_for_scan(
     scan_all_files: bool,
     has_primary_keys: bool,
     deletion_vectors_enabled: bool,
@@ -1145,6 +1198,16 @@ pub struct TableScan<'a>(TableScanKind<'a>);
 enum TableScanKind<'a> {
     Paimon(PaimonTableScan<'a>),
     Format(FormatTableScan<'a>),
+    Object {
+        table: &'a Table,
+        file_store_selectors: bool,
+    },
+}
+
+fn unsupported_object_scan(operation: &str) -> crate::Error {
+    crate::Error::Unsupported {
+        message: format!("Object tables do not support {operation}"),
+    }
 }
 
 /// File set to plan from one selected snapshot. Streaming progress is managed
@@ -1216,7 +1279,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Paimon(scan) => Ok(Self(TableScanKind::Paimon(
                 scan.authorized_scan().await?.into_owned(),
             ))),
-            TableScanKind::Format(_) => Err(crate::Error::Unsupported {
+            _ => Err(crate::Error::Unsupported {
                 message: "Snapshot authorization requires a Paimon table".into(),
             }),
         }
@@ -1316,7 +1379,14 @@ impl<'a> TableScan<'a> {
         limit: Option<usize>,
         row_ranges: Option<Vec<RowRange>>,
     ) -> Self {
-        if table.is_format_table() {
+        if table.object_table().is_some() {
+            Self(TableScanKind::Object {
+                table,
+                file_store_selectors: partition_filter.is_some()
+                    || bucket_predicate.is_some()
+                    || row_ranges.is_some(),
+            })
+        } else if table.is_format_table() {
             Self(TableScanKind::Format(FormatTableScan::new(
                 table,
                 partition_filter,
@@ -1338,7 +1408,7 @@ impl<'a> TableScan<'a> {
     pub fn with_scan_all_files(self) -> Self {
         match self.0 {
             TableScanKind::Paimon(scan) => Self(TableScanKind::Paimon(scan.with_scan_all_files())),
-            TableScanKind::Format(scan) => Self(TableScanKind::Format(scan)),
+            other => Self(other),
         }
     }
 
@@ -1350,6 +1420,10 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(scan) => {
                 Self(TableScanKind::Format(scan.with_row_ranges(ranges)))
             }
+            TableScanKind::Object { table, .. } => Self(TableScanKind::Object {
+                table,
+                file_store_selectors: true,
+            }),
         }
     }
 
@@ -1369,6 +1443,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support global-index results".into(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("global-index results")),
         }
     }
 
@@ -1437,12 +1512,14 @@ impl<'a> TableScan<'a> {
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
                     global_index_result: None,
+                    ranges_from_index: false,
                 }));
                 Ok(Self(TableScanKind::Paimon(scan)))
             }
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "format tables do not support chunk_shuffle".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("chunk_shuffle")),
         }
     }
 
@@ -1463,6 +1540,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "format tables do not have Paimon buckets".into(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("buckets")),
         }
     }
 
@@ -1507,6 +1585,7 @@ impl<'a> TableScan<'a> {
                             snapshot_mode: None,
                             snapshot_levels: None,
                             global_index_result: None,
+                            ranges_from_index: false,
                         }));
                     }
                 }
@@ -1515,13 +1594,14 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "format tables do not support sharding".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("sharding")),
         }
     }
 
     pub(crate) fn has_row_position_selection(&self) -> bool {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.row_position_selection().is_some(),
-            TableScanKind::Format(_) => false,
+            _ => false,
         }
     }
 
@@ -1534,13 +1614,14 @@ impl<'a> TableScan<'a> {
     }
 
     pub(super) fn has_global_index_result(&self) -> bool {
-        matches!(&self.0, TableScanKind::Paimon(scan) if scan.global_index_result().is_some())
+        matches!(&self.0, TableScanKind::Paimon(scan) if scan.split_selection.as_deref()
+            .is_some_and(|s| s.global_index_result.is_some() || s.ranges_from_index))
     }
 
     pub(super) fn attach_global_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.attach_index_scores(plan),
-            TableScanKind::Format(_) => Ok(plan),
+            _ => Ok(plan),
         }
     }
 
@@ -1583,6 +1664,10 @@ impl<'a> TableScan<'a> {
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
                     global_index_result: scan.global_index_result().cloned(),
+                    ranges_from_index: scan
+                        .split_selection
+                        .as_deref()
+                        .is_some_and(|s| s.ranges_from_index),
                 }));
                 Ok(Self(TableScanKind::Paimon(scan)))
             }
@@ -1600,7 +1685,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Paimon(scan) => Self(TableScanKind::Paimon(
                 scan.with_projected_read_field_ids(projected_read_field_ids),
             )),
-            TableScanKind::Format(scan) => Self(TableScanKind::Format(scan)),
+            other => Self(other),
         }
     }
 
@@ -1609,6 +1694,20 @@ impl<'a> TableScan<'a> {
         match &self.0 {
             TableScanKind::Paimon(scan) => Box::pin(scan.plan()).await,
             TableScanKind::Format(scan) => scan.plan().await,
+            TableScanKind::Object {
+                table,
+                file_store_selectors,
+            } => {
+                if *file_store_selectors {
+                    return Err(unsupported_object_scan(
+                        "partition, bucket or row-range selection",
+                    ));
+                }
+                let object = table.object_table_for_read()?;
+                Ok(Plan::new(vec![DataSplit::for_object_location(
+                    object.location(),
+                )?]))
+            }
         }
     }
 
@@ -1636,6 +1735,7 @@ impl<'a> TableScan<'a> {
                 Box::pin(scan.plan_authorized_with_snapshot()).await
             }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("snapshot planning")),
         }
     }
 
@@ -1734,7 +1834,7 @@ impl<'a> TableScan<'a> {
     pub(super) fn limit_hint(&self) -> Option<usize> {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.limit,
-            TableScanKind::Format(_) => None,
+            _ => None,
         }
     }
 
@@ -1754,6 +1854,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental batch scans".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("incremental scans")),
         }
     }
 
@@ -1766,6 +1867,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not have Paimon manifest entries".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("manifest scans")),
         }
     }
 
@@ -1780,6 +1882,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental delta scan".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("incremental delta scans")),
         }
     }
 
@@ -1794,6 +1897,9 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental changelog scan".to_string(),
             }),
+            TableScanKind::Object { .. } => {
+                Err(unsupported_object_scan("incremental changelog scans"))
+            }
         }
     }
 
@@ -1808,6 +1914,7 @@ impl<'a> TableScan<'a> {
             TableScanKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support incremental Diff scan".to_string(),
             }),
+            TableScanKind::Object { .. } => Err(unsupported_object_scan("incremental diff scans")),
         }
     }
 
@@ -1816,6 +1923,7 @@ impl<'a> TableScan<'a> {
         match &self.0 {
             TableScanKind::Paimon(scan) => scan.apply_limit_pushdown(splits),
             TableScanKind::Format(scan) => scan.apply_limit_pushdown(splits),
+            TableScanKind::Object { .. } => splits,
         }
     }
 }
@@ -1840,6 +1948,8 @@ struct ScanSplitSelection {
     snapshot_mode: Option<SnapshotScanMode>,
     snapshot_levels: Option<std::ops::RangeInclusive<i32>>,
     global_index_result: Option<GlobalIndexResult>,
+    // Tag windows can resolve to DIFF after authorization converted the result to ranges.
+    ranges_from_index: bool,
 }
 
 // A stream scan owns its table so clients can retain the scan across polls.
@@ -1909,6 +2019,10 @@ impl<'a> PaimonTableScan<'a> {
             Some("chunk_shuffle cannot combine with global index results")
         } else if self.scan_all_files || self.is_streaming() {
             Some("Global-index results require a batch data scan")
+        } else if options.has_incremental_scan()
+            && options.incremental_event_mode()? == crate::table::IncrementalScanMode::Diff
+        {
+            Some("DIFF cannot combine with supplied index results")
         } else {
             if result.is_split_result() && self.table.schema().primary_keys().is_empty() {
                 Some("Split-based global-index results require a primary-key table")
@@ -2060,7 +2174,9 @@ impl<'a> PaimonTableScan<'a> {
     /// This replaces any existing row_ranges. Typically used to inject
     /// results from global index lookups. An empty vector selects no rows.
     pub fn with_row_ranges(mut self, ranges: Vec<RowRange>) -> Self {
-        self.row_ranges = Some(ranges);
+        // Direct TableScan callers bypass ReadBuilder. DIFF and other range
+        // intersections require ordered, disjoint intervals on both sides.
+        self.row_ranges = Some(merge_row_ranges(ranges));
         self
     }
 
@@ -2155,6 +2271,9 @@ impl<'a> PaimonTableScan<'a> {
             let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
+            if incremental.is_de_diff() {
+                return Ok((incremental.plan_de_diff(stats).await?, None));
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }
@@ -2336,8 +2455,9 @@ impl<'a> PaimonTableScan<'a> {
                 Some(ranges) => {
                     let mut scan = self.clone();
                     scan.row_ranges = Some(ranges);
-                    // The selection is now an ordinary row-ID restriction.
-                    scan.split_selection.as_mut().unwrap().global_index_result = None;
+                    let selection = scan.split_selection.as_mut().unwrap();
+                    selection.global_index_result = None;
+                    selection.ranges_from_index = true;
                     Cow::Owned(scan)
                 }
                 _ => Cow::Borrowed(self),
@@ -2546,7 +2666,6 @@ impl<'a> PaimonTableScan<'a> {
     /// committed only once the accumulated known row count reaches the limit;
     /// if it never does, the original split list is returned unchanged. The
     /// caller or query engine must still enforce the final LIMIT.
-    #[cfg(test)]
     fn apply_limit_pushdown(&self, splits: Vec<DataSplit>) -> Vec<DataSplit> {
         let limit = match self.limit {
             Some(l) => l,
@@ -2669,6 +2788,11 @@ impl<'a> PaimonTableScan<'a> {
             Ok(Some(GlobalIndexScanSettings {
                 search_mode: core_options.scalar_scan_search_mode()?,
                 thread_num: core_options.global_index_thread_num()?,
+                max_selection_ranges: if self.row_ranges.is_some() {
+                    0
+                } else {
+                    core_options.scalar_index_max_selection_ranges()?
+                },
             }))
         } else {
             Ok(None)
@@ -2713,29 +2837,80 @@ impl<'a> PaimonTableScan<'a> {
         } else {
             HashSet::new()
         };
-        let mut entries = Vec::new();
+        let full_text_needed = global_index_needed
+            && self
+                .data_predicates
+                .iter()
+                .any(Predicate::contains_text_match);
         let mut index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
-        for entry in IndexManifest::read(self.table.file_io(), &path).await? {
-            if retain_index_manifest_entry_for_scan(
-                &entry,
-                global_index_needed,
-                deletion_vectors_needed,
-                self.partition_filter.as_ref(),
-                &predicate_field_ids,
-            )? {
-                entries.push(entry);
+        let entries = if deletion_vectors_needed && self.partition_filter.is_none() {
+            // Every live deletion-vector entry survives when there is no partition filter,
+            // so decode DV ranges in place in a single pass instead of bookmarking & rewinding.
+            let mut entries = Vec::new();
+            for entry in
+                IndexManifest::read_projected(self.table.file_io(), &path, true, true).await?
+            {
+                if !full_text_needed
+                    && entry
+                        .index_file
+                        .index_type
+                        .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                {
+                    continue;
+                }
+                if retain_index_manifest_entry_for_scan(
+                    &entry,
+                    global_index_needed,
+                    deletion_vectors_needed,
+                    self.partition_filter.as_ref(),
+                    &predicate_field_ids,
+                )? {
+                    entries.push(entry);
+                }
             }
-        }
+            entries
+        } else {
+            IndexManifest::read_filtered(
+                self.table.file_io(),
+                &path,
+                true,
+                if deletion_vectors_needed {
+                    DvReadMode::FilterByLocation
+                } else {
+                    DvReadMode::Skip
+                },
+                |candidate| {
+                    if !full_text_needed
+                        && candidate
+                            .index_type
+                            .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                    {
+                        return Ok(false);
+                    }
+                    retain_index_manifest_candidate(
+                        candidate.kind,
+                        candidate.partition,
+                        candidate.index_type,
+                        candidate.index_field_id,
+                        global_index_needed,
+                        deletion_vectors_needed,
+                        self.partition_filter.as_ref(),
+                        &predicate_field_ids,
+                    )
+                },
+            )
+            .await?
+        };
         Ok(Some(index_schema.filter_entries(entries).await))
     }
 
-    async fn evaluate_global_index_row_ranges(
+    async fn evaluate_global_index(
         &self,
         snapshot: &Snapshot,
         index_entries: &[IndexManifestEntry],
         settings: GlobalIndexScanSettings,
         data_ranges: &[RowRange],
-    ) -> crate::Result<Option<Vec<RowRange>>> {
+    ) -> crate::Result<Option<ScalarSelection>> {
         let resolved = super::global_index_scanner::GlobalIndexScanner::read_defaults(
             self.table.schema().options(),
             index_entries,
@@ -2766,54 +2941,9 @@ impl<'a> PaimonTableScan<'a> {
                 data_ranges,
             },
             self.table.schema().options(),
+            settings.max_selection_ranges,
         )
         .await
-    }
-
-    async fn manifest_row_ranges(
-        &self,
-        snapshot: &Snapshot,
-        index_entries: Option<&[IndexManifestEntry]>,
-        settings: Option<GlobalIndexScanSettings>,
-    ) -> crate::Result<Option<Vec<RowRange>>> {
-        if self.row_ranges.is_some() {
-            return Ok(self.row_ranges.clone());
-        }
-        let (Some(index_entries), Some(settings)) = (index_entries, settings) else {
-            return Ok(None);
-        };
-        if settings.search_mode == GlobalIndexSearchMode::Detail {
-            return Ok(None);
-        }
-        self.evaluate_global_index_row_ranges(snapshot, index_entries, settings, &[])
-            .await
-    }
-
-    async fn effective_row_ranges(
-        &self,
-        snapshot: &Snapshot,
-        entries: &[ManifestEntry],
-        index_entries: Option<&[IndexManifestEntry]>,
-        settings: Option<GlobalIndexScanSettings>,
-        manifest_row_ranges: Option<Vec<RowRange>>,
-    ) -> crate::Result<Option<Vec<RowRange>>> {
-        if self.row_ranges.is_some()
-            || !matches!(
-                settings,
-                Some(GlobalIndexScanSettings {
-                    search_mode: GlobalIndexSearchMode::Detail,
-                    ..
-                })
-            )
-        {
-            return Ok(manifest_row_ranges);
-        }
-        let (Some(index_entries), Some(settings)) = (index_entries, settings) else {
-            return Ok(None);
-        };
-        let data_ranges = global_index_detail_data_ranges(entries);
-        self.evaluate_global_index_row_ranges(snapshot, index_entries, settings, &data_ranges)
-            .await
     }
 
     /// The predicate set that may prune WHOLE FILES by their stats.
@@ -2837,7 +2967,11 @@ impl<'a> PaimonTableScan<'a> {
                 &self.table.schema().trimmed_primary_keys(),
             )
         } else {
-            self.data_predicates.clone()
+            exclude_partition_conjuncts(
+                &self.data_predicates,
+                self.table.schema().fields(),
+                &self.table.schema().partition_fields(),
+            )
         }
     }
 
@@ -3130,39 +3264,50 @@ impl<'a> PaimonTableScan<'a> {
                 core_options.deletion_vectors_enabled() && !self.is_streaming(),
             )
             .await?;
-        let manifest_row_ranges = self
-            .manifest_row_ranges(snapshot, index_entries.as_deref(), global_index_settings)
-            .await?;
-        if manifest_row_ranges.as_ref().is_some_and(Vec::is_empty) {
+        // DETAIL needs the active file ranges. FULL and FAST can prune manifests
+        // immediately, but only if the final selection fits the range limit.
+        let index = global_index_settings
+            .zip(index_entries.as_deref())
+            .filter(|_| self.row_ranges.is_none());
+        let mut selection = match index {
+            Some((settings, files)) if settings.search_mode != GlobalIndexSearchMode::Detail => {
+                self.evaluate_global_index(snapshot, files, settings, &[])
+                    .await?
+            }
+            _ => self.row_ranges.clone().map(ScalarSelection::Ranges),
+        };
+        if matches!(&selection, Some(ScalarSelection::Ranges(ranges)) if ranges.is_empty()) {
             scan_stats.record_split_planning(0, false);
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
         // Positional scans count all candidate row IDs. Pruning a preceding
         // manifest or file here would renumber the surviving rows; intersect
         // explicit/global-index ranges after assigning positions instead.
-        let row_range_index = if data_evolution_enabled && self.row_position_selection().is_none() {
-            manifest_row_ranges.clone().map(RowRangeIndex::create)
-        } else {
-            None
+        let row_range_index = match &selection {
+            Some(ScalarSelection::Ranges(ranges))
+                if data_evolution_enabled && self.row_position_selection().is_none() =>
+            {
+                Some(RowRangeIndex::create(ranges.clone()))
+            }
+            _ => None,
         };
         let entries = self
             .read_filtered_manifest_entries(source, row_range_index.as_ref(), scan_stats)
             .await?;
-        let effective_row_ranges = self
-            .effective_row_ranges(
-                snapshot,
-                &entries,
-                index_entries.as_deref(),
-                global_index_settings,
-                manifest_row_ranges,
-            )
-            .await?;
+        if let Some((settings, files)) = index {
+            if settings.search_mode == GlobalIndexSearchMode::Detail {
+                let data_ranges = global_index_detail_data_ranges(&entries);
+                selection = self
+                    .evaluate_global_index(snapshot, files, settings, &data_ranges)
+                    .await?;
+            }
+        }
         self.plan_snapshot_from_entries(
             snapshot.clone(),
             entries,
             data_evolution_read_field_ids,
             index_entries,
-            effective_row_ranges,
+            selection,
             &pk_sorted_index_definitions,
             scan_stats,
         )
@@ -3176,7 +3321,7 @@ impl<'a> PaimonTableScan<'a> {
         mut entries: Vec<ManifestEntry>,
         data_evolution_read_field_ids: Option<&HashSet<i32>>,
         index_entries: Option<Vec<IndexManifestEntry>>,
-        effective_row_ranges: Option<Vec<RowRange>>,
+        selection: Option<ScalarSelection>,
         pk_sorted_index_definitions: &[super::pk_sorted_index_scan::Definition],
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
@@ -3194,6 +3339,13 @@ impl<'a> PaimonTableScan<'a> {
 
         self.retain_shard_entries(&mut entries)?;
 
+        // On overflow only prune complete overlapping groups. Data splits
+        // retain the original snapshot, deletion vectors and residual filter.
+        let (effective_row_ranges, group_candidates) = match selection {
+            Some(ScalarSelection::Ranges(ranges)) => (Some(ranges), None),
+            Some(ScalarSelection::FileGroups(rows)) => (None, Some(rows)),
+            None => (None, None),
+        };
         let row_position_selection = self.row_position_selection();
         let append_row_position_selection = (!data_evolution_enabled)
             .then_some(row_position_selection)
@@ -3372,14 +3524,17 @@ impl<'a> PaimonTableScan<'a> {
                     raw_convertible: true,
                 }]
             } else if data_evolution_enabled {
-                let (row_id_groups, groups_pruned_by_row_ranges) =
-                    data_evolution_row_range_groups(data_files, effective_row_ranges)?;
+                let (row_id_groups, groups_pruned_by_row_ranges) = data_evolution_row_range_groups(
+                    data_files,
+                    effective_row_ranges,
+                    group_candidates.as_ref(),
+                )?;
                 scan_stats.data_evolution_groups_before_stats += row_id_groups.len();
                 scan_stats.data_evolution_groups_pruned_by_row_ranges +=
                     groups_pruned_by_row_ranges;
 
                 // Filter groups by merged stats before splitting.
-                let row_id_groups: Vec<Vec<DataFileMeta>> = if self.data_predicates.is_empty() {
+                let row_id_groups: Vec<Vec<DataFileMeta>> = if stats_pruning_predicates.is_empty() {
                     row_id_groups
                 } else {
                     let before = row_id_groups.len();
@@ -3388,7 +3543,7 @@ impl<'a> PaimonTableScan<'a> {
                         if data_evolution_group_matches_predicates_for_table(
                             &self.table,
                             &group,
-                            &self.data_predicates,
+                            &stats_pruning_predicates,
                             &mut stats_schema_cache,
                         )
                         .await
@@ -3628,7 +3783,15 @@ impl<'a> PaimonTableScan<'a> {
                 (splits, split_candidates_built, false)
             };
         let splits = if let Some(selection) = append_row_position_selection {
-            selection.select_append_splits(splits, core_options.row_tracking_enabled())?
+            let selected =
+                selection.select_append_splits(splits, core_options.row_tracking_enabled())?;
+            // Positions are assigned from all candidates. A file-wide deletion
+            // count cannot tell us how many rows survive inside a partial file.
+            if !deletion_vectors_enabled && self.can_push_down_limit_hint(effective_row_ranges) {
+                self.apply_limit_pushdown(selected)
+            } else {
+                selected
+            }
         } else {
             splits
         };
@@ -3967,7 +4130,8 @@ mod tests {
         let ranges = [RowRange::new(2, 2)];
 
         for row_ranges in [None, Some(ranges.as_slice())] {
-            let error = data_evolution_row_range_groups(files.clone(), row_ranges).unwrap_err();
+            let error =
+                data_evolution_row_range_groups(files.clone(), row_ranges, None).unwrap_err();
             assert!(matches!(error, Error::DataInvalid { message, .. }
                 if message == "First row id of 'unknown-anchor' should not be null."));
         }
@@ -4665,6 +4829,18 @@ mod tests {
             table_schema,
             None,
         )
+    }
+
+    #[test]
+    fn test_direct_scan_normalizes_ranges_before_diff_pruning() {
+        let table = limit_test_table();
+        let scan = PaimonTableScan::new(&table, None, Vec::new(), None, None, None)
+            .with_row_ranges(vec![
+                RowRange::new(1, 1),
+                RowRange::new(0, 0),
+                RowRange::new(1, 2),
+            ]);
+        assert_eq!(scan.row_ranges, Some(vec![RowRange::new(0, 2)]));
     }
 
     #[test]

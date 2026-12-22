@@ -838,6 +838,7 @@ impl<'a> HybridSearchBuilder<'a> {
             self.table.schema().fields().to_vec(),
             Vec::new(),
         )
+        .with_partition_fields(self.table.schema().partition_fields())
         .with_table_options(self.table.schema().options().clone());
 
         let mut batches: Vec<RecordBatch> = Vec::new();

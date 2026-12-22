@@ -20,7 +20,8 @@
 use std::sync::Arc;
 
 use arrow_array::types::{
-    Decimal128Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    Decimal128Type, Decimal256Type, Float32Type, Float64Type, Int16Type, Int32Type, Int64Type,
+    Int8Type,
 };
 use arrow_array::{
     cast::AsArray, ArrayRef, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array,
@@ -220,6 +221,10 @@ pub(super) fn numeric_to_integer(source: &ArrayRef, target: &ArrowType) -> crate
         ArrowType::Decimal128(_, scale) => {
             let divisor = 10_i128.pow(*scale as u32);
             values!(Decimal128Type, |v| (v / divisor) as i64)
+        }
+        ArrowType::Decimal256(_, scale) => {
+            let divisor = arrow_buffer::i256::from(10).wrapping_pow(*scale as u32);
+            values!(Decimal256Type, |v| (v / divisor).as_i128() as i64)
         }
         other => {
             return Err(crate::Error::DataInvalid {

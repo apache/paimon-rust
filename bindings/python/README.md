@@ -130,7 +130,16 @@ limit, option and filter changes affect later `route.execute()` calls. All
 returned routes keep the snapshot captured by `route_builders()`, including
 a captured empty table, even if later writes publish a newer snapshot.
 
+Use `table.new_system_read("physical_files_size").read()` to count manifest,
+data and index files and their bytes on storage, including files outside the
+current snapshot. This reads the storage inventory for the table.
+
 ### Native Read / Write
+
+`table.new_system_read("audit_log")` exposes current-state rows with their
+`rowkind`. The batch `binlog` view wraps each data column in a singleton array
+and keeps `rowkind` and the optional sequence number scalar. Use `with_limit`
+to bound the materialized result.
 
 Beyond SQL, you can use the lower-level read and write APIs directly from Python.
 Time travel is supported via the `options` dict on `new_read_builder`.
@@ -216,6 +225,17 @@ record the work performed; skipped entries are not decoded to reconstruct totals
 Combined incremental scans expose
 the same API for their selected Delta or Changelog window. Snapshot metadata is
 available from `plan.snapshot_id()`.
+
+### Data Evolution snapshot differences
+
+`builder.new_incremental_scan(1, 5, "diff").plan()` selects rows inserted or
+changed between snapshots 1 and 5 that are still visible at snapshot 5.
+The equivalent read options are `incremental-between=1,5` and
+`incremental-between-scan-mode=diff`. Planning compares all data columns in
+changed file groups by row ID before applying the requested projection, filter
+or limit. This can read data during planning. Deleted rows and updates reverted
+by the end snapshot are omitted. The returned splits carry the selected row
+ranges and can be serialized like ordinary indexed splits.
 
 ### Captured row-ID routing
 

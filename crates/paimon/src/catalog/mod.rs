@@ -470,6 +470,9 @@ pub trait Catalog: Send + Sync {
     /// authorization, unsupported scan options, time travel).
     async fn load_table(&self, identifier: &Identifier) -> Result<LoadedTable> {
         let table = self.get_table(identifier).await?;
+        if table.object_table().is_some() {
+            return Ok(table.into_loaded_table());
+        }
         let options = crate::spec::CoreOptions::new(table.schema().options());
         let declared = options.table_type()?;
         if declared == TableType::ObjectTable {

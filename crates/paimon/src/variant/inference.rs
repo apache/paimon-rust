@@ -368,7 +368,7 @@ fn widen_scalar_type(data_type: &DataType) -> Result<DataType> {
             if decimal.precision() <= 18 {
                 18
             } else {
-                DecimalType::MAX_PRECISION
+                DecimalType::MAX_DECIMAL128_PRECISION
             },
             decimal.scale(),
         )?),

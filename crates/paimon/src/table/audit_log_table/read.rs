@@ -51,6 +51,9 @@ impl<'a> AuditLogRead<'a> {
             TableReadKind::Format(_) => Err(crate::Error::Unsupported {
                 message: "Format tables do not support audit log batch read".to_string(),
             }),
+            TableReadKind::Object(_) => Err(crate::Error::Unsupported {
+                message: "Object tables do not support audit log batch read".into(),
+            }),
         }
     }
 
@@ -73,6 +76,19 @@ impl<'a> AuditLogRead<'a> {
             }
             Self::read_splits(read, data_splits)
         })
+    }
+
+    /// Read the batch binlog view, wrapping each projected data value in a singleton list.
+    pub fn to_binlog_arrow(&self, splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
+        if splits.iter().any(DataSplit::is_streaming) {
+            return Err(crate::Error::Unsupported {
+                message: "Streaming binlog update pairs require a changelog reader".into(),
+            });
+        }
+        crate::table::system_table::binlog_stream(
+            self.to_arrow(splits)?,
+            self.read.read_type.clone(),
+        )
     }
 
     fn read_splits(
@@ -112,10 +128,11 @@ impl<'a> AuditLogRead<'a> {
         let physical_stream = if has_primary_keys {
             let core_options = read.table.schema().core_options();
             let merge_engine = core_options.merge_engine()?;
-            let (raw_splits, merge_splits): (Vec<_>, Vec<_>) = data_splits
-                .iter()
-                .cloned()
-                .partition(|split| audit_raw_convertible(split, merge_engine));
+            let data_splits = read.matching_splits(data_splits)?;
+            let (raw_splits, merge_splits): (Vec<_>, Vec<_>) =
+                data_splits.iter().cloned().partition(|split| {
+                    split.is_streaming() || audit_raw_convertible(split, merge_engine)
+                });
             let parquet_read_budget = read.parquet_read_budget()?;
             let raw_stream = DataFileReader::new(
                 read.table.file_io.clone(),
@@ -126,6 +143,7 @@ impl<'a> AuditLogRead<'a> {
                 read_type.clone(),
                 read.data_predicates.clone(),
             )
+            .with_partition_fields(read.table.schema().partition_fields())
             .with_file_index_read_enabled(core_options.file_index_read_enabled())
             .with_batch_size(Some(core_options.read_batch_size()?))
             .with_parquet_read_budget(Some(Arc::clone(&parquet_read_budget)))
@@ -142,6 +160,7 @@ impl<'a> AuditLogRead<'a> {
                     read_type,
                     predicates: read.data_predicates.clone(),
                     primary_keys: read.table.schema.trimmed_primary_keys(),
+                    partition_fields: read.table.schema.partition_fields(),
                     table_primary_keys: read.table.schema.primary_keys().to_vec(),
                     delete_not_null_fields: read.table.delete_not_null_fields()?,
                     merge_engine,

@@ -19,6 +19,7 @@
 
 use crate::spec::{
     CoreOptions, GlobalIndexSearchMode, IndexManifest, IndexManifestEntry, Predicate,
+    SCALAR_INDEX_MAX_SELECTION_RANGES,
 };
 use crate::table::bucket_filter::split_partition_and_data_predicates;
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
@@ -149,10 +150,11 @@ impl Table {
             GlobalIndexSearchMode::Full => "full",
             GlobalIndexSearchMode::Detail => "detail",
         };
-        let filter_table = table.copy_with_options(HashMap::from([(
-            "scalar-index.search-mode".into(),
-            mode.into(),
-        )]));
+        // A batch scan fallback could widen FAST candidates beyond index coverage.
+        let filter_table = table.copy_with_options(HashMap::from([
+            ("scalar-index.search-mode".into(), mode.into()),
+            (SCALAR_INDEX_MAX_SELECTION_RANGES.into(), "0".into()),
+        ]));
         let include_row_ids = matching_row_ids_for_filter(&filter_table, &filter, None).await?;
         Ok(PreparedVectorSearchFilter {
             table,

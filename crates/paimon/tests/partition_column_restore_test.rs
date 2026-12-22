@@ -167,6 +167,62 @@ async fn absent_partition_values_precede_raw_and_evolution_residuals() {
 async fn absent_partition_values_survive_evolution_column_merge() {
     let table = table(true).await;
     write_without_partition(&table).await;
+    update_value(&table).await;
+    assert_eq!(
+        rows(&table, None, false).await,
+        vec![(None, 43), (Some(7), 99)]
+    );
+    assert_eq!(
+        rows(&table, Some(partition_or_value(&table)), true).await,
+        vec![(None, 99)]
+    );
+}
+
+#[tokio::test]
+async fn evolution_restores_split_values_before_and_after_a_column_update() {
+    let table = table(true).await;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+        ("pt", Arc::new(Int32Array::from(vec![7])) as ArrayRef),
+        ("value", Arc::new(Int32Array::from(vec![42])) as ArrayRef),
+    ])
+    .unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    builder
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+
+    for (merged, expected) in [(false, 42), (true, 99)] {
+        if merged {
+            update_value(&table).await;
+        }
+        assert_eq!(rows(&table, None, false).await, vec![(Some(7), expected)]);
+        assert_eq!(
+            rows(&table, Some(partition_or_value(&table)), true).await,
+            vec![(None, expected)]
+        );
+        // A partition-only projection has no physical column provider.
+        let mut read = table.new_read_builder();
+        read.with_projection(&["pt"]).unwrap();
+        let plan = read.new_scan().plan().await.unwrap();
+        let batches: Vec<RecordBatch> = read
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].column(0).as_ref(), &Int32Array::from(vec![7]));
+    }
+}
+
+async fn update_value(table: &Table) {
     let plan = table.new_read_builder().new_scan().plan().await.unwrap();
     let first_row_id = plan
         .splits()
@@ -178,7 +234,7 @@ async fn absent_partition_values_survive_evolution_column_merge() {
         .data_files()[0]
         .first_row_id
         .unwrap();
-    let mut writer = DataEvolutionWriter::new(&table, vec!["value".into()]).unwrap();
+    let mut writer = DataEvolutionWriter::new(table, vec!["value".into()]).unwrap();
     writer
         .add_matched_batch(
             RecordBatch::try_from_iter([
@@ -198,12 +254,4 @@ async fn absent_partition_values_survive_evolution_column_merge() {
         .commit(messages)
         .await
         .unwrap();
-    assert_eq!(
-        rows(&table, None, false).await,
-        vec![(None, 43), (Some(7), 99)]
-    );
-    assert_eq!(
-        rows(&table, Some(partition_or_value(&table)), true).await,
-        vec![(None, 99)]
-    );
 }

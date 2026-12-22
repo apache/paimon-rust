@@ -180,6 +180,14 @@ impl TableSchema {
         &self.fields
     }
 
+    pub(crate) fn with_unkeyed_fields(mut self, fields: Vec<DataField>) -> Self {
+        self.highest_field_id = Self::current_highest_field_id(&fields);
+        self.fields = fields;
+        self.partition_keys.clear();
+        self.primary_keys.clear();
+        self
+    }
+
     /// Fields physically present in a file, following Java TableSchema.dataFileSchema.
     /// Explicit write columns retain their order and omit metadata columns.
     pub fn data_file_fields(&self, write_cols: Option<&[String]>) -> Vec<DataField> {
@@ -1940,6 +1948,7 @@ impl Schema {
         let primary_keys = Self::normalize_primary_keys(&self.primary_keys, &mut options)?;
         Self::validate_column_names_and_keys(self.fields(), &partition_keys, &primary_keys)?;
         validate_field_names(self.fields(), &[])?;
+        crate::table::validate_array_row_index_options(self.fields(), &primary_keys, &options)?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
                 return Err(crate::Error::Unsupported {
@@ -1981,6 +1990,7 @@ impl Schema {
         Self::validate_blob_fields(fields, partition_keys, primary_keys, options)?;
         Self::validate_primary_key_blob_configuration(fields, primary_keys, options)?;
         Self::validate_vector_store_fields(fields, partition_keys, options)?;
+        crate::table::validate_array_row_index_options(fields, primary_keys, options)?;
         let partial_update = PartialUpdateConfig::new(options);
         partial_update.validate_create_mode(!primary_keys.is_empty())?;
         partial_update.validate_create_fields(fields, primary_keys)?;
@@ -2826,7 +2836,24 @@ impl Schema {
         partition_keys: &[String],
         primary_keys: &[String],
     ) -> crate::Result<()> {
-        let Some(bucket_keys) = CoreOptions::new(options).bucket_key() else {
+        let core = CoreOptions::new(options);
+        let bucket_keys = core.bucket_key();
+        if matches!(
+            core.bucket_function_type(),
+            Ok(super::BucketFunctionType::Hive)
+        ) {
+            let keys = bucket_keys.as_deref().unwrap_or(primary_keys);
+            if fields.iter().any(|field| {
+                matches!(field.data_type(), DataType::Decimal(d) if d.is_wide())
+                    && (keys.is_empty() || keys.iter().any(|key| key == field.name()))
+                    && !partition_keys.iter().any(|key| key == field.name())
+            }) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: "Hive bucket keys cannot use DECIMAL precision above 38".into(),
+                });
+            }
+        }
+        let Some(bucket_keys) = bucket_keys else {
             return Ok(());
         };
 
@@ -8701,6 +8728,20 @@ mod tests {
                 if message.contains("physical column positions")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn hive_bucket_keys_reject_decimal256() {
+        for bucket in ["4", "-2"] {
+            let ty = DataType::Decimal(crate::spec::DecimalType::new(39, 2).unwrap());
+            assert!(Schema::builder()
+                .column("k", ty)
+                .primary_key(["k"])
+                .option("bucket", bucket)
+                .option("bucket-function.type", "hive")
+                .build()
+                .is_err());
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use roaring::RoaringBitmap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::sync::Arc;
 
 /// DeletionVector represents a set of row positions that have been deleted.
@@ -24,9 +24,9 @@ use std::sync::Arc;
 /// Impl Reference: <https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/deletionvectors/BitmapDeletionVector.java>
 #[derive(Debug, Clone)]
 pub struct DeletionVector {
-    /// RoaringBitmap storing deleted row positions (0-indexed)
-    /// Using u32 as RoaringBitmap32 in Java supports up to 2^31-1 rows
-    bitmap: Arc<RoaringBitmap>,
+    bitmap: Arc<RoaringTreemap>,
+    // Preserve the format of a Java v2 vector even when all positions fit in u32.
+    wide: bool,
 }
 
 /// Magic number for BitmapDeletionVector serialization format
@@ -49,24 +49,75 @@ impl DeletionVector {
     /// Create a new empty DeletionVector
     pub fn empty() -> Self {
         Self {
-            bitmap: Arc::new(RoaringBitmap::new()),
+            bitmap: Arc::new(RoaringTreemap::new()),
+            wide: false,
         }
     }
 
     /// Create a new DeletionVector from a RoaringBitmap
     pub fn from_bitmap(bitmap: RoaringBitmap) -> Self {
         Self {
-            bitmap: Arc::new(bitmap),
+            wide: bitmap.max().is_some_and(|p| p > i32::MAX as u32),
+            bitmap: Arc::new(RoaringTreemap::from_bitmaps([(0, bitmap)])),
         }
     }
 
-    /// Clone the underlying bitmap for mutation by writers.
-    pub(crate) fn to_bitmap(&self) -> RoaringBitmap {
-        (*self.bitmap).clone()
+    /// Java v1 checks even non-deleted positions against the signed int limit.
+    pub(crate) fn for_file(row_count: i64) -> Self {
+        Self {
+            wide: row_count > i64::from(i32::MAX),
+            ..Self::empty()
+        }
+    }
+
+    /// Union two masks without narrowing a Java Bitmap64DeletionVector.
+    pub fn merge(&mut self, other: &Self) {
+        self.wide |= other.wide;
+        *Arc::make_mut(&mut self.bitmap) |= other.bitmap.as_ref();
+    }
+
+    pub(crate) fn insert(&mut self, position: u64) -> crate::Result<bool> {
+        if position >> 32 >= i32::MAX as u64 {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Deletion vector position is too large: {position}"),
+                source: None,
+            });
+        }
+        self.wide |= position > i32::MAX as u64;
+        Ok(Arc::make_mut(&mut self.bitmap).insert(position))
+    }
+
+    pub(crate) fn is_subset(&self, other: &Self) -> bool {
+        self.bitmap.is_subset(&other.bitmap)
+    }
+
+    /// A caller using 32-bit positions must never silently drop high buckets.
+    pub(crate) fn to_bitmap(&self) -> crate::Result<RoaringBitmap> {
+        if self.bitmap.max().is_some_and(|max| max > u32::MAX as u64) {
+            return Err(crate::Error::Unsupported {
+                message: "Cannot convert wide deletion vector positions to u32".into(),
+            });
+        }
+        Ok(self
+            .bitmap
+            .bitmaps()
+            .next()
+            .map(|(_, bitmap)| bitmap.clone())
+            .unwrap_or_default())
     }
 
     pub(crate) fn retained_bytes(&self) -> usize {
-        crate::common::roaring_bitmap_retained_bytes(&self.bitmap)
+        // RoaringTreemap stores the high words in a BTreeMap. Even a single
+        // v1 mask allocates a full leaf. Charge an upper estimate of one node
+        // per occupied bucket: 11 entries, 12 child links and 3 metadata words.
+        const NODE_BYTES: usize =
+            11 * std::mem::size_of::<(u32, RoaringBitmap)>() + 15 * std::mem::size_of::<usize>();
+        let arc_bytes = std::mem::size_of::<RoaringTreemap>() + 2 * std::mem::size_of::<usize>();
+        self.bitmap.bitmaps().fold(arc_bytes, |bytes, (_, bitmap)| {
+            bytes
+                .saturating_add(NODE_BYTES)
+                .saturating_add(crate::common::roaring_bitmap_retained_bytes(bitmap))
+        })
     }
 
     /// Number of deleted positions in this vector.
@@ -74,13 +125,9 @@ impl DeletionVector {
         self.bitmap.len()
     }
 
-    /// Returns true if `position` is deleted. Positions above `u32::MAX` cannot be
-    /// present in a roaring32 bitmap and are therefore reported as not deleted.
-    /// Mirrors Java `BitmapDeletionVector#isDeleted` / the searchers' `LongPredicate`.
+    /// Returns true if the position is deleted.
     pub fn is_deleted(&self, position: u64) -> bool {
-        u32::try_from(position)
-            .ok()
-            .is_some_and(|p| self.bitmap.contains(p))
+        self.bitmap.contains(position)
     }
 
     /// Returns an iterator over deleted positions that supports [DeletionVectorIterator::advance_to].
@@ -92,7 +139,7 @@ impl DeletionVector {
     /// (<https://github.com/RoaringBitmap/roaring-rs/pull/314>); once merged we can simplify
     /// by delegating `advance_to` to the underlying iterator.
     pub fn iter(&self) -> DeletionVectorIterator {
-        DeletionVectorIterator::new(self.bitmap.iter().map(u64::from).collect())
+        DeletionVectorIterator::new(self.bitmap.iter().collect())
     }
 
     /// Check if the deletion vector is empty (no deleted rows)
@@ -106,8 +153,27 @@ impl DeletionVector {
     /// [`RUN_PROBE_LEN`], the rest of it is taken with `next_range`, one roaring
     /// container at a time. `next_range` alone is slower than `next` on
     /// scattered deletes.
-    pub(crate) fn deleted_ranges(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
-        let mut iter = self.bitmap.iter();
+    pub(crate) fn deleted_ranges(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        let mut runs = self
+            .bitmap
+            .bitmaps()
+            .flat_map(|(key, bitmap)| {
+                let base = i64::from(key) << 32;
+                Self::bucket_ranges(bitmap)
+                    .map(move |(lo, hi)| (base + i64::from(lo), base + i64::from(hi)))
+            })
+            .peekable();
+        std::iter::from_fn(move || {
+            let (start, mut end) = runs.next()?;
+            while let Some((_, next)) = runs.next_if(|(lo, _)| *lo == end + 1) {
+                end = next;
+            }
+            Some((start, end))
+        })
+    }
+
+    fn bucket_ranges(bitmap: &RoaringBitmap) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let mut iter = bitmap.iter();
         let mut pending: Option<(u32, u32)> = None;
         std::iter::from_fn(move || {
             let (start, mut end) = match pending.take() {
@@ -144,16 +210,41 @@ impl DeletionVector {
         })
     }
 
-    /// Serialize using Java `BitmapDeletionVector` format:
+    pub(crate) fn serialized_length(&self, bytes: &[u8]) -> crate::Result<i32> {
+        let length = if self.wide {
+            bytes.len()
+        } else {
+            bytes.len() - 8
+        };
+        i32::try_from(length).map_err(|_| crate::Error::DataInvalid {
+            message: "Deletion vector exceeds manifest length limit".into(),
+            source: None,
+        })
+    }
+
+    /// Serialize using the Java v1 or v2 envelope:
     /// `i32 bitmapLength | i32 magic | roaring bitmap bytes | i32 crc`.
     pub(crate) fn serialize_to_bytes(&self) -> crate::Result<Vec<u8>> {
         let mut bitmap_bytes = Vec::new();
-        self.bitmap
-            .serialize_into(&mut bitmap_bytes)
-            .map_err(|e| crate::Error::DataInvalid {
-                message: format!("Failed to serialize RoaringBitmap: {e}"),
-                source: Some(Box::new(e)),
-            })?;
+        let magic = if self.wide {
+            MAGIC_NUMBER_64.to_le_bytes()
+        } else {
+            MAGIC_NUMBER.to_be_bytes()
+        };
+        if self.wide {
+            self.bitmap.serialize_into(&mut bitmap_bytes)
+        } else {
+            let empty = RoaringBitmap::new();
+            self.bitmap
+                .bitmaps()
+                .next()
+                .map_or(&empty, |(_, bitmap)| bitmap)
+                .serialize_into(&mut bitmap_bytes)
+        }
+        .map_err(|e| crate::Error::DataInvalid {
+            message: format!("Failed to serialize RoaringBitmap: {e}"),
+            source: Some(Box::new(e)),
+        })?;
 
         let bitmap_length = i32::try_from(MAGIC_NUMBER_SIZE_BYTES as usize + bitmap_bytes.len())
             .map_err(|_| crate::Error::DataInvalid {
@@ -163,7 +254,7 @@ impl DeletionVector {
 
         let mut payload = Vec::with_capacity(8 + bitmap_bytes.len() + 4);
         payload.extend_from_slice(&bitmap_length.to_be_bytes());
-        payload.extend_from_slice(&(MAGIC_NUMBER as i32).to_be_bytes());
+        payload.extend_from_slice(&magic);
         payload.extend_from_slice(&bitmap_bytes);
 
         let mut crc = crc32fast::Hasher::new();
@@ -175,7 +266,7 @@ impl DeletionVector {
     /// Get the underlying bitmap (read-only)
     #[cfg(test)]
     fn bitmap(&self) -> &RoaringBitmap {
-        &self.bitmap
+        self.bitmap.bitmaps().next().unwrap().1
     }
 
     /// Read a DeletionVector from bytes, mirroring Java `DeletionVector.read(DataInputStream, length)`,
@@ -290,16 +381,7 @@ impl DeletionVector {
         }
     }
 
-    /// Decode a `Bitmap64DeletionVector` payload into the roaring32 representation
-    /// this type stores.
-    ///
-    /// Row positions are offsets inside a single data file, and every existing API
-    /// here is already roaring32-bound -- [`Self::is_deleted`] documents that
-    /// positions above `u32::MAX` cannot be present, and `to_bitmap` hands a
-    /// `RoaringBitmap` to the writer. A position that does not fit is therefore
-    /// rejected rather than truncated, so a 64-bit vector can never silently lose
-    /// deletes; a data file with more than `u32::MAX` rows would be needed to
-    /// reach it.
+    /// Decode Java v2 without expanding its roaring buckets into individual positions.
     fn from_bitmap64_bytes(bitmap_data: &[u8]) -> crate::Result<Self> {
         // The outer layer is decoded here rather than through
         // `RoaringTreemap::deserialize_from`, which validates each inner roaring32
@@ -317,7 +399,7 @@ impl DeletionVector {
             });
         }
 
-        let mut bitmap = RoaringBitmap::new();
+        let mut buckets = Vec::new();
         let mut last_key: Option<u32> = None;
         for _ in 0..bucket_count {
             let key = read_u32_le(&mut cursor)?;
@@ -342,23 +424,14 @@ impl DeletionVector {
                     source: Some(Box::new(e)),
                 }
             })?;
-            if key > 0 && !bucket.is_empty() {
-                // Positions in bucket `key` are `key << 32 | low`, so anything
-                // above bucket 0 exceeds `u32::MAX`. Rejected rather than
-                // truncated: every API here is roaring32-bound, and reaching one
-                // needs a data file with more than `u32::MAX` rows.
-                let position = (u64::from(key) << 32) | u64::from(bucket.min().unwrap_or(0));
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Deletion vector position {position} exceeds u32::MAX, \
-                         which this reader cannot represent"
-                    ),
-                    source: None,
-                });
+            if !bucket.is_empty() {
+                buckets.push((key, bucket));
             }
-            bitmap |= bucket;
         }
-        Ok(Self::from_bitmap(bitmap))
+        Ok(Self {
+            bitmap: Arc::new(RoaringTreemap::from_bitmaps(buckets)),
+            wide: true,
+        })
     }
 }
 
@@ -443,7 +516,7 @@ mod tests {
         assert!(vector.retained_bytes() < 4 * 1024 * 1024);
         assert!(
             vector.retained_bytes()
-                >= vector.bitmap.statistics().n_bitset_containers as usize * (65_536 / 8)
+                >= vector.bitmap().statistics().n_bitset_containers as usize * (65_536 / 8)
         );
     }
     #[test]
@@ -589,15 +662,75 @@ mod tests {
     }
 
     #[test]
+    fn retained_bytes_includes_the_tree_for_small_and_wide_vectors() {
+        // A B-tree leaf alone holds eleven values and keys, even when only
+        // one slot is occupied. The bitmap's container storage is separate.
+        let leaf = 11 * (std::mem::size_of::<u32>() + std::mem::size_of::<RoaringBitmap>());
+        let mask = DeletionVector::from_bitmap(RoaringBitmap::from([37]));
+        let inner = crate::common::roaring_bitmap_retained_bytes(mask.bitmap());
+        assert!(mask.retained_bytes() >= leaf + inner);
+        let mut wide = mask.clone();
+        wide.insert((1u64 << 32) + 37).unwrap();
+        assert!(wide.retained_bytes() >= leaf + 2 * inner);
+        assert!(wide.retained_bytes() > mask.retained_bytes());
+    }
+
+    #[test]
+    fn java_signed_position_limit_selects_bitmap64() {
+        let mut small = DeletionVector::for_file(i64::from(i32::MAX));
+        small.insert(7).unwrap();
+        assert!(!small.wide);
+        let mut large = DeletionVector::for_file(3_000_000_000);
+        large.insert(7).unwrap();
+        assert_eq!(
+            large.serialize_to_bytes().unwrap(),
+            java_bitmap64_bytes(&[&[7]], false)
+        );
+        let mut inserted = DeletionVector::empty();
+        inserted.insert(2_500_000_000).unwrap();
+        let imported = DeletionVector::from_bitmap(RoaringBitmap::from([2_500_000_000]));
+        for mask in [inserted, imported] {
+            let bytes = mask.serialize_to_bytes().unwrap();
+            assert_eq!(bytes, java_bitmap64_bytes(&[&[2_500_000_000]], false));
+            assert_eq!(
+                mask.serialized_length(&bytes).unwrap() as usize,
+                bytes.len()
+            );
+        }
+    }
+
+    #[test]
     fn test_read_bitmap64_with_empty_leading_bucket() {
         // Java writes every key from 0 densely, so bucket 0 is present and empty
         // when no position below 2^32 is deleted. Rust's own writer omits it.
         let bytes = java_bitmap64_bytes(&[&[], &[7u32]], false);
-        let err = DeletionVector::read_from_bytes(&bytes, Some(bitmap64_declared_length(&bytes)))
-            .expect_err("a position above u32::MAX must be rejected, not truncated");
-        assert!(
-            err.to_string().contains("exceeds u32::MAX"),
-            "unexpected error: {err}"
+        let mut dv =
+            DeletionVector::read_from_bytes(&bytes, Some(bitmap64_declared_length(&bytes)))
+                .unwrap();
+        let high = 1u64 << 32;
+        assert!(dv.is_deleted(high + 7));
+        assert!(!dv.is_deleted(7));
+        assert!(dv.to_bitmap().is_err());
+        let low = DeletionVector::from_bitmap(RoaringBitmap::from([7, u32::MAX]));
+        dv.merge(&low);
+        dv.merge(&low);
+        assert!(dv.insert(high).unwrap());
+        assert_eq!(dv.cardinality(), 4);
+        let encoded = dv.serialize_to_bytes().unwrap();
+        assert_eq!(
+            encoded,
+            java_bitmap64_bytes(&[&[7, u32::MAX], &[0, 7]], false)
+        );
+        let decoded =
+            DeletionVector::read_from_bytes(&encoded, Some(encoded.len() as u64)).unwrap();
+        assert_eq!(
+            decoded.iter().collect::<Vec<_>>(),
+            [7, high - 1, high, high + 7]
+        );
+        let high = high as i64;
+        assert_eq!(
+            decoded.deleted_ranges().collect::<Vec<_>>(),
+            [(7, 7), (high - 1, high), (high + 7, high + 7)]
         );
     }
 
@@ -666,7 +799,10 @@ mod tests {
     }
 
     fn assert_ranges(bitmap: RoaringBitmap) {
-        let expected = model_ranges(&bitmap);
+        let expected = model_ranges(&bitmap)
+            .into_iter()
+            .map(|(a, b)| (i64::from(a), i64::from(b)))
+            .collect::<Vec<_>>();
         let dv = DeletionVector::from_bitmap(bitmap);
         assert_eq!(dv.deleted_ranges().collect::<Vec<_>>(), expected);
     }

@@ -22,7 +22,7 @@ use arrow_buffer::i256;
 use arrow_schema::DataType;
 use std::sync::Arc;
 
-use super::{invalid, parse_decimal_text};
+use super::invalid;
 
 fn precision_and_scale(array: &ArrayRef) -> (u8, i8) {
     match array.data_type() {
@@ -158,44 +158,45 @@ pub(super) fn cast_to_integer(
     Ok(converted)
 }
 
-pub(super) fn cast_exact_decimal(array: &ArrayRef, target: &DataType) -> crate::Result<ArrayRef> {
+pub(in crate::table) fn cast_exact_decimal(
+    array: &ArrayRef,
+    target: &DataType,
+) -> crate::Result<ArrayRef> {
     let (_, source_scale) = precision_and_scale(array);
-    let DataType::Decimal128(target_precision, target_scale) = target else {
+    let (DataType::Decimal128(target_precision, target_scale)
+    | DataType::Decimal256(target_precision, target_scale)) = target
+    else {
         unreachable!("validated DECIMAL target")
     };
-    let text_fallback = || {
-        // A zero or NULL can cross scales beyond the rescaler's power table.
-        // The exact text parser still rejects fractional loss and overflow.
-        let values = map_decimal(array, |text| {
-            parse_decimal_text(text, *target_precision, *target_scale)
-        })?;
-        Decimal128Array::from(values)
-            .with_precision_and_scale(*target_precision, *target_scale)
-            .map(|array| Arc::new(array) as ArrayRef)
-            .map_err(|error| invalid(error.to_string()))
-    };
+    // Work on the original coefficient. A round trip via Arrow casts can
+    // overflow the narrower width before the reverse scale change.
     let difference = i16::from(*target_scale) - i16::from(source_scale);
-    if !(-38..=38).contains(&difference) {
-        // Arrow subtracts scales in i8 and uses a Decimal128 power table.
-        // Check before entering the kernel, including its reverse cast.
-        return text_fallback();
-    }
-    let options = arrow_cast::CastOptions {
-        safe: false,
-        ..Default::default()
-    };
-    let exact = || {
-        let converted = arrow_cast::cast_with_options(array.as_ref(), target, &options)
-            .map_err(|error| invalid(error.to_string()))?;
-        let restored =
-            arrow_cast::cast_with_options(converted.as_ref(), array.data_type(), &options)
-                .map_err(|error| invalid(error.to_string()))?;
-        if restored.to_data() != array.to_data() {
-            return Err(invalid("Decimal assignment would lose scale precision"));
+    let factor = i256::from(10).checked_pow(u32::from(difference.unsigned_abs()));
+    let overflow = || invalid("Decimal assignment exceeds target precision");
+    let values = map_coefficients(array, |value| {
+        if value == i256::ZERO {
+            return Ok(value);
         }
-        Ok(converted)
-    };
-    exact().or_else(|_| text_fallback())
+        let scaled = if difference < 0 {
+            let lossy = || invalid("Decimal assignment would lose scale precision");
+            let divisor = factor.ok_or_else(lossy)?;
+            if value % divisor != i256::ZERO {
+                return Err(lossy());
+            }
+            value / divisor
+        } else if difference > 0 {
+            value
+                .checked_mul(factor.ok_or_else(overflow)?)
+                .ok_or_else(overflow)?
+        } else {
+            value
+        };
+        if !arrow_data::decimal::is_validate_decimal256_precision(scaled, *target_precision) {
+            return Err(overflow());
+        }
+        Ok(scaled)
+    })?;
+    crate::arrow::build_decimal_array(values, target)
 }
 
 #[cfg(test)]
@@ -230,6 +231,27 @@ mod tests {
             ),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn decimal256_target_rescales_losslessly() {
+        let source = decimal(&DataType::Decimal128(38, 2), -123);
+        let target = DataType::Decimal256(76, 40);
+        let wide = cast_exact_decimal(&source, &target).unwrap();
+        assert_eq!(
+            wide.as_primitive::<arrow_array::types::Decimal256Type>()
+                .value(0),
+            i256::from(-123) * i256::from(10).wrapping_pow(38)
+        );
+        assert!(wide.is_null(1));
+        assert_eq!(
+            cast_exact_decimal(&wide, source.data_type())
+                .unwrap()
+                .to_data(),
+            source.to_data()
+        );
+        assert!(cast_exact_decimal(&wide, &DataType::Decimal256(76, 1)).is_err());
+        assert!(cast_exact_decimal(&source, &DataType::Decimal256(76, 76)).is_err());
     }
 
     #[test]

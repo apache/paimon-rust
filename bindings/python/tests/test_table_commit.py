@@ -17,6 +17,7 @@
 
 import base64
 import json
+import pickle
 from pathlib import Path
 
 import pyarrow as pa
@@ -57,6 +58,40 @@ def _prepare(builder, ids, partitions, identifier=None):
 def _append(table, ids, partitions):
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(_prepare(builder, ids, partitions))
+
+
+@pytest.mark.parametrize("threshold, storage", [("1mb", "EMBEDDED"), ("0 B", "FILE")])
+def test_file_indexes_system_table(tmp_path, threshold, storage):
+    table = _table(tmp_path, options={
+        "file-index.bitmap.columns": "id", "file-index.in-manifest-threshold": threshold,
+    })
+    assert table.new_system_read("file_indexes").read().num_rows == 0
+    _append(table, [1, 2], [3, 4])
+    data, = table.new_system_read("files").read().to_pylist()
+    row, = table.new_system_read("file_indexes").read().to_pylist()
+    assert row["file_path"] == data["file_path"]
+    root = "file:/warehouse%20space/t"
+    logical = table._new_system_read_with_catalog_location("files", root)
+    logical_path = logical.read().column("file_path")[0].as_py()
+    assert logical_path.startswith(root + "/")
+    view = table._new_system_read_with_catalog_location("file_indexes", root)
+    view.with_filter({"method": "equal", "field": "file_path", "literals": [logical_path]})
+    assert view.read().column("file_path").to_pylist() == [logical_path]
+    assert row["record_count"] == 2
+    assert row["index_type"] == "bitmap" and row["column_name"] == "id"
+    assert row["storage_type"] == storage
+    assert not row["is_empty"]
+    assert 0 < row["index_size_in_bytes"] < row["index_container_size_in_bytes"]
+    if storage == "EMBEDDED":
+        assert row["index_file_path"] is None
+    else:
+        assert row["index_file_path"].endswith(".index")
+        Path(row["index_file_path"]).unlink()
+        scan = table.new_system_read("file_indexes")
+        scan.with_filter({"method": "equal", "field": "bucket", "literals": [42]})
+        assert scan.read().num_rows == 0
+        with pytest.raises(OSError, match=r"\.index"):
+            table.new_system_read("file_indexes").read()
 
 
 def _roundtrip(messages):
@@ -146,7 +181,12 @@ def test_static_deserialize_checks_version_and_payload():
     for invalid in (b"", body[:-1], body + b"extra"):
         with pytest.raises(ValueError):
             CommitMessage.deserialize(invalid)
-    assert CommitMessage.deserialize(body).serialize() == body
+    message = CommitMessage.deserialize(body)
+    assert type(message) is CommitMessage
+    assert not hasattr(message, "target_path")
+    with pytest.raises(TypeError):
+        pickle.dumps(message)
+    assert message.serialize() == body
     assert CommitMessage.deserialize(body, version=14).serialize() == body
 
 

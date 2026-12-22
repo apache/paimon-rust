@@ -25,6 +25,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
     bucket_path, BinaryRow, CoreOptions, DeletionVectorMeta, FileKind, IndexFileMeta,
     IndexManifest, IndexManifestEntry, PartitionComputer, Snapshot, EMPTY_BINARY_ROW,
@@ -116,7 +117,7 @@ pub(super) async fn read_bucket(
     bucket: i32,
     snapshot: &Snapshot,
     selected_files: Option<&HashSet<String>>,
-) -> Result<(IndexMap<String, RoaringBitmap>, Vec<IndexFileMeta>)> {
+) -> Result<(IndexMap<String, DeletionVector>, Vec<IndexFileMeta>)> {
     let Some(index_manifest_name) = snapshot.index_manifest() else {
         return Ok((IndexMap::new(), Vec::new()));
     };
@@ -125,24 +126,31 @@ pub(super) async fn read_bucket(
         table.location().trim_end_matches('/'),
         index_manifest_name
     );
-    let index_entries = IndexManifest::read(table.file_io(), &manifest_path).await?;
+    let index_entries = IndexManifest::read_filtered(
+        table.file_io(),
+        &manifest_path,
+        true,
+        DvReadMode::FilterByLocation,
+        |candidate| {
+            Ok(candidate.bucket == bucket
+                && candidate.partition == partition
+                && candidate.index_type == DELETION_VECTORS_INDEX_TYPE)
+        },
+    )
+    .await?;
     let containers = index_entries
         .into_iter()
         .filter(|entry| {
-            entry.kind == FileKind::Add
-                && entry.bucket == bucket
-                && entry.partition == partition
-                && entry.index_file.index_type == DELETION_VECTORS_INDEX_TYPE
-                && selected_files.is_none_or(|files| {
-                    entry
-                        .index_file
-                        .deletion_vectors_ranges
-                        .as_ref()
-                        .is_some_and(|ranges| ranges.keys().any(|name| files.contains(name)))
-                })
+            selected_files.is_none_or(|files| {
+                entry
+                    .index_file
+                    .deletion_vectors_ranges
+                    .as_ref()
+                    .is_some_and(|ranges| ranges.keys().any(|name| files.contains(name)))
+            })
         })
         .collect::<Vec<_>>();
-    let bitmaps = read_containers(table, partition, bucket, &containers).await?;
+    let bitmaps = read_vectors(table, partition, bucket, &containers).await?;
     let deleted_index_files = containers
         .into_iter()
         .map(|entry| entry.index_file)
@@ -157,6 +165,19 @@ pub(super) async fn read_containers(
     bucket: i32,
     containers: &[IndexManifestEntry],
 ) -> Result<IndexMap<String, RoaringBitmap>> {
+    read_vectors(table, partition, bucket, containers)
+        .await?
+        .into_iter()
+        .map(|(name, vector)| Ok((name, vector.to_bitmap()?)))
+        .collect()
+}
+
+pub(super) async fn read_vectors(
+    table: &Table,
+    partition: &[u8],
+    bucket: i32,
+    containers: &[IndexManifestEntry],
+) -> Result<IndexMap<String, DeletionVector>> {
     let layout = deletion_vector_layout(table, partition, bucket)?;
     let mut bitmaps = IndexMap::new();
     for entry in containers {
@@ -174,9 +195,7 @@ pub(super) async fn read_containers(
                 meta.length as i64,
                 meta.cardinality,
             );
-            let bitmap = DeletionVectorFactory::read(table.file_io(), &deletion_file)
-                .await?
-                .to_bitmap();
+            let bitmap = DeletionVectorFactory::read(table.file_io(), &deletion_file).await?;
             bitmaps.insert(data_file_name.clone(), bitmap);
         }
     }
@@ -232,7 +251,7 @@ pub(super) async fn validate_source_deletion_growth(
         table: &Table,
         source: &Source,
         reference: Reference<'_>,
-    ) -> Result<RoaringBitmap> {
+    ) -> Result<DeletionVector> {
         let (file, meta) = reference;
         let path = file_path(table, &source.0, source.1, file)?;
         let deletion_file = crate::DeletionFile::new(
@@ -241,9 +260,7 @@ pub(super) async fn validate_source_deletion_growth(
             i64::from(meta.length),
             meta.cardinality,
         );
-        Ok(DeletionVectorFactory::read(table.file_io(), &deletion_file)
-            .await?
-            .to_bitmap())
+        DeletionVectorFactory::read(table.file_io(), &deletion_file).await
     }
 
     if sources.is_empty() {
@@ -282,7 +299,7 @@ pub(super) async fn validate_source_deletion_growth(
         }
         let deleted = match next {
             Some(reference) => bitmap(table, &source, reference).await?,
-            None => RoaringBitmap::new(),
+            None => DeletionVector::empty(),
         };
         if !excluded.is_subset(&deleted) {
             return Err(crate::Error::DataInvalid {
@@ -313,7 +330,20 @@ pub(super) async fn write_bucket(
     table: &Table,
     partition: &[u8],
     bucket: i32,
-    mut bitmaps: IndexMap<String, RoaringBitmap>,
+    bitmaps: IndexMap<String, RoaringBitmap>,
+) -> Result<IndexFileMeta> {
+    let vectors = bitmaps
+        .into_iter()
+        .map(|(name, bitmap)| (name, DeletionVector::from_bitmap(bitmap)))
+        .collect();
+    write_vectors(table, partition, bucket, vectors).await
+}
+
+pub(super) async fn write_vectors(
+    table: &Table,
+    partition: &[u8],
+    bucket: i32,
+    mut bitmaps: IndexMap<String, DeletionVector>,
 ) -> Result<IndexFileMeta> {
     bitmaps.sort_keys();
 
@@ -333,21 +363,16 @@ pub(super) async fn write_bucket(
 
     let mut bytes = vec![DELETION_VECTORS_INDEX_VERSION_V1];
     let mut ranges = IndexMap::new();
-    for (data_file_name, bitmap) in bitmaps {
-        if bitmap.is_empty() {
+    for (data_file_name, deletion_vector) in bitmaps {
+        if deletion_vector.is_empty() {
             continue;
         }
         let offset = i32::try_from(bytes.len()).map_err(|_| crate::Error::DataInvalid {
             message: "Deletion-vector index file is too large".to_string(),
             source: None,
         })?;
-        let deletion_vector = DeletionVector::from_bitmap(bitmap);
         let serialized = deletion_vector.serialize_to_bytes()?;
-        let length = i32::from_be_bytes(
-            serialized[0..4]
-                .try_into()
-                .expect("serialized deletion vector has length prefix"),
-        );
+        let length = deletion_vector.serialized_length(&serialized)?;
         ranges.insert(
             data_file_name,
             DeletionVectorMeta {

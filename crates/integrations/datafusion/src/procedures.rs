@@ -35,6 +35,8 @@
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'bitmap')`
 //! - `CALL sys.create_global_index(table => '...', index_column => '...', index_type => 'ivf-pq')`
 //! - `CALL sys.add_global_index_shards(table => '...', index_column => '...', index_type => 'ivf-pq')`
+//! - `CALL sys.add_global_index_fields('...', 'v', 'ivf-flat', '{"text":"full-text"}')`
+//! - `CALL sys.drop_global_index_fields('...', 'v', 'ivf-flat', '{"text":"full-text"}')`
 //! - `CALL sys.drop_global_index(table => '...', index_column => '...', index_type => 'btree')` (also 'bitmap', 'multivalue', 'fm', or a vindex type such as 'diskann')
 //! - `CALL sys.compact(table => '...'[, partitions => '...'])`
 //!
@@ -273,6 +275,13 @@ fn declared_parameters(proc_name: &str) -> Option<&'static [&'static str]> {
             "options",
             "extra_fields",
         ],
+        "add_global_index_fields" | "drop_global_index_fields" => &[
+            "table",
+            "index_column",
+            "index_type",
+            "extra_fields",
+            "partitions",
+        ],
         "add_global_index_shards" => &[
             "table",
             "index_column",
@@ -453,15 +462,11 @@ async fn execute_procedure_with_context(
         "rename_branch" => proc_rename_branch(ctx, catalog, catalog_name, &args).await,
         "delete_branch" => proc_delete_branch(ctx, catalog, catalog_name, &args).await,
         "fast_forward" => proc_fast_forward(ctx, catalog, catalog_name, &args).await,
-        "create_global_index" | "add_global_index_shards" => {
-            proc_build_global_index(
-                ctx,
-                catalog,
-                catalog_name,
-                &args,
-                proc_name == "add_global_index_shards",
-            )
-            .await
+        "create_global_index"
+        | "add_global_index_shards"
+        | "add_global_index_fields"
+        | "drop_global_index_fields" => {
+            proc_build_global_index(ctx, catalog, catalog_name, &args, proc_name).await
         }
         "drop_global_index" => proc_drop_global_index(ctx, catalog, catalog_name, &args).await,
         "compact" => proc_compact(ctx, catalog, catalog_name, &args).await,
@@ -514,6 +519,8 @@ fn is_compatibility_procedure(name: &str) -> bool {
         "rollback"
             | "drop_partition"
             | "add_global_index_shards"
+            | "add_global_index_fields"
+            | "drop_global_index_fields"
             | "create_function"
             | "drop_function"
             | "vector_search"
@@ -1340,11 +1347,12 @@ async fn proc_build_global_index(
     catalog: &Arc<dyn Catalog>,
     catalog_name: &str,
     args: &HashMap<String, String>,
-    append_shards: bool,
+    procedure: &str,
 ) -> DFResult<DataFrame> {
     let table = get_table(catalog, catalog_name, args).await?;
     let index_column = require_arg(args, "index_column")?;
-    let index_type_arg = if append_shards {
+    let maintenance = procedure != "create_global_index";
+    let index_type_arg = if maintenance {
         require_arg(args, "index_type")?
     } else {
         args.get("index_type")
@@ -1366,9 +1374,9 @@ async fn proc_build_global_index(
     builder.with_options(options);
     if let Some(partitions) = args
         .get("partitions")
-        .filter(|partitions| !append_shards || !partitions.trim().is_empty())
+        .filter(|partitions| !maintenance || !partitions.trim().is_empty())
     {
-        let syntax = if append_shards {
+        let syntax = if maintenance {
             PartitionValueSyntax::AllowQuoted
         } else {
             PartitionValueSyntax::Trimmed
@@ -1377,11 +1385,18 @@ async fn proc_build_global_index(
             .with_partition_filter(parse_partitions(&table, partitions, syntax)?)
             .map_err(to_datafusion_error)?;
     }
-    if append_shards {
-        builder.append_shards().await.map_err(to_datafusion_error)?;
+    if maintenance {
+        match procedure {
+            "add_global_index_fields" => Box::pin(builder.add_fields()).await,
+            "drop_global_index_fields" => Box::pin(builder.drop_fields()).await,
+            _ => Box::pin(builder.append_shards()).await,
+        }
+        .map_err(to_datafusion_error)?;
         compat::boolean_success(ctx, true)
     } else {
-        builder.execute().await.map_err(to_datafusion_error)?;
+        Box::pin(builder.execute())
+            .await
+            .map_err(to_datafusion_error)?;
         ok_result(ctx)
     }
 }
@@ -1662,35 +1677,9 @@ fn parse_partition_value(
                 .then_some(Datum::Float(float))
         }
         DataType::Double(_) => value.parse().ok().map(Datum::Double),
-        DataType::Decimal(typ) => {
-            // Java Decimal.fromBigDecimal rounds HALF_UP; Arrow's string cast truncates.
-            if value.contains('_') {
-                return None;
-            }
-            let decimal = value
-                .parse::<bigdecimal::BigDecimal>()
-                .ok()?
-                .with_scale_round(i64::from(typ.scale()), bigdecimal::RoundingMode::HalfUp);
-            let unscaled = decimal
-                .as_bigint_and_exponent()
-                .0
-                .to_string()
-                .parse::<i128>()
-                .ok()?;
-            if unscaled
-                .unsigned_abs()
-                .checked_ilog10()
-                .map_or(1, |log| log + 1)
-                > typ.precision()
-            {
-                return None;
-            }
-            Some(Datum::Decimal {
-                unscaled,
-                precision: typ.precision(),
-                scale: typ.scale(),
-            })
-        }
+        DataType::Decimal(_) => paimon::table::parse_partition_spec_value(value, data_type)
+            .ok()
+            .flatten(),
         DataType::Time(_) => {
             paimon::table::parse_format_partition_value(value, data_type).or_else(|| {
                 let arrow_type = paimon::arrow::paimon_type_to_arrow(data_type).ok()?;

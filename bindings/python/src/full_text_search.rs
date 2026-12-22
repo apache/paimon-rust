@@ -22,6 +22,7 @@ use crate::global_index_result::PyGlobalIndexResult;
 use crate::predicate::dict_to_table_predicate;
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::snapshot::PySnapshot;
+use paimon::table::internal::plan_full_text_with_partitions;
 use paimon::table::{
     FullTextRead, FullTextScan, FullTextScanPlan, FullTextSearchBuilder, HybridSearchRouteBuilder,
     Table,
@@ -105,7 +106,7 @@ pub struct PyFullTextScan {
 #[pymethods]
 impl PyFullTextScan {
     fn scan(&self, py: Python<'_>) -> PyResult<PyFullTextScanPlan> {
-        py.detach(|| runtime().block_on(self.inner.scan()))
+        py.detach(|| runtime().block_on(plan_full_text_with_partitions(&self.inner)))
             .map(|inner| PyFullTextScanPlan { inner })
             .map_err(to_py_err)
     }

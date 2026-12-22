@@ -219,6 +219,19 @@ mod tests {
                 Some(Datum::Int(expected))
             );
         }
+        let wide = DataType::Decimal(DecimalType::new(39, 38).unwrap());
+        assert_eq!(
+            parse_partition_spec_value(&format!("9.{}", "9".repeat(39)), &wide).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_partition_spec_value("-5e-39", &wide).unwrap(),
+            Some(Datum::Decimal256 {
+                unscaled: -arrow_buffer::i256::ONE,
+                precision: 39,
+                scale: 38
+            })
+        );
         let decimal = DataType::Decimal(DecimalType::new(3, 0).unwrap());
         assert_eq!(parse_partition_spec_value("1000", &decimal).unwrap(), None);
         assert_eq!(parse_partition_spec_value("999.5", &decimal).unwrap(), None);
