@@ -28,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.6.0"
 edition = "2021"
 homepage = "https://paimon.apache.org/docs/rust/"
 repository = "https://github.com/apache/paimon-rust"
@@ -50,7 +50,7 @@ arrow-string = "59.2"
 datafusion = "55.2.0"
 datafusion-ffi = "55.2.0"
 datafusion-spark = { version = "55.2.0", features = ["core"] }
-paimon = { version = "0.7.0", path = "crates/paimon" }
+paimon = { version = "0.6.0", path = "crates/paimon" }
 # MATCH predicates need the native term filter and row matcher introduced in 0.3.0.
 paimon-ftindex-core = "0.3.0"
 parquet = "59.3.3"
