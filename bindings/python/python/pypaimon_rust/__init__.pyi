@@ -26,6 +26,10 @@ import pyarrow
 from . import data as data, datafusion as datafusion
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
+SUPPORTS_DE_CREATION_TIME_FILTER: bool
+SUPPORTS_PK_VECTOR_MIXED_METRICS: bool
+SUPPORTS_VORTEX_RANGE_READ: bool
+
 class ForkSafetyError(RuntimeError): ...
 
 class RowIdExistenceConflict(RuntimeError):

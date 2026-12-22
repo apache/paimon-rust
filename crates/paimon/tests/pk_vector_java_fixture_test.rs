@@ -297,15 +297,13 @@ async fn primary_key_search_uses_table_metric_for_refinement_and_range_validatio
 }
 
 #[cfg(not(target_os = "windows"))]
-#[tokio::test]
-async fn query_options_do_not_override_the_table_metric() {
-    let (_tmp, table) = open_java_fixture().await;
+fn extra_vector() -> RecordBatch {
     let element = Arc::new(Field::new("element", DataType::Float32, true));
     let mut vector =
         FixedSizeListBuilder::new(Float32Builder::new(), 2).with_field(element.clone());
     vector.values().append_slice(&[0.5, 0.0]);
     vector.append(true);
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("embedding", DataType::FixedSizeList(element, 2), true),
@@ -315,10 +313,57 @@ async fn query_options_do_not_override_the_table_metric() {
             Arc::new(vector.finish()),
         ],
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn mixed_index_and_table_metrics_use_comparable_scores() {
+    let (_tmp, table) = open_java_fixture().await;
+    let write_only = table.copy_with_options(HashMap::from([("write-only".into(), "true".into())]));
+    let write_builder = write_only.new_write_builder();
+    let mut writer = write_builder.new_write().unwrap();
+    writer.write_arrow_batch(&extra_vector()).await.unwrap();
+    let mut messages = writer.prepare_commit().await.unwrap();
+    // Simulate a compacted file that has no ANN segment.
+    messages[0].new_files[0].level = 1;
+    messages[0].new_files[0].file_source = Some(1);
+    paimon::table::TableCommit::new(write_only, "unindexed".into())
+        .commit(messages)
+        .await
+        .unwrap();
+
+    let mixed = table.copy_with_options(HashMap::from([
+        (
+            "fields.embedding.distance.metric".into(),
+            "inner_product".into(),
+        ),
+        ("vector-index.search-mode".into(), "full".into()),
+    ]));
+    // The L2 index recalls 1 and 0. The raw vector 0.5 beats 0 under IP.
+    let mut batch = mixed.new_batch_vector_search_builder();
+    batch
+        .with_vector_column(VECTOR_COLUMN)
+        .with_query_vectors(vec![vec![0.75, 0.], vec![0.25, 0.]])
+        .with_limit(2);
+    for (result, q) in batch.execute().await.unwrap().iter().zip([0.75, 0.25]) {
+        let scores: Vec<_> = result
+            .positions()
+            .unwrap()
+            .iter()
+            .map(|p| p.score)
+            .collect();
+        assert_eq!(scores, vec![q, q * 0.5]);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[tokio::test]
+async fn query_options_do_not_override_the_table_metric() {
+    let (_tmp, table) = open_java_fixture().await;
     let write_builder = table.new_write_builder();
     let mut writer = write_builder.new_write().unwrap();
-    writer.write_arrow_batch(&batch).await.unwrap();
+    writer.write_arrow_batch(&extra_vector()).await.unwrap();
     write_builder
         .new_commit()
         .commit(writer.prepare_commit().await.unwrap())
