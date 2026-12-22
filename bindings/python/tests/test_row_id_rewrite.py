@@ -205,6 +205,92 @@ def test_de_diff_timestamp_before_first_retained_snapshot(catalog):
     assert _configured_diff(table, **window) == [9]
 
 
+def test_de_diff_rejects_external_index_for_implicit_tag_window(catalog):
+    from pypaimon_rust import GlobalIndexResult
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(5))
+    append(table, id=ints(7))
+    table.create_tag('start_a', 1)
+    table.create_tag('end_b', 2)
+    builder = table.new_read_builder({'incremental-between': 'start_a,end_b'})
+    for ranges in ([], [(0, 0)]):
+        with pytest.raises(NotImplementedError, match='supplied index results'):
+            builder.new_scan().with_global_index_result(GlobalIndexResult.from_row_ranges(ranges)).plan()
+    # A deliberate row-ID selection remains valid.
+    assert not builder.with_row_ranges([(0, 0)]).new_scan().plan().splits()
+
+
+def test_de_diff_checks_updates_to_dropped_columns(catalog):
+    table = make_table(catalog, {'id': 'INT', 'old': 'INT'})
+    append(table, id=ints(1), old=ints(7))
+    commit, messages = stage(table, (0, {'old': ints(8)}))
+    commit.commit(messages)
+    catalog.alter_table('d.t', json.dumps([dict(action='dropColumn', fieldNames=['old'])]))
+    table = catalog.get_table('d.t')
+    append(table, id=ints(2))
+    with pytest.raises(ValueError, match='incompatible schemas'):
+        diff_ids(table, 1, 3)
+
+
+def test_de_diff_uses_historical_video_declaration(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(table, id=ints(1), v=ints(7))
+    commit, messages = stage(table, (0, {'v': ints(8)}))
+    commit.commit(messages)
+    catalog.alter_table('d.t', json.dumps([
+        dict(action='dropColumn', fieldNames=['v']),
+        dict(action='addColumn', fieldNames=['v'], dataType='BLOB', comment='__VIDEO_FRAME_FIELD'),
+    ]))
+    assert diff_ids(catalog.get_table('d.t'), 1, 2) == [1]
+
+
+@pytest.mark.parametrize('as_descriptor', ['true', 'false'])
+def test_de_diff_compares_external_descriptors_before_opening(catalog, as_descriptor):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), payload=blobs(descriptor(0, 4)))
+    for length in (4, 5):
+        commit, messages = stage(table, (0, {'payload': blobs(descriptor(0, length))}))
+        commit.commit(messages)
+    view = table.copy({'blob-as-descriptor': as_descriptor})
+    assert diff_ids(view, 1, 2) == []
+    assert diff_ids(view, 1, 3) == [1]
+
+
+def test_de_diff_reads_equal_length_external_payloads(catalog, tmp_path):
+    payload = tmp_path / 'payload.bin'
+    payload.write_bytes(b'abcabcxyz')
+    uri = payload.as_uri().encode()
+
+    def at(offset):
+        header = struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+        return blobs(header + uri + struct.pack('<qq', offset, 3))
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), payload=at(0))
+    for offset in (3, 6):
+        commit, messages = stage(table, (0, {'payload': at(offset)}))
+        commit.commit(messages)
+    assert diff_ids(table, 1, 2) == []
+    assert diff_ids(table, 1, 3) == [1]
+
+
+def test_de_diff_omitted_write_cols_exclude_dedicated_blob(catalog, tmp_path):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'data-evolution.write-cols-optimization.enabled': 'true'})
+    append(table, id=ints(1), payload=blobs(b'a'))
+    commit, messages = stage(table, (0, {'id': ints(90)}))
+    commit.commit(messages)
+    # The normal file has no write_cols. It cannot have updated the dedicated BLOB.
+    blob, = tmp_path.rglob('*.blob')
+    blob.unlink()
+    assert diff_ids(table, 1, 2) == [90]
+
+
 def test_de_diff_tag_endpoints_survive_snapshot_expiration(catalog):
     from pathlib import Path
 
@@ -247,7 +333,7 @@ def test_de_diff_rejects_distinct_tags_with_same_id(catalog):
         _configured_diff(table, **window)
 
 
-@pytest.mark.parametrize('ranges,expected', [([], []), ([(1, 1)], [2])])
+@pytest.mark.parametrize('ranges,expected', [([], []), ([(1, 1)], [2]), (None, [2])])
 def test_de_diff_prunes_unrequested_blob_changes(catalog, ranges, expected):
     from test_blob_uri_reader import descriptor
 
@@ -259,7 +345,12 @@ def test_de_diff_prunes_unrequested_blob_changes(catalog, ranges, expected):
     commit.commit(messages)
     commit, messages = stage(table, (1, {'v': ints(8)}))
     commit.commit(messages)
-    builder = table.new_read_builder().with_projection(['id']).with_row_ranges(ranges)
+    builder = table.new_read_builder().with_projection(['id'])
+    if ranges is None:
+        # End-group stats can exclude the inaccessible BLOB even without a row-ID selection.
+        builder.with_filter({'method': 'equal', 'field': 'id', 'literals': [2]})
+    else:
+        builder.with_row_ranges(ranges)
     plan = builder.new_incremental_scan(2, 4, 'diff').plan()
     assert [row['id'] for b in builder.new_read().read(plan.splits()) for row in b.to_pylist()] == expected
 

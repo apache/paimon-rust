@@ -23,7 +23,7 @@ use super::{
 };
 use crate::io::uri_reader::UriInput;
 use crate::io::FileIO;
-use crate::spec::{CommitKind, ManifestList, VideoFrameDescriptor};
+use crate::spec::{BlobDescriptor, CommitKind, ManifestList, VideoFrameDescriptor};
 use crate::table::compact::diff_values_equal;
 use crate::table::data_evolution_reader::{BlobViewCatalog, BlobViewLookup, ComparisonBlob};
 use crate::table::row_id_predicate::intersect_sorted_ranges;
@@ -69,8 +69,8 @@ impl TableScan<'_> {
             return scan.finish_plan(plan).await;
         };
 
-        // Use the end schema on both sides. Output projection, predicates and
-        // limits belong only to the final scan, never to the comparison.
+        // Compare both states under the end schema. Apply output projection,
+        // row predicates and limits only to the final scan.
         let mut table = scan.table.copy_with_resolved_snapshot(after).await?;
         if table.schema().core_options().blob_as_descriptor() {
             // Rewriting identical bytes can change the descriptor's physical location.
@@ -88,15 +88,12 @@ impl TableScan<'_> {
             )]));
         }
         let mut builder = table.new_read_builder();
-        let mut names = table
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name())
-            .collect::<Vec<_>>();
-        names.push(ROW_ID_FIELD_NAME);
-        builder.with_projection(&names)?;
-        let source = builder.new_scan();
+        // A dropped column can be the only field in a changed file. Retain the
+        // complete manifest until we have checked comparison compatibility.
+        let mut source = builder.new_scan().with_projected_read_field_ids(None);
+        if let TableScanKind::Paimon(source) = &mut source.0 {
+            source.partition_filter = scan.partition_filter.clone();
+        }
         let left = source
             .plan_selected_snapshot(before.clone(), SnapshotScanMode::All)
             .await?;
@@ -113,6 +110,28 @@ impl TableScan<'_> {
                 restrict_groups(right, ranges),
             ),
             None => (left, right),
+        };
+        // Only a complete end group can rule out a match. Pruning the start
+        // side by values would turn updates into apparent inserts.
+        let predicates = scan.stats_pruning_predicates();
+        let right = if predicates.is_empty() {
+            right
+        } else {
+            let mut cache = HashMap::new();
+            let mut retained = Vec::with_capacity(right.len());
+            for (range, split) in right {
+                if super::data_evolution_group_matches_predicates_for_table(
+                    &scan.table,
+                    split.data_files(),
+                    &predicates,
+                    &mut cache,
+                )
+                .await
+                {
+                    retained.push((range, split));
+                }
+            }
+            retained
         };
         let (left, right, mut changed) = changed_groups(left, right);
         if !right.is_empty() {
@@ -133,7 +152,11 @@ impl TableScan<'_> {
             // for the other input. Keep both ordered cursors demand-driven.
             let budget = configured_parquet_read_budget(&table)?;
             builder.with_parquet_read_budget(Arc::new(budget.without_prefetch()));
-            let read = builder.new_read()?.with_parallelism(1)?.with_ordered(true);
+            let read = builder
+                .new_read()?
+                .defer_external_blobs()
+                .with_parallelism(1)?
+                .with_ordered(true);
             changed.extend(
                 changed_rows(
                     read.to_arrow(&left)?,
@@ -213,7 +236,17 @@ async fn comparison_fields(
     }
     let mut cache = super::DataFileFieldIdsCache::new();
     let mut fields = HashSet::new();
+    let mut normal_schemas = HashSet::new();
     for file in changed.into_iter().chain(previous.into_values()) {
+        if file.write_cols.is_none() {
+            // An omitted column list describes the normal file schema at
+            // write time, which may exclude dedicated BLOB and vector files.
+            if normal_schemas.insert(file.schema_id) {
+                let schema = table.schema_manager().schema(file.schema_id).await?;
+                fields.extend(schema.data_file_fields(None).iter().map(|f| f.id()));
+            }
+            continue;
+        }
         fields.extend(
             super::data_file_field_ids(
                 table.schema().id(),
@@ -458,6 +491,7 @@ async fn changed_rows(
 struct RowComparison {
     io: FileIO,
     videos: HashSet<String>,
+    descriptors: HashSet<String>,
     views: HashSet<String>,
     catalog: Option<BlobViewCatalog>,
     lookup: BlobViewLookup,
@@ -476,6 +510,7 @@ impl RowComparison {
         Self {
             io: table.file_io().clone(),
             videos: options.video_frame_fields(),
+            descriptors: options.blob_descriptor_fields(),
             views,
             catalog,
             lookup: BlobViewLookup::default(),
@@ -492,7 +527,10 @@ impl RowComparison {
     ) -> Result<bool> {
         for (column, (left, right)) in a.columns().iter().zip(b.columns()).enumerate() {
             let name = a.schema_ref().field(column).name();
-            if self.views.contains(name) || self.videos.contains(name) {
+            if self.views.contains(name)
+                || self.videos.contains(name)
+                || self.descriptors.contains(name)
+            {
                 let left = self.blob(a, column, i).await?;
                 let right = self.blob(b, column, j).await?;
                 if !self.equal_blobs(left, right).await? {
@@ -530,6 +568,16 @@ impl RowComparison {
                 .comparison_value(catalog, batch, &self.views, bytes)
                 .await;
         }
+        if self
+            .descriptors
+            .contains(batch.schema_ref().field(column).name())
+        {
+            return Ok(Some(ComparisonBlob {
+                io: self.io.clone(),
+                payload: BlobDescriptor::deserialize(bytes)?,
+                frame_index: None,
+            }));
+        }
         let frame = VideoFrameDescriptor::deserialize(bytes)?;
         Ok(Some(ComparisonBlob {
             io: self.io.clone(),
@@ -553,6 +601,10 @@ impl RowComparison {
         };
         if same_payload(&a, &b) {
             return Ok(true);
+        }
+        let (left_len, right_len) = (a.payload.length(), b.payload.length());
+        if left_len >= 0 && right_len >= 0 && left_len != right_len {
+            return Ok(false);
         }
         if let Some((l, r, equal)) = &self.last_pair {
             if same_payload(l, &a) && same_payload(r, &b) {

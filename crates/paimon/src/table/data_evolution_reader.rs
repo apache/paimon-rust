@@ -209,6 +209,7 @@ pub(crate) struct DataEvolutionReader {
     /// applied exactly after `_ROW_ID` attachment before yielding.
     predicates: Vec<Predicate>,
     blob_as_descriptor: bool,
+    defer_external_blobs: bool,
     blob_descriptor_fields: HashSet<String>,
     blob_view_fields: HashSet<String>,
     blob_view_resolve_enabled: bool,
@@ -304,6 +305,7 @@ impl DataEvolutionReader {
             wide_output_schema,
             predicates,
             blob_as_descriptor,
+            defer_external_blobs: false,
             blob_descriptor_fields,
             blob_view_fields,
             blob_view_resolve_enabled,
@@ -316,6 +318,11 @@ impl DataEvolutionReader {
             mosaic_prefetch: MosaicPrefetchOptions::default(),
             read_timing: None,
         })
+    }
+
+    pub(crate) fn with_deferred_external_blobs(mut self, defer: bool) -> Self {
+        self.defer_external_blobs = defer;
+        self
     }
 
     pub(crate) fn with_batch_size(mut self, batch_size: Option<usize>) -> Self {
@@ -1063,7 +1070,11 @@ impl DataEvolutionReader {
     }
 
     fn descriptor_fields_to_resolve(&self, resolve_blob_views: bool) -> HashSet<String> {
-        let mut fields = self.blob_descriptor_fields.clone();
+        let mut fields = if self.defer_external_blobs {
+            HashSet::new()
+        } else {
+            self.blob_descriptor_fields.clone()
+        };
         if resolve_blob_views {
             fields.extend(self.blob_view_fields.iter().cloned());
         }

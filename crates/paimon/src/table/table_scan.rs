@@ -1465,6 +1465,7 @@ impl<'a> TableScan<'a> {
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
                     global_index_result: None,
+                    ranges_from_index: false,
                 }));
                 Ok(Self(TableScanKind::Paimon(scan)))
             }
@@ -1537,6 +1538,7 @@ impl<'a> TableScan<'a> {
                             snapshot_mode: None,
                             snapshot_levels: None,
                             global_index_result: None,
+                            ranges_from_index: false,
                         }));
                     }
                 }
@@ -1565,7 +1567,8 @@ impl<'a> TableScan<'a> {
     }
 
     pub(super) fn has_global_index_result(&self) -> bool {
-        matches!(&self.0, TableScanKind::Paimon(scan) if scan.global_index_result().is_some())
+        matches!(&self.0, TableScanKind::Paimon(scan) if scan.split_selection.as_deref()
+            .is_some_and(|s| s.global_index_result.is_some() || s.ranges_from_index))
     }
 
     pub(super) fn attach_global_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -1614,6 +1617,10 @@ impl<'a> TableScan<'a> {
                     snapshot_mode: scan.snapshot_mode(),
                     snapshot_levels: scan.snapshot_levels().cloned(),
                     global_index_result: scan.global_index_result().cloned(),
+                    ranges_from_index: scan
+                        .split_selection
+                        .as_deref()
+                        .is_some_and(|s| s.ranges_from_index),
                 }));
                 Ok(Self(TableScanKind::Paimon(scan)))
             }
@@ -1894,6 +1901,8 @@ struct ScanSplitSelection {
     snapshot_mode: Option<SnapshotScanMode>,
     snapshot_levels: Option<std::ops::RangeInclusive<i32>>,
     global_index_result: Option<GlobalIndexResult>,
+    // Tag windows can resolve to DIFF after authorization converted the result to ranges.
+    ranges_from_index: bool,
 }
 
 // A stream scan owns its table so clients can retain the scan across polls.
@@ -2399,8 +2408,9 @@ impl<'a> PaimonTableScan<'a> {
                 Some(ranges) => {
                     let mut scan = self.clone();
                     scan.row_ranges = Some(ranges);
-                    // The selection is now an ordinary row-ID restriction.
-                    scan.split_selection.as_mut().unwrap().global_index_result = None;
+                    let selection = scan.split_selection.as_mut().unwrap();
+                    selection.global_index_result = None;
+                    selection.ranges_from_index = true;
                     Cow::Owned(scan)
                 }
                 _ => Cow::Borrowed(self),
