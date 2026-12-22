@@ -15,23 +15,30 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import math
+from pathlib import Path
+
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Table, VectorScanPlan
 from pypaimon_rust.datafusion import SQLContext
 
 
-@pytest.fixture
-def table(tmp_path):
+def _create_de_table(tmp_path, index_option):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.db")
     ctx.sql("CREATE TABLE paimon.db.t (id INT, embedding FLOAT[], pt INT) "
             "PARTITIONED BY (pt) WITH ('bucket'='-1', 'data-evolution.enabled'='true', "
             "'row-tracking.enabled'='true', 'global-index.enabled'='true', "
-            "'vector-index.search-mode'='full')")
-    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+            f"{index_option})")
+    return PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+
+
+@pytest.fixture
+def table(tmp_path):
+    table = _create_de_table(tmp_path, "'vector-index.search-mode'='full'")
     _write(table, [1, 2, 3, 4], [[1, 0], [0, 1], [1, 0], None], [0, 0, 1, 1])
     return table
 
@@ -51,6 +58,214 @@ def _write(table, ids, vectors, partitions):
 
 def _single(table):
     return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector([1, 0]).with_limit(10)
+
+
+def _assert_ranked_hits(result, ids, scores):
+    rows = pa.Table.from_batches(result.new_read_builder().with_projection(['id']).read())
+    assert rows.column('id').to_pylist() == ids
+    assert rows.column('__paimon_search_score').to_pylist() == pytest.approx(scores)
+
+
+def _de_search(table, batch):
+    if batch:
+        return (table.new_batch_vector_search_builder().with_vector_column('embedding')
+                .with_query_vectors([[1, 0], [6, 0]]))
+    return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector([1, 0])
+
+
+def _read_with_executor(table, search, plan, batch):
+    executed = 0
+
+    def execute(context, tasks):
+        nonlocal executed
+        executed += len(tasks)
+        return [table._execute_search_task(task, context) for task in tasks]
+
+    if batch:
+        results = search.new_batch_vector_search_read()._read_batch_plan_with_executor(plan, execute)
+    else:
+        results = [search.new_vector_search_read()._read_plan_with_executor(plan, execute)]
+    assert executed > 0
+    return results
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_de_distance_range_mixed_sources(tmp_path, batch):
+    table = _create_de_table(tmp_path, "'ivf-flat.metric'='l2'")
+    _write(table, [1, 3, 6], [[1, 0], [3, 0], [6, 0]], [0, 0, 0])
+    (table.new_global_index_build_builder().with_index_column('embedding')
+     .with_index_type('ivf-flat').with_options({'dimension': '2', 'nlist': '1'}).execute())
+    _write(table, [2, 5], [[2, 0], [5, 0]], [0, 0])
+
+    # From either end, a raw hit ranks ahead of the indexed hit and another follows it.
+    for limit in (None, 2):
+        search = _de_search(table, batch).with_distance_range(1, 16)
+        if limit is not None:
+            search.with_limit(limit)
+        plan = search.new_vector_search_scan().scan()
+        direct = search.execute() if batch else [search.execute()]
+        scheduled = _read_with_executor(table, search, plan, batch)
+        assert [r.row_ids() for r in scheduled] == [r.row_ids() for r in direct]
+        fast = search.with_option('vector-index.search-mode', 'fast').execute()
+        assert len(direct) == (2 if batch else 1)
+        for i, result in enumerate(direct):
+            ids = [2, 3, 5] if i == 0 else [5, 3, 2]
+            scores = [0.5, 1 / 5 if i == 0 else 1 / 10, 1 / 17]
+            _assert_ranked_hits(result, ids[:limit], scores[:limit])
+            _assert_ranked_hits(fast[i] if batch else fast, [3], [scores[1]])
+
+
+def test_de_cosine_distance_range_with_filters(table):
+    _write(table, [5, 6, 7], [[0, 1], [-1, 0], [0, 1]], [1, 1, 1])
+    table = table.copy({'fields.embedding.index-options': '{"metric":"cosine"}'})
+    # Partition pruning excludes 2, the scalar filter excludes 7, and distance excludes 3.
+    result = (_de_search(table, False).with_distance_range(1, 2)
+              .with_filter({'method': 'lessThan', 'field': 'id', 'literals': [7]})
+              .with_partition_filter({'method': 'equal', 'field': 'pt', 'literals': [1]})
+              .execute())
+    _assert_ranked_hits(result, [5, 6], [0.0, -1.0])
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+@pytest.mark.parametrize('batch', [False, True])
+def test_de_distance_range_before_limit(table, indexed, batch):
+    _write(table, [5, 6], [[3, 0], [4, 0]], [0, 1])
+    if indexed:
+        (table.new_global_index_build_builder().with_index_column('embedding')
+         .with_index_type('ivf-flat').with_options({'dimension': '2', 'nlist': '1', 'metric': 'l2'})
+         .execute())
+        table = table.copy({'vector-index.search-mode': 'fast'})
+
+    search = _de_search(table, batch).with_distance_range(2, 9)
+    hits = search.execute()
+    _assert_ranked_hits(hits[0] if batch else hits, [2, 5, 6], [1 / 3, 1 / 5, 1 / 10])
+    if batch:
+        assert len(hits) == 2
+        _assert_ranked_hits(hits[1], [6, 5], [1 / 5, 1 / 10])
+
+    # The first query's two nearest rows are outside the interval.
+    limit_first = _de_search(table, batch).with_limit(1).with_distance_range(2, 9)
+    for limited in (search.with_limit(1), limit_first):
+        hits = limited.execute()
+        _assert_ranked_hits(hits[0] if batch else hits, [2], [1 / 3])
+        if batch:
+            _assert_ranked_hits(hits[1], [6], [1 / 5])
+    empty = search.with_distance_range(3, 3).execute()
+    if batch:
+        assert [len(r) for r in empty] == [0, 0]
+    else:
+        assert len(empty) == 0
+
+
+def test_distance_range_preserves_double_bounds_and_negative_distances(table):
+    search = _de_search(table, False)
+    assert len(search.with_distance_range(-1e40, 1e40).execute()) == 3
+    assert len(search.with_distance_range(min_distance=1e40).execute()) == 0
+    assert len(search.with_distance_range(max_distance=-1e40).execute()) == 0
+    # Rounding this upper bound to float32 would include the row at distance 2.
+    assert len(search.with_distance_range(max_distance=math.nextafter(2.0, 0.0)).execute()) == 2
+    hits = (search.with_option('fields.embedding.index-options', '{"metric":"inner_product"}')
+            .with_distance_range(max_distance=-0.75).execute())
+    assert sorted(hits.row_ids().values()) == [1.0, 1.0]
+
+
+def test_de_distance_range_plan_transport_and_reuse(table):
+    import pickle
+
+    search = _de_search(table, False)
+    top_k = search.new_vector_search_scan().scan()
+    search.with_distance_range(min_distance=2)
+    plan = search.new_vector_search_scan().scan()
+    reader = search.new_vector_search_read()
+    batch = _de_search(table, True).with_limit(1)
+    top_k_reader = batch.new_batch_vector_search_read()
+    batch.with_distance_range(0, 0)
+    batch_reader = batch.new_batch_vector_search_read()
+    batch_plan = batch.new_vector_search_scan().scan()
+    _assert_ranked_hits(reader.read_plan(batch_plan), [2], [1 / 3])
+
+    for source in (top_k, pickle.loads(pickle.dumps(top_k))):
+        with pytest.raises(ValueError, match='with_distance_range before new_scan'):
+            reader.read_plan(source)
+    for source in (plan, pickle.loads(pickle.dumps(plan))):
+        with pytest.raises(ValueError, match='with_distance_range before new_scan'):
+            top_k_reader.read_batch_plan(source)
+        _assert_ranked_hits(reader.read_plan(source), [2], [1 / 3])
+        first, second = batch_reader.read_batch_plan(source)
+        assert list(first.row_ids().values()) == [1.0]
+        assert len(second) == 0
+
+    explicit = VectorScanPlan(plan.splits(), plan.snapshot())
+    assert reader.read_plan(explicit).row_ids() == reader.read_plan(plan).row_ids()
+    assert len(top_k_reader.read_batch_plan(explicit)[0]) == 1
+
+
+@pytest.fixture
+def pk_table():
+    fixture = Path(__file__).resolve().parents[3] / 'crates/paimon/testdata/pkvector/pk_vector_ivf_flat'
+    return Table.from_path(fixture.as_uri())
+
+
+def test_pk_distance_range_with_scalar_filter(pk_table):
+    search = (pk_table.new_vector_search_builder().with_vector_column('embedding')
+              .with_query_vector([0, 0]).with_distance_range(1, 9)
+              .with_filter({'method': 'greaterThan', 'field': 'id', 'literals': [1]}))
+    _assert_ranked_hits(search.execute(), [2, 3], [0.2, 0.1])
+    _assert_ranked_hits(search.with_limit(1).execute(), [2], [0.2])
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_pk_distance_range_and_pickled_plan(pk_table, batch):
+    import pickle
+
+    # The Java fixture stores [id, 0] for IDs 0 through 4.
+    search = (pk_table.new_batch_vector_search_builder().with_query_vectors([[0, 0], [4, 0]])
+              if batch else pk_table.new_vector_search_builder().with_query_vector([0, 0]))
+    search.with_vector_column('embedding').with_distance_range(1, 9)
+    plan = pickle.loads(pickle.dumps(search.new_vector_search_scan().scan()))
+    for limit in (None, 2):
+        if limit is not None:
+            search.with_limit(limit)
+        if batch:
+            direct = search.execute()
+            planned = search.new_batch_vector_search_read().read_batch_plan(plan)
+        else:
+            direct = [search.execute()]
+            planned = [search.new_vector_search_read().read_plan(plan)]
+        assert len(direct) == len(planned) == (2 if batch else 1)
+        scheduled = _read_with_executor(pk_table, search, plan, batch)
+        assert [r.positions() for r in scheduled] == [r.positions() for r in direct]
+        for i, result in enumerate(planned):
+            ids = [1, 2, 3] if i == 0 else [3, 2, 1]
+            scores = [0.5, 0.2, 0.1][:limit]
+            assert result.positions() == direct[i].positions()
+            assert [pos[-1] for pos in result.positions()] == pytest.approx(scores)
+            _assert_ranked_hits(result, ids[:limit], scores)
+
+
+@pytest.mark.parametrize('batch', [False, True])
+def test_invalid_distance_range_preserves_previous_bounds(table, batch):
+    search = _de_search(table, batch)
+    with pytest.raises(ValueError, match='Limit must be set'):
+        search.execute()
+    search.with_distance_range(2, 2)
+    for bounds in [(None, None), (math.nan, None), (None, math.inf), (-math.inf, None), (2, 1)]:
+        with pytest.raises(ValueError):
+            search.with_distance_range(*bounds)
+    hits = search.execute()
+    _assert_ranked_hits(hits[0] if batch else hits, [2], [1 / 3])
+    with pytest.raises(ValueError, match='limit must be positive'):
+        search.with_limit(0).execute()
+
+
+def test_distance_range_rejects_multi_vector(table):
+    vectors = [[1, 0], [0, 1]]
+    with pytest.raises(NotImplementedError, match='single-vector column'):
+        (table.new_vector_search_builder().with_vector_column('embedding')
+         .with_multi_vector(vectors).with_distance_range(max_distance=1).execute())
+    with pytest.raises(NotImplementedError, match='single-vector column'):
+        (table.new_vector_search_builder().with_vector_column('embedding')
+         .with_distance_range(max_distance=1).with_multi_vector(vectors).execute())
 
 
 @pytest.mark.parametrize('mode', ['full', 'detail'])

@@ -21,8 +21,8 @@ use std::sync::Arc;
 use paimon::spec::Predicate;
 use paimon::table::internal::plan_vector_with_partitions;
 use paimon::table::{
-    BatchVectorRead, HybridSearchRouteBuilder, Table, VectorRead, VectorScan, VectorScanPlan,
-    VectorSearchBuilder,
+    BatchVectorRead, HybridSearchRouteBuilder, Table, VectorDistanceRange, VectorRead, VectorScan,
+    VectorScanPlan, VectorSearchBuilder,
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
@@ -35,10 +35,25 @@ use crate::predicate::dict_to_table_predicate;
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
 use crate::snapshot::PySnapshot;
 
+fn build_distance_range(
+    min_distance: Option<f64>,
+    max_distance: Option<f64>,
+) -> PyResult<VectorDistanceRange> {
+    match (min_distance, max_distance) {
+        (Some(min), Some(max)) => VectorDistanceRange::closed(min, max).map_err(to_py_err),
+        (Some(min), None) => VectorDistanceRange::at_least(min).map_err(to_py_err),
+        (None, Some(max)) => VectorDistanceRange::at_most(max).map_err(to_py_err),
+        (None, None) => Err(PyValueError::new_err(
+            "At least one of min_distance or max_distance is required",
+        )),
+    }
+}
+
 #[derive(Clone, Default)]
 struct SearchConfig {
     column: Option<String>,
     limit: Option<usize>,
+    distance_range: Option<VectorDistanceRange>,
     options: Vec<HashMap<String, String>>,
     filters: Vec<Predicate>,
     partition_filters: Vec<Predicate>,
@@ -55,6 +70,9 @@ impl SearchConfig {
         }
         if let Some(limit) = self.limit {
             builder.with_limit(limit);
+        }
+        if let Some(range) = self.distance_range {
+            builder.with_distance_range(range);
         }
         for options in &self.options {
             builder.with_options(options.clone());
@@ -98,6 +116,16 @@ impl PyVectorSearchBuilder {
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.inner.with_limit(limit);
         slf
+    }
+    #[pyo3(signature = (min_distance=None, max_distance=None))]
+    fn with_distance_range<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        min_distance: Option<f64>,
+        max_distance: Option<f64>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let range = build_distance_range(min_distance, max_distance)?;
+        slf.inner.with_distance_range(range);
+        Ok(slf)
     }
     fn with_query_vector(mut slf: PyRefMut<'_, Self>, vector: Vec<f32>) -> PyRefMut<'_, Self> {
         slf.inner.with_query_vector(vector);
@@ -183,6 +211,16 @@ impl PyBatchVectorSearchBuilder {
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.config.limit = Some(limit);
         slf
+    }
+    #[pyo3(signature = (min_distance=None, max_distance=None))]
+    fn with_distance_range<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        min_distance: Option<f64>,
+        max_distance: Option<f64>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let range = build_distance_range(min_distance, max_distance)?;
+        slf.config.distance_range = Some(range);
+        Ok(slf)
     }
     fn with_query_vectors(
         mut slf: PyRefMut<'_, Self>,
