@@ -19,7 +19,6 @@
 
 use crate::spec::{DataField, DataType};
 use crate::table::data_evolution_reader::data_evolution_scan_fields;
-use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
 use crate::table::{DataSplit, TableRead};
 use std::collections::{HashMap, HashSet};
 
@@ -29,14 +28,16 @@ use std::collections::{HashMap, HashSet};
 pub enum SplitOutputRequirements {
     /// Only fixed-width fields accompany the BLOBs.
     FixedWidth,
-    /// The reader needs a budget for expanded Parquet byte arrays.
-    ParquetStrings,
-    /// The BLOB and Parquet byte-array estimates cannot cover this read.
+    /// The reader needs a budget for decoded strings and their offsets.
+    Strings,
+    /// BLOB and string accounting alone cannot cover this read.
     Unbudgeted,
 }
 
 /// Inspect the fields a split reader can retain, including filter operands.
-/// Historical Parquet schemas must already be cached to verify their types.
+/// Historical schemas must already be cached to verify their types.
+/// The caller must check whether the file readers can enforce the required
+/// budget, including for formats that decode more than the projection.
 /// This neither selects a worker count nor opens any files.
 pub fn split_output_requirements(
     read: &TableRead<'_>,
@@ -65,49 +66,50 @@ pub fn split_output_requirements(
         return requirements;
     }
     let fields = read.read_type().iter().chain(&predicate_fields);
-    let mut partial_rows_by_schema: HashMap<_, HashSet<_>> = HashMap::new();
+    // Keep paths in their original schema until exact top-level names
+    // (which can contain dots) have been resolved.
+    let mut paths_by_schema: HashMap<_, HashSet<_>> = HashMap::new();
     for file in splits.iter().flat_map(DataSplit::data_files) {
-        // A sparse ROW sidecar can decode unprojected columns.
-        if file.extra_files.iter().any(|name| name.ends_with(".row")) {
-            return SplitOutputRequirements::Unbudgeted;
-        }
-        let path = file.external_path.as_deref().unwrap_or(&file.file_name);
-        if is_blob_or_video_file_name(path) {
-            continue;
-        }
-        if !path.ends_with(".parquet") {
-            return SplitOutputRequirements::Unbudgeted;
-        }
-        let partial_rows = partial_rows_by_schema.entry(file.schema_id).or_default();
+        let paths = paths_by_schema.entry(file.schema_id).or_default();
         for path in file.write_cols.iter().flatten() {
-            if let Some((root, _)) = path.split_once('.') {
-                partial_rows.insert(root);
+            if path.contains('.') {
+                paths.insert(path.as_str());
             }
         }
     }
 
     let sources: HashMap<_, _> = schema.fields().iter().map(|f| (f.id(), f)).collect();
-    let mut partial_rows = partial_rows_by_schema
-        .remove(&schema.id())
-        .unwrap_or_default();
-    for (schema_id, roots) in partial_rows_by_schema {
-        let Some(source) = read.table().schema_manager().cached_schema(schema_id) else {
-            return SplitOutputRequirements::Unbudgeted;
-        };
-        for field in fields.clone() {
-            let Some(stored) = source.fields().iter().find(|f| f.id() == field.id()) else {
-                continue;
-            };
-            // Compare full types before checking the projection below. A pruned
-            // ROW preserves its leaves, but an ARRAY cast to STRING can produce
-            // bytes absent from the Parquet byte-array statistics.
-            let current = sources.get(&field.id()).copied().unwrap_or(field);
-            if stored.data_type() != current.data_type() {
+    let mut partial_rows = HashSet::new();
+    for (schema_id, paths) in paths_by_schema {
+        let historical = if schema_id == schema.id() {
+            None
+        } else {
+            let Some(source) = read.table().schema_manager().cached_schema(schema_id) else {
                 return SplitOutputRequirements::Unbudgeted;
+            };
+            for field in fields.clone() {
+                let Some(stored) = source.fields().iter().find(|f| f.id() == field.id()) else {
+                    continue;
+                };
+                // Compare full types before checking projections. A cast such as
+                // ARRAY to STRING can generate bytes absent from the stored input.
+                let current = sources.get(&field.id()).copied().unwrap_or(field);
+                if stored.data_type() != current.data_type() {
+                    return SplitOutputRequirements::Unbudgeted;
+                }
             }
-            // write_cols uses the name at write time, even after a rename.
-            if roots.contains(stored.name()) {
-                partial_rows.insert(current.name());
+            Some(source)
+        };
+        let file_fields = historical.as_deref().unwrap_or(schema).fields();
+        // Match project_by_paths, then use IDs to follow renamed ROWs.
+        for path in paths {
+            if file_fields.iter().any(|field| field.name() == path) {
+                continue;
+            }
+            if let Some((root, _)) = path.split_once('.') {
+                if let Some(field) = file_fields.iter().find(|field| field.name() == root) {
+                    partial_rows.insert(field.id());
+                }
             }
         }
     }
@@ -122,14 +124,14 @@ pub fn split_output_requirements(
             return SplitOutputRequirements::Unbudgeted;
         }
         // Partition strings are repeated from the split for every row.
-        // They are absent from the physical Parquet projection.
+        // They are absent from the physical projection.
         if matches!(source.data_type(), DataType::Char(_) | DataType::VarChar(_))
             && partition_keys.iter().any(|key| key == source.name())
         {
             return SplitOutputRequirements::Unbudgeted;
         }
         // A sibling provider can supply a hidden child for parent nullness.
-        if partial_rows.contains(source.name()) {
+        if partial_rows.contains(&source.id()) {
             if let DataType::Row(row) = source.data_type() {
                 requirements = requirements.max(field_requirements(row.fields()));
             }
@@ -149,11 +151,11 @@ fn field_requirements(fields: &[DataField]) -> SplitOutputRequirements {
             // The synthetic ROW omits the keys of the physical MAP.
             DataType::Row(_) if crate::spec::is_map_selected_keys_field(field) => Unbudgeted,
             DataType::Row(row) => field_requirements(row.fields()),
-            DataType::Char(_) | DataType::VarChar(_) => ParquetStrings,
-            // Parquet counts the expanded string elements and their offsets.
-            // It cannot charge numeric arrays or MAP keys stored in .blob files.
+            DataType::Char(_) | DataType::VarChar(_) => Strings,
+            // String accounting covers repeated strings and their offsets,
+            // but not repeated numeric values or arbitrary MAP keys.
             DataType::Array(array) => match array.element_type() {
-                DataType::Char(_) | DataType::VarChar(_) => ParquetStrings,
+                DataType::Char(_) | DataType::VarChar(_) => Strings,
                 _ => Unbudgeted,
             },
             DataType::Map(_)
@@ -233,7 +235,7 @@ mod tests {
         image.write_cols = Some(vec!["image".into()]);
         let splits = [split(vec![data, image], false)];
         for (ty, expected) in [
-            (string(), ParquetStrings),
+            (string(), Strings),
             (
                 DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
                 Unbudgeted,
@@ -276,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn partition_strings_are_materialized_outside_parquet() {
+    fn partition_strings_are_materialized_from_the_split() {
         let table = table_with_partitions(string(), &["id", "extra"]);
         let splits = [split(
             vec![file("data.parquet", 0, None), file("image.blob", 0, None)],
@@ -315,7 +317,7 @@ mod tests {
     #[test]
     fn partial_row_updates_can_supply_an_unprojected_nullness_anchor() {
         for (ty, expected) in [
-            (string(), ParquetStrings),
+            (string(), Strings),
             (
                 DataType::VarBinary(VarBinaryType::new(4096).unwrap()),
                 Unbudgeted,
@@ -388,11 +390,11 @@ mod tests {
             .schema_manager()
             .cache_resolved_schema(old.schema().clone());
         assert_eq!(inspect(&current, "score"), FixedWidth);
-        assert_eq!(inspect(&current, "caption"), ParquetStrings);
+        assert_eq!(inspect(&current, "caption"), Strings);
     }
 
     #[test]
-    fn historical_numeric_arrays_cast_to_strings_have_no_parquet_byte_arrays() {
+    fn historical_numeric_arrays_cast_to_strings_need_separate_accounting() {
         let old = table(DataType::Array(ArrayType::new(DataType::Int(
             IntType::new(),
         ))));
@@ -408,7 +410,7 @@ mod tests {
         let mut current = file("new.parquet", 0, None);
         current.schema_id = table.schema().id();
         let mut splits = vec![split(vec![current], false)];
-        assert_eq!(split_output_requirements(&read, &splits), ParquetStrings);
+        assert_eq!(split_output_requirements(&read, &splits), Strings);
         splits.push(split(vec![file("old.parquet", 0, None)], false));
         assert_eq!(split_output_requirements(&read, &splits), Unbudgeted);
         table
@@ -436,7 +438,7 @@ mod tests {
             false,
         )];
         for (ty, expected) in [
-            (string(), ParquetStrings),
+            (string(), Strings),
             (
                 DataType::VarBinary(VarBinaryType::new(4096).unwrap()),
                 Unbudgeted,
@@ -472,7 +474,7 @@ mod tests {
         let splits = [split(vec![file("data.parquet", 0, None)], false)];
         assert_eq!(
             split_output_requirements(&builder.new_read().unwrap(), &splits),
-            ParquetStrings
+            Strings
         );
     }
 
@@ -482,7 +484,7 @@ mod tests {
         let blob = DataType::Blob(BlobType::new());
         assert_eq!(
             requirements(DataType::Array(ArrayType::new(string()))),
-            ParquetStrings
+            Strings
         );
         for ty in [
             DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
@@ -510,24 +512,73 @@ mod tests {
     }
 
     #[test]
-    fn inspect_all_inputs_even_when_the_wide_column_is_not_projected() {
+    fn output_requirements_are_independent_of_file_format() {
         let table = table(string());
         let mut builder = table.new_read_builder();
         builder.with_projection(&["id", "image"]).unwrap();
         let read = builder.new_read().unwrap();
+        let with_strings = table.new_read_builder().new_read().unwrap();
         let parquet = file("data.parquet", 0, None);
         let mut sidecar = parquet.clone();
         sidecar.extra_files.push("data.parquet.row".into());
+        let mut external = parquet.clone();
+        external.external_path = Some("memory:/data.orc".into());
         for input in [
+            parquet.clone(),
             sidecar,
+            external,
             file("data.row", 0, None),
             file("data.vortex", 0, None),
+            file("data.orc", 0, None),
         ] {
             let splits = [
                 split(vec![parquet.clone()], false),
                 split(vec![input], false),
             ];
-            assert_eq!(split_output_requirements(&read, &splits), Unbudgeted);
+            assert_eq!(split_output_requirements(&read, &splits), FixedWidth);
+            assert_eq!(split_output_requirements(&with_strings, &splits), Strings);
         }
+    }
+
+    #[test]
+    fn dotted_top_level_column_is_not_a_partial_row_update() {
+        let base = table(DataType::Row(RowType::new(vec![
+            DataField::new(3, "score".into(), DataType::Int(IntType::new())),
+            DataField::new(
+                4,
+                "bytes".into(),
+                DataType::VarBinary(VarBinaryType::new(4096).unwrap()),
+            ),
+        ])));
+        let schema = base
+            .schema()
+            .apply_changes(vec![SchemaChange::add_column(
+                "extra.flag".into(),
+                DataType::Int(IntType::new()),
+            )])
+            .unwrap();
+        let table = base.copy_with_resolved_schema(schema, "main").unwrap();
+        let mut data = file("base.parquet", 0, None);
+        data.schema_id = table.schema().id();
+        data.write_cols = Some(vec!["id".into(), "extra".into(), "extra.flag".into()]);
+        let splits = [split(vec![data], false)];
+        assert_eq!(
+            split_output_requirements(&project_child(&table, "score"), &splits),
+            FixedWidth
+        );
+
+        // The exact top-level name must be checked in the file's schema.
+        let schema = table
+            .schema()
+            .apply_changes(vec![SchemaChange::drop_column("extra.flag".into())])
+            .unwrap();
+        let current = table.copy_with_resolved_schema(schema, "main").unwrap();
+        current
+            .schema_manager()
+            .cache_resolved_schema(table.schema().clone());
+        assert_eq!(
+            split_output_requirements(&project_child(&current, "score"), &splits),
+            FixedWidth
+        );
     }
 }
