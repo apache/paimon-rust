@@ -2118,7 +2118,9 @@ impl<'a> PaimonTableScan<'a> {
     /// This replaces any existing row_ranges. Typically used to inject
     /// results from global index lookups. An empty vector selects no rows.
     pub fn with_row_ranges(mut self, ranges: Vec<RowRange>) -> Self {
-        self.row_ranges = Some(ranges);
+        // Direct TableScan callers bypass ReadBuilder. DIFF and other range
+        // intersections require ordered, disjoint intervals on both sides.
+        self.row_ranges = Some(merge_row_ranges(ranges));
         self
     }
 
@@ -4732,6 +4734,18 @@ mod tests {
             table_schema,
             None,
         )
+    }
+
+    #[test]
+    fn test_direct_scan_normalizes_ranges_before_diff_pruning() {
+        let table = limit_test_table();
+        let scan = PaimonTableScan::new(&table, None, Vec::new(), None, None, None)
+            .with_row_ranges(vec![
+                RowRange::new(1, 1),
+                RowRange::new(0, 0),
+                RowRange::new(1, 2),
+            ]);
+        assert_eq!(scan.row_ranges, Some(vec![RowRange::new(0, 2)]));
     }
 
     #[test]

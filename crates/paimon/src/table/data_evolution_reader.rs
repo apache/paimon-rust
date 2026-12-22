@@ -1806,7 +1806,7 @@ impl ViewDescriptor {
 }
 
 #[derive(Debug, Default)]
-struct BlobViewLookup {
+pub(super) struct BlobViewLookup {
     tables: HashMap<crate::catalog::Identifier, Table>,
     descriptors: HashMap<BlobViewStruct, Option<ViewDescriptor>>,
     file_ios: HashMap<crate::catalog::Identifier, FileIO>,
@@ -1853,7 +1853,50 @@ impl BlobViewResolver {
     }
 }
 
+pub(super) struct ComparisonBlob {
+    pub(super) io: FileIO,
+    pub(super) payload: BlobDescriptor,
+    pub(super) frame_index: Option<i64>,
+}
+
 impl BlobViewLookup {
+    /// DIFF must compare frame indices before resolving payloads, using the
+    /// FileIO of the referenced table even when two URIs look identical.
+    pub(super) async fn comparison_value(
+        &mut self,
+        catalog: &BlobViewCatalog,
+        batch: &RecordBatch,
+        fields: &HashSet<String>,
+        bytes: &[u8],
+    ) -> crate::Result<Option<ComparisonBlob>> {
+        let view = BlobViewStruct::deserialize(bytes)?;
+        if !self.descriptors.contains_key(&view) {
+            self.load_missing(catalog.clone(), batch, fields).await?;
+        }
+        let Some(descriptor) = self.descriptor(&view)? else {
+            return Ok(None);
+        };
+        let file_io = self
+            .file_ios
+            .get(view.identifier())
+            .ok_or_else(|| Error::DataInvalid {
+                message: format!(
+                    "Missing upstream FileIO for {}",
+                    view.identifier().full_name()
+                ),
+                source: None,
+            })?;
+        let index = match descriptor {
+            ViewDescriptor::Frame(frame) => Some(frame.frame_index()),
+            ViewDescriptor::Blob(_) => None,
+        };
+        Ok(Some(ComparisonBlob {
+            io: file_io.clone(),
+            payload: descriptor.payload().clone(),
+            frame_index: index,
+        }))
+    }
+
     async fn load_missing(
         &mut self,
         catalog: BlobViewCatalog,

@@ -21,14 +21,17 @@ use super::{
     group_by_overlapping_row_id, DataSplit, Plan, RowRange, ScanStats, Snapshot, SnapshotScanMode,
     TableScan, TableScanKind, ROW_ID_FIELD_NAME,
 };
-use crate::spec::{CommitKind, ManifestList};
+use crate::io::uri_reader::UriInput;
+use crate::io::FileIO;
+use crate::spec::{CommitKind, ManifestList, VideoFrameDescriptor};
 use crate::table::compact::diff_values_equal;
+use crate::table::data_evolution_reader::{BlobViewCatalog, BlobViewLookup, ComparisonBlob};
 use crate::table::row_id_predicate::intersect_sorted_ranges;
 use crate::table::source::{column_update_range, merge_row_ranges};
 use crate::table::table_read::configured_parquet_read_budget;
 use crate::table::{ArrowRecordBatchStream, Table};
 use crate::{Error, Result};
-use arrow_array::{Array, Int64Array, RecordBatch};
+use arrow_array::{Array, Int64Array, LargeBinaryArray, RecordBatch};
 use futures::{Stream, TryStreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -36,7 +39,7 @@ use std::sync::Arc;
 impl TableScan<'_> {
     pub(crate) async fn plan_de_diff(
         &self,
-        before: &Snapshot,
+        before: Option<&Snapshot>,
         after: &Snapshot,
         stats: &mut ScanStats,
     ) -> Result<Plan> {
@@ -55,6 +58,17 @@ impl TableScan<'_> {
             });
         }
 
+        if scan.row_ranges.as_ref().is_some_and(Vec::is_empty)
+            || before.is_some_and(|snapshot| snapshot.id() == after.id())
+        {
+            return Ok(Plan::new(Vec::new()).with_snapshot_id(after.id()));
+        }
+        let Some(before) = before else {
+            let fields = scan.projected_read_field_ids()?;
+            let plan = scan.plan_snapshot(after, fields.as_ref(), stats).await?;
+            return scan.finish_plan(plan).await;
+        };
+
         // Use the end schema on both sides. Output projection, predicates and
         // limits belong only to the final scan, never to the comparison.
         let mut table = scan.table.copy_with_resolved_snapshot(after).await?;
@@ -62,6 +76,14 @@ impl TableScan<'_> {
             // Rewriting identical bytes can change the descriptor's physical location.
             table = table.copy_with_options(HashMap::from([(
                 "blob-as-descriptor".into(),
+                "false".into(),
+            )]));
+        }
+        let mut comparison = RowComparison::new(&table);
+        if !comparison.views.is_empty() {
+            // Preserve the reference until both descriptors are available.
+            table = table.copy_with_options(HashMap::from([(
+                "blob-view.resolve.enabled".into(),
                 "false".into(),
             )]));
         }
@@ -83,6 +105,15 @@ impl TableScan<'_> {
             .await?;
         let (left, right) = (groups(left)?, groups(right)?);
         check_stable_row_ids(&table, before, after, &left, &right).await?;
+        // Restrict both sides before choosing comparison columns or opening
+        // BLOBs. Output predicates and limits still belong to the final scan.
+        let (left, right) = match scan.row_ranges.as_deref() {
+            Some(ranges) => (
+                restrict_groups(left, ranges),
+                restrict_groups(right, ranges),
+            ),
+            None => (left, right),
+        };
         let (left, right, mut changed) = changed_groups(left, right);
         if !right.is_empty() {
             let fields = comparison_fields(&table, &left, &right).await?;
@@ -103,7 +134,14 @@ impl TableScan<'_> {
             let budget = configured_parquet_read_budget(&table)?;
             builder.with_parquet_read_budget(Arc::new(budget.without_prefetch()));
             let read = builder.new_read()?.with_parallelism(1)?.with_ordered(true);
-            changed.extend(changed_rows(read.to_arrow(&left)?, read.to_arrow(&right)?).await?);
+            changed.extend(
+                changed_rows(
+                    read.to_arrow(&left)?,
+                    read.to_arrow(&right)?,
+                    &mut comparison,
+                )
+                .await?,
+            );
         }
         let mut changed = merge_row_ranges(changed);
         if let Some(ranges) = &scan.row_ranges {
@@ -297,6 +335,25 @@ async fn check_stable_row_ids(
     Ok(())
 }
 
+fn restrict_groups(
+    groups: Vec<(RowRange, DataSplit)>,
+    requested: &[RowRange],
+) -> Vec<(RowRange, DataSplit)> {
+    groups
+        .into_iter()
+        .filter_map(|(range, split)| {
+            let start = requested.partition_point(|r| r.to() < range.from());
+            let end = requested.partition_point(|r| r.from() <= range.to());
+            if start >= end {
+                return None;
+            }
+            let selected =
+                intersect_sorted_ranges(std::slice::from_ref(&range), &requested[start..end]);
+            Some((range, split.with_selected_row_ranges(selected)))
+        })
+        .collect()
+}
+
 // Identical immutable file groups, including their deletion masks, need no I/O.
 fn changed_groups(
     mut left: Vec<(RowRange, DataSplit)>,
@@ -371,6 +428,7 @@ fn rows(
 async fn changed_rows(
     before: ArrowRecordBatchStream,
     after: ArrowRecordBatchStream,
+    comparison: &mut RowComparison,
 ) -> Result<Vec<RowRange>> {
     let mut left = Box::pin(rows(before));
     let mut right = Box::pin(rows(after));
@@ -381,13 +439,7 @@ async fn changed_rows(
             old = left.try_next().await?;
         }
         if let Some((key, previous, pos)) = &old {
-            if *key == id
-                && previous
-                    .columns()
-                    .iter()
-                    .zip(batch.columns())
-                    .all(|(a, b)| diff_values_equal(&a.slice(*pos, 1), &b.slice(index, 1)))
-            {
+            if *key == id && comparison.equal(previous, *pos, &batch, index).await? {
                 continue;
             }
         }
@@ -399,4 +451,155 @@ async fn changed_rows(
         }
     }
     Ok(ranges)
+}
+
+/// Java RowDiffSplit.RowComparison compares a video frame by its logical
+/// index and the underlying encoded payload, independently of storage path.
+struct RowComparison {
+    io: FileIO,
+    videos: HashSet<String>,
+    views: HashSet<String>,
+    catalog: Option<BlobViewCatalog>,
+    lookup: BlobViewLookup,
+    last_pair: Option<(ComparisonBlob, ComparisonBlob, bool)>,
+}
+
+impl RowComparison {
+    fn new(table: &Table) -> Self {
+        let options = table.schema().core_options();
+        let catalog = BlobViewCatalog::for_table(table);
+        let views = if options.blob_view_resolve_enabled() && catalog.is_some() {
+            options.blob_view_fields()
+        } else {
+            HashSet::new()
+        };
+        Self {
+            io: table.file_io().clone(),
+            videos: options.video_frame_fields(),
+            views,
+            catalog,
+            lookup: BlobViewLookup::default(),
+            last_pair: None,
+        }
+    }
+
+    async fn equal(
+        &mut self,
+        a: &RecordBatch,
+        i: usize,
+        b: &RecordBatch,
+        j: usize,
+    ) -> Result<bool> {
+        for (column, (left, right)) in a.columns().iter().zip(b.columns()).enumerate() {
+            let name = a.schema_ref().field(column).name();
+            if self.views.contains(name) || self.videos.contains(name) {
+                let left = self.blob(a, column, i).await?;
+                let right = self.blob(b, column, j).await?;
+                if !self.equal_blobs(left, right).await? {
+                    return Ok(false);
+                }
+            } else if !diff_values_equal(&left.slice(i, 1), &right.slice(j, 1)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn blob(
+        &mut self,
+        batch: &RecordBatch,
+        column: usize,
+        row: usize,
+    ) -> Result<Option<ComparisonBlob>> {
+        let values = batch
+            .column(column)
+            .as_any()
+            .downcast_ref::<LargeBinaryArray>()
+            .ok_or_else(|| invalid("DE DIFF expects a binary BLOB column"))?;
+        if values.is_null(row) {
+            return Ok(None);
+        }
+        let bytes = values.value(row);
+        if self.views.contains(batch.schema_ref().field(column).name()) {
+            let catalog = self
+                .catalog
+                .as_ref()
+                .ok_or_else(|| invalid("Missing BlobView catalog"))?;
+            return self
+                .lookup
+                .comparison_value(catalog, batch, &self.views, bytes)
+                .await;
+        }
+        let frame = VideoFrameDescriptor::deserialize(bytes)?;
+        Ok(Some(ComparisonBlob {
+            io: self.io.clone(),
+            payload: frame.payload_descriptor().clone(),
+            frame_index: Some(frame.frame_index()),
+        }))
+    }
+
+    async fn equal_blobs(
+        &mut self,
+        left: Option<ComparisonBlob>,
+        right: Option<ComparisonBlob>,
+    ) -> Result<bool> {
+        let (a, b) = match (left, right) {
+            (None, None) => return Ok(true),
+            (Some(a), Some(b)) if a.frame_index == b.frame_index => (a, b),
+            _ => return Ok(false),
+        };
+        let same_payload = |a: &ComparisonBlob, b: &ComparisonBlob| {
+            a.io.shares_backend(&b.io) && a.payload == b.payload
+        };
+        if same_payload(&a, &b) {
+            return Ok(true);
+        }
+        if let Some((l, r, equal)) = &self.last_pair {
+            if same_payload(l, &a) && same_payload(r, &b) {
+                return Ok(*equal);
+            }
+        }
+        let equal = equal_payloads(&a, &b).await?;
+        self.last_pair = Some((a, b, equal));
+        Ok(equal)
+    }
+}
+
+async fn payload_range(blob: &ComparisonBlob) -> Result<(UriInput, u64, u64)> {
+    let input = UriInput::new(&blob.io, blob.payload.uri())?;
+    let range = blob.payload.range_spec()?;
+    let start = range.offset();
+    let length = match range.length() {
+        Some(length) => length,
+        None => input.size().await?.saturating_sub(start),
+    };
+    start
+        .checked_add(length)
+        .ok_or_else(|| invalid("BLOB payload range overflows u64"))?;
+    Ok((input, start, length))
+}
+
+// Compare bounded chunks and retain a single HTTP response per payload.
+async fn equal_payloads(a: &ComparisonBlob, b: &ComparisonBlob) -> Result<bool> {
+    let ((left, x, len), (right, y, other)) = tokio::try_join!(payload_range(a), payload_range(b))?;
+    if len != other || len == 0 {
+        return Ok(len == other);
+    }
+    let (left, right) = tokio::try_join!(
+        left.reader_for_range(x..x + len),
+        right.reader_for_range(y..y + len)
+    )?;
+    let mut pos = 0u64;
+    while pos < len {
+        let end = pos.saturating_add(1024 * 1024).min(len);
+        let (a, b) = tokio::try_join!(left.read(x + pos..x + end), right.read(y + pos..y + end))?;
+        if a.len() as u64 != end - pos || b.len() as u64 != end - pos {
+            return Err(invalid("Unexpected EOF comparing BLOB payloads"));
+        }
+        if a != b {
+            return Ok(false);
+        }
+        pos = end;
+    }
+    Ok(true)
 }

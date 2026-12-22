@@ -181,6 +181,112 @@ def test_de_diff_validates_schema_before_comparison_projection(catalog, change):
             diff_ids(table, 1, 2)
 
 
+def _configured_diff(table, **options):
+    builder = table.new_read_builder({'incremental-between-scan-mode': 'diff', **options}).with_projection(['id'])
+    plan = builder.new_scan().plan()
+    return sorted(row['id'] for batch in builder.new_read().read(plan.splits()) for row in batch.to_pylist())
+
+
+def test_de_diff_timestamp_before_first_retained_snapshot(catalog):
+    from pathlib import Path
+
+    table = make_table(catalog, {'id': 'INT'})
+    for i in (5, 7, 9):
+        append(table, id=ints(i))
+    window = {'incremental-between-timestamp': '0,4102444800000'}
+    assert _configured_diff(table, **window) == [5, 7, 9]
+    for empty in ('0,1', '0,0', '4102444800000,4102444801000'):
+        assert _configured_diff(table, **{'incremental-between-timestamp': empty}) == []
+    with pytest.raises(ValueError, match='out of available range'):
+        diff_ids(table, 0, 3)
+    snapshots = Path(table.location()) / 'snapshot'
+    (snapshots / 'snapshot-1').unlink()
+    (snapshots / 'EARLIEST').write_text('2')
+    assert _configured_diff(table, **window) == [9]
+
+
+def test_de_diff_tag_endpoints_survive_snapshot_expiration(catalog):
+    from pathlib import Path
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(5))
+    append(table, id=ints(7))
+    table.create_tag('start_a', 1)
+    table.create_tag('end_b', 2)
+    window = {'incremental-between': 'start_a,end_b'}
+    assert _configured_diff(table, **window) == [7]
+    with pytest.raises(NotImplementedError, match='DIFF'):
+        _configured_diff(table, **window, **{'incremental-between-tag-to-snapshot': 'true'})
+    append(table, id=ints(9))
+    snapshots = Path(table.location()) / 'snapshot'
+    for i in (1, 2):
+        (snapshots / f'snapshot-{i}').unlink()
+    (snapshots / 'EARLIEST').write_text('3')
+    assert _configured_diff(table, **window) == [7]
+
+
+def test_de_diff_rejects_distinct_tags_with_same_id(catalog):
+    from pathlib import Path
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(5))
+    table.create_tag('first', 1)
+    table.create_tag('second', 1)
+    window = {'incremental-between': 'first,second'}
+    assert _configured_diff(table, **window) == []
+    builder = table.new_read_builder({**window, 'incremental-between-scan-mode': 'diff'})
+    assert builder.new_scan().plan().snapshot_id() is None
+    path = Path(table.location()) / 'tag/tag-second'
+    tag = json.loads(path.read_text())
+    tag['logOffsets'] = {'0': 42}
+    path.write_text(json.dumps(tag))
+    assert _configured_diff(table, **window) == []
+    tag['commitUser'] = 'another-writer'
+    path.write_text(json.dumps(tag))
+    with pytest.raises(ValueError, match='different snapshots with the same ID'):
+        _configured_diff(table, **window)
+
+
+@pytest.mark.parametrize('ranges,expected', [([], []), ([(1, 1)], [2])])
+def test_de_diff_prunes_unrequested_blob_changes(catalog, ranges, expected):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), v=ints(3), payload=blobs(descriptor(0, 4)))
+    append(table, id=ints(2), v=ints(4), payload=blobs(descriptor(4, 4)))
+    commit, messages = stage(table, (0, {'payload': blobs(descriptor(8, 4))}))
+    commit.commit(messages)
+    commit, messages = stage(table, (1, {'v': ints(8)}))
+    commit.commit(messages)
+    builder = table.new_read_builder().with_projection(['id']).with_row_ranges(ranges)
+    plan = builder.new_incremental_scan(2, 4, 'diff').plan()
+    assert [row['id'] for b in builder.new_read().read(plan.splits()) for row in b.to_pylist()] == expected
+
+
+@pytest.mark.parametrize('as_descriptor', ['true', 'false'])
+def test_de_diff_compares_video_frames_through_blob_views(catalog, tmp_path, as_descriptor):
+    from pypaimon_rust.data import VideoFrameDescriptor
+
+    def view(row_id):
+        return struct.pack('<BQi5siq', 1, 0x424C4F4256494557, 5, b'd.src', 1, row_id)
+
+    schema = {'id': 'INT', 'payload': 'BLOB'}
+    src = make_table(catalog, schema, {'video-frame-field': 'payload'}, name='src')
+    frames = []
+    for name, index, data in [('a', 0, b'abc'), ('a', 1, b'abc'), ('b', 1, b'abc'), ('c', 1, b'xyz')]:
+        video = tmp_path / f'{name}.mp4'
+        video.write_bytes(data)
+        frames.append(VideoFrameDescriptor(video.as_uri(), 0, 3, index).serialize())
+    append(src, id=ints(1, 2, 3, 4), payload=blobs(*frames))
+    table = make_table(catalog, schema, {'blob-view-field': 'payload'})
+    append(table, id=ints(1), payload=blobs(view(0)))
+    for i, expected in [(1, [1]), (2, []), (3, [1])]:
+        commit, messages = stage(table, (0, {'payload': blobs(view(i))}))
+        commit.commit(messages)
+        assert diff_ids(table.copy({'blob-as-descriptor': as_descriptor}), i, i + 1) == expected
+
+
 def test_de_diff_avoids_unprojected_insert_payloads(catalog):
     from test_blob_uri_reader import descriptor
 
