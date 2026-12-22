@@ -346,9 +346,14 @@ async fn evaluate_full_text_search_with_executor(
 
     let mut indexed_search = search.clone();
     if let Some(filter) = evaluation.row_filter {
-        let matched =
-            filter::matching_indexed_rows(&evaluation, index_entries, &fulltext_entries, filter)
-                .await?;
+        let matched = filter::matching_indexed_rows(
+            &evaluation,
+            index_entries,
+            &fulltext_entries,
+            filter,
+            deleted_row_index.as_ref(),
+        )
+        .await?;
         indexed_search.include_row_ids = Some(filter::intersect_include(
             search.include_row_ids.as_ref(),
             matched,

@@ -154,14 +154,16 @@ async fn exact_rows(
     predicate: &Predicate,
     ranges: &[RowRange],
 ) -> crate::Result<Option<RoaringTreemap>> {
-    let Some((matches, true, candidates)) =
-        scanner.matching_ranges_with_exactness(predicate).await?
+    let Some(answer) = scanner
+        .indexed_predicate_matches(predicate, ranges)
+        .await?
+        .filter(|answer| answer.exact)
     else {
         return Ok(None);
     };
-    let matches = intersect_sorted_ranges(&matches, ranges);
+    let matches = intersect_sorted_ranges(&answer.ranges, ranges);
     let mut rows = scalar_row_ids(&matches)?;
-    rows -= scalar_row_ids(&intersect_sorted_ranges(&matches, &candidates))?;
+    rows -= scalar_row_ids(&intersect_sorted_ranges(&matches, &answer.candidate_ranges))?;
     Ok(Some(rows))
 }
 

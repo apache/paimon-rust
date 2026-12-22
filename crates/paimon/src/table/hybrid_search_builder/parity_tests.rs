@@ -294,8 +294,13 @@ async fn hybrid_contains_keeps_exact_bitmap_hits_but_requires_refinement_for_btr
                 .execute()
                 .await
                 .unwrap();
+            let text =
+                full_text_route_builder(&pinned, &builder.routes[1], builder.filter.as_ref())
+                    .execute()
+                    .await
+                    .unwrap();
             let hybrid = builder.execute().await.unwrap();
-            for (route, result) in [("vector", vector), ("hybrid", hybrid)] {
+            for (route, result) in [("vector", vector), ("text", text), ("hybrid", hybrid)] {
                 let mut ids = result.into_row_ids().unwrap().row_ids;
                 ids.sort_unstable();
                 assert_eq!(ids, expected, "{route} {kind}, refine={refine}");

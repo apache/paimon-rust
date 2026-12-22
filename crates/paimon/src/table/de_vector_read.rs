@@ -966,18 +966,19 @@ async fn scalar_matched_row_ids(
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(None);
     };
-    let scanner = scanner.for_vector_ranges(vector_ranges);
-    let Some((ranges, exact, candidate_ranges)) =
-        scanner.matching_ranges_with_exactness(filter).await?
+    let scanner = scanner.for_search_ranges(vector_ranges);
+    let Some(answer) = scanner
+        .indexed_predicate_matches(filter, vector_ranges)
+        .await?
     else {
         *proven = post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         return Ok(None);
     };
-    let ranges = intersect_sorted_ranges(&ranges, vector_ranges);
+    let ranges = intersect_sorted_ranges(&answer.ranges, vector_ranges);
     // With an exact answer, only rows in `candidate_ranges` still need the data;
     // the rest are proven matches whether or not refinement is enabled.
-    let (mut matched, candidates) = if exact {
-        let candidates = intersect_sorted_ranges(&candidate_ranges, &ranges);
+    let (mut matched, candidates) = if answer.exact {
+        let candidates = intersect_sorted_ranges(&answer.candidate_ranges, &ranges);
         let mut matched = scalar_row_ids(&ranges)?;
         matched -= scalar_row_ids(&candidates)?;
         (matched, candidates)
@@ -1861,7 +1862,7 @@ pub(super) async fn scalar_unindexed_ranges(
         return Ok(Vec::new());
     };
     // Coverage and execution must agree on compatible readers and budgets.
-    let scanner = scanner.for_vector_ranges(&data_ranges);
+    let scanner = scanner.for_search_ranges(&data_ranges);
     if !scanner.has_partial_leaf_coverage(filter, search_mode, evaluation.next_row_id, &data_ranges)
     {
         return Ok(Vec::new());

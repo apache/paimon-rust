@@ -87,6 +87,9 @@ pub(super) struct GlobalIndexScanResult {
     /// ranges and negations with every non-null row. Callers check this against
     /// the rows they actually use.
     pub(super) candidate_ranges: Vec<RowRange>,
+    /// A surviving lossy string reader makes the whole prefilter inexact.
+    /// Keep its ranges until AND intersections have removed unrelated shards.
+    pub(super) string_candidates: Vec<RowRange>,
 }
 
 impl GlobalIndexScanResult {
@@ -101,6 +104,9 @@ impl GlobalIndexScanResult {
                 .extend(previous.evaluated_field_ids);
             conjunct.fully_evaluated &= previous.fully_evaluated;
             conjunct.candidate_ranges.extend(previous.candidate_ranges);
+            conjunct
+                .string_candidates
+                .extend(previous.string_candidates);
         }
         *combined = Some(conjunct);
     }
@@ -110,8 +116,10 @@ impl GlobalIndexScanResult {
             // An empty candidate set proves the AND false within its coverage.
             self.fully_evaluated = true;
             self.candidate_ranges.clear();
+            self.string_candidates.clear();
         } else {
             self.candidate_ranges = candidates_within(self.candidate_ranges, &self.rows.ranges);
+            self.string_candidates = candidates_within(self.string_candidates, &self.rows.ranges);
         }
         self
     }
@@ -717,6 +725,7 @@ impl GlobalIndexScanner {
                     }
                     let mut all_ranges = IndexRows::default();
                     let mut candidate_ranges = Vec::new();
+                    let mut string_candidates = Vec::new();
                     // Rows some arm proves match. Another arm's candidates must not
                     // turn them back into candidates.
                     let mut exact_ranges = Vec::new();
@@ -745,6 +754,7 @@ impl GlobalIndexScanner {
                                 }
                                 all_ranges.extend(child_result.rows);
                                 candidate_ranges.extend(child_result.candidate_ranges);
+                                string_candidates.extend(child_result.string_candidates);
                                 #[cfg(test)]
                                 evaluated_field_ids.extend(child_result.evaluated_field_ids);
                                 indexed_coverage = Some(match indexed_coverage {
@@ -760,6 +770,7 @@ impl GlobalIndexScanner {
                     }
                     let rows = all_ranges.merged();
                     Ok(Some(GlobalIndexScanResult {
+                        string_candidates,
                         candidate_ranges: exclude_row_ranges(
                             &candidates_within(candidate_ranges, &rows.ranges),
                             &exact_ranges,
@@ -859,11 +870,12 @@ impl GlobalIndexScanner {
         entries: &[&GlobalIndexEntry],
         predicates: &[PredicateTuple<'_>],
     ) -> Result<Option<GlobalIndexScanResult>> {
-        let Some((rows, indexed_coverage, mut fully_evaluated, mut candidate_ranges)) =
+        let Some((rows, indexed_coverage, mut fully_evaluated, candidate_ranges)) =
             self.evaluate_leaf(entries, predicates).await?
         else {
             return Ok(None);
         };
+        let mut string_candidates = Vec::new();
         if !rows.is_empty()
             && predicates.iter().any(|(op, ..)| {
                 matches!(
@@ -874,7 +886,7 @@ impl GlobalIndexScanner {
                 )
             })
         {
-            if self.vector_filter {
+            if self.search_filter {
                 // FilteredRowIdReader considers only readers covering surviving
                 // matches. Keep lossy ranges through subsequent AND intersections.
                 let lossy = self
@@ -889,14 +901,14 @@ impl GlobalIndexScanner {
                         _ => true,
                     })
                     .map(|file| RowRange::new(file.row_range_start, file.row_range_end));
-                candidate_ranges.extend(lossy);
-                candidate_ranges = candidates_within(candidate_ranges, &rows.ranges);
+                string_candidates = candidates_within(lossy.collect(), &rows.ranges);
             } else {
                 fully_evaluated = false;
             }
         }
         Ok(Some(GlobalIndexScanResult {
             rows,
+            string_candidates,
             #[cfg(test)]
             evaluated_field_ids: HashSet::from([field_id]),
             indexed_coverage,

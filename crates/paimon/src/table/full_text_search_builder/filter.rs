@@ -118,6 +118,7 @@ pub(super) async fn matching_indexed_rows(
     entries: &[IndexManifestEntry],
     full_text_entries: &[&IndexManifestEntry],
     filter: &Predicate,
+    deleted: Option<&RowRangeIndex>,
 ) -> crate::Result<RoaringTreemap> {
     let core = CoreOptions::new(evaluation.table_options);
     let mode = core.scalar_prefilter_search_mode()?;
@@ -135,6 +136,13 @@ pub(super) async fn matching_indexed_rows(
             Ok(RowRange::new(meta.row_range_start, meta.row_range_end))
         })
         .collect::<crate::Result<Vec<_>>>()?;
+    let covered_ranges = merge_row_ranges(covered_ranges);
+    let covered_ranges = match deleted {
+        Some(deleted) => {
+            crate::table::source::exclude_row_ranges(&covered_ranges, deleted.ranges())
+        }
+        None => covered_ranges,
+    };
     let covered = row_ids(&covered_ranges)?;
     let scalar_entries = entries
         .iter()
@@ -214,7 +222,8 @@ pub(super) async fn matching_indexed_rows(
             Some(scanner) => {
                 scanner
                     .with_field_options(evaluation.table_options, &scalar_entries)?
-                    .indexed_predicate_matches(filter)
+                    .for_search_ranges(&covered_ranges)
+                    .indexed_predicate_matches(filter, &covered_ranges)
                     .await?
             }
             None => None,
