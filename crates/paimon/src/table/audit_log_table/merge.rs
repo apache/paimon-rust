@@ -74,11 +74,11 @@ pub(in crate::table) fn new_merge_function(
         )?),
         _ => unreachable!(),
     };
-    if value_projection.len() == fields.len() {
-        return Ok(inner);
-    }
     Ok(Box::new(AuditValueMergeFunction {
         inner,
+        reduce_singletons: super::super::sort_merge::reduces_singletons(options),
+        ignore_delete: engine == MergeEngine::PartialUpdate
+            && CoreOptions::new(options).ignore_delete(),
         value_projection,
         value_schema: crate::arrow::build_target_arrow_schema(&value_fields)?,
         fields: fields.to_vec(),
@@ -106,9 +106,12 @@ impl MergeFunction for AuditSparseMergeFunction {
     }
 }
 
-// Reuse the ordinary value merge, then expose its logical INSERT and latest add sequence.
+// Keep the merge result even when it is a delete. Ordinary user scans
+// drop these rows, but both batch log views expose them.
 struct AuditValueMergeFunction {
     inner: Box<dyn MergeFunction>,
+    reduce_singletons: bool,
+    ignore_delete: bool,
     value_projection: Vec<usize>,
     value_schema: SchemaRef,
     fields: Vec<DataField>,
@@ -122,47 +125,60 @@ impl MergeFunction for AuditValueMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
     ) -> crate::Result<MergeResult> {
+        if !self.reduce_singletons {
+            if let [row] = rows {
+                RowKind::from_value(row.value_kind)?;
+                return Ok(MergeResult::SourceRow {
+                    batch_idx: row.batch_idx,
+                    row_idx: row.row_idx,
+                });
+            }
+        }
         let indices: Vec<_> = self
             .value_projection
             .iter()
             .map(|&index| source_output_col_indices[index])
             .collect();
-        match self
-            .inner
-            .merge(rows, batch_buffer, &indices, &self.value_schema)?
-        {
-            MergeResult::MaterializedRow(batch) => {
-                let mut columns = batch.columns().to_vec();
-                for (index, field) in self.fields.iter().enumerate() {
-                    match field.id() {
-                        SEQUENCE_NUMBER_FIELD_ID => {
-                            let winner = rows
-                                .iter()
-                                .filter(|row| matches!(row.value_kind, 0 | 2))
-                                .max_by(|left, right| compare_sequence_order(left, right))
-                                .expect("materialized merge must contain an add row");
-                            columns.insert(
-                                index,
-                                Arc::new(Int64Array::from(vec![winner.sequence_number])),
-                            );
-                        }
-                        VALUE_KIND_FIELD_ID => {
-                            columns.insert(index, Arc::new(Int8Array::from(vec![0])))
-                        }
-                        _ => {}
-                    }
+        let (batch, kind) =
+            match self
+                .inner
+                .merge(rows, batch_buffer, &indices, &self.value_schema)?
+            {
+                MergeResult::MaterializedRow(batch) => (batch, RowKind::Insert),
+                MergeResult::MaterializedRetractRow(batch, _) => (batch, RowKind::Delete),
+                result => return Ok(result),
+            };
+        let mut columns = batch.columns().to_vec();
+        for (index, field) in self.fields.iter().enumerate() {
+            match field.id() {
+                SEQUENCE_NUMBER_FIELD_ID => {
+                    // Java advances latestKv even for retractions, except when
+                    // partial-update ignores them. Its sequence starts at zero.
+                    let sequence = rows
+                        .iter()
+                        .filter(|row| {
+                            !self.ignore_delete
+                                || RowKind::from_value(row.value_kind)
+                                    .is_ok_and(|kind| kind.is_add())
+                        })
+                        .max_by(|left, right| compare_sequence_order(left, right))
+                        .map_or(0, |row| row.sequence_number);
+                    columns.insert(index, Arc::new(Int64Array::from(vec![sequence])));
                 }
-                Ok(MergeResult::MaterializedRow(
-                    RecordBatch::try_new(output_schema.clone(), columns).map_err(|error| {
-                        Error::UnexpectedError {
-                            message: format!("Failed to build audit merge row: {error}"),
-                            source: Some(Box::new(error)),
-                        }
-                    })?,
-                ))
+                VALUE_KIND_FIELD_ID => {
+                    columns.insert(index, Arc::new(Int8Array::from(vec![kind.to_value()])))
+                }
+                _ => {}
             }
-            result => Ok(result),
         }
+        Ok(MergeResult::MaterializedRow(
+            RecordBatch::try_new(output_schema.clone(), columns).map_err(|error| {
+                Error::UnexpectedError {
+                    message: format!("Failed to build audit merge row: {error}"),
+                    source: Some(Box::new(error)),
+                }
+            })?,
+        ))
     }
 }
 

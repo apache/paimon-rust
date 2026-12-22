@@ -131,6 +131,132 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
+@pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
+def test_log_optional_branch_absent(branch_tables, key, name):
+    main, _, _ = branch_tables
+    for branch in ("missing", "  "):
+        view = main.copy({key: branch})
+        assert view.new_system_read(name).read().num_rows == 2
+    with pytest.raises(ValueError, match="does not exist"):
+        main.copy({"branch": "missing"})
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+@pytest.mark.parametrize("tag_on_main", [True, False])
+def test_log_branch_version_resolved_locally(branch_tables, tag_on_main, name):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    for file, watermark in [("snapshot/snapshot-1", 10), ("snapshot/snapshot-2", 20),
+                            ("branch/branch-blue/snapshot/snapshot-1", 20)]:
+        snapshot = json.loads((root / file).read_text())
+        snapshot["watermark"] = watermark
+        (root / file).write_text(json.dumps(snapshot))
+    (main if tag_on_main else blue).create_tag("watermark-20", 1)
+    view = blue.copy({"scan.fallback-branch": "main", "scan.version": "watermark-20"})
+    assert view.new_system_read(name).read().num_rows == (1 if tag_on_main else 2)
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_branch_persisted_tag_is_local(branch_tables, tmp_path, name):
+    main, blue, _ = branch_tables
+    main.create_tag("release", 1)
+    blue.create_tag("release", 1)
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("bdb.t$branch_blue", json.dumps([
+        dict(action="setOption", key="scan.tag-name", value="release"),
+    ]))
+    view = catalog.get_table("bdb.t$branch_blue").copy({"scan.fallback-branch": "main"})
+    assert view.new_system_read(name).read().num_rows == 2
+    pinned = view.copy({"scan.tag-name": "release"})
+    assert pinned.new_system_read(name).read().num_rows == 1
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+def test_log_configured_bucket_before_branch_ownership(tmp_path, name):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, pt INT, PRIMARY KEY (pt, id) NOT ENFORCED)
+        PARTITIONED BY (pt) WITH ('bucket'='2', 'write-only'='true')""")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    main = catalog.get_table("default.t")
+    main.create_branch("backup")
+    append(main, id=ints(10), pt=ints(1))
+    append(catalog.get_table("default.t$branch_backup"), id=ints(11), pt=ints(1))
+    options = {"scan.fallback-branch": "backup", "scan.bucket": "1"}
+    native = main.copy(options).new_system_read(name).read()
+    for key, value in options.items():
+        ctx.sql(f"SET 'paimon.{key}' = '{value}'")
+    sql = pa.Table.from_batches(ctx.sql(f'SELECT * FROM paimon.default."t${name}"'))
+    for batch in (native, sql):
+        assert batch.column("id").to_pylist() == ([[11]] if name == "binlog" else [11])
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+@pytest.mark.parametrize("engine,delete_mode,rows,expected_kind,value,sequence", [
+    ("aggregation", "retract", [(0, 10), (3, 3)], "+I", 7, 1),
+    ("aggregation", "retract", [(3, 10), (3, 3)], "+I", -13, 1),
+    ("aggregation", "remove", [(0, 10), (3, 3)], "-D", 3, 1),
+    ("partial-update", "remove", [(0, 10), (3, 3)], "-D", 3, 1),
+    ("aggregation", "remove", [(3, 3)], "-D", 3, 0),
+    ("partial-update", "remove", [(3, 3)], "-D", 3, 0),
+    ("partial-update", "ignore", [(0, 10), (3, 3)], "+I", 10, 0),
+])
+def test_log_materialized_merge(tmp_path, name, engine, delete_mode, rows, expected_kind, value, sequence):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    aggregate = "'fields.v.aggregate-function'='sum'," if engine == "aggregation" else ""
+    remove = delete_mode == "remove"
+    ctx.sql(f"""CREATE TABLE paimon.default.t (id INT PRIMARY KEY, v INT) WITH (
+        'bucket'='1', 'write-only'='true', 'merge-engine'='{engine}', {aggregate}
+        '{engine}.remove-record-on-delete'='{str(remove).lower()}',
+        'table-read.sequence-number.enabled'='true')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    for kind, v in rows:
+        append(table, id=ints(1), v=ints(v), _VALUE_KIND=pa.array([kind], pa.int8()))
+    if delete_mode == "ignore":
+        # Enable this only when reading, so the old delete exists on disk.
+        table = table.copy({"ignore-delete": "true"})
+        ctx.sql("SET 'paimon.ignore-delete' = 'true'")
+    expected = [{"rowkind": expected_kind, "_SEQUENCE_NUMBER": sequence,
+                 "id": [1] if name == "binlog" else 1, "v": [value] if name == "binlog" else value}]
+    assert table.new_system_read(name).read().to_pylist() == expected
+    assert pa.Table.from_batches(ctx.sql(f'SELECT * FROM paimon.default."t${name}"')).to_pylist() == expected
+    assert table.new_system_read(name).with_projection(["v"]).read().to_pylist() == [{"v": expected[0]["v"]}]
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
+@pytest.mark.parametrize("change", ["rename", "recreate"])
+def test_log_branch_projection_uses_local_ids(tmp_path, name, change):
+    from test_row_id_rewrite import append, ints
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (pt INT, id INT) PARTITIONED BY (pt)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    main = catalog.get_table("default.t")
+    main.create_branch("backup")
+    if change == "rename":
+        changes = [dict(action="renameColumn", fieldNames=["id"], newName="other")]
+    else:
+        changes = [dict(action="dropColumn", fieldNames=["id"]),
+                   dict(action="addColumn", fieldNames=["id"], dataType="INT")]
+    catalog.alter_table("default.t$branch_backup", json.dumps(changes))
+    append(main, pt=ints(1), id=ints(10))
+    column = "other" if change == "rename" else "id"
+    append(catalog.get_table("default.t$branch_backup"), pt=ints(2), **{column: ints(20)})
+    view = main.copy({"scan.fallback-branch": "backup"})
+    native = view.new_system_read(name).with_projection(["id"]).read()
+    ctx.sql("SET 'paimon.scan.fallback-branch' = 'backup'")
+    sql = pa.Table.from_batches(ctx.sql(f'SELECT id FROM paimon.default."t${name}"'))
+    for batch in (native, sql):
+        assert sorted(batch.column("id").to_pylist()) == ([[10], [20]] if name == "binlog" else [10, 20])
+
+
+@pytest.mark.parametrize("name", ["audit_log", "binlog"])
 @pytest.mark.parametrize("option,expected", [
     ("scan.fallback-branch", [10, 20]), ("scan.primary-branch", [11, 20]),
 ])

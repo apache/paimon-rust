@@ -18,7 +18,7 @@
 //! Audit scan wrapper: retain row versions and only forward safe pruning.
 
 use super::{ScanTable, TableScan, TableScanKind};
-use crate::spec::MergeEngine;
+use crate::spec::{DataField, MergeEngine};
 use crate::table::kv_file_reader::retain_primary_key_conjuncts;
 use crate::table::merge_tree_split_generator::{merge_tree_split_for_batch, KeyComparator};
 use crate::table::{DataSplit, Plan, ReadBuilder, Table};
@@ -49,6 +49,33 @@ impl<'a> AuditLogScan<'a> {
         Self { scan }
     }
 
+    /// Resolve a projected audit schema by position after branch row-type
+    /// validation. Names exposed to the caller and metadata IDs stay unchanged.
+    pub fn branch_read_type(&self, branch: &Table, fields: &[DataField]) -> Vec<DataField> {
+        let TableScanKind::Paimon(inner) = &self.scan.0 else {
+            return fields.to_vec();
+        };
+        if inner.table.branch() == branch.branch() {
+            return fields.to_vec();
+        }
+        let ids: HashMap<_, _> = inner
+            .table
+            .schema()
+            .fields()
+            .iter()
+            .zip(branch.schema().fields())
+            .map(|(logical, physical)| (logical.id(), physical.id()))
+            .collect();
+        fields
+            .iter()
+            .cloned()
+            .map(|field| {
+                let id = ids.get(&field.id()).copied().unwrap_or(field.id());
+                field.with_id(id)
+            })
+            .collect()
+    }
+
     /// Keep the owning table with each plan so audit readers resolve branch-local
     /// schema IDs and deletion files against the correct metadata namespace.
     pub async fn plan_branches(&self) -> crate::Result<Vec<(Table, Plan)>> {
@@ -63,7 +90,6 @@ impl<'a> AuditLogScan<'a> {
         else {
             return Ok(vec![(table.clone(), self.plan().await?)]);
         };
-        let bucket = table.schema().core_options().scan_bucket()?;
         // Branch schemas carry independent defaults. Forward read options
         // that affect file selection and the requested audit metadata.
         let options = table.schema().options();
@@ -84,33 +110,26 @@ impl<'a> AuditLogScan<'a> {
             scan.bucket_predicate = None;
             scan.table = ScanTable::Owned(std::sync::Arc::new(table.clone()));
             Self {
-                scan: TableScan(TableScanKind::Paimon(scan)),
+                // A projected ID from the original branch can refer to a
+                // different column after independent schema changes.
+                scan: TableScan(TableScanKind::Paimon(scan)).with_projected_read_field_ids(None),
             }
         };
         let preferred = for_branch(&first);
         let fallback = for_branch(&second);
-        // As in Java FallbackReadScan, establish ownership before bucket and
-        // value filtering. A filtered-out partition must never reappear.
-        let (preferred, fallback) =
-            tokio::try_join!(preferred.plan_inner(None), fallback.plan_inner(None))?;
+        // Include scan.bucket in each listing, but keep user predicates
+        // out of partition ownership, as in Java FallbackReadScan.
+        let (preferred, fallback) = tokio::try_join!(preferred.plan(), fallback.plan())?;
         let owned: std::collections::HashSet<_> = preferred
             .splits()
             .iter()
             .map(|s| s.partition().to_serialized_bytes())
             .collect();
-        let choose = |plan: Plan, skip_owned: bool| {
-            plan.map_splits(|mut splits| {
-                splits.retain(|s| {
-                    bucket.is_none_or(|b| b == s.bucket())
-                        && !(skip_owned && owned.contains(&s.partition().to_serialized_bytes()))
-                });
-                Ok(splits)
-            })
-        };
-        Ok(vec![
-            (first, choose(preferred, false)?),
-            (second, choose(fallback, true)?),
-        ])
+        let fallback = fallback.map_splits(|mut splits| {
+            splits.retain(|s| !owned.contains(&s.partition().to_serialized_bytes()));
+            Ok(splits)
+        })?;
+        Ok(vec![(first, preferred), (second, fallback)])
     }
 
     pub async fn plan(&self) -> crate::Result<Plan> {

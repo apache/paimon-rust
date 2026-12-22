@@ -132,7 +132,7 @@ impl TableProvider for AuditLogTable {
                 filter_exact: false,
                 case_sensitive: true,
             }
-            .build_scan(self.fields.clone())?;
+            .build_scan(scan.branch_read_type(&table, &self.fields))?;
             inputs.push(Arc::new(PaimonAuditLogScan::new(scan, self.binlog)));
         }
         UnionExec::try_new(inputs)

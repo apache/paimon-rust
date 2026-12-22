@@ -951,13 +951,26 @@ impl Table {
         }
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
+        // A restored options-only view carries the caller's overrides too.
+        // Keep unchanged catalog defaults local to their owning branch.
+        let options_only = branch == self.branch && schema.has_same_definition(&self.schema);
+        let mut applied_dynamic_option_keys = HashSet::new();
+        if options_only {
+            for key in SCAN_SELECTORS.iter().copied().chain(["scan.bucket"]) {
+                if let Some(value) = schema.options().get(key) {
+                    if self.applied_dynamic_option_keys.contains(key)
+                        || self.schema.options().get(key) != Some(value)
+                    {
+                        applied_dynamic_option_keys.insert(key.to_string());
+                    }
+                }
+            }
+        }
         // An options-only copy still reads the exact schema loaded by the
         // catalog. Preserve its stored options and any session through the
         // dynamic-option path when fields, IDs, keys, comments and branch match.
         // REST synthesizes creation times independently in different clients.
-        if (self.query_auth_session.is_some() || self.external_rest_uuid.is_some())
-            && branch == self.branch
-            && schema.has_same_definition(&self.schema)
+        if (self.query_auth_session.is_some() || self.external_rest_uuid.is_some()) && options_only
         {
             let schema = self
                 .schema
@@ -972,7 +985,7 @@ impl Table {
                 } else {
                     self.travel_snapshot.clone()
                 },
-                applied_dynamic_option_keys: HashSet::new(),
+                applied_dynamic_option_keys,
                 ..self.clone()
             });
         }
@@ -992,7 +1005,7 @@ impl Table {
             travel_snapshot: None,
             // Not the schema the catalog loaded, so not a handle it authorizes.
             query_auth_session: None,
-            applied_dynamic_option_keys: HashSet::new(),
+            applied_dynamic_option_keys,
             ..self.clone()
         })
     }
@@ -1257,6 +1270,21 @@ impl Table {
     }
 
     pub async fn copy_with_branch(&self, branch_name: &str) -> Result<Self> {
+        self.try_copy_with_branch(branch_name, false)
+            .await?
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!("Branch '{branch_name}' does not exist."),
+                source: None,
+            })
+    }
+
+    // An optional fallback may be absent. Keep invalid names and failed
+    // metadata reads distinct from a branch with no schema.
+    async fn try_copy_with_branch(
+        &self,
+        branch_name: &str,
+        optional: bool,
+    ) -> Result<Option<Self>> {
         // The branch schema replaces this one wholesale and could drop the
         // declared type, so refuse before any branch I/O.
         CoreOptions::new(self.schema.options())
@@ -1275,10 +1303,18 @@ impl Table {
             // Load their schema and identity through the same catalog. A table
             // copy retains the original FileIO, including its bound FUSE mount.
             let identifier = env.identifier().with_branch(&branch)?;
-            let (current, mut table) = tokio::try_join!(
-                env.current_table_identity_checked(),
-                env.get_table(&identifier)
-            )?;
+            let (current, table) = tokio::try_join!(env.current_table_identity_checked(), async {
+                match env.get_table(&identifier).await {
+                    Ok(table) => Ok(Some(table)),
+                    Err(
+                        crate::Error::TableNotExist { .. } | crate::Error::BranchNotExist { .. },
+                    ) if optional => Ok(None),
+                    Err(e) => Err(e),
+                }
+            })?;
+            let Some(mut table) = table else {
+                return Ok(None);
+            };
             if current.path.as_deref() != Some(self.location())
                 || table.location() != self.location()
             {
@@ -1300,23 +1336,19 @@ impl Table {
             let mut options = table.schema.options().clone();
             options.insert("branch".to_string(), branch);
             table.schema = table.schema.copy_with_replaced_options(options);
-            return Ok(table);
+            return Ok(Some(table));
         }
         let schema_manager = if branch == DEFAULT_MAIN_BRANCH {
             SchemaManager::new(self.file_io.clone(), self.location.clone())
         } else {
             SchemaManager::new(self.file_io.clone(), self.location.clone()).with_branch(&branch)
         };
-        let schema = schema_manager
-            .latest()
-            .await?
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: format!("Branch '{branch}' does not exist."),
-                source: None,
-            })?;
+        let Some(schema) = schema_manager.latest().await? else {
+            return Ok(None);
+        };
         let mut options = schema.options().clone();
         options.insert("branch".to_string(), branch.clone());
-        Ok(Self {
+        Ok(Some(Self {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
             location: self.location.clone(),
@@ -1333,7 +1365,7 @@ impl Table {
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
-        })
+        }))
     }
 
     /// Whether this copy has a time-traveled schema or an explicitly pinned

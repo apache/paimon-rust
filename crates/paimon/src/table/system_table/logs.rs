@@ -81,7 +81,8 @@ impl SystemRead {
                 .cloned()
                 .collect(),
         );
-        let plans = builder.new_audit_scan().plan_branches().await?;
+        let scan = builder.new_audit_scan();
+        let plans = scan.plan_branches().await?;
         let mut remaining = self.limit;
         let mut batches = Vec::new();
         for (table, plan) in plans {
@@ -89,7 +90,7 @@ impl SystemRead {
                 continue;
             }
             let mut builder = table.new_read_builder();
-            builder.with_read_type(fields.clone());
+            builder.with_read_type(scan.branch_read_type(&table, &fields));
             if let Some(limit) = remaining.filter(|_| self.predicate.is_none()) {
                 builder.with_limit(limit);
             }
