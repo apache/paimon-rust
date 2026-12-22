@@ -381,6 +381,7 @@ impl PyReadBuilder {
     /// Plan physical changes in (start_snapshot_id, end_snapshot_id] as one
     /// ordinary split plan. Mode is `delta` by default; `changelog` reads
     /// changelog manifest files and `auto` follows the table's producer.
+    /// On Data Evolution tables, `diff` returns inserted and changed end rows.
     #[pyo3(signature = (start_snapshot_id, end_snapshot_id, mode = "delta"))]
     fn new_incremental_scan(
         &self,
@@ -393,7 +394,10 @@ impl PyReadBuilder {
         scan.incremental_scan = Some(PyIncrementalScan {
             start_snapshot_id,
             end_snapshot_id,
-            mode: parse_incremental_scan_mode(mode)?,
+            mode: parse_incremental_scan_mode(
+                mode,
+                self.table.schema().core_options().data_evolution_enabled(),
+            )?,
         });
         Ok(scan)
     }
@@ -444,11 +448,12 @@ struct PyIncrementalScan {
     mode: IncrementalScanMode,
 }
 
-fn parse_incremental_scan_mode(mode: &str) -> PyResult<IncrementalScanMode> {
+fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<IncrementalScanMode> {
     match mode.to_ascii_lowercase().as_str() {
         "delta" => Ok(IncrementalScanMode::Delta),
         "changelog" => Ok(IncrementalScanMode::Changelog),
         "auto" => Ok(IncrementalScanMode::Auto),
+        "diff" if data_evolution => Ok(IncrementalScanMode::Diff),
         "diff" => Err(PyValueError::new_err(
             "incremental mode 'diff' requires before/after split pairs and is not supported by TableScan.plan()",
         )),
@@ -817,6 +822,14 @@ impl PyTableScan {
     /// Return a split Plan including L0 and all matching data-evolution column files.
     /// Scan filters and limits remain in effect; requires unrestricted query authorization.
     fn plan_all(&self, py: Python<'_>) -> PyResult<PyPlan> {
+        if self
+            .incremental_scan
+            .is_some_and(|scan| scan.mode == IncrementalScanMode::Diff)
+        {
+            return Err(PyValueError::new_err(
+                "plan_all cannot apply DIFF row selection. Use plan() instead",
+            ));
+        }
         py.detach(|| {
             runtime().block_on(async {
                 self.core_scan()?

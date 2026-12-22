@@ -85,6 +85,335 @@ def rows(table):
     return pa.Table.from_batches(list(stream)).sort_by('id').to_pylist()
 
 
+def diff_ids(table, start, end):
+    builder = table.new_read_builder().with_projection(['id'])
+    plan = builder.new_incremental_scan(start, end, 'diff').plan()
+    return [value for batch in builder.new_read().read(plan.splits())
+            for value in batch.column('id').to_pylist()]
+
+
+@pytest.mark.parametrize('has_plan', [True, False])
+def test_de_diff_checks_reassignment_history_after_compaction(catalog, has_plan):
+    from pathlib import Path
+    from pypaimon_rust import Table
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(1))
+    append(table, id=ints(2))
+    compact(table)
+    assert diff_ids(table, 1, 3) == [2]
+
+    # The compacted file no longer shares a name with the original. Simulate
+    # both forms of reassignment in the intermediate snapshot header.
+    snapshots = Path(table.location()) / 'snapshot'
+    path = snapshots / 'snapshot-2'
+    snapshot = json.loads(path.read_text())
+    if has_plan:
+        snapshot['properties'] = {'row-id-reassign.plan': 'plan-file'}
+    else:
+        first = json.loads((snapshots / 'snapshot-1').read_text())
+        snapshot.update(commitKind='OVERWRITE', deltaRecordCount=0,
+                        deltaManifestList=first['baseManifestList'],
+                        deltaManifestListSize=first.get('baseManifestListSize'))
+    path.write_text(json.dumps(snapshot))
+    with pytest.raises(ValueError, match='row ID reassignment'):
+        diff_ids(Table.from_path(table.location(), options={}), 1, 3)
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_de_diff_compares_map_entries_by_key(catalog, nested):
+    kind = {'type': 'MAP', 'key': 'STRING NOT NULL', 'value': 'INT'}
+    if nested:
+        kind = {'type': 'ARRAY', 'element': kind}
+    table = make_table(catalog, {'id': 'INT', 'm': kind})
+
+    def as_map(*entries):
+        dtype = pa.map_(pa.string(), pa.int32())
+        if nested:
+            return pa.array([[list(entries)]], pa.list_(dtype))
+        return pa.array([list(entries)], dtype)
+
+    append(table, id=ints(1), m=as_map(('a', 1), ('b', 2)))
+    commit, messages = stage(table, (0, {'m': as_map(('b', 2), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 2) == []
+    commit, messages = stage(table, (0, {'m': as_map(('b', 3), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 3) == [1]
+
+
+def test_de_diff_compares_nested_map_keys(catalog):
+    key = {'type': 'MAP', 'key': 'STRING NOT NULL', 'value': 'INT', 'nullable': False}
+    table = make_table(catalog, {'id': 'INT', 'm': {'type': 'MAP', 'key': key, 'value': 'INT'}})
+
+    def as_map(*entries):
+        return pa.array([[(list(entries), 3)]], pa.map_(pa.map_(pa.string(), pa.int32()), pa.int32()))
+
+    append(table, id=ints(1), m=as_map(('a', 1), ('b', 2)))
+    commit, messages = stage(table, (0, {'m': as_map(('b', 2), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 2) == []
+    commit, messages = stage(table, (0, {'m': as_map(('b', 5), ('a', 1))}))
+    commit.commit(messages)
+    assert diff_ids(table, 1, 3) == [1]
+
+
+@pytest.mark.parametrize('change', ['drop', 'recreate', 'widen', 'add', 'rename'])
+def test_de_diff_validates_schema_before_comparison_projection(catalog, change):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT', 'old': 'INT'})
+    append(table, id=ints(1), v=ints(10), old=ints(7))
+    drop = dict(action='dropColumn', fieldNames=['old'])
+    changes = {
+        'drop': [drop],
+        'recreate': [drop, dict(action='addColumn', fieldNames=['old'], dataType='INT')],
+        'widen': [dict(action='updateColumnType', fieldNames=['old'], newDataType='BIGINT')],
+        'add': [dict(action='addColumn', fieldNames=['new'], dataType='INT')],
+        'rename': [dict(action='renameColumn', fieldNames=['old'], newName='new')],
+    }
+    catalog.alter_table('d.t', json.dumps(changes[change]))
+    table = catalog.get_table('d.t')
+    commit, messages = stage(table, (0, {'v': ints(11)}))
+    commit.commit(messages)
+    if change in ('add', 'rename'):
+        assert diff_ids(table, 1, 2) == [1]
+    else:
+        with pytest.raises(ValueError, match='incompatible schemas'):
+            diff_ids(table, 1, 2)
+
+
+def _configured_diff(table, **options):
+    builder = table.new_read_builder({'incremental-between-scan-mode': 'diff', **options}).with_projection(['id'])
+    plan = builder.new_scan().plan()
+    return sorted(row['id'] for batch in builder.new_read().read(plan.splits()) for row in batch.to_pylist())
+
+
+def test_de_diff_timestamp_before_first_retained_snapshot(catalog):
+    from pathlib import Path
+
+    table = make_table(catalog, {'id': 'INT'})
+    for i in (5, 7, 9):
+        append(table, id=ints(i))
+    window = {'incremental-between-timestamp': '0,4102444800000'}
+    assert _configured_diff(table, **window) == [5, 7, 9]
+    for empty in ('0,1', '0,0', '4102444800000,4102444801000'):
+        assert _configured_diff(table, **{'incremental-between-timestamp': empty}) == []
+    with pytest.raises(ValueError, match='out of available range'):
+        diff_ids(table, 0, 3)
+    snapshots = Path(table.location()) / 'snapshot'
+    (snapshots / 'snapshot-1').unlink()
+    (snapshots / 'EARLIEST').write_text('2')
+    assert _configured_diff(table, **window) == [9]
+
+
+def test_de_diff_rejects_external_index_for_implicit_tag_window(catalog):
+    from pypaimon_rust import GlobalIndexResult
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(5))
+    append(table, id=ints(7))
+    table.create_tag('start_a', 1)
+    table.create_tag('end_b', 2)
+    builder = table.new_read_builder({'incremental-between': 'start_a,end_b'})
+    for ranges in ([], [(0, 0)]):
+        with pytest.raises(NotImplementedError, match='supplied index results'):
+            builder.new_scan().with_global_index_result(GlobalIndexResult.from_row_ranges(ranges)).plan()
+    # A deliberate row-ID selection remains valid.
+    assert not builder.with_row_ranges([(0, 0)]).new_scan().plan().splits()
+
+
+def test_de_diff_checks_updates_to_dropped_columns(catalog):
+    table = make_table(catalog, {'id': 'INT', 'old': 'INT'})
+    append(table, id=ints(1), old=ints(7))
+    commit, messages = stage(table, (0, {'old': ints(8)}))
+    commit.commit(messages)
+    catalog.alter_table('d.t', json.dumps([dict(action='dropColumn', fieldNames=['old'])]))
+    table = catalog.get_table('d.t')
+    append(table, id=ints(2))
+    with pytest.raises(ValueError, match='incompatible schemas'):
+        diff_ids(table, 1, 3)
+
+
+def test_de_diff_uses_historical_video_declaration(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(table, id=ints(1), v=ints(7))
+    commit, messages = stage(table, (0, {'v': ints(8)}))
+    commit.commit(messages)
+    catalog.alter_table('d.t', json.dumps([
+        dict(action='dropColumn', fieldNames=['v']),
+        dict(action='addColumn', fieldNames=['v'], dataType='BLOB', comment='__VIDEO_FRAME_FIELD'),
+    ]))
+    assert diff_ids(catalog.get_table('d.t'), 1, 2) == [1]
+
+
+@pytest.mark.parametrize('as_descriptor', ['true', 'false'])
+def test_de_diff_compares_external_descriptors_before_opening(catalog, as_descriptor):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), payload=blobs(descriptor(0, 4)))
+    for length in (4, 5):
+        commit, messages = stage(table, (0, {'payload': blobs(descriptor(0, length))}))
+        commit.commit(messages)
+    view = table.copy({'blob-as-descriptor': as_descriptor})
+    assert diff_ids(view, 1, 2) == []
+    assert diff_ids(view, 1, 3) == [1]
+
+
+def test_de_diff_reads_equal_length_external_payloads(catalog, tmp_path):
+    payload = tmp_path / 'payload.bin'
+    payload.write_bytes(b'abcabcxyz')
+    uri = payload.as_uri().encode()
+
+    def at(offset):
+        header = struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+        return blobs(header + uri + struct.pack('<qq', offset, 3))
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), payload=at(0))
+    for offset in (3, 6):
+        commit, messages = stage(table, (0, {'payload': at(offset)}))
+        commit.commit(messages)
+    assert diff_ids(table, 1, 2) == []
+    assert diff_ids(table, 1, 3) == [1]
+
+
+def test_de_diff_omitted_write_cols_exclude_dedicated_blob(catalog, tmp_path):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'data-evolution.write-cols-optimization.enabled': 'true'})
+    append(table, id=ints(1), payload=blobs(b'a'))
+    commit, messages = stage(table, (0, {'id': ints(90)}))
+    commit.commit(messages)
+    # The normal file has no write_cols. It cannot have updated the dedicated BLOB.
+    blob, = tmp_path.rglob('*.blob')
+    blob.unlink()
+    assert diff_ids(table, 1, 2) == [90]
+
+
+def test_de_diff_tag_endpoints_survive_snapshot_expiration(catalog):
+    from pathlib import Path
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(5))
+    append(table, id=ints(7))
+    table.create_tag('start_a', 1)
+    table.create_tag('end_b', 2)
+    window = {'incremental-between': 'start_a,end_b'}
+    assert _configured_diff(table, **window) == [7]
+    with pytest.raises(NotImplementedError, match='DIFF'):
+        _configured_diff(table, **window, **{'incremental-between-tag-to-snapshot': 'true'})
+    append(table, id=ints(9))
+    snapshots = Path(table.location()) / 'snapshot'
+    for i in (1, 2):
+        (snapshots / f'snapshot-{i}').unlink()
+    (snapshots / 'EARLIEST').write_text('3')
+    assert _configured_diff(table, **window) == [7]
+
+
+def test_de_diff_rejects_distinct_tags_with_same_id(catalog):
+    from pathlib import Path
+
+    table = make_table(catalog, {'id': 'INT'})
+    append(table, id=ints(5))
+    table.create_tag('first', 1)
+    table.create_tag('second', 1)
+    window = {'incremental-between': 'first,second'}
+    assert _configured_diff(table, **window) == []
+    builder = table.new_read_builder({**window, 'incremental-between-scan-mode': 'diff'})
+    assert builder.new_scan().plan().snapshot_id() is None
+    path = Path(table.location()) / 'tag/tag-second'
+    tag = json.loads(path.read_text())
+    tag['logOffsets'] = {'0': 42}
+    path.write_text(json.dumps(tag))
+    assert _configured_diff(table, **window) == []
+    tag['commitUser'] = 'another-writer'
+    path.write_text(json.dumps(tag))
+    with pytest.raises(ValueError, match='different snapshots with the same ID'):
+        _configured_diff(table, **window)
+
+
+@pytest.mark.parametrize('ranges,expected', [([], []), ([(1, 1)], [2]), (None, [2])])
+def test_de_diff_prunes_unrequested_blob_changes(catalog, ranges, expected):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), v=ints(3), payload=blobs(descriptor(0, 4)))
+    append(table, id=ints(2), v=ints(4), payload=blobs(descriptor(4, 4)))
+    commit, messages = stage(table, (0, {'payload': blobs(descriptor(8, 4))}))
+    commit.commit(messages)
+    commit, messages = stage(table, (1, {'v': ints(8)}))
+    commit.commit(messages)
+    builder = table.new_read_builder().with_projection(['id'])
+    if ranges is None:
+        # End-group stats can exclude the inaccessible BLOB even without a row-ID selection.
+        builder.with_filter({'method': 'equal', 'field': 'id', 'literals': [2]})
+    else:
+        builder.with_row_ranges(ranges)
+    plan = builder.new_incremental_scan(2, 4, 'diff').plan()
+    assert [row['id'] for b in builder.new_read().read(plan.splits()) for row in b.to_pylist()] == expected
+
+
+@pytest.mark.parametrize('as_descriptor', ['true', 'false'])
+def test_de_diff_compares_video_frames_through_blob_views(catalog, tmp_path, as_descriptor):
+    from pypaimon_rust.data import VideoFrameDescriptor
+
+    def view(row_id):
+        return struct.pack('<BQi5siq', 1, 0x424C4F4256494557, 5, b'd.src', 1, row_id)
+
+    schema = {'id': 'INT', 'payload': 'BLOB'}
+    src = make_table(catalog, schema, {'video-frame-field': 'payload'}, name='src')
+    frames = []
+    for name, index, data in [('a', 0, b'abc'), ('a', 1, b'abc'), ('b', 1, b'abc'), ('c', 1, b'xyz')]:
+        video = tmp_path / f'{name}.mp4'
+        video.write_bytes(data)
+        frames.append(VideoFrameDescriptor(video.as_uri(), 0, 3, index).serialize())
+    append(src, id=ints(1, 2, 3, 4), payload=blobs(*frames))
+    table = make_table(catalog, schema, {'blob-view-field': 'payload'})
+    append(table, id=ints(1), payload=blobs(view(0)))
+    for i, expected in [(1, [1]), (2, []), (3, [1])]:
+        commit, messages = stage(table, (0, {'payload': blobs(view(i))}))
+        commit.commit(messages)
+        assert diff_ids(table.copy({'blob-as-descriptor': as_descriptor}), i, i + 1) == expected
+
+
+def test_de_diff_avoids_unprojected_insert_payloads(catalog):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload', 'deletion-vectors.enabled': 'true'})
+    append(table, id=ints(1), payload=blobs(descriptor(0, 5)))
+    append(table, id=ints(2, 3), payload=blobs(descriptor(5, 5), descriptor(10, 5)))
+    assert diff_ids(table, 1, 2) == [2, 3]
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([1]))
+    assert diff_ids(table, 1, 3) == [3]
+    # Only visibility changed. Comparing row IDs needs no payload reader.
+    assert diff_ids(table, 2, 3) == []
+
+
+@pytest.mark.parametrize('as_descriptor', ['true', 'false'])
+def test_de_diff_skips_unchanged_blob_on_partial_update(catalog, as_descriptor):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT', 'payload': 'BLOB'},
+                       {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1, 2), v=ints(10, 20),
+           payload=blobs(descriptor(0, 5), descriptor(5, 5)))
+    commit, messages = stage(table, (0, {'v': ints(11)}))
+    commit.commit(messages)
+    assert diff_ids(table.copy({'blob-as-descriptor': as_descriptor}), 1, 2) == [1]
+
+
+def test_de_diff_compares_blob_values_before_descriptor_projection(catalog):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'})
+    append(table, id=ints(1), payload=blobs(b'abc'))
+    commit, messages = stage(table, (0, {'payload': blobs(b'abc')}))
+    commit.commit(messages)
+    assert diff_ids(table.copy({'blob-as-descriptor': 'true'}), 1, 2) == []
+
+
 def rewrite_text_column(catalog, tmp_path, fmt, kind, dtype, neighbors, update):
     table = make_table(catalog, {'id': 'INT', 'v': kind},
                        {'file.format': fmt, 'file.compression': 'none'})
@@ -439,3 +768,108 @@ def test_rewrite_rejects_duplicate_updates_to_the_same_row(catalog):
     with pytest.raises(ValueError, match='duplicate UPDATE'):
         builder.new_commit().commit(first + second)
     assert table.latest_snapshot().id() == before
+
+
+@pytest.mark.parametrize('sidecars', ['both', 'before', 'after'])
+@pytest.mark.parametrize('contents', ['plain', 'descriptor', 'equal'])
+def test_de_diff_row_sidecar_blob_bytes(catalog, tmp_path, sidecars, contents):
+    from test_blob_uri_reader import _reference
+
+    source = tmp_path / 'source'
+    source.write_bytes(b'abcabc')
+    if contents == 'descriptor':
+        # Distinct raw payloads which would point to identical data if decoded again.
+        left, right = (_reference(source.as_uri(), offset, 3) for offset in (0, 3))
+    else:
+        left, right = b'abc', b'abc' if contents == 'equal' else b'def'
+    payload = tmp_path / 'payload'
+    payload.write_bytes(left + right)
+    first, second = (_reference(payload.as_uri(), offset, len(left)) for offset in (0, len(left)))
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {
+        'blob-descriptor-field': 'payload', 'data-evolution.row-sidecar.enabled': 'true',
+        'data-evolution.row-sidecar.max-selection-ratio': '1'})
+    plain = table.copy({'data-evolution.row-sidecar.enabled': 'false'})
+    append(plain if sidecars == 'after' else table, id=ints(1, 2), payload=blobs(first, first))
+    commit, messages = stage(plain if sidecars == 'before' else table, (0, {'payload': blobs(second)}))
+    commit.commit(messages)
+    assert len(list(tmp_path.rglob('*.row'))) == (2 if sidecars == 'both' else 1)
+    builder = table.new_read_builder().with_projection(['id']).with_row_ranges([(0, 0)])
+    plan = builder.new_incremental_scan(1, 2, 'diff').plan()
+    actual = [row['id'] for b in builder.new_read().read(plan.splits()) for row in b.to_pylist()]
+    assert actual == ([] if contents == 'equal' else [1])
+
+
+def test_de_diff_skips_unowned_bucket(catalog):
+    from test_blob_uri_reader import descriptor
+
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'blob-descriptor-field': 'payload'})
+    append(table, id=ints(1), payload=blobs(descriptor(0, 4)))
+    commit, messages = stage(table, (0, {'payload': blobs(descriptor(4, 4))}))
+    commit.commit(messages)
+    builder = table.new_read_builder().with_projection(['id'])
+    assert not builder.new_incremental_scan(1, 2, 'diff').with_shard(1, 2).plan().splits()
+
+
+@pytest.mark.parametrize('same', [True, False])
+def test_de_diff_unknown_length_opens_http_once(catalog, same):
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from test_blob_uri_reader import _reference
+
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(404 if self.path in calls else 200)
+            calls.append(self.path)
+            self.end_headers()
+            self.wfile.write(b'x' * (1024 * 1024 + 3))
+            self.wfile.write(b'a' if same or self.path == '/a' else b'b')
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            a, b = (_reference(f'http://127.0.0.1:{server.server_port}/{name}', 3) for name in 'ab')
+            table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'blob-descriptor-field': 'payload'})
+            append(table, id=ints(1), payload=blobs(a))
+            commit, messages = stage(table, (0, {'payload': blobs(b)}))
+            commit.commit(messages)
+            assert diff_ids(table, 1, 2) == ([] if same else [1])
+            assert sorted(calls) == ['/a', '/b']
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_de_diff_counts_only_live_rows_in_inserted_group(catalog, tmp_path):
+    from pypaimon_rust.datafusion import SQLContext
+
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'}, {'deletion-vectors.enabled': 'true'})
+    append(table, id=ints(1), v=ints(10))
+    append(table, id=ints(2, 3), v=ints(20, 30))
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([1]))
+    assert diff_ids(table, 1, 3) == [3]
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql("SET 'paimon.incremental-between' = '1,3'")
+    ctx.sql("SET 'paimon.incremental-between-scan-mode' = 'diff'")
+    # COUNT(*) alone can be folded to a constant from split statistics.
+    result = pa.Table.from_batches(ctx.sql('SELECT COUNT(*) AS n FROM paimon.d.t'))
+    assert result.column('n').to_pylist() == [1]
+
+
+def test_de_diff_new_deletion_vector_does_not_open_unchanged_blobs(catalog, tmp_path):
+    table = make_table(catalog, {'id': 'INT', 'payload': 'BLOB'}, {'deletion-vectors.enabled': 'true'})
+    append(table, id=ints(1, 2), payload=blobs(b'a', b'b'))
+    old, = tmp_path.rglob('*.blob')
+    append(table, id=ints(3), payload=blobs(b'c'))
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([0]))
+    commit, messages = stage(table, (2, {'payload': blobs(b'd')}))
+    commit.commit(messages)
+    old.unlink()
+    assert diff_ids(table, 2, 4) == [3]

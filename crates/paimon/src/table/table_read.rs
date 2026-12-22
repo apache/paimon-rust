@@ -234,6 +234,15 @@ impl<'a> TableRead<'a> {
         self
     }
 
+    /// Compare external descriptors before resolving their payloads. Dedicated
+    /// BLOB files (including nested values) still use the ordinary value reader.
+    pub(super) fn defer_external_blobs(mut self) -> Self {
+        if let TableReadKind::Paimon(read) = &mut self.kind {
+            read.defer_external_blobs = true;
+        }
+        self
+    }
+
     fn map_kind(mut self, map: impl FnOnce(TableReadKind<'a>) -> TableReadKind<'a>) -> Self {
         self.kind = map(self.kind);
         self
@@ -580,6 +589,7 @@ struct PaimonTableRead<'a> {
     shared_blob_limiter: Option<BlobReadLimiter>,
     limit: Option<usize>,
     update_read: bool,
+    defer_external_blobs: bool,
 }
 
 // The default is per worker. An explicit limit applies to the entire read,
@@ -680,6 +690,7 @@ impl<'a> PaimonTableRead<'a> {
             shared_blob_limiter: None,
             limit: None,
             update_read: false,
+            defer_external_blobs: false,
         }
     }
 
@@ -851,6 +862,7 @@ impl<'a> PaimonTableRead<'a> {
             .map(|limit| limit.min(MAX_TOTAL_BLOB_READS))
             .filter(|&limit| workers > limit)
             .map(|limit| BlobReadLimiter::for_workers(limit, blob_parallelism));
+        let defer_external_blobs = self.defer_external_blobs;
         Arc::new(move |splits, limit| {
             let read = PaimonTableRead {
                 table: &table,
@@ -866,6 +878,7 @@ impl<'a> PaimonTableRead<'a> {
                 shared_blob_limiter: shared_blob_limiter.clone(),
                 limit,
                 update_read,
+                defer_external_blobs,
             };
             if include_row_kind {
                 read.to_arrow_with_row_kind(splits)
@@ -1118,6 +1131,7 @@ impl<'a> PaimonTableRead<'a> {
         let shared_blob_limiter = self.shared_blob_limiter.clone();
         let limit = self.limit;
         let update_read = self.update_read;
+        let defer_external_blobs = self.defer_external_blobs;
         Ok(Box::pin(async_stream::try_stream! {
             let mut remaining = limit;
             for group in [materialized, streaming] {
@@ -1135,6 +1149,7 @@ impl<'a> PaimonTableRead<'a> {
                     shared_blob_limiter: shared_blob_limiter.clone(),
                     limit: remaining,
                     update_read,
+                    defer_external_blobs,
                 };
                 let mut stream = read.to_arrow_with_row_kind(&group)?;
                 while remaining != Some(0) {
@@ -2144,6 +2159,7 @@ impl<'a> PaimonTableRead<'a> {
             core_options.blob_view_resolve_enabled(),
             BlobViewCatalog::for_table(self.table),
         )?
+        .with_deferred_external_blobs(self.defer_external_blobs)
         .with_partition_fields(self.table.schema().partition_fields())
         .with_batch_size(Some(core_options.read_batch_size()?))
         .with_limit(self.limit)

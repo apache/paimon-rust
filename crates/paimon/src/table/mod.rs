@@ -1245,7 +1245,7 @@ impl Table {
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
-            BLOB_VIEW_FIELD_OPTION,
+            BLOB_VIEW_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
         // Canonical and fallback keys form one override group in Java
@@ -1255,6 +1255,7 @@ impl Table {
             &[BLOB_FIELD_OPTION][..],
             &[BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_DESCRIPTOR_FIELD_FALLBACK][..],
             &[BLOB_VIEW_FIELD_OPTION][..],
+            &[VIDEO_FRAME_FIELD_OPTION][..],
         ] {
             if keys
                 .iter()

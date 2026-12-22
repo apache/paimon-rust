@@ -743,6 +743,9 @@ impl<'a> CoreOptions<'a> {
             None => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("delta") => Ok(IncrementalScanMode::Delta),
+            Some(mode) if mode.eq_ignore_ascii_case("diff") && self.data_evolution_enabled() => {
+                Ok(IncrementalScanMode::Diff)
+            }
             Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
                 Ok(IncrementalScanMode::Changelog)
             }
