@@ -332,6 +332,10 @@ impl CompactPlanner {
 
     /// Capture a snapshot without writing data or publishing metadata.
     pub async fn plan(&self) -> Result<CompactPlan> {
+        self.plan_at(None).await
+    }
+
+    pub(super) async fn plan_at(&self, head: Option<super::ReadSnapshot>) -> Result<CompactPlan> {
         ensure_supported(&self.table)?;
         let mut reader = self.table.new_read_builder();
         if let Some(filter) = &self.partition_filter {
@@ -354,7 +358,8 @@ impl CompactPlanner {
         } else {
             reader.new_scan()
         }
-        .with_scan_all_files();
+        .with_scan_all_files()
+        .with_read_snapshot(head, true);
         let (source, snapshot) = scan.plan_full_snapshot().await?;
         let Some(snapshot) = snapshot else {
             return Ok(CompactPlan {
@@ -598,7 +603,7 @@ impl CompactExecutor {
         // validate_target proved the complete schema and branch are identical.
         // Preserve already resolved catalog schemas in the shared manager;
         // rebuilding it here would require REST-only schemas to exist on disk.
-        let table = self.table.copy_with_pinned_snapshot(Some(snapshot));
+        let table = &self.table;
         let options = table.schema().core_options();
         let partition = BinaryRow::from_serialized_bytes(&task.partition)?;
         let computer = PartitionComputer::new(
@@ -624,13 +629,13 @@ impl CompactExecutor {
             .build()?;
         let split =
             if options.deletion_vectors_enabled() && matches!(round, CompactRound::PrimaryKey(_)) {
-                primary_key::deletion_vectors::with_deletion_entries(&table, &split, indexes)?
+                primary_key::deletion_vectors::with_deletion_entries(table, &split, indexes)?
             } else {
                 split
             };
         if matches!(round, CompactRound::DataEvolution) {
             let files = data_evolution::execute(
-                &table,
+                table,
                 task,
                 &split,
                 partition_path,
@@ -680,7 +685,7 @@ impl CompactExecutor {
                     None
                 } else {
                     let (provider, collected) = primary_key::lookup_store::provider(
-                        &table,
+                        table,
                         &split,
                         history,
                         cache.clone(),
@@ -695,7 +700,7 @@ impl CompactExecutor {
                 None
             };
             let (files, changelog_files) = primary_key::execute(
-                &table,
+                table,
                 task,
                 &split,
                 self.resources.clone(),
@@ -720,7 +725,7 @@ impl CompactExecutor {
                 }
             }
             let index_entries = match primary_key::indexes::prepare(
-                &table,
+                table,
                 task,
                 &split,
                 indexes,

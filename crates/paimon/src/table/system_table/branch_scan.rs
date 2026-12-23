@@ -34,7 +34,10 @@ pub(in crate::table) fn skip_level_zero(table: &Table) -> bool {
         )
 }
 
-pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table, Table)>> {
+pub(in crate::table) async fn branch_pair(
+    table: &Table,
+    selection: Option<&crate::table::ReadSnapshot>,
+) -> Result<Option<[(Table, Option<crate::table::ReadSnapshot>); 2]>> {
     let options = table.schema().options();
     let (branch, other_first) = match (
         options
@@ -53,7 +56,8 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
             ))
         }
     };
-    let table = if table.travel_snapshot.is_none()
+    let table = if selection.is_none()
+        && table.travel_snapshot.is_none()
         && table.schema().core_options().has_time_travel_selector()
     {
         table.copy_with_time_travel_strict(HashMap::new()).await?
@@ -91,7 +95,12 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
     if !overrides.is_empty() {
         other = other.copy_with_options(overrides);
     }
-    if let Some(current) = table.travel_snapshot() {
+    let mut other_selection = None;
+    let current = match selection {
+        Some(head) => head.snapshot(),
+        None => table.travel_snapshot(),
+    };
+    if let Some(current) = current {
         let options = table.schema().options();
         let version = options.get("scan.version");
         let numeric_version = version.filter(|v| v.bytes().all(|b| b.is_ascii_digit()));
@@ -99,7 +108,10 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
             Some(v) => table.tag_manager().get_for_scan(v).await?.is_some(),
             None => false,
         };
-        if options.contains_key("scan.snapshot-id") || (numeric_version.is_some() && !numeric_tag) {
+        if selection.is_some()
+            || options.contains_key("scan.snapshot-id")
+            || (numeric_version.is_some() && !numeric_tag)
+        {
             // Only branch-local IDs use the selected commit as the cutoff.
             let cutoff = current.time_millis() as i64;
             let manager = other.snapshot_manager();
@@ -120,10 +132,10 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
                     snapshot = Some(first);
                 }
             }
-            other = match snapshot {
-                Some(snapshot) => other.copy_with_resolved_snapshot(&snapshot).await?,
-                None => other.copy_with_pinned_snapshot(None),
-            };
+            if let Some(head) = &snapshot {
+                other = other.with_snapshot_schema(head).await?;
+            }
+            other_selection = Some(crate::table::ReadSnapshot::new(snapshot.as_ref()));
         } else if let Some((key, value)) = crate::spec::TIME_TRAVEL_KEYS
             .iter()
             .find_map(|&key| options.get(key).map(|value| (key, value)))
@@ -135,15 +147,15 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
                 .copy_with_time_travel_strict(HashMap::from([(key.into(), value.clone())]))
                 .await?;
         }
-    } else if table.travel_snapshot.is_some() {
-        other = other.copy_with_pinned_snapshot(None);
+    } else if selection.is_some() {
+        other_selection = Some(crate::table::ReadSnapshot::new(None));
     }
 
     // Java validates row types by position, ignoring outer nullability.
-    if !matches!(
-        other.travel_snapshot,
-        Some(crate::table::ReadSnapshot::Empty)
-    ) {
+    if !other_selection
+        .as_ref()
+        .is_some_and(|head| head.snapshot().is_none())
+    {
         let left = table.schema().fields();
         let right = other.schema().fields();
         if left.len() != right.len()
@@ -163,9 +175,9 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
             ));
         }
     }
-    Ok(Some(if other_first {
-        (other, table)
-    } else {
-        (table, other)
-    }))
+    let mut branches = [(table, selection.cloned()), (other, other_selection)];
+    if other_first {
+        branches.swap(0, 1);
+    }
+    Ok(Some(branches))
 }

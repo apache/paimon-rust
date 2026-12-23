@@ -25,7 +25,7 @@ use super::global_index_types::{
 };
 use super::row_id_predicate::intersect_sorted_ranges;
 use super::vector_search_common::resolve_vector_search_options;
-use super::{find_field_id_by_name, merge_row_ranges, DataSplit, RowRange, Table};
+use super::{find_field_id_by_name, merge_row_ranges, DataSplit, RowRange};
 use crate::spec::{
     CoreOptions, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry, Predicate,
 };
@@ -57,7 +57,7 @@ pub enum SearchScanSplit {
 }
 
 pub(super) async fn global_search_splits(
-    table: &Table,
+    table: &super::SnapshotRead,
     entries: &[IndexManifestEntry],
     column: &str,
     filter: Option<&Predicate>,
@@ -173,9 +173,7 @@ pub(super) async fn global_search_splits(
     } else {
         vec![]
     };
-    let next_row_id = table
-        .travel_snapshot()
-        .and_then(|snapshot| snapshot.next_row_id());
+    let next_row_id = table.snapshot().and_then(|snapshot| snapshot.next_row_id());
     let mut raw_ranges = unindexed_ranges_for_global_index_entries(
         entries,
         &HashSet::from([field_id]),
@@ -397,7 +395,7 @@ pub(super) fn global_entries_from_splits(
 /// every search split. Data-source planning resolves those vectors without
 /// selecting a newer snapshot or extending the plan's search sources.
 pub(super) async fn deleted_row_ranges_for_search_sources(
-    table: &Table,
+    table: &super::SnapshotRead,
 ) -> crate::Result<Vec<RowRange>> {
     if !table.schema().core_options().deletion_vectors_enabled() {
         return Ok(vec![]);
@@ -444,7 +442,7 @@ pub(super) async fn deleted_row_ranges_for_search_sources(
 /// pinned data-file metadata. Partition predicates are constant per split;
 /// reading Arrow rows would add work and couple this to read projections.
 pub(super) async fn partition_row_ids_for_search_sources(
-    table: &Table,
+    table: &super::SnapshotRead,
     partition: &Predicate,
     source_ranges: Vec<RowRange>,
 ) -> crate::Result<roaring::RoaringTreemap> {

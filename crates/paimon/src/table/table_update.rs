@@ -21,6 +21,7 @@
 //! and creates a [`TableUpdateByRowId`](super::TableUpdateByRowId) only when
 //! matched rows need to be written.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use arrow_array::RecordBatch;
@@ -53,7 +54,7 @@ fn invalid(message: impl Into<String>) -> crate::Error {
 /// selected read view.
 #[derive(Clone)]
 pub struct TableUpdate {
-    table: Table,
+    target: super::SnapshotRead,
     commit_user: String,
     update_cols: Option<Vec<String>>,
     plan: Option<super::Plan>,
@@ -63,12 +64,37 @@ pub struct TableUpdate {
 impl TableUpdate {
     pub(crate) fn new(table: &Table, commit_user: String) -> Self {
         Self {
-            table: table.clone(),
+            target: super::SnapshotRead::new(table.clone()),
             commit_user,
             update_cols: None,
             plan: None,
             blob_uri_reader_factory: None,
         }
+    }
+
+    /// Match and update rows in the complete target snapshot. An explicit
+    /// empty snapshot permits inserts but can never match concurrently added rows.
+    /// Use a plan instead for workers assigned a subset of the file groups.
+    pub fn with_snapshot(
+        &mut self,
+        snapshot: impl Into<super::ReadSnapshot>,
+    ) -> crate::Result<&mut Self> {
+        self.ensure_unplanned()?;
+        self.target.selection = Some(snapshot.into());
+        Ok(self)
+    }
+
+    async fn row_id_plan(&self) -> crate::Result<Option<Cow<'_, super::Plan>>> {
+        if self.target.selection.is_none() {
+            return Ok(self.plan.as_ref().map(Cow::Borrowed));
+        }
+        let (plan, _) = self
+            .target
+            .new_read_builder()
+            .new_scan()
+            .plan_full_snapshot()
+            .await?;
+        Ok(Some(Cow::Owned(plan)))
     }
 
     /// Reuse a captured `plan_all` result for row-ID updates, deletes and shards.
@@ -87,6 +113,9 @@ impl TableUpdate {
     /// Predicate, key-based and MERGE operations reject this setting;
     /// use a separately configured updater for those operations.
     pub fn with_plan(&mut self, plan: super::Plan) -> crate::Result<&mut Self> {
+        if self.target.selection.is_some() {
+            return Err(invalid("with_plan already supplies the target snapshot"));
+        }
         super::RowIdPlan::from_plan(plan.clone())?;
         self.plan = Some(plan);
         Ok(self)
@@ -115,7 +144,7 @@ impl TableUpdate {
     /// Select columns to update when a key or row ID matches. Duplicate names
     /// are removed in first-occurrence order, as in PyPaimon.
     pub fn with_update_type(&mut self, update_cols: Vec<String>) -> crate::Result<&mut Self> {
-        let schema = self.table.schema();
+        let schema = self.target.schema();
         let fields = schema.fields();
         let mut seen = HashSet::new();
         let mut columns = Vec::new();
@@ -132,7 +161,7 @@ impl TableUpdate {
     }
 
     fn all_fields(&self) -> Vec<String> {
-        self.table
+        self.target
             .schema()
             .fields()
             .iter()
@@ -158,14 +187,14 @@ impl TableUpdate {
         read_type: Option<Vec<DataField>>,
     ) -> crate::Result<super::ShardTableUpdater> {
         let mut updater = super::ShardTableUpdater::new(
-            &self.table,
+            &self.target,
             read_type,
             self.update_cols
                 .clone()
                 .unwrap_or_else(|| self.all_fields()),
             shard,
             shard_count,
-            self.plan.as_ref(),
+            self.row_id_plan().await?.as_deref(),
         )
         .await?;
         updater.with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone());
@@ -208,9 +237,9 @@ impl TableUpdate {
 
     /// Create a row-ID updater sharing one snapshot across per-call columns.
     pub async fn new_update_by_row_id(&self) -> crate::Result<TableUpdateByRowId> {
-        let mut writer = match &self.plan {
-            Some(plan) => TableUpdateByRowId::with_plan(&self.table, plan).await?,
-            None => TableUpdateByRowId::new(&self.table).await?,
+        let mut writer = match self.row_id_plan().await?.as_deref() {
+            Some(plan) => TableUpdateByRowId::with_plan(&self.target, plan).await?,
+            None => TableUpdateByRowId::new(&self.target).await?,
         };
         writer.with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone());
         Ok(writer)
@@ -276,7 +305,7 @@ impl TableUpdate {
     ) -> crate::Result<Vec<CommitMessage>> {
         self.ensure_unplanned()?;
         super::table_update_predicate::update(
-            &self.table,
+            &self.target,
             predicate,
             assignments,
             read_columns,
@@ -305,7 +334,7 @@ impl TableUpdate {
     ) -> crate::Result<Vec<CommitMessage>> {
         self.ensure_unplanned()?;
         let mut writer = super::table_upsert::TableUpsert::new(
-            &self.table,
+            &self.target,
             self.commit_user.clone(),
             upsert_keys,
             self.update_cols
@@ -331,7 +360,7 @@ impl TableUpdate {
     ) -> crate::Result<Vec<CommitMessage>> {
         self.ensure_unplanned()?;
         super::table_merge_into::merge_into(
-            &self.table,
+            &self.target,
             &self.commit_user,
             source,
             on,
@@ -356,7 +385,7 @@ impl TableUpdate {
         predicate: Option<crate::spec::Predicate>,
     ) -> crate::Result<Vec<CommitMessage>> {
         self.ensure_unplanned()?;
-        super::table_update_delete::delete(&self.table, predicate).await
+        super::table_update_delete::delete(&self.target, predicate).await
     }
 
     /// Delete rows by row ID using deletion vectors.
@@ -370,9 +399,9 @@ impl TableUpdate {
         }
         // The high-level updater selects a read snapshot; the low-level
         // ordinary write builder continues rejecting historical handles.
-        let mut writer = super::DataEvolutionDeleteWriter::new(&self.table)?;
+        let mut writer = super::DataEvolutionDeleteWriter::new(&self.target)?;
         writer.add_row_ids(row_ids)?;
-        match &self.plan {
+        match self.row_id_plan().await?.as_deref() {
             Some(plan) => writer.prepare_commit_with_plan(plan).await,
             None => writer.prepare_commit().await,
         }

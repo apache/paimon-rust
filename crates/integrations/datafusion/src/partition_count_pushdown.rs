@@ -45,7 +45,6 @@
 //! [`StreamingTableExec`]. `EXPLAIN` does not read manifests; manifest I/O starts
 //! when execution polls the plan.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -295,38 +294,30 @@ impl TableProvider for PartitionRowCountProvider {
             })?
             .clone();
         let table = self.table.clone();
-        let table = crate::runtime::await_with_runtime(async move {
-            // Rules the manifests cannot apply: stay unpinned, so the scan
-            // carries the grant.
-            if CoreOptions::new(table.schema().options())
-                .ensure_read_authorized()
-                .is_err()
+        let head = self.fallback_provider.snapshot.clone();
+        let head = crate::runtime::await_with_runtime(async move {
+            if head.is_some()
+                || table
+                    .schema()
+                    .core_options()
+                    .ensure_read_authorized()
+                    .is_err()
             {
-                return Ok(Some(table));
+                return Ok(head);
             }
-            if table.travel_snapshot().is_some() {
-                return Ok(Some(table));
-            }
-            let selected = table.copy_with_time_travel_strict(HashMap::new()).await?;
-            let Some(snapshot) = selected.resolve_read_snapshot().await? else {
-                return Ok(None);
-            };
-            // Pin data, not the snapshot's schema: DDL may have changed field
-            // positions since the latest data commit or since logical planning.
-            Ok(Some(table.copy_with_pinned_snapshot(Some(&snapshot))))
+            // Preserve the Arrow schema from logical planning even after a DDL.
+            let snapshot = table.resolve_read_snapshot().await?;
+            Ok::<_, paimon::Error>(Some(paimon::table::ReadSnapshot::new(snapshot.as_ref())))
         })
         .await
         .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
-        let fallback_provider = match table.as_ref().and_then(Table::travel_snapshot) {
-            Some(snapshot) => self
-                .fallback_provider
-                .clone()
-                .with_pinned_snapshot(snapshot),
-            None => self.fallback_provider.clone(),
-        };
+        let mut fallback_provider = self.fallback_provider.clone();
+        if let Some(snapshot) = &head {
+            fallback_provider = fallback_provider.with_snapshot(snapshot.clone());
+        }
         let partition: Arc<dyn PartitionStream> = Arc::new(PartitionRowCountStream::new(
             self,
-            table,
+            head,
             provider_as_source(Arc::new(fallback_provider)),
             provider_as_source(Arc::new(self.fallback_provider.clone())),
             projection.cloned(),
@@ -345,8 +336,9 @@ impl TableProvider for PartitionRowCountProvider {
 
 #[derive(Clone)]
 struct PartitionRowCountStream {
-    /// The snapshot selected during physical planning, or `None` for an empty table.
-    table: Option<Table>,
+    /// Protected tables defer selection to their authorized data scan.
+    table: Table,
+    head: Option<paimon::table::ReadSnapshot>,
     partition_fields: Vec<DataField>,
     predicate: Option<Predicate>,
     unprojected_schema: SchemaRef,
@@ -362,7 +354,7 @@ struct PartitionRowCountStream {
 impl PartitionRowCountStream {
     fn new(
         provider: &PartitionRowCountProvider,
-        table: Option<Table>,
+        head: Option<paimon::table::ReadSnapshot>,
         source: Arc<dyn TableSource>,
         unpinned_source: Arc<dyn TableSource>,
         projection: Option<Vec<usize>>,
@@ -370,7 +362,8 @@ impl PartitionRowCountStream {
     ) -> DFResult<Self> {
         let output_schema = project_schema(&provider.schema, projection.as_ref())?;
         Ok(Self {
-            table,
+            table: provider.table.clone(),
+            head,
             partition_fields: provider.partition_fields.clone(),
             predicate: provider.predicate.clone(),
             unprojected_schema: Arc::clone(&provider.schema),
@@ -388,11 +381,15 @@ impl PartitionRowCountStream {
         &self,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        let counts = match self.table.clone() {
-            Some(table) => {
+        let counts = match self.head.clone() {
+            Some(head) => {
+                let table = self.table.clone();
                 let predicate = self.predicate.clone();
                 match crate::runtime::await_with_runtime(async move {
                     table
+                        .new_read_builder()
+                        .with_snapshot(head)
+                        .with_full_scan()
                         .exact_partition_row_counts_with_filter(predicate)
                         .await
                 })
@@ -410,7 +407,12 @@ impl PartitionRowCountStream {
                     Err(error) => return Err(to_datafusion_error(error)),
                 }
             }
-            None => Some(Vec::new()),
+            None => {
+                let plan =
+                    crate::runtime::await_with_runtime(self.scan_by_reading(&self.unpinned_source))
+                        .await?;
+                return self.fallback_stream(plan, context);
+            }
         };
 
         // Unknown DV cardinalities stop the metadata path before data manifests
@@ -420,7 +422,7 @@ impl PartitionRowCountStream {
                 "Partition count metadata cannot determine exact counts; falling back to a data scan \
                  (table={}, snapshot_id={:?})",
                 self.table_name,
-                self.table.as_ref().and_then(Table::travel_snapshot).map(|snapshot| snapshot.id()),
+                self.head.as_ref().and_then(|s|s.snapshot()).map(|snapshot| snapshot.id()),
             );
             let plan =
                 crate::runtime::await_with_runtime(self.scan_by_reading(&self.source)).await?;

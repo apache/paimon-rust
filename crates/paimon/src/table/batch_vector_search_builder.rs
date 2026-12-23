@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 pub struct BatchVectorSearchBuilder<'a> {
     table: &'a Table,
+    snapshot: Option<super::ReadSnapshot>,
     vector_column: Option<String>,
     query_vectors: Option<Vec<Vec<f32>>>,
     limit: Option<usize>,
@@ -44,6 +45,7 @@ impl<'a> BatchVectorSearchBuilder<'a> {
     pub(crate) fn new(table: &'a Table) -> Self {
         Self {
             table,
+            snapshot: None,
             vector_column: None,
             query_vectors: None,
             limit: None,
@@ -62,6 +64,11 @@ impl<'a> BatchVectorSearchBuilder<'a> {
 
     pub fn with_query_vectors(&mut self, vectors: Vec<Vec<f32>>) -> &mut Self {
         self.query_vectors = Some(vectors);
+        self
+    }
+
+    pub fn with_snapshot(&mut self, snapshot: Option<&crate::spec::Snapshot>) -> &mut Self {
+        self.snapshot = Some(super::ReadSnapshot::new(snapshot));
         self
     }
 
@@ -136,7 +143,10 @@ impl<'a> BatchVectorSearchBuilder<'a> {
             None,
             self.prepared_filter.as_ref(),
         )
-        .map(|scan| scan.with_options(&self.options, self.distance_range.is_some()))
+        .map(|scan| {
+            scan.with_selection(self.snapshot.clone())
+                .with_options(&self.options, self.distance_range.is_some())
+        })
     }
 
     /// Create an owned batch reader; result i belongs to input query i.

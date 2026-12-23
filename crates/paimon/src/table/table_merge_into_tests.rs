@@ -642,7 +642,7 @@ async fn core_merge_reads_table_source_at_the_selected_snapshot() {
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(Arc::new(historical)),
+            MergeSource::table(Arc::new(historical)),
             vec![("id".into(), "id".into())],
             vec![update(None)],
             vec![WhenNotMatched {
@@ -688,7 +688,7 @@ async fn core_merge_empty_table_source_keeps_no_match_assignments_lazy() {
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(Arc::new(source)),
+            MergeSource::table(Arc::new(source)),
             vec![("id".into(), "id".into())],
             vec![WhenMatched {
                 condition: None,
@@ -728,7 +728,7 @@ async fn core_merge_scans_the_source_window_against_the_target_snapshot() {
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(Arc::new(window)),
+            MergeSource::table(Arc::new(window)),
             vec![("id".into(), "id".into())],
             vec![update(None)],
             vec![],
@@ -763,7 +763,7 @@ async fn core_merge_full_startup_modes_select_source_snapshot() {
             .new_update()
             .unwrap()
             .merge_into(
-                MergeSource::Table(Arc::new(selected)),
+                MergeSource::table(Arc::new(selected)),
                 vec![("id".into(), "id".into())],
                 vec![update(None)],
                 vec![WhenNotMatched {
@@ -808,7 +808,7 @@ async fn core_merge_empty_table_source_obeys_reader_authorization() {
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(Arc::new(source)),
+            MergeSource::table(Arc::new(source)),
             vec![("id".into(), "id".into())],
             vec![update(None)],
             Vec::new(),
@@ -866,7 +866,7 @@ async fn core_merge_does_not_reread_a_source_advanced_by_a_condition() {
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(source.clone()),
+            MergeSource::table(source.clone()),
             vec![("id".into(), "id".into())],
             vec![update(Some(condition))],
             vec![WhenNotMatched {

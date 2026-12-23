@@ -207,11 +207,7 @@ impl PyHybridSearchRouteBuilder {
     }
 
     fn snapshot(&self) -> Option<PySnapshot> {
-        self.inner
-            .table()
-            .travel_snapshot()
-            .cloned()
-            .map(PySnapshot::new)
+        self.inner.snapshot().cloned().map(PySnapshot::new)
     }
 
     fn search_builder(&self, py: Python<'_>) -> Py<PyAny> {

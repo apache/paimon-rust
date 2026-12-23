@@ -1272,9 +1272,8 @@ impl TableCommit {
                         .check_inputs(self, entries, latest, publication_uncertain)
                         .await?
                     {
-                        let table = self.table.copy_with_pinned_snapshot(Some(latest));
                         let Some(replanned) =
-                            self.prepare_auto_compaction(&table, buckets, None).await?
+                            self.prepare_auto_compaction(latest, buckets, None).await?
                         else {
                             break CommitOutcome::Empty;
                         };

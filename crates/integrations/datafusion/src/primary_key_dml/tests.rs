@@ -317,15 +317,30 @@ async fn mutation_input_pins_live_self_references_and_preserves_selected_views()
             .register_table(
                 "target_history",
                 Arc::new(
-                    PaimonTableProvider::try_new(
-                        table.copy_with_pinned_snapshot(Some(&historical_snapshot)),
-                    )
-                    .unwrap(),
+                    PaimonTableProvider::try_new(table.clone())
+                        .unwrap()
+                        .with_snapshot(Some(&historical_snapshot)),
+                ),
+            )
+            .unwrap();
+        ctx.ctx()
+            .register_table(
+                "target_empty",
+                Arc::new(
+                    PaimonTableProvider::try_new(table.clone())
+                        .unwrap()
+                        .with_snapshot(None),
                 ),
             )
             .unwrap();
         for (name, view) in [
-            ("target_empty", table.copy_with_pinned_snapshot(None)),
+            (
+                "target_filtered",
+                table.copy_with_options(std::collections::HashMap::from([(
+                    "scan.file-creation-time-millis".into(),
+                    i64::MAX.to_string(),
+                )])),
+            ),
             (
                 "target_incremental",
                 table.copy_with_options(std::collections::HashMap::from([(
@@ -374,6 +389,11 @@ async fn mutation_input_pins_live_self_references_and_preserves_selected_views()
             (
                 "UPDATE",
                 "id, v + COALESCE((SELECT MIN(v) FROM target_empty), CAST(0 AS INT)) AS v",
+                0,
+            ),
+            (
+                "UPDATE",
+                "id, v + COALESCE((SELECT MIN(v) FROM target_filtered), CAST(0 AS INT)) AS v",
                 0,
             ),
             (
@@ -640,6 +660,11 @@ async fn replaced_target_cannot_supply_mutation_rows() {
         replacements.push(ctx.ctx().sql(sql).await.unwrap().into_view());
     }
     let snapshot = table.resolve_read_snapshot().await.unwrap().unwrap();
+    replacements.push(Arc::new(
+        PaimonTableProvider::try_new(table.clone())
+            .unwrap()
+            .with_snapshot(Some(&snapshot)),
+    ));
     for replacement in [
         Table::new(
             table.file_io().clone(),
@@ -648,7 +673,6 @@ async fn replaced_target_cannot_supply_mutation_rows() {
             table.schema().clone(),
             None,
         ),
-        table.copy_with_pinned_snapshot(Some(&snapshot)),
         table.copy_with_options(std::collections::HashMap::from([(
             "scan.snapshot-id".into(),
             snapshot.id().to_string(),

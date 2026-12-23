@@ -338,7 +338,16 @@ async fn full_text_leaves_and_tiered_merges_preserve_hits_filters_and_history() 
     let current = indexes(&table).await;
     assert_eq!(current.len(), 2);
     assert!(base.iter().all(|file| current.contains(file)));
-    let pinned = table.copy_with_pinned_snapshot(history.as_ref());
+    let pinned = table
+        .copy_with_time_travel_strict(
+            [(
+                "scan.snapshot-id".into(),
+                history.as_ref().unwrap().id().to_string(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
     assert_eq!(text_rows(&pinned).await, (0..11).collect());
     let predicate = PredicateBuilder::new(table.schema().fields())
         .equal("id", Datum::Int(11))

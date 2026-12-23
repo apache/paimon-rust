@@ -340,13 +340,16 @@ pub(super) async fn indexed_columns_unchanged(
     }
     // Inspect every active column file before key predicates or indexes can
     // prune away evidence of historical updates. This reads metadata only.
-    let unindexed = table
-        .copy_with_pinned_snapshot(Some(snapshot))
-        .copy_with_options(HashMap::from([(
-            "global-index.enabled".into(),
-            "false".into(),
-        )]));
-    let plan = unindexed.new_read_builder().new_scan().plan_all().await?;
+    let unindexed = table.copy_with_options(HashMap::from([(
+        "global-index.enabled".into(),
+        "false".into(),
+    )]));
+    let (plan, _) = unindexed
+        .new_read_builder()
+        .with_snapshot(Some(snapshot))
+        .new_scan()
+        .plan_full_snapshot()
+        .await?;
     let index_groups = indexes
         .iter()
         .map(|(entry, partition, _, _)| (partition.clone(), entry.bucket))

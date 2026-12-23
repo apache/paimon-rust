@@ -134,10 +134,9 @@ impl TableCommit {
         // A replacement needs another attempt to publish. Check before doing
         // data I/O, and again in the retry loop to include time spent here.
         self.check_retry_budget(retries, snapshot.id() + 1)?;
-        let table = self.table.copy_with_pinned_snapshot(latest);
-        let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
-        let mut updater = TableUpdateByRowId::with_index(&table, index)?;
-        let read_table = rewrite_read_table(&table);
+        let index = RowIdFileIndex::from_splits(self.table.clone(), &splits)?;
+        let mut updater = TableUpdateByRowId::with_index(&self.table, index)?;
+        let read_table = rewrite_read_table(&self.table);
         for (files, columns) in groups {
             let staged = files.into_iter().map(|i| &entries[i]);
             let batches = self

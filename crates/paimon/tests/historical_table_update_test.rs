@@ -39,23 +39,28 @@ fn batch(names: &[&str], values: &[Vec<i32>]) -> RecordBatch {
     .unwrap()
 }
 
-async fn evolved_table(path: &str) -> (Table, Table) {
-    let schema = |extra| {
-        let mut builder = Schema::builder()
-            .column("id", DataType::Int(IntType::new()))
-            .column("value", DataType::Int(IntType::new()))
-            .column("keep", DataType::Int(IntType::new()))
-            .option("data-evolution.enabled", "true")
-            .option("row-tracking.enabled", "true")
-            .option("deletion-vectors.enabled", "true");
-        if extra {
-            builder = builder.column("extra", DataType::Int(IntType::new()));
-        }
-        TableSchema::new(i64::from(extra), &builder.build().unwrap())
-    };
-    let (io, original) = memory_table(path, schema(false));
+fn mutation_schema(extra: bool) -> TableSchema {
+    let mut builder = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("keep", DataType::Int(IntType::new()))
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("deletion-vectors.enabled", "true");
+    if extra {
+        builder = builder.column("extra", DataType::Int(IntType::new()));
+    }
+    TableSchema::new(i64::from(extra), &builder.build().unwrap())
+}
+async fn empty_mutation_target(path: &str) -> Table {
+    let (io, original) = memory_table(path, mutation_schema(false));
     setup_dirs(&io, path).await;
     persist_table_schema(&io, path, original.schema()).await;
+    original
+}
+async fn evolved_table(path: &str) -> (Table, Table) {
+    let original = empty_mutation_target(path).await;
+    let io = original.file_io().clone();
     write_batch(
         &original,
         &batch(
@@ -64,7 +69,7 @@ async fn evolved_table(path: &str) -> (Table, Table) {
         ),
     )
     .await;
-    let latest_schema = schema(true);
+    let latest_schema = mutation_schema(true);
     persist_table_schema(&io, path, &latest_schema).await;
     let latest = original
         .copy_with_resolved_schema(latest_schema, "main")
@@ -446,11 +451,9 @@ async fn historical_upsert_and_merge_append_with_the_read_schema() {
 }
 
 #[tokio::test]
-async fn captured_empty_upsert_and_merge_only_append() {
+async fn empty_upsert_and_merge_only_append() {
     for operation in ["upsert", "merge"] {
-        let (latest, historical) =
-            evolved_table(&format!("memory:/captured_empty_append_{operation}")).await;
-        let empty = historical.copy_with_pinned_snapshot(None);
+        let empty = empty_mutation_target(&format!("memory:/empty_append_{operation}")).await;
         let messages = append_mutation(
             &empty,
             operation,
@@ -465,16 +468,8 @@ async fn captured_empty_upsert_and_merge_only_append() {
             .iter()
             .flat_map(|message| &message.new_files)
             .all(|file| file.schema_id == 0 && file.first_row_id.is_none()));
-        commit(&latest, messages).await;
-        assert_eq!(
-            rows(&latest).await,
-            vec![
-                vec![Some(1), Some(10), Some(100), None],
-                vec![Some(2), Some(20), Some(200), None],
-                vec![Some(3), Some(30), Some(300), Some(999)],
-                vec![Some(4), Some(40), Some(400), None],
-            ]
-        );
+        commit(&empty, messages).await;
+        assert_eq!(rows(&empty).await, vec![vec![Some(4), Some(40), Some(400)]]);
     }
 }
 
@@ -696,10 +691,10 @@ async fn historical_deletion_vectors_cannot_restore_a_concurrent_deletion() {
 }
 
 #[tokio::test]
-async fn captured_empty_update_views_do_not_observe_later_rows() {
-    let (latest, _) = evolved_table("memory:/captured_empty_update").await;
-    let empty = latest.copy_with_pinned_snapshot(None);
-    let update = empty.new_write_builder().new_update().unwrap();
+async fn empty_update_targets_do_not_evaluate_callbacks() {
+    let (latest, _) = evolved_table("memory:/empty_update").await;
+    let mut update = latest.new_write_builder().new_update().unwrap();
+    update.with_snapshot(None).unwrap();
     let messages = update
         .update_by_predicate(
             None,
@@ -771,7 +766,6 @@ async fn row_id_merge_reads_the_independently_selected_source_view() {
                 .copy_with_time_travel(HashMap::from([("scan.snapshot-id".into(), "3".into())]))
                 .await
                 .unwrap(),
-            "empty" => latest.copy_with_pinned_snapshot(None),
             _ => latest.clone(),
         };
         let assignment = if source_view == "empty" {
@@ -786,7 +780,12 @@ async fn row_id_merge_reads_the_independently_selected_source_view() {
             .new_update()
             .unwrap()
             .merge_into(
-                MergeSource::Table(Arc::new(source)),
+                MergeSource::Table {
+                    table: Arc::new(source),
+                    snapshot: (source_view == "empty")
+                        .then(|| paimon::table::ReadSnapshot::new(None)),
+                    full_scan: false,
+                },
                 vec![("_ROW_ID".into(), "_ROW_ID".into())],
                 vec![WhenMatched {
                     condition: None,

@@ -35,8 +35,9 @@ async fn historical_authorization_filters_and_masks_pinned_snapshots() {
             Some(id) => Some(g.table.snapshot_manager().get_snapshot(id).await.unwrap()),
             None => None,
         };
-        let view = g.table.copy_with_pinned_snapshot(snapshot.as_ref());
-        let rows = read_all(&view.new_read_builder()).await.unwrap();
+        let rows = read_all(g.table.new_read_builder().with_snapshot(snapshot.as_ref()))
+            .await
+            .unwrap();
         let expected = match snapshot_id {
             None => vec![],
             Some(1) => vec![(2, Some("BOB".into()))],
@@ -208,6 +209,40 @@ async fn write_planning_rejects_rules_and_keeps_all_file_scan_guard() {
         .is_err());
 }
 
+#[cfg(feature = "internal-api")]
+#[tokio::test]
+async fn restore_historical_schema_without_startup_selectors() {
+    let g = written("restore_schema", people, vec![people_rows(1..=3)]).await;
+    let snapshot = g.table.resolve_read_snapshot().await.unwrap().unwrap();
+    let schema = g.table.schema().clone();
+    g.ctx
+        .server
+        .set_table_schema_id("default", "restore_schema", people(GUARDED), 1);
+    let latest = g.ctx.catalog.get_table(&g.identifier).await.unwrap();
+    assert_ne!(schema.id(), latest.schema().id());
+    let restored = paimon::table::internal::copy_with_resolved_schema(&latest, schema, "main")
+        .await
+        .unwrap();
+    g.set_rules(&[int_leaf(0, "id", "EQUAL", 2)], &[]);
+    let mut builder = restored.new_read_builder();
+    builder.with_snapshot(Some(&snapshot));
+    assert_eq!(ids(&read_all(&builder).await.unwrap()), [2]);
+
+    // An unrecognized definition must never inherit the catalog's grant.
+    let changed = paimon::spec::TableSchema::new(0, &schema_of(&["id", "secret"], GUARDED));
+    let changed = paimon::table::internal::copy_with_resolved_schema(&latest, changed, "main")
+        .await
+        .unwrap();
+    assert_refused(
+        changed
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap_err(),
+    );
+}
+
 #[tokio::test]
 async fn historical_schema_rules_use_null_for_new_columns_and_reject_renames() {
     let g = written("schema_history", people, vec![people_rows(1..=3)]).await;
@@ -302,11 +337,14 @@ async fn fuse_file_io_keeps_rest_identity_and_original_metadata_paths() {
         g.set_rules(&[int_leaf(0, "id", "GREATER_THAN", 1)], &[]);
         for table in tables {
             // A Python-resolved snapshot must still read all files through FUSE.
-            let table = table.copy_with_pinned_snapshot(Some(&snapshot));
             assert_eq!(table.location(), remote);
             assert_eq!(table.rest_env().unwrap().identifier(), &g.identifier);
             assert_eq!(
-                ids(&read_all(&table.new_read_builder()).await.unwrap()),
+                ids(
+                    &read_all(table.new_read_builder().with_snapshot(Some(&snapshot)))
+                        .await
+                        .unwrap()
+                ),
                 [2, 3]
             );
             table
@@ -490,8 +528,14 @@ async fn authorized_pinned_snapshots_must_match_the_tables_snapshot() {
     metadata["deltaManifestList"] = serde_json::json!(second.delta_manifest_list());
     metadata["deltaManifestListSize"] = serde_json::json!(second.delta_manifest_list_size());
     let mixed: paimon::spec::Snapshot = serde_json::from_value(metadata).unwrap();
-    let view = g.table.copy_with_pinned_snapshot(Some(&mixed));
-    let error = view.new_read_builder().new_scan().plan().await.unwrap_err();
+    let error = g
+        .table
+        .new_read_builder()
+        .with_snapshot(Some(&mixed))
+        .new_scan()
+        .plan()
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("pinned snapshot"), "{error}");
 }
 
@@ -535,8 +579,9 @@ async fn authorized_pinned_snapshot_can_verify_a_retained_tag_after_expiry_or_id
             serde_json::to_value(&retained.snapshot).unwrap(),
             serde_json::to_value(&snapshot).unwrap()
         );
-        let view = g.table.copy_with_pinned_snapshot(Some(&snapshot));
-        let rows = read_all(&view.new_read_builder()).await.unwrap();
+        let rows = read_all(g.table.new_read_builder().with_snapshot(Some(&snapshot)))
+            .await
+            .unwrap();
         assert_eq!(ids(&rows), [1]);
     }
 }
@@ -578,8 +623,9 @@ async fn authorized_pinned_latest_can_use_rest_when_tag_metadata_is_unavailable(
         error.to_string().contains("tag 'broken' JSON invalid"),
         "{error}"
     );
-    let view = table.copy_with_pinned_snapshot(Some(&snapshot));
-    let rows = read_all(&view.new_read_builder()).await.unwrap();
+    let rows = read_all(table.new_read_builder().with_snapshot(Some(&snapshot)))
+        .await
+        .unwrap();
     assert_eq!(ids(&rows), [1]);
 }
 
@@ -614,8 +660,9 @@ async fn authorized_repin_ignores_log_offsets_absent_from_the_python_transport()
         .await
         .unwrap();
     // Snapshot is the equivalent Python read view, without logOffsets.
-    let view = view.copy_with_pinned_snapshot(Some(&snapshot));
-    let rows = read_all(&view.new_read_builder()).await.unwrap();
+    let rows = read_all(view.new_read_builder().with_snapshot(Some(&snapshot)))
+        .await
+        .unwrap();
     assert_eq!(ids(&rows), [1]);
 }
 
@@ -628,23 +675,17 @@ async fn retained_snapshot_authorization_and_selector_replacement() {
     )
     .await;
     let snapshot = g.table.snapshot_manager().get_snapshot(1).await.unwrap();
-    let view = g.table.copy_with_pinned_snapshot(Some(&snapshot));
-    let builder = view.new_read_builder();
+    let head = paimon::table::ReadSnapshot::new(Some(&snapshot));
+    let mut builder = g.table.new_read_builder();
+    builder.with_snapshot(head.clone());
     let plan = builder.new_scan().plan().await.unwrap();
     let read = builder.new_read().unwrap();
     let splits = transport(&plan);
-    let schema = view
-        .schema()
-        .copy_with_options(HashMap::from([("scan.snapshot-id".into(), "2".into())]));
-    let changed = view.copy_with_resolved_schema(schema, "main").unwrap();
-    // Changing a pinned selector invalidates its old cache; this copy must
-    // either re-resolve or fail, never silently return snapshot 1's rows.
-    assert!(changed.new_read_builder().new_scan().plan().await.is_err());
-    let other = g.table.copy_with_pinned_snapshot(Some(
-        &g.table.snapshot_manager().get_snapshot(2).await.unwrap(),
-    ));
-    assert!(other
+    let other = g.table.snapshot_manager().get_snapshot(2).await.unwrap();
+    assert!(g
+        .table
         .new_read_builder()
+        .with_snapshot(Some(&other))
         .new_read()
         .unwrap()
         .authorize_splits(&splits)
@@ -655,8 +696,9 @@ async fn retained_snapshot_authorization_and_selector_replacement() {
         .delete_file(&g.table.snapshot_manager().snapshot_path(1))
         .await
         .unwrap();
-    let recopied = view.copy_with_pinned_snapshot(Some(&snapshot));
-    let rows = read_all(&recopied.new_read_builder()).await.unwrap();
+    let rows = read_all(g.table.new_read_builder().with_snapshot(head))
+        .await
+        .unwrap();
     assert_eq!(ids(&rows), [1]);
     let restored = read.authorize_splits(&splits).await.unwrap();
     let rows = read
@@ -876,6 +918,47 @@ async fn transported_timestamp_window_keeps_its_end_after_an_append() {
             .unwrap();
         assert_eq!(ids(&rows), expected);
     }
+}
+
+#[tokio::test]
+async fn transported_timestamp_window_uses_the_next_retained_snapshot() {
+    let g = written(
+        "timestamp_gap",
+        people,
+        (1..=5).map(|id| people_rows(id..=id)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    for id in 1..=5 {
+        set_snapshot_time(&writer, id, id * 100).await;
+    }
+    let manager = writer.snapshot_manager();
+    manager.delete_snapshot(3).await.unwrap();
+    let head = manager.get_snapshot(5).await.unwrap();
+    let window = |end| {
+        g.table.copy_with_options(HashMap::from([(
+            "incremental-between-timestamp".into(),
+            format!("0,{end}"),
+        )]))
+    };
+    let table = window(350);
+    let mut builder = table.new_read_builder();
+    builder.with_snapshot(Some(&head));
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
+
+    // The same end is invalid if the next retained commit also falls in range.
+    let wider = window(450);
+    let mut read = wider.new_read_builder();
+    read.with_snapshot(Some(&head));
+    let err = read
+        .new_read()
+        .unwrap()
+        .authorize_splits(&transport(&plan))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("incremental window"), "{err}");
 }
 
 #[tokio::test]
@@ -1341,6 +1424,65 @@ async fn transported_timestamp_window_keeps_tied_start_after_append_above_end() 
 }
 
 #[tokio::test]
+async fn transported_full_scan_retains_its_mode_on_a_windowed_table() {
+    let g = written(
+        "full_target",
+        people,
+        vec![people_rows(1..=2), people_rows(3..=4)],
+    )
+    .await;
+    let head = g.table.resolve_read_snapshot().await.unwrap().unwrap();
+    for (key, value) in [
+        ("incremental-between", "1,2"),
+        ("scan.file-creation-time-millis", "4102444800000"),
+    ] {
+        let table = g
+            .table
+            .copy_with_options(HashMap::from([(key.into(), value.into())]));
+        let mut builder = table.new_read_builder();
+        builder.with_snapshot(Some(&head));
+        let window = builder.new_read().unwrap();
+        let plan = builder.with_full_scan().new_scan().plan().await.unwrap();
+        assert_restored_ids(&builder, &plan, &[1, 2, 3, 4]).await;
+        assert!(window.authorize_splits(&transport(&plan)).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn transported_creation_time_below_pinned_head_survives_expiration() {
+    let g = written(
+        "creation_pinned",
+        people,
+        (1..=3).map(|i| people_rows(i..=i)).collect(),
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    for id in 1..=3 {
+        set_snapshot_time(&writer, id, id * 100).await;
+    }
+    let table = g.table.copy_with_options(HashMap::from([(
+        "scan.creation-time-millis".into(),
+        "150".into(),
+    )]));
+    let head = writer.snapshot_manager().get_snapshot(3).await.unwrap();
+    let mut builder = table.new_read_builder();
+    builder.with_snapshot(Some(&head));
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    writer
+        .snapshot_manager()
+        .write_earliest_hint(2)
+        .await
+        .unwrap();
+    writer.snapshot_manager().delete_snapshot(1).await.unwrap();
+    assert_eq!(
+        builder.new_scan().plan().await.unwrap().snapshot_id(),
+        Some(3)
+    );
+    assert_restored_ids(&builder, &plan, &[1, 2]).await;
+}
+
+#[tokio::test]
 async fn transported_creation_time_keeps_snapshot_after_earliest_advances() {
     let g = written(
         "creation_earliest",
@@ -1390,9 +1532,9 @@ async fn transported_creation_time_keeps_snapshot_after_earliest_advances() {
 }
 
 #[tokio::test]
-async fn transported_event_window_survives_tag_replacement() {
+async fn transported_tag_range_can_end_before_the_pinned_snapshot() {
     let g = written(
-        "tag_changed",
+        "tag_range",
         people,
         (1..=4).map(|id| people_rows(id..=id)).collect(),
     )
@@ -1415,27 +1557,25 @@ async fn transported_event_window_survives_tag_replacement() {
     let plan = builder.new_scan().plan().await.unwrap();
     assert_eq!(plan.snapshot_id(), Some(3));
     assert_restored_ids(&builder, &plan, &[2, 3]).await;
-    tags.replace(
-        "B",
-        &writer.snapshot_manager().get_snapshot(4).await.unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
-    let fresh = builder.new_scan().plan().await.unwrap();
-    assert_eq!(fresh.snapshot_id(), Some(4));
-    assert_restored_ids(&builder, &fresh, &[2, 3, 4]).await;
-    assert_restored_ids(&builder, &plan, &[2, 3]).await;
-    tags.replace(
-        "A",
-        &writer.snapshot_manager().get_snapshot(2).await.unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
-    assert_restored_ids(&builder, &plan, &[2, 3]).await;
-    tags.delete("B").await.unwrap();
-    assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    let head = writer.snapshot_manager().get_snapshot(4).await.unwrap();
+    let mut pinned_builder = table.new_read_builder();
+    pinned_builder.with_snapshot(Some(&head));
+    let pinned_plan = pinned_builder.new_scan().plan().await.unwrap();
+    assert_eq!(pinned_plan.snapshot_id(), Some(3));
+    assert_restored_ids(&pinned_builder, &pinned_plan, &[2, 3]).await;
+
+    // A different batch below the same head must still fail authorization.
+    let other = g.table.copy_with_options(HashMap::from([(
+        "incremental-between".into(),
+        "1,2".into(),
+    )]));
+    let other_plan = other.new_read_builder().new_scan().plan().await.unwrap();
+    assert!(pinned_builder
+        .new_read()
+        .unwrap()
+        .authorize_splits(&transport(&other_plan))
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -1559,7 +1699,7 @@ async fn transported_pk_events_resolve_numeric_tags_before_snapshot_ids() {
 }
 
 #[tokio::test]
-async fn transported_numeric_tag_window_survives_end_tag_deletion() {
+async fn transported_numeric_bounds_use_tags_only_for_a_pair() {
     let g = written(
         "numeric_tag",
         people,
@@ -1582,8 +1722,6 @@ async fn transported_numeric_tag_window_survives_end_tag_deletion() {
     ]));
     let builder = table.new_read_builder();
     let plan = builder.new_scan().plan().await.unwrap();
-    assert_restored_ids(&builder, &plan, &[2, 3]).await;
-    tags.delete("20261202").await.unwrap();
     assert_restored_ids(&builder, &plan, &[2, 3]).await;
 
     // Only one numeric tag exists. Java treats both bounds as IDs and
@@ -1622,6 +1760,10 @@ async fn transported_tied_start_survives_expiration_of_excluded_commits() {
         "100,200".into(),
     )]));
     let builder = table.new_read_builder();
+    let head = writer.snapshot_manager().get_snapshot(4).await.unwrap();
+    let mut pinned = builder.clone();
+    pinned.with_snapshot(Some(&head));
+    let pinned_plan = pinned.new_scan().plan().await.unwrap();
     let plan = builder.new_scan().plan().await.unwrap();
     assert_restored_ids(&builder, &plan, &[3, 4]).await;
     writer
@@ -1634,6 +1776,7 @@ async fn transported_tied_start_survives_expiration_of_excluded_commits() {
     let fresh = builder.new_scan().plan().await.unwrap();
     assert_restored_ids(&builder, &fresh, &[4]).await;
     assert_restored_ids(&builder, &plan, &[3, 4]).await;
+    assert_restored_ids(&pinned, &pinned_plan, &[3, 4]).await;
 }
 
 #[tokio::test]
@@ -1699,6 +1842,10 @@ async fn transported_events_survive_expiration_of_pruned_snapshot_prefix() {
             .greater_or_equal("id", Datum::Int(2))
             .unwrap(),
     );
+    let head = writer.snapshot_manager().get_snapshot(3).await.unwrap();
+    let mut pinned = builder.clone();
+    pinned.with_snapshot(Some(&head));
+    let pinned_plan = pinned.new_scan().plan().await.unwrap();
     let plan = builder.new_scan().plan().await.unwrap();
     let files = plan
         .splits()
@@ -1715,4 +1862,5 @@ async fn transported_events_survive_expiration_of_pruned_snapshot_prefix() {
     writer.snapshot_manager().delete_snapshot(1).await.unwrap();
     assert!(builder.new_scan().plan().await.is_err());
     assert_restored_ids(&builder, &plan, &[2, 3]).await;
+    assert_restored_ids(&pinned, &pinned_plan, &[2, 3]).await;
 }

@@ -148,15 +148,14 @@ pub(crate) async fn plan_input(
         .await?;
     let is_live_target = |provider: &PaimonTableProvider| {
         let source = provider.table();
+        let options = source.schema().core_options();
         source.identifier() == table.identifier()
             && source.location() == table.location()
             && source.branch() == table.branch()
+            && provider.snapshot.is_none()
             && !source.is_time_traveled()
-            && !source.schema().core_options().has_time_travel_selector()
-            && !source
-                .schema()
-                .options()
-                .contains_key("incremental-between-timestamp")
+            && !options.has_time_travel_selector()
+            && options.incremental_or_creation_time_option().is_none()
     };
     // Validate the direct FROM source: a view can synthesize keys or hide scans.
     let source = match matched.logical_plan() {
@@ -183,6 +182,8 @@ pub(crate) async fn plan_input(
         return Err(target_changed());
     }
     validate_read_options(provider.table(), table, operation)?;
+    // Merge L0 versions before applying mutations, even on compacted-only reads.
+    let head = paimon::table::ReadSnapshot::new(snapshot.as_ref());
     // Pin live self-references; preserve explicit historical and incremental reads.
     let plan = matched
         .into_unoptimized_plan()
@@ -199,7 +200,8 @@ pub(crate) async fn plan_input(
                     scan.source = provider_as_source(Arc::new(
                         provider
                             .clone()
-                            .with_primary_key_mutation_snapshot(snapshot.as_ref()),
+                            .with_merge_on_read()
+                            .with_snapshot(head.clone()),
                     ));
                     return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
                 }

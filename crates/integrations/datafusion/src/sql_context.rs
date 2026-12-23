@@ -11431,7 +11431,6 @@ mod tests {
         for view in [
             table.copy_with_options(selector.clone()),
             table.copy_with_time_travel_strict(selector).await.unwrap(),
-            table.copy_with_pinned_snapshot(None),
         ] {
             *source.existing_table.lock().unwrap() = Some(view);
             let error = ctx

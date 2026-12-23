@@ -17,6 +17,7 @@
 
 //! Opaque, snapshot-scoped search work for local or remote schedulers.
 
+#[cfg(any(feature = "internal-api", test))]
 use super::Table;
 #[cfg(any(feature = "internal-api", test))]
 use crate::spec::CoreOptions;
@@ -59,7 +60,11 @@ pub struct SearchTask {
 }
 
 impl SearchTask {
-    pub(super) fn new(table: &Table, kind: &str, payload: Value) -> crate::Result<Self> {
+    pub(super) fn new(
+        table: &super::SnapshotRead,
+        kind: &str,
+        payload: Value,
+    ) -> crate::Result<Self> {
         Ok(Self {
             version: VERSION,
             id: uuid::Uuid::new_v4().to_string(),
@@ -67,7 +72,7 @@ impl SearchTask {
             branch: table.branch().into(),
             schema: table.schema().clone(),
             // None is an explicitly captured empty table, never "latest".
-            snapshot: table.travel_snapshot().cloned(),
+            snapshot: table.snapshot().cloned(),
             kind: kind.into(),
             payload,
         })
@@ -236,9 +241,10 @@ impl SearchTask {
                 "Search task belongs to a different table or branch",
             ));
         }
-        let pinned = table
-            .copy_with_resolved_schema(self.schema.clone(), &self.branch)?
-            .copy_with_pinned_snapshot(self.snapshot.as_ref());
+        let pinned = super::SnapshotRead::new(
+            table.copy_with_resolved_schema(self.schema.clone(), &self.branch)?,
+        )
+        .with_snapshot(self.snapshot.as_ref());
         let payload = match self.kind.as_str() {
             "pk-vector-bucket" => {
                 super::pk_vector_read::execute_bucket(&pinned, &self.payload).await?
@@ -367,7 +373,7 @@ mod tests {
         let tasks = (0..20)
             .map(|entry| {
                 SearchTask::new(
-                    &table,
+                    &crate::table::SnapshotRead::new(table.clone()),
                     "vector-index",
                     serde_json::json!({"queries": matrix, "entry": entry}),
                 )
@@ -423,7 +429,14 @@ mod tests {
     async fn scheduled_results_reorder_by_identity_and_reject_duplicates() {
         let table = vector_test_table();
         let tasks = (0..2)
-            .map(|value| SearchTask::new(&table, "test", Value::from(value)).unwrap())
+            .map(|value| {
+                SearchTask::new(
+                    &crate::table::SnapshotRead::new(table.clone()),
+                    "test",
+                    Value::from(value),
+                )
+                .unwrap()
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             execute_tasks(&ReplyExecutor { invalid: false }, tasks.clone())
@@ -441,7 +454,12 @@ mod tests {
     #[tokio::test]
     async fn scheduled_worker_preserves_runtime_authorization_restrictions() {
         let table = vector_test_table();
-        let task = SearchTask::new(&table, "vector-index", Value::Null).unwrap();
+        let task = SearchTask::new(
+            &crate::table::SnapshotRead::new(table.clone()),
+            "vector-index",
+            Value::Null,
+        )
+        .unwrap();
         let schema = table.schema().copy_with_options(HashMap::from([(
             "query-auth.enabled".into(),
             "true".into(),

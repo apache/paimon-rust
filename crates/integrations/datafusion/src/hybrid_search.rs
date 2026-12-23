@@ -295,10 +295,11 @@ impl HybridSearchTableProvider {
         })?;
         // Raw row-range scans can include non-matching rows from selected files,
         // so the outer limit must remain above the row-ID filter.
-        let scan = table
-            .new_read_builder()
-            .new_scan()
-            .with_row_ranges(row_ranges);
+        let mut builder = table.new_read_builder();
+        if let Some(head) = result.read_snapshot() {
+            builder.with_snapshot(head.clone()).with_full_scan();
+        }
+        let scan = builder.new_scan().with_row_ranges(row_ranges);
         let plan = await_with_runtime(scan.plan())
             .await
             .map_err(to_datafusion_error)?;

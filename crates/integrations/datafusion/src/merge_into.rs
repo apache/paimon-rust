@@ -364,20 +364,20 @@ impl PaimonMergeSink {
         )?;
         let mut cow_writer = None;
         let mut read_snapshot = None;
-        let (target_df, read_table) = if self.de {
+        let target_df = if self.de {
             let snapshot = self
                 .table
                 .resolve_read_snapshot()
                 .await
                 .map_err(to_datafusion_error)?;
-            read_snapshot = snapshot.as_ref().map(|s| s.id());
-            let read_table = self.table.copy_with_pinned_snapshot(snapshot.as_ref());
+            let head = paimon::table::ReadSnapshot::new(snapshot.as_ref());
+            read_snapshot = Some(head.clone());
             // Keep the target as a scan with a projection, so updating a small
             // column does not read unrelated BLOB payloads or other wide fields.
-            let target = ctx
-                .read_table(Arc::new(PaimonTableProvider::try_new(read_table.clone())?))?
-                .select(self.target_projection())?;
-            (target, read_table)
+            ctx.read_table(Arc::new(
+                PaimonTableProvider::try_new(self.table.clone())?.with_snapshot(head),
+            ))?
+            .select(self.target_projection())?
         } else {
             let partitions = self.source_partitions(source)?;
             let writer =
@@ -389,14 +389,13 @@ impl PaimonMergeSink {
             let mut fields = target_schema.fields().to_vec();
             fields.push(Arc::new(Field::new(FILE, ArrowDataType::Int32, false)));
             fields.push(Arc::new(Field::new(OFFSET, ArrowDataType::UInt32, false)));
-            let target = memory_relation(
+            memory_relation(
                 &ctx,
                 &target,
                 Arc::new(Schema::new(fields)),
                 0,
                 self.target_len,
-            )?;
-            (target, self.table.clone())
+            )?
         };
         let mut target_projection = target_df
             .schema()
@@ -607,8 +606,9 @@ impl PaimonMergeSink {
                     let mut writer = wb
                         .new_data_evolution_writer(self.update_columns.clone())
                         .map_err(to_datafusion_error)?;
-                    if let Some(snapshot) = read_snapshot {
-                        writer.pin_read_snapshot(snapshot);
+                    if let Some(snapshot) = read_snapshot.as_ref().and_then(|head| head.snapshot())
+                    {
+                        writer.pin_read_snapshot(snapshot.id());
                     }
                     for (_, values) in updates {
                         writer
@@ -618,8 +618,11 @@ impl PaimonMergeSink {
                     messages.extend(writer.prepare_commit().await.map_err(to_datafusion_error)?);
                 }
                 if !deletes.is_empty() {
-                    let mut writer =
-                        DataEvolutionDeleteWriter::new(&read_table).map_err(to_datafusion_error)?;
+                    let mut writer = DataEvolutionDeleteWriter::new(&self.table)
+                        .map_err(to_datafusion_error)?
+                        .with_read_snapshot(
+                            read_snapshot.expect("DE target scan has a read snapshot"),
+                        );
                     for batch in deletes {
                         let row_id = batch
                             .column_by_name(&column_name(self.target_len - 1, self.target_len))

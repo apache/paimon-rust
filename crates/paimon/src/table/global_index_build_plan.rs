@@ -173,15 +173,17 @@ impl GlobalIndexBuildShard {
                 source: None,
             });
         }
-        let table = table
-            .copy_with_resolved_schema(self.context.schema.clone(), &self.context.branch)?
-            .copy_with_pinned_snapshot(Some(snapshot));
+        let table =
+            table.copy_with_resolved_schema(self.context.schema.clone(), &self.context.branch)?;
         let read = match local_read {
             Some(read) => read.clone(),
             None => {
                 // A transported task contains metadata, never the planner's grant.
                 let read = IndexBuildRead::authorize(&table).await?;
                 if authorized {
+                    super::ReadSnapshot::new(Some(snapshot))
+                        .verify(&table)
+                        .await?;
                     self.validate_source(&table, snapshot).await?;
                 }
                 read

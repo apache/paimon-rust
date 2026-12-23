@@ -168,7 +168,7 @@ impl MergeViews {
     fn new(table: &Table, source: &MergeSource) -> Option<Self> {
         let target = MergeViewSide::new(table)?;
         let source = match source {
-            MergeSource::Table(source) => MergeViewSide::new(source),
+            MergeSource::Table { table, .. } => MergeViewSide::new(table),
             MergeSource::SelfTable => MergeViewSide::new(table),
             MergeSource::Batches(_) => None,
         };
@@ -397,8 +397,22 @@ fn with_insert_row_ids(batch: RecordBatch) -> crate::Result<RecordBatch> {
 pub enum MergeSource {
     Batches(Vec<RecordBatch>),
     /// Read a Paimon table at an independently selected snapshot or timestamp window.
-    Table(Arc<Table>),
+    Table {
+        table: Arc<Table>,
+        snapshot: Option<super::ReadSnapshot>,
+        full_scan: bool,
+    },
     SelfTable,
+}
+
+impl MergeSource {
+    pub fn table(table: Arc<Table>) -> Self {
+        Self::Table {
+            table,
+            snapshot: None,
+            full_scan: false,
+        }
+    }
 }
 
 fn invalid(message: impl Into<String>) -> crate::Error {
@@ -570,7 +584,7 @@ async fn assigned(
 }
 
 pub(super) async fn merge_into(
-    table: &Table,
+    table: &super::SnapshotRead,
     commit_user: &str,
     source: MergeSource,
     on: Vec<(String, String)>,
@@ -640,13 +654,10 @@ pub(super) async fn merge_into(
         }
     }
     let _ = DataEvolutionWriter::new(table, update_columns.clone())?;
-    let snapshot = super::time_travel::resolve_snapshot(table).await?;
-    let scan_table = table
-        .copy_with_options(HashMap::from([
-            ("scalar-index.search-mode".into(), "FULL".into()),
-            ("blob-view.resolve.enabled".into(), "false".into()),
-        ]))
-        .copy_with_pinned_snapshot(snapshot.as_ref());
+    let scan_table = table.with_options(HashMap::from([
+        ("scalar-index.search-mode".into(), "FULL".into()),
+        ("blob-view.resolve.enabled".into(), "false".into()),
+    ]));
     let self_merge = matches!(source, MergeSource::SelfTable);
     let views = MergeViews::new(table, &source);
     if self_merge {
@@ -668,14 +679,18 @@ pub(super) async fn merge_into(
     }
     let projection = projection.into_iter().collect::<Vec<_>>();
     let mut builder = scan_table.new_read_builder();
-    builder.with_projection(&projection.iter().map(String::as_str).collect::<Vec<_>>())?;
     // The target may be empty, but its whole-table authorization must still
     // precede source callbacks and insert-only MERGE actions.
-    let plan = builder.new_scan().plan_all().await?;
-    let index = RowIdFileIndex::from_splits(scan_table.clone(), plan.splits())?;
+    let (plan, _) = builder.new_scan().plan_full_snapshot().await?;
+    builder.with_projection(&projection.iter().map(String::as_str).collect::<Vec<_>>())?;
+    let index = RowIdFileIndex::from_splits((*scan_table.table).clone(), plan.splits())?;
     let source = match source {
         MergeSource::Batches(batches) => Some(MergeInput::new(batches)?),
-        MergeSource::Table(source) => {
+        MergeSource::Table {
+            table: source,
+            snapshot,
+            full_scan,
+        } => {
             let mut columns = on
                 .iter()
                 .map(|(_, source)| source.clone())
@@ -719,7 +734,7 @@ pub(super) async fn merge_into(
             } else {
                 source
             };
-            Some(MergeInput::read(&source, &columns).await?)
+            Some(MergeInput::read(&source, snapshot, full_scan, &columns).await?)
         }
         MergeSource::SelfTable => None,
     };
@@ -952,7 +967,7 @@ pub(super) async fn merge_into(
     if !deletes.is_empty() {
         let mut writer = super::DataEvolutionDeleteWriter::new(&scan_table)?;
         writer.add_row_ids(deletes)?;
-        messages.extend(writer.prepare_commit().await?);
+        messages.extend(writer.prepare_commit_with_plan(&plan).await?);
     }
     if !inserts.is_empty() {
         let mut writer = table

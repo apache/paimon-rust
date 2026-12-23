@@ -629,10 +629,13 @@ async fn test_pinned_empty_view_is_used_by_count_pushdown_and_row_scan() {
         .get_table(&Identifier::new("test_db", "t"))
         .await
         .unwrap();
-    let pinned = table.copy_with_pinned_snapshot(None);
     ctx.register_temp_table(
         "paimon.test_db.pinned",
-        Arc::new(paimon_datafusion::PaimonTableProvider::try_new(pinned).unwrap()),
+        Arc::new(
+            paimon_datafusion::PaimonTableProvider::try_new(table)
+                .unwrap()
+                .with_snapshot(None),
+        ),
     )
     .unwrap();
     assert_eq!(

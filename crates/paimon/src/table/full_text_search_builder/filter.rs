@@ -102,10 +102,14 @@ pub(super) async fn matching_rows(
     })?;
     // The caller has already selected which ranges Java permits reading. A
     // candidate refinement must not lose rows to scalar FAST pruning again.
-    let table = table.copy_with_options(HashMap::from([(
+    let options = table.copy_with_options(HashMap::from([(
         "scalar-index.search-mode".into(),
         "full".into(),
     )]));
+    let table = crate::table::SnapshotRead {
+        table: options.into(),
+        selection: table.selection.clone(),
+    };
     let filter = match evaluation.partition_filter {
         Some(partition) => Predicate::and(vec![partition.clone(), filter.clone()]),
         None => filter.clone(),

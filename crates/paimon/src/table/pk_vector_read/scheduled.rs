@@ -64,7 +64,7 @@ struct Matches {
 
 #[cfg(any(feature = "internal-api", test))]
 pub(in crate::table) async fn execute_bucket(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     payload: &serde_json::Value,
 ) -> crate::Result<serde_json::Value> {
     let (source, task): (SearchScanSplit, BucketSearch<'_>) =
@@ -73,7 +73,7 @@ pub(in crate::table) async fn execute_bucket(
         table,
         &task.column,
         task.filter.as_ref(),
-        table.travel_snapshot().cloned(),
+        table.snapshot().cloned(),
         &[source],
     )?;
     let queries: Vec<_> = task.queries.iter().map(Vec::as_slice).collect();
@@ -140,7 +140,8 @@ impl PkVectorRead {
                 by_bucket.insert(key(data_split), source);
             }
         }
-        let table = self.table.copy_with_pinned_snapshot(plan.snapshot.as_ref());
+        let table = crate::table::SnapshotRead::new(self.table.clone())
+            .with_snapshot(plan.snapshot.as_ref());
         let search = BucketSearch {
             column: self.vector_column.clone(),
             queries: Cow::Borrowed(&self.queries),

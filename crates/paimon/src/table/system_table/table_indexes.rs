@@ -24,7 +24,6 @@ use crate::spec::{
     BinaryRow, DataField, Datum, DeletionVectorMeta, IndexManifest, IndexManifestEntry, Predicate,
     PredicateOperator,
 };
-use crate::table::Table;
 use arrow_array::builder::{
     ArrayBuilder, Int32Builder, Int64Builder, ListBuilder, StringBuilder, StructBuilder,
 };
@@ -75,7 +74,7 @@ fn dv_meta_fields() -> Fields {
 }
 
 pub(super) async fn read(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     projection: Option<&[usize]>,
     predicate: Option<&Predicate>,
 ) -> Result<RecordBatch> {
@@ -214,7 +213,7 @@ pub(super) async fn read(
 }
 
 async fn collect_index_entries(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     need_dv_ranges: bool,
     predicate: Option<&Predicate>,
 ) -> crate::Result<Vec<IndexManifestEntry>> {
@@ -604,6 +603,7 @@ mod tests {
         BinaryRowBuilder, DataType as PaimonDataType, FileKind, GlobalIndexMeta, IndexFileMeta,
         IntType, Schema as PaimonSchema, Snapshot, TableSchema, VarCharType,
     };
+    use crate::table::Table;
     use arrow_array::{Array, ListArray};
     use indexmap::IndexMap;
 

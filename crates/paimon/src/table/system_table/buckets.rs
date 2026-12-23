@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::spec::{BinaryRow, DataField};
-use crate::table::{DataSplit, Table};
+use crate::table::DataSplit;
 use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef, TimeUnit};
 
@@ -50,7 +50,7 @@ pub(super) fn buckets_schema() -> SchemaRef {
 }
 
 pub(super) async fn read(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     _projection: Option<&[usize]>,
     _predicate: Option<&crate::spec::Predicate>,
 ) -> Result<RecordBatch> {
@@ -74,7 +74,7 @@ struct BucketRow {
     agg: BucketAgg,
 }
 
-async fn collect_bucket_rows(table: &Table) -> crate::Result<Vec<BucketRow>> {
+async fn collect_bucket_rows(table: &crate::table::SnapshotRead) -> crate::Result<Vec<BucketRow>> {
     let (plan, _) = table
         .new_read_builder()
         .new_scan()

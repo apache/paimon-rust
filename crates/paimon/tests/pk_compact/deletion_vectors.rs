@@ -284,7 +284,15 @@ async fn dv_incremental_compact_keeps_history_unique_for_all_changelog_modes() {
             );
             assert!(all_files(&table).await.contains(&anchor));
             assert_eq!(
-                rows(&table.copy_with_pinned_snapshot(Some(&before))).await,
+                rows(
+                    &table
+                        .copy_with_time_travel_strict(
+                            [("scan.snapshot-id".into(), before.id().to_string())].into()
+                        )
+                        .await
+                        .unwrap()
+                )
+                .await,
                 original
             );
             assert_eq!(
@@ -413,7 +421,15 @@ async fn dv_filters_selected_rows_and_keeps_other_ranges_in_a_shared_container()
         .iter()
         .any(|file| file.file_name == selected));
     assert_eq!(
-        rows(&table.copy_with_pinned_snapshot(Some(&before))).await,
+        rows(
+            &table
+                .copy_with_time_travel_strict(
+                    [("scan.snapshot-id".into(), before.id().to_string())].into()
+                )
+                .await
+                .unwrap()
+        )
+        .await,
         old_rows
     );
 }
@@ -585,7 +601,15 @@ async fn dv_repeated_updates_keep_one_bucket_container_and_old_snapshot_masks() 
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            rows(&table.copy_with_pinned_snapshot(Some(&previous))).await,
+            rows(
+                &table
+                    .copy_with_time_travel_strict(
+                        [("scan.snapshot-id".into(), previous.id().to_string())].into()
+                    )
+                    .await
+                    .unwrap()
+            )
+            .await,
             previous_rows
         );
     }

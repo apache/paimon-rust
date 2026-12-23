@@ -58,13 +58,12 @@ async fn table(schema: TableSchema) -> Table {
 }
 
 async fn batches(table: &Table, snapshot: Option<i64>) -> Vec<RecordBatch> {
-    let table = match snapshot {
-        Some(id) => table.copy_with_pinned_snapshot(Some(
+    let mut builder = table.new_read_builder();
+    if let Some(id) = snapshot {
+        builder.with_snapshot(Some(
             &table.snapshot_manager().get_snapshot(id).await.unwrap(),
-        )),
-        None => table.clone(),
-    };
-    let builder = table.new_read_builder();
+        ));
+    }
     let plan = builder.new_scan().plan().await.unwrap();
     builder
         .new_read()
@@ -259,9 +258,10 @@ async fn compact_allows_concurrent_append_but_rejects_stale_inputs() {
         Some(4)
     );
     // A rejected commit retains its prepared output; it never deletes a possible published file.
-    let old = table.copy_with_pinned_snapshot(Some(
-        &table.snapshot_manager().get_snapshot(2).await.unwrap(),
-    ));
+    let old = table
+        .copy_with_time_travel_strict([("scan.snapshot-id".into(), "2".into())].into())
+        .await
+        .unwrap();
     let split = old.new_read_builder().new_scan().plan().await.unwrap();
     let bucket = split.splits()[0].bucket_path();
     assert!(table

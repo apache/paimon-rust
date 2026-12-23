@@ -2260,15 +2260,17 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b'), (1, 'a'), (NULL, NULL)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
     with pytest.raises(ValueError, match="complete"):
-        table.new_indexed_lookup(key)
+        table.new_read_builder().new_indexed_lookup(key)
     table.new_global_index_build_builder().with_index_type(kind).with_index_column(key).execute()
-    lookup = table.new_indexed_lookup(key)
+    lookup = table.new_read_builder().new_indexed_lookup(key)
     pinned = lookup.snapshot().id()
     assert not lookup.plan([]).splits()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
     ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
     with pytest.raises(ValueError, match="incomplete"):
-        table.new_indexed_lookup(key)
+        table.new_read_builder().new_indexed_lookup(key)
+    restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
+    assert restored.plan([needle]).snapshot_id() == pinned
     plan = lookup.plan([needle, needle])
     assert plan.snapshot_id() == pinned
     batches = table.new_read_builder().new_read().read(plan.splits())
@@ -2288,7 +2290,7 @@ def test_indexed_lookup_checks_previous_writer_updates(tmp_path):
     messages = builder.new_update().update_by_arrow_with_row_id(pa.table({"_ROW_ID": [0], "name": ["c"]}))
     builder.new_commit().commit(messages)
     with pytest.raises(ValueError, match="stale"):
-        table.new_indexed_lookup("name")
+        table.new_read_builder().new_indexed_lookup("name")
 
 
 def test_indexed_lookup_preserves_split_partitions(tmp_path):
@@ -2300,7 +2302,7 @@ def test_indexed_lookup_preserves_split_partitions(tmp_path):
     ctx.sql("INSERT INTO paimon.rdb.t (id, p) VALUES (1, 'a'), (2, 'b')")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
     table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
-    plan = table.new_indexed_lookup("id").plan([2])
+    plan = table.new_read_builder().new_indexed_lookup("id").plan([2])
     assert [split.partition() for split in plan.splits()] == [{"p": "b"}]
 
 
@@ -2319,9 +2321,9 @@ def test_indexed_lookup_checks_index_key_encoding(tmp_path, kind):
     # Renaming preserves the field ID and encoding. Widening changes the encoding.
     catalog.alter_table("rdb.t", json.dumps([
         dict(action="renameColumn", fieldNames=["id"], newName="key_id")]))
-    lookup = catalog.get_table("rdb.t").new_indexed_lookup("key_id")
+    lookup = catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
     catalog.alter_table("rdb.t", json.dumps([
         dict(action="updateColumnType", fieldNames=["key_id"], newDataType="BIGINT")]))
     with pytest.raises(ValueError, match="complete"):
-        catalog.get_table("rdb.t").new_indexed_lookup("key_id")
+        catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
     assert lookup.plan([1]).splits()

@@ -84,10 +84,17 @@ async fn partition_statistics_follow_captured_snapshots_and_declared_buckets() {
     let empty = read.read().await.unwrap();
     assert_eq!(empty.num_rows(), 0);
     assert_eq!(empty.schema(), read.schema());
-    let fixed_empty = table.copy_with_pinned_snapshot(None);
+    let mut fixed_empty = table.new_system_read("partitions").unwrap();
+    fixed_empty.with_snapshot(None);
+    assert!(table.partition_stats().await.unwrap().is_empty());
+    assert!(paimon::catalog::list_partitions_from_file_system(&table)
+        .await
+        .unwrap()
+        .is_empty());
     append(&table, vec![1, 2, 3], vec![Some("z"), None, Some("z")]).await;
     let first = table.resolve_read_snapshot().await.unwrap().unwrap();
-    let historical = table.copy_with_pinned_snapshot(Some(&first));
+    let mut historical = table.new_system_read("partitions").unwrap();
+    historical.with_snapshot(Some(&first));
     append(&table, vec![4], vec![Some("a")]).await;
     let batch = read.read().await.unwrap();
     assert_eq!(
@@ -103,34 +110,9 @@ async fn partition_statistics_follow_captured_snapshots_and_declared_buckets() {
         .unwrap();
     assert!(buckets.iter().all(|value| value == Some(8)));
     assert_eq!(longs(&batch, "deleted_record_count"), [Some(0); 3]);
-    assert_eq!(
-        historical
-            .new_system_read("partitions")
-            .unwrap()
-            .read()
-            .await
-            .unwrap()
-            .num_rows(),
-        2
-    );
-    assert_eq!(historical.partition_stats().await.unwrap().len(), 2);
-    assert!(fixed_empty.partition_stats().await.unwrap().is_empty());
-    assert!(
-        paimon::catalog::list_partitions_from_file_system(&fixed_empty)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        fixed_empty
-            .new_system_read("partitions")
-            .unwrap()
-            .read()
-            .await
-            .unwrap()
-            .num_rows(),
-        0
-    );
+    assert_eq!(historical.read().await.unwrap().num_rows(), 2);
+    assert_eq!(table.partition_stats().await.unwrap().len(), 3);
+    assert_eq!(fixed_empty.read().await.unwrap().num_rows(), 0);
     for partition in paimon::catalog::list_partitions_from_file_system(&table)
         .await
         .unwrap()

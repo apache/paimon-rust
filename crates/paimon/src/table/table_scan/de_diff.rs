@@ -71,7 +71,7 @@ impl TableScan<'_> {
 
         // Compare both states under the end schema. Apply output projection,
         // row predicates and limits only to the final scan.
-        let mut table = scan.table.copy_with_resolved_snapshot(after).await?;
+        let mut table = scan.table.with_snapshot_schema(after).await?;
         if table.schema().core_options().blob_as_descriptor() {
             // Rewriting identical bytes can change the descriptor's physical location.
             table = table.copy_with_options(HashMap::from([(

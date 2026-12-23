@@ -72,7 +72,7 @@ pub async fn list_partitions_from_file_system(table: &Table) -> Result<Vec<Parti
             })
             .collect()
     } else {
-        list_partition_entries(table).await?
+        list_partition_entries(&crate::table::SnapshotRead::new(table.clone())).await?
     };
     entries
         .into_iter()
@@ -238,7 +238,9 @@ impl SlimPartitionAggregator for PartitionListingAggregator {
     }
 }
 
-pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSystemPartitionEntry>> {
+pub(crate) async fn list_partition_entries(
+    table: &crate::table::SnapshotRead,
+) -> Result<Vec<FileSystemPartitionEntry>> {
     let options = table.schema().core_options();
     options.ensure_read_authorized()?;
     if options.incremental_or_creation_time_option().is_some() || options.scan_bucket()?.is_some() {

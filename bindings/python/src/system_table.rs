@@ -32,6 +32,16 @@ pub struct PySystemRead {
 
 #[pymethods]
 impl PySystemRead {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        slf.inner
+            .with_snapshot(snapshot.as_deref().map(|s| &s.inner));
+        slf
+    }
+
     fn read_type(&self) -> Vec<PyDataField> {
         self.inner
             .read_type()

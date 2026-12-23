@@ -710,8 +710,8 @@ def test_prepared_merge_conditions_chunks_and_lazy_literals(tmp_path, stream):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('historical', [False, True])
-def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historical):
+@pytest.mark.parametrize('mode', ['latest', 'historical', 'full'])
+def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, mode):
     import json
     from pathlib import Path
 
@@ -727,7 +727,7 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
         context.sql('INSERT INTO paimon.table_merge.source (source_id, amount, flag) VALUES ' + values)
     catalog = PaimonCatalog({'warehouse': str(tmp_path)})
     target, source = catalog.get_table('table_merge.target'), catalog.get_table('table_merge.source')
-    if historical:
+    if mode == 'historical':
         schema = json.loads((Path(source.location()) / 'schema' / 'schema-0').read_text())
         schema['options']['scan.snapshot-id'] = '2'
         source = source.copy_with_resolved_schema(json.dumps(schema))
@@ -737,8 +737,12 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
                if stream else target.new_batch_write_builder())
     kwargs = dict(commit_identifier=42) if stream else {}
     condition = '"s.flag" = 1'
+    source_read = source
+    if mode == 'full':
+        window = source.copy({'incremental-between': '2,3'})
+        source_read = window.new_read_builder().with_snapshot(source.latest_snapshot()).with_full_scan()
     messages = builder.new_update().merge_into(
-        source, on=[('id', 'source_id')], when_matched=[
+        source_read, on=[('id', 'source_id')], when_matched=[
             WhenMatched.update({'value': MergeAssignment.source_column('amount')}, condition)],
         when_not_matched=[WhenNotMatched({
             'id': MergeAssignment.source_column('source_id'),
@@ -750,7 +754,8 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
     commit.commit(42, messages) if stream else commit.commit(messages)
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, value FROM paimon.table_merge.target ORDER BY id')).to_pylist()
-    assert actual == [dict(id=1, value=11), dict(id=2, value=20 if historical else 22), dict(id=3, value=33)]
+    expected = 20 if mode == 'historical' else 22
+    assert actual == [dict(id=1, value=11), dict(id=2, value=expected), dict(id=3, value=33)]
 
 
 @pytest.mark.parametrize('stream', [False, True])

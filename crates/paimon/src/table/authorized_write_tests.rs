@@ -313,7 +313,7 @@ async fn rest_postpone_resolve_bucket_plan_requires_write_identity_without_selec
     fixture
         .append("fixed", &[(1, "a", 10), (2, "b", 20)], true)
         .await;
-    let table = fixture.table.copy_with_pinned_snapshot(None);
+    let table = fixture.table.clone();
     // The REST response already carries the selected snapshot. The filesystem
     // copy is not required to inspect its manifests through a writer builder.
     table

@@ -140,9 +140,10 @@ async fn append_compacts_by_default_and_explicit_false_but_true_only_writes() {
         assert_eq!(rows(&table).await, vec![(1, 10), (1, 10), (2, 20)]);
         if enabled {
             assert_eq!(snapshot.delta_record_count(), Some(0));
-            let before = table.copy_with_pinned_snapshot(Some(
-                &table.snapshot_manager().get_snapshot(2).await.unwrap(),
-            ));
+            let before = table
+                .copy_with_time_travel_strict([("scan.snapshot-id".into(), "2".into())].into())
+                .await
+                .unwrap();
             assert_eq!(rows(&before).await, rows(&table).await);
         }
         table
@@ -290,7 +291,16 @@ async fn overwrite_compacts_replacement_files_without_resurrecting_old_data() {
 async fn historical_read_selectors_do_not_hide_newly_committed_files() {
     let table = table(false, &[]).await;
     write_batch(&table, &make_batch(vec![0], vec![0])).await;
-    let historical = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+    let historical = table
+        .copy_with_time_travel_strict(
+            [(
+                "scan.snapshot-id".into(),
+                latest(&table).await.id().to_string(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
     let evolved = TableSchema::new(
         1,
         &Schema::builder()

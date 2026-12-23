@@ -70,7 +70,7 @@ async fn snapshot_plan(
     mode: SnapshotScanMode,
 ) -> paimon::Result<Plan> {
     scan.validate_snapshot_read()?;
-    let manager = scan.snapshot_table().snapshot_manager();
+    let manager = scan.paimon_table().snapshot_manager();
     let snapshot = match snapshot_id {
         Some(id) => Some(manager.get_snapshot(id).await?),
         None => manager.get_latest_snapshot().await?,

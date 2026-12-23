@@ -760,7 +760,12 @@ async fn full_and_detail_vector_fallback_share_declared_metrics_with_indexes() {
             .await
             .unwrap();
         let data = table.snapshot_manager().get_snapshot(1).await.unwrap();
-        let raw = table.copy_with_pinned_snapshot(Some(&data));
+        let raw = table
+            .copy_with_time_travel_strict(
+                [("scan.snapshot-id".into(), data.id().to_string())].into(),
+            )
+            .await
+            .unwrap();
         for mode in ["full", "detail"] {
             let before = vector_scores(&raw, mode).await;
             let after = vector_scores(&table, mode).await;
@@ -832,7 +837,12 @@ async fn full_and_detail_full_text_fallback_share_per_column_options_in_mixed_co
             .get_snapshot(snapshot_id)
             .await
             .unwrap();
-        let view = table.copy_with_pinned_snapshot(Some(&snapshot));
+        let view = table
+            .copy_with_time_travel_strict(
+                [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+            )
+            .await
+            .unwrap();
         let count = if snapshot_id <= 2 { 2 } else { 4 };
         for mode in ["full", "detail"] {
             let view = view.copy_with_options(HashMap::from([(
@@ -962,16 +972,29 @@ async fn vector_algorithm_and_metric_changes_atomically_replace_incompatible_pay
                 assert!((scores.scores[0] - 1.).abs() < 1e-5);
             }
             assert_eq!(
-                vector_scores(&table.copy_with_pinned_snapshot(Some(&snapshot)), mode)
-                    .await
-                    .row_ids
-                    .len(),
+                vector_scores(
+                    &table
+                        .copy_with_time_travel_strict(
+                            [("scan.snapshot-id".into(), snapshot.id().to_string())].into()
+                        )
+                        .await
+                        .unwrap(),
+                    mode
+                )
+                .await
+                .row_ids
+                .len(),
                 2
             );
         }
         // The data snapshot retains the previous definition until the one replacement commit.
         let pending = changed.snapshot_manager().get_snapshot(3).await.unwrap();
-        let pending = changed.copy_with_pinned_snapshot(Some(&pending));
+        let pending = changed
+            .copy_with_time_travel_strict(
+                [("scan.snapshot-id".into(), pending.id().to_string())].into(),
+            )
+            .await
+            .unwrap();
         let pending_snapshot = pending.travel_snapshot().unwrap();
         let entries = IndexManifest::read(
             changed.file_io(),
@@ -1033,7 +1056,12 @@ async fn raw_native_build_maps_share_field_json_and_full_text_collections() {
         .await
         .unwrap();
     let snapshot = latest(&table).await;
-    let raw = table.copy_with_pinned_snapshot(Some(&snapshot));
+    let raw = table
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     let ids = |table: Table, field: &'static str| async move {
         table
             .new_full_text_search_builder()
@@ -1050,13 +1078,12 @@ async fn raw_native_build_maps_share_field_json_and_full_text_collections() {
     assert_eq!(ids(raw.clone(), "text").await, vec![0]);
     assert_eq!(ids(raw.clone(), "folded_text").await, Vec::<u64>::new());
     for (kind, field) in [("btree", "id"), ("full-text", "text")] {
-        let empty = table.copy_with_pinned_snapshot(None);
-        assert!(empty
+        assert!(table
             .new_global_index_build_builder()
             .with_index_column(field)
             .with_index_type(kind)
             .with_options(table.schema().options().clone())
-            .build()
+            .build_with_view(Default::default())
             .await
             .unwrap()
             .is_empty());

@@ -168,7 +168,7 @@ impl BatchVectorRead {
     ) -> crate::Result<Vec<GlobalIndexResult>> {
         self.read_impl(plan, Some(executor)).await
     }
-    fn table_for_plan(&self, plan: &VectorScanPlan) -> crate::Result<Table> {
+    fn table_for_plan(&self, plan: &VectorScanPlan) -> crate::Result<super::SnapshotRead> {
         CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
         if let Some(snapshot) = &self.context.prepared_snapshot {
             if snapshot.as_ref() != plan.snapshot() {
@@ -180,7 +180,7 @@ impl BatchVectorRead {
                 });
             }
         }
-        Ok(self.table.copy_with_pinned_snapshot(plan.snapshot()))
+        Ok(super::SnapshotRead::new(self.table.clone()).with_snapshot(plan.snapshot()))
     }
 
     fn primary_key_plan(

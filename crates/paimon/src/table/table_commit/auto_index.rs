@@ -83,7 +83,7 @@ impl TableCommit {
                         .into(),
                     source: None,
                 })?;
-            let table = self.post_commit_table(Some(snapshot)).await?;
+            let table = self.post_commit_table().await?;
             let mut commit = Self::new(table.clone(), commit_user.clone());
             commit.snapshot_commit = self.snapshot_commit.clone();
             commit.snapshot_properties = self.snapshot_properties.clone();

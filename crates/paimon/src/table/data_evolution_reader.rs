@@ -1909,7 +1909,7 @@ impl ViewDescriptor {
 
 #[derive(Debug, Default)]
 pub(super) struct BlobViewLookup {
-    tables: HashMap<crate::catalog::Identifier, Table>,
+    tables: HashMap<crate::catalog::Identifier, super::SnapshotRead>,
     descriptors: HashMap<BlobViewStruct, Option<ViewDescriptor>>,
     file_ios: HashMap<crate::catalog::Identifier, FileIO>,
     catalog: Option<BlobViewCatalog>,
@@ -2054,7 +2054,7 @@ impl BlobViewLookup {
                     self.file_ios
                         .insert(identifier.clone(), table.file_io().clone());
                     let snapshot = table.resolve_read_snapshot().await?;
-                    entry.insert(table.copy_with_pinned_snapshot(snapshot.as_ref()))
+                    entry.insert(super::SnapshotRead::new(table).with_snapshot(snapshot.as_ref()))
                 }
             };
             let field_ids: HashSet<_> = refs.iter().map(BlobViewStruct::field_id).collect();
@@ -2091,6 +2091,7 @@ impl BlobViewLookup {
                 }
             }
 
+            let selection = table.selection.clone();
             let table = table.copy_with_options(HashMap::from([(
                 "blob-as-descriptor".to_string(),
                 "true".to_string(),
@@ -2098,6 +2099,9 @@ impl BlobViewLookup {
             let mut read_fields = fields.clone();
             read_fields.push(crate::spec::row_id_data_field());
             let mut read_builder = table.new_read_builder();
+            if let Some(head) = selection {
+                read_builder.with_snapshot(head).with_full_scan();
+            }
             read_builder.with_read_type(read_fields);
             read_builder.with_row_ranges(row_ranges_for_blob_view_refs(&refs));
             let plan = read_builder.new_scan().plan().await?;

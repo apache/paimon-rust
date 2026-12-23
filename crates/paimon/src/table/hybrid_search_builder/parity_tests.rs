@@ -195,7 +195,7 @@ async fn both_routes_filter_before_top_k_and_accumulate_predicates() {
         .with_filter(pb.equal("id", Datum::Int(6)).unwrap())
         .with_partition_filter(pb.equal("pt", Datum::Int(1)).unwrap())
         .unwrap();
-    let pinned = builder.resolve_pinned_route_table().await.unwrap().unwrap();
+    let pinned = builder.route_read().await.unwrap().unwrap();
     let vector = builder
         .vector_route_builder(&pinned, &builder.routes[0])
         .execute()
@@ -288,7 +288,7 @@ async fn hybrid_contains_keeps_exact_bitmap_hits_but_requires_refinement_for_btr
             };
             let mut builder = mixed_query(&table, 4);
             builder.with_filter(filter.clone());
-            let pinned = builder.resolve_pinned_route_table().await.unwrap().unwrap();
+            let pinned = builder.route_read().await.unwrap().unwrap();
             let vector = builder
                 .vector_route_builder(&pinned, &builder.routes[0])
                 .execute()

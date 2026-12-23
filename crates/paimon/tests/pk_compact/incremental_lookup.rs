@@ -208,7 +208,12 @@ async fn incremental_lookup_consumes_cached_history_across_executors_and_retries
         .await
         .unwrap()
         .unwrap();
-    let historical = table.copy_with_pinned_snapshot(Some(&snapshot));
+    let historical = table
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     let initial = (0..1000).map(|row| (2 * row, 2 * row)).collect::<Vec<_>>();
     *probe.history.lock().unwrap() = anchor.file_name.clone();
     write_batch(
@@ -547,7 +552,15 @@ async fn incremental_first_row_preserves_history_and_only_materializes_new_keys(
             expected.sort();
             assert_eq!(rows(&table).await, expected);
             assert_eq!(
-                rows(&table.copy_with_pinned_snapshot(Some(&snapshot))).await,
+                rows(
+                    &table
+                        .copy_with_time_travel_strict(
+                            [("scan.snapshot-id".into(), snapshot.id().to_string())].into()
+                        )
+                        .await
+                        .unwrap()
+                )
+                .await,
                 original
             );
             let files = table

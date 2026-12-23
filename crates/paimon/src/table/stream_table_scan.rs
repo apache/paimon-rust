@@ -156,19 +156,19 @@ fn incremental_in_streaming() -> Error {
 impl StreamTableScan {
     pub(super) fn new(scan: TableScan<'_>) -> Result<Self> {
         let mut scan = scan.into_owned_paimon_scan()?;
-        let options = CoreOptions::new(scan.snapshot_table().schema().options());
+        let options = CoreOptions::new(scan.paimon_table().schema().options());
         let producer = options.try_changelog_producer()?;
         let follow_up_mode = if producer == ChangelogProducer::None {
             SnapshotScanMode::Delta
         } else {
             SnapshotScanMode::Changelog
         };
-        let stream_append_overwrite = streams_append_overwrite(scan.snapshot_table().schema());
+        let stream_append_overwrite = streams_append_overwrite(scan.paimon_table().schema());
         if options.bucket() == -2 && producer != ChangelogProducer::None {
             scan = scan.only_read_snapshot_real_buckets();
         }
         let consumer_id = scan
-            .snapshot_table()
+            .paimon_table()
             .schema()
             .options()
             .get("consumer-id")
@@ -241,21 +241,21 @@ impl StreamTableScan {
             if let Some(consumer_id) = &self.consumer_id {
                 let next = self
                     .scan
-                    .snapshot_table()
+                    .paimon_table()
                     .consumer_manager()
                     .get(consumer_id)
                     .await?;
                 if let Some(next) = next {
                     log::info!(
                         "Stream scan of {} resumes consumer '{consumer_id}' at snapshot {next}",
-                        self.scan.snapshot_table().identifier().full_name()
+                        self.scan.paimon_table().identifier().full_name()
                     );
                     self.restore(Some(next))?;
                 }
             }
             self.consumer_restored = true;
         }
-        let manager = self.scan.snapshot_table().snapshot_manager();
+        let manager = self.scan.paimon_table().snapshot_manager();
         if self.next_snapshot_id.is_none() {
             match self.starting_position(&manager).await? {
                 None => return Ok(None),
@@ -333,7 +333,7 @@ impl StreamTableScan {
         &self,
         manager: &SnapshotManager,
     ) -> Result<Option<StartingPosition>> {
-        let table = self.scan.snapshot_table();
+        let table = self.scan.paimon_table();
         let startup = StartupMode::resolve(table.schema().options())?;
         let position = match startup {
             StartupMode::LatestFull => manager
@@ -385,7 +385,7 @@ impl StreamTableScan {
         snapshot: Snapshot,
         mut scan: TableScan<'static>,
     ) -> Result<Plan> {
-        let table = scan.snapshot_table().clone();
+        let table = scan.paimon_table().clone();
         let options = table.schema().options();
         let parse = |key, default| -> Result<i32> {
             options
@@ -400,7 +400,7 @@ impl StreamTableScan {
         };
         match self
             .scan
-            .snapshot_table()
+            .paimon_table()
             .schema()
             .core_options()
             .try_changelog_producer()?
@@ -431,7 +431,7 @@ impl StreamTableScan {
     pub async fn notify_checkpoint_complete(&self, next_snapshot: Option<i64>) -> Result<()> {
         if let (Some(consumer_id), Some(next)) = (&self.consumer_id, next_snapshot) {
             self.scan
-                .snapshot_table()
+                .paimon_table()
                 .consumer_manager()
                 .reset(consumer_id, next)
                 .await?;

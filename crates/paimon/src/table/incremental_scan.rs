@@ -34,13 +34,11 @@ enum Window {
 /// once; readers consume the resulting plan and never reselect a source window.
 async fn timestamp_snapshot_range(
     manager: &SnapshotManager,
+    latest: Snapshot,
     start: i64,
     end: i64,
     mode: IncrementalScanMode,
 ) -> crate::Result<Option<Window>> {
-    let Some(latest) = manager.get_latest_snapshot().await? else {
-        return Ok(None);
-    };
     let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
         return Ok(None);
     };
@@ -80,6 +78,7 @@ async fn timestamp_snapshot_range(
 /// IDs, even for numeric-looking tags. The current branch owns both lookups.
 async fn snapshot_or_tag_range(
     table: &Table,
+    head: Option<&Snapshot>,
     start: &str,
     end: &str,
     mode: IncrementalScanMode,
@@ -119,9 +118,14 @@ async fn snapshot_or_tag_range(
                     return Ok(None);
                 }
                 if evolution {
+                    let after = match head {
+                        Some(head) if from.id() > head.id() => return Ok(None),
+                        Some(head) if to.id() > head.id() => head.clone(),
+                        _ => to,
+                    };
                     return Ok(Some(Window::Diff(Box::new(DiffEndpoints {
                         before: Some(from),
-                        after: to,
+                        after,
                     }))));
                 }
                 return Err(crate::Error::Unsupported {
@@ -162,6 +166,11 @@ async fn snapshot_or_tag_range(
     if start_id < earliest - 1 || end_id > latest {
         return Err(invalid(format!("The specified scan snapshotId range [{start_id}, {end_id}] is out of available snapshotId range [{earliest}, {latest}].")));
     }
+    let end_id = match head {
+        Some(head) if start_id > head.id() => return Ok(None),
+        Some(head) => end_id.min(head.id()),
+        None => end_id,
+    };
     Ok(Some(Window::Ids(start_id, end_id)))
 }
 
@@ -413,27 +422,41 @@ pub struct IncrementalScan<'a> {
 }
 
 impl<'a> IncrementalScan<'a> {
-    /// Resolve Java batch startup options once, after query authorization.
-    /// Rows and file metadata use the same selected range and event source.
+    /// Resolve batch startup options after authorization, bounded by the captured snapshot.
     pub(super) async fn from_options(
         table: &'a Table,
         scan: TableScan<'a>,
     ) -> crate::Result<Option<Self>> {
         let options = table.schema().core_options();
+        let head = match scan.read_snapshot() {
+            Some(view) if view.snapshot().is_none() => return Ok(None),
+            view => view.and_then(|v| v.snapshot()),
+        };
         if options.latest_delta() {
             // Java fixes the window to (latest - 1, latest]. Delta skips
             // COMPACT and OVERWRITE even when the table produces changelogs.
-            return Ok(table
-                .snapshot_manager()
-                .get_latest_snapshot_id()
-                .await?
-                .map(|id| Self::new(table, scan, IncrementalScanMode::Delta, id - 1, id)));
+            let latest = match head {
+                Some(snapshot) => Some(snapshot.id()),
+                None => table.snapshot_manager().get_latest_snapshot_id().await?,
+            };
+            return Ok(
+                latest.map(|id| Self::new(table, scan, IncrementalScanMode::Delta, id - 1, id))
+            );
         }
         let mode = options.incremental_event_mode()?;
         let range = if let Some((start, end)) = options.incremental_between()? {
-            snapshot_or_tag_range(table, start, end, mode).await?
+            snapshot_or_tag_range(table, head, start, end, mode).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
-            timestamp_snapshot_range(&table.snapshot_manager(), start, end, mode).await?
+            let latest = match head {
+                Some(head) => head.clone(),
+                None => {
+                    let Some(latest) = table.resolve_read_snapshot().await? else {
+                        return Ok(None);
+                    };
+                    latest
+                }
+            };
+            timestamp_snapshot_range(&table.snapshot_manager(), latest, start, end, mode).await?
         } else {
             None
         };
@@ -477,6 +500,10 @@ impl<'a> IncrementalScan<'a> {
         end_inclusive: i64,
     ) -> Self {
         let snapshot_manager = table.snapshot_manager();
+        let end_inclusive = match scan.read_snapshot().and_then(|view| view.snapshot()) {
+            Some(head) => end_inclusive.min(head.id()),
+            None => end_inclusive,
+        };
         Self {
             table,
             scan,
@@ -537,10 +564,17 @@ impl<'a> IncrementalScan<'a> {
         Ok(self)
     }
 
+    fn outside_captured_history(&self) -> bool {
+        self.scan.read_snapshot().is_some_and(|view| {
+            view.snapshot()
+                .is_none_or(|head| self.start_exclusive > head.id())
+        })
+    }
+
     pub async fn plan(&self) -> crate::Result<IncrementalPlan> {
         let mode = self.mode;
         self.validate_per_snapshot_plan(mode).await?;
-        if self.start_exclusive == self.end_inclusive {
+        if self.outside_captured_history() || self.start_exclusive == self.end_inclusive {
             return Ok(IncrementalPlan::new(mode, Vec::new()));
         }
         match mode {
@@ -562,6 +596,9 @@ impl<'a> IncrementalScan<'a> {
                 message: "Incremental row-position selection and chunk_shuffle require combined Delta planning; sharding and global-index results require combined Delta or Changelog planning"
                     .into(),
             });
+        }
+        if self.outside_captured_history() {
+            return Ok(());
         }
         self.validate_snapshot_range(mode).await
     }
@@ -589,6 +626,9 @@ impl<'a> IncrementalScan<'a> {
             });
         }
         let scan = self.scan.authorize_snapshot_read().await?;
+        if self.outside_captured_history() {
+            return Ok(Plan::new(Vec::new()).with_scan_stats(stats));
+        }
         self.validate_snapshot_range(mode).await?;
         // A changelog window can end at earliest-1, which need not exist.
         let plan = if mode == IncrementalScanMode::Changelog
@@ -633,6 +673,9 @@ impl<'a> IncrementalScan<'a> {
             .schema()
             .core_options()
             .ensure_read_authorized()?;
+        if self.outside_captured_history() {
+            return Ok(Plan::new(Vec::new()));
+        }
         if let Some(endpoints) = &self.diff_endpoints {
             return self
                 .scan
@@ -673,10 +716,14 @@ impl<'a> IncrementalScan<'a> {
                 message: "Changelog batch planning does not support row-position selection or chunk_shuffle".into(),
             });
         }
-        let end = self
-            .snapshot_manager
-            .get_snapshot(self.end_inclusive)
-            .await?;
+        let end = match self.scan.read_snapshot().and_then(|view| view.snapshot()) {
+            Some(snapshot) if snapshot.id() == self.end_inclusive => snapshot.clone(),
+            _ => {
+                self.snapshot_manager
+                    .get_snapshot(self.end_inclusive)
+                    .await?
+            }
+        };
         let mut lists = Vec::new();
         for id in (self.start_exclusive + 1)..self.end_inclusive {
             let snapshot = self.snapshot_manager.get_snapshot(id).await?;

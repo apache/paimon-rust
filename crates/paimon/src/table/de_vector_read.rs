@@ -187,7 +187,7 @@ impl DeVectorRead {
 }
 
 pub(super) async fn materialize_row_ids(
-    pinned_table: &Table,
+    pinned_table: &super::SnapshotRead,
     sr: &ScoredRowIds,
     mut read_type: Vec<DataField>,
 ) -> crate::Result<ArrowRecordBatchStream> {
@@ -782,7 +782,7 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
 
 #[derive(Clone, Copy)]
 pub(super) struct VectorSearchEvaluation<'a> {
-    pub(super) table: Option<&'a Table>,
+    pub(super) table: Option<&'a super::SnapshotRead>,
     pub(super) file_io: &'a FileIO,
     pub(super) table_path: &'a str,
     pub(super) table_options: &'a HashMap<String, String>,
@@ -854,7 +854,7 @@ struct VectorIndexSearchContext {
 
 struct VectorIndexPostFilter {
     proven: Option<Arc<RoaringTreemap>>,
-    table: Table,
+    table: super::SnapshotRead,
     predicate: Predicate,
     from: u64,
     to: u64,
@@ -2354,7 +2354,9 @@ fn localize_shared_include_row_ids(
         .collect())
 }
 
-pub(super) async fn detail_data_ranges_for_table(table: &Table) -> crate::Result<Vec<RowRange>> {
+pub(super) async fn detail_data_ranges_for_table(
+    table: &super::SnapshotRead,
+) -> crate::Result<Vec<RowRange>> {
     let plan = table
         .new_read_builder()
         .new_scan()
@@ -2643,7 +2645,7 @@ struct RawVectorReadTiming {
 // Merge each window before scheduling more splits. Holding all split results
 // would multiply the query top-K state by the entire table's split count.
 async fn execute_raw_vector_tasks(
-    table: &Table,
+    table: &super::SnapshotRead,
     splits: &[crate::table::DataSplit],
     vector_searches: &[VectorSearch],
     metric: RawVectorMetric,
@@ -2700,7 +2702,7 @@ async fn execute_raw_vector_tasks(
 }
 
 async fn read_raw_batch_vector_search_with_executor(
-    table: &Table,
+    table: &super::SnapshotRead,
     vector_searches: &[VectorSearch],
     raw_ranges: &[RowRange],
     metric: RawVectorMetric,
@@ -2720,7 +2722,7 @@ async fn read_raw_batch_vector_search_with_executor(
 }
 
 async fn read_raw_vector_scores(
-    table: &Table,
+    table: &super::SnapshotRead,
     vector_searches: &[VectorSearch],
     raw_ranges: &[RowRange],
     metric: RawVectorMetric,
@@ -4078,7 +4080,7 @@ impl VectorTaskScores {
 
 #[cfg(any(feature = "internal-api", test))]
 pub(super) async fn execute_search_task(
-    table: &Table,
+    table: &super::SnapshotRead,
     kind: &str,
     payload: &serde_json::Value,
 ) -> crate::Result<serde_json::Value> {

@@ -197,7 +197,15 @@ async fn compact_merges_contiguous_ranges_and_latest_columns_without_reassigning
         assert_eq!(metrics.files_removed, 3);
         assert_eq!(rows(&table).await, expected, "{format}");
         assert_eq!(
-            rows(&table.copy_with_pinned_snapshot(Some(&before))).await,
+            rows(
+                &table
+                    .copy_with_time_travel_strict(
+                        [("scan.snapshot-id".into(), before.id().to_string())].into()
+                    )
+                    .await
+                    .unwrap()
+            )
+            .await,
             expected
         );
         let after = table
@@ -310,7 +318,15 @@ async fn compact_moves_latest_deletion_vectors_and_keeps_physical_slots() {
         );
         assert_eq!(rows(&table).await, vec![(0, 0, Some(99)), (3, 3, None)]);
         assert_eq!(
-            rows(&table.copy_with_pinned_snapshot(Some(&before))).await,
+            rows(
+                &table
+                    .copy_with_time_travel_strict(
+                        [("scan.snapshot-id".into(), before.id().to_string())].into()
+                    )
+                    .await
+                    .unwrap()
+            )
+            .await,
             vec![(0, 0, Some(99)), (2, 2, Some(10)), (3, 3, None)]
         );
         update(&table, 3, Some(77)).await;
@@ -840,9 +856,12 @@ async fn compact_preserves_field_ids_through_rename_drop_readd_and_type_promotio
         &Int32Array::from(vec![None, None, Some(77)])
     );
     assert_eq!(
-        rows(&original.copy_with_pinned_snapshot(Some(
-            &original.snapshot_manager().get_snapshot(2).await.unwrap()
-        )))
+        rows(
+            &original
+                .copy_with_time_travel_strict([("scan.snapshot-id".into(), "2".into())].into())
+                .await
+                .unwrap()
+        )
         .await,
         vec![(0, 0, Some(99)), (1, 1, None)]
     );

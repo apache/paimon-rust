@@ -27,7 +27,7 @@ use super::partition_filter::PartitionFilter;
 use super::table_read::{configured_parquet_read_budget, TableRead};
 use super::{Table, TableScan};
 use crate::resource::ResourceContext;
-use crate::spec::{CoreOptions, DataField, Predicate};
+use crate::spec::{CoreOptions, DataField, Predicate, Snapshot};
 use crate::table::source::RowRange;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
@@ -115,6 +115,172 @@ fn normalize_filter(table: &Table, filter: Predicate) -> NormalizedFilter {
     }
 }
 
+/// The head visible to one batch read. An explicit empty head stays empty
+/// after a concurrent commit. Clones share verification, never query grants.
+#[derive(Clone, Debug)]
+pub struct ReadSnapshot {
+    snapshot: Option<Arc<Snapshot>>,
+    verified: Arc<tokio::sync::OnceCell<u64>>,
+}
+
+impl From<Option<&Snapshot>> for ReadSnapshot {
+    fn from(snapshot: Option<&Snapshot>) -> Self {
+        Self::new(snapshot)
+    }
+}
+
+impl ReadSnapshot {
+    pub fn new(snapshot: Option<&Snapshot>) -> Self {
+        Self {
+            snapshot: snapshot.cloned().map(Arc::new),
+            verified: Arc::default(),
+        }
+    }
+
+    pub(super) fn resolved(snapshot: Snapshot, session: Option<u64>) -> Self {
+        Self {
+            snapshot: Some(Arc::new(snapshot)),
+            verified: Arc::new(tokio::sync::OnceCell::new_with(session)),
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.as_deref()
+    }
+
+    /// A captured snapshot supplied across the API boundary is metadata, not
+    /// proof that its manifest lists belong to this table and branch. Verify
+    /// it once while the authoritative snapshot is available, then retain the
+    /// verified view even if the snapshot file expires during the query.
+    pub(super) async fn verify(&self, table: &Table) -> Result<()> {
+        let (Some(snapshot), Some(session), Some(rest_env)) = (
+            self.snapshot(),
+            table.query_auth_session(),
+            table.rest_env(),
+        ) else {
+            return Ok(());
+        };
+        // A token can be passed to another builder, including one on another
+        // branch. Only the catalog session that verified it can reuse that proof.
+        let verify = || async {
+            // Time travel may have already verified this commit on this handle.
+            // The Python transport omits log offsets, which do not affect reads.
+            if table.travel_snapshot.as_ref().is_some_and(|known| {
+                known.verified.get() == Some(&session)
+                    && known
+                        .snapshot()
+                        .is_some_and(|stored| snapshot.has_same_read_metadata(stored))
+            }) {
+                return Ok(session);
+            }
+            match table.snapshot_manager().get_snapshot(snapshot.id()).await {
+                Ok(stored) if snapshot.has_same_read_metadata(&stored) => return Ok(session),
+                Ok(_) | Err(crate::Error::SnapshotNotExist { .. }) => (),
+                Err(error) => return Err(error),
+            }
+            // A tag can retain a view after expiration or after rollback
+            // reuses its snapshot id for a different commit.
+            // Cached tags cannot prove current snapshot retention.
+            let retained = table.tag_manager().list_all().await;
+            if retained.as_ref().is_ok_and(|tags| {
+                tags.iter()
+                    .any(|(_, stored)| snapshot.has_same_read_metadata(stored))
+            }) {
+                return Ok(session);
+            }
+            if rest_env
+                .load_snapshot(&table.branch)
+                .await?
+                .as_ref()
+                .is_some_and(|stored| snapshot.has_same_read_metadata(stored))
+            {
+                return Ok(session);
+            }
+            // Failure of one optional source must not block a matching
+            // authoritative source. Preserve its error if none can verify.
+            retained?;
+            Err(super::query_auth::unsupported(
+                "cannot verify the pinned snapshot against this table and branch",
+            ))
+        };
+        if *self.verified.get_or_try_init(verify).await? != session {
+            verify().await?;
+        }
+        Ok(())
+    }
+}
+
+/// Shared input of a multi-stage read. The catalog table supplies metadata
+/// only. Each stage gets a fresh builder bound to the same file selection.
+/// An absent selection keeps the table's configured startup scan.
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotRead {
+    pub(crate) table: Arc<Table>,
+    pub(crate) selection: Option<ReadSnapshot>,
+}
+
+impl std::ops::Deref for SnapshotRead {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.table
+    }
+}
+
+impl SnapshotRead {
+    pub(crate) fn new(table: impl Into<Arc<Table>>) -> Self {
+        Self {
+            table: table.into(),
+            selection: None,
+        }
+    }
+
+    pub(crate) fn with_snapshot(mut self, snapshot: Option<&Snapshot>) -> Self {
+        self.selection = Some(ReadSnapshot::new(snapshot));
+        self
+    }
+
+    /// Override scan settings without losing the operation's target selection.
+    pub(super) fn with_options(&self, options: std::collections::HashMap<String, String>) -> Self {
+        Self {
+            table: Arc::new(self.table.copy_with_options(options)),
+            selection: self.selection.clone(),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<&Snapshot> {
+        match &self.selection {
+            Some(head) => head.snapshot(),
+            None => self.table.travel_snapshot(),
+        }
+    }
+
+    /// Select a full target once before consulting its indexes or manifests.
+    pub(super) async fn capture(&mut self) -> Result<()> {
+        if let Some(head) = &self.selection {
+            return head.verify(&self.table).await;
+        }
+        let snapshot = self.table.resolve_read_snapshot().await?;
+        self.selection = Some(ReadSnapshot::new(snapshot.as_ref()));
+        Ok(())
+    }
+
+    pub(crate) async fn resolve_read_snapshot(&self) -> Result<Option<Snapshot>> {
+        match &self.selection {
+            Some(head) => Ok(head.snapshot().cloned()),
+            None => self.table.resolve_read_snapshot().await,
+        }
+    }
+
+    pub(crate) fn new_read_builder(&self) -> ReadBuilder<'_> {
+        let mut builder = self.table.new_read_builder();
+        if let Some(head) = &self.selection {
+            builder.with_snapshot(head.clone()).with_full_scan();
+        }
+        builder
+    }
+}
+
 /// Builder for table scan and table read (new_scan, new_read).
 ///
 /// Rust keeps a names-based projection API for ergonomics, while aligning the
@@ -122,6 +288,8 @@ fn normalize_filter(table: &Table, filter: Predicate) -> NormalizedFilter {
 #[derive(Debug, Clone)]
 pub struct ReadBuilder<'a> {
     kind: ReadBuilderKind<'a>,
+    snapshot: Option<ReadSnapshot>,
+    full_scan: bool,
     resources: Option<ResourceContext>,
 }
 
@@ -140,8 +308,24 @@ impl<'a> ReadBuilder<'a> {
         };
         Self {
             kind,
+            snapshot: None,
+            full_scan: false,
             resources: None,
         }
+    }
+
+    /// Bound this read by a captured head without changing the table's schema
+    /// or startup options. None selects an empty batch, even for latest-delta.
+    pub fn with_snapshot(&mut self, snapshot: impl Into<ReadSnapshot>) -> &mut Self {
+        self.snapshot = Some(snapshot.into());
+        self
+    }
+
+    /// Read the selected snapshot's complete state (Java ScanMode.ALL).
+    /// Bypass startup windows without changing table options or the schema.
+    pub fn with_full_scan(&mut self) -> &mut Self {
+        self.full_scan = true;
+        self
     }
 
     /// Share Parquet working-memory reservations across reads.
@@ -334,7 +518,9 @@ impl<'a> ReadBuilder<'a> {
     /// Create a table scan. Call [TableScan::plan] to get splits.
     pub fn new_scan(&self) -> TableScan<'a> {
         match &self.kind {
-            ReadBuilderKind::Paimon(builder) => builder.new_scan(),
+            ReadBuilderKind::Paimon(builder) => builder
+                .new_scan()
+                .with_read_snapshot(self.snapshot.clone(), self.full_scan),
             ReadBuilderKind::Format(builder) => builder.new_scan(),
         }
     }
@@ -360,7 +546,7 @@ impl<'a> ReadBuilder<'a> {
         match &self.kind {
             ReadBuilderKind::Paimon(builder) => IncrementalScan::new(
                 builder.table,
-                builder.new_scan(),
+                self.new_scan(),
                 mode,
                 start_exclusive,
                 end_inclusive,
@@ -372,12 +558,50 @@ impl<'a> ReadBuilder<'a> {
         }
     }
 
+    fn source(&self) -> &Table {
+        match &self.kind {
+            ReadBuilderKind::Paimon(builder) => builder.table,
+            ReadBuilderKind::Format(builder) => builder.table(),
+        }
+    }
+
+    /// Prepare the predicate once for all batches of a lateral join.
+    pub async fn try_prepare_indexed_vector_search_filter(
+        &self,
+        filter: Predicate,
+    ) -> Result<Option<super::PreparedVectorSearchFilter>> {
+        let table = self.source();
+        table
+            .prepare_indexed_filter_at(filter, self.snapshot.clone())
+            .await
+    }
+
+    /// Count from the same selected manifests as a fallback data scan.
+    pub async fn exact_partition_row_counts_with_filter(
+        &self,
+        filter: Option<Predicate>,
+    ) -> Result<Option<Vec<super::PartitionRowCount>>> {
+        let table = self.source();
+        table
+            .read_partition_row_counts(filter, true, self.snapshot.as_ref())
+            .await
+    }
+
+    /// Validate lookup index coverage at this read's head before dispatching
+    /// a join. Key selection and payload projection are separate stages.
+    pub async fn new_indexed_lookup(&self, key: &str) -> Result<super::IndexedLookup> {
+        let table = self.source();
+        super::IndexedLookup::new(table, key, self.snapshot.as_ref()).await
+    }
+
     /// Create a table read for consuming splits (e.g. from a scan plan).
     pub fn new_read(&self) -> Result<TableRead<'a>> {
-        let read = match &self.kind {
+        let mut read = match &self.kind {
             ReadBuilderKind::Paimon(builder) => builder.new_read(),
             ReadBuilderKind::Format(builder) => builder.new_read(),
         }?;
+        read.snapshot = self.snapshot.clone();
+        read.full_scan = self.full_scan;
         Ok(match &self.resources {
             Some(resources) => read.with_resources(resources.clone()),
             None => read,

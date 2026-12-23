@@ -271,15 +271,16 @@ async fn captured_empty_writer_keeps_its_empty_read_view() {
     for mode in ["append", "de", "pk"] {
         let (latest, historical, _) =
             evolved(&format!("memory:/captured_empty_write_{mode}"), mode).await;
-        let empty = historical.copy_with_pinned_snapshot(None);
-        assert!(rows(&empty).await.is_empty());
+        let mut empty = historical.new_read_builder();
+        empty.with_snapshot(None);
+        assert!(empty.new_scan().plan().await.unwrap().splits().is_empty());
         let before = rows(&latest).await.len();
         publish(
-            &empty,
-            write(&empty, batch(false, &[[3, 1, 30, 0]]), false).await,
+            &historical,
+            write(&historical, batch(false, &[[3, 1, 30, 0]]), false).await,
         )
         .await;
-        assert!(rows(&empty).await.is_empty());
+        assert!(empty.new_scan().plan().await.unwrap().splits().is_empty());
         assert_eq!(rows(&latest).await.len(), before + 1);
         assert_eq!(
             latest

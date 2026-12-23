@@ -69,7 +69,7 @@ def test_object_table_load_read_and_restore(tmp_path):
         table.new_batch_write_builder().new_write()
     assert table.copy({}).location() == str(root)
     with pytest.raises(NotImplementedError, match="snapshot"):
-        table.copy_with_pinned_snapshot(None).new_read_builder().new_scan().plan()
+        table.new_read_builder().with_snapshot(None).new_scan().plan()
 
 
 def test_table_from_rest_response_restores_object_table_without_refetch(tmp_path):

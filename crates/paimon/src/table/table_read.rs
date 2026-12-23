@@ -72,6 +72,8 @@ fn reject_object_splits(splits: &[DataSplit]) -> crate::Result<()> {
 #[derive(Debug, Clone)]
 pub struct TableRead<'a> {
     kind: TableReadKind<'a>,
+    pub(super) snapshot: Option<super::ReadSnapshot>,
+    pub(super) full_scan: bool,
     parallelism: usize,
     ordered: bool,
 }
@@ -118,6 +120,8 @@ impl<'a> TableRead<'a> {
     ) -> Self {
         if table.object_table().is_some() {
             Self {
+                snapshot: None,
+                full_scan: false,
                 kind: TableReadKind::Object(ObjectTableRead {
                     table,
                     fields: read_type,
@@ -131,6 +135,8 @@ impl<'a> TableRead<'a> {
             Self::new_format(table, read_type, data_predicates, None)
         } else {
             Self {
+                snapshot: None,
+                full_scan: false,
                 kind: TableReadKind::Paimon(PaimonTableRead::new(
                     table,
                     read_type,
@@ -149,6 +155,8 @@ impl<'a> TableRead<'a> {
         limit: Option<usize>,
     ) -> Self {
         Self {
+            snapshot: None,
+            full_scan: false,
             kind: TableReadKind::Format(FormatTableRead::new(
                 table,
                 read_type,
@@ -489,6 +497,13 @@ impl<'a> TableRead<'a> {
                 .cloned(),
         );
         let mut builder = self.table().new_read_builder();
+        if let Some(head) = &self.snapshot {
+            head.verify(self.table()).await?;
+            builder.with_snapshot(head.clone());
+        }
+        if self.full_scan {
+            builder.with_full_scan();
+        }
         builder.with_read_type(fields);
         // A key predicate can prune even overlapping runs when only one
         // of them contains the requested key. Replay the reader's pruning
