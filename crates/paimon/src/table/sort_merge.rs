@@ -1326,7 +1326,14 @@ impl AggregateMergeFunction {
                 current_delete_row = true;
                 continue;
             }
-            current_delete_row = false;
+            if current_delete_row {
+                // Java PR 10952: the DELETE removed the record, so later rows
+                // start a new aggregate instead of adding onto its values.
+                current_delete_row = false;
+                for agg in aggregators.iter_mut().flatten() {
+                    agg.reset();
+                }
+            }
             for (col_idx, slot) in aggregators.iter_mut().enumerate() {
                 if let Some(agg) = slot.as_mut() {
                     let source_array = batch_buffer[row.batch_idx]
@@ -5461,22 +5468,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_aggregate_remove_record_on_delete_keeps_delete_payload() {
+    async fn test_aggregate_remove_record_on_delete_restarts_after_delete() {
+        // Java PR 10952: rows after a removing DELETE start a new aggregate,
+        // so neither the sum nor first_value keeps the deleted values.
         let schema = aggregation_schema();
         let input = RecordBatch::try_new(
             schema.clone(),
             vec![
-                Arc::new(Int32Array::from(vec![1, 1, 1])),
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int8Array::from(vec![0, 3, 0])),
-                Arc::new(Int32Array::from(vec![Some(100), Some(10), Some(5)])),
-                Arc::new(StringArray::from(vec![Some("old"), Some("deleted"), None])),
+                Arc::new(Int32Array::from(vec![1, 1, 1, 1])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int8Array::from(vec![0, 3, 0, 0])),
+                Arc::new(Int32Array::from(vec![
+                    Some(100),
+                    Some(100),
+                    Some(3),
+                    Some(4),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("old"),
+                    Some("old"),
+                    Some("new"),
+                    Some("later"),
+                ])),
             ],
         )
         .unwrap();
         let options = agg_options(&[
             ("aggregation.remove-record-on-delete", "true"),
             ("fields.amount.aggregate-function", "sum"),
+            ("fields.tag.aggregate-function", "first_value"),
         ]);
         let result = SortMergeReaderBuilder::new(
             vec![stream_from_batches(vec![input])],
@@ -5505,8 +5525,8 @@ mod tests {
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
-        assert_eq!(amount.value(0), 15);
-        assert_eq!(tag.value(0), "deleted");
+        assert_eq!(amount.value(0), 7);
+        assert_eq!(tag.value(0), "new");
     }
 
     #[test]
