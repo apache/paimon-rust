@@ -1122,15 +1122,12 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
-    /// Lazily read the given splits as PyArrow RecordBatches.
-    /// Core owns split scheduling, the global row limit and cancellation.
-    /// ordered=True retains the supplied split order; the default emits ready groups first.
-    /// Filtered Data Evolution batch reads without LIMIT can use up to 64 workers
-    /// for BLOB descriptors or 32 for budgeted payloads and BLOB view lookups.
-    /// Strings in projections or filters share a 32 MiB estimated output budget
-    /// across unordered splits with one Parquet input each. ROW files, ROW sidecars,
-    /// unbudgeted fields (such as ARRAY<INT>) and other unsupported plans default
-    /// to one worker.
+    /// Stream PyArrow RecordBatches with a shared row limit.
+    ///
+    /// By default, only filtered Data Evolution BLOB batch reads without a
+    /// limit can run in parallel. Set parallelism to a positive worker count to override.
+    /// Ready groups return first. Set ordered=True to preserve split order
+    /// and disable background Parquet prefetch. close() cancels pending reads.
     #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
     fn read_arrow(
         &self,
@@ -1147,7 +1144,7 @@ impl PyTableRead {
         )?))
     }
 
-    /// Read the given splits into a list of PyArrow RecordBatches.
+    /// Collect read_arrow() batches into a list.
     #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
     fn read(
         &self,

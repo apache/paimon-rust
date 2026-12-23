@@ -31,7 +31,7 @@ use super::{
     TableWrite, VectorRead, VectorScanPlan,
 };
 
-/// Physical BLOB read characteristics, independent of a binding's worker policy.
+/// Physical layout of the requested BLOBs.
 pub enum BlobReadLayout {
     NoBlob,
     Descriptors,
@@ -40,7 +40,7 @@ pub enum BlobReadLayout {
     Unknown,
 }
 
-/// Classify the resolved projection and supplied files without opening historical schemas.
+/// Classify BLOB reads without loading historical schemas.
 pub fn blob_read_layout(
     read: &super::TableRead<'_>,
     splits: &[super::DataSplit],
@@ -58,8 +58,7 @@ pub fn blob_read_layout(
     let table = read.table();
     let schema = table.schema();
     let options = schema.core_options();
-    // ROW readers decode the full block, including unprojected wide columns.
-    // Check external paths and sparse-read sidecars as well as the main input.
+    // ROW files and sidecars decode even unprojected columns.
     let is_row = |path: &str| {
         path.rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("row"))
@@ -84,7 +83,7 @@ pub fn blob_read_layout(
             BlobReadLayout::Descriptors
         };
     }
-    // Upstream and external payload lengths are not bounded by local file sizes.
+    // Local file sizes cannot bound external payloads.
     if resolves_view || !options.blob_descriptor_fields().is_empty() {
         return BlobReadLayout::Unknown;
     }
@@ -98,7 +97,7 @@ pub fn blob_read_layout(
             .map(|field| field.name().to_owned()),
     );
     fields.retain(|name| !views.contains(name));
-    // A newly configured view may still have inline payloads or materialized BLOB files.
+    // Older files may still store the view column as a payload.
     if !views.is_empty()
         && splits
             .iter()
@@ -120,8 +119,7 @@ pub fn blob_read_layout(
     let Ok(max_bytes) = options.blob_output_max_buffered_bytes() else {
         return BlobReadLayout::Unknown;
     };
-    // Use the executor's conservative treatment of implicit writes even when
-    // the user has not opted into serializing unknown sizes.
+    // Treat implicit writes as potential BLOB payloads.
     let budget = BlobOutputBudget::new(
         max_bytes,
         fields,
