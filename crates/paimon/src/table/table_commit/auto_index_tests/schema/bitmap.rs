@@ -55,13 +55,8 @@ fn equal(table: &Table, value: Datum) -> Predicate {
 }
 
 async fn write_keys(table: &Table, values: ArrayRef, extra: Option<(&str, ArrayRef)>) {
-    let mut columns = vec![
-        (
-            "id",
-            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
-        ),
-        ("value", values),
-    ];
+    let ids = Int32Array::from_iter_values(0..values.len() as i32);
+    let mut columns = vec![("id", Arc::new(ids) as ArrayRef), ("value", values)];
     columns.extend(extra);
     let batch = RecordBatch::try_from_iter(columns).unwrap();
     let builder = table.new_write_builder();
@@ -135,6 +130,87 @@ async fn legacy_bitmap_exact_lookups_after_string_to_tinyint() {
         Datum::TinyInt(9),
     )
     .await;
+}
+
+fn int_range_values() -> ArrayRef {
+    // As strings, the little-endian keys for 99 and 256 compare in reverse order.
+    Arc::new(Int32Array::from(vec![1, 2, 99, 256, 500]))
+}
+
+#[tokio::test]
+async fn legacy_bitmap_ranges_after_int_to_string() {
+    let original = evolve(
+        &scalar_table("bitmap").await,
+        vec![SchemaChange::set_option(
+            "bitmap-index.dictionary-block-size".into(),
+            "1 b".into(),
+        )],
+    )
+    .await;
+    write_keys(&original, int_range_values(), None).await;
+    assert_eq!(legacy_payloads(&original).await.len(), 1);
+    let changed = evolve(
+        &original,
+        vec![change_type(DataType::VarChar(VarCharType::string_type()))],
+    )
+    .await;
+    let builder = PredicateBuilder::new(changed.schema().fields());
+    let key = |s: &str| Datum::String(s.into());
+    let inside = vec![0, 1, 3];
+    let outside = vec![2, 4];
+    let paired = Predicate::and(vec![
+        builder.greater_or_equal("value", key("1")).unwrap(),
+        builder.less_than("value", key("4")).unwrap(),
+    ]);
+    for (filter, expected) in [
+        (builder.less_than("value", key("4")).unwrap(), &inside),
+        (builder.less_or_equal("value", key("4")).unwrap(), &inside),
+        (builder.greater_than("value", key("4")).unwrap(), &outside),
+        (
+            builder.greater_or_equal("value", key("4")).unwrap(),
+            &outside,
+        ),
+        (
+            builder.between("value", key("1"), key("4")).unwrap(),
+            &inside,
+        ),
+        (
+            builder.not_between("value", key("1"), key("4")).unwrap(),
+            &outside,
+        ),
+        (paired, &inside),
+    ] {
+        let scan = filtered_ids(&changed, filter.clone(), false).await;
+        assert_eq!(&scan, expected, "{filter}");
+        assert_eq!(
+            filtered_ids(&changed, filter.clone(), true).await,
+            scan,
+            "{filter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_bitmap_range_after_decimal_widening() {
+    let original = evolve(
+        &scalar_table("bitmap").await,
+        vec![
+            change_type(decimal(18)),
+            SchemaChange::set_option("bitmap-index.dictionary-block-size".into(), "1 b".into()),
+        ],
+    )
+    .await;
+    write_keys(&original, decimal_values(), None).await;
+    assert_eq!(legacy_payloads(&original).await.len(), 1);
+    let changed = evolve(&original, vec![change_type(decimal(19))]).await;
+    let filter = PredicateBuilder::new(changed.schema().fields())
+        .between("value", decimal_literal(-1, 19), decimal_literal(0, 19))
+        .unwrap();
+    assert_eq!(
+        filtered_ids(&changed, filter.clone(), false).await,
+        vec![0, 1]
+    );
+    assert_eq!(filtered_ids(&changed, filter, true).await, vec![0, 1]);
 }
 
 async fn mixed_bitmap_shards() -> (Table, IndexManifestEntry) {
@@ -267,13 +343,7 @@ async fn append_search_rechecks_bitmap_after_string_to_tinyint() {
     .await;
 }
 
-async fn assert_append_search(
-    written: DataType,
-    values: ArrayRef,
-    current: DataType,
-    before: Datum,
-    after: Datum,
-) {
+async fn append_search_table(written: DataType, values: ArrayRef, block_size: &str) -> Table {
     let original = evolve(
         &analyzer_table().await,
         vec![
@@ -283,18 +353,28 @@ async fn assert_append_search(
             SchemaChange::set_option("global-index.enabled".into(), "true".into()),
             SchemaChange::set_option("file.format".into(), "parquet".into()),
             SchemaChange::set_option("sorted-index.records-per-range".into(), "64".into()),
-            SchemaChange::set_option("bitmap-index.dictionary-block-size".into(), "16 kb".into()),
+            SchemaChange::set_option(
+                "bitmap-index.dictionary-block-size".into(),
+                block_size.into(),
+            ),
         ],
     )
     .await;
-    write_keys(
-        &original,
-        values,
-        Some(("text", Arc::new(StringArray::from(vec!["sentinel"; 4])))),
-    )
-    .await;
+    let text = StringArray::from(vec!["sentinel"; values.len()]);
+    write_keys(&original, values, Some(("text", Arc::new(text)))).await;
     assert_eq!(build(&original, "full-text", &["text"]).await, 1);
     assert_eq!(build(&original, "bitmap", &["value"]).await, 1);
+    original
+}
+
+async fn assert_append_search(
+    written: DataType,
+    values: ArrayRef,
+    current: DataType,
+    before: Datum,
+    after: Datum,
+) {
+    let original = append_search_table(written, values, "16 kb").await;
     let changed = evolve(&original, vec![change_type(current)]).await;
     let after = equal(&changed, after);
     for (table, predicate) in [
@@ -309,6 +389,63 @@ async fn assert_append_search(
     assert_text_ids(&changed, after.clone(), "fast", &[]).await;
     assert_eq!(build(&changed, "bitmap", &["value"]).await, 1);
     assert_text_ids(&changed, after, "fast", &[1]).await;
+}
+
+#[tokio::test]
+async fn append_search_rechecks_bitmap_range_after_int_to_string() {
+    let original =
+        append_search_table(DataType::Int(IntType::new()), int_range_values(), "1 b").await;
+    let changed = evolve(
+        &original,
+        vec![change_type(DataType::VarChar(VarCharType::string_type()))],
+    )
+    .await;
+    let filter = PredicateBuilder::new(changed.schema().fields())
+        .less_than("value", Datum::String("4".into()))
+        .unwrap();
+    assert_eq!(
+        filtered_ids(&changed, filter.clone(), false).await,
+        vec![0, 1, 3]
+    );
+    for mode in ["full", "detail"] {
+        assert_text_ids(&changed, filter.clone(), mode, &[0, 1, 3]).await;
+    }
+    assert_text_ids(&changed, filter.clone(), "fast", &[]).await;
+    assert_eq!(build(&changed, "bitmap", &["value"]).await, 1);
+    assert_text_ids(&changed, filter, "fast", &[0, 1, 3]).await;
+}
+
+#[tokio::test]
+async fn full_text_bitmap_ranges_keep_verified_shards() {
+    let table = evolve(
+        &analyzer_table().await,
+        vec![
+            change_type(decimal(18)),
+            SchemaChange::set_option("global-index.bitmap.index-columns".into(), "value".into()),
+            SchemaChange::set_option("sorted-index.records-per-range".into(), "1".into()),
+        ],
+    )
+    .await;
+    for value in [10, 20] {
+        let keys = Decimal128Array::from(vec![value])
+            .with_precision_and_scale(18, 0)
+            .unwrap();
+        let text = StringArray::from(vec!["sentinel"]);
+        write_keys(&table, Arc::new(keys), Some(("text", Arc::new(text)))).await;
+        if value == 10 {
+            legacy_payloads(&table).await;
+        }
+    }
+    let builder = PredicateBuilder::new(table.schema().fields());
+    let verified = builder
+        .greater_than("value", decimal_literal(15, 18))
+        .unwrap();
+    let legacy = builder.less_than("value", decimal_literal(15, 18)).unwrap();
+    for mode in ["fast", "full", "detail"] {
+        assert_text_ids(&table, verified.clone(), mode, &[1]).await;
+        let expected: &[u64] = if mode == "fast" { &[] } else { &[0] };
+        assert_text_ids(&table, legacy.clone(), mode, expected).await;
+    }
 }
 
 #[tokio::test]
