@@ -778,6 +778,21 @@ async fn only_unrestricted_live_grants_allow_internal_row_id_reads() {
             .await
             .unwrap();
         assert!(read.to_arrow(plan.splits()).is_err());
+
+        // A MERGE source can project only user columns. It still cannot
+        // consume an ordinary restricted plan, even after policy relaxation.
+        let source = fixture
+            .table
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .for_update();
+        assert!(source.authorize_splits(plan.splits()).await.is_err());
+        assert!(source.to_arrow(plan.splits()).is_err());
+        let replay: Vec<DataSplit> =
+            serde_json::from_slice(&serde_json::to_vec(plan.splits()).unwrap()).unwrap();
+        *fixture.state.query_response.lock().await = serde_json::json!({});
+        assert!(source.authorize_splits(&replay).await.is_err());
     }
     *fixture.state.query_response.lock().await = serde_json::json!({});
     let plan = fixture
@@ -793,6 +808,38 @@ async fn only_unrestricted_live_grants_allow_internal_row_id_reads() {
         read.to_arrow(&replay).is_err(),
         "serialized metadata drops the live grant"
     );
+}
+
+#[tokio::test]
+async fn merge_workers_refresh_whole_table_authorization_before_reading_row_ids() {
+    let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+    fixture.append("seed", &[(1, "a", 10)], false).await;
+    fixture.state.deny_query.store(false, Ordering::SeqCst);
+    let mut builder = fixture.table.new_read_builder();
+    builder.with_projection(&["_ROW_ID", "id"]).unwrap();
+    let plan = builder.new_scan().plan_for_update().await.unwrap();
+    let serialized = serde_json::to_vec(plan.splits()).unwrap();
+    let replay: Vec<DataSplit> = serde_json::from_slice(&serialized).unwrap();
+    let read = builder.new_read().unwrap().for_update();
+    let restored = read.authorize_splits(&replay).await.unwrap();
+    let batches: Vec<_> = read
+        .to_arrow(&restored)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].num_rows(), 1);
+    assert_eq!(batches[0].schema().field(0).name(), "_ROW_ID");
+    assert!(builder.new_read().unwrap().to_arrow(&restored).is_err());
+
+    for response in restricted_responses() {
+        *fixture.state.query_response.lock().await = response;
+        assert!(read.authorize_splits(&replay).await.is_err());
+        assert!(builder.new_scan().plan_for_update().await.is_err());
+    }
+    fixture.state.deny_query.store(true, Ordering::SeqCst);
+    assert!(read.authorize_splits(&replay).await.is_err());
+    assert!(read.authorize_splits(&[]).await.is_err());
 }
 
 #[tokio::test]

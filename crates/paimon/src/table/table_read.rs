@@ -367,31 +367,55 @@ impl<'a> TableRead<'a> {
         use super::query_auth::{historical_rule_fields, leaf_names, unsupported, QueryAuthGrant};
         let required = self.table().schema().core_options().query_auth_enabled()
             || splits.iter().any(DataSplit::query_auth_required);
-        if !required
-            || splits
+        if !required {
+            return Ok(splits.to_vec());
+        }
+        let mutation = match &self.kind {
+            TableReadKind::Paimon(read) if read.update_read => Some(read),
+            _ => None,
+        };
+        // Empty mutation batches carry no live grant. They still need the
+        // worker's authorization, just like transported batches.
+        if (mutation.is_none() || !splits.is_empty())
+            && splits
                 .iter()
                 .all(|split| split.query_auth_grant().is_some())
         {
+            if let Some(read) = mutation {
+                read.ensure_authorized_by_splits(&self.table().schema().core_options(), splits)?;
+            }
             return Ok(splits.to_vec());
         }
-        let mut select: Vec<String> = self
-            .read_type()
-            .iter()
-            .map(|field| field.name().into())
-            .collect();
-        select.extend(leaf_names(self.data_predicates()));
-        if let TableReadKind::Paimon(read) = &self.kind {
-            if let Some(predicate) = &read.partition_predicate {
-                select.extend(leaf_names(std::slice::from_ref(predicate)));
+        // A MERGE worker needs the same grant as its planner. _ROW_ID is
+        // internal metadata, never a user column to send in a SELECT request.
+        let select = if mutation.is_some() {
+            None
+        } else {
+            let mut select: Vec<String> = self
+                .read_type()
+                .iter()
+                .map(|field| field.name().into())
+                .collect();
+            select.extend(leaf_names(self.data_predicates()));
+            if let TableReadKind::Paimon(read) = &self.kind {
+                if let Some(predicate) = &read.partition_predicate {
+                    select.extend(leaf_names(std::slice::from_ref(predicate)));
+                }
             }
-        }
-        select.sort();
-        select.dedup();
+            select.sort();
+            select.dedup();
+            Some(select)
+        };
         let fresh = self
             .table()
-            .authorize_read(true, Some(select))
+            .authorize_read(true, select)
             .await?
             .ok_or_else(|| unsupported("transported splits require REST authorization"))?;
+        if mutation.is_some() && !fresh.is_unrestricted_whole_table() {
+            return Err(unsupported(
+                "MERGE requires unrestricted whole-table query authorization",
+            ));
+        }
         let (id, current) = fresh
             .current_schema()
             .ok_or_else(|| unsupported("authorization has no current schema"))?;
@@ -400,6 +424,16 @@ impl<'a> TableRead<'a> {
         for split in splits {
             if split.query_auth_grant().is_some() {
                 restored.push(split.clone());
+                continue;
+            }
+            if mutation.is_some() {
+                if split
+                    .query_auth_response()
+                    .is_some_and(|response| !response.is_unrestricted())
+                {
+                    return Err(unsupported("MERGE cannot reuse a restricted query plan"));
+                }
+                restored.push(split.clone().planned(Some(Arc::clone(&fresh))));
                 continue;
             }
             let grant = if let Some(response) = split.query_auth_response() {
@@ -1410,24 +1444,18 @@ impl<'a> PaimonTableRead<'a> {
                 predicate,
             )));
         }
-        let unrestricted_update = self.update_read
-            && data_splits.iter().all(|split| {
-                split.query_auth_grant().is_some_and(|grant| {
-                    grant.matches_table(self.table) && grant.is_unrestricted_whole_table()
-                })
-            });
         super::query_auth::reject_system_columns(
             self.read_type
                 .iter()
                 .map(|f| f.name())
-                .filter(|name| !unrestricted_update || *name != "_ROW_ID"),
+                .filter(|name| !self.update_read || *name != "_ROW_ID"),
         )?;
         super::query_auth::reject_system_columns(
             filter_columns.iter().map(String::as_str).filter(|name| {
-                !unrestricted_update || !matches!(*name, "_ROW_ID" | "_SEQUENCE_NUMBER")
+                !self.update_read || !matches!(*name, "_ROW_ID" | "_SEQUENCE_NUMBER")
             }),
         )?;
-        if unrestricted_update
+        if self.update_read
             && self.read_type.iter().any(|field| {
                 field.name() == "_ROW_ID" && field != &crate::spec::row_id_data_field()
             })
@@ -1442,8 +1470,9 @@ impl<'a> PaimonTableRead<'a> {
             &self.read_type,
             self.table.schema().fields(),
         )?;
-        let mutation_fields =
-            unrestricted_update.then(|| self.table.schema().fields_with_read_metadata());
+        let mutation_fields = self
+            .update_read
+            .then(|| self.table.schema().fields_with_read_metadata());
         super::query_auth::reject_noncanonical_leaves(
             &self.data_predicates,
             mutation_fields
@@ -1464,6 +1493,11 @@ impl<'a> PaimonTableRead<'a> {
                 return Err(super::query_auth::unsupported(
                     "the grant was issued for a different table, schema or session; re-plan the \
                      scan",
+                ));
+            }
+            if self.update_read && !grant.is_unrestricted_whole_table() {
+                return Err(super::query_auth::unsupported(
+                    "mutation reads require unrestricted whole-table query authorization",
                 ));
             }
             if let Some(predicate) = &self.partition_predicate {
