@@ -1,0 +1,195 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use super::global_index_build_common::GlobalIndexBuildView;
+use super::global_index_freshness::stale_single_column_index_files;
+use super::global_index_scanner::GlobalIndexScanner;
+use super::global_index_types::sorted_run_type;
+use super::source::exclude_row_ranges;
+use super::{merge_row_ranges, GlobalIndexResult, Plan, RowRange, Table};
+use crate::spec::{
+    CoreOptions, DataEvolutionIndexSourceMeta, DataField, DataType, Datum, FileKind,
+    PredicateBuilder,
+};
+use crate::Result;
+
+fn invalid(message: &str) -> crate::Error {
+    crate::Error::DataInvalid {
+        message: format!("{message}; use an ordinary join"),
+        source: None,
+    }
+}
+
+/// Reusable exact scalar lookups at a single Data Evolution snapshot.
+///
+/// Unlike a query scan, a lookup must never expand a gap to a data scan.
+/// The caller still joins the returned rows with the input keys.
+pub struct IndexedLookup {
+    table: Table,
+    field: DataField,
+    scanner: GlobalIndexScanner,
+    required: Vec<RowRange>,
+}
+
+impl Table {
+    /// Validate all live file ranges before dispatching a lookup join.
+    pub async fn new_indexed_lookup(&self, key: &str) -> Result<IndexedLookup> {
+        let schema = self.schema();
+        let core = schema.core_options();
+        core.ensure_read_authorized()?;
+        if !schema.primary_keys().is_empty()
+            || !core.data_evolution_enabled()
+            || !core.row_tracking_enabled()
+        {
+            return Err(invalid(
+                "Indexed lookup requires a data-evolution table with row tracking",
+            ));
+        }
+        if !core.global_index_enabled() {
+            return Err(invalid("Global indexes are disabled"));
+        }
+        let field = schema
+            .fields()
+            .iter()
+            .find(|field| field.name() == key)
+            .ok_or_else(|| invalid("Lookup key is not a table column"))?;
+        if !matches!(
+            field.data_type(),
+            DataType::TinyInt(_)
+                | DataType::SmallInt(_)
+                | DataType::Int(_)
+                | DataType::BigInt(_)
+                | DataType::Char(_)
+                | DataType::VarChar(_)
+        ) {
+            return Err(invalid(
+                "Indexed lookup supports only integer or string keys",
+            ));
+        }
+        let missing = || invalid("A complete single-column BTree or Bitmap index is required");
+        let snapshot = super::time_travel::resolve_snapshot(self)
+            .await?
+            .ok_or_else(missing)?;
+        let snapshot_id = snapshot.id();
+        let table = self.copy_with_pinned_snapshot(Some(&snapshot));
+        let view = GlobalIndexBuildView::capture(&table, Some(snapshot)).await?;
+        let mut entries = Vec::new();
+        let mut coverage = Vec::new();
+        for entry in view.index_entries() {
+            if entry.kind != FileKind::Add
+                || sorted_run_type(&entry.index_file.index_type).is_none()
+            {
+                continue;
+            }
+            let Some(meta) = &entry.index_file.global_index_meta else {
+                continue;
+            };
+            if meta.index_field_id != field.id()
+                || meta
+                    .extra_field_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.is_empty())
+            {
+                continue;
+            }
+            if meta.row_range_start < 0 || meta.row_range_end < meta.row_range_start {
+                return Err(missing());
+            }
+            if !meta
+                .source_meta
+                .as_deref()
+                .and_then(|bytes| DataEvolutionIndexSourceMeta::deserialize(bytes).ok())
+                .is_some_and(|source| source.scan_snapshot_id() <= snapshot_id)
+            {
+                return Err(invalid(
+                    "Lookup key index is stale or missing its source snapshot",
+                ));
+            }
+            coverage.push(RowRange::new(meta.row_range_start, meta.row_range_end));
+            entries.push(entry.clone());
+        }
+        if entries.is_empty() {
+            return Err(missing());
+        }
+        let data = view.manifest_entries(&table, None).await?;
+        let required = super::table_scan::global_index_detail_data_ranges(&data);
+        if !exclude_row_ranges(&required, &merge_row_ranges(coverage)).is_empty() {
+            return Err(invalid("Lookup index coverage is incomplete"));
+        }
+        // An earlier update may have set IGNORE only on the writer.
+        let refs: Vec<_> = entries.iter().collect();
+        if !stale_single_column_index_files(&table, &data, &refs, field)
+            .await?
+            .is_empty()
+        {
+            return Err(invalid("Lookup key index is stale"));
+        }
+        let resolved =
+            GlobalIndexScanner::read_defaults(schema.options(), &entries, schema.fields())?;
+        let options = CoreOptions::new(&resolved);
+        let scanner = GlobalIndexScanner::create_with_fm_options(
+            table.file_io(),
+            table.location(),
+            options.global_index_thread_num()?,
+            options.btree_index_fallback_scan_max_size()?,
+            options.bitmap_index_fallback_scan_max_size()?,
+            &entries,
+            schema.fields(),
+            Default::default(),
+        )?
+        .ok_or_else(missing)?
+        .with_field_options(schema.options(), &entries)?;
+        Ok(IndexedLookup {
+            table,
+            field: field.clone(),
+            scanner,
+            required,
+        })
+    }
+}
+
+impl IndexedLookup {
+    pub fn snapshot(&self) -> &crate::spec::Snapshot {
+        self.table
+            .travel_snapshot()
+            .expect("lookup always pins a non-empty snapshot")
+    }
+
+    pub fn field(&self) -> &DataField {
+        &self.field
+    }
+
+    /// Only the key index selects candidate rows. Additional filters belong to the reader.
+    pub async fn plan(&self, keys: Vec<Datum>) -> Result<Plan> {
+        let ranges = if keys.is_empty() {
+            Vec::new()
+        } else {
+            let predicate = PredicateBuilder::new(self.table.schema().fields())
+                .is_in(self.field.name(), keys)?;
+            self.scanner
+                .matching_exact_ranges(&predicate, &self.required)
+                .await?
+                .ok_or_else(|| invalid("Lookup index cannot evaluate these keys exactly"))?
+        };
+        self.table
+            .new_read_builder()
+            .new_scan()
+            .with_global_index_result(GlobalIndexResult::from_row_ranges(ranges))?
+            .plan()
+            .await
+    }
+}

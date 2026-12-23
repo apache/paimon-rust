@@ -2182,3 +2182,58 @@ def test_conflicting_explicit_selector_and_ordinary_partition_filter_return_no_r
         builder.with_partition_filter({"method": "equal", "field": "dt", "literals": ["p1"]})
         builder.with_filter({"method": "equal", "field": "dt", "literals": ["p3"]})
         assert _read_partition_ids(builder, builder.new_scan().plan()) == []
+
+
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("key, needle", [("id", 1), ("name", "a")])
+def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, needle):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b'), (1, 'a'), (NULL, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    with pytest.raises(ValueError, match="complete"):
+        table.new_indexed_lookup(key)
+    table.new_global_index_build_builder().with_index_type(kind).with_index_column(key).execute()
+    lookup = table.new_indexed_lookup(key)
+    pinned = lookup.snapshot().id()
+    assert not lookup.plan([]).splits()
+    assert not lookup.plan([42 if key == "id" else "absent"]).splits()
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
+    with pytest.raises(ValueError, match="incomplete"):
+        table.new_indexed_lookup(key)
+    plan = lookup.plan([needle, needle])
+    assert plan.snapshot_id() == pinned
+    batches = table.new_read_builder().new_read().read(plan.splits())
+    assert pa.Table.from_batches(batches).column(key).to_pylist() == [needle, needle]
+
+
+def test_indexed_lookup_checks_previous_writer_updates(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("name").execute()
+    builder = table.copy({"global-index.column-update-action": "IGNORE"}).new_batch_write_builder()
+    messages = builder.new_update().update_by_arrow_with_row_id(pa.table({"_ROW_ID": [0], "name": ["c"]}))
+    builder.new_commit().commit(messages)
+    with pytest.raises(ValueError, match="stale"):
+        table.new_indexed_lookup("name")
+
+
+def test_indexed_lookup_preserves_split_partitions(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, p STRING) PARTITIONED BY (p) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, p) VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    plan = table.new_indexed_lookup("id").plan([2])
+    assert [split.partition() for split in plan.splits()] == [{"p": "b"}]
