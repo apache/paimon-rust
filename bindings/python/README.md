@@ -202,24 +202,16 @@ print(batches_tt[0])
 
 ### Split parallelism
 
-For filtered Data Evolution BLOB batch reads without a limit, `read()` and
-`read_arrow()` can use up to 64 workers for descriptors or 32 for budgeted
-payloads and BLOB view lookups. Other reads default to one worker.
-Set `parallelism` to override the default.
+By default, `read()` and `read_arrow()` use one worker except for eligible
+filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
+Set `parallelism` to override the worker count and `ordered=True` to preserve
+split order.
 
-Automatic parallelism for projected or filtered strings requires unordered
-reads with one Parquet input per split. Workers share a 32 MiB budget for
-estimated string output. ROW files, ROW sidecars and unsupported types stay serial by default.
-
-Ready groups return first. Set `ordered=True` to preserve split order and
-disable background Parquet row-group prefetch.
-
-Parallel BLOB reads with known sizes share a `read.blob.output.max-buffered-bytes`
-budget (default 512 MiB per available core, capped at 4 GiB). Pure unknown-size
-groups retain split concurrency unless this option is explicitly set, which
-makes them run alone. Known-size BLOBs remain budgeted when grouped with
-unknown-size splits. Oversized groups also run alone. Decoder memory and
-caller-held batches are excluded. Descriptor reads are unaffected.
+Known-size BLOBs share `read.blob.output.max-buffered-bytes` (512 MiB per
+available core, up to 4 GiB). Oversized groups run alone. Setting the budget
+explicitly also isolates groups with only unknown sizes. The budget excludes
+descriptors, decoder memory and batches held by the caller.
 
 ### Scan statistics
 
