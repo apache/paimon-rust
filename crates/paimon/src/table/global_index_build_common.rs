@@ -39,6 +39,49 @@ pub(crate) mod preparation;
 mod source_tests;
 pub(crate) mod vector;
 
+/// Authorization for one local build. A grant stays on the worker that
+/// requested it and is never part of a captured view or a serialized shard.
+pub(super) struct IndexBuildRead(Option<Arc<super::query_auth::QueryAuthGrant>>);
+
+impl IndexBuildRead {
+    pub(super) async fn authorize(table: &Table) -> Result<Self> {
+        super::write_builder::ensure_paimon_table(table)?;
+        let required = table.schema().core_options().query_auth_enabled();
+        let grant = table.authorize_read(required, None).await?;
+        if required
+            && !grant
+                .as_ref()
+                .is_some_and(|g| g.is_unrestricted_whole_table())
+        {
+            return Err(super::query_auth::unsupported(
+                "index builds require unrestricted whole-table query authorization",
+            ));
+        }
+        Ok(Self(grant))
+    }
+
+    pub(super) fn read(
+        &self,
+        table: &Table,
+        projection: &[&str],
+        splits: Vec<super::DataSplit>,
+    ) -> Result<super::ArrowRecordBatchStream> {
+        let mut builder = table.new_read_builder();
+        builder.with_projection(projection)?;
+        let read = builder.new_read()?;
+        let Some(grant) = &self.0 else {
+            return read.to_arrow(&splits);
+        };
+        // Index entries use physical _ROW_IDs, just like mutation readers.
+        // The reader checks each split's grant against the exact table handle.
+        let splits = splits
+            .into_iter()
+            .map(|s| s.planned(Some(grant.clone())))
+            .collect::<Vec<_>>();
+        read.for_update().to_arrow(&splits)
+    }
+}
+
 /// One source snapshot and its effective index coverage. Builders use this same
 /// immutable view for both gap planning and overlap validation.
 #[derive(Clone, Default)]

@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::full_text_index_build_builder::FullTextIndexBuildBuilder;
-use super::global_index_build_common::{resolve_index_fields, GlobalIndexBuildView, IndexColumns};
+use super::global_index_build_common::{
+    resolve_index_fields, GlobalIndexBuildView, IndexBuildRead, IndexColumns,
+};
 use super::global_index_build_plan::{GlobalIndexBuildPlan, GlobalIndexBuildShard};
 use super::global_index_types::{
     normalize_global_index_type, normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE,
@@ -310,12 +312,19 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     }
 
     async fn prepare_with_view(&self, view: Option<GlobalIndexBuildView>) -> Result<PreparedBuild> {
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+        // Maintenance views and distributed vector builds cannot reuse a
+        // local reader's grant.
+        let kind = normalize_global_index_type(self.index_type.trim());
+        if view.is_some() || kind.is_none_or(crate::vindex::is_vindex_index_type) {
+            self.table
+                .schema()
+                .core_options()
+                .ensure_read_authorized()?;
+        }
+        let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
-        let index_type = normalize_global_index_type(self.index_type.trim()).ok_or_else(|| {
-            Error::Unsupported {
-                message: format!("Unsupported global index type: '{}'", self.index_type),
-            }
+        let index_type = kind.ok_or_else(|| Error::Unsupported {
+            message: format!("Unsupported global index type: '{}'", self.index_type),
         })?;
         if !crate::vindex::is_vindex_index_type(index_type)
             && self.options.contains_key("extra_fields")
@@ -351,7 +360,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             if let Some(filter) = &self.partition_filter {
                 builder.with_partition_filter(filter.clone())?;
             }
-            return Ok(builder.prepare().await?.into());
+            return Ok(builder.prepare(&read).await?.into());
         }
         if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
             let mut builder = FullTextIndexBuildBuilder::new(&table);
@@ -360,7 +369,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
                 super::global_index_options::build_options(&self.options, columns[0], index_type)?,
             );
             builder.partition_filter = self.partition_filter.clone();
-            return Ok(builder.prepare().await?.into());
+            return Ok(builder.prepare(&read).await?.into());
         }
         let mut builder = VindexIndexBuildBuilder::new(&table, index_type);
         builder.view = view;

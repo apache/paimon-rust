@@ -454,6 +454,41 @@ async fn unrestricted_rest_grants_support_existing_mutation_apis() {
     }
 }
 
+#[tokio::test]
+async fn local_index_builds_authorize_once_before_reading_any_shard() {
+    for (kind, field) in [("btree", "id"), ("bitmap", "value"), ("full-text", "p")] {
+        let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+        fixture.append("seed-one", &[(1, "a", 10)], false).await;
+        fixture.append("seed-two", &[(2, "b", 20)], false).await;
+        let mut builder = fixture.table.new_global_index_build_builder();
+        builder.with_index_type(kind).with_index_column(field);
+        let state = &fixture.state;
+        let files = || {
+            fixture
+                .table
+                .file_io()
+                .list_status_recursive(fixture.table.location())
+        };
+        let before = files().await.unwrap().len();
+        assert!(builder.build().await.is_err());
+        state.deny_query.store(false, Ordering::SeqCst);
+        for response in restricted_responses() {
+            *state.query_response.lock().await = response;
+            assert!(matches!(
+                builder.build().await,
+                Err(crate::Error::Unsupported { .. })
+            ));
+        }
+        assert_eq!(files().await.unwrap().len(), before);
+        *state.query_response.lock().await = serde_json::json!({});
+        let requests = state.query_requests.load(Ordering::SeqCst);
+        let messages = builder.build().await.unwrap();
+        assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
+        assert_eq!(messages.len(), 2, "{kind}");
+        assert!(messages.iter().all(|m| !m.new_index_files.is_empty()));
+    }
+}
+
 fn restricted_responses() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({"filter": [serde_json::json!({

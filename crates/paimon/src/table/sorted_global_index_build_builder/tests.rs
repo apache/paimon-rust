@@ -44,7 +44,8 @@ async fn direct_scalar_builder_normalizes_native_type_and_manifest_together() {
                 "fm-index.sa-sample-rate".into(),
                 "1".into(),
             )]));
-        let (_, messages) = build.prepare().await.unwrap();
+        let read = super::IndexBuildRead::authorize(&table).await.unwrap();
+        let (_, messages) = build.prepare(&read).await.unwrap();
         let entries = messages
             .iter()
             .flat_map(|message| {
