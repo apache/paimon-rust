@@ -54,17 +54,38 @@ pub struct SchemaManager {
 /// Removes a per-ID load lock once no caller holds it any more.
 struct LoadTicket<'a> {
     schema_id: i64,
-    lock: Arc<AsyncMutex<()>>,
+    /// Taken in `Drop` so the last reference is released under the map guard.
+    lock: Option<Arc<AsyncMutex<()>>>,
     loading: &'a Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>,
+}
+
+impl LoadTicket<'_> {
+    fn lock(&self) -> Arc<AsyncMutex<()>> {
+        self.lock
+            .as_ref()
+            .expect("load ticket lock is only taken on drop")
+            .clone()
+    }
 }
 
 impl Drop for LoadTicket<'_> {
     fn drop(&mut self) {
         let mut loading = self.loading.lock().unwrap();
+        let Some(lock) = self.lock.take() else {
+            return;
+        };
+        if !loading
+            .get(&self.schema_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &lock))
+        {
+            return;
+        }
+        // Every ticket releases its reference while holding this mutex, so the
+        // count below accounts for all other live tickets.
+        drop(lock);
         if loading
             .get(&self.schema_id)
-            .is_some_and(|lock| Arc::ptr_eq(lock, &self.lock))
-            && Arc::strong_count(&self.lock) == 2
+            .is_some_and(|entry| Arc::strong_count(entry) == 1)
         {
             loading.remove(&self.schema_id);
         }
@@ -89,7 +110,7 @@ impl SchemaManager {
             .clone();
         LoadTicket {
             schema_id,
-            lock,
+            lock: Some(lock),
             loading: &self.loading,
         }
     }
@@ -246,7 +267,7 @@ impl SchemaManager {
         // Only one caller per schema ID reads the file at a time. Other IDs use
         // their own lock and do not wait for this read.
         let ticket = self.load_ticket(schema_id);
-        let _guard = ticket.lock.clone().lock_owned().await;
+        let _guard = ticket.lock().lock_owned().await;
 
         // A concurrent caller may have populated the cache while we waited.
         if let Some(schema) = self.cache.lock().unwrap().get(&schema_id) {
@@ -339,6 +360,27 @@ mod tests {
 
     fn schema_for(id: i64) -> TableSchema {
         TableSchema::new(id, &Schema::builder().build().unwrap())
+    }
+
+    #[test]
+    fn concurrent_ticket_drops_remove_idle_locks() {
+        let manager = SchemaManager::new(memory_file_io(), "memory:/ticket_drops".into());
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let manager = manager.clone();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    for id in 0..50_000 {
+                        let ticket = manager.load_ticket(id);
+                        barrier.wait();
+                        drop(ticket);
+                        barrier.wait();
+                    }
+                });
+            }
+        });
+        assert!(manager.loading.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
