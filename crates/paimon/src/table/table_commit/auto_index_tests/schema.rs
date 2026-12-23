@@ -17,8 +17,8 @@
 
 use super::*;
 use crate::spec::{
-    DataEvolutionIndexSourceMeta, FloatType, IndexFileMeta, PredicateBuilder, SchemaChange,
-    VarCharType,
+    DataEvolutionIndexSourceMeta, FloatType, IndexFileMeta, Predicate, PredicateBuilder,
+    SchemaChange, VarCharType,
 };
 use arrow_array::{ArrayRef, Float32Array, StringArray};
 
@@ -69,16 +69,19 @@ async fn float_messages(table: &Table, id: i32, value: f32) -> Vec<CommitMessage
 }
 
 async fn matching_ids(table: &Table, value: Datum, indexed: bool) -> Vec<i32> {
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("value", value)
+        .unwrap();
+    filtered_ids(table, filter, indexed).await
+}
+
+async fn filtered_ids(table: &Table, filter: Predicate, indexed: bool) -> Vec<i32> {
     let table = table.copy_with_options(HashMap::from([(
         "global-index.enabled".into(),
         indexed.to_string(),
     )]));
     let mut read = table.new_read_builder();
-    read.with_filter(
-        PredicateBuilder::new(table.schema().fields())
-            .equal("value", value)
-            .unwrap(),
-    );
+    read.with_filter(filter);
     let plan = read.new_scan().plan().await.unwrap();
     let batches: Vec<RecordBatch> = read
         .new_read()
@@ -544,6 +547,129 @@ async fn legacy_scalar_files_skip_type_history_validation() {
             let after = indexes(&changed).await;
             assert!(before.iter().all(|entry| after.contains(entry)));
         }
+    }
+}
+
+async fn assert_legacy_bitmap_exact_lookups(
+    written: DataType,
+    values: ArrayRef,
+    current: DataType,
+    first: Datum,
+    second: Datum,
+) {
+    let change_type = |new_data_type| {
+        vec![SchemaChange::UpdateColumnType {
+            field_names: vec!["value".into()],
+            new_data_type,
+            keep_nullability: true,
+        }]
+    };
+    let original = evolve(&scalar_table("bitmap").await, change_type(written)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("value", values),
+    ])
+    .unwrap();
+    let builder = original.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&batch).await.unwrap();
+    TableCommit::new(original.clone(), "legacy-bitmap".into())
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(legacy_payloads(&original).await.len(), 1);
+    let changed = evolve(&original, change_type(current)).await;
+    let builder = PredicateBuilder::new(changed.schema().fields());
+    let keys = vec![first.clone(), second];
+    for (filter, expected) in [
+        (builder.equal("value", first.clone()).unwrap(), vec![1]),
+        (builder.is_in("value", keys.clone()).unwrap(), vec![1, 3]),
+        (builder.not_equal("value", first).unwrap(), vec![0, 2, 3]),
+        (builder.is_not_in("value", keys).unwrap(), vec![0, 2]),
+    ] {
+        let scan = filtered_ids(&changed, filter.clone(), false).await;
+        assert_eq!(scan, expected, "{filter}");
+        assert_eq!(
+            filtered_ids(&changed, filter.clone(), true).await,
+            scan,
+            "{filter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_bitmap_exact_lookups_after_decimal_widening() {
+    use crate::spec::DecimalType;
+    use arrow_array::Decimal128Array;
+
+    // The old little-endian encoding of 128 now decodes as a negative BigInteger.
+    let decimal = |unscaled| Datum::Decimal {
+        unscaled,
+        precision: 19,
+        scale: 0,
+    };
+    assert_legacy_bitmap_exact_lookups(
+        DataType::Decimal(DecimalType::new(18, 0).unwrap()),
+        Arc::new(
+            Decimal128Array::from(vec![-1, 0, 128, 257])
+                .with_precision_and_scale(18, 0)
+                .unwrap(),
+        ),
+        DataType::Decimal(DecimalType::new(19, 0).unwrap()),
+        decimal(0),
+        decimal(257),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_bitmap_exact_lookups_after_string_to_tinyint() {
+    // Probing "6" and "9" as 54 and 57 skips the incompatible two-byte key "55".
+    assert_legacy_bitmap_exact_lookups(
+        DataType::VarChar(VarCharType::string_type()),
+        Arc::new(StringArray::from(vec!["0", "55", "6", "9"])),
+        DataType::TinyInt(crate::spec::TinyIntType::new()),
+        Datum::TinyInt(55),
+        Datum::TinyInt(9),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_bitmap_exact_lookups_keep_verified_shards() {
+    let table = scalar_table("bitmap").await;
+    TableCommit::new(table.clone(), "legacy".into())
+        .commit(messages(&table, vec![1]).await)
+        .await
+        .unwrap();
+    let legacy = legacy_payloads(&table).await;
+    TableCommit::new(table.clone(), "verified".into())
+        .commit(messages(&table, vec![2]).await)
+        .await
+        .unwrap();
+    let entries = indexes(&table).await;
+    assert_eq!(entries.len(), 2);
+    assert!(entries.contains(&legacy[0]));
+
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .is_in("value", vec![Datum::Int(10), Datum::Int(20)])
+        .unwrap();
+    // FAST searches indexed rows only. FULL and DETAIL also read uncovered rows.
+    for (mode, expected) in [
+        ("fast", vec![2]),
+        ("full", vec![1, 2]),
+        ("detail", vec![1, 2]),
+    ] {
+        let table = table.copy_with_options(HashMap::from([(
+            "scalar-index.search-mode".into(),
+            mode.into(),
+        )]));
+        let mut ids = filtered_ids(&table, filter.clone(), true).await;
+        ids.sort_unstable();
+        assert_eq!(ids, expected, "{mode}");
     }
 }
 

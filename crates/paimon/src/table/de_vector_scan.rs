@@ -332,7 +332,7 @@ impl Scan for DeVectorScan {
                 plan.index_entries = entries;
             }
             plan.index_entries = super::global_index_schema::GlobalIndexSchema::new(&plan.table)
-                .filter_entries(plan.index_entries)
+                .filter_entries(plan.index_entries, std::slice::from_ref(filter))
                 .await;
         }
         if let Some(timing) = &mut plan.timing {

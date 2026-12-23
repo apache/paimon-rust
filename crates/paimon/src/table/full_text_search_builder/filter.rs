@@ -155,7 +155,7 @@ pub(super) async fn matching_indexed_rows(
     let scalar_entries = match evaluation.table {
         Some(table) => {
             GlobalIndexSchema::new(table)
-                .filter_entries(scalar_entries)
+                .filter_entries(scalar_entries, std::slice::from_ref(filter))
                 .await
         }
         None => scalar_entries,
