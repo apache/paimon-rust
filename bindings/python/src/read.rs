@@ -1681,7 +1681,14 @@ mod tests {
                 }
             );
             // Full-record readers decode caption even when only id and image are requested.
-            for name in ["data.row", "data.avro", "data.csv"] {
+            for name in [
+                "data.row",
+                "data.avro",
+                "data.csv",
+                "data.csv.gz",
+                "data.csv.zst",
+                "data.text.gz",
+            ] {
                 let file = policy_file(name, 1024, Some(&["id", "caption", "samples"]));
                 assert_eq!(policy(narrow, "id", file).workers, 1, "{name}");
 

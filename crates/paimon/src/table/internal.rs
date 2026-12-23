@@ -47,6 +47,7 @@ pub fn blob_read_layout(
 ) -> BlobReadLayout {
     use super::managed_blob_writer::managed_blob_kind;
     use super::read_execution::{is_video_file, BlobOutputBudget};
+    use crate::arrow::format::decodes_full_record;
 
     if !read
         .read_type()
@@ -58,14 +59,6 @@ pub fn blob_read_layout(
     let table = read.table();
     let schema = table.schema();
     let options = schema.core_options();
-    // ROW, Avro and CSV readers decode even unprojected columns.
-    let decodes_full_record = |path: &str| {
-        path.rsplit_once('.').is_some_and(|(_, ext)| {
-            ["row", "avro", "csv"]
-                .iter()
-                .any(|format| ext.eq_ignore_ascii_case(format))
-        })
-    };
     if options.is_format_table()
         || splits.iter().any(|split| {
             split.data_files().iter().any(|file| {

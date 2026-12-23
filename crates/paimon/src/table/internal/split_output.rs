@@ -69,12 +69,15 @@ pub fn split_output_requirements(
     // Keep paths in their original schema until exact top-level names
     // (which can contain dots) have been resolved.
     let mut paths_by_schema: HashMap<_, HashSet<_>> = HashMap::new();
-    let mut has_orc = false;
+    let mut reads_whole_rows = false;
     for file in splits.iter().flat_map(DataSplit::data_files) {
         let path = file.external_path.as_ref().unwrap_or(&file.file_name);
-        has_orc |= path
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("orc"));
+        // Only Parquet prunes nested fields. Dedicated payload files carry no ROWs.
+        reads_whole_rows |= !path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["parquet", "blob", "video"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        });
         let paths = paths_by_schema.entry(file.schema_id).or_default();
         for path in file.write_cols.iter().flatten() {
             if path.contains('.') {
@@ -128,8 +131,7 @@ pub fn split_output_requirements(
             return SplitOutputRequirements::Unbudgeted;
         }
         // A sibling provider can supply a hidden child for parent nullness.
-        // ORC projects top-level columns and decodes all children of a selected ROW.
-        if has_orc || partial_rows.contains(&source.id()) {
+        if reads_whole_rows || partial_rows.contains(&source.id()) {
             if let DataType::Row(row) = source.data_type() {
                 requirements = requirements.max(field_requirements(row.fields()));
             }
@@ -510,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn orc_decodes_unselected_row_children() {
+    fn top_level_readers_decode_unselected_row_children() {
         for (sibling, expected) in [
             (DataType::Int(IntType::new()), FixedWidth),
             (string(), Strings),
@@ -524,13 +526,19 @@ mod tests {
                 DataField::new(4, "details".into(), sibling),
             ])));
             let read = project_child(&table, "score");
-            let requirements =
-                |input| split_output_requirements(&read, &[split(vec![input], false)]);
+            let requirements = |input| {
+                split_output_requirements(
+                    &read,
+                    &[split(vec![input, file("image.blob", 0, None)], false)],
+                )
+            };
             let mut external = file("data.parquet", 0, None);
             assert_eq!(requirements(external.clone()), FixedWidth);
-            external.external_path = Some("memory:/data.ORC".into());
-            assert_eq!(requirements(external), expected);
-            assert_eq!(requirements(file("data.orc", 0, None)), expected);
+            for name in ["data.orc", "data.json", "data.json.gz", "data.json.zst"] {
+                assert_eq!(requirements(file(name, 0, None)), expected, "{name}");
+                external.external_path = Some(format!("memory:/{}", name.to_ascii_uppercase()));
+                assert_eq!(requirements(external.clone()), expected, "{name}");
+            }
         }
     }
 
