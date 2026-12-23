@@ -115,8 +115,14 @@ impl<'a> GlobalIndexDropBuilder<'a> {
     }
 
     async fn prepare(&self) -> Result<(Option<i64>, Vec<CommitMessage>)> {
-        // Dropping an index reads the index manifest.
-        crate::spec::CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+        super::write_builder::ensure_paimon_table(self.table)?;
+        // Index manifests describe whole files. As for partition deletes, authorize
+        // the entire table before inspecting metadata, even for a dry run.
+        self.table
+            .new_read_builder()
+            .new_scan()
+            .authorize_all_files()
+            .await?;
 
         self.table.ensure_not_branch_reference_for_write()?;
 
