@@ -495,6 +495,11 @@ impl RESTApi {
         let table = identifier.object();
         validate_non_empty_multi(&[(database, "database name"), (table, "table name")])?;
         let path = self.resource_paths.table(database, table);
+        for change in &changes {
+            if let SchemaChange::SetOption { key, .. } = change {
+                crate::spec::validate_schema_option(key)?;
+            }
+        }
         let request = AlterTableRequest::new(changes);
         let _resp: serde_json::Value = self.client.post(&path, &request).await?;
         Ok(())

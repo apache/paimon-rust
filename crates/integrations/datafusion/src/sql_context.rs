@@ -2716,7 +2716,6 @@ impl SQLContext {
             let options = table_schema.core_options();
             if options.table_type().map_err(to_datafusion_error)? != TableType::Table
                 || !table_schema.primary_keys().is_empty()
-                || options.has_time_travel_selector()
                 || options.query_auth_enabled()
             {
                 return Err(DataFusionError::Plan(format!(
@@ -11393,12 +11392,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn time_travel_options_are_dynamic_only() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql("CREATE TABLE paimon.test_db.events (id INT)")
+            .await
+            .unwrap();
+        for ddl in [
+            "CREATE TABLE paimon.test_db.historical (id INT) WITH ('scan.snapshot-id' = '1')",
+            "ALTER TABLE paimon.test_db.events SET ('scan.tag-name' = 'release')",
+        ] {
+            let error = ctx.sql(ddl).await.unwrap_err();
+            assert!(error.to_string().contains("dynamic option"), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn materialized_view_rejects_invalid_sources_and_reserved_output_names() {
         let (_warehouse, ctx) = setup_fs_sql_context().await;
         for ddl in [
             "CREATE TABLE paimon.test_db.keyed (id INT NOT NULL, PRIMARY KEY (id))
              WITH ('bucket' = '1')",
-            "CREATE TABLE paimon.test_db.historical (id INT) WITH ('scan.snapshot-id' = '1')",
             "CREATE TABLE paimon.test_db.protected (id INT) WITH ('query-auth.enabled' = 'true')",
             "CREATE TABLE paimon.test_db.events (id INT) WITH (
                 'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
@@ -11408,7 +11421,6 @@ mod tests {
         }
         for (query, message) in [
             ("SELECT id FROM keyed", "must be a Paimon append table"),
-            ("SELECT id FROM historical", "must be a Paimon append table"),
             ("SELECT id FROM protected", "must be a Paimon append table"),
             ("SELECT 1 AS id", "requires a Paimon append source"),
             (

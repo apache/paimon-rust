@@ -313,8 +313,8 @@ pub use write_builder::WriteBuilder;
 use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
 use crate::spec::{
-    bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
-    TableSchema, SCAN_SELECTORS, SCAN_SNAPSHOT_ID_OPTION,
+    bucket_path, bucket_path_under, scan_selectors, BinaryRow, CoreOptions, DataField,
+    PartitionComputer, Snapshot, TableSchema, SCAN_SNAPSHOT_ID_OPTION,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -669,11 +669,7 @@ impl Table {
     /// on: a time-travel option, a travelled or branch view, or a `$branch_x` /
     /// `$files` name that reads the base table's files.
     pub(crate) fn reads_another_schema(&self) -> Result<bool> {
-        // Presence only; planning validates the selector after adapting
-        // `scan.version`.
-        let travels = !CoreOptions::new(self.schema.options())
-            .configured_time_travel_selectors()
-            .is_empty();
+        let travels = self.schema.core_options().has_time_travel_selector();
         let decorated = self.identifier.branch_name()?.is_some()
             || self.identifier.system_table_name()?.is_some();
         Ok(travels || self.time_traveled || self.branch_reference || decorated)
@@ -908,7 +904,7 @@ impl Table {
         // (a time-travelled schema then has no matching snapshot anymore, and
         // scans of such a copy fail until `copy_with_time_travel` re-resolves
         // it). Unrelated options keep the snapshot/schema pair intact.
-        let selector_changed = extra.keys().any(|k| SCAN_SELECTORS.contains(&k.as_str()));
+        let selector_changed = scan_selectors().any(|key| extra.contains_key(key));
         Self {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
@@ -956,7 +952,7 @@ impl Table {
         let options_only = branch == self.branch && schema.has_same_definition(&self.schema);
         let mut applied_dynamic_option_keys = HashSet::new();
         if options_only {
-            for key in SCAN_SELECTORS.iter().copied().chain([
+            for key in scan_selectors().chain([
                 "scan.bucket",
                 "incremental-between-scan-mode",
                 "incremental-between-tag-to-snapshot",
@@ -979,9 +975,8 @@ impl Table {
             let schema = self
                 .schema
                 .copy_with_replaced_dynamic_options(schema.options().clone());
-            let changed = SCAN_SELECTORS
-                .iter()
-                .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
+            let changed = scan_selectors()
+                .any(|key| schema.options().get(key) != self.schema.options().get(key));
             return Ok(Self {
                 schema,
                 travel_snapshot: if changed {
@@ -1040,7 +1035,7 @@ impl Table {
     /// `None` captures an empty view, which remains empty after later commits.
     pub fn copy_with_pinned_snapshot(&self, snapshot: Option<&Snapshot>) -> Self {
         let mut options = self.schema.options().clone();
-        for &selector in SCAN_SELECTORS {
+        for selector in scan_selectors() {
             options.remove(selector);
         }
         options.remove("incremental-between-scan-mode");
@@ -1207,9 +1202,11 @@ impl Table {
         };
         // Reject unimplemented scan options on the merged view before any IO, so
         // both table-level and per-read options are covered.
-        CoreOptions::new(table.schema().options()).validate_scan_options()?;
-        // travel_to_snapshot returns Ok(None) without IO when the merged
-        // options contain no selector.
+        let options = table.schema().core_options();
+        options.validate_scan_options()?;
+        if !options.has_time_travel_selector() {
+            return Ok(table);
+        }
         let resolved = time_travel::travel_to_snapshot(
             &table.snapshot_manager(),
             &table.tag_manager(),
