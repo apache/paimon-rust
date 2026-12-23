@@ -52,6 +52,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 mod sequence_group;
+pub(super) use sequence_group::check_run_count;
 use sequence_group::History;
 
 /// Output row indices, one list per sorted run.
@@ -349,7 +350,10 @@ impl KeyValueFileWriter {
                 let (merged, merged_seq, runs) = self
                     .merge_partial_update_rows(&combined, seq_array.as_ref(), &sorted_indices)
                     .await?;
-                sequence_group::check_run_count(runs.len())?;
+                check_run_count(runs.len())?;
+                if let Some(history) = &mut self.history {
+                    history.reduced |= merged.num_rows() < num_rows;
+                }
                 let mut runs = runs.into_iter();
                 let last = runs.next_back().map(UInt32Array::from).unwrap_or_else(|| {
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap())
@@ -733,7 +737,7 @@ impl KeyValueFileWriter {
     /// Merge each independently reducible range. Each run contains at most
     /// one row per key, including when the physical writer rolls files.
     async fn merge_partial_update_rows(
-        &self,
+        &mut self,
         batch: &RecordBatch,
         seq_array: &Int64Array,
         sorted_indices: &UInt32Array,
@@ -1011,11 +1015,13 @@ impl KeyValueFileWriter {
     /// Flush remaining buffer and return all written file metadata.
     pub(crate) async fn prepare_commit(&mut self) -> Result<PreparedFiles> {
         self.flush().await?;
-        if let Some(history) = &mut self.history {
-            history.prepare(&self.written_files, &self.config).await?;
-        }
+        let check_from_snapshot = self
+            .history
+            .as_mut()
+            .and_then(|history| history.prepare(&self.written_files, self.next_sequence_number));
         self.managed_blob_writer.prepare_commit().await?;
         Ok(PreparedFiles {
+            check_from_snapshot,
             data_files: std::mem::take(&mut self.written_files),
             changelog_files: std::mem::take(&mut self.written_changelog_files),
         })
@@ -1980,7 +1986,7 @@ mod tests {
                 .into(),
                 "true".into(),
             );
-            let writer =
+            let mut writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
             let (merged, _) = match engine {
@@ -2048,7 +2054,7 @@ mod tests {
         let sorted = UInt32Array::from(vec![1, 3, 2, 0]);
         let sequence = Int64Array::from(vec![0, 1, 2, 3]);
         for engine in [MergeEngine::PartialUpdate, MergeEngine::Aggregation] {
-            let writer = KeyValueFileWriter::new(
+            let mut writer = KeyValueFileWriter::new(
                 FileIOBuilder::new("memory").build().unwrap(),
                 test_write_config(engine),
                 0,
@@ -2148,7 +2154,7 @@ mod tests {
                 "partial-update.remove-record-on-sequence-group".into(),
                 "seq".into(),
             );
-            let writer =
+            let mut writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
             let (merged, _, deletes) = writer
@@ -2274,7 +2280,7 @@ mod tests {
                     .table_options
                     .insert("fields.value.ignore-retract".into(), "true".into());
             }
-            let writer =
+            let mut writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
             let (merged, _, deletes) = writer
@@ -2543,7 +2549,7 @@ mod tests {
                     DataType::VarChar(crate::spec::VarCharType::string_type()),
                 ),
             ];
-            let writer =
+            let mut writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
             let schema = Arc::new(ArrowSchema::new(vec![

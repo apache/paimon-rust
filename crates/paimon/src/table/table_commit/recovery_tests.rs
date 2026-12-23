@@ -177,6 +177,110 @@ async fn concurrent_appends_rebase_without_losing_files_or_reusing_row_ids() {
     assert_eq!(names, ["a.parquet", "b.parquet"]);
 }
 
+async fn first_value_table() -> Table {
+    use crate::spec::{IntType, Schema};
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("version", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .primary_key(["id"])
+        .option("bucket", "2")
+        .option("write-only", "true")
+        .option("merge-engine", "partial-update")
+        .option("fields.version.sequence-group", "value")
+        .option("partial-update.remove-record-on-sequence-group", "version")
+        .option("fields.value.aggregate-function", "first_value")
+        .build()
+        .unwrap();
+    crate::table::maintenance_test_utils::table(TableSchema::new(0, &schema))
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn first_value_retry_rechecks_bucket_history_and_run_limit() {
+    // Both commits reach publication on the empty snapshot. Only the retry
+    // can see the winner's files, irrespective of which writer won.
+    for (baseline, other_bucket, count, conflict) in [
+        (Some(0), 0, 1, Some("Partial-update bucket changed")),
+        (Some(0), 1, 1, None),
+        (None, 0, 128, None),
+        (None, 0, 129, Some("258 overlapping sorted runs")),
+    ] {
+        let table = first_value_table().await;
+        let publisher = Arc::new(RacingTablePublisher {
+            manager: table.snapshot_manager(),
+            barrier: tokio::sync::Barrier::new(2),
+        });
+        let stage = |user: &str, bucket| {
+            let mut commit = TableCommit::new(table.clone(), user.into());
+            commit.snapshot_commit = publisher.clone();
+            commit.commit_min_retry_wait_ms = 0;
+            commit.commit_max_retry_wait_ms = 0;
+            let files = (0..count)
+                .map(|n| test_data_file(&format!("{user}-{n}.parquet"), 1))
+                .collect();
+            let mut message = CommitMessage::new(vec![], bucket, files);
+            message.check_from_snapshot = baseline;
+            (commit, vec![message])
+        };
+        let (first, a) = stage("a", 0);
+        let (second, b) = stage("b", other_bucket);
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(first.commit(a), second.commit(b))
+        })
+        .await
+        .unwrap();
+        let errors = [a, b]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect::<Vec<_>>();
+        if let Some(reason) = conflict {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].to_string().contains(reason), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(
+            table
+                .snapshot_manager()
+                .get_latest_snapshot_id()
+                .await
+                .unwrap(),
+            Some(if conflict.is_some() { 1 } else { 2 })
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_value_checks_unreduced_bucket_sequences_and_runs_in_mixed_commits() {
+    let table = first_value_table().await;
+    let commit = TableCommit::new(table, "mixed".into());
+    let mut reduced = append_message("reduced.parquet");
+    reduced.bucket = 1;
+    reduced.check_from_snapshot = Some(0);
+    let mut initial = append_message("initial.parquet");
+    initial.new_files[0].max_sequence_number = 1;
+    commit.commit(vec![initial]).await.unwrap();
+
+    for (sequence, count, reason) in [
+        (0, 1, "Partial-update bucket changed"),
+        (2, 256, "257 overlapping sorted runs"),
+    ] {
+        let files = (0..count)
+            .map(|i| {
+                let mut file = test_data_file(&format!("raw-{i}.parquet"), 1);
+                file.min_sequence_number = sequence + i;
+                file.max_sequence_number = sequence + i;
+                file
+            })
+            .collect();
+        let raw = CommitMessage::new(vec![], 0, files);
+        let error = commit.commit(vec![reduced.clone(), raw]).await.unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn unsupported_publication_preserves_prepared_data() {
     let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
@@ -569,14 +673,14 @@ async fn explicit_row_id_update_still_checks_indexed_columns() {
     );
 }
 
-struct ConcurrentDvCommit {
+struct CommitBeforePublish {
     table: Table,
     change: &'static str,
     calls: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
-impl SnapshotCommit for ConcurrentDvCommit {
+impl SnapshotCommit for CommitBeforePublish {
     async fn commit(
         &self,
         _: Option<&str>,
@@ -606,6 +710,45 @@ impl SnapshotCommit for ConcurrentDvCommit {
 }
 
 #[tokio::test]
+async fn first_value_retry_rechecks_each_bucket_snapshot() {
+    let table = first_value_table().await;
+    let mut commit = TableCommit::new(table.clone(), "mixed".into());
+    let mut first = append_message("first.parquet");
+    first.check_from_snapshot = Some(0);
+    let mut initial = append_message("initial.parquet");
+    initial.bucket = 1;
+    commit.commit(vec![initial]).await.unwrap();
+    let mut second = append_message("second.parquet");
+    second.bucket = 1;
+    second.check_from_snapshot = Some(1);
+
+    // The first attempt is valid. A truncate wins publication, so the retry
+    // must notice that bucket 1 lost its input even though bucket 0 is empty.
+    let publisher = Arc::new(CommitBeforePublish {
+        table: table.clone(),
+        change: "delete",
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    commit.snapshot_commit = publisher.clone();
+    commit.commit_min_retry_wait_ms = 0;
+    commit.commit_max_retry_wait_ms = 0;
+    let error = commit.commit(vec![second, first]).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+    assert_eq!(publisher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        table
+            .snapshot_manager()
+            .get_latest_snapshot_id()
+            .await
+            .unwrap(),
+        Some(2)
+    );
+}
+
+#[tokio::test]
 async fn dv_retry_revalidates_data_files_and_vectors() {
     for change in ["append", "delete", "dv"] {
         let io = test_file_io();
@@ -615,7 +758,7 @@ async fn dv_retry_revalidates_data_files_and_vectors() {
         commit.commit(vec![append_message("data")]).await.unwrap();
         commit.commit_min_retry_wait_ms = 0;
         commit.commit_max_retry_wait_ms = 0;
-        let publisher = Arc::new(ConcurrentDvCommit {
+        let publisher = Arc::new(CommitBeforePublish {
             table: commit.table.clone(),
             change,
             calls: std::sync::atomic::AtomicUsize::new(0),

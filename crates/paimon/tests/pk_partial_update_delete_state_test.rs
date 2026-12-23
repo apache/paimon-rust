@@ -24,7 +24,7 @@ use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::spec::{DataType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME};
-use paimon::table::Table;
+use paimon::table::{CommitMessage, Table, TableCommit, COMMIT_MESSAGE_SERIALIZER_VERSION};
 
 const FIELDS: [&str; 6] = [
     "id",
@@ -86,8 +86,13 @@ fn group_options(composite: bool, aggregate: bool) -> Vec<(&'static str, &'stati
 }
 
 async fn table(options: &[(&str, &str)]) -> Table {
+    table_with_partitions(options, &[]).await
+}
+
+async fn table_with_partitions(options: &[(&str, &str)], partitions: &[&str]) -> Table {
     let mut builder = Schema::builder()
-        .primary_key(["id"])
+        .partition_keys(partitions.iter().copied())
+        .primary_key(partitions.iter().copied().chain(["id"]))
         .option("bucket", "1")
         .option("merge-engine", "partial-update");
     for field in FIELDS {
@@ -105,11 +110,23 @@ async fn table(options: &[(&str, &str)]) -> Table {
 }
 
 async fn write(table: &Table, events: &[Event]) {
-    let kinds = Int8Array::from_iter_values(events.iter().map(|event| event.kind.to_value()));
-    write_with_kinds(table, events, kinds).await;
+    write_with_kinds(table, events, event_kinds(events)).await;
+}
+
+fn event_kinds(events: &[Event]) -> Int8Array {
+    Int8Array::from_iter_values(events.iter().map(|event| event.kind.to_value()))
 }
 
 async fn write_with_kinds(table: &Table, events: &[Event], kinds: Int8Array) {
+    let (commit, messages) = prepare(table, events, kinds).await;
+    commit.commit(messages).await.unwrap();
+}
+
+async fn prepare(
+    table: &Table,
+    events: &[Event],
+    kinds: Int8Array,
+) -> (TableCommit, Vec<CommitMessage>) {
     let mut fields = FIELDS
         .iter()
         .map(|name| Field::new(*name, ArrowType::Int32, *name != "id"))
@@ -134,8 +151,7 @@ async fn write_with_kinds(table: &Table, events: &[Event], kinds: Int8Array) {
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
     writer.write_arrow_batch(&batch).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    builder.new_commit().commit(messages).await.unwrap();
+    (builder.new_commit(), writer.prepare_commit().await.unwrap())
 }
 
 async fn write_layout(table: &Table, events: &[Event], boundaries: usize) {
@@ -149,6 +165,10 @@ async fn write_layout(table: &Table, events: &[Event], boundaries: usize) {
 }
 
 async fn assert_projections(table: &Table, expected: Option<[Option<i32>; 6]>, boundaries: usize) {
+    assert_rows(table, expected.as_slice(), boundaries).await;
+}
+
+async fn assert_rows(table: &Table, expected: &[[Option<i32>; 6]], boundaries: usize) {
     for projection in [FIELDS.to_vec(), vec!["id"], vec!["right_value"], vec![]] {
         let mut builder = table.new_read_builder();
         builder.with_projection(&projection).unwrap();
@@ -176,14 +196,17 @@ async fn assert_projections(table: &Table, expected: Option<[Option<i32>; 6]>, b
                 );
             }
         }
-        let expected_rows: Vec<Vec<Option<i32>>> = expected
+        let mut expected_rows: Vec<Vec<Option<i32>>> = expected
+            .iter()
             .map(|values| {
-                vec![projection
+                projection
                     .iter()
                     .map(|name| values[FIELDS.iter().position(|field| field == name).unwrap()])
-                    .collect()]
+                    .collect()
             })
-            .unwrap_or_default();
+            .collect();
+        actual.sort_unstable();
+        expected_rows.sort_unstable();
         assert_eq!(
             actual, expected_rows,
             "boundaries={boundaries:b}, projection={projection:?}"
@@ -564,8 +587,7 @@ async fn whole_row_delete_restarts_first_value_aggregation() {
     }
 }
 
-#[tokio::test]
-async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
+fn stale_delete_options() -> Vec<(&'static str, &'static str)> {
     let mut options = group_options(false, true);
     options.extend([
         (
@@ -574,9 +596,11 @@ async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
         ),
         ("fields.left_value.ignore-retract", "true"),
     ]);
-    // Sequence 10 makes the DELETE at 3 a retraction even when the writer
-    // only sees the right group's update before it. Keep 20 + 10 - 5 + 7.
-    let events = [
+    options
+}
+
+fn stale_delete_history() -> [Event; 4] {
+    [
         event(
             RowKind::Insert,
             (Some(10), Some(70)),
@@ -591,7 +615,183 @@ async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
             (Some(4), Some(7)),
             None,
         ),
+    ]
+}
+
+async fn prepare_first_partition() -> (Table, TableCommit, Vec<CommitMessage>) {
+    let mut options = stale_delete_options();
+    options.push(("write-only", "true"));
+    let table = table_with_partitions(&options, &["seq_tie"]).await;
+    let first = [INITIAL, RESTORED];
+    let (commit, messages) = prepare(&table, &first, event_kinds(&first)).await;
+    assert_eq!(messages[0].check_from_snapshot, Some(0));
+    let initial = event(
+        RowKind::Insert,
+        (Some(500), Some(10)),
+        (None, None),
+        Some(2),
+    );
+    write(&table, &[initial]).await;
+    (table, commit, messages)
+}
+
+#[tokio::test]
+async fn mixed_partitions_reject_stale_reduction_after_truncate() {
+    let (table, commit, mut messages) = prepare_first_partition().await;
+    let left = |kind, seq, value| event(kind, (Some(seq), value), (None, None), Some(2));
+    let updates = [
+        left(RowKind::Insert, 1, Some(11)),
+        left(RowKind::Delete, 2, None),
+        left(RowKind::Insert, 3, Some(33)),
+        left(RowKind::Insert, 4, Some(44)),
     ];
+    let (_, second) = prepare(&table, &updates, event_kinds(&updates)).await;
+    assert_eq!(second[0].check_from_snapshot, Some(1));
+    messages.extend(second);
+    commit.truncate_table().await.unwrap();
+
+    // The DELETE was stale at snapshot 1, but must remove the prefix now.
+    let result = commit.commit(messages.clone()).await;
+    assert_projections(&table, None, 0).await;
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+    commit.abort(&messages).await.unwrap();
+    write(&table, &updates).await;
+    assert_projections(&table, Some(left(RowKind::Insert, 4, Some(33)).values), 0).await;
+}
+
+#[tokio::test]
+async fn mixed_partitions_accept_fresh_raw_and_reduced_updates() {
+    let updates = [501, 502, 503, 504].map(|seq| {
+        event(
+            RowKind::Insert,
+            (Some(seq), Some(20)),
+            (None, None),
+            Some(2),
+        )
+    });
+    for (rows, baseline) in [(&updates[..1], None), (&updates[..], Some(1))] {
+        let (table, commit, mut messages) = prepare_first_partition().await;
+        let (_, second) = prepare(&table, rows, event_kinds(rows)).await;
+        assert_eq!(second[0].check_from_snapshot, baseline);
+        messages.extend(second);
+        commit.commit(messages).await.unwrap();
+        let first = [Some(1), Some(3), Some(10), Some(1), Some(20), Some(1)];
+        let mut second = rows.last().unwrap().values;
+        second[2] = Some(10);
+        assert_rows(&table, &[first, second], 0).await;
+    }
+}
+
+#[tokio::test]
+async fn mixed_partitions_keep_sequence_check_with_unrelated_delete() {
+    use paimon::spec::{Datum, PredicateBuilder};
+
+    let (table, commit, mut messages) = prepare_first_partition().await;
+    let insert = |partition, seq| {
+        event(
+            RowKind::Insert,
+            (Some(seq), Some(seq)),
+            (None, None),
+            Some(partition),
+        )
+    };
+    let row = [insert(2, 504)];
+    let (_, raw) = prepare(&table, &row, event_kinds(&row)).await;
+    assert_eq!(raw[0].check_from_snapshot, None);
+    messages.extend(raw);
+
+    // Partition 2 has advanced past the prepared file's sequence. Deleting
+    // partition 3 in the same commit must not let that file interleave.
+    write(&table, &[insert(2, 501), insert(2, 502), insert(3, 1)]).await;
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .equal("seq_tie", Datum::Int(3))
+        .unwrap();
+    let removed = table
+        .new_write_builder()
+        .new_update()
+        .unwrap()
+        .delete_by_predicate(Some(predicate))
+        .await
+        .unwrap();
+    assert!(!removed[0].deleted_files.is_empty());
+    messages.extend(removed);
+    let error = commit.commit(messages).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_insert_makes_prepared_delete_stale() {
+    // Reserve sequence zero for another key so the concurrent INSERT sorts
+    // before every prepared update to id 1. The padding tombstone stays hidden.
+    let mut padding = DELETED;
+    padding.values[0] = Some(2);
+    let [initial, prefix, delete, restored] = stale_delete_history();
+    let events = [
+        padding,
+        prefix,
+        delete,
+        restored,
+        event(
+            RowKind::Insert,
+            (Some(12), Some(90)),
+            (Some(5), Some(9)),
+            None,
+        ),
+    ];
+    // If the reduction is published first, an older prepared INSERT must
+    // not be allowed to sort ahead of the DELETE that discarded its prefix.
+    let reverse = table(&stale_delete_options()).await;
+    let (other, insert) = prepare(&reverse, &[initial], event_kinds(&[initial])).await;
+    write(&reverse, &events).await;
+    let error = other.commit(insert).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+
+    let table = table(&stale_delete_options()).await;
+    let (commit, prepared) = prepare(&table, &events, event_kinds(&events)).await;
+    let decoded = CommitMessage::deserialize(
+        COMMIT_MESSAGE_SERIALIZER_VERSION,
+        &prepared[0].serialize().unwrap(),
+    )
+    .unwrap();
+    let (other, insert) = prepare(&table, &[initial], event_kinds(&[initial])).await;
+    // Submitting both writers in one commit must not bypass the conflict check.
+    let combined = [insert.clone(), prepared.clone()].concat();
+    let error = commit.commit(combined).await.unwrap_err();
+    assert!(
+        error.to_string().contains("same partition and bucket"),
+        "{error}"
+    );
+    other.commit(insert).await.unwrap();
+    let error = commit.commit(vec![decoded]).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+    assert_projections(&table, Some(initial.values), 0).await;
+    commit.abort(&prepared).await.unwrap();
+
+    // The DELETE at 3 can only retract 5. It cannot discard the preceding 10.
+    write(&table, &events).await;
+    let expected = [Some(1), Some(12), Some(70), Some(5), Some(41), None];
+    assert_projections(&table, Some(expected), 1).await;
+}
+
+#[tokio::test]
+async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
+    let options = stale_delete_options();
+    // Sequence 10 makes the DELETE at 3 a retraction even when the writer
+    // only sees the right group's update before it. Keep 20 + 10 - 5 + 7.
+    let events = stale_delete_history();
     let expected = [Some(1), Some(11), Some(70), Some(4), Some(32), None];
     assert_all_layouts(&options, &events, expected).await;
 

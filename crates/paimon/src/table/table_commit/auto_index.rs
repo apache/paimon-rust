@@ -190,7 +190,7 @@ impl TableCommit {
                     entries: vec![],
                     changelog_entries: vec![],
                     new_index_entries: commit.messages_to_index_entries(&messages),
-                    check_from_snapshot: None,
+                    snapshots: CommitSnapshots::default(),
                 };
                 let resolved = match commit
                     .resolve_commit(&mut plan, &latest, None, false, None)

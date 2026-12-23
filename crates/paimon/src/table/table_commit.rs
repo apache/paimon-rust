@@ -607,7 +607,7 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
+        let snapshots = self.commit_snapshots(&commit_messages)?;
         // Never delete CommitMessage files on failure. A previous attempt may
         // have published them even when the caller received an exception.
         self.commit_with_maintenance(
@@ -615,7 +615,7 @@ impl TableCommit {
                 entries,
                 changelog_entries,
                 new_index_entries,
-                check_from_snapshot,
+                snapshots,
             },
             None,
             commit_identifier,
@@ -656,13 +656,13 @@ impl TableCommit {
         let entries = self.messages_to_entries(&commit_messages);
         let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
         let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
+        let snapshots = self.commit_snapshots(&commit_messages)?;
         self.commit_with_maintenance(
             CommitEntriesPlan::Direct {
                 entries,
                 changelog_entries,
                 new_index_entries,
-                check_from_snapshot,
+                snapshots,
             },
             Some(expected_snapshot_id),
             commit_identifier,
@@ -764,14 +764,14 @@ impl TableCommit {
             }
         }
 
-        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
+        let snapshots = self.commit_snapshots(&commit_messages)?;
 
         self.commit_with_maintenance(
             CommitEntriesPlan::Overwrite {
                 partition_filter,
                 new_entries,
                 new_index_entries,
-                check_from_snapshot,
+                snapshots,
                 cached_snapshot: None,
                 cached_entries: Vec::new(),
                 full_scan_count: 0,
@@ -1002,7 +1002,7 @@ impl TableCommit {
                 partition_filter: Some(partition_filter),
                 new_entries: vec![],
                 new_index_entries: vec![],
-                check_from_snapshot: None,
+                snapshots: CommitSnapshots::default(),
                 cached_snapshot: None,
                 cached_entries: Vec::new(),
                 full_scan_count: 0,
@@ -1078,7 +1078,7 @@ impl TableCommit {
                 partition_filter: None,
                 new_entries: vec![],
                 new_index_entries: vec![],
-                check_from_snapshot: None,
+                snapshots: CommitSnapshots::default(),
                 cached_snapshot: None,
                 cached_entries: Vec::new(),
                 full_scan_count: 0,
@@ -1306,7 +1306,10 @@ impl TableCommit {
                             entries,
                             changelog_entries: vec![],
                             new_index_entries: vec![],
-                            check_from_snapshot: latest_snapshot.as_ref().map(Snapshot::id),
+                            snapshots: CommitSnapshots {
+                                earliest: latest_snapshot.as_ref().map(Snapshot::id),
+                                ..Default::default()
+                            },
                         };
                         // The original writer may publish this checkpoint
                         // during the rewrite, before our first CAS attempt.
@@ -2246,7 +2249,7 @@ impl TableCommit {
                         retry_state,
                         entries,
                         &CommitKind::COMPACT,
-                        None,
+                        &CommitSnapshots::default(),
                     )
                     .await?;
                 // File identity alone does not detect metadata-only changes.
@@ -2331,10 +2334,11 @@ impl TableCommit {
                 entries,
                 changelog_entries,
                 new_index_entries,
-                check_from_snapshot,
+                snapshots,
             } => {
                 validate_file_entries(entries.iter())?;
 
+                let check_from_snapshot = &snapshots.earliest;
                 let kind = direct_commit_kind(entries, new_index_entries);
                 let has_partition_bucket_counts = entries
                     .iter()
@@ -2351,7 +2355,9 @@ impl TableCommit {
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
                     || (!entries.is_empty()
-                        && (check_from_snapshot.is_some() || adds_global_index))
+                        && (check_from_snapshot.is_some()
+                            || adds_global_index
+                            || self.has_first_value_resets()?))
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let discard_duplicates = self.discard_duplicate_files
@@ -2388,7 +2394,7 @@ impl TableCommit {
                             &base,
                             &entries,
                             &kind,
-                            *check_from_snapshot,
+                            snapshots,
                         )
                         .await
                     {
@@ -2464,16 +2470,16 @@ impl TableCommit {
                     .await?;
                 validate_file_entries(entries.iter())?;
 
-                let (partition_filter, new_index_entries, check_from_snapshot) = match plan {
+                let (partition_filter, new_index_entries, snapshots) = match plan {
                     CommitEntriesPlan::Overwrite {
                         partition_filter,
                         new_index_entries,
-                        check_from_snapshot,
+                        snapshots,
                         ..
                     } => (
                         partition_filter.clone(),
                         new_index_entries.clone(),
-                        *check_from_snapshot,
+                        snapshots,
                     ),
                     CommitEntriesPlan::Direct { .. } | CommitEntriesPlan::Compact { .. } => {
                         unreachable!()
@@ -2485,7 +2491,7 @@ impl TableCommit {
                         retry_state,
                         &entries,
                         &CommitKind::OVERWRITE,
-                        check_from_snapshot,
+                        snapshots,
                     )
                     .await?;
 
@@ -2496,7 +2502,7 @@ impl TableCommit {
                         IndexChanges::Overwrite {
                             entries: &new_index_entries,
                             partition_filter: partition_filter.as_ref(),
-                            check_from_snapshot,
+                            check_from_snapshot: snapshots.earliest,
                         },
                     )
                     .await?;
@@ -2899,7 +2905,7 @@ impl TableCommit {
         retry_state: Option<&RetryState>,
         commit_entries: &[ManifestEntry],
         commit_kind: &CommitKind,
-        check_from_snapshot: Option<i64>,
+        snapshots: &CommitSnapshots,
     ) -> Result<Option<Vec<ManifestEntry>>> {
         let base_data_files = self
             .resolve_conflict_base_entries(latest_snapshot, retry_state, commit_entries)
@@ -2909,7 +2915,7 @@ impl TableCommit {
             &base_data_files,
             commit_entries,
             commit_kind,
-            check_from_snapshot,
+            snapshots,
         )
         .await?;
         Ok(Some(base_data_files))
@@ -2999,7 +3005,7 @@ impl TableCommit {
         base_entries: &[ManifestEntry],
         delta_entries: &[ManifestEntry],
         commit_kind: &CommitKind,
-        check_from_snapshot: Option<i64>,
+        snapshots: &CommitSnapshots,
     ) -> Result<()> {
         self.check_delete_entries_against_base(base_entries, delta_entries)?;
         validate_file_entries(base_entries.iter().chain(delta_entries))?;
@@ -3011,6 +3017,17 @@ impl TableCommit {
         all_entries.extend(delta_entries.iter().cloned());
         let merged_entries = merge_active_entries(all_entries);
         self.check_total_bucket_conflicts(&merged_entries)?;
+        if *commit_kind != CommitKind::COMPACT && self.has_first_value_resets()? {
+            self.check_first_value_buckets(
+                latest_snapshot,
+                base_entries,
+                delta_entries,
+                &merged_entries,
+                snapshots,
+            )
+            .await?;
+        }
+        let check_from_snapshot = snapshots.earliest;
         self.check_fixed_bucket_ownership_conflicts(
             latest_snapshot,
             delta_entries,
@@ -3029,6 +3046,116 @@ impl TableCommit {
         self.check_row_id_range_conflicts(commit_kind, check_from_snapshot, &merged_entries)?;
         self.check_row_id_from_snapshot(latest_snapshot, delta_entries, check_from_snapshot)
             .await
+    }
+
+    fn has_first_value_resets(&self) -> Result<bool> {
+        let schema = self.table.schema();
+        let partial = crate::spec::PartialUpdateConfig::new(schema.options());
+        Ok(partial.is_enabled()
+            && partial.has_first_value_resets(schema.fields(), schema.primary_keys())?)
+    }
+
+    async fn check_first_value_buckets(
+        &self,
+        latest: Option<&Snapshot>,
+        base: &[ManifestEntry],
+        delta: &[ManifestEntry],
+        merged: &[ManifestEntry],
+        snapshots: &CommitSnapshots,
+    ) -> Result<()> {
+        use super::merge_tree_split_generator::{pack_sorted_runs_by, KeyComparator};
+        use super::table_read::MAX_MERGE_INPUT_STREAMS;
+
+        let mut buckets = HashMap::new();
+        for entry in delta
+            .iter()
+            .filter(|entry| *entry.kind() == FileKind::Add && entry.bucket() >= 0)
+        {
+            let key = (partition_key(entry.partition()), entry.bucket());
+            let (first, _) = buckets.entry(key).or_insert_with(|| (i64::MAX, Vec::new()));
+            *first = (*first).min(entry.file().min_sequence_number);
+        }
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        // Only reduced buckets depend on their captured files. Read each
+        // distinct snapshot once, excluding buckets prepared against others.
+        let mut changed = false;
+        for (&id, reduced) in &snapshots.first_value_buckets {
+            if id == latest.map_or(0, Snapshot::id) {
+                continue;
+            }
+            let keys = reduced
+                .iter()
+                .map(|(partition, bucket)| (partition.as_slice(), *bucket))
+                .collect::<HashSet<_>>();
+            let affected =
+                |e: &&ManifestEntry| keys.contains(&(partition_key(e.partition()), e.bucket()));
+            let captured = if id == 0 {
+                Vec::new()
+            } else {
+                let snapshot = self.snapshot_manager.get_snapshot(id).await?;
+                let entries = delta.iter().filter(affected).collect::<Vec<_>>();
+                let filter = self.build_entries_partition_filter(&entries)?;
+                self.scan_snapshot_entries(&Some(snapshot), filter.as_ref())
+                    .await?
+            };
+            let inputs = |entries: &[ManifestEntry]| {
+                entries
+                    .iter()
+                    .filter(affected)
+                    .map(commit_file_identifier)
+                    .collect::<HashSet<_>>()
+            };
+            if inputs(&captured) != inputs(base) {
+                changed = true;
+                break;
+            }
+        }
+        // Even unreduced rows can invalidate an already committed reduction
+        // if their bucket sequence places them inside its discarded history.
+        // Only files replaced by this commit stop constraining sequence order.
+        let removed = delta
+            .iter()
+            .filter(|e| *e.kind() == FileKind::Delete)
+            .map(commit_file_identifier)
+            .collect::<HashSet<_>>();
+        let interleaved = base.iter().any(|e| {
+            buckets
+                .get(&(partition_key(e.partition()), e.bucket()))
+                .is_some_and(|(first, _)| *first < e.file().max_sequence_number)
+                && !removed.contains(&commit_file_identifier(e))
+        });
+
+        // Count runs on the actual publication attempt, including any files
+        // committed since prepare or since a failed snapshot CAS.
+        if merged.len() > MAX_MERGE_INPUT_STREAMS {
+            for entry in merged {
+                if let Some((_, files)) =
+                    buckets.get_mut(&(partition_key(entry.partition()), entry.bucket()))
+                {
+                    files.push(entry.file());
+                }
+            }
+            let comparator = KeyComparator::from_table_schema(self.table.schema());
+            for (_, files) in buckets
+                .into_values()
+                .filter(|(_, files)| files.len() > MAX_MERGE_INPUT_STREAMS)
+            {
+                let count = match &comparator {
+                    Some(cmp) => pack_sorted_runs_by(files, cmp, |file| file).len(),
+                    None => files.len(),
+                };
+                super::kv_file_writer::check_run_count(count)?;
+            }
+        }
+        if changed || interleaved {
+            return Err(crate::Error::DataInvalid {
+                message: "Partial-update bucket changed before publication. Prepare the write again against the latest snapshot.".into(),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     async fn check_fixed_bucket_ownership_conflicts(
@@ -3978,6 +4105,39 @@ impl TableCommit {
         Ok(stats_map.into_values().collect())
     }
 
+    fn commit_snapshots(&self, messages: &[CommitMessage]) -> Result<CommitSnapshots> {
+        let mut snapshots = CommitSnapshots {
+            earliest: self.check_from_snapshot(messages)?,
+            ..Default::default()
+        };
+        if snapshots.earliest.is_some() && self.has_first_value_resets()? {
+            // A second message for this bucket is just as capable of
+            // invalidating a reduction as a concurrent snapshot.
+            let mut buckets = HashMap::new();
+            for message in messages.iter().filter(|m| !m.new_files.is_empty()) {
+                let partition = partition_key(&message.partition);
+                let reduced = message.check_from_snapshot.is_some();
+                if buckets
+                    .insert((partition, message.bucket), reduced)
+                    .is_some_and(|prior| prior || reduced)
+                {
+                    return Err(crate::Error::DataInvalid {
+                        message: "Cannot combine reduced partial updates with another write to the same partition and bucket".into(),
+                        source: None,
+                    });
+                }
+                if let Some(id) = message.check_from_snapshot.filter(|_| message.bucket >= 0) {
+                    snapshots
+                        .first_value_buckets
+                        .entry(id)
+                        .or_default()
+                        .push((partition.to_vec(), message.bucket));
+                }
+            }
+        }
+        Ok(snapshots)
+    }
+
     /// Java's configureRowIdCheckFromMessages requires one Data Evolution
     /// baseline. An earlier snapshot's nextRowId would hide concurrent writes
     /// to rows first seen by a later writer.
@@ -4135,6 +4295,14 @@ fn build_partition_stats_row(datums: &[Option<Datum>], data_types: &[DataType]) 
     builder.build_serialized()
 }
 
+#[derive(Default)]
+struct CommitSnapshots {
+    earliest: Option<i64>,
+    // A reduction depends on its own input files, even when other writers
+    // in the same commit prepared against an earlier snapshot.
+    first_value_buckets: HashMap<i64, Vec<PartitionBucketKey>>,
+}
+
 /// Plan for resolving commit entries.
 enum CommitEntriesPlan {
     /// Replace unchanged data files and atomically publish generated changelogs.
@@ -4155,14 +4323,14 @@ enum CommitEntriesPlan {
         entries: Vec<ManifestEntry>,
         changelog_entries: Vec<ManifestEntry>,
         new_index_entries: Vec<IndexManifestEntry>,
-        check_from_snapshot: Option<i64>,
+        snapshots: CommitSnapshots,
     },
     /// Overwrite with optional partition filter.
     Overwrite {
         partition_filter: Option<PartitionFilter>,
         new_entries: Vec<ManifestEntry>,
         new_index_entries: Vec<IndexManifestEntry>,
-        check_from_snapshot: Option<i64>,
+        snapshots: CommitSnapshots,
         cached_snapshot: Option<Box<Snapshot>>,
         cached_entries: Vec<ManifestEntry>,
         full_scan_count: usize,
@@ -4935,7 +5103,7 @@ mod tests {
             partition_filter,
             new_entries,
             new_index_entries: vec![],
-            check_from_snapshot: None,
+            snapshots: CommitSnapshots::default(),
             cached_snapshot: None,
             cached_entries: Vec::new(),
             full_scan_count: 0,

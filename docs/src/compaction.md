@@ -576,8 +576,12 @@ idempotent after its read snapshot expires.
 
 For first-value fields with sequence-group removal, the writer may read the
 bucket's keys and sequence columns to determine which updates it can combine.
-It keeps order-sensitive inputs in separate runs. If preserving their order
-would exceed the 256-run limit, the write fails before publishing the files.
+It keeps order-sensitive inputs in separate runs. A commit fails if another
+writer changes the bucket used to combine updates or if the prepared rows
+would sort before already committed updates. Prepare the original updates
+again against the latest snapshot. Each commit attempt also
+checks the resulting bucket against the 256-run limit. If the new files would
+exceed that limit, compact the existing runs before retrying the write.
 
 ## Lookup changelog producer
 
