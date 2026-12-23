@@ -234,13 +234,9 @@ fn orc_rejects_incompatible_logical_types_before_opening_files() {
         DataType::Row(RowType::new(vec![])),
         DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![])))),
     ] {
-        let table = table(
-            Schema::builder()
-                .column("x", ty.clone())
-                .option("file.format", "orc")
-                .build()
-                .unwrap(),
-        );
+        // Dynamic overrides must still be checked by the writer after schema validation.
+        let table = table(Schema::builder().column("x", ty.clone()).build().unwrap())
+            .copy_with_options([("file.format".into(), "orc".into())].into());
         let error = table
             .new_write_builder()
             .new_write()
