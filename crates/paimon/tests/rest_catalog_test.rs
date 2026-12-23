@@ -4290,6 +4290,24 @@ async fn guarded(name: &str, columns: &[&str]) -> Guarded {
     }
 }
 
+#[tokio::test]
+async fn test_query_auth_index_drop_requires_an_unrestricted_grant() {
+    let g = guarded("index_drop", &["id", "other"]).await;
+    let mut drop = g.table.new_global_index_drop_builder();
+    drop.with_index_type("btree").with_index_column("id");
+
+    // Authorize even when there is no snapshot, and refresh on each call.
+    g.set_rules(&[], &[]);
+    assert!(drop.build().await.unwrap().is_empty());
+    g.set_rules(&[int_leaf(0, "id", "GREATER_THAN", 0)], &[]);
+    assert_refused(drop.with_dry_run(true).execute().await.unwrap_err());
+    g.set_rules(&[], &[("other", field_ref_mask(0, "id", "INT"))]);
+    assert_refused(drop.with_dry_run(false).execute().await.unwrap_err());
+    assert_refused(drop.build().await.unwrap_err());
+    g.set_rules(&[], &[]);
+    assert_eq!(drop.execute().await.unwrap(), 0);
+}
+
 async fn plan_err(table: &Table, why: &str) -> paimon::Error {
     table
         .new_read_builder()
