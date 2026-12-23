@@ -27,7 +27,10 @@ use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
 use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
-use paimon::table::internal::{blob_read_layout, BlobReadLayout, SplitPartitions};
+use paimon::table::internal::{
+    blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
+    SplitPartitions,
+};
 use paimon::table::{
     ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, RowRange,
     StreamTableScan, Table, TableRead,
@@ -1020,67 +1023,40 @@ pub struct PyTableRead {
 const DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM: usize = 64;
 const DEFAULT_BLOB_SPLIT_PARALLELISM: usize = 32;
 
-fn default_split_parallelism(
+#[derive(Debug, PartialEq, Eq)]
+struct SplitPolicy {
+    workers: usize,
+    budget_strings: bool,
+}
+
+fn default_split_policy(
     read: &TableRead<'_>,
     splits: &[DataSplit],
     filtered_without_limit: bool,
-) -> usize {
-    if !filtered_without_limit || splits.len() <= 1 || splits.iter().any(DataSplit::is_streaming) {
-        return 1;
-    }
-    // Binary-backed and vector columns have no output byte budget, even in a mixed projection.
-    if read
-        .read_type()
-        .iter()
-        .any(|field| contains_unbudgeted_wide_type(field.data_type()))
-    {
-        return 1;
+) -> SplitPolicy {
+    let serial = SplitPolicy {
+        workers: 1,
+        budget_strings: false,
+    };
+    if !filtered_without_limit || splits.len() <= 1 {
+        return serial;
     }
     let cap = match blob_read_layout(read, splits) {
         BlobReadLayout::Descriptors => DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM,
         BlobReadLayout::ViewDescriptors | BlobReadLayout::Budgeted => {
             DEFAULT_BLOB_SPLIT_PARALLELISM
         }
-        BlobReadLayout::NoBlob | BlobReadLayout::Unknown => 1,
+        BlobReadLayout::NoBlob | BlobReadLayout::Unknown => return serial,
     };
-    splits.len().min(cap)
-}
-
-fn contains_leaf(ty: &DataType, test: fn(&DataType) -> bool) -> bool {
-    match ty {
-        DataType::Array(array) => contains_leaf(array.element_type(), test),
-        DataType::Map(map) => {
-            contains_leaf(map.key_type(), test) || contains_leaf(map.value_type(), test)
-        }
-        DataType::Multiset(set) => contains_leaf(set.element_type(), test),
-        DataType::Row(row) => row
-            .fields()
-            .iter()
-            .any(|field| contains_leaf(field.data_type(), test)),
-        _ => test(ty),
+    let budget_strings = match split_output_requirements(read, splits) {
+        SplitOutputRequirements::Unbudgeted => return serial,
+        SplitOutputRequirements::Strings => true,
+        SplitOutputRequirements::FixedWidth => false,
+    };
+    SplitPolicy {
+        workers: splits.len().min(cap),
+        budget_strings,
     }
-}
-
-fn contains_unbudgeted_wide_type(ty: &DataType) -> bool {
-    contains_leaf(ty, |leaf| {
-        matches!(
-            leaf,
-            DataType::Binary(_)
-                | DataType::VarBinary(_)
-                | DataType::Geometry(_)
-                | DataType::Geography(_)
-                | DataType::Variant(_)
-                | DataType::Vector(_)
-        )
-    })
-}
-
-fn projects_strings(read: &TableRead<'_>) -> bool {
-    read.read_type().iter().any(|field| {
-        contains_leaf(field.data_type(), |ty| {
-            matches!(ty, DataType::Char(_) | DataType::VarChar(_))
-        })
-    })
 }
 
 impl PyTableRead {
@@ -1113,18 +1089,20 @@ impl PyTableRead {
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
             let read = builder.new_read().map_err(to_py_err)?;
-            let automatic = parallelism.is_none();
-            let parallelism = parallelism.unwrap_or_else(|| {
-                default_split_parallelism(
+            let (read, parallelism) = if let Some(workers) = parallelism {
+                (read, workers)
+            } else {
+                let policy = default_split_policy(
                     &read,
                     &splits,
                     self.filter.is_some() && self.limit.is_none(),
-                )
-            });
-            let read = if automatic && parallelism > 1 && projects_strings(&read) {
-                read.with_split_output_budget()
-            } else {
-                read
+                );
+                let read = if policy.budget_strings {
+                    read.with_split_output_budget()
+                } else {
+                    read
+                };
+                (read, policy.workers)
             };
             let read = read
                 .with_parallelism(parallelism)
@@ -1147,15 +1125,12 @@ impl PyTableRead {
     /// Lazily read the given splits as PyArrow RecordBatches.
     /// Core owns split scheduling, the global row limit and cancellation.
     /// ordered=True retains the supplied split order; the default emits ready groups first.
-    /// With parallelism=None, reads using with_filter without LIMIT can use up to
-    /// 64 split workers for BLOB descriptors or 32 for budgeted BLOBs and
-    /// BLOB view descriptor lookups. Reads without a BLOB projection or
-    /// with additional BINARY, VARBINARY, GEOMETRY, GEOGRAPHY, VARIANT or
-    /// VECTOR columns use one worker, as do
-    /// unfiltered reads, limited reads and plans containing streaming splits.
-    /// For string projections, automatic workers share a 32 MiB estimate of decoded
-    /// byte arrays across splits. This requires unordered Data Evolution reads with
-    /// one Parquet input per split and no ROW sidecars. Otherwise, reads use one worker.
+    /// Filtered Data Evolution batch reads without LIMIT can use up to 64 workers
+    /// for BLOB descriptors or 32 for budgeted payloads and BLOB view lookups.
+    /// Strings in projections or filters share a 32 MiB estimated output budget
+    /// across unordered splits with one Parquet input each. ROW files, ROW sidecars,
+    /// unbudgeted fields (such as ARRAY<INT>) and other unsupported plans default
+    /// to one worker.
     #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
     fn read_arrow(
         &self,
@@ -1582,7 +1557,7 @@ mod tests {
 
     fn all_columns_parallelism(table: &Table, splits: &[DataSplit], filtered: bool) -> usize {
         let read = table.new_read_builder().new_read().unwrap();
-        default_split_parallelism(&read, splits, filtered)
+        default_split_policy(&read, splits, filtered).workers
     }
 
     #[test]
@@ -1631,11 +1606,12 @@ mod tests {
             let mut builder = table.new_read_builder();
             builder.with_projection(projection).unwrap();
             let read = builder.new_read().unwrap();
+            let policy = default_split_policy(&read, &splits, true);
             assert_eq!(
-                projects_strings(&read),
+                policy.budget_strings,
                 projection.contains(&"caption") || projection.contains(&"tags")
             );
-            default_split_parallelism(&read, &splits, true)
+            policy.workers
         };
         assert_eq!(workers(&["id"]), 1);
         assert_eq!(workers(&["data"]), 1);
@@ -1644,6 +1620,71 @@ mod tests {
         assert_eq!(workers(&["caption", "image"]), 64);
         assert_eq!(workers(&["tags", "image"]), 64);
         assert_eq!(all_columns_parallelism(&table, &[], true), 1);
+    }
+
+    #[test]
+    fn automatic_workers_account_for_filter_fields_collections_and_row_inputs() {
+        use paimon::spec::PredicateBuilder;
+
+        for descriptors in [true, false] {
+            let schema = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("caption", DataType::VarChar(VarCharType::string_type()))
+                .column(
+                    "samples",
+                    DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
+                )
+                .column("image", DataType::Blob(BlobType::new()))
+                .option("data-evolution.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .option("blob-as-descriptor", descriptors.to_string())
+                .build()
+                .unwrap();
+            let table = policy_table(TableSchema::new(0, &schema));
+            let policy = |projection: &[&str], filter: &str, file: DataFileMeta| {
+                let mut builder = table.new_read_builder();
+                builder.with_projection(projection).unwrap();
+                builder.with_filter(
+                    PredicateBuilder::new(table.schema().fields())
+                        .is_not_null(filter)
+                        .unwrap(),
+                );
+                let read = builder.new_read().unwrap();
+                let blob = policy_file("image.blob", 1024, Some(&["image"]));
+                let split = policy_split(vec![file, blob]);
+                default_split_policy(&read, &[split.clone(), split], true)
+            };
+            let narrow = &["id", "image"];
+            let parquet = policy_file("data.parquet", 1024, Some(&["id", "caption", "samples"]));
+            assert_eq!(
+                policy(narrow, "id", parquet.clone()),
+                SplitPolicy {
+                    workers: 2,
+                    budget_strings: false
+                }
+            );
+            assert_eq!(
+                policy(narrow, "caption", parquet.clone()),
+                SplitPolicy {
+                    workers: 2,
+                    budget_strings: true
+                }
+            );
+            assert_eq!(
+                policy(&["id", "image", "samples"], "id", parquet.clone()).workers,
+                1
+            );
+            assert_eq!(
+                policy(narrow, "id", policy_file("data.row", 1024, None)).workers,
+                1
+            );
+            let mut external = parquet.clone();
+            external.external_path = Some("memory:/external.ROW".into());
+            assert_eq!(policy(narrow, "id", external).workers, 1);
+            let mut sidecar = parquet;
+            sidecar.extra_files.push("data.row".into());
+            assert_eq!(policy(narrow, "id", sidecar).workers, 1);
+        }
     }
 
     #[test]
@@ -1863,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn payload_policy_includes_nested_managed_blob_fields() {
+    fn nested_blob_collections_stay_serial() {
         let blob = DataType::Blob(BlobType::new());
         for ty in [
             DataType::Array(ArrayType::new(blob.clone())),
@@ -1884,7 +1925,7 @@ mod tests {
             let split = policy_split(vec![policy_file("images.blob", 1024, Some(&["images"]))]);
             assert_eq!(
                 all_columns_parallelism(&table, &[split.clone(), split], true),
-                2
+                1
             );
         }
     }

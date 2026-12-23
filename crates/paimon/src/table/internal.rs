@@ -58,7 +58,20 @@ pub fn blob_read_layout(
     let table = read.table();
     let schema = table.schema();
     let options = schema.core_options();
-    if options.is_format_table() {
+    // ROW readers decode the full block, including unprojected wide columns.
+    // Check external paths and sparse-read sidecars as well as the main input.
+    let is_row = |path: &str| {
+        path.rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("row"))
+    };
+    if options.is_format_table()
+        || splits.iter().any(|split| {
+            split.data_files().iter().any(|file| {
+                is_row(&split.data_file_path(file))
+                    || file.extra_files.iter().any(|name| is_row(name))
+            })
+        })
+    {
         return BlobReadLayout::Unknown;
     }
     let views = options.blob_view_fields();
