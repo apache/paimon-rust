@@ -113,6 +113,76 @@ async fn concurrent_appends_rebase_without_losing_files_or_reusing_row_ids() {
 }
 
 #[tokio::test]
+async fn first_value_retry_rechecks_bucket_history_and_run_limit() {
+    use crate::spec::{IntType, Schema};
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("version", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .primary_key(["id"])
+        .option("bucket", "2")
+        .option("write-only", "true")
+        .option("merge-engine", "partial-update")
+        .option("fields.version.sequence-group", "value")
+        .option("partial-update.remove-record-on-sequence-group", "version")
+        .option("fields.value.aggregate-function", "first_value")
+        .build()
+        .unwrap();
+    // Both commits reach publication on the empty snapshot. Only the retry
+    // can see the winner's files, irrespective of which writer won.
+    for (baseline, other_bucket, count, conflict) in [
+        (Some(0), 0, 1, Some("Partial-update bucket changed")),
+        (Some(0), 1, 1, None),
+        (None, 0, 128, None),
+        (None, 0, 129, Some("258 overlapping sorted runs")),
+    ] {
+        let (table, _) =
+            crate::table::maintenance_test_utils::table(TableSchema::new(0, &schema)).await;
+        let publisher = Arc::new(RacingTablePublisher {
+            manager: table.snapshot_manager(),
+            barrier: tokio::sync::Barrier::new(2),
+        });
+        let stage = |user: &str, bucket| {
+            let mut commit = TableCommit::new(table.clone(), user.into());
+            commit.snapshot_commit = publisher.clone();
+            commit.commit_min_retry_wait_ms = 0;
+            commit.commit_max_retry_wait_ms = 0;
+            let files = (0..count)
+                .map(|n| test_data_file(&format!("{user}-{n}.parquet"), 1))
+                .collect();
+            let mut message = CommitMessage::new(vec![], bucket, files);
+            message.check_from_snapshot = baseline;
+            (commit, vec![message])
+        };
+        let (first, a) = stage("a", 0);
+        let (second, b) = stage("b", other_bucket);
+        let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(first.commit(a), second.commit(b))
+        })
+        .await
+        .unwrap();
+        let errors = [a, b]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect::<Vec<_>>();
+        if let Some(reason) = conflict {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].to_string().contains(reason), "{errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        assert_eq!(
+            table
+                .snapshot_manager()
+                .get_latest_snapshot_id()
+                .await
+                .unwrap(),
+            Some(if conflict.is_some() { 1 } else { 2 })
+        );
+    }
+}
+
+#[tokio::test]
 async fn unsupported_publication_preserves_prepared_data() {
     let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
         .unwrap()

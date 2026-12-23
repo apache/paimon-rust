@@ -152,6 +152,11 @@ pub(super) struct BucketSequence {
     pub(super) files: Vec<DataFileMeta>,
 }
 
+pub(super) struct PartitionSequences {
+    pub(super) snapshot_id: i64,
+    pub(super) buckets: HashMap<i32, BucketSequence>,
+}
+
 /// TableWrite writes Arrow RecordBatches to Paimon data files.
 ///
 /// Each (partition, bucket) pair gets its own writer held in a HashMap.
@@ -194,7 +199,7 @@ pub struct TableWrite {
     changelog_file_prefix: String,
     changelog_file_format: String,
     changelog_file_compression: String,
-    partition_seq_cache: HashMap<Vec<u8>, HashMap<i32, BucketSequence>>,
+    partition_seq_cache: HashMap<Vec<u8>, PartitionSequences>,
     sequence_snapshot: Option<Option<Snapshot>>,
     restore_snapshot_id: Option<i64>,
     commit_user: String,
@@ -608,7 +613,7 @@ impl TableWrite {
         table: &Table,
         sequence_snapshot: Option<Option<Snapshot>>,
         partition_bytes: &[u8],
-    ) -> crate::Result<HashMap<i32, BucketSequence>> {
+    ) -> crate::Result<PartitionSequences> {
         let latest_snapshot = match sequence_snapshot {
             Some(snapshot) => snapshot,
             None => {
@@ -616,7 +621,10 @@ impl TableWrite {
                 snapshot_manager.get_latest_snapshot().await?
             }
         };
-        let mut bucket_seq: HashMap<i32, BucketSequence> = HashMap::new();
+        let mut sequences = PartitionSequences {
+            snapshot_id: latest_snapshot.as_ref().map_or(0, Snapshot::id),
+            buckets: HashMap::new(),
+        };
         if let Some(snapshot) = latest_snapshot {
             let partial = PartialUpdateConfig::new(table.schema().options());
             let keep_files = partial.is_enabled()
@@ -631,14 +639,14 @@ impl TableWrite {
             for entry in &entries {
                 let bucket = entry.bucket();
                 let max_seq = entry.file().max_sequence_number;
-                let current = bucket_seq.entry(bucket).or_default();
+                let current = sequences.buckets.entry(bucket).or_default();
                 current.next = current.next.max(max_seq + 1);
                 if keep_files {
                     current.files.push(entry.file().clone());
                 }
             }
         }
-        Ok(bucket_seq)
+        Ok(sequences)
     }
 
     pub(super) async fn pin_sequence_snapshot(&mut self) -> Result<i64> {
@@ -1768,6 +1776,7 @@ impl TableWrite {
                         }
                     }
                     let mut message = CommitMessage::new(partition_bytes, bucket, files.data_files);
+                    message.check_from_snapshot = files.check_from_snapshot;
                     message.new_changelog_files = files.changelog_files;
                     messages.push(message);
                 }
@@ -2085,7 +2094,7 @@ impl TableWrite {
         Ok(self
             .partition_seq_cache
             .get(partition_bytes)
-            .and_then(|m| m.get(&bucket))
+            .and_then(|m| m.buckets.get(&bucket))
             .map(|state| state.next)
             .unwrap_or(0))
     }
@@ -2098,10 +2107,10 @@ impl TableWrite {
         partition_bytes: &[u8],
     ) -> Result<FileWriter> {
         let next_seq = self.next_bucket_sequence(partition_bytes, bucket).await?;
-        let files = self
-            .partition_seq_cache
-            .get_mut(partition_bytes)
-            .and_then(|buckets| buckets.get_mut(&bucket))
+        let partition = self.partition_seq_cache.get_mut(partition_bytes);
+        let snapshot_id = partition.as_ref().map(|p| p.snapshot_id);
+        let files = partition
+            .and_then(|p| p.buckets.get_mut(&bucket))
             .map(|state| std::mem::take(&mut state.files))
             .unwrap_or_default();
 
@@ -2139,6 +2148,7 @@ impl TableWrite {
                 &self.table,
                 partition_bytes,
                 files,
+                snapshot_id,
                 !self.is_overwrite && self.sequence_snapshot.is_none(),
             )
             .with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())

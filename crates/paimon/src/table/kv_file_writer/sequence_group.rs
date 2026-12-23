@@ -17,7 +17,6 @@
 
 use super::*;
 use crate::spec::BinaryRow;
-use crate::table::merge_tree_split_generator::{pack_sorted_runs_by, KeyComparator};
 use crate::table::table_read::MAX_MERGE_INPUT_STREAMS;
 use crate::table::{DataSplit, Table, TableWrite};
 use arrow_row::{OwnedRow, Rows};
@@ -33,11 +32,13 @@ pub(super) struct History {
     table: Table,
     partition: Vec<u8>,
     files: Vec<DataFileMeta>,
+    snapshot_id: Option<i64>,
     refresh: bool,
-    prepared: bool,
+    prepared_next: Option<i64>,
+    pub(super) reduced: bool,
 }
 
-pub(super) fn check_run_count(count: usize) -> Result<()> {
+pub(in crate::table) fn check_run_count(count: usize) -> Result<()> {
     if count > MAX_MERGE_INPUT_STREAMS {
         return Err(crate::Error::Unsupported {
             message: format!(
@@ -49,49 +50,38 @@ pub(super) fn check_run_count(count: usize) -> Result<()> {
 }
 
 impl History {
-    async fn active_files(&self, bucket: i32) -> Result<Vec<DataFileMeta>> {
-        if self.refresh && self.prepared {
-            // Compaction can replace prepared files while this writer is
-            // retained. Refresh only a known committed prefix and keep later
-            // prepares that have not reached a snapshot yet.
-            let mut buckets =
-                TableWrite::scan_partition_sequence_numbers(&self.table, None, &self.partition)
-                    .await?;
-            if let Some(mut active) = buckets.remove(&bucket).filter(|active| {
-                self.files
-                    .iter()
-                    .any(|f| f.max_sequence_number + 1 == active.next)
-            }) {
-                active.files.extend(
-                    self.files
-                        .iter()
-                        .filter(|f| f.min_sequence_number >= active.next)
-                        .cloned(),
-                );
-                return Ok(active.files);
-            }
+    async fn refresh_after_prepare(&mut self, bucket: i32) -> Result<bool> {
+        let Some(next) = self.prepared_next else {
+            return Ok(true);
+        };
+        let mut active =
+            TableWrite::scan_partition_sequence_numbers(&self.table, None, &self.partition).await?;
+        let current = active.buckets.remove(&bucket).unwrap_or_default();
+        // An earlier prepare may still be in flight. Only reduce against a
+        // committed prefix that ends where this writer resumed.
+        if current.next != next {
+            return Ok(false);
         }
-        Ok(self.files.clone())
+        self.files = current.files;
+        self.snapshot_id = Some(active.snapshot_id);
+        self.prepared_next = None;
+        Ok(true)
     }
 
-    pub(super) async fn prepare(
-        &mut self,
-        files: &[DataFileMeta],
-        config: &KeyValueWriteConfig,
-    ) -> Result<()> {
-        if !files.is_empty() && self.files.len() + files.len() > MAX_MERGE_INPUT_STREAMS {
-            self.files = self.active_files(config.bucket).await?;
-            // The limit applies to overlapping runs, not disjoint rolled files.
-            let runs = pack_sorted_runs_by(
-                self.files.iter().chain(files).collect(),
-                &KeyComparator::new(config.primary_key_types.clone()),
-                |file| file,
-            );
-            check_run_count(runs.len())?;
+    pub(super) fn prepare(&mut self, files: &[DataFileMeta], next: i64) -> Option<i64> {
+        if self.refresh {
+            if !files.is_empty() {
+                self.prepared_next = Some(next);
+                self.files.clear();
+            }
+        } else {
+            self.files.extend_from_slice(files);
         }
-        self.prepared |= !files.is_empty();
-        self.files.extend_from_slice(files);
-        Ok(())
+        // Only reductions depend on the exact input snapshot. The committer
+        // also checks that new sequences don't precede already published rows.
+        std::mem::take(&mut self.reduced)
+            .then_some(self.snapshot_id)
+            .flatten()
     }
 }
 
@@ -149,6 +139,7 @@ impl KeyValueFileWriter {
         table: &Table,
         partition: &[u8],
         files: Vec<DataFileMeta>,
+        snapshot_id: Option<i64>,
         refresh: bool,
     ) -> Self {
         if self.preserve_first_value_resets {
@@ -156,8 +147,10 @@ impl KeyValueFileWriter {
                 table: table.clone(),
                 partition: partition.to_vec(),
                 files,
+                snapshot_id,
                 refresh,
-                prepared: false,
+                prepared_next: None,
+                reduced: false,
             }));
         }
         self
@@ -175,7 +168,7 @@ impl KeyValueFileWriter {
         if keys.is_empty() || (history.files.is_empty() && self.written_files.is_empty()) {
             return Ok(previous);
         }
-        let mut files = history.active_files(self.config.bucket).await?;
+        let mut files = history.files.clone();
         files.extend_from_slice(&self.written_files);
         let split = DataSplit::builder()
             .with_snapshot(0)
@@ -227,7 +220,7 @@ impl KeyValueFileWriter {
     }
 
     pub(super) async fn plan_first_values(
-        &self,
+        &mut self,
         batch: &RecordBatch,
         rows: &[MergeRow],
         key_rows: &Rows,
@@ -262,6 +255,14 @@ impl KeyValueFileWriter {
         }
         if repeated.is_empty() {
             return Ok(plan);
+        }
+        if let Some(history) = &mut self.history {
+            if !history.refresh_after_prepare(self.config.bucket).await? {
+                for range in repeated {
+                    plan.insert(range.start, range.map(|i| i..i + 1).collect());
+                }
+                return Ok(plan);
+            }
         }
         let options = PartialUpdateConfig::new(&self.config.table_options);
         let functions = options

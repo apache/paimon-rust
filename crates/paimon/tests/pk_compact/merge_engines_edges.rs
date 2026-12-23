@@ -60,15 +60,52 @@ async fn first_value_compacts_adds_that_cross_an_earlier_sequence() {
     }
 }
 
-#[tokio::test]
-async fn reversed_updates_preserve_other_aggregates_across_prepares() {
-    let table = partial(&[
+async fn reversed_updates_table() -> Table {
+    partial(&[
         ("fields.version.sequence-group", "value,other"),
         ("partial-update.remove-record-on-sequence-group", "version"),
         ("fields.value.aggregate-function", "first_value"),
         ("fields.other.aggregate-function", "last_non_null_value"),
     ])
-    .await;
+    .await
+}
+
+#[tokio::test]
+async fn concurrent_reversed_updates_remain_compactable() {
+    let table = reversed_updates_table().await;
+    write_batch(&table, &update(Some(500), Some(10), None, 0)).await;
+    let prepare = |versions: std::ops::RangeInclusive<i32>| async {
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        let updates = versions
+            .map(|v| update(Some(v), Some(v), Some(v), 0))
+            .collect::<Vec<_>>();
+        let batch = arrow_select::concat::concat_batches(&updates[0].schema(), &updates).unwrap();
+        writer.write_arrow_batch(&batch).await.unwrap();
+        (builder.new_commit(), writer.prepare_commit().await.unwrap())
+    };
+    // Both writers prepared against just the initial file.
+    let (a, first) = prepare(1..=128).await;
+    let (b, second) = prepare(129..=256).await;
+    a.commit(first).await.unwrap();
+    let error = b.commit(second.clone()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("257 overlapping sorted runs"),
+        "{error}"
+    );
+    b.abort(&second).await.unwrap();
+    assert_eq!(compact(&table).await.rows_written, 1);
+    assert_eq!(state(&table).await, vec![(Some(500), Some(128), Some(1))]);
+
+    let (b, second) = prepare(129..=256).await;
+    b.commit(second).await.unwrap();
+    assert_eq!(compact(&table).await.rows_written, 1);
+    assert_eq!(state(&table).await, vec![(Some(500), Some(256), Some(1))]);
+}
+
+#[tokio::test]
+async fn reversed_updates_preserve_other_aggregates_across_prepares() {
+    let table = reversed_updates_table().await;
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
     writer

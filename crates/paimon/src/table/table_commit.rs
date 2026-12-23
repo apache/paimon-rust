@@ -2343,7 +2343,9 @@ impl TableCommit {
                 let detect_conflicts = check_append_files
                     || kind == CommitKind::OVERWRITE
                     || (!entries.is_empty()
-                        && (check_from_snapshot.is_some() || adds_global_index))
+                        && (check_from_snapshot.is_some()
+                            || adds_global_index
+                            || self.has_first_value_resets()?))
                     || has_partition_bucket_counts
                     || has_postpone_entries;
                 let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
@@ -2986,6 +2988,16 @@ impl TableCommit {
         all_entries.extend(delta_entries.iter().cloned());
         let merged_entries = merge_active_entries(all_entries);
         self.check_total_bucket_conflicts(&merged_entries)?;
+        if *commit_kind != CommitKind::COMPACT && self.has_first_value_resets()? {
+            self.check_first_value_buckets(
+                latest_snapshot,
+                base_entries,
+                delta_entries,
+                &merged_entries,
+                check_from_snapshot,
+            )
+            .await?;
+        }
         self.check_fixed_bucket_ownership_conflicts(
             latest_snapshot,
             delta_entries,
@@ -3004,6 +3016,99 @@ impl TableCommit {
         self.check_row_id_range_conflicts(commit_kind, check_from_snapshot, &merged_entries)?;
         self.check_row_id_from_snapshot(latest_snapshot, delta_entries, check_from_snapshot)
             .await
+    }
+
+    fn has_first_value_resets(&self) -> Result<bool> {
+        let schema = self.table.schema();
+        let partial = crate::spec::PartialUpdateConfig::new(schema.options());
+        Ok(partial.is_enabled()
+            && partial.has_first_value_resets(schema.fields(), schema.primary_keys())?)
+    }
+
+    async fn check_first_value_buckets(
+        &self,
+        latest: Option<&Snapshot>,
+        base: &[ManifestEntry],
+        delta: &[ManifestEntry],
+        merged: &[ManifestEntry],
+        check_from_snapshot: Option<i64>,
+    ) -> Result<()> {
+        use super::merge_tree_split_generator::{pack_sorted_runs_by, KeyComparator};
+        use super::table_read::MAX_MERGE_INPUT_STREAMS;
+
+        let mut buckets = HashMap::new();
+        for entry in delta
+            .iter()
+            .filter(|entry| *entry.kind() == FileKind::Add && entry.bucket() >= 0)
+        {
+            let key = (partition_key(entry.partition()), entry.bucket());
+            let (first, _) = buckets.entry(key).or_insert_with(|| (i64::MAX, Vec::new()));
+            *first = (*first).min(entry.file().min_sequence_number);
+        }
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        // A concurrent append can turn a removing DELETE into a retraction.
+        // A reduced flush is valid only against the history it was built on.
+        let changed = if let Some(id) =
+            check_from_snapshot.filter(|&id| id != latest.map_or(0, Snapshot::id))
+        {
+            let captured = if id == 0 {
+                Vec::new()
+            } else {
+                let snapshot = self.snapshot_manager.get_snapshot(id).await?;
+                self.scan_changed_partition_entries(&Some(snapshot), delta)
+                    .await?
+            };
+            let inputs = |entries: &[ManifestEntry]| {
+                entries
+                    .iter()
+                    .filter(|e| buckets.contains_key(&(partition_key(e.partition()), e.bucket())))
+                    .map(commit_file_identifier)
+                    .collect::<HashSet<_>>()
+            };
+            inputs(&captured) != inputs(base)
+        } else {
+            false
+        };
+        // Even unreduced rows can invalidate an already committed reduction
+        // if their bucket sequence places them inside its discarded history.
+        let interleaved = delta.iter().all(|e| *e.kind() == FileKind::Add)
+            && base.iter().any(|e| {
+                buckets
+                    .get(&(partition_key(e.partition()), e.bucket()))
+                    .is_some_and(|(first, _)| *first < e.file().max_sequence_number)
+            });
+
+        // Count runs on the actual publication attempt, including any files
+        // committed since prepare or since a failed snapshot CAS.
+        if merged.len() > MAX_MERGE_INPUT_STREAMS {
+            for entry in merged {
+                if let Some((_, files)) =
+                    buckets.get_mut(&(partition_key(entry.partition()), entry.bucket()))
+                {
+                    files.push(entry.file());
+                }
+            }
+            let comparator = KeyComparator::from_table_schema(self.table.schema());
+            for (_, files) in buckets
+                .into_values()
+                .filter(|(_, files)| files.len() > MAX_MERGE_INPUT_STREAMS)
+            {
+                let count = match &comparator {
+                    Some(cmp) => pack_sorted_runs_by(files, cmp, |file| file).len(),
+                    None => files.len(),
+                };
+                super::kv_file_writer::check_run_count(count)?;
+            }
+        }
+        if changed || interleaved {
+            return Err(crate::Error::DataInvalid {
+                message: "Partial-update bucket changed before publication. Prepare the write again against the latest snapshot.".into(),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     async fn check_fixed_bucket_ownership_conflicts(
@@ -3980,6 +4085,24 @@ impl TableCommit {
                 check_from_snapshot = Some(previous.min(snapshot));
             } else {
                 check_from_snapshot = Some(snapshot);
+            }
+        }
+        if check_from_snapshot.is_some() && self.has_first_value_resets()? {
+            // A second message for this bucket is just as capable of
+            // invalidating a reduction as a concurrent snapshot.
+            let mut buckets = HashMap::new();
+            for message in messages.iter().filter(|m| !m.new_files.is_empty()) {
+                let key = (partition_key(&message.partition), message.bucket);
+                let reduced = message.check_from_snapshot.is_some();
+                if buckets
+                    .insert(key, reduced)
+                    .is_some_and(|prior| prior || reduced)
+                {
+                    return Err(crate::Error::DataInvalid {
+                        message: "Cannot combine reduced partial updates with another write to the same partition and bucket".into(),
+                        source: None,
+                    });
+                }
             }
         }
         if self.data_evolution_enabled && check_from_snapshot.is_some() {
