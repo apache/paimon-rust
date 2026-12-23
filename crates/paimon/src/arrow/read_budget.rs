@@ -39,6 +39,7 @@ pub struct ReadBudget {
     parallelism: usize,
     row_groups: Arc<Semaphore>,
     split_output: Option<Arc<SplitOutput>>,
+    partition_bytes: u64,
     // A look-ahead window, independent of shared memory accounting.
     prefetch: Arc<Semaphore>,
     resources: Option<ResourceContext>,
@@ -142,6 +143,7 @@ impl ReadBudget {
             parallelism,
             row_groups: Arc::new(Semaphore::new(parallelism)),
             split_output: None,
+            partition_bytes: 0,
             prefetch: Arc::new(Semaphore::new(byte_permits as usize)),
             resources: None,
             byte_permits,
@@ -185,6 +187,13 @@ impl ReadBudget {
         }
     }
 
+    pub(crate) fn with_partition_bytes(&self, partition_bytes: u64) -> Self {
+        Self {
+            partition_bytes,
+            ..self.clone()
+        }
+    }
+
     pub(crate) async fn reserve_split_output(
         &self,
         estimate: impl FnOnce() -> u64,
@@ -193,7 +202,11 @@ impl ReadBudget {
             output
                 .permit
                 .get_or_try_init(|| async {
-                    let units = estimate().div_ceil(1024).min(u64::from(SPLIT_OUTPUT_KIB));
+                    // Acquire once so workers never hold partial reservations while waiting.
+                    let units = estimate()
+                        .saturating_add(self.partition_bytes)
+                        .div_ceil(1024)
+                        .min(u64::from(SPLIT_OUTPUT_KIB));
                     Arc::clone(&output.pool)
                         .acquire_many_owned(units as u32)
                         .await

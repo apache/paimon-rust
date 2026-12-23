@@ -113,7 +113,6 @@ pub fn split_output_requirements(
             }
         }
     }
-    let partition_keys = schema.partition_keys();
     for field in fields {
         let Some(source) = sources.get(&field.id()) else {
             continue;
@@ -121,13 +120,6 @@ pub fn split_output_requirements(
         // An explicit read type can request a cast even for current files.
         // Pruning a ROW or widening nullability still preserves its leaves.
         if !crate::table::query_auth::contains_field(source, field) {
-            return SplitOutputRequirements::Unbudgeted;
-        }
-        // Partition strings are repeated from the split for every row.
-        // They are absent from the physical projection.
-        if matches!(source.data_type(), DataType::Char(_) | DataType::VarChar(_))
-            && partition_keys.iter().any(|key| key == source.name())
-        {
             return SplitOutputRequirements::Unbudgeted;
         }
         // A sibling provider can supply a hidden child for parent nullness.
@@ -295,7 +287,7 @@ mod tests {
         ]);
         assert_eq!(
             split_output_requirements(&builder.new_read().unwrap(), &splits),
-            Unbudgeted
+            Strings
         );
     }
 

@@ -1635,6 +1635,8 @@ mod tests {
                     DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
                 )
                 .column("image", DataType::Blob(BlobType::new()))
+                .column("region", DataType::VarChar(VarCharType::string_type()))
+                .partition_keys(["region"])
                 .option("data-evolution.enabled", "true")
                 .option("row-tracking.enabled", "true")
                 .option("blob-as-descriptor", descriptors.to_string())
@@ -1677,6 +1679,13 @@ mod tests {
             assert_eq!(
                 policy(narrow, "id", policy_file("data.row", 1024, None)).workers,
                 1
+            );
+            assert_eq!(
+                policy(&["region", "image"], "id", parquet.clone()),
+                SplitPolicy {
+                    workers: 2,
+                    budget_strings: true
+                }
             );
             let mut external = parquet.clone();
             external.external_path = Some("memory:/external.ROW".into());
