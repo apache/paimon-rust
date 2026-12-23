@@ -69,7 +69,12 @@ pub fn split_output_requirements(
     // Keep paths in their original schema until exact top-level names
     // (which can contain dots) have been resolved.
     let mut paths_by_schema: HashMap<_, HashSet<_>> = HashMap::new();
+    let mut has_orc = false;
     for file in splits.iter().flat_map(DataSplit::data_files) {
+        let path = file.external_path.as_ref().unwrap_or(&file.file_name);
+        has_orc |= path
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("orc"));
         let paths = paths_by_schema.entry(file.schema_id).or_default();
         for path in file.write_cols.iter().flatten() {
             if path.contains('.') {
@@ -123,7 +128,8 @@ pub fn split_output_requirements(
             return SplitOutputRequirements::Unbudgeted;
         }
         // A sibling provider can supply a hidden child for parent nullness.
-        if partial_rows.contains(&source.id()) {
+        // ORC projects top-level columns and decodes all children of a selected ROW.
+        if has_orc || partial_rows.contains(&source.id()) {
             if let DataType::Row(row) = source.data_type() {
                 requirements = requirements.max(field_requirements(row.fields()));
             }
@@ -504,7 +510,32 @@ mod tests {
     }
 
     #[test]
-    fn output_requirements_are_independent_of_file_format() {
+    fn orc_decodes_unselected_row_children() {
+        for (sibling, expected) in [
+            (DataType::Int(IntType::new()), FixedWidth),
+            (string(), Strings),
+            (
+                DataType::VarBinary(VarBinaryType::new(4096).unwrap()),
+                Unbudgeted,
+            ),
+        ] {
+            let table = table(DataType::Row(RowType::new(vec![
+                DataField::new(3, "score".into(), DataType::Int(IntType::new())),
+                DataField::new(4, "details".into(), sibling),
+            ])));
+            let read = project_child(&table, "score");
+            let requirements =
+                |input| split_output_requirements(&read, &[split(vec![input], false)]);
+            let mut external = file("data.parquet", 0, None);
+            assert_eq!(requirements(external.clone()), FixedWidth);
+            external.external_path = Some("memory:/data.ORC".into());
+            assert_eq!(requirements(external), expected);
+            assert_eq!(requirements(file("data.orc", 0, None)), expected);
+        }
+    }
+
+    #[test]
+    fn scalar_projection_ignores_unselected_top_level_fields() {
         let table = table(string());
         let mut builder = table.new_read_builder();
         builder.with_projection(&["id", "image"]).unwrap();
