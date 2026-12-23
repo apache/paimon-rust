@@ -167,10 +167,19 @@ plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
 # Core schedules a bounded set of split readers and owns their global limit.
+# With parallelism=None, reads using with_filter without LIMIT can use up to
+# 64 split workers for BLOB descriptors or 32 for budgeted BLOBs and
+# BLOB view descriptor lookups. Reads without a BLOB projection or
+# with additional BINARY, VARBINARY, GEOMETRY, GEOGRAPHY, VARIANT or
+# VECTOR columns use one worker, as do
+# unfiltered reads, limited reads and plans containing streaming splits.
+# For string projections, automatic workers share a 32 MiB estimate of decoded
+# byte arrays across splits. This requires unordered Data Evolution reads with
+# one Parquet input per split and no ROW sidecars. Otherwise, reads use one worker.
 # Set ordered=True to retain the supplied split order. The default emits
 # whichever split group is ready first. Ordered parallel reads disable background
 # Parquet row-group prefetch; split workers still read concurrently.
-reader = read_builder.new_read().read_arrow(plan.splits(), parallelism=4, ordered=False)
+reader = read_builder.new_read().read_arrow(plan.splits())
 try:
     for batch in reader:
         print(batch)
