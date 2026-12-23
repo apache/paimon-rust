@@ -402,8 +402,17 @@ impl PyReadBuilder {
         Ok(scan)
     }
 
+    /// Private bridge for the worker side of a distributed MERGE.
+    fn _new_merge_read(&self) -> PyTableRead {
+        PyTableRead {
+            for_merge: true,
+            ..self.new_read()
+        }
+    }
+
     fn new_read(&self) -> PyTableRead {
         PyTableRead {
+            for_merge: false,
             table: Arc::clone(&self.table),
             projection: self.projection.clone(),
             read_type: self.read_type.clone(),
@@ -819,6 +828,20 @@ impl PyTableScan {
         Ok(slf)
     }
 
+    fn _plan_for_merge(&self, py: Python<'_>) -> PyResult<PyPlan> {
+        if self.incremental_scan.is_some() {
+            return Err(PyValueError::new_err("MERGE requires a snapshot scan"));
+        }
+        py.detach(|| {
+            let scan = self.core_scan()?;
+            runtime()
+                .block_on(paimon::table::internal::plan_for_merge(&scan))
+                .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
+                .map(PyPlan::from)
+                .map_err(to_py_err)
+        })
+    }
+
     /// Return a split Plan including L0 and all matching data-evolution column files.
     /// Scan filters and limits remain in effect; requires unrestricted query authorization.
     fn plan_all(&self, py: Python<'_>) -> PyResult<PyPlan> {
@@ -1007,6 +1030,7 @@ impl PyScanStats {
 
 #[pyclass(name = "TableRead", module = "pypaimon_rust")]
 pub struct PyTableRead {
+    for_merge: bool,
     table: Arc<Table>,
     projection: Option<Vec<String>>,
     read_type: Option<Vec<DataField>>,
@@ -1052,6 +1076,11 @@ impl PyTableRead {
                 .with_parallelism(parallelism)
                 .map_err(to_py_err)?
                 .with_ordered(ordered);
+            let read = if self.for_merge {
+                paimon::table::internal::read_for_merge(read)
+            } else {
+                read
+            };
             let splits = runtime()
                 .block_on(read.authorize_splits(&splits))
                 .map_err(to_py_err)?;

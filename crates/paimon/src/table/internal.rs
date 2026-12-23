@@ -31,6 +31,27 @@ use super::{
     TableWrite, VectorRead, VectorScanPlan,
 };
 
+/// Authorize a mutation before external work such as starting a distributed job.
+/// Planning and each transported read still acquire their own grants.
+pub async fn authorize_update(table: &Table) -> crate::Result<()> {
+    table
+        .new_read_builder()
+        .new_scan()
+        .authorize_all_files()
+        .await?;
+    Ok(())
+}
+
+/// Distributed MERGE uses the same physical-row scan as the local writer.
+pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super::Plan> {
+    scan.plan_for_update().await
+}
+
+/// Only the mutation reader may consume the canonical row ID under a whole-table grant.
+pub fn read_for_merge<'a>(read: super::TableRead<'a>) -> super::TableRead<'a> {
+    read.for_update()
+}
+
 /// Read system metadata using the catalog URI for managed file paths when the
 /// binding decoded the table location for FileIO.
 pub fn new_system_read_with_catalog_location(

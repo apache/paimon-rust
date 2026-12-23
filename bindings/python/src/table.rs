@@ -422,6 +422,10 @@ impl PyTable {
         crate::index_build::PyGlobalIndexDropBuilder::new(Arc::clone(&self.inner))
     }
 
+    fn _authorize_update(&self, py: Python<'_>) -> PyResult<()> {
+        execute(py, paimon::table::internal::authorize_update(&self.inner))
+    }
+
     fn new_batch_write_builder(&self) -> PyBatchWriteBuilder {
         PyBatchWriteBuilder::new(Arc::clone(&self.inner))
     }

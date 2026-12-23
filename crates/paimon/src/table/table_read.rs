@@ -387,11 +387,29 @@ impl<'a> TableRead<'a> {
         }
         select.sort();
         select.dedup();
+        // A MERGE worker needs the same grant as its planner. _ROW_ID is
+        // internal metadata, never a user column to send in a SELECT request.
+        let for_update = matches!(&self.kind, TableReadKind::Paimon(read) if read.update_read);
         let fresh = self
             .table()
-            .authorize_read(true, Some(select))
+            .authorize_read(true, (!for_update).then_some(select))
             .await?
             .ok_or_else(|| unsupported("transported splits require REST authorization"))?;
+        if for_update
+            && (!fresh.is_unrestricted_whole_table()
+                || splits.iter().any(|split| {
+                    split
+                        .query_auth_response()
+                        .is_some_and(|response| !response.is_unrestricted())
+                        || split
+                            .query_auth_grant()
+                            .is_some_and(|grant| !grant.is_unrestricted_whole_table())
+                }))
+        {
+            return Err(unsupported(
+                "MERGE requires unrestricted whole-table query authorization",
+            ));
+        }
         let (id, current) = fresh
             .current_schema()
             .ok_or_else(|| unsupported("authorization has no current schema"))?;

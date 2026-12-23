@@ -799,3 +799,24 @@ def test_prepared_merge_callable_uses_complete_clause_and_preserves_exception(tm
         update.merge_into(source, on=[('id', 'id')], when_matched=clause,
                           when_not_matched=[], **kwargs)
     assert caught.value is error
+
+
+def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_path):
+    import pickle
+
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.merge_inputs')
+    context.sql("""CREATE TABLE paimon.merge_inputs.t (id INT, value INT) WITH (
+        'bucket' = '-1', 'row-tracking.enabled' = 'true',
+        'data-evolution.enabled' = 'true')""")
+    context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (1, 10), (2, 20)')
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('merge_inputs.t')
+    table._authorize_update()
+    builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
+    plan = builder.new_scan()._plan_for_merge()
+    splits = pickle.loads(pickle.dumps(plan.splits()))
+    context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (3, 30)')
+    reader = builder._new_merge_read()
+    assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
+        '_ROW_ID': [0, 1], 'id': [1, 2]}
