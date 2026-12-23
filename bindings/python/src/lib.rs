@@ -60,9 +60,6 @@ mod temporal;
 
 #[pymodule]
 fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("SUPPORTS_DE_CREATION_TIME_FILTER", true)?;
-    m.add("SUPPORTS_PK_VECTOR_MIXED_METRICS", true)?;
-    m.add("SUPPORTS_VORTEX_RANGE_READ", cfg!(feature = "vortex"))?;
     error::register_module(py, m)?;
     register_native_classes(m)?;
     context::register_module(py, m)?;
