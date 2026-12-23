@@ -62,6 +62,19 @@ fn table(partitioned: bool, external: bool) -> Table {
 }
 
 async fn append(table: &Table, ids: Vec<i32>, names: Vec<Option<&str>>, pts: Vec<Option<i32>>) {
+    let messages = prepare_append(table, ids, names, pts).await;
+    TableCommit::new(table.clone(), "data".into())
+        .commit(messages)
+        .await
+        .unwrap();
+}
+
+async fn prepare_append(
+    table: &Table,
+    ids: Vec<i32>,
+    names: Vec<Option<&str>>,
+    pts: Vec<Option<i32>>,
+) -> Vec<CommitMessage> {
     let batch = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
             Field::new("id", ArrowType::Int32, true),
@@ -77,11 +90,7 @@ async fn append(table: &Table, ids: Vec<i32>, names: Vec<Option<&str>>, pts: Vec
     .unwrap();
     let mut writer = TableWrite::new(table, "data".into()).unwrap();
     writer.write_arrow_batch(&batch).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    TableCommit::new(table.clone(), "data".into())
-        .commit(messages)
-        .await
-        .unwrap();
+    writer.prepare_commit().await.unwrap()
 }
 
 async fn read_ids(table: &Table, predicate: Predicate) -> Vec<i32> {
@@ -809,6 +818,50 @@ async fn spark_sorted_index_can_omit_only_rows_deleted_in_the_build_snapshot() {
                 .equal("name", Datum::String("c".into()))
                 .unwrap();
             assert_eq!(read_ids(&table, predicate).await, vec![3]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn sparse_sorted_index_accepts_a_deleted_row_across_the_u32_boundary() {
+    // Only the upper 32-bit bucket contains a deletion. Seeking to the start
+    // of the run must still find it, even though its low bits are smaller.
+    let start = (1_i64 << 32) - 2;
+    let names = [Some("a"), Some("b"), Some("c"), Some("d"), Some("e")];
+    for kind in ["btree", "bitmap"] {
+        let table = table(false, false).copy_with_options(HashMap::from([(
+            "deletion-vectors.enabled".into(),
+            "true".into(),
+        )]));
+        let mut data =
+            prepare_append(&table, vec![1, 2, 3, 4, 5], names.to_vec(), vec![None; 5]).await;
+        data[0].new_files[0].first_row_id = Some(start);
+        let commit = table.new_write_builder().new_commit();
+        commit.commit(data).await.unwrap();
+        let delete = table.new_write_builder().new_update().unwrap();
+        commit
+            .commit(delete.delete_by_row_id([start + 3]).await.unwrap())
+            .await
+            .unwrap();
+
+        // Omit "d" while keeping the local row ID of "e" at 4.
+        let mut messages =
+            sorted_index_messages(&table, kind, &[&names[..3], &names[3..4], &names[4..]]).await;
+        messages.remove(1);
+        for message in &mut messages {
+            let meta = message.new_index_files[0]
+                .global_index_meta
+                .as_mut()
+                .unwrap();
+            meta.row_range_start += start;
+            meta.row_range_end += start;
+        }
+        commit.commit(messages).await.unwrap();
+
+        let predicates = PredicateBuilder::new(table.schema().fields());
+        for (key, expected) in [("d", vec![]), ("e", vec![5])] {
+            let predicate = predicates.equal("name", Datum::String(key.into())).unwrap();
+            assert_eq!(read_ids(&table, predicate).await, expected);
         }
     }
 }
