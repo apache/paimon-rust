@@ -29,7 +29,11 @@ Guidelines for AI coding assistants working with the Apache Paimon Rust codebase
   row ID. Do not add fallback logic to reconcile misaligned versions at read time.
 - Time travel options (`scan.snapshot-id`, `scan.tag-name`, `scan.watermark`, `scan.timestamp`,
   `scan.timestamp-millis`, and `scan.version`) are dynamic only. Reject them when writing a
-  schema. Do not add read-side logic to reconcile them with persisted table or branch options.
+  schema. Assume persisted schemas never contain these keys. Do not add compatibility checks
+  for stored selectors on tables or branches.
+- A catalog can return a table with dynamic options or a pinned snapshot.
+  Preserve the selected snapshot when rebuilding a table or reading across branches.
+  Operations that require the branch head must reject historical views.
 - Operators must manually restart affected processes after a table rollback or a branch
   fast-forward. A commit after rollback can reuse a snapshot ID, and a fast-forward can
   replace a snapshot file at the same path. Do not propose or add extra cache invalidation,
