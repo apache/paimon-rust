@@ -489,6 +489,108 @@ async fn local_index_builds_authorize_once_before_reading_any_shard() {
     }
 }
 
+#[tokio::test]
+async fn vector_index_builds_authorize_local_reads_and_each_transported_shard() {
+    use crate::spec::{ArrayType, FloatType};
+    use arrow_array::builder::{Float32Builder, ListBuilder};
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("p", DataType::VarChar(VarCharType::string_type()))
+        .column("value", DataType::Int(IntType::new()))
+        .column(
+            "embedding",
+            DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
+        )
+        .partition_keys(vec!["p"])
+        .option("query-auth.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("global-index.enabled", "true")
+        .option("global-index.row-count-per-shard", "2")
+        .option("ivf-flat.dimension", "2")
+        .option("ivf-flat.nlist", "1")
+        .build()
+        .unwrap();
+    let fixture = RestTable::from_schema(schema).await;
+    let table = &fixture.table;
+    let state = &fixture.state;
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("ivf-flat")
+        .with_index_column("embedding");
+    assert!(builder.plan().await.is_err());
+    assert!(builder.build().await.is_err());
+
+    let fields = crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    let arrow_schema::DataType::List(element) = fields.field(3).data_type() else {
+        unreachable!()
+    };
+    let mut vectors = ListBuilder::new(Float32Builder::new()).with_field(element.clone());
+    for i in 0..4 {
+        vectors.values().append_slice(&[i as f32, 1.0]);
+        vectors.append(true);
+    }
+    let batch = RecordBatch::try_new(
+        fields,
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(StringArray::from(vec!["a"; 4])),
+            Arc::new(Int32Array::from_iter_values(10..14)),
+            Arc::new(vectors.finish()),
+        ],
+    )
+    .unwrap();
+    let messages = fixture.prepare_batch("seed", batch).await;
+    table
+        .new_write_builder()
+        .with_commit_user("seed")
+        .unwrap()
+        .try_new_commit()
+        .unwrap()
+        .commit(messages)
+        .await
+        .unwrap();
+    state.deny_query.store(false, Ordering::SeqCst);
+    let plan = builder.plan().await.unwrap();
+    let shards = plan.shards();
+    assert_eq!(shards.len(), 2);
+    let mut json = serde_json::to_value(&shards[0]).unwrap();
+    let shard = serde_json::from_value(json.clone()).unwrap();
+    let files = || table.file_io().list_status_recursive(table.location());
+    let before = files().await.unwrap().len();
+    state.deny_query.store(true, Ordering::SeqCst);
+    assert!(builder.build_shard(&shard).await.is_err());
+    state.deny_query.store(false, Ordering::SeqCst);
+    for response in restricted_responses() {
+        *state.query_response.lock().await = response;
+        assert!(builder.plan().await.is_err());
+        assert!(builder.build().await.is_err());
+        assert!(builder.build_shard(&shard).await.is_err());
+    }
+    *state.query_response.lock().await = serde_json::json!({});
+    json["shard"]["bucket_path"] = serde_json::json!("memory:/unrelated");
+    let changed = serde_json::from_value(json).unwrap();
+    assert!(builder
+        .build_shard(&changed)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("does not match its snapshot"));
+    assert_eq!(files().await.unwrap().len(), before);
+    let requests = state.query_requests.load(Ordering::SeqCst);
+    assert_eq!(builder.build_shard(&shard).await.unwrap().len(), 1);
+    assert_eq!(builder.build_shard(&shards[1]).await.unwrap().len(), 1);
+    assert_eq!(builder.build().await.unwrap().len(), 2);
+    assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 3);
+    builder.with_options(std::collections::HashMap::from([
+        ("ivf-flat.sharding".into(), "centroid".into()),
+        ("ivf-flat.centroid.nlist".into(), "1".into()),
+        ("ivf-flat.metric".into(), "l2".into()),
+    ]));
+    assert_eq!(builder.build().await.unwrap().len(), 1);
+}
+
 fn restricted_responses() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({"filter": [serde_json::json!({

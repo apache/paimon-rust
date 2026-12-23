@@ -96,7 +96,7 @@ impl BlobOutputBudget {
             .insert(schema.id(), (schema, implicit));
     }
 
-    fn writes_blob_columns(&self, file: &DataFileMeta) -> bool {
+    pub(super) fn writes_blob_columns(&self, file: &DataFileMeta) -> bool {
         if self.fields.is_empty() {
             return false;
         }
@@ -519,7 +519,7 @@ fn execute_budgeted<T: Send + 'static>(
     )
 }
 
-fn is_video_file(file: &DataFileMeta) -> bool {
+pub(super) fn is_video_file(file: &DataFileMeta) -> bool {
     file.file_name
         .rsplit_once('.')
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("video"))

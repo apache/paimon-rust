@@ -166,11 +166,8 @@ scan = read_builder.new_scan()
 plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
-# Core schedules a bounded set of split readers and owns their global limit.
-# Set ordered=True to retain the supplied split order. The default emits
-# whichever split group is ready first. Ordered parallel reads disable background
-# Parquet row-group prefetch; split workers still read concurrently.
-reader = read_builder.new_read().read_arrow(plan.splits(), parallelism=4, ordered=False)
+# Stream batches instead of collecting them all.
+reader = read_builder.new_read().read_arrow(plan.splits())
 try:
     for batch in reader:
         print(batch)
@@ -203,12 +200,18 @@ print(f"\nRead: {batches_tt[0].num_rows} rows")
 print(batches_tt[0])
 ```
 
-Parallel BLOB reads with known sizes share a `read.blob.output.max-buffered-bytes`
-budget (default 512 MiB per available core, capped at 4 GiB). Pure unknown-size
-groups retain split concurrency unless this option is explicitly set, which
-makes them run alone. Known-size BLOBs remain budgeted when grouped with
-unknown-size splits. Oversized groups also run alone. Decoder memory and
-caller-held batches are excluded; descriptor reads are unaffected.
+### Split parallelism
+
+By default, `read()` and `read_arrow()` use one worker except for eligible
+filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
+Set `parallelism` to override the worker count and `ordered=True` to preserve
+split order.
+
+Known-size BLOBs share `read.blob.output.max-buffered-bytes` (512 MiB per
+available core, up to 4 GiB). Oversized groups run alone. Setting the budget
+explicitly also isolates groups with only unknown sizes. The budget excludes
+descriptors, decoder memory and batches held by the caller.
 
 ### Scan statistics
 

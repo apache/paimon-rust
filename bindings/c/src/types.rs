@@ -257,6 +257,21 @@ pub struct paimon_resource_context {
     pub inner: *mut c_void,
 }
 
+/// Required callbacks for a host memory pool. Calls may run concurrently on
+/// arbitrary threads, including Rust runtime threads. Callbacks must not unwind,
+/// re-enter a consumer or wait for it to reclaim memory.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct paimon_memory_pool_callbacks_v1 {
+    /// Charge bytes synchronously and return zero. On rejection, leave host
+    /// usage unchanged and return a nonzero value.
+    pub try_reserve: Option<unsafe extern "C" fn(user_data: *mut c_void, bytes: usize) -> i32>,
+    /// Return previously charged bytes. This must not fail.
+    pub release: Option<unsafe extern "C" fn(user_data: *mut c_void, bytes: usize)>,
+    /// Drop the host reference once, after the last context and reservation.
+    pub destroy: Option<unsafe extern "C" fn(user_data: *mut c_void)>,
+}
+
 #[repr(C)]
 pub struct paimon_resource_metrics {
     pub reserved_memory_bytes: usize,

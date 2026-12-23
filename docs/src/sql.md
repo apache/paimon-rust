@@ -4510,7 +4510,11 @@ arrives or, with `changelog-producer=lookup`, until it is compacted.
 `DELETE` / `UPDATE_BEFORE` rows are fed to each field aggregator's retract path
 (`AggregateMergeFunction`), except that
 `aggregation.remove-record-on-delete=true` turns a `DELETE` into a full-row
-tombstone via `replace_with_delete` instead of `retract`. Native retract is
+tombstone via `replace_with_delete` instead of `retract`. As in Java, rows
+written for the key after that `DELETE` start a new aggregate, but only when the
+`DELETE` is merged together with the older rows of the key, such as during a
+read or a full compaction. If the `DELETE` and the later rows are merged first,
+for example in one write buffer, the older aggregate is kept. Native retract is
 implemented for `sum`, `product`, `collect`, `merge_map`, `nested_update`,
 `last_value`, `last_non_null_value`, and `primary-key` (which applies `agg` on
 retract). Aggregators without native retract — including `min`, `max`,

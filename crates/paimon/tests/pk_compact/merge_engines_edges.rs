@@ -132,7 +132,8 @@ async fn aggregation_delete_state_refuses_lossy_compaction() {
     for table in [&control, &rewritten] {
         write_batch(table, &make_batch(vec![1], vec![30])).await;
     }
-    assert_eq!(rows(&control).await, vec![(1, 20)]);
+    // Java PR 10952: the insert after the DELETE starts a new aggregate.
+    assert_eq!(rows(&control).await, vec![(1, 30)]);
     assert_eq!(rows(&rewritten).await, rows(&control).await);
 }
 
@@ -158,7 +159,10 @@ async fn first_non_null_aggregate_rejects_retract_state_even_when_output_is_inse
         ])
         .unwrap();
         write_batch(&table, &null_insert).await;
-        assert_eq!(rows(&table).await, vec![(1, 20)]);
+        // Java PR 10952: the insert after the DELETE starts a new aggregate.
+        let output = read(&table, None).await;
+        assert_eq!(output[0].num_rows(), 1);
+        assert!(output[0].column_by_name("value").unwrap().is_null(0));
         assert_unsafe_aggregate_compaction_rejected(&table).await;
         write_batch(&table, &make_batch(vec![1], vec![30])).await;
         assert_eq!(rows(&table).await, vec![(1, 30)]);
@@ -220,16 +224,10 @@ async fn listagg_rejects_raw_delete_state_that_an_insert_would_normalize() {
     write_batch(&table, &batch(None, 0)).await;
     assert_unsafe_aggregate_compaction_rejected(&table).await;
     write_batch(&table, &batch(None, 0)).await;
+    // Java PR 10952: the inserts after the DELETE start a new aggregate.
     let output = read(&table, None).await;
-    assert_eq!(
-        output[0]
-            .column(1)
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .unwrap()
-            .value(0),
-        " "
-    );
+    assert_eq!(output[0].num_rows(), 1);
+    assert!(output[0].column(1).is_null(0));
 }
 
 #[tokio::test]

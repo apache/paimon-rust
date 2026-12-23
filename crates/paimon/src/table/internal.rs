@@ -31,6 +31,115 @@ use super::{
     TableWrite, VectorRead, VectorScanPlan,
 };
 
+/// Physical layout of the requested BLOBs.
+pub enum BlobReadLayout {
+    NoBlob,
+    Descriptors,
+    ViewDescriptors,
+    Budgeted,
+    Unknown,
+}
+
+/// Classify BLOB reads without loading historical schemas.
+pub fn blob_read_layout(
+    read: &super::TableRead<'_>,
+    splits: &[super::DataSplit],
+) -> BlobReadLayout {
+    use super::managed_blob_writer::managed_blob_kind;
+    use super::read_execution::{is_video_file, BlobOutputBudget};
+    use crate::arrow::format::decodes_full_record;
+
+    if !read
+        .read_type()
+        .iter()
+        .any(|field| managed_blob_kind(field.data_type()).is_some())
+    {
+        return BlobReadLayout::NoBlob;
+    }
+    let table = read.table();
+    let schema = table.schema();
+    let options = schema.core_options();
+    if options.is_format_table()
+        || splits.iter().any(|split| {
+            split.data_files().iter().any(|file| {
+                decodes_full_record(&split.data_file_path(file))
+                    || file
+                        .extra_files
+                        .iter()
+                        .any(|name| decodes_full_record(name))
+            })
+        })
+    {
+        return BlobReadLayout::Unknown;
+    }
+    let views = options.blob_view_fields();
+    let resolves_view =
+        table.has_blob_view_catalog() && options.blob_view_resolve_enabled() && !views.is_empty();
+    if options.blob_as_descriptor() {
+        return if resolves_view {
+            BlobReadLayout::ViewDescriptors
+        } else {
+            BlobReadLayout::Descriptors
+        };
+    }
+    // Local file sizes cannot bound external payloads.
+    if resolves_view || !options.blob_descriptor_fields().is_empty() {
+        return BlobReadLayout::Unknown;
+    }
+    // Authorization and filters can add hidden payload columns.
+    let mut fields = options.blob_fields();
+    fields.extend(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| managed_blob_kind(field.data_type()).is_some())
+            .map(|field| field.name().to_owned()),
+    );
+    fields.retain(|name| !views.contains(name));
+    // Older files may still store the view column as a payload.
+    if !views.is_empty()
+        && splits
+            .iter()
+            .flat_map(super::DataSplit::data_files)
+            .any(|file| {
+                file.schema_id != schema.id()
+                    || (file.file_name.ends_with(".blob")
+                        && file
+                            .write_cols
+                            .as_ref()
+                            .is_none_or(|cols| cols.iter().any(|name| views.contains(name))))
+            })
+    {
+        return BlobReadLayout::Unknown;
+    }
+    if fields.is_empty() {
+        return BlobReadLayout::Descriptors;
+    }
+    let Ok(max_bytes) = options.blob_output_max_buffered_bytes() else {
+        return BlobReadLayout::Unknown;
+    };
+    // Treat implicit writes as potential BLOB payloads.
+    let budget = BlobOutputBudget::new(
+        max_bytes,
+        fields,
+        schema,
+        table.schema_manager().clone(),
+        true,
+    );
+    let mut layout = BlobReadLayout::Descriptors;
+    for file in splits.iter().flat_map(super::DataSplit::data_files) {
+        if file.file_name.ends_with(".blob") {
+            if file.file_size <= 0 {
+                return BlobReadLayout::Unknown;
+            }
+            layout = BlobReadLayout::Budgeted;
+        } else if !is_video_file(file) && budget.writes_blob_columns(file) {
+            return BlobReadLayout::Unknown;
+        }
+    }
+    layout
+}
+
 /// Authorize a mutation before external work such as starting a distributed job.
 /// Planning and each transported read still acquire their own grants.
 pub async fn authorize_update(table: &Table) -> crate::Result<()> {

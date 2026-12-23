@@ -1951,3 +1951,532 @@ async fn test_core_system_read_filters_before_projection() {
     assert_eq!(rows.num_rows(), 0);
     assert_eq!(rows.schema(), read.schema());
 }
+
+#[tokio::test]
+async fn test_table_indexes_projection_and_predicate_pushdown_sql() {
+    use datafusion::arrow::array::StructArray;
+    use paimon::spec::{
+        CommitKind, DeletionVectorMeta, FileKind, GlobalIndexMeta, IndexFileMeta, IndexManifest,
+        IndexManifestEntry, Snapshot,
+    };
+
+    let (ctx, catalog, _tmp) = create_context().await;
+    run_sql(
+        &ctx,
+        "CREATE TABLE paimon.default.idx_pushdown (pt INT, id INT, vec STRING) PARTITIONED BY (pt)",
+    )
+    .await;
+
+    let table = catalog
+        .get_table(&Identifier::new("default", "idx_pushdown"))
+        .await
+        .unwrap();
+    let file_io = table.file_io();
+    let location = table.location();
+
+    let partition_bytes = |pt: i32| {
+        let mut bytes = Vec::with_capacity(20);
+        bytes.extend_from_slice(&1_i32.to_be_bytes()); // arity = 1
+        bytes.extend_from_slice(&[0_u8; 8]); // null-bits header
+        bytes.extend_from_slice(&pt.to_le_bytes()); // field 0 (int)
+        bytes.extend_from_slice(&[0_u8; 4]); // 8-byte slot padding
+        bytes
+    };
+
+    let dv_pt1 = IndexManifestEntry {
+        version: 1,
+        kind: FileKind::Add,
+        partition: partition_bytes(1),
+        bucket: 0,
+        index_file: IndexFileMeta {
+            index_type: "DELETION_VECTORS".into(),
+            file_name: "dv-pt1.idx".into(),
+            file_size: 120,
+            row_count: 2,
+            deletion_vectors_ranges: Some(
+                [
+                    (
+                        "data-pt1-0.parquet".to_string(),
+                        DeletionVectorMeta {
+                            offset: 1,
+                            length: 26,
+                            cardinality: Some(3),
+                        },
+                    ),
+                    (
+                        "data-pt1-1.parquet".to_string(),
+                        DeletionVectorMeta {
+                            offset: 31,
+                            length: 18,
+                            cardinality: None,
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            external_path: None,
+            global_index_meta: None,
+        },
+    };
+    let dv_pt2 = IndexManifestEntry {
+        version: 1,
+        kind: FileKind::Add,
+        partition: partition_bytes(2),
+        bucket: 1,
+        index_file: IndexFileMeta {
+            index_type: "DELETION_VECTORS".into(),
+            file_name: "dv-pt2.idx".into(),
+            file_size: 80,
+            row_count: 1,
+            deletion_vectors_ranges: Some(
+                [(
+                    "data-pt2-0.parquet".to_string(),
+                    DeletionVectorMeta {
+                        offset: 4,
+                        length: 16,
+                        cardinality: Some(7),
+                    },
+                )]
+                .into_iter()
+                .collect(),
+            ),
+            external_path: None,
+            global_index_meta: None,
+        },
+    };
+    let deleted_dv = IndexManifestEntry {
+        version: 1,
+        kind: FileKind::Delete,
+        partition: partition_bytes(1),
+        bucket: 0,
+        index_file: IndexFileMeta {
+            index_type: "DELETION_VECTORS".into(),
+            file_name: "dv-deleted.idx".into(),
+            file_size: 40,
+            row_count: 1,
+            deletion_vectors_ranges: None,
+            external_path: None,
+            global_index_meta: None,
+        },
+    };
+    let btree_pt1 = IndexManifestEntry {
+        version: 1,
+        kind: FileKind::Add,
+        partition: partition_bytes(1),
+        bucket: 0,
+        index_file: IndexFileMeta {
+            index_type: "btree".into(),
+            file_name: "btree-0.idx".into(),
+            file_size: 512,
+            row_count: 100,
+            deletion_vectors_ranges: None,
+            external_path: None,
+            global_index_meta: Some(GlobalIndexMeta {
+                row_range_start: 0,
+                row_range_end: 99,
+                index_field_id: 1,
+                extra_field_ids: None,
+                index_meta: None,
+                source_meta: None,
+            }),
+        },
+    };
+    let ivf_pt2 = IndexManifestEntry {
+        version: 1,
+        kind: FileKind::Add,
+        partition: partition_bytes(2),
+        bucket: 0,
+        index_file: IndexFileMeta {
+            index_type: "ivf-pq".into(),
+            file_name: "ivf-0.idx".into(),
+            file_size: 2048,
+            row_count: 150,
+            deletion_vectors_ranges: None,
+            external_path: None,
+            global_index_meta: Some(GlobalIndexMeta {
+                row_range_start: 100,
+                row_range_end: 249,
+                index_field_id: 2,
+                extra_field_ids: None,
+                index_meta: None,
+                source_meta: None,
+            }),
+        },
+    };
+
+    IndexManifest::write(
+        file_io,
+        &format!("{location}/manifest/index-manifest-snap1"),
+        &[dv_pt1.clone(), btree_pt1.clone()],
+    )
+    .await
+    .unwrap();
+    IndexManifest::write(
+        file_io,
+        &format!("{location}/manifest/index-manifest-snap2"),
+        &[
+            deleted_dv,
+            dv_pt1.clone(),
+            dv_pt2.clone(),
+            btree_pt1.clone(),
+            ivf_pt2.clone(),
+        ],
+    )
+    .await
+    .unwrap();
+
+    for (snap_id, index_manifest) in [(1_i64, "index-manifest-snap1"), (2, "index-manifest-snap2")]
+    {
+        let snapshot = Snapshot::builder()
+            .version(3)
+            .id(snap_id)
+            .schema_id(0)
+            .base_manifest_list(format!("manifest-list-base-{snap_id}"))
+            .delta_manifest_list(format!("manifest-list-delta-{snap_id}"))
+            .index_manifest(Some(index_manifest.to_string()))
+            .commit_user("test".to_string())
+            .commit_identifier(snap_id)
+            .commit_kind(CommitKind::APPEND)
+            .time_millis((snap_id * 1000) as u64)
+            .build();
+        let bytes = serde_json::to_vec(&snapshot).unwrap();
+        file_io
+            .new_output(&format!("{location}/snapshot/snapshot-{snap_id}"))
+            .unwrap()
+            .write(bytes.into())
+            .await
+            .unwrap();
+    }
+    file_io
+        .new_output(&format!("{location}/snapshot/LATEST"))
+        .unwrap()
+        .write(b"2".as_slice().into())
+        .await
+        .unwrap();
+
+    // 1. Inspection-style aggregation with IN filter and no dv_ranges projection.
+    let batches = run_sql(
+        &ctx,
+        "SELECT partition, index_type, index_field_name, SUM(row_count) AS total_rows, COUNT(*) AS cnt \
+         FROM paimon.default.idx_pushdown$table_indexes \
+         WHERE index_type IN ('btree', 'ivf-pq') \
+         GROUP BY partition, index_type, index_field_name \
+         ORDER BY index_type",
+    )
+    .await;
+    let mut agg_rows = Vec::new();
+    for batch in &batches {
+        let partitions = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let types = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let field_names = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let total_rows = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let cnts = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            agg_rows.push((
+                partitions.value(i).to_string(),
+                types.value(i).to_string(),
+                field_names.value(i).to_string(),
+                total_rows.value(i),
+                cnts.value(i),
+            ));
+        }
+    }
+    assert_eq!(
+        agg_rows,
+        vec![
+            (
+                "{1}".to_string(),
+                "btree".to_string(),
+                "id".to_string(),
+                100,
+                1
+            ),
+            (
+                "{2}".to_string(),
+                "ivf-pq".to_string(),
+                "vec".to_string(),
+                150,
+                1
+            ),
+        ]
+    );
+
+    // 2. Console-style pagination with VERSION AS OF, index_field_id IS NOT NULL, and window count.
+    let page = run_sql(
+        &ctx,
+        "SELECT partition, bucket, index_field_id, index_type, row_range_start, row_range_end, \
+                file_name, file_size, COUNT(*) OVER() AS result_row_count \
+         FROM paimon.default.idx_pushdown$table_indexes VERSION AS OF 2 \
+         WHERE index_field_id IS NOT NULL \
+         ORDER BY file_name \
+         LIMIT 1 OFFSET 0",
+    )
+    .await;
+    let page_rows: usize = page.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(page_rows, 1);
+    let b = &page[0];
+    assert_eq!(
+        b.column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "{1}"
+    );
+    assert_eq!(
+        b.column(2)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
+    assert_eq!(
+        b.column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "btree"
+    );
+    assert_eq!(
+        b.column(6)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "btree-0.idx"
+    );
+    assert_eq!(
+        b.column(8)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
+
+    let snap1 = run_sql(
+        &ctx,
+        "SELECT file_name FROM paimon.default.idx_pushdown$table_indexes VERSION AS OF 1 \
+         WHERE index_field_id IS NOT NULL",
+    )
+    .await;
+    let snap1_files: Vec<String> = snap1
+        .iter()
+        .flat_map(|batch| {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| col.value(i).to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(snap1_files, vec!["btree-0.idx"]);
+
+    // 3. SELECT * filtered to DELETION_VECTORS verifies both location-filtered in-place
+    // decoding (FilterByLocation) and non-location bookmark-rewound decoding (Read).
+    let expected_dv_summary = vec![
+        (
+            "dv-pt1.idx".to_string(),
+            vec![
+                ("data-pt1-0.parquet".to_string(), 1, 26, Some(3)),
+                ("data-pt1-1.parquet".to_string(), 31, 18, None),
+            ],
+        ),
+        (
+            "dv-pt2.idx".to_string(),
+            vec![("data-pt2-0.parquet".to_string(), 4, 16, Some(7))],
+        ),
+    ];
+    for sql in [
+        "SELECT * FROM paimon.default.idx_pushdown$table_indexes \
+         WHERE index_type = 'DELETION_VECTORS' ORDER BY file_name",
+        "SELECT * FROM paimon.default.idx_pushdown$table_indexes \
+         WHERE index_field_id IS NULL ORDER BY file_name",
+    ] {
+        let dv_only = run_sql(&ctx, sql).await;
+        let mut dv_summary = Vec::new();
+        for batch in &dv_only {
+            let names = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let dv_ranges = batch
+                .column(6)
+                .as_any()
+                .downcast_ref::<ListArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                assert!(!dv_ranges.is_null(i));
+                let items = dv_ranges.value(i);
+                let structs = items.as_any().downcast_ref::<StructArray>().unwrap();
+                let f0 = structs
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                let f1 = structs
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let f2 = structs
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let card = structs
+                    .column(3)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap();
+                let entries: Vec<_> = (0..structs.len())
+                    .map(|j| {
+                        (
+                            f0.value(j).to_string(),
+                            f1.value(j),
+                            f2.value(j),
+                            (!card.is_null(j)).then(|| card.value(j)),
+                        )
+                    })
+                    .collect();
+                dv_summary.push((names.value(i).to_string(), entries));
+            }
+        }
+        assert_eq!(dv_summary, expected_dv_summary, "sql: {sql}");
+    }
+
+    // 4. COUNT(*) empty projection (unfiltered and filtered).
+    let count_all = run_sql(
+        &ctx,
+        "SELECT COUNT(*) FROM paimon.default.idx_pushdown$table_indexes",
+    )
+    .await;
+    assert_eq!(
+        count_all[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        4
+    );
+    let count_global = run_sql(
+        &ctx,
+        "SELECT COUNT(*) FROM paimon.default.idx_pushdown$table_indexes WHERE index_field_id IS NOT NULL",
+    )
+    .await;
+    assert_eq!(
+        count_global[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        2
+    );
+
+    // 5. Four-valued negation, OR/AND with deferred `partition`, and `index_field_name` filter.
+    let collect_file_names = |batches: Vec<RecordBatch>| -> Vec<String> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let col = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap();
+                (0..batch.num_rows())
+                    .map(|i| col.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        collect_file_names(
+            run_sql(
+                &ctx,
+                "SELECT file_name FROM paimon.default.idx_pushdown$table_indexes \
+                 WHERE NOT (index_field_id = 1 AND index_type = 'btree') \
+                 ORDER BY file_name",
+            )
+            .await
+        ),
+        vec!["dv-pt1.idx", "dv-pt2.idx", "ivf-0.idx"]
+    );
+    assert_eq!(
+        collect_file_names(
+            run_sql(
+                &ctx,
+                "SELECT file_name FROM paimon.default.idx_pushdown$table_indexes \
+                 WHERE NOT (index_field_id = 1 AND index_type = 'DELETION_VECTORS') \
+                 ORDER BY file_name",
+            )
+            .await
+        ),
+        vec!["btree-0.idx", "ivf-0.idx"]
+    );
+    assert_eq!(
+        collect_file_names(
+            run_sql(
+                &ctx,
+                "SELECT file_name FROM paimon.default.idx_pushdown$table_indexes \
+                 WHERE index_type = 'btree' OR partition = '{2}' \
+                 ORDER BY file_name",
+            )
+            .await
+        ),
+        vec!["btree-0.idx", "dv-pt2.idx", "ivf-0.idx"]
+    );
+    assert_eq!(
+        collect_file_names(
+            run_sql(
+                &ctx,
+                "SELECT file_name FROM paimon.default.idx_pushdown$table_indexes \
+                 WHERE index_field_id IS NOT NULL AND partition = '{2}' \
+                 ORDER BY file_name",
+            )
+            .await
+        ),
+        vec!["ivf-0.idx"]
+    );
+    assert_eq!(
+        collect_file_names(
+            run_sql(
+                &ctx,
+                "SELECT file_name FROM paimon.default.idx_pushdown$table_indexes \
+                 WHERE index_field_name = 'vec' \
+                 ORDER BY file_name",
+            )
+            .await
+        ),
+        vec!["ivf-0.idx"]
+    );
+}

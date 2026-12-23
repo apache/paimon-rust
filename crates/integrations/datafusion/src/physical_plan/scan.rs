@@ -1476,6 +1476,23 @@ impl DisplayAs for PaimonTableScan {
         _t: datafusion::physical_plan::DisplayFormatType,
         f: &mut std::fmt::Formatter,
     ) -> std::fmt::Result {
+        let schema = self.table.schema();
+        let options = schema.core_options();
+        let merge_engine = if schema.primary_keys().is_empty() || options.is_format_table() {
+            None
+        } else {
+            options.merge_engine().ok()
+        };
+        self.fmt_scan(f, merge_engine)
+    }
+}
+
+impl PaimonTableScan {
+    pub(super) fn fmt_scan(
+        &self,
+        f: &mut std::fmt::Formatter,
+        merge_engine: Option<MergeEngine>,
+    ) -> std::fmt::Result {
         write!(f, "PaimonTableScan: table={}", self.table.identifier())?;
         let restricted = self.has_query_auth_rules();
         if restricted {
@@ -1483,22 +1500,35 @@ impl DisplayAs for PaimonTableScan {
             write!(f, ", query-auth=restricted")?;
         }
         // A plan pruned to nothing has no split left to carry the grant.
-        let hidden =
-            restricted || CoreOptions::new(self.table.schema().options()).query_auth_enabled();
+        let hidden = restricted || self.table.schema().core_options().query_auth_enabled();
 
-        let total_splits: usize = self.planned_partitions.iter().map(|p| p.len()).sum();
-        let total_files: usize = self
-            .planned_partitions
-            .iter()
-            .flat_map(|p| p.iter())
-            .map(|s| s.data_files().len())
-            .sum();
         if !hidden {
+            let mut total_splits = 0_usize;
+            let mut total_files = 0_usize;
+            let mut raw_convertible_splits = 0_usize;
+            for split in self.planned_partitions.iter().flat_map(|p| p.iter()) {
+                total_splits += 1;
+                total_files += split.data_files().len();
+                raw_convertible_splits += usize::from(split.raw_convertible());
+            }
             write!(
                 f,
                 ", partitions={}, splits={total_splits}, files={total_files}",
                 self.planned_partitions.len()
             )?;
+            if let Some(engine) = merge_engine {
+                let name = match engine {
+                    MergeEngine::Deduplicate => "deduplicate",
+                    MergeEngine::PartialUpdate => "partial-update",
+                    MergeEngine::SparseUpdate => "sparse-update",
+                    MergeEngine::FirstRow => "first-row",
+                    MergeEngine::Aggregation => "aggregation",
+                };
+                write!(
+                    f,
+                    ", merge_engine={name}, raw_convertible_splits={raw_convertible_splits}"
+                )?;
+            }
             if let Partitioning::Range(range) = self.plan_properties.output_partitioning() {
                 write!(f, ", partitioning={range}")?;
             }

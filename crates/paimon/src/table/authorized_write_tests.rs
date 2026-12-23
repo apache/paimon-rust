@@ -63,11 +63,15 @@ impl RestTable {
         for (key, value) in extra {
             schema = schema.option(*key, *value);
         }
+        Self::from_schema(schema.build().unwrap()).await
+    }
+
+    async fn from_schema(schema: Schema) -> Self {
         let state = Arc::new(CatalogState {
             response: serde_json::json!({
                 "database": "db", "name": "t", "id": "table-uuid", "schemaId": 0,
                 "path": "memory:/authorized-writes", "isExternal": false,
-                "schema": schema.build().unwrap()
+                "schema": schema
             }),
             latest: Mutex::new(None),
             io: Mutex::new(None),
@@ -145,7 +149,10 @@ impl RestTable {
     }
 
     async fn prepare(&self, user: &str, rows: &[(i32, &str, i32)]) -> Vec<CommitMessage> {
-        let batch = batch(&self.table, rows);
+        self.prepare_batch(user, batch(&self.table, rows)).await
+    }
+
+    async fn prepare_batch(&self, user: &str, batch: RecordBatch) -> Vec<CommitMessage> {
         let builder = self
             .table
             .new_write_builder()

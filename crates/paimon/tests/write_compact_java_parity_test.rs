@@ -430,7 +430,7 @@ async fn unrepresentable_plain_retract_state_preserves_data_without_automatic_co
             "first_value",
             "aggregation.remove-record-on-delete",
             10,
-            20,
+            30,
         ),
         (
             "partial-update",

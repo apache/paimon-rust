@@ -89,7 +89,7 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
     }
 
     /// Replace the accumulator cell with a DELETE row's payload. Java resets
-    /// the row here, while preserving field aggregator state until the next PK.
+    /// the row here and resets the field aggregators on the next row of the key.
     fn replace_with_delete(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
         self.reset();
         self.agg(array, row_idx)
