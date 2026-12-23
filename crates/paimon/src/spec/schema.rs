@@ -1988,6 +1988,7 @@ impl Schema {
         Self::validate_row_tracking(primary_keys, options)?;
         super::map_shredding::validate(fields, options)?;
         Self::validate_blob_fields(fields, partition_keys, primary_keys, options)?;
+        Self::validate_decimal_formats(fields, options)?;
         Self::validate_primary_key_blob_configuration(fields, primary_keys, options)?;
         Self::validate_vector_store_fields(fields, partition_keys, options)?;
         crate::table::validate_array_row_index_options(fields, primary_keys, options)?;
@@ -2381,6 +2382,31 @@ impl Schema {
             }
         }
         Ok(())
+    }
+
+    fn validate_decimal_formats(
+        fields: &[DataField],
+        options: &HashMap<String, String>,
+    ) -> crate::Result<()> {
+        use super::map_shredding::{contains, validate_file_options};
+
+        // Only the fields in the normal data file are subject to its format.
+        let has_wide_decimal = fields.iter().any(|field| {
+            let ty = field.data_type();
+            !ty.is_blob_file_field()
+                && contains(ty, |t| matches!(t, DataType::Decimal(d) if d.is_wide()))
+        });
+        if !has_wide_decimal {
+            return Ok(());
+        }
+        validate_file_options(options, "file.format", |key, value| {
+            if value.trim().eq_ignore_ascii_case("orc") {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("ORC does not support DECIMAL precision above 38 in {key}."),
+                });
+            }
+            Ok(())
+        })
     }
 
     fn validate_blob_fields(
@@ -8728,6 +8754,44 @@ mod tests {
                 if message.contains("physical column positions")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn orc_rejects_decimal256_on_create_and_alter() {
+        let decimal =
+            |precision| DataType::Decimal(crate::spec::DecimalType::new(precision, 2).unwrap());
+        let nested = DataType::Array(ArrayType::new(decimal(39)));
+        let schema = Schema::builder()
+            .column("amounts", nested.clone())
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        for (key, value) in [
+            ("file.format", "ORC"),
+            ("changelog-file.format", "orc"),
+            ("file.format.per.level", "0:parquet,1:orc"),
+            ("file.format.per.level.1", "orc"),
+        ] {
+            assert_config_invalid(
+                Schema::builder()
+                    .column("amounts", nested.clone())
+                    .option(key, value)
+                    .build(),
+                "ORC does not support DECIMAL precision above 38",
+            );
+            assert_config_invalid(
+                table.apply_changes(vec![crate::spec::SchemaChange::set_option(
+                    key.into(),
+                    value.into(),
+                )]),
+                "ORC does not support DECIMAL precision above 38",
+            );
+        }
+        Schema::builder()
+            .column("amount", decimal(38))
+            .option("file.format", "orc")
+            .build()
+            .unwrap();
     }
 
     #[test]
