@@ -2050,7 +2050,7 @@ mod tests {
         let ordered = pk_table(&io, path, &[("sequence.snapshot-ordering", "true")]);
         let plain = pk_table(&io, path, &[]);
 
-        let mut writer = TableWrite::new(&ordered, "writer".to_string()).unwrap();
+        let mut writer = TableWrite::new(&plain, "writer".to_string()).unwrap();
         writer
             .write_arrow_batch(&int_batch(vec![7, 8], vec![Some(10), Some(20)]))
             .await
