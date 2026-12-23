@@ -37,7 +37,7 @@ use crate::table::manifest_aggregate::{
 use crate::table::Table;
 use crate::Result;
 
-/// Scan a table's manifest entries and aggregate them into [`Partition`] rows,
+/// Discover Format Table directories or aggregate manifest entries into [`Partition`] rows,
 /// matching the shape catalogs would otherwise return from a metastore.
 ///
 /// Streams slim manifest entries in two phases without decoding column-level
@@ -56,8 +56,25 @@ pub async fn list_partitions_from_file_system(table: &Table) -> Result<Vec<Parti
         core.partition_default_name(),
         core.legacy_partition_name(),
     )?;
-    list_partition_entries(table)
-        .await?
+    let entries = if table.is_format_table() && !table.has_catalog_managed_partitions() {
+        core.ensure_read_authorized()?;
+        table
+            .discover_format_partition_rows()
+            .await?
+            .into_iter()
+            .map(|partition| FileSystemPartitionEntry {
+                partition,
+                record_count: Partition::UNKNOWN,
+                file_size_in_bytes: Partition::UNKNOWN,
+                file_count: Partition::UNKNOWN,
+                last_file_creation_time: Some(Partition::UNKNOWN),
+                total_buckets: Partition::UNKNOWN_TOTAL_BUCKETS,
+            })
+            .collect()
+    } else {
+        list_partition_entries(table).await?
+    };
+    entries
         .into_iter()
         .map(|entry| {
             let spec = computer
