@@ -139,8 +139,8 @@ pub(crate) struct GlobalIndexScanner {
     /// Only ordinary bounded batch scans defer expansion. Search prefilters
     /// need exactness metadata and always use the original range path.
     defer_bitmap_ranges: bool,
-    /// Vector prefilters follow Java's per-range reader budgets and exact string matches.
-    vector_filter: bool,
+    /// Search prefilters follow Java's per-range reader budgets and exact string matches.
+    search_ranges: Option<Vec<RowRange>>,
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
@@ -429,7 +429,7 @@ impl GlobalIndexScanner {
             table_path: table_path.trim_end_matches('/').to_string(),
             global_index_thread_num,
             defer_bitmap_ranges: false,
-            vector_filter: false,
+            search_ranges: None,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
             index_context,
@@ -591,19 +591,19 @@ impl GlobalIndexScanner {
         entries: &'a [GlobalIndexEntry],
         predicates: &[(PredicateOperator, &[Datum], &DataType)],
     ) -> Vec<&'a GlobalIndexEntry> {
-        // A vector search may have disjoint Bitmap and FM partitions.
+        // A search may have disjoint Bitmap and FM partitions.
         // Preferring FM globally would lose matches in the other partitions.
-        if self.vector_filter {
+        if self.search_ranges.is_some() {
             predicates::compatible_entries(entries, predicates)
         } else {
             predicates::select_entries_for_predicates(entries, predicates)
         }
     }
 
-    /// Vector search only probes scalar indexes overlapping its indexed splits.
+    /// Search only probes scalar indexes overlapping its indexed splits.
     /// The input ranges are sorted and disjoint.
-    pub(super) fn for_vector_ranges(mut self, ranges: &[RowRange]) -> Self {
-        self.vector_filter = true;
+    pub(super) fn for_search_ranges(mut self, ranges: &[RowRange]) -> Self {
+        self.search_ranges = Some(ranges.to_vec());
         for (_, entries) in &mut self.entries_by_field {
             entries.retain(|entry| {
                 let i = ranges.partition_point(|r| r.to() < entry.row_range_start);
@@ -638,10 +638,15 @@ impl GlobalIndexScanner {
         let Some(result) = self.evaluate(predicate).await? else {
             return Ok(None);
         };
+        let exact = result.fully_evaluated
+            && !result
+                .string_candidates
+                .iter()
+                .any(|r| result.rows.intersects(r.from(), r.to()));
         Ok(Some(IndexedPredicateMatches {
             ranges: result.rows.ranges,
             indexed_coverage: result.indexed_coverage,
-            exact: result.fully_evaluated,
+            exact,
             candidate_ranges: result.candidate_ranges,
         }))
     }

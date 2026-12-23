@@ -966,7 +966,7 @@ async fn scalar_matched_row_ids(
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(None);
     };
-    let scanner = scanner.for_vector_ranges(vector_ranges);
+    let scanner = scanner.for_search_ranges(vector_ranges);
     let Some((ranges, exact, candidate_ranges)) =
         scanner.matching_ranges_with_exactness(filter).await?
     else {
@@ -1861,7 +1861,7 @@ pub(super) async fn scalar_unindexed_ranges(
         return Ok(Vec::new());
     };
     // Coverage and execution must agree on compatible readers and budgets.
-    let scanner = scanner.for_vector_ranges(&data_ranges);
+    let scanner = scanner.for_search_ranges(&data_ranges);
     if !scanner.has_partial_leaf_coverage(filter, search_mode, evaluation.next_row_id, &data_ranges)
     {
         return Ok(Vec::new());
