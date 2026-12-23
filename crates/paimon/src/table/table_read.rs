@@ -56,9 +56,8 @@ pub use audit::AuditLogRead;
 pub(super) const MAX_MERGE_INPUT_STREAMS: usize = 256;
 const MAX_TOTAL_BLOB_READS: usize = 64;
 
-// DE aligns columns in small batches. Amortize downstream descriptor planning
-// across split boundaries without buffering resolved BLOB payloads.
-fn coalesce_descriptors(
+/// Combine whole batches in stream order, passing oversized batches through.
+fn coalesce_batches(
     mut input: ArrowRecordBatchStream,
     target: usize,
     max_bytes: usize,
@@ -932,26 +931,8 @@ impl<'a> PaimonTableRead<'a> {
         } else {
             budget
         };
-        // An explicit output size above the DE merge cap can be satisfied
-        // after filtering. Leave default reads and shared resource budgets alone.
-        let descriptor_target = if workers > 1
-            && !budget.has_resources()
-            && options.data_evolution_enabled()
-            && options.blob_as_descriptor()
-            && self
-                .read_type
-                .iter()
-                .any(|field| matches!(field.data_type(), DataType::Blob(_)))
-            && !self.data_predicates.is_empty()
-            && !include_row_kind
-            && !self.update_read
-            && self.limit.is_none()
-            && !splits.iter().any(DataSplit::is_streaming)
-        {
-            options.read_batch_size()?
-        } else {
-            0
-        };
+        let target =
+            self.descriptor_batch_target(&options, &splits, workers, &budget, include_row_kind)?;
         let factory = self.execution_factory(include_row_kind, budget, workers);
         let stream = match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
@@ -970,13 +951,40 @@ impl<'a> PaimonTableRead<'a> {
                 blob_output_budget,
             ),
         };
-        Ok(
-            if descriptor_target > super::data_evolution_reader::MAX_MERGE_BATCH_ROWS {
-                coalesce_descriptors(stream, descriptor_target, 32 * 1024 * 1024)
-            } else {
-                stream
-            },
-        )
+        Ok(match target {
+            Some(rows) => coalesce_batches(stream, rows, 32 * 1024 * 1024),
+            None => stream,
+        })
+    }
+
+    // DE aligns columns in small batches. Combine descriptors only after filtering.
+    fn descriptor_batch_target(
+        &self,
+        options: &CoreOptions<'_>,
+        splits: &[DataSplit],
+        workers: usize,
+        budget: &ReadBudget,
+        include_row_kind: bool,
+    ) -> crate::Result<Option<usize>> {
+        if workers > 1
+            && !budget.has_resources()
+            && options.data_evolution_enabled()
+            && options.blob_as_descriptor()
+            && self
+                .read_type
+                .iter()
+                .any(|field| matches!(field.data_type(), DataType::Blob(_)))
+            && !self.data_predicates.is_empty()
+            && !include_row_kind
+            && !self.update_read
+            && self.limit.is_none()
+            && !splits.iter().any(DataSplit::is_streaming)
+        {
+            let rows = options.read_batch_size()?;
+            Ok((rows > super::data_evolution_reader::MAX_MERGE_BATCH_ROWS).then_some(rows))
+        } else {
+            Ok(None)
+        }
     }
 
     fn execution_factory(
@@ -3204,14 +3212,14 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn descriptor_coalescing_preserves_order_nulls_and_tail() {
+    async fn batch_coalescing_preserves_order_nulls_and_tail() {
         let batches = [
             descriptors(&[Some("a"), None]),
             descriptors(&[Some("b"), Some("c")]),
             descriptors(&[None]),
         ];
         let stream = stream::iter(batches.into_iter().map(Ok)).boxed();
-        let actual: Vec<_> = coalesce_descriptors(stream, 4, usize::MAX)
+        let actual: Vec<_> = coalesce_batches(stream, 4, usize::MAX)
             .try_collect()
             .await
             .unwrap();
@@ -3225,11 +3233,11 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn descriptor_coalescing_keeps_whole_batches_under_the_row_cap() {
+    async fn batch_coalescing_keeps_whole_batches_under_the_row_cap() {
         let batch = descriptors(&[Some("a"), Some("b")]);
         let batches = [batch.clone(), batch];
         let stream = stream::iter(batches.clone().into_iter().map(Ok)).boxed();
-        let actual: Vec<_> = coalesce_descriptors(stream, 3, usize::MAX)
+        let actual: Vec<_> = coalesce_batches(stream, 3, usize::MAX)
             .try_collect()
             .await
             .unwrap();
@@ -3237,14 +3245,14 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn descriptor_coalescing_flushes_before_byte_limit_and_passes_large_batches() {
+    async fn batch_coalescing_flushes_before_byte_limit_and_passes_large_batches() {
         let small = descriptors(&[Some("a")]);
         let large = descriptors(&[Some(&"x".repeat(4096))]);
         let budget = small.get_array_memory_size() * 2 - 1;
         assert!(large.get_array_memory_size() > budget);
         let batches = [small.clone(), small.clone(), large, small];
         let stream = stream::iter(batches.clone().into_iter().map(Ok)).boxed();
-        let actual: Vec<_> = coalesce_descriptors(stream, 10, budget)
+        let actual: Vec<_> = coalesce_batches(stream, 10, budget)
             .try_collect()
             .await
             .unwrap();
@@ -3252,7 +3260,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn descriptor_coalescing_stops_at_target_and_propagates_errors() {
+    async fn batch_coalescing_stops_at_target_and_propagates_errors() {
         let input = stream::iter([
             Ok(descriptors(&[Some("a")])),
             Err(crate::Error::DataInvalid {
@@ -3261,7 +3269,7 @@ pub(super) mod tests {
             }),
         ])
         .boxed();
-        let mut output = coalesce_descriptors(input, 1, usize::MAX);
+        let mut output = coalesce_batches(input, 1, usize::MAX);
         assert_eq!(
             output.try_next().await.unwrap().unwrap(),
             descriptors(&[Some("a")])
