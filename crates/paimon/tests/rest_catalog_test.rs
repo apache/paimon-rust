@@ -672,12 +672,24 @@ async fn test_rest_catalog_keeps_managed_partitions_off_the_filesystem_when_list
             .unwrap_err()
     ));
 
-    // A table whose partitions the catalog does not manage still falls back to the file system
-    // listing rather than failing.
-    ctx.catalog
-        .list_partitions(&Identifier::new("default", "unmanaged_table"))
+    // The same directory is a partition of the unmanaged table, even without a snapshot.
+    let unmanaged = Identifier::new("default", "unmanaged_table");
+    let listed = ctx.catalog.list_partitions(&unmanaged).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].spec, partition);
+    let page = ctx
+        .catalog
+        .list_partitions_paged(&unmanaged, None, None)
         .await
         .unwrap();
+    assert_eq!(page.elements, listed);
+    assert_eq!(
+        ctx.catalog
+            .list_partitions_by_names(&unmanaged, vec![partition])
+            .await
+            .unwrap(),
+        listed
+    );
 }
 
 // ==================== Database Tests ====================

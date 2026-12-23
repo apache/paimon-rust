@@ -853,6 +853,34 @@ fn partition_row_from_path(
     Ok(Some(builder.build()))
 }
 
+impl Table {
+    /// Match Java FileSystemSplitEnumerator: enumerate partition directories, including
+    /// empty ones, without listing the data files inside each partition.
+    pub(crate) async fn discover_format_partition_rows(&self) -> crate::Result<Vec<BinaryRow>> {
+        let schema = self.schema();
+        let options = schema.core_options();
+        let fields = schema.partition_fields();
+        let paths = FormatTablePartitionPaths::new(
+            schema.partition_keys().iter().cloned(),
+            options.format_table_partition_only_value_in_path(),
+        );
+        let root = options.path().unwrap_or_else(|| self.location());
+        paths
+            .discover(self.file_io(), root, options.partition_default_name())
+            .await?
+            .into_iter()
+            .map(|spec| {
+                partition_row_from_catalog_spec(
+                    &spec,
+                    &fields,
+                    schema.partition_keys(),
+                    options.partition_default_name(),
+                )
+            })
+            .collect()
+    }
+}
+
 fn partition_row_from_catalog_spec(
     spec: &HashMap<String, String>,
     partition_fields: &[DataField],
@@ -1231,6 +1259,34 @@ mod tests {
             planned_files(&table, Some(only_a)).await,
             vec!["dt=a/part-0.parquet"]
         );
+    }
+
+    #[tokio::test]
+    async fn test_catalog_discovers_format_partitions_without_manifests() {
+        for (only_values, path) in [("false", "dt=a%2Fb/region=west"), ("true", "a%2Fb/west")] {
+            let table = format_table(
+                "memory:/list_format_partitions",
+                &["dt", "region"],
+                &[("format-table.partition-path-only-value", only_values)],
+            );
+            write_files(
+                &table,
+                &[&format!("{path}/_SUCCESS"), "incomplete/file.parquet"],
+            )
+            .await;
+            let parts = crate::catalog::list_partitions_from_file_system(&table)
+                .await
+                .unwrap();
+            assert_eq!(parts.len(), 1);
+            let part = &parts[0];
+            assert_eq!(part.spec["dt"], "a/b");
+            assert_eq!(part.spec["region"], "west");
+            assert_eq!(part.record_count, Partition::UNKNOWN);
+            assert_eq!(part.file_count, Partition::UNKNOWN);
+            assert_eq!(part.file_size_in_bytes, Partition::UNKNOWN);
+            assert_eq!(part.last_file_creation_time, Partition::UNKNOWN);
+            assert_eq!(part.total_buckets, Partition::UNKNOWN_TOTAL_BUCKETS);
+        }
     }
 
     #[tokio::test]
