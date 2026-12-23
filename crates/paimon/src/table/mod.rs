@@ -97,6 +97,7 @@ mod global_index_types;
 mod hybrid_search_builder;
 mod incremental_scan;
 mod index_build;
+mod indexed_lookup;
 pub(crate) use index_build::array_row::validate_array_row_index_options;
 pub(crate) mod index_file_path;
 mod inline_blob;
@@ -266,6 +267,7 @@ pub use hybrid_search_builder::{
 pub use incremental_scan::{
     IncrementalPlan, IncrementalScan, IncrementalScanMode, IncrementalSplit,
 };
+pub use indexed_lookup::IndexedLookup;
 pub use instant::Instant;
 pub use object_table::{ObjectEntry, ObjectTable};
 pub use partition_row_count::PartitionRowCount;

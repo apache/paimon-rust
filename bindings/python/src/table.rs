@@ -38,6 +38,32 @@ use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
 
+#[pyclass(name = "IndexedLookup", module = "pypaimon_rust")]
+pub struct PyIndexedLookup {
+    inner: paimon::table::IndexedLookup,
+    partitions: paimon::table::internal::SplitPartitions,
+}
+
+#[pymethods]
+impl PyIndexedLookup {
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot::new(self.inner.snapshot().clone())
+    }
+
+    fn plan(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<crate::read::PyPlan> {
+        let data_type = self.inner.field().data_type();
+        let values = keys
+            .try_iter()?
+            .map(|key| crate::predicate::py_to_datum(&key?, data_type))
+            .collect::<PyResult<Vec<_>>>()?;
+        let plan = execute(py, self.inner.plan(values))?;
+        self.partitions
+            .capture_plan(plan)
+            .map(crate::read::PyPlan::from)
+            .map_err(to_py_err)
+    }
+}
+
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     pub(crate) inner: Arc<paimon::table::Table>,
@@ -404,6 +430,15 @@ impl PyTable {
             None => self.inner.copy_with_pinned_snapshot(snapshot.as_ref()),
         };
         Ok(Self::new(Arc::new(table)))
+    }
+
+    /// Prepare exact, snapshot-pinned scalar lookups for a Data Evolution join.
+    fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
+        Ok(PyIndexedLookup {
+            inner: execute(py, self.inner.new_indexed_lookup(key))?,
+            partitions: paimon::table::internal::SplitPartitions::new(self.inner.schema())
+                .map_err(to_py_err)?,
+        })
     }
 
     fn new_vector_search_builder(&self) -> crate::vector_search::PyVectorSearchBuilder {
