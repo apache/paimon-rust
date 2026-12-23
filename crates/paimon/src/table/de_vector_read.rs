@@ -24,7 +24,7 @@ use crate::spec::{
 };
 use crate::table::de_vector_scan::DeVectorScanPlan;
 use crate::table::global_index_scanner::{
-    deleted_row_ranges_for_data_evolution_dvs, is_array_row_multivalue,
+    deleted_row_ranges_for_data_evolution_dvs, scalar_search_field_id,
     search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
     unindexed_ranges_for_indexed_coverage, GlobalIndexScanner, RowRangeIndex,
 };
@@ -905,18 +905,9 @@ pub(super) fn scalar_filter_scanner(
     let scalar_entries: Vec<_> = entries
         .iter()
         .filter(|entry| entry.kind == FileKind::Add)
-        .filter(|entry| !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields))
         .filter(|entry| {
-            entry
-                .index_file
-                .global_index_meta
-                .as_ref()
-                .is_some_and(|meta| {
-                    meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty)
-                        && field_ids
-                            .as_ref()
-                            .is_none_or(|ids| ids.contains(&meta.index_field_id))
-                })
+            scalar_search_field_id(&entry.index_file, evaluation.schema_fields)
+                .is_some_and(|id| field_ids.as_ref().is_none_or(|ids| ids.contains(&id)))
         })
         .cloned()
         .collect();
@@ -957,6 +948,7 @@ async fn scalar_matched_row_ids(
     entries: &[IndexManifestEntry],
     vector_ranges: &[RowRange],
     filter: &Predicate,
+    planned_raw_ranges: Option<&[RowRange]>,
     proven: &mut RoaringTreemap,
 ) -> crate::Result<Option<RoaringTreemap>> {
     let evaluation = VectorSearchEvaluation {
@@ -967,36 +959,48 @@ async fn scalar_matched_row_ids(
         return Ok(None);
     };
     let scanner = scanner.for_search_ranges(vector_ranges);
-    let Some((ranges, exact, candidate_ranges)) =
-        scanner.matching_ranges_with_exactness(filter).await?
-    else {
+    let Some(answer) = scanner.indexed_predicate_matches(filter).await? else {
         *proven = post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         return Ok(None);
     };
-    let ranges = intersect_sorted_ranges(&ranges, vector_ranges);
+    let ranges = intersect_sorted_ranges(&answer.ranges, vector_ranges);
     // With an exact answer, only rows in `candidate_ranges` still need the data;
     // the rest are proven matches whether or not refinement is enabled.
-    let (mut matched, candidates) = if exact {
-        let candidates = intersect_sorted_ranges(&candidate_ranges, &ranges);
+    let (mut matched, mut candidates) = if answer.exact {
+        let candidates = intersect_sorted_ranges(&answer.candidate_ranges, &ranges);
         let mut matched = scalar_row_ids(&ranges)?;
         matched -= scalar_row_ids(&candidates)?;
         (matched, candidates)
     } else {
         (RoaringTreemap::new(), ranges)
     };
-    if candidates.is_empty() {
-        return Ok(Some(matched));
-    }
-    if !CoreOptions::new(evaluation.table_options).global_index_filter_refine_from_data() {
+    if !candidates.is_empty()
+        && !CoreOptions::new(evaluation.table_options).global_index_filter_refine_from_data()
+    {
         matched |= post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         log::warn!("Scalar global index only provides candidates for {filter:?}; global-index.filter.refine-from-data is false, so indexed candidates are excluded");
+        candidates.clear();
+    }
+    // A late filter can expose gaps the planner could not have scheduled.
+    // Only refine rows inside the selected vector splits, excluding raw work
+    // the plan already owns. These rows need a data read even without refinement.
+    if let Some(raw) = planned_raw_ranges {
+        let gaps = super::source::exclude_row_ranges(vector_ranges, &answer.indexed_coverage);
+        candidates.extend(super::source::exclude_row_ranges(&gaps, raw));
+    }
+    if candidates.is_empty() {
         return Ok(Some(matched));
     }
     let table = evaluation.table.ok_or_else(|| crate::Error::DataInvalid {
         message: "Scalar vector filter refinement requires table context".to_string(),
         source: None,
     })?;
-    matched |= matching_row_ids_for_filter(table, filter, Some(candidates)).await?;
+    let table = table.copy_with_options(HashMap::from([(
+        "scalar-index.search-mode".into(),
+        "full".into(),
+    )]));
+    matched |=
+        matching_row_ids_for_filter(&table, filter, Some(merge_row_ranges(candidates))).await?;
     Ok(Some(matched))
 }
 
@@ -1274,6 +1278,19 @@ async fn evaluate_batch_vector_search_with_executor(
         Some(deleted) => super::source::exclude_row_ranges(&regular_ranges, deleted.ranges()),
         None => regular_ranges,
     };
+    let planned_raw_ranges = sources.map(|sources| {
+        sources
+            .iter()
+            .filter_map(|source| match source {
+                crate::table::SearchScanSplit::Raw { row_ranges, .. } => {
+                    Some(row_ranges.as_slice())
+                }
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+    });
     let before_scalar_filter = (!centroid_filters.is_empty()).then(|| indexed_searches.clone());
     if let Some(filter) = scalar_filter
         .as_ref()
@@ -1294,6 +1311,9 @@ async fn evaluate_batch_vector_search_with_executor(
                 index_entries,
                 &regular_ranges,
                 filter,
+                planned_raw_ranges
+                    .as_deref()
+                    .filter(|_| scalar_search_mode != Some(GlobalIndexSearchMode::Fast)),
                 &mut proven,
             )
             .await?
@@ -1664,18 +1684,8 @@ async fn evaluate_batch_vector_search_with_executor(
         || scalar_search_mode.is_some_and(|mode| mode != GlobalIndexSearchMode::Fast)
     {
         let raw_fallback_start = timing_enabled.then(Instant::now);
-        let mut raw_ranges = if let Some(sources) = sources {
-            sources
-                .iter()
-                .filter_map(|source| match source {
-                    crate::table::SearchScanSplit::Raw { row_ranges, .. } => {
-                        Some(row_ranges.as_slice())
-                    }
-                    _ => None,
-                })
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
+        let mut raw_ranges = if let Some(raw_ranges) = planned_raw_ranges {
+            raw_ranges
         } else {
             let detail_ranges = if search_mode == GlobalIndexSearchMode::Detail
                 || scalar_search_mode == Some(GlobalIndexSearchMode::Detail)
@@ -1896,11 +1906,7 @@ pub(super) fn scalar_coverage_gaps(
         |file| {
             (normalize_queryable_global_index_type(&file.index_type).is_some()
                 || (text_match && file.index_type.eq_ignore_ascii_case("full-text")))
-                && !is_array_row_multivalue(file, evaluation.schema_fields)
-                && file
-                    .global_index_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
+                && scalar_search_field_id(file, evaluation.schema_fields).is_some()
         },
     )
 }

@@ -731,6 +731,56 @@ async fn sorted_messages_for_field<K: AsRef<[u8]>>(
 }
 
 #[tokio::test]
+async fn bitmap_lookup_requires_all_key_files_for_a_row_range() {
+    use crate::spec::{DataEvolutionIndexSourceMeta, Datum, IndexManifest};
+    let table = table(false, false).copy_with_options(HashMap::from([(
+        "deletion-vectors.enabled".into(),
+        "true".into(),
+    )]));
+    append(
+        &table,
+        vec![1, 2, 3],
+        vec![Some("a"), Some("b"), Some("c")],
+        vec![None; 3],
+    )
+    .await;
+    let messages = rotated_index_messages(&table, "bitmap").await;
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(messages)
+        .await
+        .unwrap();
+    let snapshot = table.resolve_read_snapshot().await.unwrap().unwrap();
+    let path = table
+        .snapshot_manager()
+        .manifest_path(snapshot.index_manifest().unwrap());
+    let mut entries = IndexManifest::read(table.file_io(), &path).await.unwrap();
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("name", Datum::String("b".into()))
+        .unwrap();
+    let predicates = std::slice::from_ref(&filter);
+    assert_eq!(
+        GlobalIndexSchema::new(&table)
+            .filter_entries(entries.clone(), predicates)
+            .await
+            .len(),
+        3
+    );
+    // Transported search splits can carry a mixture of source metadata.
+    let meta = entries[1].index_file.global_index_meta.as_mut().unwrap();
+    meta.source_meta = Some(
+        DataEvolutionIndexSourceMeta::new(snapshot.id())
+            .unwrap()
+            .serialize(),
+    );
+    assert!(GlobalIndexSchema::new(&table)
+        .filter_entries(entries, predicates)
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
 async fn rotated_sorted_index_requires_all_physical_rows_before_publication() {
     for kind in ["btree", "bitmap"] {
         let table = table(false, false).copy_with_options(HashMap::from([(

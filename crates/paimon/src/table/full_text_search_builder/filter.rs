@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::table::global_index_scanner::{
-    is_array_row_multivalue, normalize_scan_index_type, GlobalIndexScanner,
+    normalize_scan_index_type, scalar_search_field_id, GlobalIndexScanner,
 };
 use crate::table::global_index_schema::GlobalIndexSchema;
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
@@ -148,7 +148,7 @@ pub(super) async fn matching_indexed_rows(
         .iter()
         .filter(|entry| {
             supports_index_type(&entry.index_file.index_type).is_some()
-                && !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields)
+                && scalar_search_field_id(&entry.index_file, evaluation.schema_fields).is_some()
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -183,18 +183,6 @@ pub(super) async fn matching_indexed_rows(
     let mut decided = &covered - &unindexed;
     let mut matched = RoaringTreemap::new();
     if !decided.is_empty() {
-        // Java createForScalarFilters excludes multi-field definitions: search
-        // pre-filters evaluate individual fields rather than composite keys.
-        let scalar_entries = scalar_entries
-            .into_iter()
-            .filter(|entry| {
-                entry
-                    .index_file
-                    .global_index_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
-            })
-            .collect::<Vec<_>>();
         let resolved = GlobalIndexScanner::read_defaults(
             evaluation.table_options,
             &scalar_entries,
@@ -230,9 +218,9 @@ pub(super) async fn matching_indexed_rows(
         };
         match answer {
             Some(answer) => {
-                if term_filter && mode != GlobalIndexSearchMode::Fast {
-                    // A shard built with different analyzer settings may cover the field
-                    // without covering this predicate. Read those rows from the snapshot.
+                if mode != GlobalIndexSearchMode::Fast {
+                    // A field may have files that cannot answer this predicate.
+                    // Only shards used by the scanner can rule out rows.
                     let indexed = row_ids(&answer.indexed_coverage)?;
                     unindexed |= &decided - &indexed;
                     decided &= &indexed;

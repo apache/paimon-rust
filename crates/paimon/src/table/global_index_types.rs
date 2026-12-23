@@ -52,10 +52,16 @@ pub(super) struct SortedRunKey {
 }
 
 pub(super) fn sorted_run_key(entry: &IndexManifestEntry) -> Option<SortedRunKey> {
-    let file = &entry.index_file;
-    let meta = file.global_index_meta.as_ref()?;
+    sorted_index_key(entry).filter(|key| key.kind != MULTIVALUE_GLOBAL_INDEX_TYPE)
+}
+
+/// All key files for one row range share this identity. Multi-value indexes
+/// also split by key, but their entry counts cannot prove physical row coverage.
+pub(super) fn sorted_index_key(entry: &IndexManifestEntry) -> Option<SortedRunKey> {
+    let kind = normalize_sorted_global_index_type(&entry.index_file.index_type)?;
+    let meta = entry.index_file.global_index_meta.as_ref()?;
     Some(SortedRunKey {
-        kind: sorted_run_type(&file.index_type)?,
+        kind,
         field: meta.index_field_id,
         extra_fields: meta.extra_field_ids.clone().unwrap_or_default(),
         partition: super::source::partition_key(&entry.partition).to_vec(),

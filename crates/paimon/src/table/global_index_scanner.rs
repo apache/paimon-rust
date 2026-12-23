@@ -172,8 +172,15 @@ struct FieldReadOptions {
     fm_options: FMReadOptions,
 }
 
-/// Search prefilters track coverage by parent column, so only ordinary
-/// scalar scans can use the child-specific coverage of these files.
+/// Search prefilters evaluate single fields. Composite keys and ARRAY<ROW>
+/// child indexes must also be excluded when computing their coverage.
+pub(super) fn scalar_search_field_id(file: &IndexFileMeta, fields: &[DataField]) -> Option<i32> {
+    let meta = file.global_index_meta.as_ref()?;
+    (meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty)
+        && !is_array_row_multivalue(file, fields))
+    .then_some(meta.index_field_id)
+}
+
 pub(super) fn is_array_row_multivalue(file: &IndexFileMeta, fields: &[DataField]) -> bool {
     if !file
         .index_type
