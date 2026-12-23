@@ -62,7 +62,6 @@ mod temporal;
 fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_module(py, m)?;
     register_native_classes(m)?;
-    m.add("SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER", true)?;
     context::register_module(py, m)?;
     m.add_function(wrap_pyfunction!(temporal::temporal_match, m)?)?;
     variant::register_module(py, m)?;

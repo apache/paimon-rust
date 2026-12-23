@@ -28,8 +28,6 @@ from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFac
 
 class ForkSafetyError(RuntimeError): ...
 
-SUPPORTS_FULL_TEXT_EXACT_STRING_FILTER: bool
-
 class RowIdExistenceConflict(RuntimeError):
     file_name: str
     first_row_id: Optional[int]
