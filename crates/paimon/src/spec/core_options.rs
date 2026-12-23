@@ -69,6 +69,7 @@ const DEFAULT_BUCKET: i32 = -1;
 pub const POSTPONE_BUCKET: i32 = -2;
 /// Directory name for postpone bucket files.
 pub const POSTPONE_BUCKET_DIR: &str = "bucket-postpone";
+const COMMIT_DISCARD_DUPLICATE_FILES_OPTION: &str = "commit.discard-duplicate-files";
 const COMMIT_MAX_RETRIES_OPTION: &str = "commit.max-retries";
 const COMMIT_TIMEOUT_OPTION: &str = "commit.timeout";
 const COMMIT_MIN_RETRY_WAIT_OPTION: &str = "commit.min-retry-wait";
@@ -1702,6 +1703,13 @@ impl<'a> CoreOptions<'a> {
         self.options
             .get(SNAPSHOT_IGNORE_EMPTY_COMMIT_OPTION)
             .is_none_or(|value| !value.eq_ignore_ascii_case("false"))
+    }
+
+    /// Skip data files already active in the latest snapshot on APPEND. Defaults to false.
+    pub fn commit_discard_duplicate_files(&self) -> bool {
+        self.options
+            .get(COMMIT_DISCARD_DUPLICATE_FILES_OPTION)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
     pub fn commit_max_retries(&self) -> u32 {
@@ -4041,6 +4049,7 @@ mod tests {
         let options = HashMap::new();
         let core = CoreOptions::new(&options);
         assert_eq!(core.bucket(), -1);
+        assert!(!core.commit_discard_duplicate_files());
         assert_eq!(core.commit_max_retries(), 10);
         assert_eq!(core.commit_timeout_ms(), u64::MAX);
         assert_eq!(core.commit_min_retry_wait_ms(), 10);
@@ -4055,6 +4064,7 @@ mod tests {
     fn test_commit_options_custom() {
         let options = HashMap::from([
             (BUCKET_OPTION.to_string(), "4".to_string()),
+            (COMMIT_DISCARD_DUPLICATE_FILES_OPTION.into(), "TRUE".into()),
             (COMMIT_MAX_RETRIES_OPTION.to_string(), "20".to_string()),
             (COMMIT_TIMEOUT_OPTION.to_string(), "60000".to_string()),
             (COMMIT_MIN_RETRY_WAIT_OPTION.to_string(), "500".to_string()),
@@ -4068,6 +4078,7 @@ mod tests {
         ]);
         let core = CoreOptions::new(&options);
         assert_eq!(core.bucket(), 4);
+        assert!(core.commit_discard_duplicate_files());
         assert_eq!(core.commit_max_retries(), 20);
         assert_eq!(core.commit_timeout_ms(), 60_000);
         assert_eq!(core.commit_min_retry_wait_ms(), 500);
