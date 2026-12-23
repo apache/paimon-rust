@@ -1030,6 +1030,49 @@ async fn test_rectangular_or_keeps_composite_point_lookups_above_interval_limit(
 }
 
 #[tokio::test]
+async fn data_evolution_ltz_coverage_requires_refinement_without_index_io() {
+    use crate::spec::{LocalZonedTimestampType, PredicateBuilder};
+
+    let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+    let fields = vec![DataField::new(
+        1,
+        "ts".into(),
+        DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+    )];
+    let filter = PredicateBuilder::new(&fields)
+        .equal(
+            "ts",
+            Datum::LocalZonedTimestamp {
+                millis: 0,
+                nanos: 0,
+            },
+        )
+        .unwrap();
+    let entries = [make_global_index_entry(
+        "unopened.index",
+        1,
+        10,
+        19,
+        &BTreeIndexMeta::new(None, None, false),
+    )];
+    let options = HashMap::from([("data-evolution.enabled".into(), "true".into())]);
+    let scanner = GlobalIndexScanner::create(&io, "memory:/table", 1, 0, 0, &entries, &fields)
+        .unwrap()
+        .unwrap()
+        .with_field_options(&options, &entries)
+        .unwrap();
+    let result = scanner.evaluate(&filter).await.unwrap().unwrap();
+    assert_eq!(result.indexed_coverage, vec![RowRange::new(10, 19)]);
+    assert_eq!(result.rows.ranges, result.indexed_coverage);
+    assert_eq!(result.candidate_ranges, result.rows.ranges);
+    assert!(scanner
+        .matching_exact_ranges(&filter, &result.indexed_coverage)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
 async fn test_btree_all_match_without_index_io() {
     let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
     let fields = int_schema_fields();

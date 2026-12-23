@@ -369,13 +369,22 @@ fn read_type(table: &Table) -> Vec<DataField> {
 }
 
 fn new_reader(table: &Table, resources: Option<ResourceContext>) -> Result<KeyValueFileReader> {
-    new_reader_with_projection(table, resources, read_type(table))
+    // A historical LTZ cast to BIGINT must keep its catalog-visible value,
+    // even in ORC. The rewrite guard rejects incompatible mixed outputs.
+    let preserve_stored = table.schema().core_options().file_format() == "orc"
+        && table
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| f.data_type().contains_ltz());
+    new_reader_with_projection(table, resources, read_type(table), preserve_stored)
 }
 
 fn new_reader_with_projection(
     table: &Table,
     resources: Option<ResourceContext>,
     mut read_type: Vec<DataField>,
+    preserve_stored: bool,
 ) -> Result<KeyValueFileReader> {
     let schema = table.schema();
     let options = schema.core_options();
@@ -391,11 +400,17 @@ fn new_reader_with_projection(
         &mut read_type,
         delete_not_null_fields.as_ref(),
     )?;
+    // Physical indexes and ORC output consume stored values. Other writers
+    // persist the value a scan sees, since their readers do not apply an offset.
+    let mut table_options = schema.options().clone();
+    if preserve_stored {
+        table_options.remove("orc.timestamp-ltz.legacy.time-zone");
+    }
     Ok(KeyValueFileReader::new(
         table.file_io().clone(),
         KeyValueReadConfig {
             table_name: table.identifier().full_name(),
-            table_options: schema.options().clone(),
+            table_options,
             schema_manager: table.schema_manager().clone(),
             table_schema_id: schema.id(),
             table_fields: schema.fields().to_vec(),
@@ -423,6 +438,78 @@ fn new_reader_with_projection(
 pub(super) enum RewriteMode {
     Standard { drop_delete: bool },
     FullChangelog,
+}
+
+/// ORC-to-ORC compaction merges stored instants. Across a backward clock
+/// transition, MIN or MAX of those instants can discard the visible winner.
+pub(super) fn aggregates_ltz_extrema(schema: &crate::spec::TableSchema) -> Result<bool> {
+    let options = schema.core_options();
+    let sequence_fields = options.sequence_fields();
+    let is_extremum = |function: &str| matches!(function, "min" | "max");
+    let mut fields = schema.fields().iter().filter(|field| {
+        matches!(field.data_type(), DataType::LocalZonedTimestamp(_))
+            && !schema
+                .primary_keys()
+                .iter()
+                .any(|name| name == field.name())
+            && !sequence_fields.contains(&field.name())
+    });
+    match options.merge_engine()? {
+        MergeEngine::Aggregation => {
+            let aggregation = crate::spec::AggregationConfig::new(schema.options());
+            Ok(fields.any(|field| {
+                aggregation
+                    .agg_function_for_field(field.name())
+                    .or_else(|| aggregation.default_agg_function())
+                    .is_some_and(is_extremum)
+            }))
+        }
+        MergeEngine::PartialUpdate => {
+            let functions = crate::spec::PartialUpdateConfig::new(schema.options())
+                .validated_aggregate_functions(schema.fields(), schema.primary_keys())?;
+            Ok(fields.any(|field| functions.get(field.name()).is_some_and(|f| is_extremum(f))))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// A non-ORC output column can carry the visible LTZ value or the original
+/// ordering instant. During a DST fold the former cannot recover the latter.
+/// Keep the source files if a subsequent merge would need both.
+pub(super) fn validate_legacy_ltz_ordering(
+    schema: &crate::spec::TableSchema,
+    ltz_ids: &std::collections::HashSet<i32>,
+) -> Result<()> {
+    let options = schema.core_options();
+    let groups = if options.merge_engine()? == MergeEngine::PartialUpdate {
+        crate::spec::PartialUpdateConfig::new(schema.options()).sequence_groups()?
+    } else {
+        vec![]
+    };
+    let keys = schema.trimmed_primary_keys();
+    let mut ordering = keys
+        .iter()
+        .map(String::as_str)
+        .chain(options.sequence_fields())
+        .chain(
+            groups
+                .iter()
+                .flat_map(|group| group.sequence_fields.iter().map(String::as_str)),
+        );
+    if let Some(name) = ordering.find(|&name| {
+        schema
+            .fields()
+            .iter()
+            .any(|f| f.name() == name && ltz_ids.contains(&f.id()))
+    }) {
+        return Err(crate::Error::Unsupported {
+            message: format!(
+                "Cannot rewrite legacy ORC LTZ ordering field '{name}' to {} while preserving both its stored instant and its visible value",
+                options.file_format()
+            ),
+        });
+    }
+    Ok(())
 }
 
 pub(super) async fn execute(

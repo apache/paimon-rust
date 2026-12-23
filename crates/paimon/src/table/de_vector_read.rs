@@ -28,7 +28,7 @@ use crate::table::global_index_scanner::{
     search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
     unindexed_ranges_for_indexed_coverage, GlobalIndexScanner, RowRangeIndex,
 };
-use crate::table::global_index_search_filter::matching_row_ids_for_filter;
+use crate::table::global_index_search_filter::{matching_row_ids_for_filter, needs_ltz_refinement};
 use crate::table::global_index_types::normalize_queryable_global_index_type;
 use crate::table::index_file_path::IndexFileLocation;
 use crate::table::pk_vector_position_read::SEARCH_SCORE_COLUMN;
@@ -951,6 +951,37 @@ pub(super) fn scalar_filter_scanner(
         .transpose()
 }
 
+/// A residual scan with explicit row ranges bypasses scalar index planning.
+/// Apply FAST coverage before refining either indexed or raw vector ranges.
+/// None means the predicate has no applicable index, not empty coverage.
+async fn ltz_prefilter_coverage(
+    evaluation: VectorSearchEvaluation<'_>,
+    entries: &[IndexManifestEntry],
+    filter: &Predicate,
+) -> crate::Result<Option<Vec<RowRange>>> {
+    let Some(scanner) = scalar_filter_scanner(
+        VectorSearchEvaluation {
+            filter: Some(filter),
+            ..evaluation
+        },
+        entries,
+    )?
+    else {
+        return Ok(None);
+    };
+    let scanner = if let Some(table) = evaluation.table {
+        let historical = super::global_index_search_filter::historical_ltz_fields(
+            table,
+            std::slice::from_ref(filter),
+        )
+        .await;
+        scanner.with_historical_ltz(historical)
+    } else {
+        scanner
+    };
+    scanner.matching_indexed_coverage(filter).await
+}
+
 /// None selects one ANN query followed by exact candidate filtering.
 async fn scalar_matched_row_ids(
     evaluation: VectorSearchEvaluation<'_>,
@@ -1223,8 +1254,24 @@ async fn evaluate_batch_vector_search_with_executor(
         .as_ref()
         .map(|_| effective_core.scalar_prefilter_search_mode())
         .transpose()?;
+    // A centroid filter built before or after ALTER may still encode a different
+    // ORC reader zone. Resolve these rows once, before any shard ranks hits.
+    let refine_ltz = match &scalar_filter {
+        Some(filter) => needs_ltz_refinement(evaluation.table, filter).await,
+        None => false,
+    };
+    let mut fast_coverage = None;
+    if let (Some(filter), Some(GlobalIndexSearchMode::Fast)) = (
+        scalar_filter.as_ref().filter(|_| refine_ltz),
+        scalar_search_mode,
+    ) {
+        fast_coverage = ltz_prefilter_coverage(evaluation, index_entries, filter).await?;
+    }
     let mut centroid_filters = HashMap::new();
-    if let (Some(table), Some(filter)) = (evaluation.table, &scalar_filter) {
+    if let (Some(table), Some(filter)) = (
+        evaluation.table,
+        scalar_filter.as_ref().filter(|_| !refine_ltz),
+    ) {
         let mut catalog_schema = None;
         for (&name, group) in &centroid_files {
             if let Some(bound) = super::centroid_scalar::ScalarPredicate::for_generation(
@@ -1281,13 +1328,17 @@ async fn evaluate_batch_vector_search_with_executor(
     {
         // A Top-K post-filter can miss valid range hits. Resolve the full
         // predicate at the pinned snapshot before searching these shards.
-        let matches = if range_search {
+        let matches = if range_search || refine_ltz {
             let table = evaluation
                 .table
                 .ok_or_else(|| crate::Error::ConfigInvalid {
                     message: "Vector range filtering requires table context".into(),
                 })?;
-            Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges.clone())).await?)
+            let eligible = match &fast_coverage {
+                Some(covered) => intersect_sorted_ranges(&regular_ranges, covered),
+                None => regular_ranges.clone(),
+            };
+            Some(matching_row_ids_for_filter(table, filter, Some(eligible)).await?)
         } else {
             scalar_matched_row_ids(
                 evaluation,
@@ -1727,6 +1778,9 @@ async fn evaluate_batch_vector_search_with_executor(
                 .collect();
         }
         raw_ranges = merge_row_ranges(raw_ranges);
+        if let Some(covered) = &fast_coverage {
+            raw_ranges = intersect_sorted_ranges(&raw_ranges, covered);
+        }
         if !scalar_prefilter_ranges.is_empty() && !centroid_filter_ranges.is_empty() {
             let covered = intersect_sorted_ranges(scalar_prefilter_ranges, &centroid_filter_ranges);
             raw_ranges = super::source::exclude_row_ranges(&raw_ranges, &covered);
@@ -1840,7 +1894,10 @@ pub(super) async fn scalar_unindexed_ranges(
     search_mode: GlobalIndexSearchMode,
     data_ranges: &[RowRange],
 ) -> crate::Result<Vec<RowRange>> {
-    if search_mode == GlobalIndexSearchMode::Fast {
+    // LTZ refinement already covers every selected vector range.
+    if search_mode == GlobalIndexSearchMode::Fast
+        || needs_ltz_refinement(evaluation.table, filter).await
+    {
         return Ok(Vec::new());
     }
     let evaluation = VectorSearchEvaluation {

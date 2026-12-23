@@ -141,9 +141,89 @@ async fn evaluate(
         table.schema().fields(),
         table.schema().fields(),
         &[predicate],
+        crate::spec::CoreOptions::new(table.schema().options()).orc_legacy_ltz(),
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn legacy_orc_ltz_file_index_preserves_matching_rows() {
+    use crate::spec::{DataType, LocalZonedTimestampType};
+    use crate::table::legacy_orc_tests::{commit_orc_batch, read_orc_ids};
+    use arrow_array::TimestampMillisecondArray;
+
+    const STORED: i64 = 1_705_321_800_000; // 2024-01-15 12:30 UTC
+    const LOCAL: i64 = STORED - 5 * 3_600_000;
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column(
+            "ts",
+            DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(3).unwrap()),
+        )
+        .option("file.format", "orc")
+        .option("file-index.range-bitmap.columns", "id,ts")
+        .build()
+        .unwrap();
+    let table = table(memory_io(), schema).await;
+    let batch = RecordBatch::try_new(
+        crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 1, 2])),
+            Arc::new(
+                TimestampMillisecondArray::from(vec![STORED, STORED + 1_000, STORED])
+                    .with_timezone("UTC"),
+            ),
+        ],
+    )
+    .unwrap();
+    let file = commit_orc_batch(&table, &batch).await;
+
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let ts = pb
+        .equal(
+            "ts",
+            Datum::LocalZonedTimestamp {
+                millis: LOCAL,
+                nanos: 0,
+            },
+        )
+        .unwrap();
+    let id = pb.equal("id", Datum::Int(1)).unwrap();
+    // The writer's timestamp index cannot prune this comparison. The ID index still can.
+    assert_eq!(
+        evaluate(&table, "", &file, ts.clone()).await,
+        FileIndexResult::Remain
+    );
+    assert_eq!(
+        evaluate(
+            &table,
+            "",
+            &file,
+            Predicate::and(vec![id.clone(), ts.clone()])
+        )
+        .await,
+        FileIndexResult::Selection([0_u32, 1].into_iter().collect())
+    );
+    let table = table.copy_with_options(HashMap::from([(
+        "orc.timestamp-ltz.legacy.time-zone".into(),
+        "America/New_York".into(),
+    )]));
+    for (options, expected) in [
+        (HashMap::new(), vec![1]),
+        (
+            HashMap::from([("file-index.read.enabled".into(), "false".into())]),
+            vec![1],
+        ),
+        (
+            HashMap::from([("orc.timestamp-ltz.legacy.type".into(), "false".into())]),
+            vec![],
+        ),
+    ] {
+        let table = table.copy_with_options(options);
+        let filter = Predicate::and(vec![id.clone(), ts.clone()]);
+        assert_eq!(read_orc_ids(&table, filter).await, expected);
+    }
 }
 
 #[tokio::test]

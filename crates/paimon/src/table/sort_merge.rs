@@ -482,6 +482,7 @@ fn merged_metadata_column(
 #[derive(Debug, Clone)]
 struct RuntimeSequenceGroup {
     sequence_indices: Vec<usize>,
+    comparison_indices: Vec<usize>,
     protected_indices: Vec<usize>,
     ascending: bool,
 }
@@ -632,8 +633,16 @@ impl PartialUpdateMergeFunction {
                     .iter()
                     .filter_map(|field| field_indices.get(field.as_str()).copied())
                     .collect();
+                let comparison_indices = sequence_indices
+                    .iter()
+                    .map(|&index| {
+                        let stored = format!("_KEY_{}", output_fields[index].name());
+                        field_indices.get(stored.as_str()).copied().unwrap_or(index)
+                    })
+                    .collect();
                 Ok(RuntimeSequenceGroup {
                     sequence_indices,
+                    comparison_indices,
                     protected_indices,
                     ascending: group.ascending,
                 })
@@ -1125,7 +1134,7 @@ fn compare_sequence_group_rows(
     batch_buffer: &[BufferedBatch],
     source_output_col_indices: &[usize],
 ) -> crate::Result<Ordering> {
-    for &output_col_idx in &group.sequence_indices {
+    for &output_col_idx in &group.comparison_indices {
         let incoming = batch_buffer[incoming_batch_idx]
             .column_for_output(output_col_idx, source_output_col_indices);
         let current = batch_buffer[current_batch_idx]
@@ -1678,8 +1687,8 @@ pub(crate) struct SortMergeReaderBuilder {
     /// Indices of user-defined sequence field columns in input_schema (if configured).
     user_sequence_indices: Vec<usize>,
     user_sequence_descending: bool,
-    /// Indices of user value columns in input_schema (output columns).
-    value_indices: Vec<usize>,
+    /// Source columns to materialize, independently of the physical sort key.
+    source_output_col_indices: Vec<usize>,
     /// Output schema (key + value columns, no system columns).
     output_schema: SchemaRef,
     merge_function: Box<dyn MergeFunction>,
@@ -1701,6 +1710,7 @@ impl SortMergeReaderBuilder {
         output_schema: SchemaRef,
         merge_function: Box<dyn MergeFunction>,
     ) -> Self {
+        let source_output_col_indices = key_indices.iter().chain(&value_indices).copied().collect();
         Self {
             streams,
             input_schema,
@@ -1709,13 +1719,19 @@ impl SortMergeReaderBuilder {
             value_kind_index,
             user_sequence_indices,
             user_sequence_descending: false,
-            value_indices,
+            source_output_col_indices,
             output_schema,
             merge_function,
             batch_size: 1024,
             lookup: None,
             order_lookup_by_sequence: false,
         }
+    }
+
+    /// Compare stored keys when the projected key has a non-monotonic representation.
+    pub(crate) fn with_sort_key_indices(mut self, indices: Vec<usize>) -> Self {
+        self.key_indices = indices;
+        self
     }
 
     pub(crate) fn with_lookup(mut self, lookup: Option<Arc<dyn LookupProvider>>) -> Self {
@@ -1787,7 +1803,7 @@ impl SortMergeReaderBuilder {
             self.seq_index,
             self.value_kind_index,
             self.user_sequence_indices,
-            self.value_indices,
+            self.source_output_col_indices,
             self.output_schema,
             self.merge_function,
             self.batch_size,
@@ -1862,7 +1878,7 @@ fn sort_merge_stream(
     seq_index: usize,
     value_kind_index: usize,
     user_sequence_indices: Vec<usize>,
-    value_indices: Vec<usize>,
+    source_output_col_indices: Vec<usize>,
     output_schema: SchemaRef,
     merge_function: Box<dyn MergeFunction>,
     batch_size: usize,
@@ -1872,14 +1888,6 @@ fn sort_merge_stream(
     if num_streams == 0 {
         return Ok(futures::stream::empty().boxed());
     }
-
-    // Output column indices for source batches: key columns + value columns
-    // (skip system columns like _SEQUENCE_NUMBER).
-    let source_output_col_indices: Vec<usize> = key_indices
-        .iter()
-        .chain(value_indices.iter())
-        .copied()
-        .collect();
 
     Ok(try_stream! {
         // Initialize cursors: read first non-empty batch from each stream.

@@ -175,6 +175,92 @@ fn check_file(file: &IndexFileMeta, source_rows: i64, child_ids: &[i32]) {
 }
 
 #[tokio::test]
+async fn array_row_ltz_index_refines_child_values_before_binary_encoding() {
+    for alter in [false, true] {
+        check_array_row_ltz_index(alter).await;
+    }
+}
+
+async fn check_array_row_ltz_index(alter: bool) {
+    use crate::catalog::Catalog;
+    use crate::spec::LocalZonedTimestampType;
+    let stamp = DataField::new(
+        2,
+        "stamp".into(),
+        DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+    );
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column(
+            "items",
+            DataType::Array(ArrayType::new(DataType::Row(RowType::new(vec![stamp])))),
+        )
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("write-only", "true")
+        .option("file.format", "orc")
+        .option("file.compression", "none")
+        .option("orc.timestamp-ltz.legacy.type", "false")
+        .option("global-index.enabled", "true")
+        .option(SELECTOR, r#"{"fields":"stamp"}"#)
+        .build()
+        .unwrap();
+    let (catalog, table) = crate::table::legacy_orc_tests::catalog_table(schema).await;
+    append(
+        &table,
+        "ltz",
+        r#"{"id":1,"items":[{"stamp":"2024-01-15T12:30:00Z"}]}"#,
+    )
+    .await;
+    let table = if alter {
+        catalog
+            .alter_table(
+                table.identifier(),
+                vec![SchemaChange::UpdateColumnType {
+                    field_names: vec!["items".into(), "element".into(), "stamp".into()],
+                    new_data_type: DataType::BigInt(BigIntType::new()),
+                    keep_nullability: false,
+                }],
+                false,
+            )
+            .await
+            .unwrap();
+        catalog.get_table(table.identifier()).await.unwrap()
+    } else {
+        table
+    };
+    assert_eq!(build(&table).await, 1);
+    let local = table.copy_with_options(HashMap::from([
+        ("orc.timestamp-ltz.legacy.type".into(), "true".into()),
+        (
+            "orc.timestamp-ltz.legacy.time-zone".into(),
+            "America/New_York".into(),
+        ),
+    ]));
+    let plain = local.copy_with_options(HashMap::from([(
+        "global-index.enabled".into(),
+        "false".into(),
+    )]));
+    for (millis, expected) in [(1_705_303_800_000, vec![1]), (1_705_321_800_000, vec![])] {
+        let value = if alter {
+            Datum::Long(millis / 1000)
+        } else {
+            Datum::LocalZonedTimestamp { millis, nanos: 0 }
+        };
+        assert_eq!(
+            matching_ids(&plain, "stamp", value.clone(), "full").await,
+            expected
+        );
+        for mode in ["full", "fast"] {
+            assert_eq!(
+                matching_ids(&local, "stamp", value.clone(), mode).await,
+                expected
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn array_row_multivalue_build_and_incremental_child_coverage() {
     let table = table(false, false);
     append(

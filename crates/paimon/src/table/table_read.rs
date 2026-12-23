@@ -1401,7 +1401,7 @@ impl<'a> PaimonTableRead<'a> {
                 mosaic_prefetch: configured_mosaic_prefetch(self.table)?,
             },
         );
-        reader.read(&splits)
+        reader.with_sort_keys().read(&splits)
     }
 
     /// Every split must carry this handle's grant; returns it when it restricts
@@ -2444,17 +2444,28 @@ struct ArrowCursor {
     batch: Option<RecordBatch>,
     row: usize,
     output_slot: Option<usize>,
+    key_indices: Vec<usize>,
 }
 
 impl ArrowCursor {
-    async fn new(stream: ArrowRecordBatchStream) -> crate::Result<Self> {
+    async fn new(stream: ArrowRecordBatchStream, diff: &DiffRead) -> crate::Result<Self> {
         let mut cursor = Self {
             stream,
             batch: None,
             row: 0,
             output_slot: None,
+            key_indices: diff.key_indices.clone(),
         };
         cursor.advance().await?;
+        // Resolve each side independently: only a snapshot with normalized
+        // ORC keys carries a trailing sort tuple. The layout is fixed per stream.
+        let width = diff.read_type.len();
+        if let Some(batch) = &cursor.batch {
+            if batch.num_columns() > width {
+                debug_assert_eq!(batch.num_columns(), width + diff.key_indices.len());
+                cursor.key_indices = (width..batch.num_columns()).collect();
+            }
+        }
         Ok(cursor)
     }
 
@@ -2561,12 +2572,18 @@ impl DiffRead {
         after: ArrowRecordBatchStream,
     ) -> ArrowRecordBatchStream {
         Box::pin(async_stream::try_stream! {
-            let mut bc = ArrowCursor::new(before).await?;
-            let mut ac = ArrowCursor::new(after).await?;
+            let mut bc = ArrowCursor::new(before, &self).await?;
+            let mut ac = ArrowCursor::new(after, &self).await?;
+            // Matching the stored sort tuple does not prove the visible key
+            // stayed the same across a change of file format.
+            let mut values = std::borrow::Cow::Borrowed(self.value_indices.as_slice());
+            if bc.key_indices != self.key_indices || ac.key_indices != self.key_indices {
+                values.to_mut().extend_from_slice(&self.key_indices);
+            }
             let audit = self.output == DiffOutput::AuditLog;
             let mut builder = DiffBatchBuilder::new(&self);
             while bc.alive() || ac.alive() {
-                match cursor_cmp(&bc, &ac, &self.key_indices, &self.value_indices)? {
+                match cursor_cmp(&bc, &ac, &values)? {
                     CursorOrd::BeforeOnly => {
                         if audit {
                             builder.push("-D", &mut bc)?;
@@ -2808,7 +2825,6 @@ fn is_diff_supported_scalar_type(data_type: &DataType) -> bool {
 fn cursor_cmp(
     bc: &ArrowCursor,
     ac: &ArrowCursor,
-    key_indices: &[usize],
     value_indices: &[usize],
 ) -> crate::Result<CursorOrd> {
     match (bc.alive(), ac.alive()) {
@@ -2817,7 +2833,7 @@ fn cursor_cmp(
         (true, false) => return Ok(CursorOrd::BeforeOnly),
         (true, true) => {}
     }
-    match compare_pk(bc, ac, key_indices)? {
+    match compare_pk(bc, ac)? {
         Ordering::Less => Ok(CursorOrd::BeforeOnly),
         Ordering::Greater => Ok(CursorOrd::AfterOnly),
         Ordering::Equal => {
@@ -2830,16 +2846,12 @@ fn cursor_cmp(
     }
 }
 
-fn compare_pk(
-    bc: &ArrowCursor,
-    ac: &ArrowCursor,
-    key_indices: &[usize],
-) -> crate::Result<Ordering> {
-    for &idx in key_indices {
+fn compare_pk(bc: &ArrowCursor, ac: &ArrowCursor) -> crate::Result<Ordering> {
+    for (&before, &after) in bc.key_indices.iter().zip(&ac.key_indices) {
         let ord = scalar_compare(
-            bc.batch().column(idx),
+            bc.batch().column(before),
             bc.row(),
-            ac.batch().column(idx),
+            ac.batch().column(after),
             ac.row(),
         )?;
         if ord != Ordering::Equal {

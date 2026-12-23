@@ -180,6 +180,123 @@ async fn masked_sources_preserve_dense_ordinals_across_files_and_single_row_batc
 }
 
 #[tokio::test]
+async fn stored_ltz_index_keeps_visible_orc_matches() {
+    use crate::spec::{BinaryRow, LocalZonedTimestampType, EMPTY_SERIALIZED_ROW};
+    use crate::table::{kv_file_reader::write_ltz_orc, CommitMessage};
+    use arrow_array::TimestampNanosecondArray;
+
+    let instant = 1_730_613_600i64;
+    let visible = instant - 5 * 3600;
+    for kind in ["btree", "bitmap"] {
+        let schema = TableSchema::builder()
+            .column(
+                "ts",
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+            )
+            .column("v", DataType::Int(IntType::new()))
+            .primary_key(["ts"])
+            .option("bucket", "1")
+            .option("write-only", "true")
+            .option(format!("pk-{kind}.index.columns"), "ts")
+            .option("orc.timestamp-ltz.legacy.time-zone", "America/New_York")
+            .build()
+            .unwrap();
+        let (table, _) =
+            crate::table::maintenance_test_utils::table(ResolvedSchema::new(0, &schema)).await;
+        let batch = RecordBatch::try_new(
+            crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+            vec![
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![instant * 1_000_000_000])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(Int32Array::from(vec![99])),
+            ],
+        )
+        .unwrap();
+        let mut file = write_ltz_orc(&table, "part.orc", 0, &batch).await;
+        file.level = 1;
+        file.file_source = Some(1);
+        let split = DataSplit::builder()
+            .with_snapshot(1)
+            .with_partition(BinaryRow::new(0))
+            .with_bucket(0)
+            .with_total_buckets(1)
+            .with_bucket_path(format!("{}/bucket-0", table.location()))
+            .with_data_files(vec![file.clone()])
+            .build()
+            .unwrap();
+        let definition = crate::table::pk_index_options::definitions(table.schema())
+            .unwrap()
+            .remove(0);
+        let index = build(
+            &table,
+            &split,
+            std::slice::from_ref(&file),
+            &definition,
+            Arc::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut message = CommitMessage::new(EMPTY_SERIALIZED_ROW.clone(), 0, vec![file]);
+        message.new_index_files.push(index);
+        table
+            .new_write_builder()
+            .new_commit()
+            .commit(vec![message])
+            .await
+            .unwrap();
+
+        for (legacy, enabled, seconds, expected) in [
+            (true, false, visible, 1),
+            (true, true, visible, 1),
+            (true, true, instant, 0),
+            (false, true, instant, 1),
+            (false, true, visible, 0),
+        ] {
+            let view = table.copy_with_options(HashMap::from([
+                ("orc.timestamp-ltz.legacy.type".into(), legacy.to_string()),
+                ("global-index.enabled".into(), enabled.to_string()),
+            ]));
+            let mut builder = view.new_read_builder();
+            builder.with_filter(
+                PredicateBuilder::new(view.schema().fields())
+                    .equal(
+                        "ts",
+                        Datum::LocalZonedTimestamp {
+                            millis: seconds * 1000,
+                            nanos: 0,
+                        },
+                    )
+                    .unwrap(),
+            );
+            let plan = builder.new_scan().plan().await.unwrap();
+            if !legacy && seconds == visible {
+                assert!(
+                    plan.splits().is_empty(),
+                    "stored {kind} should prune the file"
+                );
+            }
+            let batches = builder
+                .new_read()
+                .unwrap()
+                .to_arrow(plan.splits())
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                expected,
+                "{kind} legacy={legacy} enabled={enabled} seconds={seconds}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn scalar_source_projection_does_not_decode_unrelated_evolved_columns() {
     let schema = TableSchema::builder()
         .column("id", DataType::Int(IntType::new()))

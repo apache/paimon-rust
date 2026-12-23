@@ -83,9 +83,8 @@ pub(super) struct GlobalIndexScanResult {
     /// False if a surviving predicate was skipped or needs a residual check
     /// for all hits. An empty AND is exact within its own coverage.
     pub(super) fully_evaluated: bool,
-    /// Rows in `rows` that are only candidates: a bitmap answers floating
-    /// ranges and negations with every non-null row. Callers check this against
-    /// the rows they actually use.
+    /// Candidates that still need a data check, such as bitmap floating
+    /// ranges, negations and timestamps indexed in an unknown build zone.
     pub(super) candidate_ranges: Vec<RowRange>,
     /// Shards of lossy string readers used by nonempty branches. Java checks
     /// these against the final matches, after all AND and OR operations.
@@ -799,6 +798,21 @@ impl GlobalIndexScanner {
         if op == PredicateOperator::ArrayContainsAll && literals.is_empty() {
             return Ok(None);
         }
+        // Encoding a child key as VARBINARY erases its LTZ type. Keep the
+        // original predicate for the same coverage-only evaluation as a
+        // scalar LTZ leaf. All key shards for a range share child coverage.
+        if !self.verified_source
+            && (child.data_type().contains_ltz() || self.historical_ltz.contains(&child.id()))
+            && !literals.is_empty()
+        {
+            let (covered, _) = super::entry::array_child_entries(entries, child.id(), false);
+            if covered.is_empty() {
+                return Ok(None);
+            }
+            return self
+                .evaluate_field(child.id(), &covered, &[(op, literals, child.data_type())])
+                .await;
+        }
         let Some((binary, keys)) = array_child_keys(child, op, literals) else {
             return Ok(None);
         };
@@ -870,7 +884,7 @@ impl GlobalIndexScanner {
         predicates: &[PredicateTuple<'_>],
     ) -> Result<Option<GlobalIndexScanResult>> {
         let Some((mut rows, indexed_coverage, mut fully_evaluated, candidate_ranges)) =
-            self.evaluate_leaf(entries, predicates).await?
+            self.evaluate_leaf(field_id, entries, predicates).await?
         else {
             return Ok(None);
         };
@@ -974,6 +988,7 @@ impl GlobalIndexScanner {
     /// Detects between patterns (GtEq/Gt + LtEq/Lt) and merges them into a single range query.
     async fn evaluate_leaf(
         &self,
+        field_id: i32,
         entries: &[&GlobalIndexEntry],
         predicates: &[(PredicateOperator, &[Datum], &DataType)],
     ) -> Result<Option<LeafResult>> {
@@ -1028,6 +1043,21 @@ impl GlobalIndexScanner {
                     .collect(),
             )
         };
+        // Row-ID indexes record neither the source format nor the build
+        // zone. Even a UTC reader can see keys built with a legacy ORC override.
+        // Keep coverage for FAST prefilters, but verify these rows against data
+        // before accepting or rejecting them. Nullness is zone-independent.
+        if !self.verified_source
+            && predicates.iter().any(|(op, _, ty)| {
+                !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull)
+                    && (ty.contains_ltz() || self.historical_ltz.contains(&field_id))
+            })
+        {
+            let ranges = coverage();
+            let mut rows = IndexRows::default();
+            rows.ranges.clone_from(&ranges);
+            return Ok(Some((rows, ranges.clone(), true, ranges)));
+        }
         if between.as_ref().is_some_and(|range| range.is_empty()) {
             return Ok(Some((IndexRows::default(), coverage(), true, Vec::new())));
         }

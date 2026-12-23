@@ -2136,6 +2136,294 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
 }
 
 #[tokio::test]
+async fn centroid_ltz_bitmap_matches_plain_scan_before_ranking() {
+    for alter in [false, true] {
+        check_centroid_ltz_bitmap(alter).await;
+    }
+}
+
+async fn centroid_ltz_fixture(alter: bool, scalar_index: Option<&str>) -> (Table, i64, i64) {
+    use crate::spec::{BigIntType, LocalZonedTimestampType};
+    use crate::table::legacy_orc_tests::{alter_ts, catalog_table, commit_orc_file};
+    use arrow_array::{Array, TimestampNanosecondArray};
+
+    let schema = vindex_schema_builder(vindex_e2e_options("8"))
+        .column(
+            "ts",
+            DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+        )
+        .option("file.format", "parquet")
+        .build()
+        .unwrap();
+    let (catalog, table) = catalog_table(schema).await;
+    let vectors = build_vector_batch(
+        (0..5).collect(),
+        vec![
+            vec![0., 0.],
+            vec![0.1, 0.],
+            vec![2., 0.],
+            vec![100., 0.],
+            vec![101., 0.],
+        ],
+    );
+    let mut fields = vectors.schema().fields().to_vec();
+    let mut columns = vectors.columns().to_vec();
+    let initial = TimestampNanosecondArray::from(vec![0; 5]).with_timezone("UTC");
+    fields.push(Arc::new(ArrowField::new(
+        "ts",
+        initial.data_type().clone(),
+        true,
+    )));
+    columns.push(Arc::new(initial));
+    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+    let mut write = TableWrite::new(&table, "ltz-base".into()).unwrap();
+    write.write_arrow_batch(&batch).await.unwrap();
+    TableCommit::new(table.clone(), "ltz-base".into())
+        .commit(write.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+
+    // An aligned ORC update supplies only ts. The vector files remain Parquet.
+    let stored = 1_730_613_600_000;
+    let visible = stored - 5 * 3_600_000;
+    let ts = TimestampNanosecondArray::from(vec![stored * 1_000_000; 5]).with_timezone("UTC");
+    let update = RecordBatch::try_from_iter([("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+    commit_orc_file(&table, &update, 0, Some(0)).await;
+    let table = if alter {
+        alter_ts(&catalog, &table, DataType::BigInt(BigIntType::new())).await
+    } else {
+        table
+    };
+    let mut options = centroid_options();
+    if scalar_index.is_none() {
+        options.insert("extra_fields".into(), r#"{"ts":"bitmap"}"#.into());
+    }
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(options)
+        .execute()
+        .await
+        .unwrap();
+    if let Some(kind) = scalar_index {
+        table
+            .new_global_index_build_builder()
+            .with_index_column("ts")
+            .with_index_type(kind)
+            .execute()
+            .await
+            .unwrap();
+    } else {
+        let entries = active_entries(&table).await;
+        let groups = centroid_index::group(&entries).unwrap();
+        assert!(groups[0]
+            .batches
+            .values()
+            .any(|b| b.scalars.contains_key(&2)));
+    }
+    let snapshot = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
+    let view = table
+        .copy_with_options(HashMap::from([(
+            "orc.timestamp-ltz.legacy.time-zone".into(),
+            "America/New_York".into(),
+        )]))
+        .copy_with_pinned_snapshot(Some(&snapshot));
+    (view, visible, stored)
+}
+
+#[tokio::test]
+async fn ltz_vector_prefilter_respects_partial_scalar_coverage() {
+    use crate::spec::LocalZonedTimestampType;
+    use arrow_array::TimestampNanosecondArray;
+
+    let schema = vindex_schema_builder(vindex_e2e_options("8"))
+        .column(
+            "ts",
+            DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+        )
+        .option("file.format", "parquet")
+        .option("ivf-flat.nlist", "1")
+        .option("ivf-flat.metric", "l2")
+        .build()
+        .unwrap();
+    let (_, table) = crate::table::legacy_orc_tests::catalog_table(schema).await;
+    for id in [0, 1] {
+        let vectors = build_vector_batch(vec![id], vec![vec![id as f32, 1.]]);
+        let mut columns = vectors.columns().to_vec();
+        columns.push(Arc::new(
+            TimestampNanosecondArray::from(vec![i64::from(id) * 1_000_000_000])
+                .with_timezone("UTC"),
+        ));
+        let batch = RecordBatch::try_new(
+            crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+            columns,
+        )
+        .unwrap();
+        let mut writer = TableWrite::new(&table, "coverage".into()).unwrap();
+        writer.write_arrow_batch(&batch).await.unwrap();
+        TableCommit::new(table.clone(), "coverage".into())
+            .commit(writer.prepare_commit().await.unwrap())
+            .await
+            .unwrap();
+        // Only the first row is covered by the scalar index.
+        let (field, kind) = if id == 0 {
+            ("ts", "btree")
+        } else {
+            ("embedding", "ivf-flat")
+        };
+        table
+            .new_global_index_build_builder()
+            .with_index_column(field)
+            .with_index_type(kind)
+            .execute()
+            .await
+            .unwrap();
+    }
+    for (mode, millis, expected) in [
+        ("fast", 0, vec![0]),
+        ("fast", 1000, vec![]),
+        ("full", 1000, vec![1]),
+    ] {
+        let view = table.copy_with_options(HashMap::from([(
+            "scalar-index.prefilter.search-mode".into(),
+            mode.into(),
+        )]));
+        let filter = PredicateBuilder::new(view.schema().fields())
+            .equal("ts", Datum::LocalZonedTimestamp { millis, nanos: 0 })
+            .unwrap();
+        for prepared in [false, true] {
+            let mut search = view.new_batch_vector_search_builder();
+            search
+                .with_vector_column("embedding")
+                .with_query_vectors(vec![vec![1., 1.]])
+                .with_limit(1);
+            if prepared {
+                search.with_prepared_filter(
+                    view.prepare_vector_search_filter(filter.clone())
+                        .await
+                        .unwrap(),
+                );
+            } else {
+                search.with_filter(filter.clone());
+            }
+            let result = search.execute().await.unwrap();
+            assert_eq!(
+                result[0].row_ids().unwrap().row_ids,
+                expected,
+                "{mode} at {millis}, prepared={prepared}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lateral_filter_after_ltz_alter_keeps_the_predicate_for_each_batch() {
+    use crate::table::legacy_orc_tests::read_orc_ids;
+
+    for kind in ["btree", "bitmap"] {
+        let (view, visible, stored) = centroid_ltz_fixture(true, Some(kind)).await;
+        let plain = view.copy_with_options(HashMap::from([(
+            "global-index.enabled".into(),
+            "false".into(),
+        )]));
+        let pb = PredicateBuilder::new(view.schema().fields());
+        for (millis, expected) in [(visible, vec![0, 1, 2, 3, 4]), (stored, vec![])] {
+            let filter = pb.equal("ts", Datum::Long(millis / 1000)).unwrap();
+            let mut scanned = read_orc_ids(&plain, filter.clone()).await;
+            scanned.sort_unstable();
+            assert_eq!(scanned, expected);
+            let prepared = view
+                .try_prepare_indexed_vector_search_filter(filter.clone())
+                .await
+                .unwrap();
+            // Mirror lateral execution: only an exact allow-list may discard the filter.
+            for prepare in [false, true] {
+                let mut batch = view.new_batch_vector_search_builder();
+                batch
+                    .with_vector_column("embedding")
+                    .with_query_vectors(vec![vec![0., 0.]])
+                    .with_limit(5)
+                    .with_options(HashMap::from([("centroid.nprobe".into(), "2".into())]));
+                if let Some(exact) = prepared.as_ref().filter(|_| prepare) {
+                    batch.with_prepared_filter(exact.clone());
+                } else {
+                    batch.with_filter(filter.clone());
+                }
+                let result = batch.execute().await.unwrap();
+                let mut ids = result[0].row_ids().unwrap().row_ids.clone();
+                ids.sort_unstable();
+                assert_eq!(
+                    ids,
+                    scanned.iter().map(|&id| id as u64).collect::<Vec<_>>(),
+                    "{kind} at {millis}, prepare={prepare}"
+                );
+            }
+            assert!(prepared.is_none(), "{kind} at {millis}");
+        }
+    }
+}
+
+async fn check_centroid_ltz_bitmap(alter: bool) {
+    use crate::table::legacy_orc_tests::read_orc_ids;
+
+    let (view, visible, stored) = centroid_ltz_fixture(alter, None).await;
+    let plain = view.copy_with_options(HashMap::from([(
+        "global-index.enabled".into(),
+        "false".into(),
+    )]));
+    let pb = PredicateBuilder::new(view.schema().fields());
+    let at = |millis| {
+        let value = if alter {
+            Datum::Long(millis / 1000)
+        } else {
+            Datum::LocalZonedTimestamp { millis, nanos: 0 }
+        };
+        pb.equal("ts", value).unwrap()
+    };
+    for (filter, expected, limit) in [
+        (at(visible), vec![0, 1, 2, 3, 4], 5),
+        (at(stored), vec![], 5),
+        (
+            crate::spec::Predicate::and(vec![at(visible), pb.equal("id", Datum::Int(4)).unwrap()]),
+            vec![4],
+            1,
+        ),
+    ] {
+        let mut scanned = read_orc_ids(&plain, filter.clone()).await;
+        scanned.sort_unstable();
+        assert_eq!(scanned, expected);
+        let result = view
+            .new_vector_search_builder()
+            .with_vector_column("embedding")
+            .with_query_vector(vec![0., 0.])
+            .with_limit(limit)
+            .with_filter(filter)
+            .with_options(HashMap::from([
+                ("centroid.nprobe".into(), "2".into()),
+                (
+                    "vector-index.post-filter.candidates-factor".into(),
+                    "1".into(),
+                ),
+            ]))
+            .execute()
+            .await
+            .unwrap();
+        let mut hits = result.into_row_ids().unwrap().row_ids;
+        hits.sort_unstable();
+        assert_eq!(
+            hits,
+            scanned.into_iter().map(|id| id as u64).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[tokio::test]
 async fn centroid_bitmaps_compare_numeric_literals_by_value() {
     use crate::spec::{DecimalType, FloatType, TimestampType};
     use arrow_array::{Decimal128Array, Float32Array, TimestampMillisecondArray};

@@ -350,7 +350,7 @@ impl DataEvolutionWriter {
         if self.matched_batches.is_empty() {
             return Ok(Vec::new());
         }
-        let read_table = rewrite_read_table(&index.read_table);
+        let mut read_table = rewrite_read_table(&index.read_table);
         let file_index = &index.files;
         if file_index.is_empty() {
             return Err(crate::Error::DataInvalid {
@@ -381,6 +381,42 @@ impl DataEvolutionWriter {
             .filter(|field| !blob_updates::is_dedicated_blob(field, &inline))
             .cloned()
             .collect::<Vec<_>>();
+
+        // Unmatched rows are copied into the same replacement file. Read them
+        // with the catalog interpretation, even through a temporary session
+        // view. Historical ORC columns may already have been cast away from LTZ.
+        let schema = self.table.schema();
+        let writes_ltz = normal_fields.iter().any(|f| f.data_type().contains_ltz());
+        let orc_output = writes_ltz && schema.core_options().file_format() == "orc";
+        let reads_orc = file_matches.keys().any(|&pos| {
+            file_index[pos]
+                .files
+                .iter()
+                .any(|file| file.is_orc() && (writes_ltz || file.schema_id != schema.id()))
+        });
+        if orc_output || reads_orc {
+            let stored = self.table.schema_manager().schema(schema.id()).await?;
+            let zone = stored.core_options().orc_legacy_ltz_zone();
+            if orc_output && zone.is_some() {
+                return Err(crate::Error::Unsupported {
+                    message:
+                        "Cannot write partial LTZ updates to legacy ORC with a time-zone offset"
+                            .into(),
+                });
+            }
+            if zone != read_table.schema().core_options().orc_legacy_ltz_zone() {
+                read_table = read_table.copy_with_options(HashMap::from([
+                    (
+                        "orc.timestamp-ltz.legacy.type".into(),
+                        stored.core_options().orc_legacy_ltz().to_string(),
+                    ),
+                    (
+                        "orc.timestamp-ltz.legacy.time-zone".into(),
+                        zone.unwrap_or("UTC").into(),
+                    ),
+                ]));
+            }
+        }
 
         let result = async {
             for (&file_pos, matched_rows) in &file_matches {
