@@ -21,8 +21,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::spec::avro::{DvReadMode, IndexManifestEntryCandidate};
 use crate::spec::{
-    BinaryRow, DataField, Datum, DeletionVectorMeta, IndexManifest, IndexManifestEntry, Predicate,
-    PredicateOperator,
+    BinaryRow, DataEvolutionIndexSourceMeta, DataField, Datum, DeletionVectorMeta, IndexManifest,
+    IndexManifestEntry, Predicate, PredicateOperator,
 };
 use crate::table::Table;
 use arrow_array::builder::{
@@ -51,6 +51,7 @@ pub(super) fn table_indexes_schema() -> SchemaRef {
                 Field::new("row_range_end", DataType::Int64, true),
                 Field::new("index_field_id", DataType::Int32, true),
                 Field::new("index_field_name", DataType::Utf8, true),
+                Field::new("scan_snapshot_id", DataType::Int64, true),
             ]))
         })
         .clone()
@@ -90,6 +91,7 @@ pub(super) async fn read(
     let need_row_range_end = needed("row_range_end");
     let need_index_field_id = needed("index_field_id");
     let need_index_field_name = needed("index_field_name");
+    let need_scan_snapshot_id = needed("scan_snapshot_id");
 
     let entries = collect_index_entries(table, need_dv_ranges, predicate).await?;
 
@@ -123,6 +125,11 @@ pub(super) async fn read(
         Vec::new()
     };
     let mut index_field_names: Vec<Option<String>> = if need_index_field_name {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut scan_snapshot_ids: Vec<Option<i64>> = if need_scan_snapshot_id {
         Vec::with_capacity(n)
     } else {
         Vec::new()
@@ -161,6 +168,10 @@ pub(super) async fn read(
         if need_index_field_name {
             index_field_names.push(global_meta.and_then(|m| global_index_field_names(m, fields)));
         }
+        if need_scan_snapshot_id {
+            scan_snapshot_ids
+                .push(global_meta.and_then(|m| decode_scan_snapshot_id(m.source_meta.as_deref())));
+        }
     }
 
     let partition_col: ArrayRef = if need_partition {
@@ -192,6 +203,11 @@ pub(super) async fn read(
     } else {
         arrow_array::new_null_array(&DataType::Utf8, n)
     };
+    let scan_snapshot_id_col: ArrayRef = if need_scan_snapshot_id {
+        Arc::new(Int64Array::from(scan_snapshot_ids))
+    } else {
+        arrow_array::new_null_array(&DataType::Int64, n)
+    };
 
     let batch = super::record_batch(
         schema,
@@ -207,6 +223,7 @@ pub(super) async fn read(
             row_range_end_col,
             index_field_id_col,
             index_field_name_col,
+            scan_snapshot_id_col,
         ],
     )?;
 
@@ -382,6 +399,12 @@ fn eval_early_leaf(
             });
             eval_str_leaf(name.as_deref(), op, literals)
         }
+        "scan_snapshot_id" => eval_ord_leaf(
+            decode_scan_snapshot_id(candidate.source_meta),
+            op,
+            literals,
+            extract_i64,
+        ),
         // Unmaterialized (`partition`, `dv_ranges`) or unrecognized columns fail open.
         _ => EarlyTruth::Deferred,
     }
@@ -513,6 +536,16 @@ fn eval_str_leaf(value: Option<&str>, op: PredicateOperator, literals: &[Datum])
         }
         _ => eval_ord_leaf(value, op, literals, extract_str),
     }
+}
+
+fn decode_scan_snapshot_id(source_meta: Option<&[u8]>) -> Option<i64> {
+    let bytes = source_meta?;
+    if !DataEvolutionIndexSourceMeta::is_data_evolution_meta(Some(bytes)) {
+        return None;
+    }
+    DataEvolutionIndexSourceMeta::deserialize(bytes)
+        .ok()
+        .map(|meta| meta.scan_snapshot_id())
 }
 
 fn global_index_field_names(
@@ -662,8 +695,10 @@ mod tests {
             row_range_end: None,
             index_field_id: None,
             extra_field_ids: None,
+            source_meta: None,
         };
         let extra = [3];
+        let de_source_meta = DataEvolutionIndexSourceMeta::new(2).unwrap().serialize();
         let global = IndexManifestEntryCandidate {
             kind: FileKind::Add,
             partition: &[0, 0, 0, 0],
@@ -676,6 +711,7 @@ mod tests {
             row_range_end: Some(499),
             index_field_id: Some(7),
             extra_field_ids: Some(&extra),
+            source_meta: Some(&de_source_meta),
         };
 
         // Typical console / inspection filters prune DV entries.
@@ -933,6 +969,33 @@ mod tests {
         assert_eq!(
             eval_early_predicate(&contains, &global, &fields),
             EarlyTruth::True
+        );
+
+        let snap_eq = leaf(
+            "scan_snapshot_id",
+            PredicateOperator::Eq,
+            vec![Datum::Long(2)],
+        );
+        assert_eq!(
+            eval_early_predicate(&snap_eq, &dv, &fields),
+            EarlyTruth::SqlNull
+        );
+        assert_eq!(
+            eval_early_predicate(&snap_eq, &global, &fields),
+            EarlyTruth::True
+        );
+        assert_eq!(
+            eval_early_predicate(&Predicate::Not(Box::new(snap_eq)), &dv, &fields),
+            EarlyTruth::SqlNull
+        );
+        let snap_is_null = leaf("scan_snapshot_id", PredicateOperator::IsNull, vec![]);
+        assert_eq!(
+            eval_early_predicate(&snap_is_null, &dv, &fields),
+            EarlyTruth::True
+        );
+        assert_eq!(
+            eval_early_predicate(&snap_is_null, &global, &fields),
+            EarlyTruth::False
         );
     }
 
@@ -1253,6 +1316,237 @@ mod tests {
                 .unwrap()
                 .value(0),
             "live-col.idx"
+        );
+    }
+
+    #[tokio::test]
+    async fn table_indexes_decodes_and_filters_scan_snapshot_id() {
+        use crate::catalog::Identifier;
+        use crate::io::FileIOBuilder;
+        use crate::spec::{
+            BigIntType, BinaryRowBuilder, CommitKind, DataType as PaimonDataType, Datum,
+            GlobalIndexMeta, IntType, Predicate, PredicateOperator, Schema as PaimonSchema,
+            Snapshot, TableSchema,
+        };
+        use arrow_array::Array;
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = format!("file://{}", dir.path().display());
+        let file_io = FileIOBuilder::new("file").build().unwrap();
+        let schema = PaimonSchema::builder()
+            .column("pt", PaimonDataType::Int(IntType::new()))
+            .column("val", PaimonDataType::Int(IntType::new()))
+            .partition_keys(["pt"])
+            .build()
+            .unwrap();
+        let table_schema = TableSchema::new(0, &schema);
+        file_io
+            .new_output(&format!("{location}/schema/schema-0"))
+            .unwrap()
+            .write(serde_json::to_vec(&table_schema).unwrap().into())
+            .await
+            .unwrap();
+
+        let mut pt_builder = BinaryRowBuilder::new(1);
+        pt_builder.write_int(0, 1);
+        let partition = pt_builder.build_serialized();
+
+        let de_v2_meta = DataEvolutionIndexSourceMeta::new_with_schema_id(2, 0)
+            .unwrap()
+            .serialize();
+        let de_v1_meta = vec![0x44, 0x45, 0x49, 0x58, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+        let future_de_meta = vec![
+            0x44, 0x45, 0x49, 0x58, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let pk_meta = vec![0, 0, 0, 1, 0, 0, 0, 1];
+        let corrupt_de_meta = vec![0x44, 0x45, 0x49, 0x58, 0, 0];
+
+        let mk_global =
+            |name: &str, range: (i64, i64), source_meta: Option<Vec<u8>>| IndexManifestEntry {
+                version: 1,
+                kind: FileKind::Add,
+                partition: partition.clone(),
+                bucket: 0,
+                index_file: IndexFileMeta {
+                    index_type: "btree".into(),
+                    file_name: name.into(),
+                    file_size: 128,
+                    row_count: range.1 - range.0 + 1,
+                    deletion_vectors_ranges: None,
+                    external_path: None,
+                    global_index_meta: Some(GlobalIndexMeta {
+                        row_range_start: range.0,
+                        row_range_end: range.1,
+                        index_field_id: 1,
+                        extra_field_ids: None,
+                        index_meta: None,
+                        source_meta,
+                    }),
+                },
+            };
+        let dv_entry = IndexManifestEntry {
+            version: 1,
+            kind: FileKind::Add,
+            partition: partition.clone(),
+            bucket: 0,
+            index_file: IndexFileMeta {
+                index_type: "DELETION_VECTORS".into(),
+                file_name: "dv.idx".into(),
+                file_size: 32,
+                row_count: 1,
+                deletion_vectors_ranges: None,
+                external_path: None,
+                global_index_meta: None,
+            },
+        };
+
+        let index_manifest_name = "index-manifest-test-0";
+        IndexManifest::write(
+            &file_io,
+            &format!("{location}/manifest/{index_manifest_name}"),
+            &[
+                mk_global("de-v2.idx", (0, 9), Some(de_v2_meta)),
+                mk_global("de-v1.idx", (10, 19), Some(de_v1_meta)),
+                mk_global("future-de.idx", (20, 29), Some(future_de_meta)),
+                mk_global("pk.idx", (30, 39), Some(pk_meta)),
+                mk_global("corrupt-de.idx", (40, 49), Some(corrupt_de_meta)),
+                mk_global("no-source.idx", (50, 59), None),
+                dv_entry,
+            ],
+        )
+        .await
+        .unwrap();
+
+        let snapshot = Snapshot::builder()
+            .version(3)
+            .id(2)
+            .schema_id(0)
+            .base_manifest_list("manifest-list-base".to_string())
+            .delta_manifest_list("manifest-list-delta".to_string())
+            .index_manifest(Some(index_manifest_name.to_string()))
+            .commit_user("test".to_string())
+            .commit_identifier(2)
+            .commit_kind(CommitKind::APPEND)
+            .time_millis(2)
+            .build();
+        file_io
+            .new_output(&format!("{location}/snapshot/snapshot-2"))
+            .unwrap()
+            .write(serde_json::to_vec(&snapshot).unwrap().into())
+            .await
+            .unwrap();
+        file_io
+            .new_output(&format!("{location}/snapshot/LATEST"))
+            .unwrap()
+            .write(b"2".as_slice().into())
+            .await
+            .unwrap();
+
+        let table = Table::new(
+            file_io,
+            Identifier::new("default", "idx_tbl"),
+            location,
+            table_schema,
+            None,
+        );
+
+        let mut read = table.new_system_read("table_indexes").unwrap();
+        read.with_projection(&["file_name", "scan_snapshot_id"])
+            .unwrap();
+        let batch = read.read().await.unwrap();
+        assert_eq!(batch.num_rows(), 7);
+        let names = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let snap_ids = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let actual: Vec<(&str, Option<i64>)> = (0..batch.num_rows())
+            .map(|i| {
+                (
+                    names.value(i),
+                    (!snap_ids.is_null(i)).then(|| snap_ids.value(i)),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("de-v2.idx", Some(2)),
+                ("de-v1.idx", Some(1)),
+                ("future-de.idx", None),
+                ("pk.idx", None),
+                ("corrupt-de.idx", None),
+                ("no-source.idx", None),
+                ("dv.idx", None),
+            ]
+        );
+
+        let mut filtered = table.new_system_read("table_indexes").unwrap();
+        filtered
+            .with_projection(&["file_name", "scan_snapshot_id"])
+            .unwrap();
+        filtered
+            .with_filter(Predicate::Leaf {
+                column: "scan_snapshot_id".to_string(),
+                index: 11,
+                data_type: PaimonDataType::BigInt(BigIntType::new()),
+                op: PredicateOperator::GtEq,
+                literals: vec![Datum::Long(1)],
+            })
+            .unwrap();
+        let filtered_batch = filtered.read().await.unwrap();
+        assert_eq!(filtered_batch.num_rows(), 2);
+        let filtered_names = filtered_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let filtered_snaps = filtered_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(filtered_names.value(0), "de-v2.idx");
+        assert_eq!(filtered_snaps.value(0), 2);
+        assert_eq!(filtered_names.value(1), "de-v1.idx");
+        assert_eq!(filtered_snaps.value(1), 1);
+
+        let mut null_filtered = table.new_system_read("table_indexes").unwrap();
+        null_filtered.with_projection(&["file_name"]).unwrap();
+        null_filtered
+            .with_filter(Predicate::Leaf {
+                column: "scan_snapshot_id".to_string(),
+                index: 11,
+                data_type: PaimonDataType::BigInt(BigIntType::new()),
+                op: PredicateOperator::IsNull,
+                literals: vec![],
+            })
+            .unwrap();
+        let null_batch = null_filtered.read().await.unwrap();
+        let null_names: Vec<&str> = (0..null_batch.num_rows())
+            .map(|i| {
+                null_batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .unwrap()
+                    .value(i)
+            })
+            .collect();
+        assert_eq!(
+            null_names,
+            vec![
+                "future-de.idx",
+                "pk.idx",
+                "corrupt-de.idx",
+                "no-source.idx",
+                "dv.idx",
+            ]
         );
     }
 }
