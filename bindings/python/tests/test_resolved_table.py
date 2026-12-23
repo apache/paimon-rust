@@ -70,9 +70,10 @@ def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
 def test_resolved_options_replace_persisted_options(resolved_source):
     root, schema = resolved_source
     persisted = copy.deepcopy(schema)
-    persisted["options"]["scan.snapshot-id"] = "1"
+    persisted["options"]["scan.mode"] = "latest-delta"
     (root / "schema" / "schema-0").write_text(json.dumps(persisted))
     latest = Table.from_resolved_schema(str(root), json.dumps(schema))
+    assert "scan.mode" not in latest.schema().options()
     assert _read(latest)[0] == 2
     assert sorted(row["id"] for row in _read(latest)[1]) == [1, 2]
     schema["options"]["scan.snapshot-id"] = "1"

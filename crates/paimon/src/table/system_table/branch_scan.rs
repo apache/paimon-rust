@@ -34,16 +34,6 @@ pub(in crate::table) fn skip_level_zero(table: &Table) -> bool {
         )
 }
 
-// Both catalogs and restored tables may carry a branch-local selector
-// without its resolved snapshot and historical field definitions.
-async fn resolve_view(table: Table) -> Result<Table> {
-    if table.travel_snapshot.is_none() && table.schema().core_options().has_time_travel_selector() {
-        table.copy_with_time_travel_strict(HashMap::new()).await
-    } else {
-        Ok(table)
-    }
-}
-
 pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table, Table)>> {
     let options = table.schema().options();
     let (branch, other_first) = match (
@@ -63,7 +53,13 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
             ))
         }
     };
-    let table = resolve_view(table.clone()).await?;
+    let table = if table.travel_snapshot.is_none()
+        && table.schema().core_options().has_time_travel_selector()
+    {
+        table.copy_with_time_travel_strict(HashMap::new()).await?
+    } else {
+        table.clone()
+    };
     let options = table.schema().core_options();
     options.validate_scan_options()?;
     let Some(mut other) = table.try_copy_with_branch(branch, true).await? else {
@@ -97,8 +93,6 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
     }
     if let Some(current) = table.travel_snapshot() {
         let options = table.schema().options();
-        // FileStoreTableFactory forwards dynamic selectors, plus resolved
-        // snapshot IDs. A tag stored in this branch's schema is local to it.
         let version = options.get("scan.version");
         let numeric_version = version.filter(|v| v.bytes().all(|b| b.is_ascii_digit()));
         let numeric_tag = match numeric_version {
@@ -130,16 +124,9 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
                 Some(snapshot) => other.copy_with_resolved_snapshot(&snapshot).await?,
                 None => other.copy_with_pinned_snapshot(None),
             };
-        } else if let Some((key, value)) = [
-            "scan.version",
-            "scan.tag-name",
-            "scan.watermark",
-            crate::spec::SCAN_TIMESTAMP_MILLIS_OPTION,
-            crate::spec::SCAN_TIMESTAMP_OPTION,
-        ]
-        .into_iter()
-        .filter(|key| table.applied_dynamic_option_keys.contains(*key))
-        .find_map(|key| options.get(key).map(|value| (key, value)))
+        } else if let Some((key, value)) = crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .find_map(|&key| options.get(key).map(|value| (key, value)))
         {
             // Resolve nonnumeric versions on each branch independently.
             // Only a numeric tag must be disambiguated before forwarding.
@@ -152,7 +139,6 @@ pub(in crate::table) async fn branch_pair(table: &Table) -> Result<Option<(Table
         other = other.copy_with_pinned_snapshot(None);
     }
 
-    let other = resolve_view(other).await?;
     // Java validates row types by position, ignoring outer nullability.
     if !matches!(
         other.travel_snapshot,

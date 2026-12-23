@@ -1047,6 +1047,9 @@ impl TableSchema {
                 });
             }
         }
+        for key in new_schema.options.keys() {
+            super::validate_schema_option(key)?;
+        }
         Schema::validate_final_schema(
             &new_schema.fields,
             &self.fields,
@@ -1942,6 +1945,9 @@ impl Schema {
     }
 
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
+        for key in self.options.keys() {
+            super::validate_schema_option(key)?;
+        }
         // Resolve keys as Java Schema does, without consuming options from the REST payload.
         let mut options = self.options.clone();
         let partition_keys = Self::normalize_partition_keys(&self.partition_keys, &mut options)?;

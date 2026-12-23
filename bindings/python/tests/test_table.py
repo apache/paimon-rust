@@ -173,15 +173,11 @@ def test_log_branch_version_resolved_locally(branch_tables, tag_on_main, name):
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
-def test_log_branch_persisted_tag_is_local(branch_tables, tmp_path, name):
+def test_log_branch_dynamic_tag_applies_to_both_branches(branch_tables, name):
     main, blue, _ = branch_tables
     main.create_tag("release", 1)
     blue.create_tag("release", 1)
-    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
-    catalog.alter_table("bdb.t$branch_blue", json.dumps([
-        dict(action="setOption", key="scan.tag-name", value="release"),
-    ]))
-    view = catalog.get_table("bdb.t$branch_blue").copy({"scan.fallback-branch": "main"})
+    view = blue.copy({"scan.fallback-branch": "main"})
     assert view.new_system_read(name).read().num_rows == 2
     pinned = view.copy({"scan.tag-name": "release"})
     assert pinned.new_system_read(name).read().num_rows == 1
@@ -260,13 +256,13 @@ def test_log_branch_uses_fallback_tag_schema(branch_tables, tmp_path, name):
 
     main, _, backup = branch_tables
     append(backup, id=ints(3), dt=pa.array(["extra"]))
+    main.create_tag("release", 2)
     backup.create_tag("release", 1)
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.alter_table("bdb.t$branch_empty", json.dumps([
         dict(action="addColumn", fieldNames=["extra"], dataType="INT"),
-        dict(action="setOption", key="scan.tag-name", value="release"),
     ]))
-    selected = main.copy({"scan.fallback-branch": "empty"})
+    selected = main.copy({"scan.fallback-branch": "empty", "scan.tag-name": "release"})
     rows = selected.new_system_read(name).read()
     assert sorted(rows.column("id").to_pylist()) == ([[1], [2], [3]] if name == "binlog" else [1, 2, 3])
 

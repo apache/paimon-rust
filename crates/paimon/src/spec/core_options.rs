@@ -165,21 +165,39 @@ const INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION: &str = "incremental-between-ta
 pub const SCAN_WATERMARK_OPTION: &str = "scan.watermark";
 const SCAN_MODE_OPTION: &str = "scan.mode";
 pub(crate) const SCAN_BUCKET_OPTION: &str = "scan.bucket";
-/// Options that must be replaced together when changing a captured read view.
-pub(crate) const SCAN_SELECTORS: &[&str] = &[
+/// Point-in-time selectors are dynamic only, matching Java CoreOptions.
+pub(crate) const TIME_TRAVEL_KEYS: &[&str] = &[
+    SCAN_VERSION_OPTION,
     SCAN_TIMESTAMP_MILLIS_OPTION,
     SCAN_TIMESTAMP_OPTION,
     SCAN_WATERMARK_OPTION,
-    SCAN_VERSION_OPTION,
     SCAN_SNAPSHOT_ID_OPTION,
     SCAN_TAG_NAME_OPTION,
-    SCAN_MODE_OPTION,
-    SCAN_FILE_CREATION_TIME,
-    SCAN_CREATION_TIME,
-    INCREMENTAL_BETWEEN_OPTION,
-    INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
-    INCREMENTAL_TO_AUTO_TAG_OPTION,
 ];
+
+pub(crate) fn validate_schema_option(key: &str) -> crate::Result<()> {
+    if TIME_TRAVEL_KEYS.contains(&key) || key == "log.scan.timestamp-millis" {
+        return Err(crate::Error::ConfigInvalid {
+            message: format!(
+                "Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema."
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Options that must be replaced together when changing a captured read view.
+pub(crate) fn scan_selectors() -> impl Iterator<Item = &'static str> + Clone {
+    TIME_TRAVEL_KEYS.iter().copied().chain([
+        SCAN_MODE_OPTION,
+        SCAN_FILE_CREATION_TIME,
+        SCAN_CREATION_TIME,
+        INCREMENTAL_BETWEEN_OPTION,
+        INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+        INCREMENTAL_TO_AUTO_TAG_OPTION,
+    ])
+}
+
 const DEFAULT_SOURCE_SPLIT_TARGET_SIZE: i64 = 128 * 1024 * 1024;
 const DEFAULT_SOURCE_SPLIT_OPEN_FILE_COST: i64 = 4 * 1024 * 1024;
 const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
@@ -602,9 +620,7 @@ impl<'a> CoreOptions<'a> {
     /// The scanner resolves the snapshot or window after authorization.
     pub fn validate_scan_options(&self) -> crate::Result<()> {
         self.scan_bucket()?;
-        let mut selectors = SCAN_SELECTORS
-            .iter()
-            .copied()
+        let mut selectors = scan_selectors()
             .filter(|key| *key != SCAN_MODE_OPTION && self.options.contains_key(*key));
         let invalid = |message| crate::Error::DataInvalid {
             message,
@@ -1582,33 +1598,6 @@ impl<'a> CoreOptions<'a> {
             .and_then(|v| v.parse().ok())
     }
 
-    pub(crate) fn configured_time_travel_selectors(&self) -> Vec<&'static str> {
-        let mut selectors = Vec::with_capacity(6);
-        if self.options.contains_key(SCAN_TIMESTAMP_MILLIS_OPTION) {
-            selectors.push(SCAN_TIMESTAMP_MILLIS_OPTION);
-        }
-        if self.options.contains_key(SCAN_TIMESTAMP_OPTION) {
-            selectors.push(SCAN_TIMESTAMP_OPTION);
-        }
-        if self.options.contains_key(SCAN_WATERMARK_OPTION) {
-            selectors.push(SCAN_WATERMARK_OPTION);
-        }
-        if self.options.contains_key(SCAN_VERSION_OPTION) {
-            selectors.push(SCAN_VERSION_OPTION);
-        }
-        if self.options.contains_key(SCAN_SNAPSHOT_ID_OPTION) {
-            selectors.push(SCAN_SNAPSHOT_ID_OPTION);
-        }
-        if self.options.contains_key(SCAN_TAG_NAME_OPTION) {
-            selectors.push(SCAN_TAG_NAME_OPTION);
-        }
-        selectors
-    }
-
-    /// Validates and normalizes the internal time-travel selector.
-    ///
-    /// This is the semantic owner for selector mutual exclusion and strict
-    /// numeric parsing.
     /// Fails when these options forbid the read outright, or ask for
     /// something a table engine cannot honor: a scan option this client does
     /// not support, or a historical state. Dropping any of them would answer
@@ -1635,11 +1624,17 @@ impl<'a> CoreOptions<'a> {
     /// Whether the table has a point-in-time selector, including a malformed
     /// one. Mirrors Java TimeTravelUtil.hasTimeTravelOptions.
     pub fn has_time_travel_selector(&self) -> bool {
-        !self.configured_time_travel_selectors().is_empty()
+        TIME_TRAVEL_KEYS
+            .iter()
+            .any(|key| self.options.contains_key(*key))
     }
 
     pub(crate) fn try_time_travel_selector(&self) -> crate::Result<Option<TimeTravelSelector<'a>>> {
-        let selectors = self.configured_time_travel_selectors();
+        let selectors: Vec<_> = TIME_TRAVEL_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.options.contains_key(*key))
+            .collect();
         if selectors.len() > 1 {
             return Err(crate::Error::DataInvalid {
                 message: format!(
@@ -4521,15 +4516,10 @@ mod tests {
 
     #[test]
     fn latest_delta_rejects_companion_options() {
-        for key in SCAN_SELECTORS
-            .iter()
-            .copied()
-            .filter(|k| *k != SCAN_MODE_OPTION)
-            .chain([
-                INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
-                INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION,
-            ])
-        {
+        for key in scan_selectors().filter(|k| *k != SCAN_MODE_OPTION).chain([
+            INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
+            INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION,
+        ]) {
             let options = HashMap::from([
                 ("scan.mode".into(), "latest-delta".into()),
                 (key.into(), "1".into()),

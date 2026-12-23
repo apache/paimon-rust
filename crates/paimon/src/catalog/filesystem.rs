@@ -2901,6 +2901,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn time_travel_options_are_dynamic_only() {
+        let catalog = create_memory_catalog();
+        let id = setup_table(&catalog, testing_schema()).await;
+        let invalid = Identifier::new("db", "invalid");
+        for key in [
+            "scan.snapshot-id",
+            "scan.tag-name",
+            "scan.watermark",
+            "scan.timestamp",
+            "scan.timestamp-millis",
+            "log.scan.timestamp-millis",
+            "scan.version",
+        ] {
+            let schema = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .option(key, "1")
+                .build()
+                .unwrap();
+            let change = SchemaChange::set_option(key.into(), "1".into());
+            for result in [
+                catalog.create_table(&invalid, schema, false).await,
+                catalog.alter_table(&id, vec![change], false).await,
+            ] {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(error, Error::ConfigInvalid { ref message }
+                        if message.contains(key) && message.contains("dynamic option")),
+                    "{error}"
+                );
+            }
+            assert!(!catalog.table_exists(&invalid).await.unwrap());
+            assert_eq!(catalog.get_table(&id).await.unwrap().schema().id(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn test_stored_scan_selectors_block_routing() {
         use crate::catalog::LoadedTable;
 
@@ -2911,9 +2947,8 @@ mod tests {
             .unwrap();
 
         for (name, key, value) in [
-            ("ice_v", "scan.version", "1"),
-            ("ice_s", "scan.snapshot-id", "1"),
             ("ice_i", "incremental-between", "1,5"),
+            ("ice_f", "scan.file-creation-time-millis", "1"),
         ] {
             let schema = Schema::builder()
                 .column(
