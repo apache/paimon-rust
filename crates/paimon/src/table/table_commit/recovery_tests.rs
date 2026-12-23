@@ -36,6 +36,55 @@ async fn empty_unpartitioned_overwrite_clears_old_rows() {
     );
 }
 
+#[tokio::test]
+async fn discard_duplicate_files_only_skips_active_files_on_append() {
+    let io = test_file_io();
+    let path = "memory:/discard-duplicate-files";
+    setup_dirs(&io, path).await;
+    let table = test_partitioned_table(&io, path).copy_with_options(HashMap::from([(
+        "commit.discard-duplicate-files".into(),
+        "true".into(),
+    )]));
+    let commit = TableCommit::new(table, "writer".into());
+    let message = |pt| {
+        CommitMessage::new(
+            partition_bytes(pt),
+            0,
+            vec![test_data_file("data.parquet", 10)],
+        )
+    };
+    commit.commit(vec![message("a")]).await.unwrap();
+    commit.commit(vec![message("a")]).await.unwrap();
+    assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
+
+    // The same file name in a different partition is a new file.
+    commit
+        .commit(vec![message("a"), message("b")])
+        .await
+        .unwrap();
+    let snapshot = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(snapshot.total_record_count(), Some(20));
+    assert_eq!(snapshot.delta_record_count(), Some(10));
+    let delta = commit.read_delta_entries(None, &snapshot).await.unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].partition(), partition_bytes("b"));
+
+    commit
+        .overwrite(vec![message("a")], None)
+        .await
+        .expect_err("overwrite must still reject re-adding the file it deletes");
+    commit
+        .clone()
+        .with_ignore_empty_commit(false)
+        .commit(vec![message("a")])
+        .await
+        .unwrap();
+    let empty = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(empty.id(), snapshot.id() + 1);
+    assert_eq!(empty.delta_record_count(), Some(0));
+    assert_eq!(empty.total_record_count(), Some(20));
+}
+
 struct RacingTablePublisher {
     manager: SnapshotManager,
     barrier: tokio::sync::Barrier,

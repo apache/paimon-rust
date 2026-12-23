@@ -272,6 +272,53 @@ impl SnapshotCommit for ConcurrentRowTrackingAppend {
 }
 
 #[tokio::test]
+async fn discard_duplicate_files_rechecks_the_snapshot_before_assigning_row_ids() {
+    let io = test_file_io();
+    let path = "memory:/discard-duplicate-files-retry";
+    setup_dirs(&io, path).await;
+    let table = test_data_evolution_table(&io, path).copy_with_options(HashMap::from([(
+        "commit.discard-duplicate-files".into(),
+        "true".into(),
+    )]));
+    let mut commit = TableCommit::new(table.clone(), "writer".into());
+    let file = |name, rows| {
+        let mut file = test_data_file(name, rows);
+        file.file_source = Some(0);
+        file
+    };
+    commit
+        .commit(vec![CommitMessage::new(
+            vec![],
+            0,
+            vec![file("base.parquet", 2)],
+        )])
+        .await
+        .unwrap();
+
+    // Another writer publishes concurrent.parquet between our scan and publication.
+    commit.snapshot_commit = Arc::new(ConcurrentRowTrackingAppend {
+        table,
+        attempts: std::sync::Mutex::new(Vec::new()),
+    });
+    commit
+        .commit(vec![CommitMessage::new(
+            vec![],
+            0,
+            vec![file("concurrent.parquet", 3), file("pending.parquet", 4)],
+        )])
+        .await
+        .unwrap();
+    let snapshot = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(snapshot.id(), 3);
+    assert_eq!(snapshot.total_record_count(), Some(9));
+    assert_eq!(snapshot.next_row_id(), Some(9));
+    let delta = commit.read_delta_entries(None, &snapshot).await.unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].file().file_name, "pending.parquet");
+    assert_eq!(delta[0].file().first_row_id, Some(5));
+}
+
+#[tokio::test]
 async fn row_tracking_retry_reassigns_unpublished_ids_and_is_idempotent() {
     let io = test_file_io();
     let path = "memory:/row-tracking-retry";
