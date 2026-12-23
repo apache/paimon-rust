@@ -39,6 +39,10 @@ use mock_server::{start_mock_server, RESTServer};
 const TABLE: &str = "paimon.default.people";
 
 fn schema(options: &[(&str, &str)]) -> Schema {
+    people_schema(options).build().unwrap()
+}
+
+fn people_schema(options: &[(&str, &str)]) -> paimon::spec::SchemaBuilder {
     let mut builder = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
         .column("name", DataType::VarChar(VarCharType::new(255).unwrap()))
@@ -46,7 +50,7 @@ fn schema(options: &[(&str, &str)]) -> Schema {
     for (key, value) in options {
         builder = builder.option(*key, *value);
     }
-    builder.build().unwrap()
+    builder
 }
 
 /// Ids 1..=10 written through a filesystem catalog, served by a mock REST
@@ -477,6 +481,28 @@ async fn test_query_auth_aggregates_see_masked_values_not_the_manifest_statistic
     );
     let max = single(&query(&context, &format!("SELECT MAX(secret) FROM {TABLE}")).await);
     assert!(max.is_null(0), "{max:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_primary_key_merge_details_are_hidden_with_query_auth() {
+    let (_tmp, _server, context) = restricted_people_with_schema(None, |options| {
+        people_schema(options)
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .build()
+            .unwrap()
+    })
+    .await;
+
+    for filter in ["", " WHERE id > 100"] {
+        let batches = query(&context, &format!("EXPLAIN SELECT id FROM {TABLE}{filter}")).await;
+        let plan = datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+            .unwrap()
+            .to_string();
+        assert!(plan.contains("PaimonTableScan:"), "{plan}");
+        assert!(!plan.contains("merge_engine="), "{plan}");
+        assert!(!plan.contains("raw_convertible_splits="), "{plan}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
