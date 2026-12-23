@@ -137,7 +137,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             Some(budget) => read.with_parquet_read_budget(Arc::clone(budget)),
             None => read,
         };
-        let mut batches = read.to_arrow(&[split])?;
+        let mut batches = self.read.to_arrow(read, vec![split])?;
         loop {
             let source_start = timing_enabled.then(Instant::now);
             let batch = batches.try_next().await?;
