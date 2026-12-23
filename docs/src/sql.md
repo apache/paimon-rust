@@ -4258,6 +4258,7 @@ Columns:
 | `row_range_end` | BIGINT | Last row id covered by the index file |
 | `index_field_id` | INT | Field id of the indexed column |
 | `index_field_name` | STRING | Name of the indexed column |
+| `scan_snapshot_id` | BIGINT | Snapshot id scanned to build a global index; `NULL` when unavailable or not applicable |
 
 ### $physical_files_size
 

@@ -31,6 +31,18 @@ Import native types such as `PaimonCatalog` and `Table` from `pypaimon_rust`.
 The `pypaimon_rust.datafusion` module provides `SQLContext`, `SQLOptions` and UDFs.
 If you want to use the native Python DataFusion `SessionContext`, install `datafusion` as well.
 
+## PyPaimon Compatibility
+
+Install matching `pypaimon` and `pypaimon-rust` releases together.
+`pypaimon-rust` 0.7.0+ appends the nullable `scan_snapshot_id` column to
+unprojected `$table_indexes` system-table reads. All native `$table_indexes`
+reads through `pypaimon` (including both filesystem and REST catalogs)
+require a `pypaimon` build that projects native system-table batches to the
+declared Python schema (Apache Paimon PR #12208). Older `pypaimon` clients
+whose dependency range permits newer `pypaimon-rust` wheels without an upper
+bound (such as `pypaimon-rust>=0.5.0` or `pypaimon-rust>=0.6.0rc2`) should
+pin `pypaimon-rust<0.7.0` or upgrade `pypaimon` alongside `pypaimon-rust`.
+
 ## Query Paimon Tables with DataFusion
 
 The recommended way to query Paimon tables is through `SQLContext`, which supports

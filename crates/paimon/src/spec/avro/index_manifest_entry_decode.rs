@@ -53,6 +53,7 @@ pub(crate) struct IndexManifestEntryCandidate<'a> {
     pub row_range_end: Option<i64>,
     pub index_field_id: Option<i32>,
     pub extra_field_ids: Option<&'a [i32]>,
+    pub source_meta: Option<&'a [u8]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -182,6 +183,7 @@ where
                             row_range_end: None,
                             index_field_id: None,
                             extra_field_ids: None,
+                            source_meta: None,
                         })?;
                     }
                 }
@@ -227,6 +229,7 @@ where
             extra_field_ids: global_index_meta
                 .as_ref()
                 .and_then(|m| m.extra_field_ids.as_deref()),
+            source_meta: global_index_meta.as_ref().and_then(|m| m.source_meta),
         };
         if !keep(&candidate)? {
             return Ok(None);
