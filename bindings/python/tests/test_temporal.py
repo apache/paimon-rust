@@ -18,34 +18,37 @@
 import bisect
 import random
 import struct
+from fractions import Fraction
 
 import pyarrow as pa
 import pytest
 from pypaimon_rust import temporal_match
 
 
-def call(times, targets, mode="nearest", starts=None, ends=None, **kwargs):
+def call(times, targets, mode="nearest", starts=None, ends=None, dtype=pa.int64(), **kwargs):
     arrays = [times, targets, starts if starts is not None else [0] * len(targets),
               ends if ends is not None else [len(times)] * len(targets)]
-    return temporal_match(*(pa.array(values, type=pa.int64()) for values in arrays),
+    types = [dtype, dtype, pa.int64(), pa.int64()]
+    return temporal_match(*(pa.array(values, type=kind) for values, kind in zip(arrays, types)),
                           mode, **kwargs).to_pydict()
 
 
 @pytest.mark.parametrize("mode", ["nearest", "backward", "forward", "interpolate", "window"])
-def test_random_matching(mode):
+@pytest.mark.parametrize("dtype, step", [(pa.int64(), 1), (pa.float32(), 0.25), (pa.float64(), 0.125)])
+def test_random_matching(mode, dtype, step):
     rng = random.Random(42)
     for _ in range(30):
-        times = sorted(rng.randrange(-20, 20) for _ in range(40))
-        targets = [rng.randrange(-30, 30) for _ in range(50)]
+        times = sorted(step * rng.randrange(-20, 20) for _ in range(40))
+        targets = [step * rng.randrange(-30, 30) for _ in range(50)]
         for exact in (False, True):
-            for tolerance in (None, 0, 3):
-                actual = call(times, targets, mode, exact=exact, tolerance=tolerance,
-                              preceding=3, following=5)
+            for tolerance in (None, 0, 3 * step):
+                actual = call(times, targets, mode, dtype=dtype, exact=exact, tolerance=tolerance,
+                              preceding=3 * step, following=5 * step)
                 for i, target in enumerate(targets):
                     left, right = bisect.bisect_left(times, target), bisect.bisect_right(times, target)
                     if mode == "window":
-                        expected = (bisect.bisect_left(times, target - 3),
-                                    bisect.bisect_right(times, target + 5))
+                        expected = (bisect.bisect_left(times, target - 3 * step),
+                                    bisect.bisect_right(times, target + 5 * step))
                         if expected[0] == expected[1]:
                             expected = (0, 0)
                     elif mode == "interpolate":
@@ -132,3 +135,46 @@ def test_invalid_arrow_keys():
     for invalid in (pa.array([None], type=pa.int64()), pa.array([0.0])):
         with pytest.raises(ValueError):
             temporal_match(invalid, good, good, good, "nearest")
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_fractional_time_groups(dtype):
+    times = pa.array([99, 0.25, 1.25, 1.25, 2.5, 0.5, 1.5], type=dtype).slice(1)
+    targets = pa.array([1.25, 1.875, 1.0, 0.25], type=dtype)
+    starts = pa.array([0, 0, 4, 4])
+    ends = pa.array([4, 4, 6, 4])
+
+    def match(mode, **kwargs):
+        result = temporal_match(times, targets, starts, ends, mode, **kwargs)
+        return tuple(c.to_pylist() for c in result.columns)
+
+    assert match("nearest")[0] == [2, 2, 4, -1]
+    assert match("backward", exact=False)[0] == [0, 2, 4, -1]
+    assert match("forward", tolerance=0.5)[0] == [1, -1, 5, -1]
+    assert match("interpolate", tolerance=0.625) == ([2, 2, 4, -1], [2, 3, 5, -1])
+    assert match("window", preceding=0.625, following=0.625, left_closed=False) == (
+        [1, 3, 4, -1], [3, 4, 6, -1])
+    with pytest.raises(ValueError, match="non-negative"):
+        match("nearest", tolerance=-0.25)
+
+
+def test_fractional_bounds_on_integer_ticks():
+    # Open fractional endpoints still include the last whole tick. Neither
+    # the group nor the fractional distance may round through float64.
+    base = 1 << 60
+    times = [base - 2, base - 1, base, base + 1, base + 2]
+    result = call(times, [base], "window", preceding=1.5, following=Fraction(3, 2),
+                  left_closed=False, right_closed=False)
+    assert result == {"first": [1], "second": [4]}
+    assert call([0], [base], tolerance=Fraction(2 * base - 1, 2))["first"] == [-1]
+    assert call([0], [base], tolerance=base)["first"] == [0]
+    with pytest.raises(ValueError, match="non-negative"):
+        call([0], [0], tolerance=-0.25)
+
+
+def test_distances_may_span_the_entire_timestamp_range():
+    low, high = -(1 << 63), (1 << 63) - 1
+    assert call([low], [high], tolerance=high - low)["first"] == [0]
+    assert call([low], [high], tolerance=high - low - 1)["first"] == [-1]
+    assert call([low, high], [low], "window", following=1 << 64,
+                right_closed=False) == {"first": [0], "second": [2]}
