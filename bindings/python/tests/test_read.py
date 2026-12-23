@@ -2237,3 +2237,26 @@ def test_indexed_lookup_preserves_split_partitions(tmp_path):
     table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
     plan = table.new_indexed_lookup("id").plan([2])
     assert [split.partition() for split in plan.splits()] == [{"p": "b"}]
+
+
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+def test_indexed_lookup_checks_index_key_encoding(tmp_path, kind):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b')")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type(kind).with_index_column("id").execute()
+
+    # Renaming preserves the field ID and encoding. Widening changes the encoding.
+    catalog.alter_table("rdb.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["id"], newName="key_id")]))
+    lookup = catalog.get_table("rdb.t").new_indexed_lookup("key_id")
+    catalog.alter_table("rdb.t", json.dumps([
+        dict(action="updateColumnType", fieldNames=["key_id"], newDataType="BIGINT")]))
+    with pytest.raises(ValueError, match="complete"):
+        catalog.get_table("rdb.t").new_indexed_lookup("key_id")
+    assert lookup.plan([1]).splits()

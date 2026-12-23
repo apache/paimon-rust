@@ -967,7 +967,7 @@ struct GlobalIndexScanSettings {
     max_selection_ranges: usize,
 }
 
-pub(super) fn global_index_detail_data_ranges(entries: &[ManifestEntry]) -> Vec<RowRange> {
+fn global_index_detail_data_ranges(entries: &[ManifestEntry]) -> Vec<RowRange> {
     merge_row_ranges(
         entries
             .iter()

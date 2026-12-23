@@ -15,14 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::global_index_build_common::GlobalIndexBuildView;
 use super::global_index_freshness::stale_single_column_index_files;
 use super::global_index_scanner::GlobalIndexScanner;
+use super::global_index_schema::GlobalIndexSchema;
 use super::global_index_types::sorted_run_type;
 use super::source::exclude_row_ranges;
 use super::{merge_row_ranges, GlobalIndexResult, Plan, RowRange, Table};
+use crate::spec::avro::DvReadMode;
 use crate::spec::{
-    CoreOptions, DataEvolutionIndexSourceMeta, DataField, DataType, Datum, FileKind,
+    CoreOptions, DataEvolutionIndexSourceMeta, DataField, DataType, Datum, FileKind, IndexManifest,
     PredicateBuilder,
 };
 use crate::Result;
@@ -81,31 +82,41 @@ impl Table {
             ));
         }
         let missing = || invalid("A complete single-column BTree or Bitmap index is required");
-        let snapshot = super::time_travel::resolve_snapshot(self)
-            .await?
-            .ok_or_else(missing)?;
-        let snapshot_id = snapshot.id();
+        let snapshot = self.resolve_read_snapshot().await?.ok_or_else(missing)?;
+        let name = snapshot.index_manifest().ok_or_else(missing)?;
         let table = self.copy_with_pinned_snapshot(Some(&snapshot));
-        let view = GlobalIndexBuildView::capture(&table, Some(snapshot)).await?;
-        let mut entries = Vec::new();
-        let mut coverage = Vec::new();
-        for entry in view.index_entries() {
-            if entry.kind != FileKind::Add
-                || sorted_run_type(&entry.index_file.index_type).is_none()
-            {
-                continue;
-            }
-            let Some(meta) = &entry.index_file.global_index_meta else {
-                continue;
-            };
-            if meta.index_field_id != field.id()
-                || meta
-                    .extra_field_ids
-                    .as_ref()
-                    .is_some_and(|ids| !ids.is_empty())
-            {
-                continue;
-            }
+        let mut entries = IndexManifest::read_filtered(
+            table.file_io(),
+            &table.snapshot_manager().manifest_path(name),
+            true,
+            DvReadMode::Skip,
+            |entry| {
+                Ok(entry.kind == FileKind::Add
+                    && sorted_run_type(entry.index_type).is_some()
+                    && entry.index_field_id == Some(field.id()))
+            },
+        )
+        .await?;
+        entries.retain(|entry| {
+            entry
+                .index_file
+                .global_index_meta
+                .as_ref()
+                .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
+        });
+        // As in ordinary scans, a changed key encoding or a sparse run with
+        // deletion vectors disabled cannot prove coverage of live rows.
+        let entries = GlobalIndexSchema::new(&table).filter_entries(entries).await;
+        if entries.is_empty() {
+            return Err(missing());
+        }
+        let mut coverage = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let meta = entry
+                .index_file
+                .global_index_meta
+                .as_ref()
+                .ok_or_else(missing)?;
             if meta.row_range_start < 0 || meta.row_range_end < meta.row_range_start {
                 return Err(missing());
             }
@@ -113,20 +124,32 @@ impl Table {
                 .source_meta
                 .as_deref()
                 .and_then(|bytes| DataEvolutionIndexSourceMeta::deserialize(bytes).ok())
-                .is_some_and(|source| source.scan_snapshot_id() <= snapshot_id)
+                .is_some_and(|source| source.scan_snapshot_id() <= snapshot.id())
             {
                 return Err(invalid(
                     "Lookup key index is stale or missing its source snapshot",
                 ));
             }
             coverage.push(RowRange::new(meta.row_range_start, meta.row_range_end));
-            entries.push(entry.clone());
         }
-        if entries.is_empty() {
-            return Err(missing());
+        let data = table
+            .new_read_builder()
+            .new_scan()
+            .with_scan_all_files()
+            .plan_manifest_entries(&snapshot)
+            .await?;
+        let mut required = Vec::with_capacity(data.len());
+        for entry in &data {
+            if entry.file().row_count == 0 {
+                continue;
+            }
+            let (from, to) = entry
+                .file()
+                .row_id_range()
+                .ok_or_else(|| invalid("Missing lookup data row range"))?;
+            required.push(RowRange::new(from, to));
         }
-        let data = view.manifest_entries(&table, None).await?;
-        let required = super::table_scan::global_index_detail_data_ranges(&data);
+        let required = merge_row_ranges(required);
         if !exclude_row_ranges(&required, &merge_row_ranges(coverage)).is_empty() {
             return Err(invalid("Lookup index coverage is incomplete"));
         }
