@@ -15,10 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Batch temporal matching over sorted, non-null int64 keys.
+//! Batch temporal matching over sorted, non-null integer or floating-point keys.
 
-use arrow::array::{Array, ArrayData, Float32Array, Float64Array, Int64Array};
-use arrow::datatypes::DataType;
+use arrow::array::{Array, ArrayData, Int64Array, PrimitiveArray};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Int64Type};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use pyo3::exceptions::PyValueError;
@@ -49,14 +49,19 @@ impl<D> Options<D>
 where
     D: Copy + PartialOrd + Add<Output = D> + Sub<Output = D> + Default + Sync,
 {
-    fn run<T: Copy + Sync + Into<D>>(
+    fn run<T: ArrowPrimitiveType>(
         &self,
         py: Python<'_>,
-        times: &[T],
-        targets: &[T],
+        times: ArrayData,
+        targets: ArrayData,
         starts: &[i64],
         ends: &[i64],
-    ) -> PyResult<(Vec<i64>, Vec<i64>)> {
+    ) -> PyResult<(Vec<i64>, Vec<i64>)>
+    where
+        T::Native: Into<D>,
+    {
+        let times = PrimitiveArray::<T>::from(times);
+        let targets = PrimitiveArray::<T>::from(targets);
         let zero = D::default();
         if self.tolerance.is_some_and(|v| v < zero)
             || self.preceding < zero
@@ -68,11 +73,12 @@ where
         }
         Ok(py.detach(|| {
             targets
+                .values()
                 .iter()
                 .zip(starts)
                 .zip(ends)
                 .map(|((&target, &start), &end)| {
-                    match_one(times, target, start as usize, end as usize, self)
+                    match_one(times.values(), target, start as usize, end as usize, self)
                 })
                 .unzip()
         }))
@@ -170,6 +176,24 @@ fn array(value: &Bound<'_, PyAny>) -> PyResult<ArrayData> {
     Ok(data)
 }
 
+// An open fractional endpoint includes the last whole tick. Preserve exact
+// ratios (e.g. a timedelta expressed in seconds) without converting to f64.
+fn ticks(value: &Bound<'_, PyAny>) -> PyResult<(i128, bool)> {
+    let (whole, fractional) = if let Ok(integer) = value.extract::<i128>() {
+        (integer, false)
+    } else {
+        if value.lt(0)? {
+            return Err(PyValueError::new_err(
+                "Temporal distances must be non-negative",
+            ));
+        }
+        let integer = value.call_method0("__int__")?;
+        (integer.extract::<i128>()?, value.ne(&integer)?)
+    };
+    // A larger window already includes every int64 key, even with open bounds.
+    Ok((whole.min(1_i128 << 64), fractional))
+}
+
 /// Match each target within its [start, end) group of sorted times.
 /// Time arrays must have the same int64, float32 or float64 type. Floating
 /// distances and window boundaries use float64 arithmetic.
@@ -225,40 +249,45 @@ pub fn temporal_match(
             return Err(PyValueError::new_err("Invalid temporal group bounds"));
         }
     }
-    // Choose the distance type before extracting Python numbers so int64
-    // timestamps and tolerances never round through a floating-point value.
-    macro_rules! run {
-        ($array:ty, $input:ty, $distance:ty) => {{
-            let options = Options::<$distance> {
+    let starts = starts.values();
+    let ends = ends.values();
+    let (first, second) = match times.data_type() {
+        DataType::Int64 => {
+            let (preceding, left_fraction) = preceding.map(ticks).transpose()?.unwrap_or_default();
+            let (following, right_fraction) = following.map(ticks).transpose()?.unwrap_or_default();
+            Options {
+                mode,
+                exact,
+                preceding,
+                following,
+                tolerance: tolerance.map(ticks).transpose()?.map(|(whole, _)| whole),
+                left_closed: left_closed || left_fraction,
+                right_closed: right_closed || right_fraction,
+            }
+            .run::<Int64Type>(py, times, targets, starts, ends)?
+        }
+        DataType::Float32 | DataType::Float64 => {
+            let options = Options::<f64> {
                 mode,
                 exact,
                 left_closed,
                 right_closed,
-                tolerance: tolerance
-                    .map(|v| v.extract::<$input>().map(<$distance>::from))
-                    .transpose()?,
+                tolerance: tolerance.map(|v| v.extract()).transpose()?,
                 preceding: preceding
-                    .map(|v| v.extract::<$input>().map(<$distance>::from))
+                    .map(|v| v.extract())
                     .transpose()?
                     .unwrap_or_default(),
                 following: following
-                    .map(|v| v.extract::<$input>().map(<$distance>::from))
+                    .map(|v| v.extract())
                     .transpose()?
                     .unwrap_or_default(),
             };
-            options.run(
-                py,
-                <$array>::from(times).values(),
-                <$array>::from(targets).values(),
-                starts.values(),
-                ends.values(),
-            )?
-        }};
-    }
-    let (first, second) = match times.data_type() {
-        DataType::Int64 => run!(Int64Array, i64, i128),
-        DataType::Float32 => run!(Float32Array, f64, f64),
-        DataType::Float64 => run!(Float64Array, f64, f64),
+            if times.data_type() == &DataType::Float32 {
+                options.run::<Float32Type>(py, times, targets, starts, ends)?
+            } else {
+                options.run::<Float64Type>(py, times, targets, starts, ends)?
+            }
+        }
         _ => {
             return Err(PyValueError::new_err(
                 "Expected int64, float32 or float64 time keys",
