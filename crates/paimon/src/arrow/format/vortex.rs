@@ -26,19 +26,24 @@ use crate::Error;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType as ArrowDataType, SchemaRef};
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use vortex::array::buffer::BufferHandle;
 use vortex::array::dtype::DType;
 use vortex::array::{ArrayRef, VortexSessionExecute};
 use vortex::arrow::ArrowSessionExt;
-use vortex::buffer::ByteBuffer;
+use vortex::buffer::{Alignment, ByteBuffer};
 use vortex::compressor::BtrBlocksCompressorBuilder;
 use vortex::editions::EditionSessionExt;
+use vortex::error::{VortexError, VortexResult};
 use vortex::file::{OpenOptionsSessionExt, WriteOptionsSessionExt, WriteStrategyBuilder};
 use vortex::io::runtime::current::CurrentThreadRuntime;
+use vortex::io::runtime::tokio::TokioRuntime;
 use vortex::io::runtime::BlockingRuntime;
 use vortex::io::session::RuntimeSessionExt;
+use vortex::io::VortexReadAt;
 use vortex::layout::layouts::compressed::CompressingStrategy;
 use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 use vortex::layout::scan::split_by::SplitBy;
@@ -67,6 +72,47 @@ async fn acquire_vortex_io_permit() -> crate::Result<tokio::sync::SemaphorePermi
 
 pub(crate) struct VortexFormatReader;
 
+struct VortexInput {
+    reader: Arc<dyn FileRead>,
+    size: u64,
+}
+
+impl VortexReadAt for VortexInput {
+    fn concurrency(&self) -> usize {
+        4
+    }
+
+    fn size(&self) -> BoxFuture<'static, VortexResult<u64>> {
+        Box::pin(std::future::ready(Ok(self.size)))
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        length: usize,
+        alignment: Alignment,
+    ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
+        let reader = self.reader.clone();
+        let size = self.size;
+        Box::pin(async move {
+            let end = offset
+                .checked_add(length as u64)
+                .filter(|end| *end <= size)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+            let bytes = reader
+                .read(offset..end)
+                .await
+                .map_err(VortexError::external)?;
+            if bytes.len() != length {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            Ok(BufferHandle::new_host(
+                ByteBuffer::from(bytes).aligned(alignment),
+            ))
+        })
+    }
+}
+
 #[async_trait]
 impl FormatFileReader for VortexFormatReader {
     async fn read_batch_stream(
@@ -75,10 +121,13 @@ impl FormatFileReader for VortexFormatReader {
         file_size: u64,
         read_fields: &[DataField],
         predicates: Option<&FilePredicates>,
-        _batch_size: Option<usize>,
+        batch_size: Option<usize>,
         row_selection: Option<Vec<RowRange>>,
     ) -> crate::Result<ArrowRecordBatchStream> {
-        let bytes = reader.read(0..file_size).await?;
+        let input = VortexInput {
+            reader: reader.into(),
+            size: file_size,
+        };
         let read_fields = read_fields.to_vec();
         let predicates = predicates.map(|fp| FilePredicates {
             predicates: fp.predicates.clone(),
@@ -86,23 +135,13 @@ impl FormatFileReader for VortexFormatReader {
             file_fields: fp.file_fields.clone(),
         });
         let scan_fields = widen_scan_fields(&read_fields, predicates.as_ref());
-        let _permit = acquire_vortex_io_permit().await?;
-
         let plan = VortexReadPlan {
             read_fields,
             scan_fields,
             predicates,
             row_selection,
         };
-        let batches =
-            tokio::task::spawn_blocking(move || read_vortex_batches_blocking(bytes, plan))
-                .await
-                .map_err(|e| Error::DataInvalid {
-                    message: format!("Vortex read task failed: {e}"),
-                    source: None,
-                })??;
-
-        Ok(Box::pin(futures::stream::iter(batches.into_iter().map(Ok))))
+        read_vortex_batches(input, plan, batch_size.unwrap_or(8192).max(1)).await
     }
 }
 
@@ -113,23 +152,23 @@ struct VortexReadPlan {
     row_selection: Option<Vec<RowRange>>,
 }
 
-fn read_vortex_batches_blocking(
-    bytes: bytes::Bytes,
-    plan: VortexReadPlan,
-) -> crate::Result<Vec<RecordBatch>> {
-    run_vortex_on_thread("paimon-vortex-read", move || {
-        let runtime = CurrentThreadRuntime::new();
-        let session = VortexSession::default().with_handle(runtime.handle());
-        read_vortex_batches(&runtime, session, ByteBuffer::from(bytes), plan)
-    })
+fn bounded_batches(batch: RecordBatch, size: usize) -> impl Iterator<Item = RecordBatch> {
+    // Preserve the projected schema even when the predicate removes every row.
+    let rows = batch.num_rows();
+    (0..rows.max(1))
+        .step_by(size)
+        .map(move |start| batch.slice(start, size.min(rows - start)))
 }
 
-fn read_vortex_batches(
-    runtime: &CurrentThreadRuntime,
-    session: VortexSession,
-    bytes: ByteBuffer,
+fn batch_slices(batch: RecordBatch, size: usize) -> ArrowRecordBatchStream {
+    Box::pin(futures::stream::iter(bounded_batches(batch, size).map(Ok)))
+}
+
+async fn read_vortex_batches(
+    input: VortexInput,
     plan: VortexReadPlan,
-) -> crate::Result<Vec<RecordBatch>> {
+    batch_size: usize,
+) -> crate::Result<ArrowRecordBatchStream> {
     let VortexReadPlan {
         read_fields,
         scan_fields,
@@ -137,14 +176,16 @@ fn read_vortex_batches(
         row_selection,
     } = plan;
 
-    let vortex_file =
-        session
-            .open_options()
-            .open_buffer(bytes)
-            .map_err(|e| Error::DataInvalid {
-                message: format!("Failed to open Vortex file: {e}"),
-                source: None,
-            })?;
+    let session = VortexSession::default().with_handle(TokioRuntime::current());
+    let vortex_file = session
+        .open_options()
+        .with_file_size(input.size)
+        .open(Arc::new(input))
+        .await
+        .map_err(|e| Error::DataInvalid {
+            message: format!("Failed to open Vortex file: {e}"),
+            source: None,
+        })?;
 
     if scan_fields.is_empty() {
         // `_ROW_ID` never widens the scan, so this fast path has nothing to
@@ -157,7 +198,7 @@ fn read_vortex_batches(
         } else {
             0
         };
-        return Ok(vec![empty_batch(row_count)?]);
+        return Ok(batch_slices(empty_batch(row_count)?, batch_size));
     }
 
     let DType::Struct(physical_fields, _) = vortex_file.dtype() else {
@@ -185,7 +226,7 @@ fn read_vortex_batches(
     } else {
         Vec::new()
     };
-    let filter_and_project = |batch| {
+    let filter_and_project = move |batch| {
         filter_and_project_batch(
             batch,
             &present_target_schema,
@@ -198,7 +239,10 @@ fn read_vortex_batches(
 
     if present_scan_fields.is_empty() {
         let rows = selected_row_count(row_selection.as_deref(), vortex_file.row_count());
-        return Ok(vec![filter_and_project(empty_batch(rows)?)?]);
+        return Ok(batch_slices(
+            filter_and_project(empty_batch(rows)?)?,
+            batch_size,
+        ));
     }
 
     if present_scan_schema
@@ -214,11 +258,19 @@ fn read_vortex_batches(
             .iter()
             .map(|field| field.name().clone())
             .collect::<Vec<_>>();
-        let mut array = nested::read_array(runtime, &session, &vortex_file, &names)?;
+        let nested_session = session.clone();
+        let row_count = vortex_file.row_count();
+        let mut array = tokio::task::spawn_blocking(move || {
+            let runtime = CurrentThreadRuntime::new();
+            nested::read_array(&runtime, &nested_session, &vortex_file, &names)
+        })
+        .await
+        .map_err(|e| Error::DataInvalid {
+            message: format!("Vortex nested read task failed: {e}"),
+            source: None,
+        })??;
         if let Some(ranges) = row_selection.as_ref() {
-            let Selection::IncludeRoaring(rows) =
-                row_ranges_to_selection(ranges, vortex_file.row_count())
-            else {
+            let Selection::IncludeRoaring(rows) = row_ranges_to_selection(ranges, row_count) else {
                 unreachable!()
             };
             let indices = arrow_array::UInt64Array::from_iter_values(rows.iter());
@@ -237,7 +289,7 @@ fn read_vortex_batches(
             })?;
         }
         let batch = vortex_array_to_record_batch(&session, array, &present_scan_schema)?;
-        return Ok(vec![filter_and_project(batch)?]);
+        return Ok(batch_slices(filter_and_project(batch)?, batch_size));
     }
 
     let projected_names: Vec<&str> = present_scan_fields.iter().map(DataField::name).collect();
@@ -276,32 +328,31 @@ fn read_vortex_batches(
         }
     }
 
-    let rows_per_split = usize::try_from(vortex_file.row_count())
-        .unwrap_or(usize::MAX)
-        .max(1);
     let vortex_tasks = scan_builder
         .with_concurrency(1)
-        .with_split_by(SplitBy::RowCount(rows_per_split))
+        // Building a scan allocates one future per physical split. Keep
+        // tiny output batches from creating a future per row.
+        .with_split_by(SplitBy::RowCount(batch_size.max(8192)))
         .build()
         .map_err(|e| Error::DataInvalid {
             message: format!("Failed to build Vortex scan tasks: {e}"),
             source: None,
         })?;
 
-    let mut batches = Vec::with_capacity(vortex_tasks.len());
-    for task in vortex_tasks {
-        let Some(vortex_array) = runtime.block_on(task).map_err(|e| Error::DataInvalid {
-            message: format!("Vortex read error: {e}"),
-            source: None,
-        })?
-        else {
-            continue;
-        };
-        let batch = vortex_array_to_record_batch(&session, vortex_array, &present_scan_schema)?;
-        batches.push(filter_and_project(batch)?);
-    }
-
-    Ok(batches)
+    Ok(Box::pin(async_stream::try_stream! {
+        for task in vortex_tasks {
+            if let Some(array) = task.await.map_err(|e| Error::DataInvalid {
+                message: format!("Vortex read error: {e}"),
+                source: None,
+            })? {
+                let batch = vortex_array_to_record_batch(&session, array, &present_scan_schema)?;
+                // A sparse selection can override the requested split size.
+                for part in bounded_batches(filter_and_project(batch)?, batch_size) {
+                    yield part;
+                }
+            }
+        }
+    }))
 }
 
 fn constant_predicates_match(predicates: Option<&FilePredicates>) -> bool {
@@ -946,8 +997,9 @@ mod tests {
         )];
         let mut stream = VortexFormatReader
             .read_batch_stream(
-                Box::new(WholeFileOnlyRead {
+                Box::new(RangeRead {
                     bytes: bytes.clone(),
+                    bytes_read: Arc::default(),
                 }),
                 bytes.len() as u64,
                 &fields,
@@ -1070,8 +1122,9 @@ mod tests {
             let selection = sparse.then(|| vec![RowRange::new(1, 2), RowRange::new(511, 511)]);
             let batches = VortexFormatReader
                 .read_batch_stream(
-                    Box::new(WholeFileOnlyRead {
+                    Box::new(RangeRead {
                         bytes: bytes.clone(),
+                        bytes_read: Arc::default(),
                     }),
                     bytes.len() as u64,
                     &projection,
@@ -1270,24 +1323,17 @@ mod tests {
         .unwrap()
     }
 
-    struct WholeFileOnlyRead {
+    struct RangeRead {
         bytes: Bytes,
+        bytes_read: Arc<AtomicU64>,
     }
 
     #[async_trait]
-    impl FileRead for WholeFileOnlyRead {
+    impl FileRead for RangeRead {
         async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
-            let file_size = self.bytes.len() as u64;
-            if range != (0..file_size) {
-                return Err(Error::DataInvalid {
-                    message: format!(
-                        "expected a whole-file read, got {}..{}",
-                        range.start, range.end
-                    ),
-                    source: None,
-                });
-            }
-            Ok(self.bytes.clone())
+            self.bytes_read
+                .fetch_add(range.end - range.start, Ordering::Relaxed);
+            Ok(self.bytes.slice(range.start as usize..range.end as usize))
         }
     }
 
@@ -1682,9 +1728,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_vortex_reader_opens_from_whole_file_buffer() {
+    async fn test_vortex_projection_reads_ranges_in_bounded_batches() {
         let file_io = FileIOBuilder::new("memory").build().unwrap();
-        let path = "memory:/test_vortex_whole_file_buffer.vortex";
+        let path = "memory:/test_vortex_ranges.vortex";
         let output = file_io.new_output(path).unwrap();
         let schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", ArrowDataType::Int32, false),
@@ -1718,20 +1764,22 @@ mod tests {
         assert!(metadata.size > 65_535);
         let reader = VortexFormatReader;
 
+        let bytes_read = Arc::new(AtomicU64::new(0));
+        let projection = [DataField::new(
+            0,
+            "id".to_string(),
+            DataType::Int(IntType::new()),
+        )];
         let mut stream = reader
             .read_batch_stream(
-                Box::new(WholeFileOnlyRead { bytes: file_bytes }),
+                Box::new(RangeRead {
+                    bytes: file_bytes.clone(),
+                    bytes_read: bytes_read.clone(),
+                }),
                 metadata.size,
-                &[
-                    DataField::new(0, "id".to_string(), DataType::Int(IntType::new())),
-                    DataField::new(
-                        1,
-                        "name".to_string(),
-                        DataType::VarChar(VarCharType::string_type()),
-                    ),
-                ],
+                &projection,
                 None,
-                None,
+                Some(256),
                 None,
             )
             .await
@@ -1740,6 +1788,7 @@ mod tests {
         let mut all_ids = Vec::new();
         while let Some(result) = stream.next().await {
             let batch = result.unwrap();
+            assert!(batch.num_rows() <= 256);
             let id_col = batch
                 .column(0)
                 .as_any()
@@ -1747,7 +1796,35 @@ mod tests {
                 .unwrap();
             all_ids.extend(id_col.values().iter().copied());
         }
+        assert!(bytes_read.load(Ordering::Relaxed) < metadata.size);
         assert_eq!(all_ids, ids);
+
+        let mut sparse = reader
+            .read_batch_stream(
+                Box::new(RangeRead {
+                    bytes: file_bytes,
+                    bytes_read,
+                }),
+                metadata.size,
+                &projection,
+                None,
+                Some(2),
+                Some(vec![RowRange::new(0, 1), RowRange::new(3, 3)]),
+            )
+            .await
+            .unwrap();
+        let mut selected = Vec::new();
+        while let Some(result) = sparse.next().await {
+            let batch = result.unwrap();
+            assert!(batch.num_rows() <= 2);
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            selected.extend(ids.values().iter().copied());
+        }
+        assert_eq!(selected, vec![0, 1, 3]);
     }
 
     use crate::spec::{DataType as PaimonDataType, IntType, PredicateBuilder};

@@ -103,11 +103,24 @@ pub(crate) async fn chunk_shuffle_splits(
             message: "chunk_shuffle only supports append tables".to_string(),
         });
     }
-    if splits.iter().any(|split| split.row_ranges().is_some()) {
-        return Err(crate::Error::Unsupported {
-            message: "chunk_shuffle cannot combine with row-range selection".to_string(),
-        });
-    }
+    let data_evolution = table.schema().core_options().data_evolution_enabled();
+    // TableScan rejects external selections before planning. A DE file
+    // window can still carry visibility ranges from omitted DV anchors.
+    let visible = if splits.iter().any(|split| split.row_ranges().is_some()) {
+        if !data_evolution || splits.iter().any(|split| split.row_ranges().is_none()) {
+            return Err(crate::Error::Unsupported {
+                message: "chunk_shuffle cannot combine with row-range selection".to_string(),
+            });
+        }
+        Some(merge_row_ranges(
+            splits
+                .iter()
+                .flat_map(|split| split.row_ranges().unwrap().iter().cloned())
+                .collect(),
+        ))
+    } else {
+        None
+    };
 
     let partition_fields = partition_fields(table)?;
     let mut groups = flatten_groups(splits)?;
@@ -121,7 +134,6 @@ pub(crate) async fn chunk_shuffle_splits(
             .then_with(|| left.bucket.cmp(&right.bucket))
     });
 
-    let data_evolution = table.schema().core_options().data_evolution_enabled();
     let mut chunks = Vec::new();
     for mut group in groups {
         if data_evolution {
@@ -143,7 +155,9 @@ pub(crate) async fn chunk_shuffle_splits(
                         }
                     })
             });
-            chunks.extend(evolution_chunks(table, group, config.chunk_size).await?);
+            chunks.extend(
+                evolution_chunks(table, group, config.chunk_size, visible.as_deref()).await?,
+            );
         } else {
             group
                 .files
@@ -336,6 +350,7 @@ async fn evolution_chunks(
     table: &Table,
     group: InputGroup,
     chunk_size: i64,
+    visible: Option<&[RowRange]>,
 ) -> crate::Result<Vec<DataSplit>> {
     if group
         .files
@@ -361,22 +376,37 @@ async fn evolution_chunks(
 
     for files in aligned_groups {
         // Normal versions share one range and only the anchor carries a DV.
-        // A streaming group of dedicated updates has its own coverage.
-        let (first_row_id, slicer) = if group.is_streaming
-            && !files.iter().any(is_data_evolution_normal_file)
+        // A delta or creation window may contain only dedicated updates.
+        let (range, deletion) = if !files.iter().any(is_data_evolution_normal_file)
             && files
                 .iter()
                 .all(|file| deletion_by_name[&file.file_name].is_none())
         {
-            let range = column_update_range(&files)?;
-            (range.from(), LiveRowSlicer::new(range.count(), Vec::new())?)
+            (column_update_range(&files)?, None)
         } else {
             let anchor = data_evolution_anchor_file(&files)?;
-            let deletion = deletion_by_name[&anchor.file_name].as_ref();
+            let (first, last) = anchor.row_id_range().expect("validated before grouping");
             (
-                anchor.first_row_id.expect("validated before grouping"),
-                live_row_slicer(table, anchor.row_count, deletion).await?,
+                RowRange::new(first, last),
+                deletion_by_name[&anchor.file_name].as_ref(),
             )
+        };
+        let first_row_id = range.from();
+        let slicer = if let (Some(visible), None) = (visible, deletion) {
+            // A hidden anchor and a retained anchor are mutually exclusive
+            // for a row-ID group. Count only live rows toward a chunk.
+            let start = visible.partition_point(|r| r.to() < first_row_id);
+            let end = visible.partition_point(|r| r.from() <= range.to());
+            let deleted = super::source::exclude_row_ranges(
+                std::slice::from_ref(&range),
+                &visible[start..end],
+            )
+            .into_iter()
+            .flat_map(|r| r.from() - first_row_id..=r.to() - first_row_id)
+            .collect();
+            LiveRowSlicer::new(range.count(), deleted)?
+        } else {
+            live_row_slicer(table, range.count(), deletion).await?
         };
         let Some(mut slicer) = slicer else { continue };
         let inputs: Vec<_> = files

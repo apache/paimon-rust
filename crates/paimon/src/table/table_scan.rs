@@ -235,6 +235,20 @@ enum IncrementalSplitMode {
     Streaming,
 }
 
+fn created_since(
+    file: &DataFileMeta,
+    since: i64,
+    zone: &jiff::tz::TimeZone,
+) -> crate::Result<bool> {
+    let time = file
+        .creation_time_epoch_millis_in_zone(zone)?
+        .ok_or_else(|| crate::Error::DataInvalid {
+            message: format!("Missing creation time for data file '{}'", file.file_name),
+            source: None,
+        })?;
+    Ok(time >= since)
+}
+
 enum ManifestListSource<'a> {
     /// A full snapshot with an optional inclusive file creation time lower bound.
     Snapshot(&'a Snapshot, Option<i64>),
@@ -281,7 +295,7 @@ async fn read_all_manifest_entries(
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
     let incremental = !matches!(&source, ManifestListSource::Snapshot(..));
-    let created_since = match &source {
+    let cutoff = match &source {
         ManifestListSource::Snapshot(_, since) => *since,
         _ => None,
     };
@@ -333,7 +347,7 @@ async fn read_all_manifest_entries(
     scan_stats.manifest_files_after_partition_pruning = manifest_files.len();
 
     // Incremental validation must see DELETE entries before physical bucket selection.
-    let restored_buckets = restored_buckets.filter(|_| created_since.is_some());
+    let restored_buckets = restored_buckets.filter(|_| cutoff.is_some());
     let manifest_bucket = selected_bucket.filter(|_| !incremental);
     retain_manifest_buckets(
         &mut manifest_files,
@@ -351,8 +365,8 @@ async fn read_all_manifest_entries(
     }
 
     let manifest_path_prefix = format!("{}/{}", table_path.trim_end_matches('/'), MANIFEST_DIR);
-    let zone = created_since.map(|_| jiff::tz::TimeZone::system());
-    let creation_filter = created_since.zip(zone.as_ref());
+    let zone = cutoff.map(|_| jiff::tz::TimeZone::system());
+    let creation_filter = cutoff.zip(zone.as_ref());
     let shared_cache = SharedSchemaCache::new();
     let (all_entries, mut counters) = futures::stream::iter(manifest_files)
         .map(|meta| {
@@ -427,17 +441,7 @@ async fn read_all_manifest_entries(
                     }
                     // Java applies the manifest entry filter before file statistics.
                     if let Some((since, zone)) = creation_filter {
-                        let file = entry.file();
-                        let time =
-                            file.creation_time_epoch_millis_in_zone(zone)?
-                                .ok_or_else(|| crate::Error::DataInvalid {
-                                    message: format!(
-                                        "Missing creation time for data file '{}'",
-                                        file.file_name
-                                    ),
-                                    source: None,
-                                })?;
-                        if time < since {
+                        if !created_since(entry.file(), since, zone)? {
                             continue;
                         }
                     }
@@ -3240,6 +3244,104 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
+    // A deletion vector belongs to the oldest normal file, which can be
+    // outside a creation-time window even when a newer column file survives.
+    // Resolve only those hidden anchors that overlap the retained row IDs.
+    async fn filter_data_evolution_window(
+        &self,
+        entries: Vec<ManifestEntry>,
+        since: i64,
+        index_entries: &[IndexManifestEntry],
+        selection: &mut Option<ScalarSelection>,
+    ) -> crate::Result<Vec<ManifestEntry>> {
+        let zone = jiff::tz::TimeZone::system();
+        let dvs = build_deletion_files_map(index_entries);
+        let mut kept = Vec::new();
+        let mut anchors = Vec::new();
+        for entry in entries {
+            if created_since(entry.file(), since, &zone)? {
+                kept.push(entry);
+                continue;
+            }
+            let key = PartitionBucket::new(
+                super::source::partition_key(entry.partition()).to_vec(),
+                entry.bucket(),
+            );
+            if let Some(dv) = dvs.get(&key).and_then(|m| m.get(&entry.file().file_name)) {
+                anchors.push((entry, dv));
+            }
+        }
+        if kept.is_empty() || anchors.is_empty() {
+            return Ok(kept);
+        }
+
+        let ranges = global_index_detail_data_ranges(&kept);
+        let retained = RowRangeIndex::create(ranges.clone());
+        let schema = self.table.schema();
+        let options = schema.core_options();
+        let computer = (!schema.partition_keys().is_empty())
+            .then(|| {
+                PartitionComputer::new(
+                    schema.partition_keys(),
+                    schema.fields(),
+                    options.partition_default_name(),
+                    options.legacy_partition_name(),
+                )
+            })
+            .transpose()?;
+        let mut deleted = Vec::new();
+        for (entry, dv) in anchors {
+            let file = entry.file();
+            let (first, last) = file
+                .row_id_range()
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!(
+                        "Missing row ID range for deletion vector anchor '{}'",
+                        file.file_name
+                    ),
+                    source: None,
+                })?;
+            if !retained.intersects(first, last) {
+                continue;
+            }
+            let path = bucket_path(
+                &self.table.data_file_location(),
+                computer.as_ref(),
+                &BinaryRow::from_serialized_bytes(entry.partition())?,
+                entry.bucket(),
+            )?;
+            let deletion = dv.resolve(&IndexFileLocation::BucketLocal {
+                table_path: self.table.location().trim_end_matches('/'),
+                bucket_path: &path,
+                index_file_in_data_file_dir: options.index_file_in_data_file_dir(),
+            });
+            let vector = crate::deletion_vector::DeletionVectorFactory::read(
+                self.table.file_io(),
+                &deletion,
+            )
+            .await?;
+            for (start, end) in vector.deleted_ranges() {
+                if start < 0 || end >= file.row_count {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!("Deletion outside anchor '{}'", file.file_name),
+                        source: None,
+                    });
+                }
+                deleted.push(RowRange::new(first + start, first + end));
+            }
+        }
+        if !deleted.is_empty() {
+            let base = match selection {
+                Some(ScalarSelection::Ranges(selected)) => selected.as_slice(),
+                _ => &ranges,
+            };
+            *selection = Some(ScalarSelection::Ranges(super::source::exclude_row_ranges(
+                base, &deleted,
+            )));
+        }
+        Ok(kept)
+    }
+
     async fn plan_snapshot_from_lists(
         &self,
         snapshot: &Snapshot,
@@ -3254,8 +3356,16 @@ impl<'a> PaimonTableScan<'a> {
         }
         let core_options = CoreOptions::new(self.table.schema().options());
         let data_evolution_enabled = core_options.data_evolution_enabled();
-        let global_index_settings =
-            self.global_index_scan_settings(&core_options, data_evolution_enabled)?;
+        let window = match &source {
+            ManifestListSource::Snapshot(_, since) if data_evolution_enabled => *since,
+            _ => None,
+        };
+        // Snapshot scalar indexes can contain values from omitted columns.
+        let global_index_settings = if window.is_some() {
+            None
+        } else {
+            self.global_index_scan_settings(&core_options, data_evolution_enabled)?
+        };
         let pk_sorted_index_definitions = self.pk_sorted_index_definitions()?;
         let index_entries = self
             .read_index_manifest_entries(
@@ -3291,9 +3401,21 @@ impl<'a> PaimonTableScan<'a> {
             }
             _ => None,
         };
-        let entries = self
+        let deferred =
+            window.filter(|_| core_options.deletion_vectors_enabled() && index_entries.is_some());
+        let source = if deferred.is_some() {
+            ManifestListSource::Snapshot(snapshot, None)
+        } else {
+            source
+        };
+        let mut entries = self
             .read_filtered_manifest_entries(source, row_range_index.as_ref(), scan_stats)
             .await?;
+        if let (Some(since), Some(files)) = (deferred, index_entries.as_deref()) {
+            entries = self
+                .filter_data_evolution_window(entries, since, files, &mut selection)
+                .await?;
+        }
         if let Some((settings, files)) = index {
             if settings.search_mode == GlobalIndexSearchMode::Detail {
                 let data_ranges = global_index_detail_data_ranges(&entries);

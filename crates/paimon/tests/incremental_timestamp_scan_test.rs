@@ -722,6 +722,104 @@ async fn table_with_separate_blob_commit() -> Table {
 }
 
 #[tokio::test]
+async fn creation_window_keeps_deletions_from_an_omitted_anchor() {
+    use arrow_array::LargeBinaryArray;
+    use paimon::spec::{Datum, PredicateBuilder};
+    let t = table_with_separate_blob_commit()
+        .await
+        .copy_with_options(HashMap::from([(
+            "deletion-vectors.enabled".into(),
+            "true".into(),
+        )]));
+    let builder = t.new_write_builder();
+    let predicate = PredicateBuilder::new(t.schema().fields())
+        .equal("id", Datum::Int(1))
+        .unwrap();
+    let messages = builder
+        .new_update()
+        .unwrap()
+        .delete_by_predicate(Some(predicate))
+        .await
+        .unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+    let window = t.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1100000000000".into(),
+    )]));
+    let mut read = window.new_read_builder();
+    read.with_projection(&["left_blob"]).unwrap();
+    let chunks = read
+        .new_scan()
+        .with_chunk_shuffle(42, 1)
+        .unwrap()
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(chunks.splits().len(), 1);
+    assert_eq!(chunks.splits()[0].row_ranges().unwrap()[0].from(), 1);
+    let plan = read.new_scan().plan().await.unwrap();
+    let batches = read
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap()
+                .iter()
+        })
+        .collect();
+    assert_eq!(values, vec![Some(&[2u8][..])]);
+}
+
+#[tokio::test]
+async fn creation_window_ignores_scalar_index_on_an_omitted_column() {
+    use paimon::spec::PredicateBuilder;
+    let t = table_with_separate_blob_commit().await;
+    t.new_global_index_build_builder()
+        .with_index_column("id")
+        .with_index_type("bitmap")
+        .execute()
+        .await
+        .unwrap();
+    let window = t.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1100000000000".into(),
+    )]));
+    let mut read = window.new_read_builder();
+    read.with_projection(&["id", "left_blob"]).unwrap();
+    read.with_filter(
+        PredicateBuilder::new(window.schema().fields())
+            .is_null("id")
+            .unwrap(),
+    );
+    let plan = read.new_scan().plan().await.unwrap();
+    let batches = read
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches
+            .iter()
+            .map(|b| b.column(0).null_count())
+            .sum::<usize>(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn window_can_read_two_blob_columns_without_the_normal_file() {
     use arrow_array::LargeBinaryArray;
 
