@@ -27,10 +27,13 @@ use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
 use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
-use paimon::table::internal::SplitPartitions;
+use paimon::table::internal::{
+    blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
+    SplitPartitions,
+};
 use paimon::table::{
     ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, RowRange,
-    StreamTableScan, Table,
+    StreamTableScan, Table, TableRead,
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyTypeError, PyValueError};
@@ -1017,12 +1020,51 @@ pub struct PyTableRead {
     include_row_kind: bool,
 }
 
+const DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM: usize = 64;
+const DEFAULT_BLOB_SPLIT_PARALLELISM: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+struct SplitPolicy {
+    workers: usize,
+    budget_strings: bool,
+}
+
+fn default_split_policy(
+    read: &TableRead<'_>,
+    splits: &[DataSplit],
+    filtered_without_limit: bool,
+) -> SplitPolicy {
+    let serial = SplitPolicy {
+        workers: 1,
+        budget_strings: false,
+    };
+    if !filtered_without_limit || splits.len() <= 1 {
+        return serial;
+    }
+    let cap = match blob_read_layout(read, splits) {
+        BlobReadLayout::Descriptors => DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM,
+        BlobReadLayout::ViewDescriptors | BlobReadLayout::Budgeted => {
+            DEFAULT_BLOB_SPLIT_PARALLELISM
+        }
+        BlobReadLayout::NoBlob | BlobReadLayout::Unknown => return serial,
+    };
+    let budget_strings = match split_output_requirements(read, splits) {
+        SplitOutputRequirements::Unbudgeted => return serial,
+        SplitOutputRequirements::Strings => true,
+        SplitOutputRequirements::FixedWidth => false,
+    };
+    SplitPolicy {
+        workers: splits.len().min(cap),
+        budget_strings,
+    }
+}
+
 impl PyTableRead {
     fn read_stream(
         &self,
         py: Python<'_>,
         splits: &Bound<'_, PyAny>,
-        parallelism: usize,
+        parallelism: Option<usize>,
         ordered: bool,
     ) -> PyResult<ArrowRecordBatchStream> {
         let splits = extract_splits(splits)?;
@@ -1046,9 +1088,23 @@ impl PyTableRead {
             // Validate config (e.g. projection) before the empty-splits fast
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
-            let read = builder
-                .new_read()
-                .map_err(to_py_err)?
+            let read = builder.new_read().map_err(to_py_err)?;
+            let (read, parallelism) = if let Some(workers) = parallelism {
+                (read, workers)
+            } else {
+                let policy = default_split_policy(
+                    &read,
+                    &splits,
+                    self.filter.is_some() && self.limit.is_none(),
+                );
+                let read = if policy.budget_strings {
+                    read.with_split_output_budget()
+                } else {
+                    read
+                };
+                (read, policy.workers)
+            };
+            let read = read
                 .with_parallelism(parallelism)
                 .map_err(to_py_err)?
                 .with_ordered(ordered);
@@ -1066,15 +1122,18 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
-    /// Lazily read the given splits as PyArrow RecordBatches.
-    /// Core owns split scheduling, the global row limit and cancellation.
-    /// ordered=True retains the supplied split order; the default emits ready groups first.
-    #[pyo3(signature = (splits, *, parallelism = 1, ordered = false))]
+    /// Stream PyArrow RecordBatches with a shared row limit.
+    ///
+    /// By default, only filtered Data Evolution BLOB batch reads without a
+    /// limit can run in parallel. Set parallelism to a positive worker count to override.
+    /// Ready groups return first. Set ordered=True to preserve split order
+    /// and disable background Parquet prefetch. close() cancels pending reads.
+    #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
     fn read_arrow(
         &self,
         py: Python<'_>,
         splits: &Bound<'_, PyAny>,
-        parallelism: usize,
+        parallelism: Option<usize>,
         ordered: bool,
     ) -> PyResult<PyRecordBatchReader> {
         Ok(PyRecordBatchReader::from_stream(self.read_stream(
@@ -1085,13 +1144,13 @@ impl PyTableRead {
         )?))
     }
 
-    /// Read the given splits into a list of PyArrow RecordBatches.
-    #[pyo3(signature = (splits, *, parallelism = 1, ordered = false))]
+    /// Collect read_arrow() batches into a list.
+    #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
     fn read(
         &self,
         py: Python<'_>,
         splits: &Bound<'_, PyAny>,
-        parallelism: usize,
+        parallelism: Option<usize>,
         ordered: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
         let stream = self.read_stream(py, splits, parallelism, ordered)?;
@@ -1474,10 +1533,418 @@ mod tests {
 
     use paimon::catalog::Identifier;
     use paimon::io::FileIOBuilder;
-    use paimon::spec::{IntType, Schema, TableSchema};
+    use paimon::spec::{
+        ArrayType, BinaryRow, BinaryTableStats, BlobType, DataFileMeta, IntType, MapType, Schema,
+        TableSchema, VarCharType,
+    };
+    use paimon::table::DataSplitBuilder;
     use pyo3::types::PyList;
 
     use super::*;
+
+    fn policy_table(schema: TableSchema) -> Table {
+        Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("db", "test"),
+            "memory:/test".into(),
+            schema,
+            None,
+        )
+    }
+
+    fn all_columns_parallelism(table: &Table, splits: &[DataSplit], filtered: bool) -> usize {
+        let read = table.new_read_builder().new_read().unwrap();
+        default_split_policy(&read, splits, filtered).workers
+    }
+
+    #[test]
+    fn ordinary_binary_reads_stay_serial_even_in_descriptor_mode() {
+        use paimon::spec::BinaryType;
+
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("data", DataType::Binary(BinaryType::new(8192).unwrap()))
+            .build()
+            .unwrap();
+        let table = policy_table(TableSchema::new(0, &schema));
+        let splits = vec![policy_split(vec![policy_file("data.parquet", 1024, None)]); 32];
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 1);
+        let descriptors =
+            table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+        assert_eq!(all_columns_parallelism(&descriptors, &splits, true), 1);
+    }
+
+    #[test]
+    fn automatic_parallelism_uses_the_resolved_projection() {
+        use paimon::spec::VarBinaryType;
+
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column(
+                "data",
+                DataType::VarBinary(VarBinaryType::new(VarBinaryType::MAX_LENGTH).unwrap()),
+            )
+            .column("caption", DataType::VarChar(VarCharType::string_type()))
+            .column(
+                "tags",
+                DataType::Array(paimon::spec::ArrayType::new(DataType::VarChar(
+                    VarCharType::string_type(),
+                ))),
+            )
+            .column("image", DataType::Blob(BlobType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .option("blob-as-descriptor", "true")
+            .build()
+            .unwrap();
+        let table = policy_table(TableSchema::new(0, &schema));
+        let splits = vec![policy_split(vec![policy_file("data.parquet", 1024, None)]); 100];
+        let workers = |projection: &[&str]| {
+            let mut builder = table.new_read_builder();
+            builder.with_projection(projection).unwrap();
+            let read = builder.new_read().unwrap();
+            let policy = default_split_policy(&read, &splits, true);
+            assert_eq!(
+                policy.budget_strings,
+                projection.contains(&"caption") || projection.contains(&"tags")
+            );
+            policy.workers
+        };
+        assert_eq!(workers(&["id"]), 1);
+        assert_eq!(workers(&["data"]), 1);
+        assert_eq!(workers(&["data", "image"]), 1);
+        assert_eq!(workers(&["id", "image"]), 64);
+        assert_eq!(workers(&["caption", "image"]), 64);
+        assert_eq!(workers(&["tags", "image"]), 64);
+        assert_eq!(all_columns_parallelism(&table, &[], true), 1);
+    }
+
+    #[test]
+    fn automatic_workers_account_for_filters_collections_and_full_record_decoding() {
+        use paimon::spec::PredicateBuilder;
+
+        for descriptors in [true, false] {
+            let schema = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("caption", DataType::VarChar(VarCharType::string_type()))
+                .column(
+                    "samples",
+                    DataType::Array(ArrayType::new(DataType::Int(IntType::new()))),
+                )
+                .column("image", DataType::Blob(BlobType::new()))
+                .column("region", DataType::VarChar(VarCharType::string_type()))
+                .partition_keys(["region"])
+                .option("data-evolution.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .option("blob-as-descriptor", descriptors.to_string())
+                .build()
+                .unwrap();
+            let table = policy_table(TableSchema::new(0, &schema));
+            let policy = |projection: &[&str], filter: &str, file: DataFileMeta| {
+                let mut builder = table.new_read_builder();
+                builder.with_projection(projection).unwrap();
+                builder.with_filter(
+                    PredicateBuilder::new(table.schema().fields())
+                        .is_not_null(filter)
+                        .unwrap(),
+                );
+                let read = builder.new_read().unwrap();
+                let blob = policy_file("image.blob", 1024, Some(&["image"]));
+                let split = policy_split(vec![file, blob]);
+                default_split_policy(&read, &[split.clone(), split], true)
+            };
+            let narrow = &["id", "image"];
+            let parquet = policy_file("data.parquet", 1024, Some(&["id", "caption", "samples"]));
+            assert_eq!(
+                policy(narrow, "id", parquet.clone()),
+                SplitPolicy {
+                    workers: 2,
+                    budget_strings: false
+                }
+            );
+            assert_eq!(
+                policy(narrow, "caption", parquet.clone()),
+                SplitPolicy {
+                    workers: 2,
+                    budget_strings: true
+                }
+            );
+            assert_eq!(
+                policy(&["id", "image", "samples"], "id", parquet.clone()).workers,
+                1
+            );
+            assert_eq!(
+                policy(&["region", "image"], "id", parquet.clone()),
+                SplitPolicy {
+                    workers: 2,
+                    budget_strings: true
+                }
+            );
+            // Full-record readers decode caption even when only id and image are requested.
+            for name in [
+                "data.row",
+                "data.avro",
+                "data.csv",
+                "data.csv.gz",
+                "data.csv.zst",
+                "data.text.gz",
+            ] {
+                let file = policy_file(name, 1024, Some(&["id", "caption", "samples"]));
+                assert_eq!(policy(narrow, "id", file).workers, 1, "{name}");
+
+                let mut external = parquet.clone();
+                external.external_path = Some(format!("memory:/{}", name.to_ascii_uppercase()));
+                assert_eq!(policy(narrow, "id", external).workers, 1, "{name}");
+
+                let mut sidecar = parquet.clone();
+                sidecar.extra_files.push(name.into());
+                assert_eq!(policy(narrow, "id", sidecar).workers, 1, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_blob_and_unbudgeted_wide_columns_stay_serial() {
+        use paimon::spec::{
+            EdgeAlgorithm, FloatType, GeographyType, GeometryType, VariantType, VectorType,
+        };
+
+        let splits = vec![policy_split(vec![policy_file("image.blob", 1024, Some(&["image"]))]); 3];
+        for ty in [
+            DataType::Geometry(GeometryType::new("EPSG:4326").unwrap()),
+            DataType::Geography(GeographyType::new("OGC:CRS84", EdgeAlgorithm::Karney).unwrap()),
+            DataType::Variant(VariantType::new()),
+            DataType::Vector(VectorType::new(1536, DataType::Float(FloatType::new())).unwrap()),
+            DataType::Array(ArrayType::new(DataType::Variant(VariantType::new()))),
+        ] {
+            let schema = Schema::builder()
+                .column("image", DataType::Blob(BlobType::new()))
+                .column("extra", ty)
+                .option("data-evolution.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .build()
+                .unwrap();
+            let table = policy_table(TableSchema::new(0, &schema));
+            assert_eq!(all_columns_parallelism(&table, &splits, true), 1);
+            let descriptors =
+                table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+            assert_eq!(all_columns_parallelism(&descriptors, &splits, true), 1);
+        }
+    }
+
+    fn policy_file(name: &str, size: i64, write_cols: Option<&[&str]>) -> DataFileMeta {
+        DataFileMeta {
+            file_name: name.into(),
+            file_size: size,
+            row_count: 1,
+            min_key: vec![],
+            max_key: vec![],
+            key_stats: BinaryTableStats::empty(),
+            value_stats: BinaryTableStats::empty(),
+            min_sequence_number: 0,
+            max_sequence_number: 0,
+            schema_id: 0,
+            level: 0,
+            extra_files: vec![],
+            creation_time: None,
+            delete_row_count: None,
+            embedded_index: None,
+            file_source: None,
+            value_stats_cols: None,
+            external_path: None,
+            first_row_id: Some(0),
+            write_cols: write_cols
+                .map(|columns| columns.iter().map(|name| name.to_string()).collect()),
+            column_max_sequence_numbers: None,
+        }
+    }
+
+    fn policy_split(files: Vec<DataFileMeta>) -> DataSplit {
+        policy_split_builder(files).build().unwrap()
+    }
+
+    fn policy_split_builder(files: Vec<DataFileMeta>) -> DataSplitBuilder {
+        DataSplitBuilder::new()
+            .with_snapshot(1)
+            .with_bucket(0)
+            .with_bucket_path("memory:/split".into())
+            .with_partition(BinaryRow::new(0))
+            .with_data_files(files)
+    }
+
+    fn policy_blob_schema() -> TableSchema {
+        TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("image", DataType::Blob(BlobType::new()))
+                .option("data-evolution.enabled", "true")
+                .option("data-evolution.write-cols-optimization.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn streaming_splits_keep_descriptor_and_unresolved_view_reads_serial() {
+        let table = policy_table(policy_blob_schema());
+        let descriptors =
+            table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+        let views = table.copy_with_options(
+            [
+                ("blob-view-field".into(), "image".into()),
+                ("blob-view.resolve.enabled".into(), "false".into()),
+            ]
+            .into(),
+        );
+        let files = vec![policy_file("data.parquet", 1024, Some(&["image"]))];
+        let batch = policy_split(files.clone());
+        let streaming = policy_split_builder(files)
+            .with_streaming(true)
+            .build()
+            .unwrap();
+        for table in [&descriptors, &views] {
+            assert_eq!(
+                all_columns_parallelism(table, &[batch.clone(), batch.clone()], true),
+                2
+            );
+            assert_eq!(
+                all_columns_parallelism(table, &[batch.clone(), streaming.clone()], true),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_blob_workers_require_budget_coverage_of_the_plan() {
+        let table = policy_table(policy_blob_schema());
+        let parquet = policy_file("data.parquet", 1024, None);
+        let blob = policy_file("image.blob", 1024, Some(&["image"]));
+        let split = policy_split(vec![parquet.clone(), blob.clone()]);
+        let mut splits = vec![split; 100];
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 32);
+        assert_eq!(all_columns_parallelism(&table, &splits[..20], true), 20);
+        assert_eq!(all_columns_parallelism(&table, &splits, false), 1);
+
+        let mut unknown = blob.clone();
+        unknown.file_size = 0;
+        splits[99] = policy_split(vec![parquet.clone(), unknown]);
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 1);
+
+        let mut old_parquet = parquet.clone();
+        old_parquet.schema_id = 1;
+        splits[99] = policy_split(vec![old_parquet, blob.clone()]);
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 1);
+
+        let inline = policy_file("inline.parquet", 1024, Some(&["image"]));
+        splits[99] = policy_split(vec![inline, blob]);
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 1);
+
+        let descriptors =
+            table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+        assert_eq!(all_columns_parallelism(&descriptors, &splits, true), 64);
+    }
+
+    #[tokio::test]
+    async fn filesystem_blob_view_parallelism_depends_on_resolution_and_output() {
+        use paimon::catalog::{Catalog, FileSystemCatalog};
+        use paimon::{CatalogOptions, Options};
+
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, "memory:/view-parallelism");
+        let catalog = FileSystemCatalog::new(options).unwrap();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let id = Identifier::new("db", "views");
+        let schema = policy_blob_schema()
+            .copy_with_options([("blob-view-field".into(), "image".into())].into());
+        catalog
+            .create_table(&id, schema.to_schema(), false)
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        let mut splits =
+            vec![policy_split(vec![policy_file("data.parquet", 1024, Some(&["image"]))]); 100];
+
+        // Only the catalog-backed table can fetch upstream payloads.
+        assert_eq!(
+            all_columns_parallelism(&policy_table(schema), &splits, true),
+            64
+        );
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 1);
+        let descriptors =
+            table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+        assert_eq!(all_columns_parallelism(&descriptors, &splits, true), 32);
+        let disabled =
+            table.copy_with_options([("blob-view.resolve.enabled".into(), "false".into())].into());
+        assert_eq!(all_columns_parallelism(&disabled, &splits, true), 64);
+
+        let format_schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .column("image", DataType::Blob(BlobType::new()))
+            .option("type", "format-table")
+            .option("blob-view-field", "image")
+            .option("blob-view.resolve.enabled", "false")
+            .build()
+            .unwrap();
+        let format = policy_table(TableSchema::new(0, &format_schema));
+        assert_eq!(all_columns_parallelism(&format, &splits, true), 1);
+
+        let mut historical = policy_file("inline.parquet", 1024, Some(&["image"]));
+        historical.schema_id = table.schema().id() - 1;
+        splits[99] = policy_split(vec![historical]);
+        assert_eq!(all_columns_parallelism(&disabled, &splits, true), 1);
+
+        let stored_blob = policy_file("old.blob", 1024, Some(&["image"]));
+        splits[99] = policy_split(vec![stored_blob]);
+        assert_eq!(all_columns_parallelism(&disabled, &splits, true), 1);
+    }
+
+    #[test]
+    fn packed_video_descriptors_and_old_managed_blobs_use_different_caps() {
+        let schema = policy_blob_schema()
+            .copy_with_options([("video-frame-field".into(), "image".into())].into());
+        let table = policy_table(schema);
+        let normal = policy_file("data.parquet", 1024, None);
+        let video = policy_file("frames.video", 1024, Some(&["image"]));
+        let mut splits = vec![policy_split(vec![normal.clone(), video]); 100];
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 64);
+        let historical_blob = policy_file("image.blob", 1024, Some(&["image"]));
+        splits[99] = policy_split(vec![normal, historical_blob]);
+        assert_eq!(all_columns_parallelism(&table, &splits, true), 32);
+    }
+
+    #[test]
+    fn nested_blob_collections_stay_serial() {
+        let blob = DataType::Blob(BlobType::new());
+        for ty in [
+            DataType::Array(ArrayType::new(blob.clone())),
+            DataType::Map(MapType::new(
+                DataType::VarChar(VarCharType::string_type()),
+                blob,
+            )),
+        ] {
+            let schema = Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .column("images", ty)
+                .option("data-evolution.enabled", "true")
+                .option("row-tracking.enabled", "true")
+                .option("blob-as-descriptor", "true")
+                .build()
+                .unwrap();
+            let table = policy_table(TableSchema::new(0, &schema));
+            let split = policy_split(vec![policy_file("images.blob", 1024, Some(&["images"]))]);
+            assert_eq!(
+                all_columns_parallelism(&table, &[split.clone(), split], true),
+                1
+            );
+        }
+    }
 
     #[test]
     fn row_id_plan_binding_routes_arrow_and_keeps_read_selection_separate() {

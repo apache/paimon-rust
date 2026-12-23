@@ -378,6 +378,23 @@ pub(crate) async fn read_file_row_count(
     }
 }
 
+/// Readers that decode unprojected columns.
+#[cfg(feature = "internal-api")]
+pub(crate) fn decodes_full_record(path: &str) -> bool {
+    use text::TextKind;
+
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("row") || ext.eq_ignore_ascii_case("avro") {
+        return true;
+    }
+    matches!(
+        TextKind::from_path(path),
+        Some((TextKind::Csv | TextKind::Text, _))
+    )
+}
+
 /// Create a format reader based on the file extension.
 #[cfg(test)]
 pub(crate) fn create_format_reader(

@@ -1272,6 +1272,66 @@ def test_read_arrow_close_is_idempotent_and_stops_iteration():
 
 
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
+@pytest.mark.parametrize("descriptors", [False, True])
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("with_caption", [False, True])
+def test_filtered_blob_read_automatic_parallelism(tmp_path, method, descriptors, ordered, with_caption):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB, caption STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'data-evolution.write-cols-optimization.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    for i in range(1, 4):
+        ctx.sql(f"INSERT INTO paimon.db.t (id, payload, caption) VALUES ({i}, X'0{i}', 'text-{i}')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    table = table.copy({"blob-as-descriptor": str(descriptors).lower()})
+    builder = table.new_read_builder().with_filter(
+        {"method": "greaterThan", "field": "id", "literals": [0]}
+    )
+    if not with_caption:
+        builder.with_projection(["id", "payload"])
+    splits = list(reversed(builder.new_scan().plan().splits()))
+    assert len(splits) == 3
+    assert all(any(f.path.endswith(".blob") and f.file_size > 0 for f in split.files())
+               for split in splits)
+    read = builder.new_read()
+    expected = [row for batch in read.read(splits, parallelism=1, ordered=True) for row in batch.to_pylist()]
+    actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=ordered)
+              for row in batch.to_pylist()]
+    if ordered:
+        assert actual == expected
+    else:
+        assert sorted(actual, key=lambda row: row["id"]) == sorted(expected, key=lambda row: row["id"])
+    assert sorted(row["id"] for row in actual) == [1, 2, 3]
+    for row in actual:
+        if with_caption:
+            assert row["caption"] == f"text-{row['id']}"
+        if descriptors:
+            assert len(row["payload"]) > 1
+        else:
+            assert row["payload"] == bytes([row["id"]])
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
+def test_filtered_read_accepts_automatic_parallelism(method):
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_partitioned_table(warehouse)
+        builder = table.new_read_builder().with_projection(["id", "dt"]).with_filter(
+            {"method": "greaterThan", "field": "id", "literals": [0]}
+        )
+        splits = list(reversed(builder.new_scan().plan().splits()))
+        assert len(splits) >= 3
+        read = builder.new_read()
+        expected = [row for batch in read.read(splits, parallelism=1, ordered=True)
+                    for row in batch.to_pylist()]
+        actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=True)
+                  for row in batch.to_pylist()]
+        assert actual == expected
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
 @pytest.mark.parametrize("ordered", [False, True])
 def test_parallel_read_preserves_rows_and_requested_split_order(method, ordered):
     with tempfile.TemporaryDirectory() as warehouse:
@@ -2000,7 +2060,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         ):
             plan = builder.new_scan().with_row_position_slice(start, end).plan()
             restored = [Split.deserialize(split.serialize()) for split in plan.splits()]
-            batches = builder.new_read().read(restored)
+            batches = builder.new_read().read(restored, ordered=True)
             actual = pa.Table.from_batches(batches).column("id").to_pylist() if batches else []
             assert actual == expected
             assert plan.snapshot_id() == 3
@@ -2008,7 +2068,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         shards = []
         for index, expected in enumerate(([0, 1, 2], [3, 4], [5, 6], [7, 8])):
             plan = builder.new_scan().with_row_position_shard(index, 4).plan()
-            actual = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+            actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
             values = actual.column("id").to_pylist()
             assert values == expected
             shards.extend(values)
@@ -2030,9 +2090,14 @@ def test_append_row_positions_follow_stats_pruned_file_order_before_limit(row_tr
         plan = builder.new_scan().with_row_position_slice(1, 5).plan()
         # Stats remove the first file before positions are assigned. LIMIT
         # must not truncate the candidate files before applying the slice.
-        full_selection = table.new_read_builder().with_projection(["id"]).new_read().read(plan.splits())
+        full_selection = (
+            table.new_read_builder()
+            .with_projection(["id"])
+            .new_read()
+            .read(plan.splits(), ordered=True)
+        )
         assert pa.Table.from_batches(full_selection).column("id").to_pylist() == [4, 5, 6, 7]
-        actual = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+        actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
         # The configured reader enforces the final LIMIT after selection.
         assert actual.column("id").to_pylist() == expected
 
@@ -2051,7 +2116,7 @@ def test_append_incremental_row_positions_use_combined_delta_order():
                 .plan()
             )
             restored = [pickle.loads(pickle.dumps(split)) for split in plan.splits()]
-            actual = pa.Table.from_batches(builder.new_read().read(restored))
+            actual = pa.Table.from_batches(builder.new_read().read(restored, ordered=True))
             assert actual.column("id").to_pylist() == expected
 
 

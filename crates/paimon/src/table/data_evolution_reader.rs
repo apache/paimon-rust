@@ -549,8 +549,37 @@ impl DataEvolutionReader {
         self
     }
 
+    // Partition strings are expanded once per output row, outside the Parquet projection.
+    fn partition_output_bytes(&self, split: &DataSplit) -> crate::Result<u64> {
+        let rows = self.effective_batch_size().unwrap_or(1024) as u64;
+        let mut bytes = 0u64;
+        for field in &self.wide_file_read_type {
+            let Some(index) = self
+                .partition_fields
+                .iter()
+                .position(|p| p.id() == field.id())
+            else {
+                continue;
+            };
+            if !matches!(field.data_type(), DataType::Char(_) | DataType::VarChar(_)) {
+                continue;
+            }
+            let partition = split.partition();
+            let len = if partition.is_null_at(index) {
+                0
+            } else {
+                partition.get_string(index)?.len() as u64
+            };
+            // UTF-8 data and one i32 offset per row plus the final offset.
+            bytes = bytes
+                .saturating_add(rows.saturating_mul(len + 4))
+                .saturating_add(4);
+        }
+        Ok(bytes)
+    }
+
     /// Read data files in data evolution mode.
-    pub fn read(self, data_splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
+    pub fn read(mut self, data_splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
         if self.limit == Some(0) {
             return Ok(futures::stream::empty().boxed());
         }
@@ -567,6 +596,18 @@ impl DataEvolutionReader {
                 }
             }
             .boxed());
+        }
+
+        if let Some(budget) = self
+            .parquet_read_budget
+            .as_ref()
+            .filter(|b| b.has_split_output_budget())
+        {
+            let mut bytes = 0;
+            for split in &splits {
+                bytes = bytes.max(self.partition_output_bytes(split)?);
+            }
+            self.parquet_read_budget = Some(Arc::new(budget.with_partition_bytes(bytes)));
         }
 
         Ok(try_stream! {
@@ -1323,6 +1364,15 @@ impl DataEvolutionReader {
                 .enumerate()
                 .filter_map(|(idx, source)| (!source.read_fields().is_empty()).then_some(idx))
                 .collect();
+
+            // A partition-only or BLOB-only projection can skip the Parquet reader.
+            if let Some(budget) = &parquet_read_budget {
+                if budget.has_split_output_budget() && active_source_indices.iter().all(|&i|
+                    matches!(source_plan.sources[i], FieldSource::BlobBunch { .. } | FieldSource::UpdateSequence { .. })
+                ) {
+                    budget.reserve_split_output(|| 0).await?;
+                }
+            }
 
             // Edge case: no file provides any projected column.
             if active_source_indices.is_empty() {
@@ -5446,6 +5496,9 @@ mod tests {
             .column("id", DataType::Int(IntType::new()))
             .column("caption", DataType::VarChar(VarCharType::string_type()))
             .column("payload", DataType::Blob(BlobType::new()))
+            .column("region", DataType::VarChar(VarCharType::string_type()))
+            .partition_keys(["region"])
+            .option("read.batch-size", "2")
             .option("data-evolution.enabled", "true")
             .option("row-tracking.enabled", "true")
             .build()
@@ -5463,7 +5516,11 @@ mod tests {
             DataSplitBuilder::new()
                 .with_snapshot(1)
                 .with_streaming(streaming)
-                .with_partition(BinaryRow::new(0))
+                .with_partition({
+                    let mut row = crate::spec::BinaryRowBuilder::new(1);
+                    row.write_string(0, &"x".repeat(600));
+                    row.build()
+                })
                 .with_bucket(0)
                 .with_bucket_path(local_file_path(dir.path()))
                 .with_total_buckets(1)
@@ -5538,9 +5595,9 @@ mod tests {
             let mut stream = read.to_arrow(&splits).unwrap();
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 2);
-                // Pause consumption. Both workers must retain their 1 KiB reservations.
+                // Pause consumption. Each partition expands to 1200 bytes plus offsets.
                 let pool = budget.observed_split_pool().unwrap();
-                while pool.available_permits() != capacity - 2 {
+                while pool.available_permits() != capacity - 4 {
                     tokio::task::yield_now().await;
                 }
                 drop(stream);
