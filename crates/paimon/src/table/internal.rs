@@ -58,16 +58,20 @@ pub fn blob_read_layout(
     let table = read.table();
     let schema = table.schema();
     let options = schema.core_options();
-    // ROW files and sidecars decode even unprojected columns.
-    let is_row = |path: &str| {
-        path.rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("row"))
+    // ROW and Avro readers decode even unprojected columns.
+    let decodes_full_record = |path: &str| {
+        path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("row") || ext.eq_ignore_ascii_case("avro")
+        })
     };
     if options.is_format_table()
         || splits.iter().any(|split| {
             split.data_files().iter().any(|file| {
-                is_row(&split.data_file_path(file))
-                    || file.extra_files.iter().any(|name| is_row(name))
+                decodes_full_record(&split.data_file_path(file))
+                    || file
+                        .extra_files
+                        .iter()
+                        .any(|name| decodes_full_record(name))
             })
         })
     {

@@ -1620,7 +1620,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_workers_account_for_filter_fields_collections_and_row_inputs() {
+    fn automatic_workers_account_for_filters_collections_and_full_record_decoding() {
         use paimon::spec::PredicateBuilder;
 
         for descriptors in [true, false] {
@@ -1674,22 +1674,25 @@ mod tests {
                 1
             );
             assert_eq!(
-                policy(narrow, "id", policy_file("data.row", 1024, None)).workers,
-                1
-            );
-            assert_eq!(
                 policy(&["region", "image"], "id", parquet.clone()),
                 SplitPolicy {
                     workers: 2,
                     budget_strings: true
                 }
             );
-            let mut external = parquet.clone();
-            external.external_path = Some("memory:/external.ROW".into());
-            assert_eq!(policy(narrow, "id", external).workers, 1);
-            let mut sidecar = parquet;
-            sidecar.extra_files.push("data.row".into());
-            assert_eq!(policy(narrow, "id", sidecar).workers, 1);
+            // Full-record readers decode caption even when only id and image are requested.
+            for name in ["data.row", "data.avro"] {
+                let file = policy_file(name, 1024, Some(&["id", "caption", "samples"]));
+                assert_eq!(policy(narrow, "id", file).workers, 1, "{name}");
+
+                let mut external = parquet.clone();
+                external.external_path = Some(format!("memory:/{}", name.to_ascii_uppercase()));
+                assert_eq!(policy(narrow, "id", external).workers, 1, "{name}");
+
+                let mut sidecar = parquet.clone();
+                sidecar.extra_files.push(name.into());
+                assert_eq!(policy(narrow, "id", sidecar).workers, 1, "{name}");
+            }
         }
     }
 
