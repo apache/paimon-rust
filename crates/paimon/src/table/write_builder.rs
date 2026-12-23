@@ -318,6 +318,17 @@ pub(super) fn ensure_table_write_allowed(table: &Table) -> crate::Result<()> {
     ensure_paimon_table(table)
 }
 
+pub(super) fn ensure_snapshot_ordering_write_supported(
+    options: &crate::spec::CoreOptions<'_>,
+) -> crate::Result<()> {
+    if options.snapshot_sequence_ordering()? {
+        return Err(crate::Error::Unsupported {
+            message: "Writing to tables with 'sequence.snapshot-ordering' = true is not supported yet; only reads and compaction are supported".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_paimon_table(table: &Table) -> crate::Result<()> {
     let options = crate::spec::CoreOptions::new(table.schema().options());
     let declared = options.table_type()?;
