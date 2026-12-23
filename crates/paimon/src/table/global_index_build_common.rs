@@ -41,6 +41,7 @@ pub(crate) mod vector;
 
 /// Authorization for one local build. A grant stays on the worker that
 /// requested it and is never part of a captured view or a serialized shard.
+#[derive(Clone, Default)]
 pub(super) struct IndexBuildRead(Option<Arc<super::query_auth::QueryAuthGrant>>);
 
 impl IndexBuildRead {
@@ -68,7 +69,14 @@ impl IndexBuildRead {
     ) -> Result<super::ArrowRecordBatchStream> {
         let mut builder = table.new_read_builder();
         builder.with_projection(projection)?;
-        let read = builder.new_read()?;
+        self.to_arrow(builder.new_read()?, splits)
+    }
+
+    pub(super) fn to_arrow(
+        &self,
+        read: super::TableRead<'_>,
+        splits: Vec<super::DataSplit>,
+    ) -> Result<super::ArrowRecordBatchStream> {
         let Some(grant) = &self.0 else {
             return read.to_arrow(&splits);
         };

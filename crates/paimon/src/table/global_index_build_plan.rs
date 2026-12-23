@@ -21,7 +21,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::global_index_build_common::vector::VectorIndexShard;
+use super::global_index_build_common::vector::{plan_vector_index_shards, VectorIndexShard};
+use super::global_index_build_common::IndexBuildRead;
 use super::vindex_index_build_builder::timing::VectorIndexBuildTiming;
 use super::vindex_index_build_builder::VindexIndexBuildBuilder;
 use super::{CommitMessage, RowRange, Table};
@@ -136,10 +137,15 @@ impl GlobalIndexBuildShard {
     pub(in crate::table) async fn build(
         &self,
         table: &Table,
+        local_read: Option<&IndexBuildRead>,
     ) -> Result<Option<(CommitMessage, Option<VectorIndexBuildTiming>)>> {
-        // A serialized task grants no authorization. Check the worker's table
-        // before replacing its schema with the captured read view.
-        table.schema().core_options().ensure_read_authorized()?;
+        // Captured options must never turn off the worker's access policy.
+        let authorized = table.schema().core_options().query_auth_enabled();
+        if authorized != self.context.schema.core_options().query_auth_enabled() {
+            return Err(super::query_auth::unsupported(
+                "query-auth settings changed since index planning",
+            ));
+        }
         table.ensure_not_branch_reference_for_write()?;
         if table.location() != self.context.location
             || table.identifier().full_name() != self.context.identifier
@@ -170,10 +176,66 @@ impl GlobalIndexBuildShard {
         let table = table
             .copy_with_resolved_schema(self.context.schema.clone(), &self.context.branch)?
             .copy_with_pinned_snapshot(Some(snapshot));
+        let read = match local_read {
+            Some(read) => read.clone(),
+            None => {
+                // A transported task contains metadata, never the planner's grant.
+                let read = IndexBuildRead::authorize(&table).await?;
+                if authorized {
+                    self.validate_source(&table, snapshot).await?;
+                }
+                read
+            }
+        };
         let mut builder = VindexIndexBuildBuilder::new(&table, &self.context.index_type);
+        builder.read = read;
         builder
             .with_index_column(&self.context.column)
             .with_options(self.context.options.clone());
         builder.build_planned_shard(&self.shard).await
+    }
+
+    // Check the captured range against its verified snapshot before opening
+    // any data file. Do not select a new snapshot or consult current indexes.
+    async fn validate_source(&self, table: &Table, snapshot: &Snapshot) -> Result<()> {
+        let shard = &self.shard;
+        let mut files = table
+            .new_read_builder()
+            .new_scan()
+            .with_scan_all_files()
+            .plan_manifest_entries(snapshot)
+            .await?;
+        files.retain(|entry| {
+            entry.partition() == shard.partition_bytes
+                && entry.bucket() == shard.source_bucket
+                && entry.total_buckets() == shard.total_buckets
+                && entry.file().row_id_range().is_some_and(|(start, end)| {
+                    start <= shard.row_range_end && end >= shard.row_range_start
+                })
+        });
+        let mut outside = Vec::new();
+        if shard.row_range_start > 0 {
+            outside.push(RowRange::new(0, shard.row_range_start - 1));
+        }
+        if shard.row_range_end < i64::MAX {
+            outside.push(RowRange::new(shard.row_range_end + 1, i64::MAX));
+        }
+        let expected = plan_vector_index_shards(
+            table.location(),
+            table.schema().partition_keys(),
+            table.schema().fields(),
+            &table.schema().core_options(),
+            snapshot.id(),
+            files,
+            i64::MAX,
+            &outside,
+            "vindex",
+        )?;
+        if expected.as_slice() != std::slice::from_ref(shard) {
+            return Err(super::query_auth::unsupported(
+                "index shard does not match its snapshot",
+            ));
+        }
+        Ok(())
     }
 }

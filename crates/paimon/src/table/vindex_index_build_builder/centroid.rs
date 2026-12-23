@@ -200,14 +200,13 @@ impl VindexIndexBuildBuilder<'_> {
         column: &str,
         build: CentroidBuild,
     ) -> Result<CommitMessage> {
-        let mut read_builder = self.table.new_read_builder();
         let mut projection = vec![column, ROW_ID_FIELD_NAME];
         if let Some(scalars) = &build.layout.scalars {
             projection.extend(scalars.fields().map(|field| field.name()));
         }
-        read_builder.with_projection(&projection)?;
-        let read = read_builder.new_read()?;
-        let mut batches = read.to_arrow(&[data_split_for_shard(shard)?])?;
+        let mut batches =
+            self.read
+                .read(self.table, &projection, vec![data_split_for_shard(shard)?])?;
         let mut spill = VectorSpill::new(
             RowRange::new(shard.row_range_start, shard.row_range_end),
             build.options.dimension(),

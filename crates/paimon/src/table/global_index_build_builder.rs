@@ -155,7 +155,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// The plan owns its snapshot, schema and build options. Workers execute a
     /// shard rather than replanning the table or publishing its commit messages.
     pub async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+        let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
         let index_type = normalize_global_index_type(self.index_type.trim()).ok_or_else(|| {
             Error::Unsupported {
@@ -177,6 +177,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             .with_index_column(fields[0].name())
             .with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
+        builder.read = read;
         builder.plan().await
     }
 
@@ -184,7 +185,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// Builder settings do not replace the plan's schema or index options.
     pub async fn build_shard(&self, shard: &GlobalIndexBuildShard) -> Result<Vec<CommitMessage>> {
         Ok(shard
-            .build(self.table)
+            .build(self.table, None)
             .await?
             .into_iter()
             .map(|(message, _)| message)
@@ -225,10 +226,10 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         Ok(count)
     }
 
-    fn centroid_builder(
+    async fn centroid_builder(
         &self,
     ) -> Result<(VindexIndexBuildBuilder<'a>, &'a crate::spec::DataField)> {
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+        let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
         super::write_builder::ensure_table_write_authorized(self.table)?;
         let index_type = normalize_global_index_type(self.index_type.trim())
@@ -244,6 +245,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder.with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
+        builder.read = read;
         Ok((builder, fields[0]))
     }
 
@@ -252,7 +254,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// Adjacent rows extend the preceding range and reuse its files. Gaps start
     /// a new index range. The return value counts newly written index files.
     pub async fn append_shards(&self) -> Result<usize> {
-        let (builder, field) = self.centroid_builder()?;
+        let (builder, field) = self.centroid_builder().await?;
         let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
         let (messages, count) = builder.prepare_centroid_append(field, snapshot).await?;
         self.commit_centroid_change("add-shards", messages).await?;
@@ -262,7 +264,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// Add the Bitmap or Full Text columns in `extra_fields` to existing
     /// centroid scalar indexes. Returns the number of new scalar files.
     pub async fn add_fields(&self) -> Result<usize> {
-        let (builder, field) = self.centroid_builder()?;
+        let (builder, field) = self.centroid_builder().await?;
         let (messages, count) = builder.prepare_centroid_fields(field, true).await?;
         self.commit_centroid_change("add-fields", messages).await?;
         Ok(count)
@@ -271,7 +273,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// Remove the columns in `extra_fields`, retaining at least one scalar
     /// column per affected range. Returns the number of retired scalar files.
     pub async fn drop_fields(&self) -> Result<usize> {
-        let (builder, field) = self.centroid_builder()?;
+        let (builder, field) = self.centroid_builder().await?;
         let (messages, count) = builder.prepare_centroid_fields(field, false).await?;
         self.commit_centroid_change("drop-fields", messages).await?;
         Ok(count)
@@ -312,10 +314,9 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     }
 
     async fn prepare_with_view(&self, view: Option<GlobalIndexBuildView>) -> Result<PreparedBuild> {
-        // Maintenance views and distributed vector builds cannot reuse a
-        // local reader's grant.
+        // Maintenance views do not originate from a user-authorized scan.
         let kind = normalize_global_index_type(self.index_type.trim());
-        if view.is_some() || kind.is_none_or(crate::vindex::is_vindex_index_type) {
+        if view.is_some() {
             self.table
                 .schema()
                 .core_options()
@@ -377,6 +378,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             .with_index_column(columns[0])
             .with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
+        builder.read = read;
         let (snapshot_id, messages, vector_timings) = builder.prepare().await?;
         Ok(PreparedBuild {
             snapshot_id,
