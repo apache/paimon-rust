@@ -18,7 +18,7 @@
 //! Adapt a captured DE shard to the shared native index writer.
 use super::extraction::build_read_splits_for_shard;
 use super::planning::SortedGlobalIndexShard;
-use super::{ShardWriteOptions, SortedGlobalIndexBuildBuilder};
+use super::{IndexBuildRead, ShardWriteOptions, SortedGlobalIndexBuildBuilder};
 use crate::spec::{
     DataEvolutionIndexSourceMeta, DataField, GlobalIndexMeta, IndexFileMeta, ROW_ID_FIELD_NAME,
 };
@@ -30,16 +30,15 @@ use crate::Result;
 impl SortedGlobalIndexBuildBuilder<'_> {
     pub(super) async fn build_index_files(
         &self,
+        read: &IndexBuildRead,
         shard: &SortedGlobalIndexShard,
         fields: &[&DataField],
         options: &ShardWriteOptions,
     ) -> Result<Vec<IndexFileMeta>> {
         let splits = build_read_splits_for_shard(shard)?;
-        let mut read = self.table.new_read_builder();
         let mut projection = fields.iter().map(|f| f.name()).collect::<Vec<_>>();
         projection.push(ROW_ID_FIELD_NAME);
-        read.with_projection(&projection)?;
-        let stream = read.new_read()?.to_arrow(&splits)?;
+        let stream = read.read(self.table, &projection, splits)?;
         let range = RowRange::new(shard.row_range_start, shard.row_range_end);
         let meta = GlobalIndexMeta {
             row_range_start: range.from(),

@@ -31,7 +31,7 @@ use crate::table::global_index_build_common::vector::{
     find_index_field, plan_vector_index_shards, VectorIndexShard,
 };
 use crate::table::global_index_build_common::{
-    indexed_row_ranges, validate_existing_index_overlap,
+    indexed_row_ranges, validate_existing_index_overlap, IndexBuildRead,
 };
 use crate::table::global_index_types::FULL_TEXT_GLOBAL_INDEX_TYPE;
 #[cfg(test)]
@@ -76,10 +76,10 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
         self
     }
 
-    pub(super) async fn prepare(&self) -> Result<(Option<i64>, Vec<CommitMessage>)> {
-        // Building the index scans the table's rows.
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
-
+    pub(super) async fn prepare(
+        &self,
+        read: &IndexBuildRead,
+    ) -> Result<(Option<i64>, Vec<CommitMessage>)> {
         self.table.ensure_not_branch_reference_for_write()?;
 
         let index_column = self
@@ -163,6 +163,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
                 async move {
                     let file = self
                         .build_shard(
+                            read,
                             &shard,
                             index_column,
                             native_options,
@@ -187,6 +188,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
 
     async fn build_shard(
         &self,
+        read: &IndexBuildRead,
         shard: &VectorIndexShard,
         index_column: &str,
         native_options: &HashMap<String, String>,
@@ -207,10 +209,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
                 shard.row_range_end,
             )])
             .build()?;
-        let mut read_builder = self.table.new_read_builder();
-        read_builder.with_projection(&[index_column, ROW_ID_FIELD_NAME])?;
-        let read = read_builder.new_read()?;
-        let stream = read.to_arrow(&[split])?;
+        let stream = read.read(self.table, &[index_column, ROW_ID_FIELD_NAME], vec![split])?;
 
         let meta = GlobalIndexMeta {
             row_range_start: shard.row_range_start,
