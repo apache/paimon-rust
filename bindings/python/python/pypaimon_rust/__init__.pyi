@@ -38,8 +38,8 @@ class RowIdExistenceConflict(RuntimeError):
 
 def temporal_match(
     times: pyarrow.Array, targets: pyarrow.Array, starts: pyarrow.Array, ends: pyarrow.Array,
-    mode: str, exact: bool = True, tolerance: Optional[int] = None, preceding: int = 0,
-    following: int = 0, left_closed: bool = True, right_closed: bool = True,
+    mode: str, exact: bool = True, tolerance: Optional[float] = None,
+    preceding: Optional[float] = None, following: Optional[float] = None, left_closed: bool = True, right_closed: bool = True,
 ) -> pyarrow.RecordBatch: ...
 
 class DataField:

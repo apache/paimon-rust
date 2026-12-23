@@ -132,3 +132,24 @@ def test_invalid_arrow_keys():
     for invalid in (pa.array([None], type=pa.int64()), pa.array([0.0])):
         with pytest.raises(ValueError):
             temporal_match(invalid, good, good, good, "nearest")
+
+
+@pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
+def test_fractional_time_groups(dtype):
+    times = pa.array([99, 0.25, 1.25, 1.25, 2.5, 0.5, 1.5], type=dtype).slice(1)
+    targets = pa.array([1.25, 1.875, 1.0, 0.25], type=dtype)
+    starts = pa.array([0, 0, 4, 4])
+    ends = pa.array([4, 4, 6, 4])
+
+    def match(mode, **kwargs):
+        result = temporal_match(times, targets, starts, ends, mode, **kwargs)
+        return tuple(c.to_pylist() for c in result.columns)
+
+    assert match("nearest")[0] == [2, 2, 4, -1]
+    assert match("backward", exact=False)[0] == [0, 2, 4, -1]
+    assert match("forward", tolerance=0.5)[0] == [1, -1, 5, -1]
+    assert match("interpolate", tolerance=0.625) == ([2, 2, 4, -1], [2, 3, 5, -1])
+    assert match("window", preceding=0.625, following=0.625, left_closed=False) == (
+        [1, 3, 4, -1], [3, 4, 6, -1])
+    with pytest.raises(ValueError, match="non-negative"):
+        match("nearest", tolerance=-0.25)
