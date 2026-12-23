@@ -26,21 +26,26 @@ use arrow::pyarrow::FromPyArrow;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-fn contains_sparse_union(data_type: &DataType) -> bool {
+fn needs_offset_normalization(data_type: &DataType) -> bool {
     match data_type {
         DataType::Union(_, UnionMode::Sparse) => true,
         DataType::Union(fields, _) => fields
             .iter()
-            .any(|(_, f)| contains_sparse_union(f.data_type())),
-        DataType::Struct(fields) => fields.iter().any(|f| contains_sparse_union(f.data_type())),
+            .any(|(_, f)| needs_offset_normalization(f.data_type())),
+        // Arrow's StructArray materializer slices each child. For nested structs
+        // this can apply the parent offset twice, even without a sparse union.
+        DataType::Struct(fields) => fields.iter().any(|f| {
+            matches!(f.data_type(), DataType::Struct(_))
+                || needs_offset_normalization(f.data_type())
+        }),
         DataType::List(f)
         | DataType::LargeList(f)
         | DataType::FixedSizeList(f, _)
         | DataType::ListView(f)
         | DataType::LargeListView(f)
-        | DataType::Map(f, _) => contains_sparse_union(f.data_type()),
-        DataType::Dictionary(_, values) => contains_sparse_union(values),
-        DataType::RunEndEncoded(_, values) => contains_sparse_union(values.data_type()),
+        | DataType::Map(f, _) => needs_offset_normalization(f.data_type()),
+        DataType::Dictionary(_, values) => needs_offset_normalization(values),
+        DataType::RunEndEncoded(_, values) => needs_offset_normalization(values.data_type()),
         _ => false,
     }
 }
@@ -50,7 +55,7 @@ pub(crate) fn array_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef>
     // Foreign buffers may be unaligned; normalize only after making them
     // valid for Arrow Rust's typed access and ArrayData builder validation.
     data.align_buffers();
-    let data = normalize_sparse_unions(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let data = normalize_offsets(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(make_array(data))
 }
 
@@ -59,12 +64,12 @@ pub(crate) fn batch_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<RecordBat
     if !schema
         .fields()
         .iter()
-        .any(|f| contains_sparse_union(f.data_type()))
+        .any(|f| needs_offset_normalization(f.data_type()))
     {
         return RecordBatch::from_pyarrow_bound(value);
     }
     // The standard batch importer materializes its children before we can fix
-    // Union offsets. Import each column's C Data representation first instead.
+    // nested offsets. Import each column's C Data representation first instead.
     let columns = value
         .getattr("columns")?
         .try_iter()?
@@ -117,8 +122,8 @@ pub(crate) fn write_batch_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<Rec
     .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-fn normalize_sparse_unions(data: ArrayData) -> Result<ArrayData, ArrowError> {
-    if !contains_sparse_union(data.data_type()) {
+fn normalize_offsets(data: ArrayData) -> Result<ArrayData, ArrowError> {
+    if !needs_offset_normalization(data.data_type()) {
         return Ok(data);
     }
     normalize_imported_data(data)
@@ -189,6 +194,46 @@ mod tests {
     use arrow::buffer::{NullBuffer, ScalarBuffer};
     use arrow::datatypes::{Field, UnionFields};
     use pyo3::{ffi::c_str, types::PyDict};
+
+    #[test]
+    fn sliced_nested_struct_without_union_applies_parent_offset_once() {
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(
+                c_str!(
+                    r#"
+import pyarrow as pa
+inner = pa.StructArray.from_arrays([pa.array([1, 2, 3, 4], type=pa.int32())], names=['n'])
+outer = pa.StructArray.from_arrays([inner], names=['inner'], mask=pa.array([False, False, False, True]))
+batch = pa.record_batch([outer], names=['outer']).slice(2, 2)
+"#
+                ),
+                None,
+                Some(&locals),
+            )
+            .unwrap();
+            let source = locals.get_item("batch").unwrap().unwrap();
+            let batch = write_batch_from_pyarrow(&source).unwrap();
+            let outer = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let inner = outer
+                .column(0)
+                .as_any()
+                .downcast_ref::<StructArray>()
+                .unwrap();
+            let numbers = inner
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            assert_eq!(numbers.values().as_ref(), &[3, 4]);
+            assert!(outer.is_valid(0));
+            assert!(outer.is_null(1));
+        });
+    }
 
     #[test]
     fn write_batch_import_preserves_nullable_transport_for_core() {
@@ -354,7 +399,7 @@ batch = pa.RecordBatch.from_pylist([
     #[test]
     fn c_data_sparse_union_slice_rebases_children_and_type_ids() {
         let raw = input().into_builder().offset(1).len(2).build().unwrap();
-        assert_values(normalize_sparse_unions(raw).unwrap());
+        assert_values(normalize_offsets(raw).unwrap());
     }
 
     #[test]
@@ -368,7 +413,7 @@ batch = pa.RecordBatch.from_pylist([
         .child_data(vec![child.clone()])
         .build()
         .unwrap();
-        let rows = StructArray::from(normalize_sparse_unions(rows).unwrap());
+        let rows = StructArray::from(normalize_offsets(rows).unwrap());
         assert_values(rows.column(0).to_data());
         // Nested STRUCT children are still in the original C Data coordinate
         // system; the outer slice must not be propagated into them twice.
@@ -387,7 +432,7 @@ batch = pa.RecordBatch.from_pylist([
         .child_data(vec![nested])
         .build()
         .unwrap();
-        let outer = StructArray::from(normalize_sparse_unions(outer).unwrap());
+        let outer = StructArray::from(normalize_offsets(outer).unwrap());
         let nested = outer
             .column(0)
             .as_any()
@@ -403,7 +448,7 @@ batch = pa.RecordBatch.from_pylist([
         .child_data(vec![child])
         .build()
         .unwrap();
-        let lists = FixedSizeListArray::from(normalize_sparse_unions(lists).unwrap());
+        let lists = FixedSizeListArray::from(normalize_offsets(lists).unwrap());
         assert_values(lists.values().to_data());
     }
 
@@ -436,7 +481,7 @@ batch = pa.RecordBatch.from_pylist([
         .child_data(vec![input(), ordinary.clone()])
         .build()
         .unwrap();
-        let sibling = StructArray::from(normalize_sparse_unions(sibling).unwrap());
+        let sibling = StructArray::from(normalize_offsets(sibling).unwrap());
         let expected = Int32Array::from(vec![1, 2]).to_data();
         let assert_ordinary = |data: ArrayData| {
             let outer = StructArray::from(data);
@@ -462,7 +507,7 @@ batch = pa.RecordBatch.from_pylist([
         .child_data(vec![ordinary])
         .build()
         .unwrap();
-        let union = UnionArray::from(normalize_sparse_unions(union).unwrap());
+        let union = UnionArray::from(normalize_offsets(union).unwrap());
         assert_ordinary(union.child(7).to_data());
     }
 
@@ -502,7 +547,7 @@ batch = pa.RecordBatch.from_pylist([
             .child_data(vec![input(), ordinary])
             .build()
             .unwrap();
-            let result = StructArray::from(normalize_sparse_unions(input).unwrap());
+            let result = StructArray::from(normalize_offsets(input).unwrap());
             let ordinary = result.column(1);
             assert_eq!(ordinary.null_count(), 0);
             let values = if let Some(row) = ordinary.as_any().downcast_ref::<StructArray>() {
