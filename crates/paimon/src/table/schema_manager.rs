@@ -355,7 +355,10 @@ mod tests {
                 .unwrap();
         }
         let mut reads: Vec<_> = (0..32)
-            .map(|index| Box::pin(manager.clone().schema(index % 2)))
+            .map(|index| {
+                let manager = manager.clone();
+                Box::pin(async move { manager.schema(index % 2).await })
+            })
             .collect();
         for read in &mut reads {
             assert!(futures::poll!(read).is_pending());
