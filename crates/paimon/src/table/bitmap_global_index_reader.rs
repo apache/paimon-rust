@@ -330,11 +330,15 @@ impl BitmapGlobalIndexReader {
         key: &[u8],
         cmp: &IoKeyComparator<'_>,
     ) -> io::Result<Arc<RoaringTreemap>> {
-        for entry in entries {
+        let mut low = 0;
+        let mut high = entries.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let entry = &entries[mid];
             match cmp(&entry.key, key)? {
                 Ordering::Equal => return self.read_bitmap(entry.bitmap_block).await,
-                Ordering::Greater => break,
-                Ordering::Less => {}
+                Ordering::Greater => high = mid,
+                Ordering::Less => low = mid + 1,
             }
         }
         Ok(Arc::default())
@@ -876,6 +880,80 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(decoded, original, "{compression_type:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_in_block_bounds_comparisons_for_hits_and_misses() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+        let ty = DataType::Int(IntType::new());
+        // Even keys leave gaps, and their little-endian bytes are not in logical order.
+        let values = (0..1024)
+            .map(|row| (Datum::Int(2 * row - 1024), i64::from(row)))
+            .collect::<Vec<_>>();
+        let (reader, entries) = write_and_read_entries(&ty, &values).await;
+        assert_eq!(reader.index.dictionary_blocks.len(), 1);
+        let cmp = io_key_comparator(&ty);
+        for (key, expected) in [
+            (-1025_i32, vec![]),
+            (-1024, vec![0]),
+            (-1, vec![]),
+            (0, vec![512]),
+            (1022, vec![1023]),
+            (1023, vec![]),
+        ] {
+            let comparisons = AtomicU32::new(0);
+            let rows = reader
+                .equal_in_block(&entries, &key.to_le_bytes(), &|left, right| {
+                    comparisons.fetch_add(1, Relaxed);
+                    cmp(left, right)
+                })
+                .await
+                .unwrap();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), expected, "key {key}");
+            let count = comparisons.load(Relaxed);
+            assert!(
+                count <= entries.len().ilog2() + 1,
+                "key {key} took {count} comparisons"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_in_block_propagates_key_comparison_failure() {
+        let ty = DataType::Int(IntType::new());
+        let (reader, entries) = write_and_read_entries(&ty, &[(Datum::Int(1), 0)]).await;
+        let cmp = io_key_comparator(&DataType::BigInt(crate::spec::BigIntType::new()));
+        let error = reader
+            .equal_in_block(&entries, &1_i64.to_le_bytes(), &cmp)
+            .await
+            .unwrap_err();
+        assert!(crate::btree::key_serde::is_key_comparison_failure(&error));
+    }
+
+    #[tokio::test]
+    async fn exact_predicates_use_logical_order_within_one_block() {
+        let ty = DataType::Int(IntType::new());
+        let values = [
+            (Datum::Int(-1), 0),
+            (Datum::Int(1), 1),
+            (Datum::Int(256), 2),
+        ];
+        let (reader, _) = write_and_read_entries(&ty, &values).await;
+        let single = [Datum::Int(256)];
+        let multiple = [256, -1, 2, 256].map(Datum::Int);
+        for (op, keys, expected) in [
+            (PredicateOperator::Eq, single.as_slice(), vec![2]),
+            (PredicateOperator::NotEq, &single, vec![0, 1]),
+            (PredicateOperator::ArrayContains, &single, vec![2]),
+            (PredicateOperator::In, &multiple, vec![0, 2]),
+            (PredicateOperator::NotIn, &multiple, vec![1]),
+            (PredicateOperator::ArraysOverlap, &multiple, vec![0, 2]),
+            (PredicateOperator::ArrayContainsAll, &multiple, vec![]),
+        ] {
+            let rows = reader.query(op, keys, &ty).await.unwrap();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), expected, "{op}");
         }
     }
 
