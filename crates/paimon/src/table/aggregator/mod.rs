@@ -136,6 +136,18 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
     fn replays_retraction(&self) -> bool {
         false
     }
+
+    /// Keep the exact value of this merge even when a partial result leaves
+    /// the field type, so that `result_is_exact` can tell. Called after
+    /// `reset`.
+    fn keep_exact(&mut self) {}
+
+    /// Whether `result`, or `retraction_result` when `retraction`, holds the
+    /// exact accumulated value, which a sum that does not fit its type does
+    /// not.
+    fn result_is_exact(&self, _retraction: bool) -> bool {
+        true
+    }
 }
 
 /// Construct an aggregator by `name` for a column of type `data_type`.
@@ -281,6 +293,12 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn replays_retraction(&self) -> bool {
         self.0.replays_retraction()
+    }
+    fn keep_exact(&mut self) {
+        self.0.keep_exact()
+    }
+    fn result_is_exact(&self, retraction: bool) -> bool {
+        self.0.result_is_exact(retraction)
     }
 }
 

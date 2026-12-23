@@ -73,10 +73,11 @@ enum SumState {
     },
 }
 
-/// The exact sum of a merge that starts with a retraction. Its partial sums
-/// may leave the field type, and even `i256`, although the merged result
-/// fits, so they are kept unbounded (Java keeps a `BigDecimal`) and the field
-/// type is only checked when the result is materialized.
+/// The exact sum of a merge that starts with a retraction, or of a write
+/// buffer group. Its partial sums may leave the field type, and even `i256`,
+/// although the merged result fits, so they are kept unbounded (Java keeps a
+/// `BigDecimal`) and the field type is only checked when the result is
+/// materialized.
 #[derive(Debug, Clone)]
 enum ExactSum {
     Empty,
@@ -104,8 +105,8 @@ pub(crate) struct SumAgg {
     field_name: String,
     state: SumState,
     fail_on_overflow: bool,
-    /// Set by `start_empty` for the types whose partial sums can leave the
-    /// field type: DECIMAL, and integers when overflow fails.
+    /// Set by `start_empty` or `keep_exact` for the types whose partial sums
+    /// can leave the field type, see `sums_exactly`.
     exact: Option<ExactSum>,
 }
 
@@ -140,6 +141,18 @@ impl SumAgg {
             fail_on_overflow,
             exact: None,
         })
+    }
+
+    /// Whether partial sums can leave the field type: DECIMAL, and integers
+    /// when overflow fails. A wrapping sum is exact modulo the field type.
+    fn sums_exactly(&self) -> bool {
+        match self.state {
+            SumState::Decimal { .. } => true,
+            SumState::I8(_) | SumState::I16(_) | SumState::I32(_) | SumState::I64(_) => {
+                self.fail_on_overflow
+            }
+            SumState::F32(_) | SumState::F64(_) => false,
+        }
     }
 
     /// The input cell as an exact value: the unscaled value for DECIMAL.
@@ -402,15 +415,7 @@ impl FieldAggregator for SumAgg {
     }
 
     fn start_empty(&mut self, nullable: bool) -> bool {
-        let exact = match self.state {
-            SumState::Decimal { .. } => true,
-            SumState::I8(_) | SumState::I16(_) | SumState::I32(_) | SumState::I64(_) => {
-                // A wrapping sum is exact modulo the field type.
-                self.fail_on_overflow
-            }
-            SumState::F32(_) | SumState::F64(_) => false,
-        };
-        if exact {
+        if self.sums_exactly() {
             self.exact = Some(if nullable {
                 ExactSum::Empty
             } else {
@@ -433,6 +438,21 @@ impl FieldAggregator for SumAgg {
     fn replays_retraction(&self) -> bool {
         // Retracting the negated sum subtracts the same total.
         true
+    }
+
+    fn keep_exact(&mut self) {
+        if self.sums_exactly() {
+            self.exact = Some(ExactSum::Empty);
+        }
+    }
+
+    fn result_is_exact(&self, retraction: bool) -> bool {
+        match &self.exact {
+            Some(sum @ ExactSum::Value(_)) => self
+                .exact_result(sum, retraction)
+                .is_ok_and(|result| result.is_valid(0)),
+            _ => true,
+        }
     }
 
     fn retraction_result(&self) -> crate::Result<ArrayRef> {

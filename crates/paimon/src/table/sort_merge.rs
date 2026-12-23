@@ -173,12 +173,46 @@ struct MergeMode {
     validate_only: bool,
 }
 
+/// What [`PartialUpdateMergeFunction::merge_rows`] found in a write buffer
+/// group.
+#[derive(Default)]
+struct FlushCheck {
+    /// The index of the first row that removed the row under
+    /// `partial-update.remove-record-on-sequence-group`.
+    first_reset: Option<usize>,
+    /// Whether an aggregate result does not hold its exact value.
+    inexact: bool,
+    /// Whether the merged row would revive a removed row differently from
+    /// its adds, with the index of the last add.
+    revives_differently: Option<usize>,
+}
+
 /// What [`PartialUpdateMergeFunction::merge_flush_group`] returns.
-pub(crate) enum FlushMerge {
+enum FlushMerge {
     /// The group as one row.
     Merged(MergeResult),
-    /// Merge only the rows before this index, and keep the others as they are.
-    KeepFrom(usize),
+    /// The row at this index removed the row.
+    RemovedAt(usize),
+    /// A retraction after the add at this index holds a higher sequence.
+    RevivesDifferently(usize),
+    /// One row cannot hold the exact result.
+    Inexact,
+}
+
+/// Consecutive rows of a write buffer group written as one row.
+pub(crate) struct FlushSegment {
+    pub(crate) len: usize,
+    /// The merged row, or `None` to write the single row as it is.
+    pub(crate) merged: Option<MergeResult>,
+}
+
+impl FlushSegment {
+    fn single() -> Self {
+        Self {
+            len: 1,
+            merged: None,
+        }
+    }
 }
 
 /// What [`MergeFunction::merge_picked`] returns.
@@ -781,7 +815,7 @@ impl MergeFunction for PartialUpdateMergeFunction {
                 pick: true,
                 ..MergeMode::default()
             },
-            &mut None,
+            None,
         )
         .map(Some)
     }
@@ -806,7 +840,7 @@ impl PartialUpdateMergeFunction {
             source_output_col_indices,
             output_schema,
             MergeMode::default(),
-            &mut None,
+            None,
         )?)
     }
 
@@ -817,20 +851,106 @@ impl PartialUpdateMergeFunction {
         }
     }
 
-    /// Merges a key group of the write buffer. When a DELETE removed the row
-    /// under `partial-update.remove-record-on-sequence-group`, one row cannot
-    /// say how the group combines with earlier files: whether the DELETE
-    /// resets the row there depends on their sequence, and the rows after it
-    /// may not fit one row. Then this returns the index of the first removing
-    /// row instead, and the rows from it on are written as they are.
-    pub(super) fn merge_flush_group(
+    /// Splits a key group of the write buffer into the rows written as one
+    /// row each, in order. One row cannot say how the whole group combines
+    /// with earlier files in three cases:
+    ///
+    /// - A DELETE removed the row under
+    ///   `partial-update.remove-record-on-sequence-group`. Whether it resets
+    ///   the row in a later merge depends on the sequence of earlier files, so
+    ///   it is written as it is, and the rows before and after it are merged
+    ///   separately.
+    /// - Under that option, a retraction holds a higher sequence than every
+    ///   add. Whether an add revives a removed row then depends on the
+    ///   earlier sequence, so the retractions after the last add are merged
+    ///   separately.
+    /// - A merged aggregate does not fit its type, such as a sum of
+    ///   retractions beyond a DECIMAL precision. Its rows are written as they
+    ///   are.
+    ///
+    /// A later read merges these rows as it merges separate commits. Stops
+    /// once there are more than `max` segments.
+    pub(super) fn flush_segments(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+        max: usize,
+    ) -> crate::Result<Vec<FlushSegment>> {
+        let mut segments = Vec::new();
+        self.split_flush_rows(
+            rows,
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+            max,
+            &mut segments,
+        )?;
+        Ok(segments)
+    }
+
+    fn split_flush_rows(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+        max: usize,
+        segments: &mut Vec<FlushSegment>,
+    ) -> crate::Result<()> {
+        let split = |rows: &[MergeRow], segments: &mut Vec<FlushSegment>| {
+            self.split_flush_rows(
+                rows,
+                batch_buffer,
+                source_output_col_indices,
+                output_schema,
+                max,
+                segments,
+            )
+        };
+        if rows.is_empty() || segments.len() > max {
+            return Ok(());
+        }
+        if rows.len() == 1 {
+            segments.push(FlushSegment::single());
+            return Ok(());
+        }
+        match self.merge_flush_group(
+            rows,
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+        )? {
+            FlushMerge::Merged(result) => segments.push(FlushSegment {
+                len: rows.len(),
+                merged: Some(result),
+            }),
+            FlushMerge::RemovedAt(removed) => {
+                split(&rows[..removed], segments)?;
+                segments.push(FlushSegment::single());
+                split(&rows[removed + 1..], segments)?;
+            }
+            // The retractions after the last add merge without it.
+            FlushMerge::RevivesDifferently(last_add) if last_add + 1 < rows.len() => {
+                split(&rows[..=last_add], segments)?;
+                split(&rows[last_add + 1..], segments)?;
+            }
+            FlushMerge::RevivesDifferently(_) | FlushMerge::Inexact => {
+                segments.extend(rows.iter().map(|_| FlushSegment::single()))
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_flush_group(
         &self,
         rows: &[MergeRow],
         batch_buffer: &[BufferedBatch],
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
     ) -> crate::Result<FlushMerge> {
-        let mut reset = None;
+        let mut check = FlushCheck::default();
         let result = self
             .merge_rows(
                 rows,
@@ -838,12 +958,20 @@ impl PartialUpdateMergeFunction {
                 source_output_col_indices,
                 output_schema,
                 MergeMode::default(),
-                &mut reset,
+                Some(&mut check),
             )
             .and_then(Self::unpicked);
-        match (reset, result) {
-            (Some(reset), _) => Ok(FlushMerge::KeepFrom(reset)),
-            (None, result) => result.map(FlushMerge::Merged),
+        match check {
+            FlushCheck {
+                first_reset: Some(removed),
+                ..
+            } => Ok(FlushMerge::RemovedAt(removed)),
+            FlushCheck { inexact: true, .. } => Ok(FlushMerge::Inexact),
+            FlushCheck {
+                revives_differently: Some(last_add),
+                ..
+            } => Ok(FlushMerge::RevivesDifferently(last_add)),
+            _ => result.map(FlushMerge::Merged),
         }
     }
 
@@ -866,13 +994,13 @@ impl PartialUpdateMergeFunction {
                 validate_only: true,
                 ..MergeMode::default()
             },
-            &mut None,
+            None,
         )
         .map(|_| ())
     }
 
-    /// `first_reset` is set to the index of the first row that removed the
-    /// row under `partial-update.remove-record-on-sequence-group`.
+    /// With `flush`, a write buffer group is also checked for what one row
+    /// cannot hold, see [`FlushCheck`].
     fn merge_rows(
         &self,
         rows: &[MergeRow],
@@ -880,7 +1008,7 @@ impl PartialUpdateMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
         mode: MergeMode,
-        first_reset: &mut Option<usize>,
+        mut flush: Option<&mut FlushCheck>,
     ) -> crate::Result<PickedMerge> {
         let MergeMode {
             pick,
@@ -913,6 +1041,11 @@ impl PartialUpdateMergeFunction {
         if let Some(aggregators) = aggregators.as_mut() {
             for aggregator in aggregators.iter_mut().flatten() {
                 aggregator.reset();
+                // A write buffer group is split where one row cannot hold
+                // the exact result, so its partial sums may leave the type.
+                if flush.is_some() {
+                    aggregator.keep_exact();
+                }
             }
         }
         let mut saw_add = false;
@@ -925,6 +1058,10 @@ impl PartialUpdateMergeFunction {
         // Whether every retracted aggregate can replay its retractions from
         // one result row, see the result kind below.
         let mut replayable_retractions = true;
+        // Per sequence group, whether an add holds the group's highest
+        // sequence, see the flush check below.
+        let mut add_at_max = vec![false; self.sequence_groups.len()];
+        let mut last_add = None;
 
         'rows: for row_idx in ordered_row_indices {
             let row = &rows[row_idx];
@@ -1013,7 +1150,9 @@ impl PartialUpdateMergeFunction {
                                     source_output_col_indices,
                                 )?;
                                 group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
-                                first_reset.get_or_insert(row_idx);
+                                if let Some(flush) = flush.as_deref_mut() {
+                                    flush.first_reset.get_or_insert(row_idx);
+                                }
                                 continue 'rows;
                             }
                         }
@@ -1025,6 +1164,9 @@ impl PartialUpdateMergeFunction {
                             continue;
                         };
                         let advance = ordering.is_ge();
+                        if ordering.is_gt() {
+                            add_at_max[group_idx] = false;
+                        }
                         if advance {
                             group_sequence_rows[group_idx] = Some((row.batch_idx, row.row_idx));
                             for &index in &group.sequence_indices {
@@ -1085,6 +1227,7 @@ impl PartialUpdateMergeFunction {
                 });
             }
             saw_add = true;
+            last_add = Some(row_idx);
             initialized = true;
             if !self.sequence_group_enabled {
                 current_delete_row = false;
@@ -1145,6 +1288,7 @@ impl PartialUpdateMergeFunction {
                 if !should_advance {
                     continue;
                 }
+                add_at_max[group_idx] = true;
 
                 if group
                     .sequence_indices
@@ -1231,6 +1375,39 @@ impl PartialUpdateMergeFunction {
             && !current_delete_row
             && !self.ignore_delete
             && replayable_retractions;
+        if let Some(flush) = flush {
+            // An add revives a removed row in a later merge only when its
+            // sequence is not older than the row's, but one merged INSERT
+            // revives it at the group's highest sequence. They agree when an
+            // add holds that sequence.
+            let revives_differently = saw_add
+                && self
+                    .sequence_groups
+                    .iter()
+                    .enumerate()
+                    .any(|(index, group)| {
+                        group
+                            .sequence_indices
+                            .iter()
+                            .any(|field| self.sequence_group_partial_delete.contains(field))
+                            && group_sequence_rows[index].is_some()
+                            && !add_at_max[index]
+                    });
+            let inexact = aggregators.as_ref().is_some_and(|aggregators| {
+                aggregators
+                    .iter()
+                    .flatten()
+                    .any(|aggregator| !aggregator.result_is_exact(only_retractions))
+            });
+            if inexact {
+                flush.inexact = true;
+                return Ok(PickedMerge::Result(MergeResult::Omit));
+            }
+            if revives_differently {
+                flush.revives_differently = last_add;
+                return Ok(PickedMerge::Result(MergeResult::Omit));
+            }
+        }
         let output_columns: Vec<ArrayRef> = output_schema
             .fields()
             .iter()

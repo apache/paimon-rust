@@ -114,17 +114,18 @@ async fn compact(table: &Table) {
 }
 
 async fn amounts(table: &Table) -> Vec<Option<i64>> {
+    try_amounts(table).await.unwrap()
+}
+
+async fn try_amounts(table: &Table) -> paimon::Result<Vec<Option<i64>>> {
     let builder = table.new_read_builder();
-    let plan = builder.new_scan().plan().await.unwrap();
+    let plan = builder.new_scan().plan().await?;
     let batches: Vec<RecordBatch> = builder
-        .new_read()
-        .unwrap()
-        .to_arrow(plan.splits())
-        .unwrap()
+        .new_read()?
+        .to_arrow(plan.splits())?
         .try_collect()
-        .await
-        .unwrap();
-    batches
+        .await?;
+    Ok(batches
         .iter()
         .flat_map(|batch| {
             let amounts = batch
@@ -136,7 +137,7 @@ async fn amounts(table: &Table) -> Vec<Option<i64>> {
                 .clone();
             (0..amounts.len()).map(move |row| (!amounts.is_null(row)).then(|| amounts.value(row)))
         })
-        .collect()
+        .collect())
 }
 
 #[tokio::test]
@@ -263,8 +264,9 @@ async fn try_write(
 
 /// Retractions that sum to the minimum of a checked sum merge with the
 /// inserts of the same commit. When a key only has such retractions, no
-/// retraction can represent them, so the commit fails as in Java
-/// (apache/paimon#11636) and the key does not become a row.
+/// one retraction can represent them, so the flush writes them as they are
+/// and reads like separate commits, which still fail to negate the minimum
+/// (apache/paimon#11636).
 #[tokio::test]
 async fn checked_sum_retracted_to_its_minimum() {
     let inserts = [
@@ -289,9 +291,20 @@ async fn checked_sum_retracted_to_its_minimum() {
         write(&table, &[(UpdateBefore, -1, Some(6))], required).await;
         assert_eq!(amounts(&table).await, vec![Some(0)]);
 
-        let table = table_with(required, &options).await;
-        assert!(try_write(&table, &retractions, required).await.is_err());
-        assert_eq!(amounts(&table).await, Vec::<Option<i64>>::new());
+        let mut reads = Vec::new();
+        for split in [false, true] {
+            let table = table_with(required, &options).await;
+            if split {
+                for row in retractions {
+                    write(&table, &[row], required).await;
+                }
+            } else {
+                write(&table, &retractions, required).await;
+            }
+            reads.push(try_amounts(&table).await.map_err(|error| error.to_string()));
+        }
+        assert!(reads[0].is_err(), "{reads:?}");
+        assert_eq!(reads[0], reads[1]);
     }
 }
 
@@ -711,4 +724,141 @@ async fn delete_that_cannot_reset_earlier_files() {
             assert_eq!(amounts(&table).await, vec![Some(amount)], "{case}");
         }
     }
+}
+
+/// Rows whose merged sum does not fit the type, although every running value
+/// does, are written as they are, so one flush reads like separate commits.
+#[tokio::test]
+async fn flush_whose_merged_sum_leaves_the_precision() {
+    let cases: [&[(RowKind, i128, i32)]; 3] = [
+        &[(UpdateBefore, 600, 2), (UpdateBefore, 600, 3)],
+        &[
+            (Insert, 1, 2),
+            (UpdateBefore, 600, 3),
+            (UpdateBefore, 600, 4),
+        ],
+        &[
+            (UpdateBefore, 600, 2),
+            (Insert, 1, 3),
+            (UpdateBefore, 601, 4),
+        ],
+    ];
+    for rows in cases {
+        for together in [true, false] {
+            for compact_between in [false, true] {
+                let table = decimal_table_with(3, &[("write-only", "true")]).await;
+                write_decimal(&table, 3, &[(Insert, 900, 1)]).await;
+                if together {
+                    write_decimal(&table, 3, rows).await;
+                } else {
+                    for row in rows {
+                        write_decimal(&table, 3, &[*row]).await;
+                    }
+                }
+                let case = format!("{rows:?}, together={together}, compact={compact_between}");
+                let expected = 900
+                    + rows
+                        .iter()
+                        .map(|row| if row.0.is_add() { row.1 } else { -row.1 })
+                        .sum::<i128>();
+                assert_eq!(
+                    decimal_amounts(&table).await,
+                    vec![Some(expected)],
+                    "{case}"
+                );
+                if compact_between {
+                    compact(&table).await;
+                    assert_eq!(
+                        decimal_amounts(&table).await,
+                        vec![Some(expected)],
+                        "{case}"
+                    );
+                }
+                write_decimal(&table, 3, &[(Insert, 1, 9)]).await;
+                assert_eq!(
+                    decimal_amounts(&table).await,
+                    vec![Some(expected + 1)],
+                    "{case}"
+                );
+                compact(&table).await;
+                assert_eq!(
+                    decimal_amounts(&table).await,
+                    vec![Some(expected + 1)],
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// The rows after a removing DELETE are merged into one row, so a long flush
+/// adds two files and stays compactable.
+#[tokio::test]
+async fn removing_delete_and_many_inserts_stay_compactable() {
+    let table = table_with(false, &REMOVE_ON_SEQ).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    let mut rows = vec![(Delete, 0, Some(2))];
+    rows.extend((3..=257).map(|seq| (Insert, 1, Some(seq))));
+    write(&table, &rows, false).await;
+    assert_eq!(amounts(&table).await, vec![Some(255)]);
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let files: usize = plan
+        .splits()
+        .iter()
+        .map(|split| split.data_files().len())
+        .sum();
+    assert_eq!(files, 3);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(255)]);
+}
+
+/// A flush that would write more rows of one key than compaction can merge
+/// with other files fails before the commit.
+#[tokio::test]
+async fn flush_with_too_many_removing_deletes_of_one_key_fails() {
+    let table = table_with(false, &REMOVE_ON_SEQ).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    let rows: Vec<Row> = (0..9)
+        .flat_map(|i| [(Delete, 0, Some(2 + 2 * i)), (Insert, 1, Some(3 + 2 * i))])
+        .collect();
+    let error = try_write(&table, &rows, false).await.unwrap_err();
+    assert!(error.to_string().contains("rows of one"), "{error}");
+    assert_eq!(amounts(&table).await, vec![Some(10)]);
+    // Eight pairs fit.
+    write(&table, &rows[2..], false).await;
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    compact(&table).await;
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+}
+
+/// An add older than a removed row does not revive it, so a flush whose
+/// highest sequence is a retraction does not merge into a reviving INSERT.
+#[tokio::test]
+async fn older_add_and_newer_retraction_do_not_revive_a_removed_row() {
+    let rows = [(Insert, 4, Some(3)), (UpdateBefore, 1, Some(6))];
+    let mut reads = Vec::new();
+    for together in [true, false] {
+        let table = table_with(false, &REMOVE_ON_SEQ).await;
+        write(&table, &[(Insert, 10, Some(1))], false).await;
+        write(&table, &[(Delete, 0, Some(5))], false).await;
+        if together {
+            write(&table, &rows, false).await;
+        } else {
+            for row in rows {
+                write(&table, &[row], false).await;
+            }
+        }
+        assert_eq!(
+            amounts(&table).await,
+            Vec::<Option<i64>>::new(),
+            "{together}"
+        );
+        // A newer add revives it with the retained sum.
+        write(&table, &[(Insert, 2, Some(7))], false).await;
+        let read = amounts(&table).await;
+        let _ = try_compact(&table).await;
+        assert_eq!(amounts(&table).await, read, "{together}");
+        reads.push(read);
+    }
+    assert_eq!(reads[0], reads[1]);
 }
