@@ -2204,6 +2204,28 @@ def test_explicit_partition_selector_is_independent_from_the_row_filter(selector
         assert _read_partition_ids(normal, all_rows) == [3]
 
 
+def test_format_table_partition_selector_overrides_pruning_only(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT, dt STRING) PARTITIONED BY (dt) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    reader = table.new_read_builder().with_projection(["id"])
+    builder = table.new_read_builder().with_projection(["id"])
+    builder.with_filter({"method": "equal", "field": "dt", "literals": ["a"]})
+    builder.with_partition_filter({"method": "equal", "field": "dt", "literals": ["b"]})
+    plan = builder.new_scan().plan()
+    assert _read_partition_ids(reader, plan) == [2]
+    assert _read_partition_ids(builder, plan) == []
+    assert _read_partition_ids(builder, reader.new_scan().plan()) == [1]
+    with pytest.raises(ValueError, match="only partition keys"):
+        builder.with_partition_filter({"method": "equal", "field": "id", "literals": [1]})
+    builder.with_partition_filter(None)
+    assert _read_partition_ids(reader, builder.new_scan().plan()) == [1]
+
+
 def test_partition_selector_replacement_clear_validation_and_case_sensitivity():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_partitioned_table(warehouse)
