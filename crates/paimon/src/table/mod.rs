@@ -977,9 +977,8 @@ impl Table {
     /// A different `branch` option first loads that branch's schema and, for
     /// catalog-managed tables, its identity. The copy retains the bound FileIO
     /// and preceding dynamic overrides.
-    /// Like Java, resolution failures fall back silently to the current
-    /// schema (the `if let Ok` below swallows them); an invalid selector
-    /// still fails later at scan planning.
+    /// Like Java, keep the current schema if the selector cannot be resolved.
+    /// Scan planning reports invalid selectors.
     pub async fn copy_with_time_travel(&self, extra: HashMap<String, String>) -> Result<Self> {
         self.copy_with_time_travel_mode(extra, false).await
     }

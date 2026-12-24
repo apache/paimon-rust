@@ -146,6 +146,18 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None
 
 
+@pytest.mark.parametrize("options, error", [
+    ({"scan.snapshot-id": "999"}, "Snapshot 999 does not exist"),
+    ({"scan.snapshot-id": "1", "scan.tag-name": "main"}, "Only one time-travel selector"),
+])
+def test_copy_defers_selector_errors_to_scan(branch_tables, options, error):
+    main, _, _ = branch_tables
+    view = main.copy(options)
+    assert options.items() <= view.schema().options().items()
+    with pytest.raises(ValueError, match=error):
+        view.new_read_builder().new_scan().plan()
+
+
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
 @pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
 def test_log_optional_branch_absent(branch_tables, key, name):

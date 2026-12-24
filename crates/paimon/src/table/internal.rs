@@ -543,7 +543,6 @@ pub async fn copy_with_resolved_schema(
 pub async fn copy_with_dynamic_options(
     table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
-    strict: bool,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
     let current = table.schema().options();
@@ -551,17 +550,13 @@ pub async fn copy_with_dynamic_options(
         .get("branch")
         .map(|name| name.as_deref().unwrap_or("main"));
     let switched = if let Some(branch) = branch.filter(|name| *name != table.branch()) {
-        let target = if strict {
-            Some(table.copy_with_branch(branch).await?)
-        } else {
-            table.try_copy_with_branch(branch, true).await?
-        };
+        let target = table.copy_with_branch(branch).await?;
         for key in &table.applied_dynamic_option_keys {
             changes
                 .entry(key.clone())
                 .or_insert_with(|| current.get(key).cloned());
         }
-        target
+        Some(target)
     } else {
         None
     };
@@ -588,10 +583,8 @@ pub async fn copy_with_dynamic_options(
     {
         view.travel_snapshot = None;
     }
-    if strict {
-        view.schema().core_options().validate_scan_options()?;
-    }
-    view.resolve_time_travel(strict).await
+    // Java Table.copy keeps unresolved selectors for scan planning.
+    view.resolve_time_travel(false).await
 }
 
 /// Change options on a resolved schema without opening a catalog or resolving a branch.
