@@ -520,58 +520,49 @@ pub async fn plan_full_text_with_partitions(
     Ok(plan)
 }
 
-/// Resolve the effective schema for a snapshot, or refresh to the latest schema.
-/// Workers restore explicit option keys separately because a schema alone cannot
-/// distinguish an override (including removal) from a persisted default.
-pub async fn resolve_schema(
+/// Reattach worker-side overrides, including explicit removals that have no
+/// representation in the effective schema's option map.
+pub fn with_dynamic_option_keys(mut table: Table, keys: Vec<String>) -> Table {
+    table.applied_dynamic_option_keys.extend(keys);
+    table
+}
+
+/// Copy the physical schema of an already captured snapshot. The read builder
+/// owns the file selection, including full scans over incremental tables.
+pub async fn copy_for_snapshot(
     table: &Table,
-    schema_id: Option<i64>,
-    dynamic_option_keys: Vec<String>,
+    snapshot: &crate::spec::Snapshot,
     use_snapshot_layout: bool,
-) -> crate::Result<crate::spec::TableSchema> {
+) -> crate::Result<Table> {
+    if !use_snapshot_layout {
+        return table.with_snapshot_schema(snapshot).await;
+    }
     const LAYOUT: [&str; 3] = [
         "partition.default-name",
         "partition.legacy-name",
         "data-file.path-directory",
     ];
-    let mut keys = table.applied_dynamic_option_keys.clone();
-    keys.extend(dynamic_option_keys);
-    let current = table.schema();
-    if schema_id == Some(current.id())
-        && (!use_snapshot_layout || !LAYOUT.iter().any(|key| keys.contains(*key)))
+    if snapshot.schema_id() == table.schema().id()
+        && !LAYOUT
+            .iter()
+            .any(|key| table.applied_dynamic_option_keys.contains(*key))
     {
-        return Ok(current.clone());
+        return Ok(table.clone());
     }
-    let target = match schema_id {
-        Some(id) => table.schema_manager().schema(id).await?,
-        None => match table.schema_manager().latest().await? {
-            Some(schema) => schema,
-            None => return Ok(current.clone()),
-        },
-    };
-
-    // Java copyWithLatestSchema merges current options over new defaults.
-    // Time travel instead retains the current runtime and merge settings.
-    let mut options = if schema_id.is_none() {
-        let mut defaults = target.options().clone();
-        defaults.retain(|key, _| !keys.contains(key));
-        defaults.extend(current.options().clone());
-        defaults
-    } else {
-        current.options().clone()
-    };
-    table.restore_field_options(&target, &keys, &mut options);
-    if schema_id.is_some() && use_snapshot_layout {
-        // Physical file listings must decode the paths written by that snapshot.
-        for key in LAYOUT {
-            if let Some(value) = target.options().get(key) {
-                options.insert(key.to_owned(), value.clone());
-            } else {
-                options.remove(key);
-            }
+    let schema = table.schema_manager().schema(snapshot.schema_id()).await?;
+    let mut options = table.schema().options().clone();
+    table.restore_field_options(&schema, &mut options);
+    for key in LAYOUT {
+        if let Some(value) = schema.options().get(key) {
+            options.insert(key.to_owned(), value.clone());
+        } else {
+            options.remove(key);
         }
     }
-    Ok(target.copy_with_replaced_options(options))
+    Ok(Table {
+        schema: schema.copy_with_replaced_options(options),
+        ..table.clone()
+    })
 }
 
 /// Reuse a REST session only after matching the read schema to catalog metadata.

@@ -277,7 +277,30 @@ impl PyTable {
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
-    fn copy(&self, py: Python<'_>, options: HashMap<String, Option<String>>) -> PyResult<Self> {
+    #[pyo3(signature = (options, *, use_snapshot_layout=false))]
+    fn copy(
+        &self,
+        py: Python<'_>,
+        options: &Bound<'_, PyAny>,
+        use_snapshot_layout: bool,
+    ) -> PyResult<Self> {
+        if let Ok(snapshot) = options.extract::<PyRef<'_, PySnapshot>>() {
+            let table = execute(
+                py,
+                paimon::table::internal::copy_for_snapshot(
+                    &self.inner,
+                    &snapshot.inner,
+                    use_snapshot_layout,
+                ),
+            )?;
+            return Ok(Self::new(Arc::new(table)));
+        }
+        if use_snapshot_layout {
+            return Err(PyValueError::new_err(
+                "use_snapshot_layout requires a Snapshot",
+            ));
+        }
+        let options = options.extract()?;
         let table = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
@@ -331,25 +354,18 @@ impl PyTable {
         PyTableSchema::new(self.inner.schema().clone())
     }
 
-    /// Resolve effective options for a snapshot's schema ID, or refresh to the latest schema.
-    #[pyo3(signature = (schema_id=None, *, dynamic_option_keys=None, use_snapshot_layout=false))]
-    fn resolve_schema(
-        &self,
-        py: Python<'_>,
-        schema_id: Option<i64>,
-        dynamic_option_keys: Option<Vec<String>>,
-        use_snapshot_layout: bool,
-    ) -> PyResult<PyTableSchema> {
-        execute(
-            py,
-            paimon::table::internal::resolve_schema(
-                &self.inner,
-                schema_id,
-                dynamic_option_keys.unwrap_or_default(),
-                use_snapshot_layout,
-            ),
-        )
-        .map(PyTableSchema::new)
+    /// Restore explicit overrides on a worker without resolving any selectors.
+    fn _with_dynamic_option_keys(&self, keys: Vec<String>) -> Self {
+        Self::new(Arc::new(paimon::table::internal::with_dynamic_option_keys(
+            (*self.inner).clone(),
+            keys,
+        )))
+    }
+
+    /// Refresh this branch's schema, retaining the current options and FileIO.
+    fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
+        let table = execute(py, self.inner.copy_with_latest_schema())?;
+        Ok(Self::new(Arc::new(table)))
     }
 
     /// Get a version through the table's schema cache.

@@ -1265,40 +1265,59 @@ def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_p
     assert schema.options()["bucket"] == "2"
 
     historical = table.copy(options).schema()
-    resolved = table.resolve_schema(0)
-    assert resolved.options()["bucket"] == "2"
-    assert resolved.options()["sequence.field"] == "seq"
-    assert table.copy({"sequence.field": "id"}).resolve_schema(0).options()["sequence.field"] == "id"
     assert historical.fields()[1].name() == "seq"
     assert historical.options()["sequence.field"] == "seq"
     assert historical.options()["bucket"] == "2"
 
+    snapshot = table.latest_snapshot()
+    view = table.copy(snapshot)
+    assert view.schema().fields()[1].name() == "seq"
+    assert view.schema().options()["sequence.field"] == "seq"
+    assert view.schema().options()["bucket"] == "2"
+    assert "scan.snapshot-id" not in view.schema().options()
+    assert view.copy_with_latest_schema().schema().options()["sequence.field"] == "rev"
+    override = table.copy({"sequence.field": "id"})
+    assert override.copy(snapshot).schema().options()["sequence.field"] == "id"
 
-def test_resolve_schema_keeps_runtime_options_and_explicit_overrides(branch_tables):
+
+def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
     schema = json.loads(main.schema_json())
-    schema["id"] = 1
+    schema.update(id=1, comment="new schema")
     schema["options"].update({
         "read.batch-size": "111", "sequence.field.sort-order": "descending",
         "partition.default-name": "LATEST", "read.parallelism": "4",
     })
     (root / "schema" / "schema-1").write_text(json.dumps(schema))
     current = main.copy({"read.batch-size": "7", "read.parallelism": None})
-    refreshed = current.resolve_schema()
-    assert refreshed.options()["read.batch-size"] == "7"
-    assert "read.parallelism" not in refreshed.options()
-    assert refreshed.options()["sequence.field.sort-order"] == "descending"
-    assert json.loads(blue.resolve_schema().to_json())["id"] == 0
-
-    latest = Table.from_path(str(root))
-    previous = latest.resolve_schema(0)
-    assert previous.options()["sequence.field.sort-order"] == "descending"
-    assert previous.options()["partition.default-name"] == "LATEST"
-    physical = latest.resolve_schema(0, use_snapshot_layout=True)
-    assert physical.options().get("partition.default-name") == main.schema().options().get("partition.default-name")
-    assert latest.schema().options()["partition.default-name"] == "LATEST"
-    view = latest.copy({"partition.default-name": "override"})
-    assert view.resolve_schema(1, use_snapshot_layout=True).options()["partition.default-name"] == "LATEST"
+    refreshed = current.copy_with_latest_schema()
+    assert refreshed.schema().comment() == "new schema"
+    assert current.schema().comment() != "new schema"
+    assert refreshed.schema().options()["read.batch-size"] == "7"
+    assert "read.parallelism" not in refreshed.schema().options()
+    assert refreshed.schema().options()["sequence.field.sort-order"] == "descending"
+    assert blue.copy_with_latest_schema().branch() == "blue"
+    assert json.loads(blue.copy_with_latest_schema().schema_json())["id"] == 0
     restored = Table.from_resolved_schema(str(root), current.schema_json())
-    assert "read.parallelism" not in restored.resolve_schema(dynamic_option_keys=["read.parallelism"]).options()
+    restored = restored._with_dynamic_option_keys(["read.parallelism"])
+    assert "read.parallelism" not in restored.copy_with_latest_schema().schema().options()
+
+    selected = refreshed.copy({"scan.snapshot-id": "1"}).copy_with_latest_schema()
+    assert selected.schema().comment() == "new schema"
+    assert selected.new_read_builder().new_scan().plan().snapshot_id() == 1
+
+
+def test_copy_captured_snapshot_uses_physical_layout_but_does_not_pin_reads(branch_tables):
+    main, _, _ = branch_tables
+    snapshot = main.snapshots_by_id([1])[0]
+    view = main.copy({"partition.default-name": "override", "incremental-between": "1,2"})
+    assert view.copy(snapshot).schema().options()["partition.default-name"] == "override"
+    previous = view.copy(snapshot, use_snapshot_layout=True)
+    assert previous.schema().options().get("partition.default-name") == main.schema().options().get(
+        "partition.default-name")
+    assert view.schema().options()["partition.default-name"] == "override"
+    assert previous.schema().options()["incremental-between"] == "1,2"
+    assert previous.new_read_builder().new_scan().plan().snapshot_id() == 2
+    read = previous.new_read_builder().with_snapshot(snapshot).with_full_scan()
+    assert read.new_scan().plan().snapshot_id() == 1

@@ -998,6 +998,24 @@ impl Table {
         })
     }
 
+    /// Refresh the schema on this branch, retaining the current options, storage,
+    /// authorization session and any time-travel selection.
+    pub async fn copy_with_latest_schema(&self) -> Result<Self> {
+        let Some(schema) = self.schema_manager.latest().await? else {
+            return Ok(self.clone());
+        };
+        // Java AbstractFileStoreTable.copyWithLatestSchema overlays the current
+        // options on the new defaults. Explicit removals remain absent.
+        let mut options = schema.options().clone();
+        options.retain(|key, _| !self.applied_dynamic_option_keys.contains(key));
+        options.extend(self.schema.options().clone());
+        self.restore_field_options(&schema, &mut options);
+        Ok(Self {
+            schema: schema.copy_with_replaced_options(options),
+            ..self.clone()
+        })
+    }
+
     /// Resolve the historical row type independently of the batch scan.
     async fn with_snapshot_schema(&self, snapshot: &Snapshot) -> Result<Self> {
         let mut table = self.clone();
@@ -1158,17 +1176,12 @@ impl Table {
     async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
         let schema = self.schema_manager.schema(id).await?;
         let mut options = self.schema.options().clone();
-        self.restore_field_options(&schema, &self.applied_dynamic_option_keys, &mut options);
+        self.restore_field_options(&schema, &mut options);
         self.schema = schema.copy_with_replaced_options(options);
         Ok(())
     }
 
-    fn restore_field_options(
-        &self,
-        schema: &TableSchema,
-        dynamic_keys: &HashSet<String>,
-        options: &mut HashMap<String, String>,
-    ) {
+    fn restore_field_options(&self, schema: &TableSchema, options: &mut HashMap<String, String>) {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
             BLOB_VIEW_FIELD_OPTION, SEQUENCE_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
@@ -1186,7 +1199,10 @@ impl Table {
             &[BLOB_VIEW_FIELD_OPTION][..],
             &[VIDEO_FRAME_FIELD_OPTION][..],
         ] {
-            let source = if keys.iter().any(|key| dynamic_keys.contains(*key)) {
+            let source = if keys
+                .iter()
+                .any(|key| self.applied_dynamic_option_keys.contains(*key))
+            {
                 &self.schema
             } else {
                 schema
