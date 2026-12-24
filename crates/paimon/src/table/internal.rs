@@ -520,51 +520,6 @@ pub async fn plan_full_text_with_partitions(
     Ok(plan)
 }
 
-/// Reattach worker-side overrides, including explicit removals that have no
-/// representation in the effective schema's option map.
-pub fn with_dynamic_option_keys(mut table: Table, keys: Vec<String>) -> Table {
-    table.applied_dynamic_option_keys.extend(keys);
-    table
-}
-
-/// Copy the physical schema of an already captured snapshot. The read builder
-/// owns the file selection, including full scans over incremental tables.
-pub async fn copy_for_snapshot(
-    table: &Table,
-    snapshot: &crate::spec::Snapshot,
-    use_snapshot_layout: bool,
-) -> crate::Result<Table> {
-    if !use_snapshot_layout {
-        return table.with_snapshot_schema(snapshot).await;
-    }
-    const LAYOUT: [&str; 3] = [
-        "partition.default-name",
-        "partition.legacy-name",
-        "data-file.path-directory",
-    ];
-    if snapshot.schema_id() == table.schema().id()
-        && !LAYOUT
-            .iter()
-            .any(|key| table.applied_dynamic_option_keys.contains(*key))
-    {
-        return Ok(table.clone());
-    }
-    let schema = table.schema_manager().schema(snapshot.schema_id()).await?;
-    let mut options = table.schema().options().clone();
-    table.restore_field_options(&schema, &mut options);
-    for key in LAYOUT {
-        if let Some(value) = schema.options().get(key) {
-            options.insert(key.to_owned(), value.clone());
-        } else {
-            options.remove(key);
-        }
-    }
-    Ok(Table {
-        schema: schema.copy_with_replaced_options(options),
-        ..table.clone()
-    })
-}
-
 /// Reuse a REST session only after matching the read schema to catalog metadata.
 /// A captured read may intentionally use a newer schema than its snapshot.
 pub async fn copy_with_resolved_schema(
@@ -589,6 +544,7 @@ pub async fn copy_with_resolved_schema(
 pub async fn copy_with_dynamic_options(
     table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
+    snapshot: Option<&crate::spec::Snapshot>,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
     let current = table.schema().options();
@@ -628,6 +584,11 @@ pub async fn copy_with_dynamic_options(
     if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
     {
         view.travel_snapshot = None;
+    }
+    // A worker may already have the snapshot. Use its schema without looking up
+    // the selector again or changing the file selection on the read builder.
+    if let Some(snapshot) = snapshot {
+        return view.with_snapshot_schema(snapshot).await;
     }
     // Java Table.copy keeps unresolved selectors for scan planning.
     view.resolve_time_travel(false).await
