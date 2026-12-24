@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 import pyarrow as pa
 import pytest
 
+import pypaimon_rust
 from pypaimon_rust import PaimonCatalog
 from pypaimon_rust.datafusion import SQLContext
 
@@ -233,3 +234,113 @@ def test_writer_thread_handoff_keeps_exclusive_access(tmp_path, stream):
                 'id': [1, 2, 3], 'payload': [b'payload', None, b'']}
     finally:
         writer.close()
+
+
+def test_read_blobs_from_projected_descriptors(tmp_path):
+    _, table = _table(tmp_path)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(_batch())
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+    scan = table.copy({'blob-as-descriptor': 'true'}).new_read_builder()
+    splits = scan.new_scan().plan().splits()
+    rows = pa.Table.from_batches(scan.new_read().read_arrow(splits)).to_pylist()
+    by_id = {r['id']: r['payload'] for r in rows}
+    assert by_id[2] is None
+    assert _collect(table.stream_blobs([by_id[3], by_id[1]])) == [b'', b'payload']
+    assert table.read_blobs([]) == []
+    assert table.read_blobs((by_id[3], by_id[1], by_id[1])) == [b'', b'payload', b'payload']
+    with pytest.raises(TypeError):
+        table.read_blobs([None])
+    with pytest.raises(ValueError, match='input indices'):
+        table.read_blobs([by_id[1], b'bad'])
+    assert table.read_blobs([by_id[1]]) == [b'payload']
+
+
+def _file_descriptor(path, offset=0, length=1):
+    uri = path.as_uri().encode()
+    return (struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+            + uri + struct.pack('<qq', offset, length))
+
+
+def _collect(reader):
+    items = []
+    for indices, bodies in reader:
+        assert len(indices) == len(bodies) > 0
+        items.extend(zip(indices, bodies))
+    items.sort()
+    assert [index for index, _ in items] == list(range(len(items)))
+    return [body for _, body in items]
+
+
+def test_stream_blobs_groups_by_file_and_preserves_positions(tmp_path):
+    _, table = _table(tmp_path)
+    files = [tmp_path / name for name in ('a.bin', 'b.bin')]
+    for path, data in zip(files, (b'abc', b'xyz')):
+        path.write_bytes(data)
+    inputs = [_file_descriptor(files[i % 2], (i // 2) % 3) for i in range(601)]
+    expected = [b'axbycz'[i % 6:i % 6 + 1] for i in range(len(inputs))]
+    assert table.read_blobs(inputs) == expected
+    assert _collect(table.stream_blobs(inputs)) == expected
+    for indices, bodies in table.stream_blobs(inputs, max_buffered_bytes=4):
+        assert sum(map(len, bodies)) <= 4
+        assert bodies == [expected[i] for i in indices]
+
+
+def test_stream_blobs_boundaries_and_close(tmp_path):
+    _, table = _table(tmp_path)
+    source = tmp_path / 'values.bin'
+    source.write_bytes(b'abcdefgh')
+
+    def descriptor(offset, length):
+        return _file_descriptor(source, offset, length)
+
+    inputs = [descriptor(2, 2), descriptor(0, 2), descriptor(0, 2),
+              descriptor(0, 5), descriptor(3, -1), descriptor(1, 0)]
+    assert list(table.stream_blobs([])) == []
+    expected = [b'cd', b'ab', b'ab', b'abcde', b'defgh', b'']
+    assert table.read_blobs(inputs) == expected
+    assert _collect(table.stream_blobs(inputs, max_buffered_bytes=None)) == expected
+    batches = list(table.stream_blobs(inputs, max_buffered_bytes=4))
+    assert _collect(batches) == expected
+    for indices, bodies in batches:
+        if 3 in indices or 4 in indices:
+            assert len(indices) == 1
+        else:
+            assert sum(map(len, bodies)) <= 4
+    assert not hasattr(pypaimon_rust, 'BlobBatchReader')
+    reader = table.stream_blobs(inputs * 10, max_buffered_bytes=1)
+    assert iter(reader) is reader
+    assert next(reader)[1]
+    reader.close()
+    reader.close()
+    assert list(reader) == []
+    with pytest.raises(ValueError, match='max_buffered_bytes'):
+        table.stream_blobs(inputs, max_buffered_bytes=0)
+    with pytest.raises(ValueError, match=r'input indices \[1\]'):
+        table.stream_blobs([inputs[0], descriptor(-1, 1)])
+    with pytest.raises(TypeError):
+        table.stream_blobs([None])
+
+    reader = table.stream_blobs(inputs)
+    source.unlink()
+    with pytest.raises(ValueError):
+        list(reader)
+    assert list(reader) == []
+
+
+def test_stream_blobs_reports_original_input_indices(tmp_path):
+    _, table = _table(tmp_path)
+    source = tmp_path / 'values.bin'
+    source.write_bytes(b'a')
+
+    valid = _file_descriptor(source)
+    missing = _file_descriptor(tmp_path / 'missing.bin')
+    reader = table.stream_blobs([valid] * 256 + [missing, valid, missing])
+    with pytest.raises(ValueError, match=r'input indices \[256, 258\]'):
+        list(reader)
+    assert list(reader) == []

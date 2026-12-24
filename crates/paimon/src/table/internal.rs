@@ -25,6 +25,7 @@
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
+pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
