@@ -1077,6 +1077,25 @@ def test_filter_timestamp_literal_prunes_and_reads():
         assert t.column("id").to_pylist() == [2]
 
 
+def test_filter_timestamp_text_preserves_nanoseconds(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.tmp")
+    ctx.sql("CREATE TABLE paimon.tmp.t (id INT, ts TIMESTAMP(9))")
+    ctx.sql("INSERT INTO paimon.tmp.t VALUES "
+            "(1, TIMESTAMP '1969-12-31 23:59:59.999999998'), "
+            "(2, TIMESTAMP '1969-12-31 23:59:59.999999999')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("tmp.t")
+    builder = table.new_read_builder().with_projection(["id"])
+    literal = "1969-12-31 23:59:59.999999999"
+    builder.with_filter({"method": "equal", "field": "ts", "literals": [literal]})
+    batch, = builder.new_read().read(builder.new_scan().plan().splits())
+    assert batch.to_pydict() == {"id": [2]}
+    for invalid in [literal + "Z", literal + "9", "bad"]:
+        with pytest.raises(ValueError, match="timestamp"):
+            builder.with_filter({"method": "equal", "field": "ts", "literals": [invalid]})
+
+
 def test_filter_timestamp_rejects_aware_datetime():
     import datetime
 

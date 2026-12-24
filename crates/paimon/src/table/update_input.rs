@@ -959,7 +959,7 @@ fn parse_decimal_text(value: &str, precision: u8, scale: i8) -> crate::Result<i2
 
 // Match Arrow C++'s ParseTimestampISO8601 grammar and fractional precision.
 // Parsing at the requested unit must reject extra digits, even trailing zeros.
-fn parse_timestamp_text(value: &str, unit: &TimeUnit, zoned: bool) -> Option<i64> {
+pub fn parse_timestamp_text(value: &str, unit: &TimeUnit, zoned: bool) -> Option<i64> {
     fn digits(value: &str) -> Option<u32> {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
