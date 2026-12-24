@@ -1126,48 +1126,16 @@ impl Table {
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
-            BLOB_VIEW_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
+            BLOB_VIEW_FIELD_OPTION, SEQUENCE_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
-        // Resolve column-specific merge settings against the selected schema.
-        for key in self
-            .schema
-            .options()
-            .keys()
-            .chain(historical_schema.options().keys())
-        {
-            if !self.applied_dynamic_option_keys.contains(key)
-                && (matches!(
-                    key.as_str(),
-                    "bucket"
-                        | "bucket-key"
-                        | "merge-engine"
-                        | "sequence.field"
-                        | "sequence.field.sort-order"
-                        | "ignore-delete"
-                        | "changelog-producer"
-                        | "deletion-vectors.enabled"
-                        | "deletion-vectors.merge-on-read"
-                ) || [
-                    "fields.",
-                    "aggregation.",
-                    "partial-update.",
-                    "deduplicate.",
-                    "first-row.",
-                ]
-                .iter()
-                .any(|prefix| key.starts_with(prefix)))
-            {
-                if let Some(value) = historical_schema.options().get(key) {
-                    options.insert(key.clone(), value.clone());
-                } else {
-                    options.remove(key);
-                }
-            }
-        }
+        // Keep the current merge engine and other runtime options, even when
+        // the selected snapshot was written with a different engine.
         // Canonical and fallback keys form one override group in Java
         // AbstractFileStoreTable.excludeCurrentSchemaFieldOptions.
         for keys in [
+            // A renamed sequence column must use its name in the selected schema.
+            &[SEQUENCE_FIELD_OPTION][..],
             &["vector-field"][..],
             &[BLOB_FIELD_OPTION][..],
             &[BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_DESCRIPTOR_FIELD_FALLBACK][..],

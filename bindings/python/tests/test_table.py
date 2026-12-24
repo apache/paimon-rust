@@ -1231,5 +1231,28 @@ def test_dynamic_options_across_branch_copies(branch_tables):
     auth = main.copy({"query-auth.enabled": "true"})
     with pytest.raises(ValueError, match="query-auth.enabled"):
         auth.copy({"query-auth.enabled": None})
-    view = main.copy({"scan.snapshot-id": "999"}, resolve_time_travel=False)
-    assert json.loads(view.schema_json())["options"]["scan.snapshot-id"] == "999"
+
+
+def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, seq INT, PRIMARY KEY (id) NOT ENFORCED)
+        WITH ('bucket'='1', 'write-only'='true', 'sequence.field'='seq')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 10)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("default.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["seq"], newName="rev"),
+        dict(action="setOption", key="bucket", value="2"),
+    ]))
+    table = catalog.get_table("default.t")
+    options = {"scan.snapshot-id": "1"}
+    schema = TableSchema.copy_with_options(table.schema_json(), options)
+    assert schema.options()["scan.snapshot-id"] == "1"
+    assert schema.options()["sequence.field"] == "rev"
+    assert schema.fields()[1].name() == "rev"
+    assert schema.options()["bucket"] == "2"
+
+    historical = table.copy(options).schema()
+    assert historical.fields()[1].name() == "seq"
+    assert historical.options()["sequence.field"] == "seq"
+    assert historical.options()["bucket"] == "2"

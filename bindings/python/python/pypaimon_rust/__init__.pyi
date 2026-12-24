@@ -524,10 +524,9 @@ class Table:
     ) -> "Table":
         """Restore the read schema and check historical fields against catalog metadata."""
         ...
-    def copy(self, options: Dict[str, Optional[str]], *, resolve_time_travel: bool = True,
-             strict: bool = True) -> "Table":
-        """Apply dynamic options, removing keys set to None. Disable resolution to retain
-        the schema, or disable strict checks to defer selector errors to planning."""
+    def copy(self, options: Dict[str, Optional[str]], *, strict: bool = True) -> "Table":
+        """Apply dynamic options, removing keys set to None, and resolve the selected schema.
+        Set strict=False to defer selector errors to planning."""
         ...
     def identifier(self) -> str: ...
     def branch(self) -> str: ...

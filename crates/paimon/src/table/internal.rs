@@ -539,12 +539,10 @@ pub async fn copy_with_resolved_schema(
     table.copy_with_resolved_schema(schema, branch)
 }
 
-/// Apply Java's dynamic options, including removals. A distributed reader can
-/// retain an already selected schema by disabling time travel on this copy.
+/// Apply Java's dynamic options, including removals, and resolve the selected schema.
 pub async fn copy_with_dynamic_options(
     table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
-    resolve_time_travel: bool,
     strict: bool,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
@@ -593,11 +591,7 @@ pub async fn copy_with_dynamic_options(
     if strict {
         view.schema().core_options().validate_scan_options()?;
     }
-    if resolve_time_travel {
-        view.resolve_time_travel(strict).await
-    } else {
-        Ok(view)
-    }
+    view.resolve_time_travel(strict).await
 }
 
 /// Change options on a resolved schema without opening a catalog or resolving a branch.

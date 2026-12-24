@@ -277,12 +277,11 @@ impl PyTable {
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
-    #[pyo3(signature = (options, *, resolve_time_travel=true, strict=true))]
+    #[pyo3(signature = (options, *, strict=true))]
     fn copy(
         &self,
         py: Python<'_>,
         options: HashMap<String, Option<String>>,
-        resolve_time_travel: bool,
         strict: bool,
     ) -> PyResult<Self> {
         let table = py
@@ -290,7 +289,6 @@ impl PyTable {
                 runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
                     &self.inner,
                     options,
-                    resolve_time_travel,
                     strict,
                 ))
             })
