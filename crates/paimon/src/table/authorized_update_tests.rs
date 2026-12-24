@@ -93,6 +93,19 @@ async fn transported_shard_plans_refresh_authorization_even_for_empty_workers() 
 }
 
 #[tokio::test]
+async fn predicate_delete_captures_the_rest_snapshot_once() {
+    let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+    fixture.append("seed", &[(1, "a", 10)], false).await;
+    fixture.state.deny_query.store(false, Ordering::SeqCst);
+    fixture.state.snapshot_requests.store(0, Ordering::SeqCst);
+    let messages = mutate(&fixture.table, "delete-predicate", Arc::default())
+        .await
+        .unwrap();
+    assert_eq!(messages[0].check_from_snapshot, Some(1));
+    assert_eq!(fixture.state.snapshot_requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn transported_row_id_plans_keep_the_rest_snapshot_after_concurrent_append() {
     for delete in [false, true] {
         let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
