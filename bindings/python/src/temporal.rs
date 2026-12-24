@@ -23,6 +23,7 @@ use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyInt;
 use std::ops::{Add, Sub};
 use std::sync::Arc;
 
@@ -187,7 +188,8 @@ fn ticks(value: &Bound<'_, PyAny>) -> PyResult<(i128, bool)> {
                 "Temporal distances must be non-negative",
             ));
         }
-        let integer = value.call_method0("__int__")?;
+        // Python 3.10 Fraction supports int(value) through __trunc__.
+        let integer = value.py().get_type::<PyInt>().call1((value,))?;
         (integer.extract::<i128>()?, value.ne(&integer)?)
     };
     // A larger window already includes every int64 key, even with open bounds.
