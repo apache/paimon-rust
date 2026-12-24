@@ -31,7 +31,12 @@ use crate::table::global_index_build_common::vector::{
     find_index_field, plan_vector_index_shards, VectorIndexShard,
 };
 use crate::table::global_index_build_common::{
-    indexed_row_ranges, validate_existing_index_overlap, IndexBuildRead,
+    indexed_row_ranges, validate_build_table, validate_existing_index_overlap,
+    GlobalIndexBuildView, IndexBuildRead,
+};
+use crate::table::global_index_build_plan::GlobalIndexBuildPlan;
+use crate::table::global_index_options::{
+    build_options, build_procedure_options, build_table_options, field_index_options,
 };
 use crate::table::global_index_types::FULL_TEXT_GLOBAL_INDEX_TYPE;
 #[cfg(test)]
@@ -43,14 +48,16 @@ use crate::table::index_build::{
 use crate::table::index_file_path::{new_global_index_file_name, IndexFileLocation};
 use crate::table::{CommitMessage, DataSplitBuilder, RowRange, Table};
 use crate::{Error, Result};
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 pub(super) struct FullTextIndexBuildBuilder<'a> {
     table: &'a Table,
     index_column: Option<String>,
     options: HashMap<String, String>,
+    pub(super) read: IndexBuildRead,
     pub(super) partition_filter: Option<Predicate>,
-    pub(super) view: Option<super::global_index_build_common::GlobalIndexBuildView>,
+    pub(super) view: Option<GlobalIndexBuildView>,
 }
 
 impl<'a> FullTextIndexBuildBuilder<'a> {
@@ -59,6 +66,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
             table,
             index_column: None,
             options: HashMap::new(),
+            read: IndexBuildRead::default(),
             partition_filter: None,
             view: None,
         }
@@ -76,46 +84,64 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
         self
     }
 
-    pub(super) async fn prepare(
-        &self,
-        read: &IndexBuildRead,
-    ) -> Result<(Option<i64>, Vec<CommitMessage>)> {
-        self.table.ensure_not_branch_reference_for_write()?;
-
-        let index_column = self
-            .index_column
+    fn index_column(&self) -> Result<&str> {
+        self.index_column
             .as_deref()
             .ok_or_else(|| Error::DataInvalid {
                 message: "Full-text index column is required".to_string(),
                 source: None,
-            })?;
+            })
+    }
 
-        let table_core_options = CoreOptions::new(self.table.schema().options());
-        super::global_index_build_common::validate_build_table(self.table)?;
-
-        // Java reads the shard size from the table options merged with the
-        // procedure options.
-        let mut merged_options = self.table.schema().options().clone();
-        merged_options.extend(self.options.clone());
-        let core_options = CoreOptions::new(&merged_options);
-        let rows_per_shard = core_options.global_index_row_count_per_shard()?;
-        let parallelism = core_options.global_index_build_parallelism()?;
-
+    fn validate_target(&self) -> Result<(&str, &'a DataField)> {
+        if self.options.contains_key("extra_fields") {
+            return Err(Error::ConfigInvalid {
+                message: "'extra_fields' is supported by centroid vector indexes".into(),
+            });
+        }
+        let index_column = self.index_column()?;
+        validate_build_table(self.table)?;
         let index_field = find_index_field(self.table, index_column)?;
         validate_text_field(index_field)?;
+        Ok((index_column, index_field))
+    }
 
-        let native_options = native_full_text_options(&merged_options);
-        // Fail on bad tokenizer or field options before any data is read.
-        full_text_config(&native_options)?;
-        let index_meta = serialize_index_meta(&native_options)?;
+    fn resolve_options(&self, index_column: &str) -> Result<HashMap<String, String>> {
+        let procedure = build_procedure_options(self.table.schema().options(), &self.options);
+        let mut effective =
+            build_table_options(self.table.schema().options(), &procedure, index_column);
+        let defaults = field_index_options(
+            &effective,
+            index_column,
+            FULL_TEXT_GLOBAL_INDEX_TYPE,
+            FULL_TEXT_GLOBAL_INDEX_TYPE,
+        )?;
+        let user = build_options(&procedure, index_column, FULL_TEXT_GLOBAL_INDEX_TYPE)?;
+        effective.extend(defaults);
+        effective.extend(user);
+        Ok(effective)
+    }
 
-        let view = super::global_index_build_common::GlobalIndexBuildView::resolve(
-            self.table,
-            self.view.as_ref(),
-        )
-        .await?;
+    pub(super) async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
+        self.table.ensure_not_branch_reference_for_write()?;
+        let (index_column, index_field) = self.validate_target()?;
+
+        let merged_options = self.resolve_options(index_column)?;
+        let core_options = CoreOptions::new(&merged_options);
+        let rows_per_shard = core_options.global_index_row_count_per_shard()?;
+        core_options.global_index_build_parallelism()?;
+        full_text_config(&native_full_text_options(&merged_options))?;
+
+        let view = GlobalIndexBuildView::resolve(self.table, self.view.as_ref()).await?;
         let Some(snapshot) = view.snapshot() else {
-            return Ok((None, vec![]));
+            return Ok(GlobalIndexBuildPlan::new(
+                self.table,
+                None,
+                index_column.into(),
+                FULL_TEXT_GLOBAL_INDEX_TYPE.into(),
+                self.options.clone(),
+                vec![],
+            ));
         };
 
         let manifest_entries = view
@@ -131,61 +157,82 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
             self.table.location(),
             self.table.schema().partition_keys(),
             self.table.schema().fields(),
-            &table_core_options,
+            &self.table.schema().core_options(),
             snapshot.id(),
             manifest_entries,
             rows_per_shard,
             &indexed,
-            "full-text",
+            FULL_TEXT_GLOBAL_INDEX_TYPE,
         )?;
-        if shards.is_empty() {
-            return Ok((Some(snapshot.id()), vec![]));
+        if !shards.is_empty() {
+            validate_existing_index_overlap(
+                view.index_entries(),
+                FULL_TEXT_GLOBAL_INDEX_TYPE,
+                index_field.id(),
+                None,
+                &shards
+                    .iter()
+                    .map(|shard| RowRange::new(shard.row_range_start, shard.row_range_end))
+                    .collect::<Vec<_>>(),
+            )?;
         }
 
-        validate_existing_index_overlap(
-            view.index_entries(),
-            FULL_TEXT_GLOBAL_INDEX_TYPE,
-            index_field.id(),
-            None,
-            &shards
-                .iter()
-                .map(|shard| RowRange::new(shard.row_range_start, shard.row_range_end))
-                .collect::<Vec<_>>(),
-        )?;
-
-        let prepared = super::global_index_build_common::preparation::prepare_shards(
+        Ok(GlobalIndexBuildPlan::new(
             self.table,
+            Some(snapshot.clone()),
+            index_column.into(),
+            FULL_TEXT_GLOBAL_INDEX_TYPE.into(),
+            self.options.clone(),
             shards,
-            parallelism,
-            |shard| {
-                let native_options = &native_options;
-                let index_meta = &index_meta;
-                async move {
-                    let file = self
-                        .build_shard(
-                            read,
-                            &shard,
-                            index_column,
-                            native_options,
-                            index_field.id(),
-                            index_meta,
-                        )
-                        .await?;
-                    // Java skips a shard whose writer saw no rows.
-                    Ok(file.map(|file| {
-                        let mut message = CommitMessage::new(shard.partition_bytes, 0, vec![]);
-                        message.new_index_files = vec![file];
-                        (message, ())
-                    }))
-                }
-            },
-        )
-        .await?;
-        let messages = prepared.into_iter().map(|(message, ())| message).collect();
-
-        Ok((Some(snapshot.id()), messages))
+        ))
     }
 
+    pub(super) async fn build_planned_shard(
+        &self,
+        shard: &VectorIndexShard,
+    ) -> Result<Option<CommitMessage>> {
+        let (index_column, index_field) = self.validate_target()?;
+        let merged_options = self.resolve_options(index_column)?;
+        let native_options = native_full_text_options(&merged_options);
+        full_text_config(&native_options)?;
+        let index_meta = serialize_index_meta(&native_options)?;
+        let external_path = merged_options
+            .get("global-index.external-path")
+            .map(String::as_str);
+        let file = self
+            .build_shard(
+                &self.read,
+                shard,
+                index_column,
+                &native_options,
+                index_field.id(),
+                &index_meta,
+                external_path,
+            )
+            .await?;
+        Ok(file.map(|file| {
+            let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
+            message.new_index_files = vec![file];
+            message
+        }))
+    }
+
+    pub(super) async fn prepare(&self) -> Result<(Option<i64>, Vec<CommitMessage>)> {
+        let plan = self.plan().await?;
+        let options = self.resolve_options(self.index_column()?)?;
+        let parallelism = CoreOptions::new(&options).global_index_build_parallelism()?;
+        let prepared = super::global_index_build_common::preparation::prepare_shards(
+            self.table,
+            plan.shards(),
+            parallelism,
+            |shard| Box::pin(async move { shard.build(self.table, Some(&self.read)).await }),
+        )
+        .await?;
+        let messages = prepared.into_iter().map(|(message, _)| message).collect();
+        Ok((plan.snapshot_id(), messages))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn build_shard(
         &self,
         read: &IndexBuildRead,
@@ -194,6 +241,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
         native_options: &HashMap<String, String>,
         index_field_id: i32,
         index_meta: &[u8],
+        external_path: Option<&str>,
     ) -> Result<Option<IndexFileMeta>> {
         // Match GlobalIndexBuilderUtils. The index covers physical row IDs,
         // so omit deletion files here and apply them at the query snapshot.
@@ -225,8 +273,25 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
             ),
             index_meta: None,
         };
+        let output_table = match external_path {
+            Some(path)
+                if self
+                    .table
+                    .schema()
+                    .options()
+                    .get("global-index.external-path")
+                    .map(String::as_str)
+                    != Some(path) =>
+            {
+                Cow::Owned(self.table.copy_with_options(HashMap::from([(
+                    "global-index.external-path".to_string(),
+                    path.to_string(),
+                )])))
+            }
+            _ => Cow::Borrowed(self.table),
+        };
         IndexFileWriter::new(
-            self.table,
+            &output_table,
             FULL_TEXT_GLOBAL_INDEX_TYPE,
             new_global_index_file_name(FULL_TEXT_GLOBAL_INDEX_TYPE),
             IndexFileLocation::Global {
@@ -236,7 +301,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
             meta,
         )
         .await?
-        .write(self.table, |output| {
+        .write(&output_table, |output| {
             full_text::write_payload(
                 stream,
                 output,

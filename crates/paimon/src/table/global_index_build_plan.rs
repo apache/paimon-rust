@@ -21,8 +21,10 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::full_text_index_build_builder::FullTextIndexBuildBuilder;
 use super::global_index_build_common::vector::{plan_vector_index_shards, VectorIndexShard};
 use super::global_index_build_common::IndexBuildRead;
+use super::global_index_types::{normalize_global_index_type, FULL_TEXT_GLOBAL_INDEX_TYPE};
 use super::vindex_index_build_builder::timing::VectorIndexBuildTiming;
 use super::vindex_index_build_builder::VindexIndexBuildBuilder;
 use super::{CommitMessage, RowRange, Table};
@@ -175,21 +177,44 @@ impl GlobalIndexBuildShard {
         }
         let table =
             table.copy_with_resolved_schema(self.context.schema.clone(), &self.context.branch)?;
+        // A transported task contains metadata, never the planner's grant.
         let read = match local_read {
             Some(read) => read.clone(),
-            None => {
-                // A transported task contains metadata, never the planner's grant.
-                let read = IndexBuildRead::authorize(&table).await?;
-                if authorized {
-                    super::ReadSnapshot::new(Some(snapshot))
-                        .verify(&table)
-                        .await?;
-                    self.validate_source(&table, snapshot).await?;
-                }
-                read
-            }
+            None => IndexBuildRead::authorize(&table).await?,
         };
-        let mut builder = VindexIndexBuildBuilder::new(&table, &self.context.index_type);
+        let index_type = normalize_global_index_type(self.context.index_type.trim())
+            .filter(|kind| {
+                *kind == FULL_TEXT_GLOBAL_INDEX_TYPE || crate::vindex::is_vindex_index_type(kind)
+            })
+            .ok_or_else(|| Error::Unsupported {
+                message: format!(
+                    "Unsupported global index build shard type: {}",
+                    self.context.index_type
+                ),
+            })?;
+        if local_read.is_none() && authorized {
+            super::ReadSnapshot::new(Some(snapshot))
+                .verify(&table)
+                .await?;
+            let index_name = if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
+                FULL_TEXT_GLOBAL_INDEX_TYPE
+            } else {
+                "vindex"
+            };
+            self.validate_source(&table, snapshot, index_name).await?;
+        }
+        if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
+            let mut builder = FullTextIndexBuildBuilder::new(&table);
+            builder.read = read;
+            builder
+                .with_index_column(&self.context.column)
+                .with_options(self.context.options.clone());
+            return Ok(builder
+                .build_planned_shard(&self.shard)
+                .await?
+                .map(|message| (message, None)));
+        }
+        let mut builder = VindexIndexBuildBuilder::new(&table, index_type);
         builder.read = read;
         builder
             .with_index_column(&self.context.column)
@@ -199,7 +224,12 @@ impl GlobalIndexBuildShard {
 
     // Check the captured range against its verified snapshot before opening
     // any data file. Do not select a new snapshot or consult current indexes.
-    async fn validate_source(&self, table: &Table, snapshot: &Snapshot) -> Result<()> {
+    async fn validate_source(
+        &self,
+        table: &Table,
+        snapshot: &Snapshot,
+        index_name: &str,
+    ) -> Result<()> {
         let shard = &self.shard;
         let mut files = table
             .new_read_builder()
@@ -231,7 +261,7 @@ impl GlobalIndexBuildShard {
             files,
             i64::MAX,
             &outside,
-            "vindex",
+            index_name,
         )?;
         if expected.as_slice() != std::slice::from_ref(shard) {
             return Err(super::query_auth::unsupported(

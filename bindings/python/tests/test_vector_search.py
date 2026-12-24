@@ -351,10 +351,7 @@ def test_distributed_centroid_build_replaces_range_indexes(table):
     assert sorted(_single(table).execute().row_ids().values()) == pytest.approx([0, 1, 1])
 
 
-@pytest.mark.parametrize('shared_json', [False, True, 'aliases'])
-@pytest.mark.parametrize('declared', [False, True])
-def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, shared_json, declared):
-    import json
+def _create_text_table(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
     ctx.sql('CREATE SCHEMA paimon.db')
@@ -371,6 +368,35 @@ def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, s
     finally:
         writer.close()
         commit.close()
+    return table
+
+
+def test_distributed_full_text_build(tmp_path):
+    import pickle
+    table = _create_text_table(tmp_path).copy({'full-text-index.search-mode': 'fast'})
+    builder = (table.new_global_index_build_builder().with_index_column('body')
+               .with_index_type('full-text').with_options({'global-index.row-count-per-shard': '1'}))
+    plan = pickle.loads(pickle.dumps(builder.plan()))
+    assert [shard.row_range() for shard in plan.shards()] == [(0, 0), (1, 1)]
+    worker = table.new_global_index_build_builder()
+    messages = []
+    for shard in plan.shards():
+        messages.extend(worker.build_shard(pickle.loads(pickle.dumps(shard))))
+    commit = table.new_batch_write_builder().new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    result = (table.new_full_text_search_builder().with_query('body', '{"match":{"query":"needle"}}')
+              .with_limit(3).execute())
+    assert list(result.row_ids()) == [1]
+
+
+@pytest.mark.parametrize('shared_json', [False, True, 'aliases'])
+@pytest.mark.parametrize('declared', [False, True])
+def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, shared_json, declared):
+    import json
+    table = _create_text_table(tmp_path)
     options = {'global-index.full-text.index-columns': 'body'} if declared else {}
     if shared_json == 'aliases':
         options.update({'full-text.stop-words': json.dumps(['paimon']), 'full-text.columns': json.dumps(['body'])})
