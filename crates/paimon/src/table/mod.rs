@@ -892,6 +892,9 @@ impl Table {
         }
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
+        if self.is_format_table() {
+            self.ensure_format_table_partition_options_unchanged(schema.options())?;
+        }
         // A restored options-only view carries the caller's overrides too.
         // Keep unchanged catalog defaults local to their owning branch.
         let options_only = branch == self.branch && schema.has_same_definition(&self.schema);
@@ -994,27 +997,18 @@ impl Table {
         self.copy_with_time_travel_mode(extra, true).await
     }
 
-    /// Refuse dynamic options that would change where a Format Table loaded from a REST catalog
-    /// takes its partitions from, or, when the catalog manages them, how they are read.
+    /// A Format Table copy must keep its partition source and any catalog-managed layout.
+    /// Validate the complete option set so restoring a schema also checks removed options.
     ///
     /// Mirrors Java `FormatTable.copy`. Java also fixes a Format Table's type, location and
     /// format when the table is loaded; this table reads them from its options, so changing
     /// them is refused here too.
     fn ensure_format_table_partition_options_unchanged(
         &self,
-        extra: &HashMap<String, String>,
+        options: &HashMap<String, String>,
     ) -> Result<()> {
-        let current = CoreOptions::new(self.schema.options());
-        if self.rest_table_uuid().is_none() || !current.is_format_table() {
-            return Ok(());
-        }
-        let mut merged_options = self.schema.options().clone();
-        merged_options.extend(
-            extra
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
-        let merged = CoreOptions::new(&merged_options);
+        let current = self.schema.core_options();
+        let merged = CoreOptions::new(options);
         let managed = current.partitioned_table_in_metastore();
         let changed = if merged.partitioned_table_in_metastore() != managed {
             Some("metastore.partitioned-table")
@@ -1061,7 +1055,11 @@ impl Table {
         // Resolution reads Paimon snapshot paths, so refuse before any IO.
         CoreOptions::new(self.schema.options())
             .ensure_type_paimon_served(&self.identifier.full_name())?;
-        self.ensure_format_table_partition_options_unchanged(&extra)?;
+        if self.is_format_table() {
+            let mut options = self.schema.options().clone();
+            options.extend(extra.clone());
+            self.ensure_format_table_partition_options_unchanged(&options)?;
+        }
         // Resolve a different branch before applying dynamic read options so
         // its schema, REST identity and metadata namespace stay consistent.
         let mut table = match extra.get("branch") {

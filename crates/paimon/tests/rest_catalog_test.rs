@@ -1689,7 +1689,23 @@ async fn test_rest_catalog_validates_dynamic_managed_partition_options() {
             matches!(error, paimon::Error::DataInvalid { .. }) && error.to_string().contains(key),
             "expected {key} validation error, got: {error}"
         );
+
+        let mut options = table.schema().options().clone();
+        options.insert(key.into(), value.into());
+        let schema = table.schema().copy_with_replaced_options(options);
+        let error = table
+            .copy_with_resolved_schema(schema, table.branch())
+            .unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
     }
+
+    let mut options = table.schema().options().clone();
+    options.remove("metastore.partitioned-table");
+    let schema = table.schema().copy_with_replaced_options(options);
+    let error = table
+        .copy_with_resolved_schema(schema, table.branch())
+        .unwrap_err();
+    assert!(error.to_string().contains("metastore.partitioned-table"));
 
     let copied = table
         .copy_with_time_travel(HashMap::from([
