@@ -31,6 +31,7 @@ struct CatalogState {
     latest: Mutex<Option<Snapshot>>,
     io: Mutex<Option<FileIO>>,
     query_requests: AtomicUsize,
+    snapshot_requests: AtomicUsize,
     commit_requests: AtomicUsize,
     deny_commit: AtomicBool,
     deny_query: AtomicBool,
@@ -76,6 +77,7 @@ impl RestTable {
             latest: Mutex::new(None),
             io: Mutex::new(None),
             query_requests: AtomicUsize::new(0),
+            snapshot_requests: AtomicUsize::new(0),
             commit_requests: AtomicUsize::new(0),
             deny_commit: AtomicBool::new(false),
             deny_query: AtomicBool::new(true),
@@ -91,6 +93,7 @@ impl RestTable {
             .route(
                 "/v1/databases/db/tables/t/snapshot",
                 get(|State(state): State<Arc<CatalogState>>| async move {
+                    state.snapshot_requests.fetch_add(1, Ordering::SeqCst);
                     let latest = state.latest.lock().await;
                     Json(serde_json::json!({
                         "snapshot": latest.as_ref().map(|snapshot| {

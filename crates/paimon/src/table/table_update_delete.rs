@@ -80,12 +80,12 @@ pub(super) async fn delete(
     while let Some(batch) = batches.try_next().await? {
         writer.add_matched_batch(batch)?;
     }
-    let (files, _) = scan_table
-        .new_read_builder()
-        .new_scan()
-        .plan_full_snapshot()
-        .await?;
-    writer.prepare_commit_with_plan(&files).await
+    // Plan the full file set for deletion vectors at the matcher's snapshot.
+    // Revalidating a transported row-ID plan here would reload the REST head.
+    if let Some(head) = scan_table.selection {
+        writer = writer.with_read_snapshot(head);
+    }
+    writer.prepare_commit().await
 }
 
 fn validate_predicate(
