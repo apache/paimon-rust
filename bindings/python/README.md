@@ -213,27 +213,22 @@ available core, up to 4 GiB). Oversized groups run alone. Setting the budget
 explicitly also isolates groups with only unknown sizes. The budget excludes
 descriptors, decoder memory and batches held by the caller.
 
-### Fetch BLOBs after a descriptor scan
+### Fetch BLOBs by descriptor
 
-Pass non-null serialized descriptors to `table.read_blobs()` for one ordered
-batch or `table.stream_blobs()` for prefetching. Both use the table's FileIO.
+Pass non-null serialized descriptors. `read_blobs()` returns all payloads in input
+order. `stream_blobs()` yields batches as reads finish, with original input indices.
 
 ```python
 from contextlib import closing
 
 with closing(table.stream_blobs(descriptors)) as batches:
     for indices, images in batches:
-        for index, image in zip(indices, images):
-            process(index, image)  # image belongs to descriptors[index]
+        for i, image in zip(indices, images):
+            process(i, image)
 ```
 
-The iterator plans ranges by file up front and starts I/O on first use.
-Results arrive in variable-sized batches as reads complete. Use `read_blobs()`
-for input order.
-
-`max_buffered_bytes` limits in-flight and queued payloads (default 512 MiB).
-Unknown or oversized payloads run alone. The budget excludes metadata,
-temporary buffers and delivered results.
+`max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
+Oversized payloads and those of unknown size run alone.
 
 ### Scan statistics
 
