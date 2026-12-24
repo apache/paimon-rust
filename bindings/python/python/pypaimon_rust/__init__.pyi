@@ -734,6 +734,9 @@ class TwoPhaseCommitMessage(CommitMessage):
     def target_path(self) -> str:
         """Final path after the commit publishes this file."""
         ...
+    def file_stats(self) -> tuple[int, int]:
+        """Return the row count and size in bytes of the staged file."""
+        ...
 
 class BatchTableWrite:
     def with_blob_uri_reader_factory(

@@ -180,6 +180,14 @@ pub fn format_target_path(message: &CommitMessage) -> Option<&str> {
         .map(|file| file.target_path.as_str())
 }
 
+/// Row count and size in bytes recorded when the staged Format Table file was closed.
+pub fn format_file_stats(message: &CommitMessage) -> Option<(i64, i64)> {
+    message
+        .format_file
+        .as_ref()
+        .map(|file| (file.record_count, file.file_size))
+}
+
 /// Opaque same-version state for transferring a prepared Format Table write
 /// to a worker. Java's manifest message serializer cannot encode a staged file.
 pub fn format_message_state(message: &CommitMessage) -> crate::Result<Vec<u8>> {
