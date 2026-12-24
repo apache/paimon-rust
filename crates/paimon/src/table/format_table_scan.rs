@@ -243,10 +243,13 @@ impl<'a> FormatTableScan<'a> {
             };
             roots.push(ScanRoot {
                 path: join_path(table_path, &partition_path),
-                partition: row,
+                // Equality predicates narrow the listing, but only the directory
+                // identifies the actual partition (a default name represents NULL).
+                partition: BinaryRow::new(0),
             });
         }
         roots.sort_by(|left, right| left.path.cmp(&right.path));
+        roots.dedup_by(|left, right| left.path == right.path);
         Ok(roots)
     }
 
@@ -1346,6 +1349,24 @@ mod tests {
         assert_eq!(
             planned_files(&table, Some(null_partition)).await,
             vec!["__DEFAULT_PARTITION__/part-0.parquet"]
+        );
+    }
+
+    #[tokio::test]
+    async fn equality_path_is_only_a_hint_for_the_default_partition() {
+        let table = format_table(
+            "memory:/null_filter",
+            &["pt"],
+            &[("partition.default-name", "NA")],
+        );
+        write_files(&table, &["pt=NA/a.parquet", "pt=x/b.parquet"]).await;
+
+        let literal = partition_set(&table, &[&[Some("NA")]]);
+        assert!(planned_files(&table, Some(literal)).await.is_empty());
+        let both = partition_set(&table, &[&[None], &[Some("NA")]]);
+        assert_eq!(
+            planned_files(&table, Some(both)).await,
+            vec!["pt=NA/a.parquet"]
         );
     }
 
