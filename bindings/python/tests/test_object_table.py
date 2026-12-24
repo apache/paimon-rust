@@ -122,3 +122,27 @@ def test_table_from_rest_response_restores_object_table_without_refetch(tmp_path
     branch_response = dict(json.loads(response), name="t$branch_main")
     with pytest.raises(NotImplementedError, match="branch"):
         catalog.table_from_rest_response(("d", "t$branch_main"), json.dumps(branch_response))
+
+
+def test_object_table_restores_options_without_replacing_the_directory(tmp_path):
+    schema = {"version": 3, "id": 0, "fields": [], "highestFieldId": -1,
+              "partitionKeys": [], "primaryKeys": [], "timeMillis": 1,
+              "options": {"type": "object-table", "path": str(tmp_path), "read.batch-size": "1"}}
+    table = Table.from_resolved_schema(str(tmp_path), json.dumps(schema))
+    del schema["options"]["read.batch-size"]
+    copy = table.copy_with_resolved_schema(json.dumps(schema))
+    assert "read.batch-size" not in json.loads(copy.schema_json())["options"]
+    assert "read.batch-size" in json.loads(table.schema_json())["options"]
+    (tmp_path / "entry").write_bytes(b"abc")
+    builder = copy.new_read_builder().with_projection(["name"])
+    batch, = builder.new_read().read(table.new_read_builder().new_scan().plan().splits())
+    assert batch.to_pydict() == {"name": ["entry"]}
+    with pytest.raises(NotImplementedError, match="branch"):
+        table.copy_with_resolved_schema(copy.schema_json(), branch="other")
+    changed = json.loads(copy.schema_json())
+    changed["fields"][0]["name"] = "changed"
+    with pytest.raises(NotImplementedError, match="schema"):
+        table.copy_with_resolved_schema(json.dumps(changed))
+    schema["options"]["path"] = str(tmp_path / "elsewhere")
+    with pytest.raises(NotImplementedError, match="directory"):
+        table.copy_with_resolved_schema(json.dumps(schema))
