@@ -724,6 +724,23 @@ def _make_partitioned_table(warehouse):
     return catalog.get_table("pdb.pt")
 
 
+def test_partition_spec_uses_typed_values_and_the_default_name(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.pdb")
+    ctx.sql("CREATE TABLE paimon.pdb.spec (pt BOOLEAN, id INT) PARTITIONED BY (pt)")
+    ctx.sql("INSERT INTO paimon.pdb.spec VALUES (false, 1), (NULL, 2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("pdb.spec")
+    builder = table.new_read_builder().with_projection(["id"])
+    for value, ids in [("__DEFAULT_PARTITION__", [2]), (None, [2]), ("false", [1]), (False, [1])]:
+        builder.with_partition_spec({"pt": value})
+        assert _read_partition_ids(builder, builder.new_scan().plan()) == ids
+    with pytest.raises(ValueError, match="not a partition column"):
+        builder.with_partition_spec({"id": 2})
+    builder.with_partition_spec({})
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [1, 2]
+
+
 def test_filter_equal_converts_and_plans():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)

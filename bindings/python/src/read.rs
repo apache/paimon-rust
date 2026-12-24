@@ -171,6 +171,15 @@ pub struct PyReadBuilder {
 }
 
 impl PyReadBuilder {
+    fn set_partition_filter(&mut self, filter: Option<Predicate>) -> PyResult<()> {
+        self.table
+            .new_read_builder()
+            .with_partition_filter(filter.clone())
+            .map_err(to_py_err)?;
+        self.partition_filter = filter;
+        Ok(())
+    }
+
     pub fn new(table: Arc<Table>) -> Self {
         Self {
             table,
@@ -429,12 +438,27 @@ impl PyReadBuilder {
                 dict_to_table_predicate(predicate, slf.table.schema(), slf.case_sensitive)
             })
             .transpose()?;
-        // Validation and all partition/query-auth semantics belong to core.
-        slf.table
-            .new_read_builder()
-            .with_partition_filter(filter.clone())
+        slf.set_partition_filter(filter)?;
+        Ok(slf)
+    }
+
+    /// Java ReadBuilder.withPartitionFilter(Map). A default partition name
+    /// designates NULL before any conversion to the partition column's type.
+    fn with_partition_spec<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        spec: crate::write::PythonPartitionSpec,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let values = crate::write::partition_spec(slf.py(), &slf.table, spec)?;
+        let pb = paimon::spec::PredicateBuilder::new(slf.table.schema().fields());
+        let predicates = values
+            .into_iter()
+            .map(|(key, value)| match value {
+                Some(value) => pb.equal(&key, value),
+                None => pb.is_null(&key),
+            })
+            .collect::<paimon::Result<Vec<_>>>()
             .map_err(to_py_err)?;
-        slf.partition_filter = filter;
+        slf.set_partition_filter((!predicates.is_empty()).then(|| Predicate::and(predicates)))?;
         Ok(slf)
     }
 
