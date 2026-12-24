@@ -1266,6 +1266,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn format_table_copy_preserves_the_physical_directory_and_format() {
+        let table = format_table("memory:/metadata", &[], &[("path", "memory:/source")]);
+        assert_eq!(table.location(), "memory:/source");
+        write_files(&table, &["a.parquet"]).await;
+        let overrides = std::collections::HashMap::from([
+            ("path".to_string(), "memory:/other".to_string()),
+            ("file.format".to_string(), "orc".to_string()),
+        ]);
+        let schema = table.schema().copy_with_replaced_options(overrides.clone());
+        for view in [
+            table.copy_with_time_travel(overrides).await.unwrap(),
+            table
+                .copy_with_resolved_schema(schema, table.branch())
+                .unwrap(),
+        ] {
+            assert_eq!(view.schema().core_options().path(), Some("memory:/source"));
+            assert_eq!(planned_files(&view, None).await, vec!["a.parquet"]);
+        }
+    }
+
+    #[tokio::test]
     async fn test_catalog_discovers_format_partitions_without_manifests() {
         for (only_values, path) in [("false", "dt=a%2Fb/region=west"), ("true", "a%2Fb/west")] {
             let table = format_table(

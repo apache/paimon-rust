@@ -465,10 +465,10 @@ impl RESTEnv {
 
         let mut table_schema = TableSchema::new(schema_id, &schema);
         if CoreOptions::new(table_schema.options()).is_format_table() {
-            table_schema = table_schema.copy_with_options(std::collections::HashMap::from([(
-                PATH_OPTION.to_string(),
-                table_path.clone(),
-            )]));
+            // The server binds the directory once, before any dynamic copies.
+            let mut options = table_schema.options().clone();
+            options.insert(PATH_OPTION.to_string(), table_path.clone());
+            table_schema = table_schema.copy_with_replaced_options(options);
         }
         table_schema.validate_resolved_structure()?;
 

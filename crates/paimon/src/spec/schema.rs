@@ -331,11 +331,20 @@ impl TableSchema {
             Some(declared) => extra.insert(TABLE_TYPE_OPTION.to_string(), declared.clone()),
             None => extra.remove(TABLE_TYPE_OPTION),
         };
+        // Java FormatTable.copy keeps the physical location and format fixed.
+        // Here scans and commits both obtain them from the effective options.
+        let format_keys = self
+            .core_options()
+            .is_format_table()
+            .then_some(["path", "file.format"]);
         for key in [
             INDEX_FILE_IN_DATA_FILE_DIR_OPTION,
             "data-file.path-directory",
             PRIMARY_KEY_NULLABLE_OPTION,
-        ] {
+        ]
+        .into_iter()
+        .chain(format_keys.into_iter().flatten())
+        {
             match self.options.get(key) {
                 Some(stored) => extra.insert(key.to_string(), stored.clone()),
                 None => extra.remove(key),
