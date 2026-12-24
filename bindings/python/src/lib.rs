@@ -75,6 +75,10 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<catalog_version::PyInstant>()?;
     m.add_class::<catalog_version::PyGetTagResponse>()?;
     m.add_class::<catalog_version::PyTableSnapshot>()?;
+    m.add(
+        "_TABLE_TYPES",
+        paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
+    )?;
     m.add_class::<table::PyTable>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<system_table::PySystemRead>()?;

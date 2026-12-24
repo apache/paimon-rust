@@ -21,7 +21,7 @@ import pickle
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog, Table
+from pypaimon_rust import PaimonCatalog, Table, TableType
 
 
 def test_object_table_load_read_and_restore(tmp_path):
@@ -35,6 +35,8 @@ def test_object_table_load_read_and_restore(tmp_path):
     table = catalog.get_table(("d", "objects"))
     assert isinstance(table, Table)
     assert table.location() == str(root)
+    assert table.table_type() is TableType.OBJECT_TABLE
+    assert table.uuid() == table.copy({}).uuid() == "d.objects"
     schema = table.schema_json()
     assert json.loads(schema)["comment"] == "objects"
     splits = table.new_read_builder().new_scan().plan().splits()

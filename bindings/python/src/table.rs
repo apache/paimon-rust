@@ -278,6 +278,19 @@ impl PyTable {
         Ok(Self::new(Arc::new(table)))
     }
 
+    /// The declared type, defaulting to TableType.TABLE for a file-store table.
+    fn table_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let kind = self
+            .inner
+            .schema()
+            .core_options()
+            .table_type()
+            .map_err(to_py_err)?;
+        py.import("pypaimon_rust")?
+            .getattr("TableType")?
+            .call1((kind.as_str(),))
+    }
+
     fn identifier(&self) -> String {
         let id = self.inner.identifier();
         format!("{}.{}", id.database(), id.object())
