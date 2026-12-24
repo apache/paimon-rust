@@ -1265,6 +1265,40 @@ def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_p
     assert schema.options()["bucket"] == "2"
 
     historical = table.copy(options).schema()
+    resolved = table.resolve_schema(0)
+    assert resolved.options()["bucket"] == "2"
+    assert resolved.options()["sequence.field"] == "seq"
+    assert table.copy({"sequence.field": "id"}).resolve_schema(0).options()["sequence.field"] == "id"
     assert historical.fields()[1].name() == "seq"
     assert historical.options()["sequence.field"] == "seq"
     assert historical.options()["bucket"] == "2"
+
+
+def test_resolve_schema_keeps_runtime_options_and_explicit_overrides(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads(main.schema_json())
+    schema["id"] = 1
+    schema["options"].update({
+        "read.batch-size": "111", "sequence.field.sort-order": "descending",
+        "partition.default-name": "LATEST", "read.parallelism": "4",
+    })
+    (root / "schema" / "schema-1").write_text(json.dumps(schema))
+    current = main.copy({"read.batch-size": "7", "read.parallelism": None})
+    refreshed = current.resolve_schema()
+    assert refreshed.options()["read.batch-size"] == "7"
+    assert "read.parallelism" not in refreshed.options()
+    assert refreshed.options()["sequence.field.sort-order"] == "descending"
+    assert json.loads(blue.resolve_schema().to_json())["id"] == 0
+
+    latest = Table.from_path(str(root))
+    previous = latest.resolve_schema(0)
+    assert previous.options()["sequence.field.sort-order"] == "descending"
+    assert previous.options()["partition.default-name"] == "LATEST"
+    physical = latest.resolve_schema(0, use_snapshot_layout=True)
+    assert physical.options().get("partition.default-name") == main.schema().options().get("partition.default-name")
+    assert latest.schema().options()["partition.default-name"] == "LATEST"
+    view = latest.copy({"partition.default-name": "override"})
+    assert view.resolve_schema(1, use_snapshot_layout=True).options()["partition.default-name"] == "LATEST"
+    restored = Table.from_resolved_schema(str(root), current.schema_json())
+    assert "read.parallelism" not in restored.resolve_schema(dynamic_option_keys=["read.parallelism"]).options()

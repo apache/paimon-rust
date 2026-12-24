@@ -1157,16 +1157,22 @@ impl Table {
 
     async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
         let schema = self.schema_manager.schema(id).await?;
-        self.schema = schema.copy_with_replaced_options(self.historical_field_options(&schema));
+        let mut options = self.schema.options().clone();
+        self.restore_field_options(&schema, &self.applied_dynamic_option_keys, &mut options);
+        self.schema = schema.copy_with_replaced_options(options);
         Ok(())
     }
 
-    fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
+    fn restore_field_options(
+        &self,
+        schema: &TableSchema,
+        dynamic_keys: &HashSet<String>,
+        options: &mut HashMap<String, String>,
+    ) {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
             BLOB_VIEW_FIELD_OPTION, SEQUENCE_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
         };
-        let mut options = self.schema.options().clone();
         // Keep the current merge engine and other runtime options, even when
         // the selected snapshot was written with a different engine.
         // Canonical and fallback keys form one override group in Java
@@ -1180,21 +1186,19 @@ impl Table {
             &[BLOB_VIEW_FIELD_OPTION][..],
             &[VIDEO_FRAME_FIELD_OPTION][..],
         ] {
-            if keys
-                .iter()
-                .any(|key| self.applied_dynamic_option_keys.contains(*key))
-            {
-                continue;
-            }
+            let source = if keys.iter().any(|key| dynamic_keys.contains(*key)) {
+                &self.schema
+            } else {
+                schema
+            };
             for key in keys {
-                if let Some(value) = historical_schema.options().get(*key) {
+                if let Some(value) = source.options().get(*key) {
                     options.insert((*key).to_string(), value.clone());
                 } else {
                     options.remove(*key);
                 }
             }
         }
-        options
     }
 
     pub async fn copy_with_branch(&self, branch_name: &str) -> Result<Self> {
