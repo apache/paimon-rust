@@ -419,17 +419,9 @@ impl<'a> ReadBuilder<'a> {
     /// partition pruning derived from `with_filter`; the row filter still applies
     /// during reading. `None` restores derived partition pruning. Query-auth
     /// scans reject selectors on masked keys because they cannot be checked
-    /// against the masked values after scanning. Format tables are unsupported.
+    /// against the masked values after scanning.
     pub fn with_partition_filter(&mut self, filter: Option<Predicate>) -> Result<&mut Self> {
-        let table = match &self.kind {
-            ReadBuilderKind::Paimon(builder) => builder.table,
-            ReadBuilderKind::Format(_) => {
-                return Err(Error::Unsupported {
-                    message: "Explicit partition filters are not supported for format tables"
-                        .into(),
-                })
-            }
-        };
+        let table = self.source();
         if let Some(filter) = &filter {
             super::partition_filter::validate_partition_filter(table, filter)?;
             if table.schema().core_options().query_auth_enabled() {
@@ -441,7 +433,7 @@ impl<'a> ReadBuilder<'a> {
         }
         match &mut self.kind {
             ReadBuilderKind::Paimon(builder) => builder.partition_filter = filter.map(Box::new),
-            ReadBuilderKind::Format(_) => unreachable!("format tables rejected above"),
+            ReadBuilderKind::Format(builder) => builder.partition_filter = filter.map(Box::new),
         }
         Ok(self)
     }

@@ -38,6 +38,7 @@ pub(crate) struct FormatReadBuilder<'a> {
     /// with `read_type`.
     projection_names: Option<Vec<String>>,
     filter: Option<Predicate>,
+    pub(super) partition_filter: Option<Box<Predicate>>,
     limit: Option<usize>,
     row_ranges: Option<Vec<RowRange>>,
     case_sensitive: bool,
@@ -52,6 +53,7 @@ impl<'a> FormatReadBuilder<'a> {
             read_type: None,
             projection_names: None,
             filter: None,
+            partition_filter: None,
             limit: None,
             row_ranges: None,
             case_sensitive: true,
@@ -119,8 +121,9 @@ impl<'a> FormatReadBuilder<'a> {
 
     pub(crate) fn new_scan(&self) -> TableScan<'a> {
         let partition_filter = self
-            .filter
-            .as_ref()
+            .partition_filter
+            .as_deref()
+            .or(self.filter.as_ref())
             .and_then(|filter| split_scan_predicates(self.table, filter.clone()).0)
             .map(|pred| {
                 PartitionFilter::from_predicate(pred, &self.table.schema().partition_fields())
