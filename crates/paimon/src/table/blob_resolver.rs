@@ -520,7 +520,8 @@ pub(super) async fn resolve_blob_column(
 
     let mut read_groups = Vec::with_capacity(requests_by_uri.len());
     for (uri, requests) in requests_by_uri {
-        let (group, empty_rows) = BlobReadGroup::plan(file_io, &uri, requests, &limiter).await?;
+        let (group, empty_rows) =
+            BlobReadGroup::plan(file_io, &uri, requests, &limiter, u64::MAX).await?;
         for row in empty_rows {
             cells[row] = Some(Bytes::new());
         }
@@ -586,6 +587,7 @@ impl BlobReadGroup {
         uri: &str,
         requests: Vec<BlobReadRequestSpec>,
         limiter: &BlobReadLimiter,
+        output_limit: u64,
     ) -> Result<(Option<Self>, Vec<usize>)> {
         let input = UriInput::new(file_io, uri)?;
         let file_size = if requests.iter().any(|request| request.length.is_none()) {
@@ -637,7 +639,7 @@ impl BlobReadGroup {
         let group = Self {
             uri: uri.to_string(),
             reader: input.reader().await?,
-            reads: merge_blob_read_requests(bounded_requests),
+            reads: merge_with_output_limit(bounded_requests, output_limit),
         };
         Ok((Some(group), empty_rows))
     }
@@ -750,6 +752,7 @@ async fn read_merged_blob_ranges(
         .map(|results: Vec<Vec<ResolvedBlobRead>>| results.into_iter().flatten().collect())
 }
 
+#[cfg(test)]
 fn merge_blob_read_requests(requests: Vec<BlobReadRequest>) -> Vec<MergedBlobRead> {
     merge_with_output_limit(requests, u64::MAX)
 }
@@ -1409,7 +1412,7 @@ mod tests {
                 length: Some(0),
             },
         ];
-        let (group, empty_rows) = BlobReadGroup::plan(&io, uri, requests, &limiter)
+        let (group, empty_rows) = BlobReadGroup::plan(&io, uri, requests, &limiter, u64::MAX)
             .await
             .unwrap();
         let mut group = group.unwrap();

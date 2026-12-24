@@ -546,7 +546,7 @@ class Table:
         """Yield (indices, payloads) in completion order, preserving duplicates.
 
         Indices are positions in the input sequence. The prefetch budget defaults
-        to 512 MiB. Unknown or oversized payloads run alone.
+        to 512 MiB. Oversized payloads run alone.
         """
         ...
     def read_blobs(self, descriptors: Sequence[bytes]) -> List[bytes]:

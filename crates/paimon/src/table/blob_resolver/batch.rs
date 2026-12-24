@@ -34,12 +34,22 @@ use crate::{Error, Result};
 type Output = (Vec<usize>, Vec<Vec<u8>>);
 pub type BlobBatchStream = BoxStream<'static, Result<Output>>;
 
+#[derive(Clone, Copy)]
 pub(super) enum ReadMode {
     Collect,
     #[cfg_attr(not(any(test, feature = "internal-api")), allow(dead_code))]
     Stream {
         max_buffered_bytes: u64,
     },
+}
+
+impl ReadMode {
+    fn limit(self) -> u64 {
+        match self {
+            Self::Collect => u64::MAX,
+            Self::Stream { max_buffered_bytes } => max_buffered_bytes,
+        }
+    }
 }
 
 struct Source {
@@ -60,16 +70,29 @@ struct Work {
     charge: u64,
 }
 
+struct Completed {
+    charge: u64,
+    output: Output,
+    remaining: Vec<Work>,
+}
+
 impl Work {
-    async fn execute(self, reader: Arc<BlobReader>) -> Result<(u64, Output)> {
+    async fn execute(self, reader: Arc<BlobReader>, mode: ReadMode) -> Result<Completed> {
         let uri = &self.source.uri;
         let indices: Vec<_> = match &self.read {
             Read::Range(range) => range.requests.iter().map(|r| r.row).collect(),
             Read::ToEnd(requests) => requests.iter().map(|r| r.row).collect(),
-            Read::Empty(row) => return Ok((self.charge, (vec![*row], vec![Vec::new()]))),
+            Read::Empty(row) => {
+                return Ok(Completed {
+                    charge: self.charge,
+                    output: (vec![*row], vec![Vec::new()]),
+                    remaining: Vec::new(),
+                })
+            }
         };
         let result = async {
             let limiter = reader.limiter.clone();
+            let mut remaining = Vec::new();
             let reads = match self.read {
                 Read::Range(range) => {
                     let file = self
@@ -84,13 +107,33 @@ impl Work {
                     read_merged_blob_ranges(uri, file.clone(), vec![range], limiter).await?
                 }
                 Read::ToEnd(requests) => {
-                    let (group, empty) =
-                        BlobReadGroup::plan(&reader.file_io_for(uri)?, uri, requests, &limiter)
-                            .await?;
-                    let mut reads = match group {
-                        Some(group) => group.read(limiter).await?,
-                        None => Vec::new(),
-                    };
+                    let limit = mode.limit();
+                    let (group, mut empty) = BlobReadGroup::plan(
+                        &reader.file_io_for(uri)?,
+                        uri,
+                        requests,
+                        &limiter,
+                        limit,
+                    )
+                    .await?;
+                    let mut reads = Vec::new();
+                    if let Some(mut group) = group {
+                        if matches!(mode, ReadMode::Stream { .. }) {
+                            // Read one range now. Re-admit the rest under the same budget.
+                            let _ = self.source.reader.set(group.reader.clone());
+                            remaining.extend(group.reads.drain(1..).map(|range| Work {
+                                source: self.source.clone(),
+                                read: Read::Range(range),
+                                charge: limit,
+                            }));
+                            remaining.extend(empty.drain(..).map(|row| Work {
+                                source: self.source.clone(),
+                                read: Read::Empty(row),
+                                charge: 1,
+                            }));
+                        }
+                        reads = group.read(limiter).await?;
+                    }
                     reads.extend(empty.into_iter().map(|row| super::ResolvedBlobRead {
                         row,
                         offset: 0,
@@ -100,10 +143,11 @@ impl Work {
                 }
                 Read::Empty(_) => unreachable!(),
             };
-            Ok((
-                self.charge,
-                reads.into_iter().map(|r| (r.row, r.data.to_vec())).unzip(),
-            ))
+            Ok(Completed {
+                charge: self.charge,
+                output: reads.into_iter().map(|r| (r.row, r.data.to_vec())).unzip(),
+                remaining,
+            })
         }
         .await;
         result.map_err(|err| blob_error_with_context(err, &indices, Some(uri)))
@@ -113,12 +157,20 @@ impl Work {
 struct State {
     reader: Arc<BlobReader>,
     pending: VecDeque<Work>,
-    running: FuturesUnordered<BoxFuture<'static, Result<(u64, Output)>>>,
+    running: FuturesUnordered<BoxFuture<'static, Result<Completed>>>,
     available: u64,
     mode: ReadMode,
 }
 
 impl State {
+    fn take_output(&mut self, completed: Completed) -> Output {
+        self.available += completed.charge;
+        for work in completed.remaining.into_iter().rev() {
+            self.pending.push_front(work);
+        }
+        completed.output
+    }
+
     // Keep completed tasks charged until their results are taken.
     fn fill(&mut self) {
         while self.running.len() < self.reader.limiter.parallelism() {
@@ -130,7 +182,7 @@ impl State {
             }
             let work = self.pending.pop_front().unwrap();
             self.available -= work.charge;
-            let read = work.execute(self.reader.clone());
+            let read = work.execute(self.reader.clone(), self.mode);
             if matches!(self.mode, ReadMode::Stream { .. }) {
                 let task = AbortOnDropHandle::new(tokio::spawn(read));
                 self.running.push(
@@ -179,10 +231,7 @@ pub(super) fn read_ranges(
     descriptors: impl IntoIterator<Item = impl AsRef<[u8]>>,
     mode: ReadMode,
 ) -> Result<BlobBatchStream> {
-    let limit = match mode {
-        ReadMode::Collect => u64::MAX,
-        ReadMode::Stream { max_buffered_bytes } => max_buffered_bytes,
-    };
+    let limit = mode.limit();
     if limit == 0 {
         return Err(Error::DataInvalid {
             message: "max_buffered_bytes must be positive".into(),
@@ -219,15 +268,16 @@ pub(super) fn read_ranges(
                 charge,
             })
         };
-        // The collecting reader can resolve all unknown lengths in one metadata request.
+        // Collection can combine known and open-ended ranges without an output cap.
         if matches!(mode, ReadMode::Collect) && requests.iter().any(|r| r.length.is_none()) {
             push(Read::ToEnd(requests), 0);
             continue;
         }
         let mut known = Vec::new();
+        let mut unknown = Vec::new();
         for request in requests {
             match request.length {
-                None => push(Read::ToEnd(vec![request]), limit),
+                None => unknown.push(request),
                 Some(0) => push(Read::Empty(request.row), 1),
                 Some(length) => known.push(BlobReadRequest {
                     row: request.row,
@@ -235,6 +285,10 @@ pub(super) fn read_ranges(
                     length,
                 }),
             }
+        }
+        // Resolve the size once per URI and charge each merged range separately.
+        if !unknown.is_empty() {
+            push(Read::ToEnd(unknown), limit);
         }
         for range in merge_with_output_limit(known, limit) {
             let charge = range
@@ -258,11 +312,9 @@ pub(super) fn read_ranges(
         let Some(first) = state.running.try_next().await? else {
             return Ok(None);
         };
-        let (charge, (mut indices, mut bodies)) = first;
-        state.available += charge;
+        let (mut indices, mut bodies) = state.take_output(first);
         while let Some(Some(result)) = state.running.next().now_or_never() {
-            let (charge, (mut rows, mut payloads)) = result?;
-            state.available += charge;
+            let (mut rows, mut payloads) = state.take_output(result?);
             indices.append(&mut rows);
             bodies.append(&mut payloads);
         }
@@ -297,6 +349,73 @@ mod tests {
 
     fn streaming(max_buffered_bytes: u64) -> ReadMode {
         ReadMode::Stream { max_buffered_bytes }
+    }
+
+    #[tokio::test]
+    async fn duplicate_http_ranges_share_size_and_payload() {
+        use axum::{body::Body, routing::get, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gets = Arc::new(AtomicUsize::new(0));
+        let counter = gets.clone();
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async {
+                    // Chunked response without Content-Length.
+                    Body::from_stream(stream::iter([Ok::<_, std::io::Error>("abcd")]))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let reader = reader().await;
+        for (length, expected_gets) in [(3, 1), (-1, 2)] {
+            let inputs = vec![BlobDescriptor::new(uri.clone(), 1, length).serialize(); 8];
+            let expected = vec![b"bcd".to_vec(); 8];
+            assert_eq!(reader.read_blobs(&inputs).await.unwrap(), expected);
+            assert_eq!(gets.swap(0, Ordering::SeqCst), expected_gets);
+            let mut batches = read_ranges(reader.clone(), inputs, streaming(64)).unwrap();
+            let mut actual = vec![Vec::new(); 8];
+            while let Some((indices, bodies)) = batches.try_next().await.unwrap() {
+                for (row, body) in indices.into_iter().zip(bodies) {
+                    actual[row] = body;
+                }
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(gets.swap(0, Ordering::SeqCst), expected_gets);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn unknown_ranges_respect_output_budget() {
+        let inputs = [
+            descriptor(1, -1),
+            descriptor(2, -1),
+            descriptor(1, -1),
+            descriptor(4, -1),
+            descriptor(5, -1),
+        ];
+        let mut batches = read_ranges(reader().await, inputs, streaming(5)).unwrap();
+        let mut results = Vec::new();
+        while let Some((indices, bodies)) = batches.try_next().await.unwrap() {
+            assert!(bodies.iter().map(Vec::len).sum::<usize>() <= 5);
+            results.extend(indices.into_iter().zip(bodies));
+        }
+        results.sort_by_key(|(row, _)| *row);
+        assert_eq!(
+            results,
+            vec![
+                (0, b"bcd".to_vec()),
+                (1, b"cd".to_vec()),
+                (2, b"bcd".to_vec()),
+                (3, vec![]),
+                (4, vec![])
+            ]
+        );
     }
 
     #[tokio::test]
