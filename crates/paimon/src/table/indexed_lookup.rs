@@ -41,15 +41,19 @@ fn invalid(message: &str) -> crate::Error {
 /// The caller still joins the returned rows with the input keys.
 pub struct IndexedLookup {
     table: Table,
+    snapshot: crate::spec::Snapshot,
     field: DataField,
     scanner: GlobalIndexScanner,
     required: Vec<RowRange>,
 }
 
-impl Table {
-    /// Validate all live file ranges before dispatching a lookup join.
-    pub async fn new_indexed_lookup(&self, key: &str) -> Result<IndexedLookup> {
-        let schema = self.schema();
+impl IndexedLookup {
+    pub(super) async fn new(
+        table: &Table,
+        key: &str,
+        head: Option<&super::ReadSnapshot>,
+    ) -> Result<Self> {
+        let schema = table.schema();
         let core = schema.core_options();
         core.ensure_read_authorized()?;
         if !schema.primary_keys().is_empty()
@@ -82,9 +86,12 @@ impl Table {
             ));
         }
         let missing = || invalid("A complete single-column BTree or Bitmap index is required");
-        let snapshot = self.resolve_read_snapshot().await?.ok_or_else(missing)?;
+        let snapshot = match head {
+            Some(head) => head.snapshot().cloned(),
+            None => table.resolve_read_snapshot().await?,
+        }
+        .ok_or_else(missing)?;
         let name = snapshot.index_manifest().ok_or_else(missing)?;
-        let table = self.copy_with_pinned_snapshot(Some(&snapshot));
         let mut entries = IndexManifest::read_filtered(
             table.file_io(),
             &table.snapshot_manager().manifest_path(name),
@@ -106,7 +113,7 @@ impl Table {
         });
         // As in ordinary scans, a changed key encoding or a sparse run with
         // deletion vectors disabled cannot prove coverage of live rows.
-        let entries = GlobalIndexSchema::new(&table).filter_entries(entries).await;
+        let entries = GlobalIndexSchema::new(table).filter_entries(entries).await;
         if entries.is_empty() {
             return Err(missing());
         }
@@ -155,7 +162,7 @@ impl Table {
         }
         // An earlier update may have set IGNORE only on the writer.
         let refs: Vec<_> = entries.iter().collect();
-        if !stale_single_column_index_files(&table, &data, &refs, field)
+        if !stale_single_column_index_files(table, &data, &refs, field)
             .await?
             .is_empty()
         {
@@ -176,20 +183,17 @@ impl Table {
         )?
         .ok_or_else(missing)?
         .with_field_options(schema.options(), &entries)?;
-        Ok(IndexedLookup {
-            table,
+        Ok(Self {
+            table: table.clone(),
+            snapshot,
             field: field.clone(),
             scanner,
             required,
         })
     }
-}
 
-impl IndexedLookup {
     pub fn snapshot(&self) -> &crate::spec::Snapshot {
-        self.table
-            .travel_snapshot()
-            .expect("lookup always pins a non-empty snapshot")
+        &self.snapshot
     }
 
     pub fn field(&self) -> &DataField {
@@ -210,6 +214,7 @@ impl IndexedLookup {
         };
         self.table
             .new_read_builder()
+            .with_snapshot(Some(&self.snapshot))
             .new_scan()
             .with_global_index_result(GlobalIndexResult::from_row_ranges(ranges))?
             .plan()

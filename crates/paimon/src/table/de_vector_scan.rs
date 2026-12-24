@@ -38,13 +38,17 @@ use std::time::{Duration, Instant};
 /// every input batch of a lateral vector query.
 #[derive(Debug, Clone)]
 pub struct PreparedVectorSearchFilter {
-    table: Table,
+    pub(super) table: super::SnapshotRead,
     include_row_ids: Arc<RoaringTreemap>,
 }
 
 impl PreparedVectorSearchFilter {
     pub fn table(&self) -> &Table {
         &self.table
+    }
+
+    pub fn snapshot(&self) -> Option<&crate::spec::Snapshot> {
+        self.table.snapshot()
     }
 
     pub fn include_row_ids(&self) -> &Arc<RoaringTreemap> {
@@ -65,17 +69,25 @@ impl Table {
         &self,
         filter: Predicate,
     ) -> crate::Result<Option<PreparedVectorSearchFilter>> {
+        self.prepare_indexed_filter_at(filter, None).await
+    }
+
+    pub(super) async fn prepare_indexed_filter_at(
+        &self,
+        filter: Predicate,
+        selection: Option<super::ReadSnapshot>,
+    ) -> crate::Result<Option<PreparedVectorSearchFilter>> {
         let core = CoreOptions::new(self.schema().options());
         core.ensure_read_authorized()?;
         if !core.data_evolution_enabled() {
             return Ok(None);
         }
-        let plan = DeVectorScan::new(self, Some(&filter), None, None)
-            .plan()
-            .await?;
+        let mut scan = DeVectorScan::new(self, Some(&filter), None, None);
+        scan.table.selection = selection;
+        let plan = scan.plan().await?;
         if plan.skip_search {
             return Ok(Some(PreparedVectorSearchFilter {
-                table: plan.table.copy_with_pinned_snapshot(None),
+                table: plan.table.with_snapshot(None),
                 include_row_ids: Arc::new(RoaringTreemap::new()),
             }));
         }
@@ -138,11 +150,11 @@ impl Table {
         options.ensure_read_authorized()?;
         let Some(snapshot) = crate::table::time_travel::resolve_snapshot(self).await? else {
             return Ok(PreparedVectorSearchFilter {
-                table: self.copy_with_pinned_snapshot(None),
+                table: super::SnapshotRead::new(self.clone()).with_snapshot(None),
                 include_row_ids: Arc::new(RoaringTreemap::new()),
             });
         };
-        let table = self.copy_with_pinned_snapshot(Some(&snapshot));
+        let table = super::SnapshotRead::new(self.clone()).with_snapshot(Some(&snapshot));
         // The candidate scan uses the prefilter policy, while the captured table
         // retains its own options for subsequent reads.
         let mode = match options.scalar_prefilter_search_mode()? {
@@ -155,6 +167,7 @@ impl Table {
             ("scalar-index.search-mode".into(), mode.into()),
             (SCALAR_INDEX_MAX_SELECTION_RANGES.into(), "0".into()),
         ]));
+        let filter_table = super::SnapshotRead::new(filter_table).with_snapshot(Some(&snapshot));
         let include_row_ids = matching_row_ids_for_filter(&filter_table, &filter, None).await?;
         Ok(PreparedVectorSearchFilter {
             table,
@@ -164,7 +177,7 @@ impl Table {
 }
 
 pub(super) struct DeVectorScan {
-    table: Table,
+    pub(super) table: super::SnapshotRead,
     filter: Option<Predicate>,
     include_row_ids: Option<Arc<RoaringTreemap>>,
     prepared_filter: Option<PreparedVectorSearchFilter>,
@@ -178,7 +191,7 @@ impl DeVectorScan {
         prepared_filter: Option<&PreparedVectorSearchFilter>,
     ) -> Self {
         Self {
-            table: table.clone(),
+            table: super::SnapshotRead::new(table.clone()),
             filter: filter.cloned(),
             include_row_ids: include_row_ids.cloned(),
             prepared_filter: prepared_filter.cloned(),
@@ -190,7 +203,7 @@ impl DeVectorScan {
 /// Query vectors and search options belong to the reader, not to this plan.
 #[derive(Clone)]
 pub(super) struct DeVectorScanPlan {
-    pub(super) table: Table,
+    pub(super) table: super::SnapshotRead,
     pub(super) index_entries: Vec<IndexManifestEntry>,
     pub(super) include_row_ids: Option<Arc<RoaringTreemap>>,
     pub(super) filter: Option<Predicate>,
@@ -203,7 +216,7 @@ pub(super) struct DeVectorScanPlan {
 }
 
 impl DeVectorScanPlan {
-    fn empty(table: Table, timing: Option<DeVectorScanTiming>) -> Self {
+    fn empty(table: super::SnapshotRead, timing: Option<DeVectorScanTiming>) -> Self {
         Self {
             table,
             skip_search: true,
@@ -253,7 +266,7 @@ impl Scan for DeVectorScan {
         let execution_table = self
             .prepared_filter
             .as_ref()
-            .map(PreparedVectorSearchFilter::table)
+            .map(|p| &p.table)
             .unwrap_or(&self.table);
         let core = CoreOptions::new(execution_table.schema().options());
         core.ensure_read_authorized()?;
@@ -277,17 +290,14 @@ impl Scan for DeVectorScan {
 
         let snapshot_manager = execution_table.snapshot_manager();
         let snapshot_start = timing_enabled.then(Instant::now);
-        let snapshot = crate::table::time_travel::resolve_snapshot(execution_table).await?;
+        let snapshot = execution_table.resolve_read_snapshot().await?;
         if let Some(timing) = &mut plan.timing {
             timing.snapshot = snapshot_start.map_or(Duration::ZERO, |start| start.elapsed());
         }
         let Some(snapshot) = snapshot else {
             return Ok(plan);
         };
-        plan.table = match self.prepared_filter.as_ref() {
-            Some(prepared) => prepared.table().clone(),
-            None => execution_table.copy_with_pinned_snapshot(Some(&snapshot)),
-        };
+        plan.table = execution_table.clone().with_snapshot(Some(&snapshot));
         plan.next_row_id = snapshot.next_row_id();
 
         plan.filter = self.filter.clone();

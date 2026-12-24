@@ -1820,14 +1820,14 @@ async fn test_file_key_ranges_matches_file_metadata() {
     let projected = run_sql(&ctx, &format!("SELECT file_path FROM paimon.default.{FIXTURE_TABLE}$file_key_ranges WHERE record_count > 0 LIMIT 1")).await;
     assert_eq!(projected[0].num_rows(), 1);
     assert_eq!(projected[0].num_columns(), 1);
-    let empty = table.copy_with_pinned_snapshot(None);
-    let batches: Vec<_> = read_metadata(empty, "file_key_ranges")
-        .await
+    let empty = table
+        .new_system_read("file_key_ranges")
         .unwrap()
-        .try_collect()
+        .with_snapshot(None)
+        .read()
         .await
         .unwrap();
-    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(empty.num_rows(), 0);
 }
 
 #[tokio::test]

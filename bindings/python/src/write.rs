@@ -747,7 +747,7 @@ impl UpdateContext {
     ) -> PyResult<Arc<ArrowSchema>> {
         let table = match source {
             paimon::table::MergeSource::Batches(batches) => return Ok(batches[0].schema()),
-            paimon::table::MergeSource::Table(table) => table,
+            paimon::table::MergeSource::Table { table, .. } => table,
             paimon::table::MergeSource::SelfTable => &self.table,
         };
         // Compile conditions against the same metadata schema that core uses
@@ -767,7 +767,10 @@ impl UpdateContext {
         self.ensure_unplanned()?;
         let source = match source {
             Some(source) => match source.extract::<PyRef<crate::table::PyTable>>() {
-                Ok(table) => paimon::table::MergeSource::Table(table.inner.clone()),
+                Ok(table) => paimon::table::MergeSource::table(table.inner.clone()),
+                Err(_) if source.is_instance_of::<crate::read::PyReadBuilder>() => source
+                    .extract::<PyRef<crate::read::PyReadBuilder>>()?
+                    .merge_source()?,
                 Err(_) => paimon::table::MergeSource::Batches(arrow_table_batches(source)?),
             },
             None => paimon::table::MergeSource::SelfTable,
@@ -1194,6 +1197,22 @@ pub struct PyStreamTableUpdate {
 
 #[pymethods]
 impl PyStreamTableUpdate {
+    /// Match rows at this snapshot without changing the table used for publication.
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.context
+            .inner
+            .with_snapshot(match snapshot {
+                Some(snapshot) => snapshot.read_snapshot(),
+                None => paimon::table::ReadSnapshot::new(None),
+            })
+            .map_err(to_py_err)?;
+        Ok(slf)
+    }
+
     fn with_plan<'py>(
         mut slf: PyRefMut<'py, Self>,
         plan: &crate::read::PyPlan,
@@ -1326,6 +1345,22 @@ impl PyStreamTableUpdate {
 
 #[pymethods]
 impl PyBatchTableUpdate {
+    /// Match rows at this snapshot without changing the table used for publication.
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.context
+            .inner
+            .with_snapshot(match snapshot {
+                Some(snapshot) => snapshot.read_snapshot(),
+                None => paimon::table::ReadSnapshot::new(None),
+            })
+            .map_err(to_py_err)?;
+        Ok(slf)
+    }
+
     fn with_plan<'py>(
         mut slf: PyRefMut<'py, Self>,
         plan: &crate::read::PyPlan,

@@ -69,7 +69,10 @@ impl Table {
             core.legacy_partition_name(),
         )?;
 
-        partition_stats_from_entries(list_partition_entries(self).await?, &computer)
+        partition_stats_from_entries(
+            list_partition_entries(&super::SnapshotRead::new(self.clone())).await?,
+            &computer,
+        )
     }
 
     /// List all partition values present in the selected snapshot.

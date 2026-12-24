@@ -304,7 +304,7 @@ impl PlanContext {
                 .map(PreparedVectorSearchFilter::include_row_ids)
                 .or(include_row_ids)
                 .cloned(),
-            prepared_snapshot: prepared.map(|filter| filter.table().travel_snapshot().cloned()),
+            prepared_snapshot: prepared.map(|filter| filter.snapshot().cloned()),
         })
     }
 }
@@ -366,6 +366,14 @@ impl VectorScan {
         })
     }
 
+    pub(super) fn with_selection(mut self, head: Option<super::ReadSnapshot>) -> Self {
+        match &mut self.scan {
+            VectorScanKind::DataEvolution(scan) => scan.table.selection = head,
+            VectorScanKind::PrimaryKey(scan) => scan.table.selection = head,
+        }
+        self
+    }
+
     pub(super) fn with_options(
         mut self,
         options: &HashMap<String, String>,
@@ -403,7 +411,7 @@ impl VectorScan {
                         &self.context.column,
                     )?;
                 }
-                let snapshot = plan.table.travel_snapshot().cloned();
+                let snapshot = plan.table.snapshot().cloned();
                 let (splits, scalar_prefilter_ranges) = if plan.skip_search {
                     (vec![], vec![])
                 } else {
@@ -472,14 +480,14 @@ impl VectorScan {
             .collect();
         let mut plan = scan.plan_for_bucket_vector_splits(splits)?;
         plan.payloads = payloads;
-        let snapshot = match self
+        let snapshot = match scan
             .table
-            .travel_snapshot()
+            .snapshot()
             .filter(|snapshot| snapshot.id() == plan.snapshot_id)
         {
             Some(snapshot) => snapshot.clone(),
             None if plan.snapshot_id == 0 => {
-                self.table.resolve_read_snapshot().await?.ok_or_else(|| {
+                scan.table.resolve_read_snapshot().await?.ok_or_else(|| {
                     crate::Error::DataInvalid {
                         message: "Bucket search sources require a captured table snapshot".into(),
                         source: None,

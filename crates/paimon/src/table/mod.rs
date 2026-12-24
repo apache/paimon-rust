@@ -282,7 +282,8 @@ pub use postpone_fixed_bucket_write::{
     PostponeFixedBucketTableCommit, PostponeFixedBucketTableWrite,
 };
 pub use postpone_fixed_bucket_write_builder::PostponeFixedBucketWriteBuilder;
-pub use read_builder::ReadBuilder;
+pub(crate) use read_builder::SnapshotRead;
+pub use read_builder::{ReadBuilder, ReadSnapshot};
 pub use rest_env::RESTEnv;
 pub use scan_stats::ScanStats;
 pub use schema_manager::SchemaManager;
@@ -316,26 +317,10 @@ use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAUL
 use crate::io::FileIO;
 use crate::spec::{
     bucket_path, bucket_path_under, scan_selectors, BinaryRow, CoreOptions, DataField,
-    PartitionComputer, Snapshot, TableSchema, SCAN_SNAPSHOT_ID_OPTION,
+    PartitionComputer, Snapshot, TableSchema,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-/// A captured read view. Absence of this enum means that the view is unresolved.
-#[derive(Debug, Clone)]
-enum ReadSnapshot {
-    Empty,
-    Snapshot(Arc<Snapshot>, Arc<tokio::sync::OnceCell<()>>),
-}
-
-impl ReadSnapshot {
-    fn snapshot(&self) -> Option<&Snapshot> {
-        match self {
-            Self::Empty => None,
-            Self::Snapshot(snapshot, _) => Some(snapshot),
-        }
-    }
-}
 
 /// Table represents a table in the catalog.
 #[derive(Debug, Clone)]
@@ -723,7 +708,9 @@ impl Table {
         let (response, current) = rest_env
             .table_query_auth(self.schema.id(), self.schema.fields(), select.clone())
             .await?;
-        self.validate_authorized_snapshot(rest_env).await?;
+        if let Some(view) = &self.travel_snapshot {
+            view.verify(self).await?;
+        }
         let fields =
             query_auth::historical_rule_fields(&response, current.fields(), self.schema.fields())?;
         Ok(Some(std::sync::Arc::new(
@@ -733,50 +720,6 @@ impl Table {
                 (current.id(), current.fields()),
             ),
         )))
-    }
-
-    /// A captured snapshot supplied across the API boundary is metadata, not
-    /// proof that its manifest lists belong to this table and branch. Verify
-    /// it once while the authoritative snapshot is available, then retain the
-    /// verified view even if the snapshot file expires during the query.
-    async fn validate_authorized_snapshot(&self, rest_env: &RESTEnv) -> Result<()> {
-        let Some(ReadSnapshot::Snapshot(snapshot, verified)) = &self.travel_snapshot else {
-            return Ok(());
-        };
-        verified
-            .get_or_try_init(|| async {
-                match self.snapshot_manager().get_snapshot(snapshot.id()).await {
-                    Ok(stored) if snapshot.has_same_read_metadata(&stored) => return Ok(()),
-                    Ok(_) | Err(crate::Error::SnapshotNotExist { .. }) => (),
-                    Err(error) => return Err(error),
-                }
-                // A tag can retain a view after expiration or after rollback
-                // reuses its snapshot id for a different commit.
-                // Cached tags cannot prove current snapshot retention.
-                let retained = self.tag_manager().list_all().await;
-                if retained.as_ref().is_ok_and(|tags| {
-                    tags.iter()
-                        .any(|(_, stored)| snapshot.has_same_read_metadata(stored))
-                }) {
-                    return Ok(());
-                }
-                if rest_env
-                    .load_snapshot(&self.branch)
-                    .await?
-                    .as_ref()
-                    .is_some_and(|stored| snapshot.has_same_read_metadata(stored))
-                {
-                    return Ok(());
-                }
-                // Failure of one optional source must not block a matching
-                // authoritative source. Preserve its error if none can verify.
-                retained?;
-                Err(query_auth::unsupported(
-                    "cannot verify the pinned snapshot against this table and branch",
-                ))
-            })
-            .await?;
-        Ok(())
     }
 
     /// Handed out once per catalog-managed table; wraps only after 2^64 loads.
@@ -1011,74 +954,13 @@ impl Table {
         })
     }
 
-    /// Create a read view pinned to an already resolved snapshot.
-    ///
-    /// Replaces any selector that originally resolved the snapshot with an
-    /// explicit `scan.snapshot-id`, so every subsequent scan stage observes the
-    /// same snapshot. The snapshot's schema is loaded when it differs from the
-    /// current table schema.
-    pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
-        self.schema
-            .core_options()
-            .ensure_type_paimon_served(&self.identifier.full_name())?;
-        let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
+    /// Resolve the historical row type independently of the batch scan.
+    async fn with_snapshot_schema(&self, snapshot: &Snapshot) -> Result<Self> {
+        let mut table = self.clone();
         if snapshot.schema_id() != self.schema.id() {
             table.use_snapshot_schema(snapshot.schema_id()).await?;
         }
         Ok(table)
-    }
-
-    /// Create a read view pinned to a snapshot from this table and branch,
-    /// preserving the current read schema and options other than scan selectors.
-    ///
-    /// Unlike time travel, pinning must not change the fields used by an already
-    /// planned query. The resolved snapshot is cached; query authorization
-    /// verifies its origin on first use before trusting its manifest lists.
-    /// `None` captures an empty view, which remains empty after later commits.
-    pub fn copy_with_pinned_snapshot(&self, snapshot: Option<&Snapshot>) -> Self {
-        let mut options = self.schema.options().clone();
-        for selector in scan_selectors() {
-            options.remove(selector);
-        }
-        options.remove("incremental-between-scan-mode");
-        options.remove("incremental-between-tag-to-snapshot");
-        options.insert(
-            "scan.mode".to_string(),
-            if snapshot.is_some() {
-                "from-snapshot"
-            } else {
-                "default"
-            }
-            .to_string(),
-        );
-        if let Some(snapshot) = snapshot {
-            options.insert(
-                SCAN_SNAPSHOT_ID_OPTION.to_string(),
-                snapshot.id().to_string(),
-            );
-        }
-
-        Self {
-            schema: self.schema.copy_with_replaced_options(options),
-            time_traveled: true,
-            travel_snapshot: Some(match snapshot {
-                Some(snapshot) => match &self.travel_snapshot {
-                    Some(view)
-                        if view
-                            .snapshot()
-                            .is_some_and(|known| known.has_same_read_metadata(snapshot)) =>
-                    {
-                        view.clone()
-                    }
-                    _ => ReadSnapshot::Snapshot(
-                        Arc::new(snapshot.clone()),
-                        Arc::new(tokio::sync::OnceCell::new()),
-                    ),
-                },
-                None => ReadSnapshot::Empty,
-            }),
-            ..self.clone()
-        }
     }
 
     /// Create a copy of this table with extra options merged in, switching to
@@ -1227,10 +1109,8 @@ impl Table {
             }
             // Resolved by this table's snapshot/tag manager rather than supplied
             // by a caller; its origin is already known.
-            table.travel_snapshot = Some(ReadSnapshot::Snapshot(
-                Arc::new(snapshot),
-                Arc::new(tokio::sync::OnceCell::new_with(Some(()))),
-            ));
+            table.travel_snapshot =
+                Some(ReadSnapshot::resolved(snapshot, table.query_auth_session));
         }
         Ok(table)
     }
@@ -1372,9 +1252,8 @@ impl Table {
         }))
     }
 
-    /// Whether this copy has a time-traveled schema or an explicitly pinned
-    /// read view (including an empty view). Ordinary writes and commits reject
-    /// it; row-level updates retain its snapshot as their conflict baseline.
+    /// Whether this table resolves a historical schema via time-travel options.
+    /// Batch snapshots belong to reads and do not change this flag.
     pub fn is_time_traveled(&self) -> bool {
         self.time_traveled
     }
@@ -1396,7 +1275,7 @@ impl Table {
     }
 
     /// Resolve the selected read view, reusing complete cached metadata or an
-    /// explicitly empty view. Read latest only when no view has been captured.
+    /// a dynamic selector. A batch read may independently choose a snapshot.
     pub async fn resolve_read_snapshot(&self) -> Result<Option<Snapshot>> {
         self.schema
             .core_options()

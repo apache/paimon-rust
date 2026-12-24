@@ -21,7 +21,7 @@ use super::DELETION_VECTORS_INDEX_TYPE;
 use crate::deletion_vector::DeletionVectorFactory;
 use crate::spec::{FileKind, IndexManifestEntry};
 use crate::table::index_file_path::IndexFileLocation;
-use crate::table::{merge_row_ranges, DeletionFile, RowRange, Table};
+use crate::table::{merge_row_ranges, DeletionFile, RowRange};
 use crate::Result;
 use std::collections::HashMap;
 
@@ -32,7 +32,7 @@ use std::collections::HashMap;
 /// helper joins index metadata with live data-file metadata before converting
 /// deleted positions to global row IDs.
 pub(crate) async fn deleted_row_ranges_for_data_evolution_dvs(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     index_entries: &[IndexManifestEntry],
 ) -> Result<Vec<RowRange>> {
     if !index_entries.iter().any(|entry| {

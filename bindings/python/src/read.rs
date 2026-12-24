@@ -32,8 +32,8 @@ use paimon::table::internal::{
     SplitPartitions,
 };
 use paimon::table::{
-    ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, RowRange,
-    StreamTableScan, Table, TableRead,
+    ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, ReadSnapshot,
+    RowRange, StreamTableScan, Table, TableRead,
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyBaseException, PyRuntimeError, PyTypeError, PyValueError};
@@ -44,6 +44,7 @@ use tokio::sync::Notify;
 
 use crate::error::to_py_err;
 use crate::predicate::dict_to_table_predicate;
+use crate::snapshot::PySnapshot;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -127,8 +128,36 @@ pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSpli
     Ok(out)
 }
 
+#[pyclass(name = "IndexedLookup", module = "pypaimon_rust")]
+pub struct PyIndexedLookup {
+    inner: paimon::table::IndexedLookup,
+    partitions: SplitPartitions,
+}
+
+#[pymethods]
+impl PyIndexedLookup {
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot::new(self.inner.snapshot().clone())
+    }
+
+    fn plan(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
+        let data_type = self.inner.field().data_type();
+        let values = keys
+            .try_iter()?
+            .map(|key| crate::predicate::py_to_datum(&key?, data_type))
+            .collect::<PyResult<Vec<_>>>()?;
+        let plan = crate::catalog::execute(py, self.inner.plan(values))?;
+        self.partitions
+            .capture_plan(plan)
+            .map(PyPlan::from)
+            .map_err(to_py_err)
+    }
+}
+
 #[pyclass(name = "ReadBuilder", module = "pypaimon_rust")]
 pub struct PyReadBuilder {
+    full_scan: bool,
+    snapshot: Option<ReadSnapshot>,
     table: Arc<Table>,
     projection: Option<Vec<String>>,
     read_type: Option<Vec<DataField>>,
@@ -145,6 +174,8 @@ impl PyReadBuilder {
     pub fn new(table: Arc<Table>) -> Self {
         Self {
             table,
+            snapshot: None,
+            full_scan: false,
             projection: None,
             read_type: None,
             limit: None,
@@ -155,6 +186,33 @@ impl PyReadBuilder {
             blob_parallelism: None,
             include_row_kind: false,
         }
+    }
+
+    fn ensure_snapshot_only(&self) -> PyResult<()> {
+        if self.projection.is_some()
+            || self.read_type.is_some()
+            || self.filter.is_some()
+            || self.partition_filter.is_some()
+            || self.row_ranges.is_some()
+            || self.limit.is_some()
+            || self.include_row_kind
+            || self.blob_parallelism.is_some()
+            || !self.case_sensitive
+        {
+            return Err(PyValueError::new_err(
+                "This operation accepts table options and a snapshot only",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge_source(&self) -> PyResult<paimon::table::MergeSource> {
+        self.ensure_snapshot_only()?;
+        Ok(paimon::table::MergeSource::Table {
+            table: Arc::clone(&self.table),
+            snapshot: self.snapshot.clone(),
+            full_scan: self.full_scan,
+        })
     }
 
     /// Build on a table copy resolved from scan options. Resolves time travel
@@ -193,7 +251,7 @@ impl PyReadBuilder {
         let Some((name, value)) = find_time_travel_selector(self.table.schema().options()) else {
             return Ok(());
         };
-        if self.table.has_resolved_travel_snapshot() {
+        if self.snapshot.is_some() || self.table.has_resolved_travel_snapshot() {
             return Ok(());
         }
         py.detach(|| runtime().block_on(self.table.resolve_read_snapshot()))
@@ -209,7 +267,9 @@ impl PyReadBuilder {
     /// scans resolve themselves.
     fn table_scan(&self) -> PyTableScan {
         PyTableScan {
+            full_scan: self.full_scan,
             table: Arc::clone(&self.table),
+            snapshot: self.snapshot.clone(),
             projection: self.projection.clone(),
             read_type: self.read_type.clone(),
             limit: self.limit,
@@ -230,6 +290,42 @@ impl PyReadBuilder {
 
 #[pymethods]
 impl PyReadBuilder {
+    /// Read all live files at the selected snapshot, ignoring startup windows.
+    fn with_full_scan(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
+        slf.full_scan = true;
+        slf
+    }
+
+    /// Bound batch planning and worker-side split validation by the same head.
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'_>,
+        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let table = Arc::clone(&slf.table);
+        py.detach(|| runtime().block_on(paimon::table::internal::validate_read_snapshot(&table)))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        slf.snapshot = Some(match snapshot {
+            Some(snapshot) => snapshot.read_snapshot(),
+            None => ReadSnapshot::new(None),
+        });
+        Ok(slf)
+    }
+
+    /// Validate and plan exact scalar lookups against the same captured head.
+    fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
+        self.ensure_snapshot_only()?;
+        let mut builder = self.table.new_read_builder();
+        if let Some(head) = &self.snapshot {
+            builder.with_snapshot(head.clone());
+        }
+        Ok(PyIndexedLookup {
+            inner: crate::catalog::execute(py, builder.new_indexed_lookup(key))?,
+            partitions: SplitPartitions::new(self.table.schema()).map_err(to_py_err)?,
+        })
+    }
+
     /// Project top-level columns by name.
     fn with_projection(mut slf: PyRefMut<'_, Self>, columns: Vec<String>) -> PyRefMut<'_, Self> {
         slf.projection = Some(columns);
@@ -416,7 +512,9 @@ impl PyReadBuilder {
     fn new_read(&self) -> PyTableRead {
         PyTableRead {
             for_merge: false,
+            full_scan: self.full_scan,
             table: Arc::clone(&self.table),
+            snapshot: self.snapshot.clone(),
             projection: self.projection.clone(),
             read_type: self.read_type.clone(),
             limit: self.limit,
@@ -430,6 +528,8 @@ impl PyReadBuilder {
 
 #[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
+    full_scan: bool,
+    snapshot: Option<ReadSnapshot>,
     table: Arc<Table>,
     projection: Option<Vec<String>>,
     read_type: Option<Vec<DataField>>,
@@ -544,6 +644,12 @@ impl PyTableScan {
 
     fn read_builder(&self) -> PyResult<paimon::table::ReadBuilder<'_>> {
         let mut builder = self.table.new_read_builder();
+        if self.full_scan {
+            builder.with_full_scan();
+        }
+        if let Some(head) = &self.snapshot {
+            builder.with_snapshot(head.clone());
+        }
         apply_read_config(
             &mut builder,
             PyReadProjection {
@@ -1033,6 +1139,8 @@ impl PyScanStats {
 
 #[pyclass(name = "TableRead", module = "pypaimon_rust")]
 pub struct PyTableRead {
+    full_scan: bool,
+    snapshot: Option<ReadSnapshot>,
     for_merge: bool,
     table: Arc<Table>,
     projection: Option<Vec<String>>,
@@ -1094,6 +1202,12 @@ impl PyTableRead {
         let splits = extract_splits(splits)?;
         py.detach(|| {
             let mut builder = self.table.new_read_builder();
+            if self.full_scan {
+                builder.with_full_scan();
+            }
+            if let Some(head) = &self.snapshot {
+                builder.with_snapshot(head.clone());
+            }
             apply_read_config(
                 &mut builder,
                 PyReadProjection {

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{
-    matching_row_ids_for_filter, shared_batch_include_row_ids, sorted_row_ids_to_row_ranges, Table,
+    matching_row_ids_for_filter, shared_batch_include_row_ids, sorted_row_ids_to_row_ranges,
     VectorSearch,
 };
 
@@ -54,7 +54,7 @@ pub(super) fn additional_queries(
 
 /// Candidates use global row IDs. Proofs are local to the indexed range.
 pub(super) async fn matching_candidates(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     predicate: &Predicate,
     from: u64,
     proven: Option<&RoaringTreemap>,

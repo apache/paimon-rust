@@ -88,7 +88,7 @@ struct FileProjection {
 }
 
 pub(super) async fn read(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     key_ranges: bool,
     projection: Option<&[usize]>,
     roots: Option<&FilePathRoots>,
@@ -146,7 +146,7 @@ struct FileRow {
     write_cols: Option<Vec<String>>,
 }
 
-pub(super) async fn plan_files(table: &Table) -> Result<crate::table::Plan> {
+pub(super) async fn plan_files(table: &crate::table::SnapshotRead) -> Result<crate::table::Plan> {
     let mut scan = table.new_read_builder().new_scan().with_scan_all_files();
     if let Some(bucket) = table.schema().core_options().scan_bucket()? {
         scan = scan.with_bucket(bucket)?;
@@ -155,7 +155,7 @@ pub(super) async fn plan_files(table: &Table) -> Result<crate::table::Plan> {
 }
 
 async fn collect_file_rows(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     fields: FileProjection,
     roots: Option<&FilePathRoots>,
 ) -> crate::Result<Vec<FileRow>> {

@@ -76,6 +76,7 @@ pub use scan::{FullTextScan, FullTextScanPlan};
 #[derive(Clone)]
 pub struct FullTextSearchBuilder<'a> {
     table: Cow<'a, Table>,
+    snapshot: Option<super::ReadSnapshot>,
     config: Arc<RwLock<FullTextSearchConfig>>,
 }
 
@@ -94,6 +95,7 @@ impl<'a> FullTextSearchBuilder<'a> {
     pub(crate) fn new(table: &'a Table) -> Self {
         Self {
             table: Cow::Borrowed(table),
+            snapshot: None,
             config: Arc::new(RwLock::new(FullTextSearchConfig::default())),
         }
     }
@@ -101,6 +103,7 @@ impl<'a> FullTextSearchBuilder<'a> {
     pub(crate) fn from_owned(table: Arc<Table>) -> FullTextSearchBuilder<'static> {
         FullTextSearchBuilder {
             table: Cow::Owned(table.as_ref().clone()),
+            snapshot: None,
             config: Arc::new(RwLock::new(FullTextSearchConfig::default())),
         }
     }
@@ -109,6 +112,7 @@ impl<'a> FullTextSearchBuilder<'a> {
     pub fn into_owned(self) -> FullTextSearchBuilder<'static> {
         FullTextSearchBuilder {
             table: Cow::Owned(self.table.into_owned()),
+            snapshot: self.snapshot,
             config: self.config,
         }
     }
@@ -118,6 +122,11 @@ impl<'a> FullTextSearchBuilder<'a> {
             .read()
             .expect("full-text search configuration lock poisoned")
             .clone()
+    }
+
+    pub fn with_snapshot(&mut self, snapshot: Option<&crate::spec::Snapshot>) -> &mut Self {
+        self.snapshot = Some(super::ReadSnapshot::new(snapshot));
+        self
     }
 
     /// Set the text column to search.
@@ -184,7 +193,7 @@ impl<'a> FullTextSearchBuilder<'a> {
     }
 
     pub fn new_scan(&self) -> crate::Result<FullTextScan> {
-        FullTextScan::new(&self.table, &self.config_snapshot())
+        FullTextScan::new(&self.table, &self.config_snapshot(), self.snapshot.clone())
     }
 
     pub fn new_read(&self) -> crate::Result<FullTextRead> {
@@ -194,7 +203,7 @@ impl<'a> FullTextSearchBuilder<'a> {
     pub(crate) fn new_scan_and_read(&self) -> crate::Result<(FullTextScan, FullTextRead)> {
         let config = self.config_snapshot();
         let read = FullTextRead::new(&self.table, &config)?;
-        let scan = FullTextScan::new(&self.table, &config)?;
+        let scan = FullTextScan::new(&self.table, &config, self.snapshot.clone())?;
         Ok((scan, read))
     }
 
@@ -238,7 +247,7 @@ impl<'a> FullTextSearchBuilder<'a> {
         }
 
         let read = FullTextRead::new(&self.table, &config)?;
-        let scan = FullTextScan::new(&self.table, &config)?;
+        let scan = FullTextScan::new(&self.table, &config, self.snapshot.clone())?;
         read.read(scan.scan().await?)
             .await?
             .new_read_builder()
@@ -267,7 +276,7 @@ fn resolves_to_pk_full_text_path(
 
 /// Evaluate a full-text search query against full-text indexes found in the index manifest.
 struct FullTextSearchEvaluation<'a> {
-    table: Option<&'a Table>,
+    table: Option<&'a super::SnapshotRead>,
     file_io: &'a FileIO,
     table_path: &'a str,
     table_options: &'a HashMap<String, String>,
@@ -650,7 +659,7 @@ fn is_full_text_index_file(index_file: &IndexFileMeta) -> bool {
 }
 
 async fn detail_data_ranges_for_table(
-    table: &Table,
+    table: &super::SnapshotRead,
     partition_filter: Option<&Predicate>,
 ) -> crate::Result<Vec<RowRange>> {
     let mut builder = table.new_read_builder();
@@ -671,7 +680,7 @@ async fn detail_data_ranges_for_table(
 
 #[cfg(test)]
 async fn read_raw_full_text_search(
-    table: &Table,
+    table: &super::SnapshotRead,
     search: &FullTextSearch,
     raw_ranges: &[RowRange],
     table_options: &HashMap<String, String>,
@@ -680,7 +689,7 @@ async fn read_raw_full_text_search(
 }
 
 async fn read_raw_full_text_search_filtered(
-    table: &Table,
+    table: &super::SnapshotRead,
     search: &FullTextSearch,
     raw_ranges: &[RowRange],
     table_options: &HashMap<String, String>,
@@ -702,7 +711,7 @@ async fn read_raw_full_text_search_filtered(
 }
 
 async fn plan_raw_full_text_splits(
-    table: &Table,
+    table: &super::SnapshotRead,
     search: &FullTextSearch,
     raw_ranges: &[RowRange],
     partition_filter: Option<&Predicate>,
@@ -718,7 +727,7 @@ async fn plan_raw_full_text_splits(
 }
 
 async fn read_raw_full_text_splits(
-    table: &Table,
+    table: &super::SnapshotRead,
     search: &FullTextSearch,
     raw_ranges: &[RowRange],
     table_options: &HashMap<String, String>,
@@ -1170,7 +1179,7 @@ mod tests {
         .unwrap()
         .with_include_row_ids(filter);
         let row_ranges = read_raw_full_text_search(
-            &table,
+            &super::super::SnapshotRead::new(table.clone()),
             &search,
             &[RowRange::new(0, 1)],
             table.schema().options(),

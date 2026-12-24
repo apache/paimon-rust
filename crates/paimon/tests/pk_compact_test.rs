@@ -339,9 +339,10 @@ async fn pk_compaction_merges_versions_and_preserves_sequences_deletes_and_histo
         assert_eq!(snapshot.commit_kind(), &CommitKind::COMPACT);
         assert_eq!(snapshot.total_record_count(), Some(4));
         assert_eq!(snapshot.delta_record_count(), Some(-2));
-        let old = table.copy_with_pinned_snapshot(Some(
-            &table.snapshot_manager().get_snapshot(3).await.unwrap(),
-        ));
+        let old = table
+            .copy_with_time_travel_strict([("scan.snapshot-id".into(), "3".into())].into())
+            .await
+            .unwrap();
         assert_eq!(rows(&old).await, expected);
         let reader = table.new_read_builder();
         let events = reader

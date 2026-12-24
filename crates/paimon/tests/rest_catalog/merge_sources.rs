@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[tokio::test]
 async fn historical_append_writers_do_not_require_query_read_grants() {
-    for empty in [false, true] {
+    for current in [false, true] {
         for policy in ["denied", "filter", "mask"] {
             let g = written(
                 "historical_append_target",
@@ -40,10 +40,14 @@ async fn historical_append_writers_do_not_require_query_read_grants() {
                 vec![people_rows(1..=2), people_rows(3..=3)],
             )
             .await;
-            let snapshot = g.table.snapshot_manager().get_snapshot(1).await.unwrap();
-            let target = g
-                .table
-                .copy_with_pinned_snapshot((!empty).then_some(&snapshot));
+            let target = if current {
+                g.table.clone()
+            } else {
+                g.table
+                    .copy_with_time_travel_strict([("scan.snapshot-id".into(), "1".into())].into())
+                    .await
+                    .unwrap()
+            };
             match policy {
                 "denied" => g.ctx.server.set_column_auth(
                     "default",
@@ -102,8 +106,7 @@ async fn historical_append_writers_do_not_require_query_read_grants() {
                 target.location().into(),
                 target.schema().clone(),
                 None,
-            )
-            .copy_with_pinned_snapshot((!empty).then_some(&snapshot));
+            );
             assert_refused(assembled.new_write_builder().new_write().err().unwrap());
             assert_refused(
                 assembled
@@ -147,13 +150,23 @@ async fn historical_insert_mutations_require_whole_target_grants_before_staging(
                             .concat(),
                         )
                     },
-                    vec![people_rows(1..=2), people_rows(3..=3)],
+                    if empty {
+                        vec![]
+                    } else {
+                        vec![people_rows(1..=2), people_rows(3..=3)]
+                    },
                 )
                 .await;
-                let snapshot = g.table.snapshot_manager().get_snapshot(1).await.unwrap();
-                let target = g
-                    .table
-                    .copy_with_pinned_snapshot((!empty).then_some(&snapshot));
+                let target = if empty {
+                    g.table.clone()
+                } else {
+                    g.table
+                        .copy_with_time_travel_strict(
+                            [("scan.snapshot-id".into(), "1".into())].into(),
+                        )
+                        .await
+                        .unwrap()
+                };
                 match policy {
                     "denied" => g.ctx.server.set_column_auth(
                         "default",
@@ -240,8 +253,7 @@ async fn historical_insert_mutations_require_whole_target_grants_before_staging(
                         (4, Some("new".into())),
                     ];
                     if empty {
-                        expected.push((1, Some("alice".into())));
-                        expected.sort();
+                        expected.retain(|(id, _)| *id == 1 || *id == 4);
                     }
                     assert_eq!(
                         id_names(&read_all(&g.table.new_read_builder()).await.unwrap()),
@@ -270,7 +282,7 @@ async fn historical_insert_mutations_require_whole_target_grants_before_staging(
                             .get_latest_snapshot_id()
                             .await
                             .unwrap(),
-                        Some(2)
+                        (!empty).then_some(2)
                     );
                 }
                 let selects = g
@@ -302,11 +314,14 @@ fn target() -> Table {
 }
 
 async fn merge(target: &Table, source: &Table, delete: bool) -> paimon::Result<()> {
+    merge_read(target, MergeSource::table(Arc::new(source.clone())), delete).await
+}
+async fn merge_read(target: &Table, source: MergeSource, delete: bool) -> paimon::Result<()> {
     let messages = target
         .new_write_builder()
         .new_update()?
         .merge_into(
-            MergeSource::Table(Arc::new(source.clone())),
+            source,
             vec![("id".into(), "id".into())],
             vec![WhenMatched {
                 condition: None,
@@ -373,16 +388,15 @@ async fn unrestricted_source_authorizes_empty_and_historical_tables() {
     .await;
     g.set_rules(&[], &[]);
     let snapshot = g.table.snapshot_manager().get_snapshot(1).await.unwrap();
-    for (index, view) in [
-        g.table.copy_with_pinned_snapshot(None),
-        g.table.copy_with_pinned_snapshot(Some(&snapshot)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    for (index, head) in [None, Some(&snapshot)].into_iter().enumerate() {
+        let source = MergeSource::Table {
+            table: Arc::new(g.table.clone()),
+            snapshot: Some(paimon::table::ReadSnapshot::new(head)),
+            full_scan: false,
+        };
         let target = target();
         write_batch(&target, people_batch(&[(1, "old")]), "seed").await;
-        merge(&target, &view, false).await.unwrap();
+        merge_read(&target, source, false).await.unwrap();
         let rows = id_names(&read_all(&target.new_read_builder()).await.unwrap());
         assert_eq!(
             rows,

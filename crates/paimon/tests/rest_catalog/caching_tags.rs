@@ -514,8 +514,13 @@ async fn pinned_snapshot_authorization_rejects_stale_cached_tag() {
         .unwrap();
 
     // The supplied snapshot has never passed authorization on this handle.
-    let view = table.copy_with_pinned_snapshot(Some(&snapshot));
-    let error = view.new_read_builder().new_scan().plan().await.unwrap_err();
+    let error = table
+        .new_read_builder()
+        .with_snapshot(Some(&snapshot))
+        .new_scan()
+        .plan()
+        .await
+        .unwrap_err();
     assert!(
         error
             .to_string()

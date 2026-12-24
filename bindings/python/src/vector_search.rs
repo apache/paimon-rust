@@ -51,6 +51,7 @@ fn build_distance_range(
 
 #[derive(Clone, Default)]
 struct SearchConfig {
+    snapshot: Option<Option<paimon::spec::Snapshot>>,
     column: Option<String>,
     limit: Option<usize>,
     distance_range: Option<VectorDistanceRange>,
@@ -65,6 +66,9 @@ impl SearchConfig {
         table: &'a Table,
     ) -> paimon::Result<paimon::table::BatchVectorSearchBuilder<'a>> {
         let mut builder = table.new_batch_vector_search_builder();
+        if let Some(snapshot) = &self.snapshot {
+            builder.with_snapshot(snapshot.as_ref());
+        }
         if let Some(column) = &self.column {
             builder.with_vector_column(column);
         }
@@ -109,6 +113,16 @@ impl PyVectorSearchBuilder {
 
 #[pymethods]
 impl PyVectorSearchBuilder {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        slf.inner.with_snapshot(snapshot);
+        slf
+    }
+
     fn with_vector_column(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
         slf.inner.with_vector_column(&name);
         slf
@@ -204,6 +218,16 @@ impl PyBatchVectorSearchBuilder {
 
 #[pymethods]
 impl PyBatchVectorSearchBuilder {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        slf.config.snapshot = Some(snapshot.cloned());
+        slf
+    }
+
     fn with_vector_column(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
         slf.config.column = Some(name);
         slf

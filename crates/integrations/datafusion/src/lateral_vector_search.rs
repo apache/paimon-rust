@@ -501,7 +501,7 @@ struct LateralVectorSearchExec {
 
 #[derive(Debug)]
 struct PinnedFilter {
-    table: Table,
+    head: paimon::table::ReadSnapshot,
     prepared: Option<PreparedVectorSearchFilter>,
 }
 
@@ -806,23 +806,24 @@ impl LateralVectorSearchExec {
         let pinned = target
             .get_or_try_init(|| async {
                 let snapshot = self.target_table.resolve_read_snapshot().await?;
-                let table = self
-                    .target_table
-                    .copy_with_pinned_snapshot(snapshot.as_ref());
+                let head = paimon::table::ReadSnapshot::new(snapshot.as_ref());
                 let prepared = match &self.filter {
                     Some(filter) => {
-                        table
+                        self.target_table
+                            .new_read_builder()
+                            .with_snapshot(head.clone())
                             .try_prepare_indexed_vector_search_filter(filter.clone())
                             .await?
                     }
                     None => None,
                 };
-                Ok::<_, paimon::Error>(PinnedFilter { table, prepared })
+                Ok::<_, paimon::Error>(PinnedFilter { head, prepared })
             })
             .await
             .map_err(|error| to_datafusion_table_error(error, self.target_table.identifier()))?;
-        let target_table = &pinned.table;
+        let target_table = &self.target_table;
         let mut builder = target_table.new_batch_vector_search_builder();
+        builder.with_snapshot(pinned.head.snapshot());
         builder
             .with_vector_column(&self.target_column)
             .with_query_vectors(query_vectors)
@@ -846,7 +847,7 @@ impl LateralVectorSearchExec {
         if self.params.limit.is_none() {
             if results.first().is_some_and(|r| r.row_ids().is_ok()) {
                 return self
-                    .read_de_range(target_table, results, batch, left_query_rows, batch_size)
+                    .read_de_range(&pinned.head, results, batch, left_query_rows, batch_size)
                     .await;
             }
             // PK positions are local to each query's physical splits.
@@ -875,7 +876,7 @@ impl LateralVectorSearchExec {
         }
 
         let joined = self
-            .read_top_k(target_table, results, &batch, &left_query_rows)
+            .read_top_k(&pinned.head, results, &batch, &left_query_rows)
             .await?;
         Ok(stream::iter([Ok(joined)]).boxed())
     }
@@ -893,7 +894,7 @@ impl LateralVectorSearchExec {
 
     async fn read_de_range(
         &self,
-        table: &Table,
+        head: &paimon::table::ReadSnapshot,
         results: Vec<GlobalIndexResult>,
         batch: RecordBatch,
         left_rows: Vec<usize>,
@@ -909,7 +910,13 @@ impl LateralVectorSearchExec {
             }
         }
         let schema = self.target_read_schema();
-        let rows = scan_target_rows(table, &schema, matches.keys().copied().collect()).await?;
+        let rows = scan_target_rows(
+            &self.target_table,
+            head,
+            &schema,
+            matches.keys().copied().collect(),
+        )
+        .await?;
         let exec = self.clone();
         let joined = rows.map(move |target| {
             let target = target?;
@@ -945,7 +952,7 @@ impl LateralVectorSearchExec {
 
     async fn read_top_k(
         &self,
-        target_table: &Table,
+        head: &paimon::table::ReadSnapshot,
         results: Vec<GlobalIndexResult>,
         batch: &RecordBatch,
         left_query_rows: &[usize],
@@ -975,7 +982,7 @@ impl LateralVectorSearchExec {
         let mut scores = self.params.range.map(|_| Vec::new());
         let read_schema = self.target_read_schema();
         let (target_batch, target_row_id_to_index) =
-            read_target_rows(target_table, &read_schema, &results).await?;
+            read_target_rows(&self.target_table, head, &read_schema, &results).await?;
 
         let mut left_indices = Vec::new();
         let mut right_indices = Vec::new();
@@ -1214,6 +1221,7 @@ fn collect_query_vectors(array: &ArrayRef) -> DFResult<(Vec<Vec<f32>>, Vec<usize
 
 async fn scan_target_rows(
     table: &Table,
+    head: &paimon::table::ReadSnapshot,
     target_schema: &ArrowSchemaRef,
     mut row_ids: Vec<u64>,
 ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
@@ -1235,6 +1243,7 @@ async fn scan_target_rows(
     let projection_refs = projection.iter().map(String::as_str).collect::<Vec<_>>();
 
     let mut read_builder = table.new_read_builder();
+    read_builder.with_snapshot(head.clone()).with_full_scan();
     read_builder
         .with_projection(&projection_refs)
         .map_err(to_datafusion_error)?
@@ -1277,6 +1286,7 @@ fn target_row_ids(batch: &RecordBatch) -> DFResult<&Int64Array> {
 
 async fn read_target_rows(
     table: &Table,
+    head: &paimon::table::ReadSnapshot,
     target_schema: &ArrowSchemaRef,
     results: &[ScoredRowIds],
 ) -> DFResult<(RecordBatch, HashMap<u64, u32>)> {
@@ -1284,7 +1294,7 @@ async fn read_target_rows(
         .iter()
         .flat_map(|result| result.row_ids.iter().copied())
         .collect::<Vec<_>>();
-    let batches = scan_target_rows(table, target_schema, row_ids)
+    let batches = scan_target_rows(table, head, target_schema, row_ids)
         .await?
         .try_collect::<Vec<_>>()
         .await?;

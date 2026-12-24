@@ -220,6 +220,20 @@ pub fn format_message_from_state(state: &[u8], location: &str) -> crate::Result<
     Ok(message)
 }
 
+/// A worker can supply an already resolved head. Check selectors without
+/// looking the snapshot up again (its snapshot file may have expired).
+pub async fn validate_read_snapshot(table: &Table) -> crate::Result<()> {
+    let options = table.schema().core_options();
+    options.validate_scan_options()?;
+    if options.has_time_travel_selector() {
+        let (adapted, _) =
+            super::time_travel::adapt_version(&table.tag_manager(), table.schema().options())
+                .await?;
+        crate::spec::CoreOptions::new(&adapted).try_time_travel_selector()?;
+    }
+    Ok(())
+}
+
 /// Resolve the specified scan selectors with the loaded table's metadata managers.
 /// An empty selector set leaves the choice of a default snapshot to the caller.
 pub async fn snapshot_for_scan(
@@ -495,4 +509,24 @@ pub async fn plan_full_text_with_partitions(
     let mut plan = scan.scan().await?;
     capture_search_partitions(&scan.table, &mut plan.splits)?;
     Ok(plan)
+}
+
+/// Reuse a REST session only after matching the read schema to catalog metadata.
+/// A captured read may intentionally use a newer schema than its snapshot.
+pub async fn copy_with_resolved_schema(
+    table: &Table,
+    schema: crate::spec::TableSchema,
+    branch: &str,
+) -> crate::Result<Table> {
+    if branch == table.branch()
+        && schema.id() != table.schema().id()
+        && schema.core_options().query_auth_enabled()
+    {
+        // A worker can restore a captured schema without any startup selector.
+        // Match it against the branch's schema file before retaining the session.
+        let mut resolved = table.clone();
+        resolved.use_snapshot_schema(schema.id()).await?;
+        return resolved.copy_with_resolved_schema(schema, branch);
+    }
+    table.copy_with_resolved_schema(schema, branch)
 }

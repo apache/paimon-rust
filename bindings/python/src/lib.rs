@@ -76,7 +76,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<catalog_version::PyGetTagResponse>()?;
     m.add_class::<catalog_version::PyTableSnapshot>()?;
     m.add_class::<table::PyTable>()?;
-    m.add_class::<table::PyIndexedLookup>()?;
+    m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<system_table::PySystemRead>()?;
     m.add_class::<index_build::PyGlobalIndexBuildBuilder>()?;
     m.add_class::<index_build::PyGlobalIndexBuildPlan>()?;

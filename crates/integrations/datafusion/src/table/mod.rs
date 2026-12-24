@@ -34,8 +34,8 @@ use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use paimon::spec::{
-    BigIntType, CoreOptions, DataField, DataType, Predicate, PredicateOperator, Snapshot,
-    ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
+    BigIntType, CoreOptions, DataField, DataType, Predicate, PredicateOperator, ROW_ID_FIELD_ID,
+    ROW_ID_FIELD_NAME,
 };
 use paimon::table::Table;
 
@@ -135,6 +135,7 @@ fn query_auth_output_schema(table: &Table, schema: ArrowSchemaRef) -> ArrowSchem
 #[derive(Debug, Clone)]
 pub struct PaimonTableProvider {
     table: Table,
+    pub(crate) snapshot: Option<paimon::table::ReadSnapshot>,
     schema: ArrowSchemaRef,
     schema_force_view_types: bool,
     table_definition: Option<String>,
@@ -163,6 +164,7 @@ impl PaimonTableProvider {
         );
         Ok(Self {
             table,
+            snapshot: None,
             schema,
             schema_force_view_types,
             table_definition,
@@ -214,8 +216,26 @@ impl PaimonTableProvider {
         &self.table
     }
 
-    pub(crate) fn with_pinned_snapshot(mut self, snapshot: &Snapshot) -> Self {
-        self.table = self.table.copy_with_pinned_snapshot(Some(snapshot));
+    /// Read a complete snapshot with the schema from logical planning.
+    pub fn with_snapshot(mut self, snapshot: impl Into<paimon::table::ReadSnapshot>) -> Self {
+        self.snapshot = Some(snapshot.into());
+        self
+    }
+
+    fn ensure_writable(&self) -> DFResult<()> {
+        if self.snapshot.is_some() {
+            return Err(datafusion::error::DataFusionError::Plan(
+                "Cannot write through a snapshot read".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_merge_on_read(mut self) -> Self {
+        self.table = self.table.copy_with_options(HashMap::from([(
+            "deletion-vectors.merge-on-read".into(),
+            "true".into(),
+        )]));
         self
     }
 
@@ -224,20 +244,6 @@ impl PaimonTableProvider {
             "scalar-index.search-mode".into(),
             "FULL".into(),
         )]));
-        self
-    }
-
-    pub(crate) fn with_primary_key_mutation_snapshot(
-        mut self,
-        snapshot: Option<&Snapshot>,
-    ) -> Self {
-        // Merge L0 versions before evaluating mutations, even when
-        // ordinary deletion-vector reads are compacted-only.
-        self.table = self.table.copy_with_options(HashMap::from([(
-            "deletion-vectors.merge-on-read".to_string(),
-            "true".to_string(),
-        )]));
-        self.table = self.table.copy_with_pinned_snapshot(snapshot);
         self
     }
 }
@@ -593,6 +599,9 @@ impl TableProvider for PaimonTableProvider {
             allows_spatial_envelope(&self.table),
         );
         let mut read_builder = self.table.new_read_builder();
+        if let Some(head) = &self.snapshot {
+            read_builder.with_snapshot(head.clone()).with_full_scan();
+        }
         read_builder.with_case_sensitive(case_sensitive);
         if let Some(indices) = projection {
             let read_type = indices
@@ -643,6 +652,7 @@ impl TableProvider for PaimonTableProvider {
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.ensure_writable()?;
         if self.table.is_branch_reference() {
             return Err(datafusion::error::DataFusionError::NotImplemented(format!(
                 "Writing to Paimon branch '{}' is not supported",
@@ -682,6 +692,7 @@ impl TableProvider for PaimonTableProvider {
         on: Expr,
         clauses: Vec<MergeIntoClause>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        self.ensure_writable()?;
         crate::merge_into::plan_merge(state, self.table.clone(), source, merge_schema, on, clauses)
     }
 
@@ -755,6 +766,32 @@ mod tests {
         let provider =
             PaimonTableProvider::try_new(table).expect("Failed to create table provider");
         (warehouse, provider)
+    }
+
+    #[tokio::test]
+    async fn snapshot_provider_cannot_be_a_merge_target() {
+        let (_warehouse, provider) = create_provider("partitioned_log_table").await;
+        let snapshot = provider
+            .table()
+            .resolve_read_snapshot()
+            .await
+            .unwrap()
+            .unwrap();
+        for head in [Some(&snapshot), None] {
+            let ctx = SessionContext::new();
+            let target = PaimonTableProvider::try_new(provider.table().clone())
+                .unwrap()
+                .with_snapshot(head);
+            ctx.register_table("pinned", Arc::new(target)).unwrap();
+            let df = ctx.sql("MERGE INTO pinned t USING (VALUES (1)) s(id) ON t.id = s.id WHEN MATCHED THEN DELETE").await.unwrap();
+            let error = df.create_physical_plan().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot write through a snapshot read"),
+                "{error}"
+            );
+        }
     }
 
     async fn plan_partitions(

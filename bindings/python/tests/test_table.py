@@ -684,6 +684,78 @@ def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
     assert main.snapshot_for_scan({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).id() == 1
 
 
+def test_read_builder_validates_snapshot_options(branch_tables):
+    main, _, _ = branch_tables
+    first = main.earliest_snapshot()
+    for options in ({"scan.mode": "compacted-full"}, {"scan.snapshot-id": "1", "scan.tag-name": "other"}):
+        schema = json.loads(main.schema_json())
+        schema["options"].update(options)
+        view = main.copy_with_resolved_schema(json.dumps(schema))
+        with pytest.raises(ValueError, match="scan.mode|selector"):
+            view.new_read_builder().with_snapshot(first)
+
+
+def test_pin_batch_scan_restores_tag_range_from_options_and_snapshot(branch_tables):
+    main, _, _ = branch_tables
+    main.create_tag("start", 1)
+    options = {"incremental-between": "start,main", "incremental-between-tag-to-snapshot": "true"}
+    import pickle
+
+    head = main.latest_snapshot()
+    restored = pickle.loads(pickle.dumps(head))
+    for snapshot in (head, restored):
+        builder = main.copy(options).new_read_builder().with_snapshot(snapshot)
+        scan = builder.new_scan()
+        assert len(scan.plan_files().files()) == 1
+        assert [row["id"] for batch in builder.new_read().read_arrow(scan.plan().splits())
+                for row in batch.to_pylist()] == [2]
+    earlier = main.copy(options).new_read_builder().with_snapshot(main.earliest_snapshot())
+    assert not earlier.new_scan().plan().splits()
+
+
+def test_pin_batch_scan_caps_delta_and_creation_time(branch_tables):
+    main, _, _ = branch_tables
+    first = main.earliest_snapshot()
+    delta = main.copy({"scan.mode": "latest-delta"})
+    builder = delta.new_read_builder().with_snapshot(first)
+    scan = builder.new_scan()
+    assert not builder.with_snapshot(None).new_scan().plan().splits()
+    assert scan.plan().snapshot_id() == 1
+    events = main.new_read_builder().with_snapshot(first)
+    assert events.new_incremental_scan(0, 2).plan().snapshot_id() == 1
+    assert not events.with_snapshot(None).new_incremental_scan(0, 2).plan().splits()
+    assert delta.new_read_builder().new_scan().plan().snapshot_id() == 2
+    future = str(main.latest_snapshot().commit_time_ms() + 86400000)
+    for key in ("scan.file-creation-time-millis", "scan.creation-time-millis"):
+        builder = main.copy({key: future}).new_read_builder().with_snapshot(first)
+        assert not builder.new_scan().plan().splits()
+        assert not builder.new_scan().plan_files().files()
+    assert len(main.new_read_builder().with_snapshot(first).new_scan().plan().splits()) == 1
+
+
+def test_full_scan_and_window_share_the_original_table(branch_tables):
+    main, _, _ = branch_tables
+    window = main.copy({"incremental-between": "1,2"})
+    head = main.latest_snapshot()
+    builder = window.new_read_builder().with_snapshot(head)
+    delta = builder.new_scan()
+    full = builder.with_full_scan().new_scan()
+
+    assert len(full.plan_files().files()) == 2
+    assert sorted(row["id"] for batch in builder.new_read().read_arrow(full.plan().splits())
+                  for row in batch.to_pylist()) == [1, 2]
+    assert len(delta.plan_files().files()) == 1
+    assert len(window.new_read_builder().new_scan().plan_files().files()) == 1
+
+
+def test_metadata_reads_capture_their_own_snapshot(branch_tables):
+    main, _, _ = branch_tables
+    first = main.earliest_snapshot()
+    assert main.new_system_read("files").with_snapshot(None).read().num_rows == 0
+    assert main.new_system_read("files").with_snapshot(first).read().num_rows == 1
+    assert main.new_system_read("files").read().num_rows == 2
+
+
 def test_branch_history_boundaries(branch_tables):
     main, blue, empty = branch_tables
     first = main.earliest_snapshot()

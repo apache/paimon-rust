@@ -238,6 +238,7 @@ impl HybridSearchRoute {
 #[derive(Clone)]
 pub struct HybridSearchRouteBuilder {
     table: Arc<Table>,
+    snapshot: super::ReadSnapshot,
     route: HybridSearchRoute,
     builder: RouteSearchBuilder,
 }
@@ -260,6 +261,10 @@ impl fmt::Debug for HybridSearchRouteBuilder {
 impl HybridSearchRouteBuilder {
     pub fn route(&self) -> &HybridSearchRoute {
         &self.route
+    }
+
+    pub fn snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot.snapshot()
     }
 
     pub fn table(&self) -> &Arc<Table> {
@@ -493,10 +498,10 @@ impl<'a> HybridSearchBuilder<'a> {
     pub async fn route_builders(&self) -> crate::Result<Vec<HybridSearchRouteBuilder>> {
         self.validate_global_configuration()?;
         let table = self
-            .resolve_pinned_route_table()
+            .route_read()
             .await?
-            .unwrap_or_else(|| self.table.copy_with_pinned_snapshot(None));
-        Ok(self.owned_route_builders(Arc::new(table)))
+            .unwrap_or_else(|| super::SnapshotRead::new(self.table.clone()).with_snapshot(None));
+        Ok(self.owned_route_builders(&table))
     }
 
     pub fn to_route_result(
@@ -550,13 +555,13 @@ impl<'a> HybridSearchBuilder<'a> {
         self.validate_global_search()?;
         // Resolve once even for an empty table or a retained tag. Re-resolving
         // selectors independently in the routes can observe different versions.
-        let (table, hits) = match self.resolve_pinned_route_table().await? {
+        let (table, hits) = match self.route_read().await? {
             Some(table) => {
                 let hits = self.execute_global_routes(&table, executor).await?;
                 (table, hits)
             }
             None => (
-                self.table.copy_with_pinned_snapshot(None),
+                super::SnapshotRead::new(self.table.clone()).with_snapshot(None),
                 ScoredRowIds::empty(),
             ),
         };
@@ -614,28 +619,39 @@ impl<'a> HybridSearchBuilder<'a> {
         Ok(())
     }
 
-    fn owned_route_builders(&self, table: Arc<Table>) -> Vec<HybridSearchRouteBuilder> {
+    fn owned_route_builders(&self, read: &super::SnapshotRead) -> Vec<HybridSearchRouteBuilder> {
         self.routes
             .iter()
             .map(|route| {
                 let builder = match route.kind {
                     HybridSearchRouteKind::Vector => {
                         RouteSearchBuilder::Vector(configure_vector_route_builder(
-                            super::VectorSearchBuilder::from_owned(table.clone()),
+                            {
+                                let mut builder =
+                                    super::VectorSearchBuilder::from_owned(read.table.clone());
+                                builder.with_snapshot(read.snapshot());
+                                builder
+                            },
                             route,
                             self.filter.as_ref(),
                         ))
                     }
                     HybridSearchRouteKind::FullText => {
                         RouteSearchBuilder::FullText(configure_full_text_route_builder(
-                            super::FullTextSearchBuilder::from_owned(table.clone()),
+                            {
+                                let mut builder =
+                                    super::FullTextSearchBuilder::from_owned(read.table.clone());
+                                builder.with_snapshot(read.snapshot());
+                                builder
+                            },
                             route,
                             self.filter.as_ref(),
                         ))
                     }
                 };
                 HybridSearchRouteBuilder {
-                    table: table.clone(),
+                    table: read.table.clone(),
+                    snapshot: read.selection.clone().expect("route has a captured read"),
                     route: route.clone(),
                     builder,
                 }
@@ -675,12 +691,12 @@ impl<'a> HybridSearchBuilder<'a> {
 
     async fn execute_global_routes(
         &self,
-        table: &Table,
+        table: &super::SnapshotRead,
         executor: Option<&dyn super::SearchTaskExecutor>,
     ) -> crate::Result<ScoredRowIds> {
         // Bound concurrent route work while retaining input order for float
         // accumulation and keeping each route's weight and limit attached to it.
-        let route_results = stream::iter(self.owned_route_builders(Arc::new(table.clone())))
+        let route_results = stream::iter(self.owned_route_builders(table))
             .map(|route| async move {
                 let result = route.execute_internal(executor).await?;
                 self.to_route_result(&route, result)
@@ -771,7 +787,7 @@ impl<'a> HybridSearchBuilder<'a> {
         // case is racy: a concurrent commit landing between the two route plans
         // would otherwise pick different snapshots. Preserve the resolved snapshot
         // itself so retained tags also work after the original snapshot expires.
-        let Some(route_table) = self.resolve_pinned_route_table().await? else {
+        let Some(route_table) = self.route_read().await? else {
             return Ok(Box::pin(stream::empty()));
         };
 
@@ -876,25 +892,25 @@ impl<'a> HybridSearchBuilder<'a> {
     /// Cache the resolved snapshot rather than just its id: retained tags must
     /// remain readable even when the original snapshot file has expired.
     /// `None` means the one resolved view is empty.
-    async fn resolve_pinned_route_table(&self) -> crate::Result<Option<Table>> {
-        if let Some(snapshot) = &self.pinned_snapshot {
-            return Ok(snapshot
-                .as_ref()
-                .map(|snapshot| self.table.copy_with_pinned_snapshot(Some(snapshot))));
-        }
-        Ok(super::time_travel::resolve_snapshot(self.table)
-            .await?
-            .map(|snapshot| self.table.copy_with_pinned_snapshot(Some(&snapshot))))
+    async fn route_read(&self) -> crate::Result<Option<super::SnapshotRead>> {
+        let snapshot = match &self.pinned_snapshot {
+            Some(head) => head.clone(),
+            None => self.table.resolve_read_snapshot().await?,
+        };
+        Ok(snapshot
+            .as_ref()
+            .map(|s| super::SnapshotRead::new(self.table.clone()).with_snapshot(Some(s))))
     }
 
     /// Consume the raw vector candidates, retaining their source files
     /// and pinned snapshot for fusion before materialization.
     async fn pk_vector_route(
         &self,
-        table: &Table,
+        table: &super::SnapshotRead,
         route: &HybridSearchRoute,
     ) -> crate::Result<PkRoute> {
-        let builder = self.vector_route_builder(table, route);
+        let mut builder = self.vector_route_builder(table, route);
+        builder.with_snapshot(table.snapshot());
         let (scan, read) = builder.new_scan_and_read()?;
         let result = read.search_primary_key(scan.plan().await?).await?;
         let candidates = take_only_result(result.candidates, "vector search")?;
@@ -987,7 +1003,7 @@ impl<'a> HybridSearchBuilder<'a> {
 
     async fn pk_full_text_route(
         &self,
-        table: &Table,
+        table: &super::SnapshotRead,
         core: &CoreOptions<'_>,
         route: &HybridSearchRoute,
     ) -> crate::Result<PkRoute> {
@@ -1304,28 +1320,26 @@ struct WeightedRouteResult {
     weight: f32,
 }
 
-fn rank_read_table(results: &[HybridSearchWeightedResult]) -> Option<&Table> {
+fn rank_read_table(results: &[HybridSearchWeightedResult]) -> Option<&super::SnapshotRead> {
     let mut nonempty = results.iter().filter(|result| !result.result.is_empty());
     let Some(first) = nonempty.next() else {
         return results
             .iter()
-            .filter_map(|result| result.result.table())
-            .find(|table| table.is_time_traveled());
+            .filter_map(|result| result.result.source_read())
+            .find(|table| table.selection.is_some());
     };
-    let table = first.result.table()?;
-    if !table.is_time_traveled() {
-        return None;
-    }
+    let table = first.result.source_read()?;
+    table.selection.as_ref()?;
     for result in nonempty {
-        let other = result.result.table()?;
+        let other = result.result.source_read()?;
         if table.identifier() != other.identifier()
             || table.location() != other.location()
             || !table.file_io().shares_backend(other.file_io())
             || table.branch() != other.branch()
             || table.schema() != other.schema()
             || first.result.snapshot_id() != result.result.snapshot_id()
-            || table.travel_snapshot() != other.travel_snapshot()
-            || !other.is_time_traveled()
+            || table.snapshot() != other.snapshot()
+            || other.selection.is_none()
         {
             return None;
         }
@@ -2509,16 +2523,15 @@ mod pk_hybrid_tests {
         builder.with_limit(2);
 
         let pinned = builder
-            .resolve_pinned_route_table()
+            .route_read()
             .await
             .expect("pinning must succeed")
             .expect("read-latest path must pin a snapshot");
-        // First commit -> snapshot 1; the pinned copy targets exactly it.
-        assert_eq!(
-            pinned.schema().options().get(SCAN_SNAPSHOT_ID_OPTION),
-            Some(&"1".to_string()),
-            "read-latest hybrid must pin the resolved latest snapshot id"
-        );
+        assert_eq!(pinned.snapshot().unwrap().id(), 1);
+        assert!(!pinned
+            .schema()
+            .options()
+            .contains_key(SCAN_SNAPSHOT_ID_OPTION));
         let route = builder
             .pk_vector_route(&pinned, &builder.routes[0])
             .await

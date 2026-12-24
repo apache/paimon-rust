@@ -121,7 +121,8 @@ impl FullTextRead {
                 message: "Scheduled full-text search requires a data-evolution table".into(),
             });
         }
-        let table = self.table.copy_with_pinned_snapshot(plan.snapshot());
+        let table =
+            crate::table::SnapshotRead::new(self.table.clone()).with_snapshot(plan.snapshot());
         let table = std::sync::Arc::new(table);
         if self.context.primary_key_field_id.is_some() {
             let partition_pruner = self.context.filter.as_ref().and_then(|filter| {
@@ -227,7 +228,7 @@ impl FullTextRead {
                 .search_route(&source, &self.search.query_text, self.search.limit)
                 .await?;
             return crate::table::GlobalIndexResult::from_full_text_primary_key(
-                table,
+                table.table.clone(),
                 result.snapshot_id,
                 result.candidates,
                 result.splits,

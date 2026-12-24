@@ -123,7 +123,7 @@ impl PaimonTableScan<'_> {
         only_read_real_buckets: bool,
     ) -> crate::Result<FileScanPlan> {
         let options = self.table.schema().core_options();
-        if options.has_incremental_scan() {
+        if !self.full_scan && options.has_incremental_scan() {
             let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok(FileScanPlan {
                     files: Vec::new(),

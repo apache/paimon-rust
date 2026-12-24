@@ -314,7 +314,12 @@ async fn reads_and_extends_java_appended_centroid_shards_and_batch_bitmaps() {
             .unwrap()
     };
     let before_delete = table.snapshot_manager().get_snapshot(9).await.unwrap();
-    let historical = table.copy_with_pinned_snapshot(Some(&before_delete));
+    let historical = table
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), before_delete.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     assert_eq!(search(&historical, "v", Some(tag("new")), 1).await, [4]);
     assert!(search(&table, "v", Some(tag("new")), 1).await.is_empty());
     assert_eq!(search(&table, "v", Some(tag("old")), 1).await, [2]);

@@ -98,16 +98,15 @@ impl ShardTableUpdater {
             "scalar-index.search-mode".into(),
             "FULL".into(),
         )]));
-        let (table, plan) = match plan {
-            Some(plan) => {
-                let (table, _, plan) = authorize_row_id_plan(&table, plan).await?;
-                (table, plan)
-            }
+        let plan = match plan {
+            Some(plan) => authorize_row_id_plan(&table, plan).await?.1,
             None => {
-                let snapshot = super::time_travel::resolve_snapshot(&table).await?;
-                let table = table.copy_with_pinned_snapshot(snapshot.as_ref());
-                let plan = table.new_read_builder().new_scan().plan_all().await?;
-                (table, plan)
+                table
+                    .new_read_builder()
+                    .new_scan()
+                    .plan_full_snapshot()
+                    .await?
+                    .0
             }
         };
         let splits = select_shard(plan, shard, shard_count)?;

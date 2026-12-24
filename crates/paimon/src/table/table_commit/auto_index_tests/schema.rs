@@ -667,7 +667,16 @@ async fn full_text_analyzer_change_rebuilds_same_shard_tokens() {
         "lower-case=true is the native default"
     );
     assert_eq!(text_matches(&original, "mixed", "fast").await, vec![0]);
-    let historical = original.copy_with_pinned_snapshot(Some(&latest(&original).await));
+    let historical = original
+        .copy_with_time_travel_strict(
+            [(
+                "scan.snapshot-id".into(),
+                latest(&original).await.id().to_string(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
 
     let changed = evolve(
         &original,

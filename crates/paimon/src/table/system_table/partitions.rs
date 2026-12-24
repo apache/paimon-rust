@@ -29,7 +29,6 @@ use jiff::tz::TimeZone;
 
 use crate::catalog::{list_partition_entries, FileSystemPartitionEntry};
 use crate::spec::{BinaryRow, DataField, Datum, FileKind, IndexManifest, IndexManifestEntry};
-use crate::table::Table;
 use crate::Result;
 
 use super::row_string_cast::{format_field_in_zone, format_row_field_as_java_object_string};
@@ -66,22 +65,22 @@ pub(super) fn partitions_schema() -> SchemaRef {
         .clone()
 }
 
-pub(super) async fn read(table: &Table, projection: Option<&[usize]>) -> Result<RecordBatch> {
+pub(super) async fn read(
+    table: &crate::table::SnapshotRead,
+    projection: Option<&[usize]>,
+) -> Result<RecordBatch> {
     // Java PartitionsTable uses time travel or latest for deletion counts.
     // A startup window applies only to the partition entries themselves.
     let options = table.schema().core_options();
-    let pinned;
-    let source = if options.incremental_or_creation_time_option().is_some() {
-        table
-    } else {
+    let mut source = table.clone();
+    if source.selection.is_none() && options.incremental_or_creation_time_option().is_none() {
         let snapshot = table.resolve_read_snapshot().await?;
-        pinned = table.copy_with_pinned_snapshot(snapshot.as_ref());
-        &pinned
-    };
-    let entries = list_partition_entries(source).await?;
+        source = source.with_snapshot(snapshot.as_ref());
+    }
+    let entries = list_partition_entries(&source).await?;
     let needs_deletions = projection.is_none_or(|columns| columns.contains(&DELETED_RECORD_COUNT));
     let deletions = if needs_deletions && options.deletion_vectors_enabled() {
-        deleted_record_counts(source).await?
+        deleted_record_counts(&source).await?
     } else {
         HashMap::new()
     };
@@ -95,7 +94,9 @@ pub(super) async fn read(table: &Table, projection: Option<&[usize]>) -> Result<
     )
 }
 
-async fn deleted_record_counts(table: &Table) -> Result<HashMap<Vec<u8>, Option<i64>>> {
+async fn deleted_record_counts(
+    table: &crate::table::SnapshotRead,
+) -> Result<HashMap<Vec<u8>, Option<i64>>> {
     let Some(snapshot) = table.resolve_read_snapshot().await? else {
         return Ok(HashMap::new());
     };

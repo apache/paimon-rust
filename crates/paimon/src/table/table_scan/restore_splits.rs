@@ -44,12 +44,16 @@ impl RestoreSource {
         streaming: bool,
         splits: &[DataSplit],
     ) -> crate::Result<(Self, Plan)> {
-        let incremental = base.table.schema().core_options().has_incremental_scan();
+        let incremental =
+            !base.full_scan && base.table.schema().core_options().has_incremental_scan();
         let mismatch = || {
             super::super::query_auth::unsupported(
                 "transported splits do not match the incremental window",
             )
         };
+        if streaming && base.full_scan {
+            return Err(mismatch());
+        }
         let source = if streaming && base.table.schema().core_options().latest_delta() {
             // This batch-only mode uses the streaming split flag. Recheck only
             // its captured delta, even if a newer snapshot has been published.
@@ -59,6 +63,10 @@ impl RestoreSource {
                     .into_iter()
                     .collect(),
             )
+        } else if streaming && incremental && base.read_snapshot().is_some() {
+            // The wire split records the batch end. Replanning against today's
+            // EARLIEST can reject a pruned prefix or move a timestamp tie.
+            Self::BatchEvents(Self::batch_event_lists(base, scan, snapshot, splits).await?)
         } else if streaming {
             // Java uses the same wire flag for a checkpoint delta and a
             // combined batch. Check the actual files before applying startup
@@ -80,24 +88,33 @@ impl RestoreSource {
                     "transported splits do not match the creation-time selection",
                 ));
             }
-            // Only the new EARLIEST can be ambiguous: before expiration it
-            // may have been the first snapshot at or after the requested time.
-            // Explicit file-time cutoffs are never affected by retention.
+            // A creation-time scan can select a complete snapshot below the
+            // captured head. After its predecessor expires that snapshot may
+            // now look like a file-time scan. Only EARLIEST can be ambiguous.
+            let below_head = base
+                .read_snapshot()
+                .and_then(|view| view.snapshot())
+                .is_some_and(|head| snapshot.id() < head.id());
             let mut cutoff = since;
-            if let Some(time) =
-                since.filter(|time| snapshot.id() > 1 && snapshot.time_millis() as i64 > *time)
-            {
-                if base
-                    .table
-                    .schema()
-                    .core_options()
-                    .scan_creation_time_millis()?
-                    .is_some()
+            if let Some(time) = since {
+                let first_retained = snapshot.id() > 1
+                    && snapshot.time_millis() as i64 > time
+                    && base
+                        .table
+                        .schema()
+                        .core_options()
+                        .scan_creation_time_millis()?
+                        .is_some()
                     && base.table.snapshot_manager().earliest_snapshot_id().await?
-                        == Some(snapshot.id())
-                    && contains_older_file(splits, snapshot.id(), time)?
+                        == Some(snapshot.id());
+                if first_retained
+                    && (below_head || contains_older_file(splits, snapshot.id(), time)?)
                 {
                     cutoff = None;
+                } else if below_head {
+                    return Err(super::super::query_auth::unsupported(
+                        "transported splits do not match the creation-time selection",
+                    ));
                 }
             }
             Self::Snapshot(cutoff)
@@ -117,41 +134,53 @@ impl RestoreSource {
                 "transported splits do not match the incremental window",
             )
         };
-        // SPLIT_V1 already pins the end. Only tags and equal timestamps can
-        // leave a choice of starting commit after a tag change or expiration.
+        // SPLIT_V1 fixes the end. Resolve stable tags with the same priority
+        // as planning. Only timestamp ties need the transported files below.
         let options = base.table.schema().core_options();
         let manager = base.table.snapshot_manager();
         let end_id = snapshot.id();
+        let head = base.read_snapshot().and_then(|view| view.snapshot());
         let earliest = manager.earliest_snapshot_id().await?.ok_or_else(mismatch)?;
         let mut first = earliest;
-        let mut by_tag = false;
         let mut tied_start = None;
         if let Some((start, end)) = options.incremental_between()? {
-            // Only a pair of numeric tags overrides matching IDs. If a tag
-            // disappeared, a surviving tag can explain a different end ID.
             let tags = base.table.tag_manager();
-            let ids = start.parse::<i64>().ok().zip(end.parse::<i64>().ok());
-            by_tag = match ids {
-                Some((_, to)) if to == end_id => {
-                    tags.tag_exists(start).await? && tags.tag_exists(end).await?
+            let pair = tags
+                .get_for_scan(start)
+                .await?
+                .zip(tags.get_for_scan(end).await?);
+            let (from, to) = match pair {
+                Some((from, to)) if options.incremental_between_tag_to_snapshot()? => {
+                    (from.id(), to.id())
                 }
-                Some(_) => tags.tag_exists(start).await? || tags.tag_exists(end).await?,
-                None => true,
+                Some(_) => return Err(mismatch()),
+                None => start
+                    .parse::<i64>()
+                    .ok()
+                    .zip(end.parse::<i64>().ok())
+                    .ok_or_else(mismatch)?,
             };
-            if by_tag && options.incremental_between_tag_to_snapshot()? {
-                first = first.max(2);
-            } else if let Some((from, _)) =
-                ids.filter(|(from, to)| !by_tag && (0..end_id).contains(from) && *to == end_id)
-            {
-                first = first.max(from + 1);
-            } else {
+            if !(0..end_id).contains(&from) || head.map_or(to, |h| to.min(h.id())) != end_id {
                 return Err(mismatch());
             }
+            first = first.max(from + 1);
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
             if start >= end || snapshot.time_millis() as i64 > end {
                 return Err(mismatch());
             }
-            let ids = manager.retained_ids(earliest, end_id).await?;
+            // Use the same retained IDs as planning. An exact tie may have
+            // resolved differently before a prefix of the history expired.
+            let upper = head.map_or(end_id, Snapshot::id);
+            let ids = manager.retained_ids(earliest, upper).await?;
+            if end_id < upper
+                && (snapshot.time_millis() as i64) < end
+                && manager
+                    .earlier_or_equal_in(&ids, end)
+                    .await?
+                    .is_none_or(|selected| selected.id() != end_id)
+            {
+                return Err(mismatch());
+            }
             first = manager
                 .first_id_at_or_after_in(&ids, start)
                 .await?
@@ -167,10 +196,9 @@ impl RestoreSource {
         let mode = options.incremental_event_mode()?.resolve(&base.table);
         // Walk backwards to the oldest supplied event. All commits strictly
         // after the lower timestamp must still participate in PK merging.
-        let infer_start = by_tag || tied_start.is_some();
         let mut pending: HashSet<_> = splits
             .iter()
-            .filter(|s| infer_start && s.is_streaming() && s.snapshot_id() == end_id)
+            .filter(|s| tied_start.is_some() && s.is_streaming() && s.snapshot_id() == end_id)
             .flat_map(DataSplit::data_files)
             .map(|file| file.file_name.as_str())
             .collect();
@@ -185,7 +213,7 @@ impl RestoreSource {
                 prior = manager.get_snapshot(id).await?;
                 &prior
             };
-            if pending.is_empty() && (by_tag || tied_start == Some(event.time_millis() as i64)) {
+            if pending.is_empty() && tied_start == Some(event.time_millis() as i64) {
                 break;
             }
             let Some((name, size)) = mode.event_manifest_list(event) else {
@@ -217,7 +245,7 @@ impl RestoreSource {
                 scan.plan_snapshot_from_lists(
                     snapshot,
                     ManifestListSource::Snapshot(snapshot, *since),
-                    scan.projected_read_field_ids.as_ref(),
+                    scan.projected_read_field_ids.as_deref(),
                     &mut stats,
                 )
                 .await?
@@ -313,12 +341,20 @@ pub(super) async fn validate(
     let data_evolution = base.table.schema().core_options().data_evolution_enabled();
     let mut plans = HashMap::new();
     let mut normalized = Vec::with_capacity(splits.len());
-    if let Some(view) = &base.table.travel_snapshot {
-        if splits.iter().any(|split| match view {
-            super::super::ReadSnapshot::Empty => !split.data_files().is_empty(),
-            super::super::ReadSnapshot::Snapshot(snapshot, _) => {
-                snapshot.id() != split.snapshot_id()
+    if let Some(view) = base.read_snapshot() {
+        // Validate the upper bound here. RestoreSource checks the split's
+        // actual selection against its manifests, including retained prefixes.
+        let options = base.table.schema().core_options();
+        let events = !base.full_scan && options.has_incremental_scan() && !options.latest_delta();
+        let creation = !base.full_scan && options.scan_creation_time_millis()?.is_some();
+        if splits.iter().any(|split| match view.snapshot() {
+            None => !split.data_files().is_empty(),
+            Some(head)
+                if (split.is_streaming() && events) || (!split.is_streaming() && creation) =>
+            {
+                split.snapshot_id() > head.id()
             }
+            Some(head) => split.snapshot_id() != head.id(),
         }) {
             return Err(super::super::query_auth::unsupported(
                 "transported splits address another captured snapshot",
@@ -328,12 +364,8 @@ pub(super) async fn validate(
     for split in splits {
         let key = (split.snapshot_id(), split.is_streaming());
         if let std::collections::hash_map::Entry::Vacant(entry) = plans.entry(key) {
-            let snapshot = match &base.table.travel_snapshot {
-                Some(super::super::ReadSnapshot::Snapshot(snapshot, _))
-                    if snapshot.id() == split.snapshot_id() =>
-                {
-                    snapshot.as_ref().clone()
-                }
+            let snapshot = match base.read_snapshot().and_then(|view| view.snapshot()) {
+                Some(snapshot) if snapshot.id() == split.snapshot_id() => snapshot.clone(),
                 _ => {
                     base.table
                         .snapshot_manager()
@@ -344,14 +376,11 @@ pub(super) async fn validate(
             let mut scan = base.restricted_by(grant);
             // Keep overlapping key runs together, but never require files
             // that were only packed together to reach the target split size.
-            scan.table = ScanTable::Owned(Arc::new(
-                base.table
-                    .copy_with_pinned_snapshot(Some(&snapshot))
-                    .copy_with_options(HashMap::from([(
-                        "source.split.target-size".into(),
-                        "1b".into(),
-                    )])),
-            ));
+            scan.table =
+                ScanTable::Owned(Arc::new(base.table.copy_with_options(HashMap::from([(
+                    "source.split.target-size".into(),
+                    "1b".into(),
+                )]))));
             scan.scan_all_files = splits.iter().any(|s| {
                 s.snapshot_id() == split.snapshot_id()
                     && s.data_files().iter().any(|file| file.level == 0)

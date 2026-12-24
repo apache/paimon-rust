@@ -446,7 +446,7 @@ async fn nullable_primary_key_merge_source_keeps_sql_null_join_semantics() {
             .new_update()
             .unwrap()
             .merge_into(
-                MergeSource::Table(Arc::new(source.clone())),
+                MergeSource::table(Arc::new(source.clone())),
                 vec![("pt".into(), "pt".into()), ("id".into(), "id".into())],
                 vec![WhenMatched {
                     condition: None,

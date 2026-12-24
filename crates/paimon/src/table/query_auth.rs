@@ -594,16 +594,13 @@ mod tests {
         );
         let mut travelled = table.clone();
         travelled.time_traveled = true;
-        let pinned = table.copy_with_pinned_snapshot(None);
-        for view in [travelled, pinned] {
-            let schema = view
-                .schema()
-                .copy_with_replaced_options(table.schema().options().clone());
-            let copy = view.copy_with_resolved_schema(schema, "main").unwrap();
-            assert_eq!(copy.query_auth_session(), table.query_auth_session());
-            assert!(copy.is_time_traveled());
-            assert!(!grant.matches_table(&copy));
-        }
+        let schema = travelled
+            .schema()
+            .copy_with_replaced_options(table.schema().options().clone());
+        let copy = travelled.copy_with_resolved_schema(schema, "main").unwrap();
+        assert_eq!(copy.query_auth_session(), table.query_auth_session());
+        assert!(copy.is_time_traveled());
+        assert!(!grant.matches_table(&copy));
     }
 
     #[tokio::test]
@@ -723,9 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_grant_is_bound_to_the_verified_read_schema_and_branch() {
-        let table = rest_query_auth_table()
-            .await
-            .copy_with_pinned_snapshot(None);
+        let table = rest_query_auth_table().await;
         let grant = super::QueryAuthGrant::new(
             table.query_auth_session().unwrap(),
             None,

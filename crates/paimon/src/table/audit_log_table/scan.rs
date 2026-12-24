@@ -85,8 +85,9 @@ impl<'a> AuditLogScan<'a> {
             });
         };
         let table = &*inner.table;
-        let Some((mut first, mut second)) =
-            crate::table::system_table::branch_scan::branch_pair(table).await?
+        let Some([(mut first, first_head), (mut second, second_head)]) =
+            crate::table::system_table::branch_scan::branch_pair(table, inner.snapshot.as_ref())
+                .await?
         else {
             return Ok(vec![(table.clone(), self.plan().await?)]);
         };
@@ -97,9 +98,10 @@ impl<'a> AuditLogScan<'a> {
             first = first.copy_with_options(metadata.clone());
             second = second.copy_with_options(metadata);
         }
-        let for_branch = |table: &Table| {
+        let for_branch = |table: &Table, head| {
             let mut scan = inner.clone();
             // Leave residual filtering to the owning reader after selection.
+            scan.snapshot = head;
             scan.data_predicates.clear();
             scan.bucket_predicate = None;
             // A preferred branch with only unmerged L0 files must not hide
@@ -112,8 +114,8 @@ impl<'a> AuditLogScan<'a> {
                 scan: TableScan(TableScanKind::Paimon(scan)).with_projected_read_field_ids(None),
             }
         };
-        let preferred = for_branch(&first);
-        let fallback = for_branch(&second);
+        let preferred = for_branch(&first, first_head);
+        let fallback = for_branch(&second, second_head);
         // Include scan.bucket in each listing, but keep user predicates
         // out of partition ownership, as in Java FallbackReadScan.
         let (preferred, fallback) = tokio::try_join!(preferred.plan(), fallback.plan())?;
@@ -265,7 +267,7 @@ mod tests {
         };
 
         assert!(scan.scan_all_files);
-        assert_eq!(scan.projected_read_field_ids, Some(projected));
+        assert_eq!(scan.projected_read_field_ids.as_deref(), Some(&projected));
         assert!(
             scan.global_index_scan_settings(&CoreOptions::new(table.schema().options()), true,)
                 .unwrap()

@@ -1246,6 +1246,32 @@ fn bucket_shard_conflict() -> crate::Error {
 }
 
 impl<'a> TableScan<'a> {
+    pub(super) fn with_read_snapshot(
+        mut self,
+        snapshot: Option<super::ReadSnapshot>,
+        full_scan: bool,
+    ) -> Self {
+        match &mut self.0 {
+            TableScanKind::Paimon(scan) => {
+                scan.snapshot = snapshot;
+                scan.full_scan = full_scan;
+            }
+            TableScanKind::Object {
+                file_store_selectors,
+                ..
+            } => *file_store_selectors |= snapshot.is_some(),
+            TableScanKind::Format(_) => {}
+        }
+        self
+    }
+
+    pub(super) fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
+        match &self.0 {
+            TableScanKind::Paimon(scan) => scan.read_snapshot(),
+            _ => None,
+        }
+    }
+
     pub(super) fn into_owned_paimon_scan(self) -> crate::Result<TableScan<'static>> {
         let TableScanKind::Paimon(scan) = self.0 else {
             return Err(crate::Error::Unsupported {
@@ -1254,6 +1280,8 @@ impl<'a> TableScan<'a> {
         };
         Ok(TableScan(TableScanKind::Paimon(PaimonTableScan {
             table: ScanTable::Owned(std::sync::Arc::new((*scan.table).clone())),
+            snapshot: scan.snapshot,
+            full_scan: scan.full_scan,
             partition_filter: scan.partition_filter,
             data_predicates: scan.data_predicates,
             bucket_predicate: scan.bucket_predicate,
@@ -1269,7 +1297,7 @@ impl<'a> TableScan<'a> {
         })))
     }
 
-    pub(super) fn snapshot_table(&self) -> &Table {
+    pub(super) fn paimon_table(&self) -> &Table {
         let TableScanKind::Paimon(scan) = &self.0 else {
             unreachable!("snapshot scans only contain Paimon tables")
         };
@@ -1704,7 +1732,7 @@ impl<'a> TableScan<'a> {
             } => {
                 if *file_store_selectors {
                     return Err(unsupported_object_scan(
-                        "partition, bucket or row-range selection",
+                        "snapshot, partition, bucket or row-range selection",
                     ));
                 }
                 let object = table.object_table_for_read()?;
@@ -1750,7 +1778,11 @@ impl<'a> TableScan<'a> {
             return Ok((scan.plan().await?, None));
         }
         let scan = self.authorize_all_files().await?;
-        let Some(snapshot) = scan.snapshot_table().resolve_read_snapshot().await? else {
+        let selected = match scan.read_snapshot() {
+            Some(head) => head.snapshot().cloned(),
+            None => scan.paimon_table().resolve_read_snapshot().await?,
+        };
+        let Some(snapshot) = selected else {
             return Ok((Plan::new(Vec::new()), None));
         };
         let plan = scan
@@ -1775,7 +1807,7 @@ impl<'a> TableScan<'a> {
         let snapshot = match (snapshot, plan.snapshot_id()) {
             (Some(snapshot), _) => snapshot,
             (None, Some(id)) => {
-                self.snapshot_table()
+                self.paimon_table()
                     .snapshot_manager()
                     .get_snapshot(id)
                     .await?
@@ -1788,7 +1820,25 @@ impl<'a> TableScan<'a> {
     /// Mutation predicates can refer to canonical row-tracking metadata only
     /// after the REST server authorizes the entire table without restrictions.
     /// Keep public scans' system-column and row-range refusals unchanged.
+    #[cfg(any(test, feature = "internal-api"))]
     pub(super) async fn plan_for_update(&self) -> crate::Result<Plan> {
+        self.authorized_update_scan()
+            .await?
+            .with_scan_all_files()
+            .plan()
+            .await
+    }
+
+    pub(super) async fn plan_for_update_at_snapshot(&self) -> crate::Result<Plan> {
+        let (plan, _) = self
+            .authorized_update_scan()
+            .await?
+            .plan_full_snapshot()
+            .await?;
+        Ok(plan)
+    }
+
+    async fn authorized_update_scan(&self) -> crate::Result<Self> {
         let mut requested = self.clone();
         if let TableScanKind::Paimon(scan) = &mut requested.0 {
             if scan.table.schema().core_options().query_auth_enabled() {
@@ -1823,7 +1873,7 @@ impl<'a> TableScan<'a> {
         {
             scan.query_auth_grant = authorized.query_auth_grant;
         }
-        requested.with_scan_all_files().plan().await
+        Ok(requested)
     }
 
     /// Validate transported metadata and restore canonical snapshot paths.
@@ -1978,6 +2028,8 @@ impl std::ops::Deref for ScanTable<'_> {
 #[derive(Debug, Clone)]
 struct PaimonTableScan<'a> {
     table: ScanTable<'a>,
+    pub(super) snapshot: Option<super::ReadSnapshot>,
+    pub(super) full_scan: bool,
     partition_filter: Option<PartitionFilter>,
     data_predicates: Vec<Predicate>,
     bucket_predicate: Option<Predicate>,
@@ -1999,7 +2051,7 @@ struct PaimonTableScan<'a> {
     scan_all_files: bool,
     file_scan_options: Option<file_scan::FileScanOptions>,
     incremental_split_mode: Option<IncrementalSplitMode>,
-    projected_read_field_ids: Option<HashSet<i32>>,
+    projected_read_field_ids: Option<Arc<HashSet<i32>>>,
     /// Only set on an ephemeral copy after authorization. Never stored back into
     /// StreamTableScan, and never reconstructed from serialized split metadata.
     query_auth_grant: Option<Arc<super::query_auth::QueryAuthGrant>>,
@@ -2023,7 +2075,8 @@ impl<'a> PaimonTableScan<'a> {
             Some("chunk_shuffle cannot combine with global index results")
         } else if self.scan_all_files || self.is_streaming() {
             Some("Global-index results require a batch data scan")
-        } else if options.has_incremental_scan()
+        } else if !self.full_scan
+            && options.has_incremental_scan()
             && options.incremental_event_mode()? == crate::table::IncrementalScanMode::Diff
         {
             Some("DIFF cannot combine with supplied index results")
@@ -2143,6 +2196,8 @@ impl<'a> PaimonTableScan<'a> {
     ) -> Self {
         Self {
             table: ScanTable::Borrowed(table),
+            snapshot: None,
+            full_scan: false,
             partition_filter,
             data_predicates,
             bucket_predicate,
@@ -2195,7 +2250,7 @@ impl<'a> PaimonTableScan<'a> {
         mut self,
         projected_read_field_ids: Option<HashSet<i32>>,
     ) -> Self {
-        self.projected_read_field_ids = projected_read_field_ids;
+        self.projected_read_field_ids = projected_read_field_ids.map(Arc::new);
         self
     }
 
@@ -2227,11 +2282,20 @@ impl<'a> PaimonTableScan<'a> {
         self.attach_index_scores(plan)
     }
 
+    fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
+        self.snapshot
+            .as_ref()
+            .or(self.table.travel_snapshot.as_ref())
+    }
+
     /// Mirror AbstractDataTableScan.createCreationTimestampStartingScanner.
     /// A creation timestamp inside the retained history selects the first
     /// snapshot at or after it. Outside that history it filters files at HEAD.
     async fn batch_snapshot(&self) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
-        let latest = super::time_travel::resolve_snapshot(&self.table).await?;
+        let latest = match &self.snapshot {
+            Some(head) => head.snapshot().cloned(),
+            None => super::time_travel::resolve_snapshot(&self.table).await?,
+        };
         self.batch_snapshot_at(latest).await
     }
 
@@ -2239,6 +2303,9 @@ impl<'a> PaimonTableScan<'a> {
         &self,
         latest: Option<Snapshot>,
     ) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+        if self.full_scan {
+            return Ok((latest, None));
+        }
         super::time_travel::apply_creation_time(
             &self.table,
             self.table.schema().core_options(),
@@ -2271,7 +2338,7 @@ impl<'a> PaimonTableScan<'a> {
             stats.record_split_planning(plan.splits().len(), false);
             return Ok((plan, None));
         }
-        if self.table.schema().core_options().has_incremental_scan() {
+        if !self.full_scan && self.table.schema().core_options().has_incremental_scan() {
             let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
@@ -2352,6 +2419,7 @@ impl<'a> PaimonTableScan<'a> {
         }
         // Keep files for every column used by the rules.
         if let Some(ids) = scan.projected_read_field_ids.as_mut() {
+            let ids = Arc::make_mut(ids);
             let mut columns = rules.filter_columns();
             let mut visible = super::query_auth::leaf_names(&self.data_predicates);
             visible.extend(
@@ -2525,6 +2593,9 @@ impl<'a> PaimonTableScan<'a> {
             .authorize_read(query_auth, self.query_auth_select())
             .await?;
         if let Some(grant) = &grant {
+            if let Some(head) = &self.snapshot {
+                head.verify(&self.table).await?;
+            }
             let fields = grant.fields(&self.table);
             let masked: Vec<&str> = grant
                 .rules()
@@ -2658,7 +2729,7 @@ impl<'a> PaimonTableScan<'a> {
     }
 
     fn projected_read_field_ids(&self) -> crate::Result<Option<HashSet<i32>>> {
-        Ok(self.projected_read_field_ids.clone())
+        Ok(self.projected_read_field_ids.as_deref().cloned())
     }
 
     /// Apply a limit-pushdown hint to the generated splits.
@@ -6965,8 +7036,13 @@ mod tests {
     async fn test_plan_statistics_preserve_normal_planning_with_limit() {
         let table = scan_stats_test_table("memory:/scan_statistics_limit");
         setup_scan_stats_dirs(&table).await;
-        let empty = table.copy_with_pinned_snapshot(None);
-        let statistics_plan = empty.new_read_builder().new_scan().plan().await.unwrap();
+        let statistics_plan = table
+            .new_read_builder()
+            .with_snapshot(None)
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
         let stats = statistics_plan.stats();
         assert_eq!(stats, &super::super::ScanStats::default());
         TableCommit::new(table.clone(), "statistics".into())
@@ -7014,7 +7090,13 @@ mod tests {
                 assert_eq!(stats.split_candidates_built, 0);
             }
         }
-        let plan = empty.new_read_builder().new_scan().plan().await.unwrap();
+        let plan = table
+            .new_read_builder()
+            .with_snapshot(None)
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
         let stats = plan.stats();
         assert_eq!(plan.snapshot_id(), None);
         assert!(plan.splits().is_empty());

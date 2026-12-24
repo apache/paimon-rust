@@ -27,7 +27,7 @@ use super::{CommitMessage, DataEvolutionDeleteWriter, Table};
 use crate::spec::{field_idx_to_partition_idx, FileKind, IndexManifest, Predicate, Snapshot};
 
 pub(super) async fn delete(
-    table: &Table,
+    table: &super::SnapshotRead,
     predicate: Option<Predicate>,
 ) -> crate::Result<Vec<CommitMessage>> {
     super::write_builder::ensure_paimon_table(table)?;
@@ -55,34 +55,37 @@ pub(super) async fn delete(
     if partition_predicate.is_none() {
         let _ = DataEvolutionDeleteWriter::new(table)?;
     }
-    let Some(snapshot) = super::time_travel::resolve_snapshot(table).await? else {
+    // FULL includes unindexed rows in PARTIAL/DETAIL search mode. Both the
+    // predicate reader and the DV writer must keep this exact snapshot.
+    let mut scan_table = table.with_options(HashMap::from([(
+        "scalar-index.search-mode".into(),
+        "FULL".into(),
+    )]));
+    scan_table.capture().await?;
+    let Some(snapshot) = scan_table.snapshot() else {
         return Ok(Vec::new());
     };
     if let Some(predicate) = partition_predicate {
-        return delete_partitions(table, &snapshot, predicate).await;
+        return delete_partitions(table, snapshot, predicate).await;
     }
-
-    // FULL includes unindexed rows in PARTIAL/DETAIL search mode. Both the
-    // predicate reader and the DV writer must keep this exact snapshot.
-    let scan_table = table
-        .copy_with_options(HashMap::from([(
-            "scalar-index.search-mode".into(),
-            "FULL".into(),
-        )]))
-        .copy_with_pinned_snapshot(Some(&snapshot));
     let mut builder = scan_table.new_read_builder();
     builder.with_projection(&["_ROW_ID"])?;
     if let Some(predicate) = predicate {
         builder.with_filter(predicate);
     }
     let reader = builder.new_read()?.for_update();
-    let plan = builder.new_scan().plan_for_update().await?;
+    let plan = builder.new_scan().plan_for_update_at_snapshot().await?;
     let mut writer = DataEvolutionDeleteWriter::new(&scan_table)?;
     let mut batches = reader.to_arrow(plan.splits())?;
     while let Some(batch) = batches.try_next().await? {
         writer.add_matched_batch(batch)?;
     }
-    writer.prepare_commit().await
+    let (files, _) = scan_table
+        .new_read_builder()
+        .new_scan()
+        .plan_full_snapshot()
+        .await?;
+    writer.prepare_commit_with_plan(&files).await
 }
 
 fn validate_predicate(

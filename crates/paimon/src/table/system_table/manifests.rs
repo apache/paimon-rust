@@ -20,7 +20,6 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::spec::{BinaryRow, DataField, ManifestFileMeta, ManifestList};
-use crate::table::Table;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
@@ -51,7 +50,7 @@ pub(super) fn manifests_schema() -> SchemaRef {
 }
 
 pub(super) async fn read(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     projection: Option<&[usize]>,
     _predicate: Option<&crate::spec::Predicate>,
 ) -> Result<RecordBatch> {
@@ -116,7 +115,9 @@ pub(super) async fn read(
     Ok(batch)
 }
 
-async fn collect_manifests(table: &Table) -> crate::Result<Vec<ManifestFileMeta>> {
+async fn collect_manifests(
+    table: &crate::table::SnapshotRead,
+) -> crate::Result<Vec<ManifestFileMeta>> {
     let file_io = table.file_io();
     let manifest_sm = table.snapshot_manager();
     let Some(snapshot) = table.resolve_read_snapshot().await? else {
