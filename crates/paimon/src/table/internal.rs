@@ -22,6 +22,8 @@
 //! global result coordination. Writer adapters forward their existing commit
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
+use std::sync::Arc;
+
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
@@ -241,6 +243,19 @@ pub async fn validate_read_snapshot(table: &Table) -> crate::Result<()> {
         crate::spec::CoreOptions::new(&adapted).try_time_travel_selector()?;
     }
     Ok(())
+}
+
+/// Use the captured schema for read metadata without pinning the table itself.
+pub async fn table_for_read(
+    table: &Arc<Table>,
+    head: Option<&super::ReadSnapshot>,
+) -> crate::Result<Arc<Table>> {
+    match head.and_then(super::ReadSnapshot::snapshot) {
+        Some(snapshot) if snapshot.schema_id() != table.schema().id() => {
+            table.with_snapshot_schema(snapshot).await.map(Arc::new)
+        }
+        _ => Ok(Arc::clone(table)),
+    }
 }
 
 /// Resolve the specified scan selectors with the loaded table's metadata managers.
@@ -544,7 +559,6 @@ pub async fn copy_with_resolved_schema(
 pub async fn copy_with_dynamic_options(
     table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
-    snapshot: Option<&crate::spec::Snapshot>,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
     let current = table.schema().options();
@@ -584,11 +598,6 @@ pub async fn copy_with_dynamic_options(
     if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
     {
         view.travel_snapshot = None;
-    }
-    // A worker may already have the snapshot. Use its schema without looking up
-    // the selector again or changing the file selection on the read builder.
-    if let Some(snapshot) = snapshot {
-        return view.with_snapshot_schema(snapshot).await;
     }
     // Java Table.copy keeps unresolved selectors for scan planning.
     view.resolve_time_travel(false).await

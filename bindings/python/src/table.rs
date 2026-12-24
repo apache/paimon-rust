@@ -277,20 +277,12 @@ impl PyTable {
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
-    #[pyo3(signature = (options, *, snapshot=None))]
-    fn copy(
-        &self,
-        py: Python<'_>,
-        options: HashMap<String, Option<String>>,
-        snapshot: Option<&PySnapshot>,
-    ) -> PyResult<Self> {
-        let snapshot = snapshot.map(|s| &s.inner);
+    fn copy(&self, py: Python<'_>, options: HashMap<String, Option<String>>) -> PyResult<Self> {
         let table = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
                     &self.inner,
                     options,
-                    snapshot,
                 ))
             })
             .map_err(copy_error)?;
