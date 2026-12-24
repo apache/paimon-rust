@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use futures::TryStreamExt;
@@ -44,6 +45,7 @@ pub(crate) fn into_bytes(py: Python<'_>, bodies: Bodies) -> PyBodies<'_> {
 pub(crate) struct PyBlobBatchReader {
     process_id: u32,
     state: Mutex<Option<BlobBatchStream>>,
+    closed: AtomicBool,
     cancel: Notify,
 }
 
@@ -57,6 +59,7 @@ impl PyBlobBatchReader {
         Ok(Self {
             process_id: std::process::id(),
             state: Mutex::new(Some(stream)),
+            closed: AtomicBool::new(false),
             cancel: Notify::new(),
         })
     }
@@ -71,10 +74,14 @@ impl PyBlobBatchReader {
     }
 
     fn next_batch(&self) -> PyResult<Option<Batch<Bodies>>> {
-        let mut guard = self
-            .state
-            .try_lock()
-            .map_err(|_| PyRuntimeError::new_err("concurrent BLOB iteration"))?;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let mut guard = match self.state.try_lock() {
+            Ok(guard) => guard,
+            Err(_) if self.closed.load(Ordering::Acquire) => return Ok(None),
+            Err(_) => return Err(PyRuntimeError::new_err("concurrent BLOB iteration")),
+        };
         let Some(state) = guard.as_mut() else {
             return Ok(None);
         };
@@ -85,6 +92,9 @@ impl PyBlobBatchReader {
                 batch = state.try_next() => batch.map_err(to_py_err),
             }
         });
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if !matches!(result, Ok(Some(_))) {
             guard.take();
         }
@@ -117,6 +127,7 @@ impl PyBlobBatchReader {
     /// Cancel pending reads and discard queued batches.
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         self.ensure_process()?;
+        self.closed.store(true, Ordering::Release);
         self.cancel.notify_one();
         // Wait for an in-flight next() to release the stream, without holding the GIL.
         py.detach(|| {
@@ -135,6 +146,7 @@ mod tests {
         let reader = PyBlobBatchReader {
             process_id: std::process::id(),
             state: Mutex::new(Some(Box::pin(futures::stream::pending()))),
+            closed: AtomicBool::new(false),
             cancel: Notify::new(),
         };
         std::thread::scope(|scope| {
@@ -146,6 +158,7 @@ mod tests {
                     .await
                     .unwrap();
             });
+            assert!(reader.next_batch().unwrap().is_none());
             drop(guard);
         });
         // No further next() or iterator drop should be needed.

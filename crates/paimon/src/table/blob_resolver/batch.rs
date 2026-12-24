@@ -76,10 +76,20 @@ struct Completed {
     remaining: Vec<Work>,
 }
 
+fn range_charge(range: &MergedBlobRead, limit: u64) -> u64 {
+    // Each descriptor produces a separate payload, even for overlapping ranges.
+    range
+        .requests
+        .iter()
+        .map(|r| r.length)
+        .sum::<u64>()
+        .min(limit)
+}
+
 impl Work {
     async fn execute(self, reader: Arc<BlobReader>, mode: ReadMode) -> Result<Completed> {
         let uri = &self.source.uri;
-        let indices: Vec<_> = match &self.read {
+        let mut indices: Vec<_> = match &self.read {
             Read::Range(range) => range.requests.iter().map(|r| r.row).collect(),
             Read::ToEnd(requests) => requests.iter().map(|r| r.row).collect(),
             Read::Empty(row) => {
@@ -123,14 +133,18 @@ impl Work {
                             let _ = self.source.reader.set(group.reader.clone());
                             remaining.extend(group.reads.drain(1..).map(|range| Work {
                                 source: self.source.clone(),
+                                charge: range_charge(&range, limit),
                                 read: Read::Range(range),
-                                charge: limit,
                             }));
                             remaining.extend(empty.drain(..).map(|row| Work {
                                 source: self.source.clone(),
                                 read: Read::Empty(row),
                                 charge: 1,
                             }));
+                            if !remaining.is_empty() {
+                                indices.clear();
+                                indices.extend(group.reads[0].requests.iter().map(|r| r.row));
+                            }
                         }
                         reads = group.read(limiter).await?;
                     }
@@ -291,12 +305,7 @@ pub(super) fn read_ranges(
             push(Read::ToEnd(unknown), limit);
         }
         for range in merge_with_output_limit(known, limit) {
-            let charge = range
-                .requests
-                .iter()
-                .map(|r| r.length)
-                .sum::<u64>()
-                .min(limit);
+            let charge = range_charge(&range, limit);
             push(Read::Range(range), charge);
         }
     }
@@ -388,6 +397,64 @@ mod tests {
             assert_eq!(gets.swap(0, Ordering::SeqCst), expected_gets);
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolved_ranges_charge_only_their_output() {
+        let work = Work {
+            source: Arc::new(Source {
+                uri: "memory:/blob".into(),
+                reader: OnceCell::new(),
+            }),
+            read: Read::ToEnd(
+                (0..5)
+                    .map(|row| BlobReadRequestSpec {
+                        row,
+                        offset: 1,
+                        length: None,
+                    })
+                    .collect(),
+            ),
+            charge: 10,
+        };
+        let first = work
+            .execute(Arc::new(reader().await), streaming(10))
+            .await
+            .unwrap();
+        assert_eq!(first.charge, 10);
+        assert_eq!(first.output.0, [0, 1, 2]);
+        assert_eq!(first.remaining.len(), 1);
+        assert_eq!(first.remaining[0].charge, 6);
+    }
+
+    #[tokio::test]
+    async fn first_open_ended_read_error_excludes_pending_and_empty_rows() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let first = Arc::new(AtomicBool::new(true));
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let metadata = first.swap(false, Ordering::SeqCst);
+                async move {
+                    if metadata {
+                        Ok("abcd")
+                    } else {
+                        Err(StatusCode::FORBIDDEN)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let inputs =
+            [2, 4, 0].map(|offset| BlobDescriptor::new(uri.clone(), offset, -1).serialize());
+        let mut batches = read_ranges(reader().await, inputs, streaming(4)).unwrap();
+        let err = batches.try_next().await.unwrap_err().to_string();
+        server.abort();
+        assert!(err.contains("input indices [2]"), "{err}");
     }
 
     #[tokio::test]
