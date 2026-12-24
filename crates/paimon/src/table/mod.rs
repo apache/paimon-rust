@@ -522,6 +522,11 @@ impl Table {
 
     /// Get the table's location.
     pub fn location(&self) -> &str {
+        if self.is_format_table() {
+            if let Some(path) = self.schema.options().get(crate::spec::PATH_OPTION) {
+                return path;
+            }
+        }
         &self.location
     }
 
@@ -894,6 +899,17 @@ impl Table {
         validate_branch_name(branch)?;
         if self.is_format_table() {
             self.ensure_format_table_partition_options_unchanged(schema.options())?;
+            if branch != self.branch || !self.schema.has_same_definition(&schema) {
+                return Err(crate::Error::Unsupported {
+                    message: "Format tables cannot change schema or branch".into(),
+                });
+            }
+            return Ok(Self {
+                schema: self
+                    .schema
+                    .copy_with_replaced_dynamic_options(schema.options().clone()),
+                ..self.clone()
+            });
         }
         // A restored options-only view carries the caller's overrides too.
         // Keep unchanged catalog defaults local to their owning branch.
