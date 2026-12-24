@@ -1004,6 +1004,22 @@ impl Table {
         })
     }
 
+    /// Refresh the schema on this branch, retaining the current options, storage,
+    /// authorization session and any time-travel selection.
+    pub async fn copy_with_latest_schema(&self) -> Result<Self> {
+        let Some(schema) = self.schema_manager.latest().await? else {
+            return Ok(self.clone());
+        };
+        // Java AbstractFileStoreTable.copyWithLatestSchema overlays the current
+        // options on the latest schema, including defaults absent from this view.
+        let mut options = schema.options().clone();
+        options.extend(self.schema.options().clone());
+        Ok(Self {
+            schema: schema.copy_with_replaced_options(options),
+            ..self.clone()
+        })
+    }
+
     /// Resolve the historical row type independently of the batch scan.
     async fn with_snapshot_schema(&self, snapshot: &Snapshot) -> Result<Self> {
         let mut table = self.clone();

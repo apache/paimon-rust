@@ -22,6 +22,8 @@
 //! global result coordination. Writer adapters forward their existing commit
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
+use std::sync::Arc;
+
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
@@ -241,6 +243,19 @@ pub async fn validate_read_snapshot(table: &Table) -> crate::Result<()> {
         crate::spec::CoreOptions::new(&adapted).try_time_travel_selector()?;
     }
     Ok(())
+}
+
+/// Use the captured schema for read metadata without pinning the table itself.
+pub async fn table_for_read(
+    table: &Arc<Table>,
+    head: Option<&super::ReadSnapshot>,
+) -> crate::Result<Arc<Table>> {
+    match head.and_then(super::ReadSnapshot::snapshot) {
+        Some(snapshot) if snapshot.schema_id() != table.schema().id() => {
+            table.with_snapshot_schema(snapshot).await.map(Arc::new)
+        }
+        _ => Ok(Arc::clone(table)),
+    }
 }
 
 /// Resolve the specified scan selectors with the loaded table's metadata managers.

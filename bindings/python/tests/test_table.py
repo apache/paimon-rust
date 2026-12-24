@@ -1291,3 +1291,62 @@ def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_p
     assert historical.fields()[1].name() == "seq"
     assert historical.options()["sequence.field"] == "seq"
     assert historical.options()["bucket"] == "2"
+
+    selected = table.copy(options)
+    snapshot = table.latest_snapshot()
+    (Path(table.location()) / "snapshot" / "snapshot-1").unlink()
+    read = table.new_read_builder().with_snapshot(snapshot)
+    source = read.table()
+    assert source.schema().fields()[1].name() == "seq"
+    assert source.schema().options()["sequence.field"] == "seq"
+    assert "scan.snapshot-id" not in source.schema().options()
+    assert table.schema().fields()[1].name() == "rev"
+    override = table.copy({"sequence.field": "id"})
+    assert override.new_read_builder().with_snapshot(snapshot).table().schema().options()["sequence.field"] == "id"
+
+    refreshed = selected.copy_with_latest_schema().schema()
+    assert refreshed.fields()[1].name() == "rev"
+    assert refreshed.options()["sequence.field"] == "seq"
+
+
+def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads(main.schema_json())
+    schema.update(id=1, comment="new schema")
+    schema["options"].update({
+        "read.batch-size": "111", "sequence.field.sort-order": "descending",
+        "partition.default-name": "LATEST", "read.parallelism": "4",
+    })
+    (root / "schema" / "schema-1").write_text(json.dumps(schema))
+    current = main.copy({"read.batch-size": "7", "read.parallelism": None})
+    refreshed = current.copy_with_latest_schema()
+    assert refreshed.schema().comment() == "new schema"
+    assert current.schema().comment() != "new schema"
+    assert refreshed.schema().options()["read.batch-size"] == "7"
+    assert "read.parallelism" not in current.schema().options()
+    assert refreshed.schema().options()["read.parallelism"] == "4"
+    assert refreshed.schema().options()["sequence.field.sort-order"] == "descending"
+    assert blue.copy_with_latest_schema().branch() == "blue"
+    assert json.loads(blue.copy_with_latest_schema().schema_json())["id"] == 0
+    restored = Table.from_resolved_schema(str(root), current.schema_json())
+    assert restored.copy_with_latest_schema().schema().options() == refreshed.schema().options()
+
+    selected = refreshed.copy({"scan.snapshot-id": "1"}).copy_with_latest_schema()
+    assert selected.schema().comment() == "new schema"
+    assert selected.new_read_builder().new_scan().plan().snapshot_id() == 1
+
+
+def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
+    main, _, _ = branch_tables
+    snapshot = main.snapshots_by_id([1])[0]
+    view = main.copy({"partition.default-name": "override", "incremental-between": "1,2"})
+    read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
+    assert read.new_scan().plan().snapshot_id() == 1
+    metadata = read.table()
+    assert metadata.schema().options() == view.schema().options()
+    assert metadata.new_read_builder().new_scan().plan().snapshot_id() == 2
+    assert view.schema().options()["partition.default-name"] == "override"
+    assert view.schema().options()["incremental-between"] == "1,2"
+    assert "scan.snapshot-id" not in view.schema().options()
+    assert view.new_read_builder().new_scan().plan().snapshot_id() == 2

@@ -344,6 +344,12 @@ impl PyTable {
         PyTableSchema::new(self.inner.schema().clone())
     }
 
+    /// Refresh this branch's schema, retaining the current options and FileIO.
+    fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
+        let table = execute(py, self.inner.copy_with_latest_schema())?;
+        Ok(Self::new(Arc::new(table)))
+    }
+
     /// Get a version through the table's schema cache.
     #[pyo3(signature = (schema_id, *, branch=None))]
     fn get_schema(
