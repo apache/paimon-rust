@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table, TableSchema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -144,6 +144,18 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
     assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
     assert Table.from_path(str(literal)).latest_snapshot() is None
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None
+
+
+@pytest.mark.parametrize("options, error", [
+    ({"scan.snapshot-id": "999"}, "Snapshot 999 does not exist"),
+    ({"scan.snapshot-id": "1", "scan.tag-name": "main"}, "Only one time-travel selector"),
+])
+def test_copy_defers_selector_errors_to_scan(branch_tables, options, error):
+    main, _, _ = branch_tables
+    view = main.copy(options)
+    assert options.items() <= view.schema().options().items()
+    with pytest.raises(ValueError, match=error):
+        view.new_read_builder().new_scan().plan()
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
@@ -1207,3 +1219,52 @@ def test_invalid_identifier_types(tmp_path, identifier):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     with pytest.raises(TypeError):
         catalog.get_table(identifier)
+
+
+def test_dynamic_options_across_branch_copies(branch_tables):
+    main, _, _ = branch_tables
+    assert main.copy({"type": "TABLE"}).schema_json() == main.schema_json()
+    schema = TableSchema.copy_with_options(main.schema_json(), {"read.batch-size": "42"})
+    assert schema.options()["read.batch-size"] == "42"
+    view = main.copy({"read.batch-size": "7", "read.parallelism": "2"})
+    updated = view.copy({"read.parallelism": None}).copy({"branch": "blue"})
+    options = json.loads(updated.schema_json())["options"]
+    assert updated.branch() == "blue"
+    assert options["read.batch-size"] == "7" and "read.parallelism" not in options
+    assert updated.copy({"branch": None}).branch() == "main"
+    for key, value in [
+        ("bucket", "13"),
+        ("video-frame-field", "id"),
+        ("data-file.path-directory", "/other"),
+        ("partial-update.remove-record-on-delete", "true"),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            main.copy({key: value})
+    auth = main.copy({"query-auth.enabled": "true"})
+    with pytest.raises(ValueError, match="query-auth.enabled"):
+        auth.copy({"query-auth.enabled": None})
+
+
+def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, seq INT, PRIMARY KEY (id) NOT ENFORCED)
+        WITH ('bucket'='1', 'write-only'='true', 'sequence.field'='seq')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 10)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("default.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["seq"], newName="rev"),
+        dict(action="setOption", key="bucket", value="2"),
+    ]))
+    table = catalog.get_table("default.t")
+    options = {"scan.snapshot-id": "1"}
+    schema = TableSchema.copy_with_options(table.schema_json(), options)
+    assert schema.options()["scan.snapshot-id"] == "1"
+    assert schema.options()["sequence.field"] == "rev"
+    assert schema.fields()[1].name() == "rev"
+    assert schema.options()["bucket"] == "2"
+
+    historical = table.copy(options).schema()
+    assert historical.fields()[1].name() == "seq"
+    assert historical.options()["sequence.field"] == "seq"
+    assert historical.options()["bucket"] == "2"

@@ -539,3 +539,101 @@ pub async fn copy_with_resolved_schema(
     }
     table.copy_with_resolved_schema(schema, branch)
 }
+
+/// Apply Java's dynamic options, including removals, and resolve the selected schema.
+pub async fn copy_with_dynamic_options(
+    table: &Table,
+    mut changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<Table> {
+    check_immutable_options(table.schema(), &changes)?;
+    let current = table.schema().options();
+    let branch = changes
+        .get("branch")
+        .map(|name| name.as_deref().unwrap_or("main"));
+    let switched = if let Some(branch) = branch.filter(|name| *name != table.branch()) {
+        let target = table.copy_with_branch(branch).await?;
+        for key in &table.applied_dynamic_option_keys {
+            changes
+                .entry(key.clone())
+                .or_insert_with(|| current.get(key).cloned());
+        }
+        Some(target)
+    } else {
+        None
+    };
+    let base = switched.as_ref().unwrap_or(table);
+    let mut view = base.clone();
+    if switched.is_some() && current.contains_key("path") {
+        changes.insert("path".into(), Some(base.location().into()));
+    }
+    view.applied_dynamic_option_keys
+        .extend(changes.keys().cloned());
+    view.schema = copy_schema_with_options(base.schema(), changes)?;
+    let options = view.schema.options();
+    if base.object_table.is_some() {
+        view.object_table_for_read()?;
+        return Ok(view);
+    }
+    base.schema()
+        .core_options()
+        .ensure_type_paimon_served(&base.identifier().full_name())?;
+    if base.is_format_table() {
+        base.ensure_format_table_partition_options_unchanged(options)?;
+    }
+    if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
+    {
+        view.travel_snapshot = None;
+    }
+    // Java Table.copy keeps unresolved selectors for scan planning.
+    view.resolve_time_travel(false).await
+}
+
+/// Change options on a resolved schema without opening a catalog or resolving a branch.
+pub fn copy_schema_with_options(
+    schema: &crate::spec::TableSchema,
+    changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<crate::spec::TableSchema> {
+    check_immutable_options(schema, &changes)?;
+    let mut options = schema.options().clone();
+    for (key, value) in changes {
+        if let Some(value) = value {
+            options.insert(key, value);
+        } else {
+            options.remove(&key);
+        }
+    }
+    Ok(schema.copy_with_replaced_dynamic_options(options))
+}
+
+fn check_immutable_options(
+    schema: &crate::spec::TableSchema,
+    changes: &std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<()> {
+    let current = schema.options();
+    for (key, value) in changes {
+        if current.get(key) == value.as_ref() {
+            continue;
+        }
+        let enabled = |s: Option<&String>| s.is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let message = match key.as_str() {
+            "type" if value.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(
+                current.get(key).map_or("table", String::as_str))) => continue,
+            "type" => "Cannot change table type dynamically".to_string(),
+            "query-auth.enabled" if enabled(current.get(key)) && !enabled(value.as_ref()) =>
+                format!("Option '{key}' is not allowed to be disabled dynamically"),
+            "bucket" if value.as_ref().and_then(|s| s.parse().ok()) != Some(schema.core_options().bucket()) =>
+                "Cannot change bucket number".to_string(),
+            "video-frame-field" | "data-file.path-directory" | "index-file-in-data-file-dir" =>
+                format!("Cannot change immutable option {key}"),
+            "partial-update.remove-record-on-delete" if enabled(current.get(key)) != enabled(value.as_ref()) =>
+                format!("Option '{key}' cannot be changed by dynamic options, please use ALTER TABLE instead."),
+            _ => continue,
+        };
+        return Err(crate::Error::DataInvalid {
+            message,
+            source: None,
+        });
+    }
+
+    Ok(())
+}

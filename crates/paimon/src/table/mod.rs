@@ -1021,9 +1021,8 @@ impl Table {
     /// A different `branch` option first loads that branch's schema and, for
     /// catalog-managed tables, its identity. The copy retains the bound FileIO
     /// and preceding dynamic overrides.
-    /// Like Java, resolution failures fall back silently to the current
-    /// schema (the `if let Ok` below swallows them); an invalid selector
-    /// still fails later at scan planning.
+    /// Like Java, keep the current schema if the selector cannot be resolved.
+    /// Scan planning reports invalid selectors.
     pub async fn copy_with_time_travel(&self, extra: HashMap<String, String>) -> Result<Self> {
         self.copy_with_time_travel_mode(extra, false).await
     }
@@ -1103,7 +1102,7 @@ impl Table {
         }
         // Resolve a different branch before applying dynamic read options so
         // its schema, REST identity and metadata namespace stay consistent.
-        let mut table = match extra.get("branch") {
+        let table = match extra.get("branch") {
             Some(branch) if branch != self.branch() => {
                 let target = self.copy_with_branch(branch).await?;
                 // Earlier copy() overrides remain in effect on the new branch;
@@ -1125,15 +1124,18 @@ impl Table {
         };
         // Reject unimplemented scan options on the merged view before any IO, so
         // both table-level and per-read options are covered.
-        let options = table.schema().core_options();
-        options.validate_scan_options()?;
-        if !options.has_time_travel_selector() {
-            return Ok(table);
+        table.schema().core_options().validate_scan_options()?;
+        table.resolve_time_travel(strict).await
+    }
+
+    async fn resolve_time_travel(mut self, strict: bool) -> Result<Self> {
+        if !self.schema().core_options().has_time_travel_selector() {
+            return Ok(self);
         }
         let resolved = time_travel::travel_to_snapshot(
-            &table.snapshot_manager(),
-            &table.tag_manager(),
-            table.schema.options(),
+            &self.snapshot_manager(),
+            &self.tag_manager(),
+            self.schema.options(),
         )
         .await;
         let snapshot = if strict {
@@ -1142,16 +1144,15 @@ impl Table {
             resolved.ok().flatten()
         };
         if let Some(snapshot) = snapshot {
-            if snapshot.schema_id() != table.schema.id() {
-                table.use_snapshot_schema(snapshot.schema_id()).await?;
-                table.time_traveled = true;
+            if snapshot.schema_id() != self.schema.id() {
+                self.use_snapshot_schema(snapshot.schema_id()).await?;
+                self.time_traveled = true;
             }
             // Resolved by this table's snapshot/tag manager rather than supplied
             // by a caller; its origin is already known.
-            table.travel_snapshot =
-                Some(ReadSnapshot::resolved(snapshot, table.query_auth_session));
+            self.travel_snapshot = Some(ReadSnapshot::resolved(snapshot, self.query_auth_session));
         }
-        Ok(table)
+        Ok(self)
     }
 
     async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
@@ -1163,12 +1164,16 @@ impl Table {
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
-            BLOB_VIEW_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
+            BLOB_VIEW_FIELD_OPTION, SEQUENCE_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
+        // Keep the current merge engine and other runtime options, even when
+        // the selected snapshot was written with a different engine.
         // Canonical and fallback keys form one override group in Java
         // AbstractFileStoreTable.excludeCurrentSchemaFieldOptions.
         for keys in [
+            // A renamed sequence column must use its name in the selected schema.
+            &[SEQUENCE_FIELD_OPTION][..],
             &["vector-field"][..],
             &[BLOB_FIELD_OPTION][..],
             &[BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_DESCRIPTOR_FIELD_FALLBACK][..],
@@ -1226,7 +1231,7 @@ impl Table {
             // Load their schema and identity through the same catalog. A table
             // copy retains the original FileIO, including its bound FUSE mount.
             let identifier = env.identifier().with_branch(&branch)?;
-            let (current, table) = tokio::try_join!(env.current_table_identity_checked(), async {
+            let (current, table) = tokio::join!(env.current_table_identity_checked(), async {
                 match env.get_table(&identifier).await {
                     Ok(table) => Ok(Some(table)),
                     Err(
@@ -1234,16 +1239,17 @@ impl Table {
                     ) if optional => Ok(None),
                     Err(e) => Err(e),
                 }
-            })?;
-            let Some(mut table) = table else {
+            });
+            let Some(mut table) = table? else {
+                current?;
                 return Ok(None);
             };
-            if current.path.as_deref() != Some(self.location())
-                || table.location() != self.location()
+            if table.location() != self.location()
+                || current?.path.as_deref() != Some(self.location())
             {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
-                        "Branch '{branch}' no longer belongs to the loaded table '{}'; reload the table before switching branches",
+                        "Branch '{branch}' no longer belongs to the loaded table '{}' (different table location); reload the table before switching branches",
                         self.identifier.full_name()
                     ),
                     source: None,

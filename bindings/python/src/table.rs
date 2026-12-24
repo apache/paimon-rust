@@ -101,6 +101,13 @@ impl PyTable {
     }
 }
 
+pub(crate) fn copy_error(err: paimon::Error) -> PyErr {
+    match err {
+        paimon::Error::DataInvalid { message, .. } => PyValueError::new_err(message),
+        other => to_py_err(other),
+    }
+}
+
 #[pymethods]
 impl PyTable {
     fn _execute_search_task<'py>(
@@ -270,11 +277,15 @@ impl PyTable {
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
-    #[pyo3(signature = (options))]
-    fn copy(&self, py: Python<'_>, options: HashMap<String, String>) -> PyResult<Self> {
+    fn copy(&self, py: Python<'_>, options: HashMap<String, Option<String>>) -> PyResult<Self> {
         let table = py
-            .detach(|| runtime().block_on(self.inner.copy_with_time_travel_strict(options)))
-            .map_err(to_py_err)?;
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
+                    &self.inner,
+                    options,
+                ))
+            })
+            .map_err(copy_error)?;
         Ok(Self::new(Arc::new(table)))
     }
 
