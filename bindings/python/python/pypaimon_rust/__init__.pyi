@@ -371,13 +371,12 @@ class TableRead:
         ...
 
 class ReadBuilder:
-    def table(self) -> "Table":
-        """Use the captured schema for read metadata. File selection stays on the builder."""
-        ...
     def with_full_scan(self) -> "ReadBuilder": ...
     def new_indexed_lookup(self, key: str) -> "IndexedLookup": ...
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "ReadBuilder":
-        """Bound this read by the supplied head. None selects an empty batch."""
+        """Bound this read by the supplied head, retaining the input table's schema.
+        None selects an empty batch. For historical fields, use Table.copy with scan.snapshot-id.
+        """
         ...
     def with_read_type(self, read_type_json: str) -> "ReadBuilder":
         """Set the complete structured reader type as Paimon ROW schema JSON.
