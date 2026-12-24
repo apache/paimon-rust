@@ -55,6 +55,7 @@ pub use audit::AuditLogRead;
 
 pub(super) const MAX_MERGE_INPUT_STREAMS: usize = 256;
 const MAX_TOTAL_BLOB_READS: usize = 64;
+const MAX_DESCRIPTOR_COALESCE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Combine whole batches in stream order, passing oversized batches through.
 fn coalesce_batches(
@@ -952,7 +953,7 @@ impl<'a> PaimonTableRead<'a> {
             ),
         };
         Ok(match target {
-            Some(rows) => coalesce_batches(stream, rows, 32 * 1024 * 1024),
+            Some(rows) => coalesce_batches(stream, rows, MAX_DESCRIPTOR_COALESCE_BYTES),
             None => stream,
         })
     }
