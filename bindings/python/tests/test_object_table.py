@@ -72,6 +72,32 @@ def test_object_table_load_read_and_restore(tmp_path):
         table.new_read_builder().with_snapshot(None).new_scan().plan()
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+def test_object_table_nullable_read_type(tmp_path, filtered):
+    schema = {"version": 3, "id": 0, "fields": [], "highestFieldId": -1,
+              "partitionKeys": [], "primaryKeys": [], "timeMillis": 1,
+              "options": {"type": "object-table", "path": str(tmp_path)}}
+    table = Table.from_resolved_schema(str(tmp_path), json.dumps(schema))
+    (tmp_path / "entry").write_bytes(b"abc")
+    builder = table.new_read_builder()
+    if filtered:
+        builder.with_filter({"method": "equal", "field": "length", "literals": [3]})
+    splits = builder.new_scan().plan().splits()
+
+    def read_type(name, data_type):
+        field = next(f for f in json.loads(table.schema_json())["fields"] if f["name"] == name)
+        return json.dumps({"type": "ROW", "fields": [dict(field, type=data_type)]})
+
+    builder.with_read_type(read_type("name", "STRING"))
+    batch, = builder.new_read().read(splits)
+    assert batch.to_pydict() == {"name": ["entry"]}
+    assert batch.schema.field("name").nullable
+    with pytest.raises(ValueError):
+        builder.with_read_type(read_type("owner", "STRING NOT NULL")).new_read().read(splits)
+    with pytest.raises(ValueError):
+        builder.with_read_type(read_type("length", "STRING")).new_read().read(splits)
+
+
 def test_table_from_rest_response_restores_object_table_without_refetch(tmp_path):
     catalog = PaimonCatalog({
         "metastore": "rest", "warehouse": "wh", "uri": "http://127.0.0.1:1",

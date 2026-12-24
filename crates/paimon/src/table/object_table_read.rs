@@ -57,7 +57,11 @@ impl ObjectTableRead<'_> {
                 fields
                     .iter()
                     .position(|source| {
-                        source.name() == field.name() && source.data_type() == field.data_type()
+                        source.name() == field.name()
+                            && crate::spec::matches_read_nullability(
+                                source.data_type(),
+                                field.data_type(),
+                            )
                     })
                     .ok_or_else(|| Error::DataInvalid {
                         message: format!("Unknown object table field '{}'", field.name()),
@@ -66,12 +70,20 @@ impl ObjectTableRead<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let needs_filter = !self.predicates.is_empty();
-        let (scan_fields, scan_projection) = if needs_filter {
-            (fields.to_vec(), (0..fields.len()).collect())
+        let output_schema = crate::arrow::build_target_arrow_schema(&self.fields)?;
+        let (scan_fields, scan_projection, schema) = if needs_filter {
+            (
+                fields.to_vec(),
+                (0..fields.len()).collect(),
+                crate::arrow::build_target_arrow_schema(fields)?,
+            )
         } else {
-            (self.fields.clone(), projection.clone())
+            (
+                self.fields.clone(),
+                projection.clone(),
+                output_schema.clone(),
+            )
         };
-        let schema = crate::arrow::build_target_arrow_schema(&scan_fields)?;
         let filters = FilePredicates {
             predicates: self.predicates.clone(),
             row_filter_factory: None,
@@ -92,7 +104,10 @@ impl ObjectTableRead<'_> {
                     let mut batch = ObjectTable::entries_to_batch(&entries, &scan_projection, &schema)?;
                     if needs_filter {
                         batch = filter_record_batch_by_predicates(batch, &filters, &scan_fields)?;
-                        batch = batch.project(&projection).map_err(arrow_error)?;
+                        // Filtering uses the source schema. Restore the requested nullability.
+                        batch = batch.project(&projection)
+                            .and_then(|batch| batch.with_schema(output_schema.clone()))
+                            .map_err(arrow_error)?;
                     }
                     if batch.num_rows() == 0 {
                         continue;
