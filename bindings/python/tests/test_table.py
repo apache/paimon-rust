@@ -1287,26 +1287,42 @@ def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_p
     assert schema.fields()[1].name() == "rev"
     assert schema.options()["bucket"] == "2"
 
-    historical = table.copy(options).schema()
+    selected = table.copy(options)
+    historical = selected.schema()
     assert historical.fields()[1].name() == "seq"
     assert historical.options()["sequence.field"] == "seq"
     assert historical.options()["bucket"] == "2"
 
-    selected = table.copy(options)
-    snapshot = table.latest_snapshot()
-    (Path(table.location()) / "snapshot" / "snapshot-1").unlink()
-    read = table.new_read_builder().with_snapshot(snapshot)
-    source = read.table()
-    assert source.schema().fields()[1].name() == "seq"
-    assert source.schema().options()["sequence.field"] == "seq"
-    assert "scan.snapshot-id" not in source.schema().options()
-    assert table.schema().fields()[1].name() == "rev"
     override = table.copy({"sequence.field": "id"})
-    assert override.new_read_builder().with_snapshot(snapshot).table().schema().options()["sequence.field"] == "id"
-
+    assert override.copy(options).schema().options()["sequence.field"] == "id"
     refreshed = selected.copy_with_latest_schema().schema()
     assert refreshed.fields()[1].name() == "rev"
     assert refreshed.options()["sequence.field"] == "seq"
+
+
+def test_captured_snapshot_uses_input_table_schema(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT)")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("default.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["id"], newName="renamed"),
+    ]))
+    ctx.sql("INSERT INTO paimon.default.t VALUES (2)")
+    table = catalog.get_table("default.t")
+    snapshot = table.snapshots_by_id([1])[0]
+    historical = table.copy({"scan.snapshot-id": "1"})
+    (Path(table.location()) / "snapshot" / "snapshot-1").unlink()
+
+    for source, column in [(table, "renamed"), (historical, "id")]:
+        read = source.new_read_builder().with_snapshot(snapshot)
+        plan = read.new_scan().plan()
+        assert plan.snapshot_id() == 1
+        assert source.schema().fields()[0].name() == column
+        batches = read.new_read().read_arrow(plan.splits())
+        assert [row for batch in batches for row in batch.to_pylist()] == [{column: 1}]
+    assert table.new_read_builder().new_scan().plan().snapshot_id() == 2
 
 
 def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
@@ -1343,9 +1359,6 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
     view = main.copy({"partition.default-name": "override", "incremental-between": "1,2"})
     read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
     assert read.new_scan().plan().snapshot_id() == 1
-    metadata = read.table()
-    assert metadata.schema().options() == view.schema().options()
-    assert metadata.new_read_builder().new_scan().plan().snapshot_id() == 2
     assert view.schema().options()["partition.default-name"] == "override"
     assert view.schema().options()["incremental-between"] == "1,2"
     assert "scan.snapshot-id" not in view.schema().options()

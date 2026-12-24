@@ -322,15 +322,6 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// Access the schema and metadata of the selected read. File selection stays here.
-    fn table(&self, py: Python<'_>) -> PyResult<crate::table::PyTable> {
-        crate::catalog::execute(
-            py,
-            paimon::table::internal::table_for_read(&self.table, self.snapshot.as_ref()),
-        )
-        .map(crate::table::PyTable::new)
-    }
-
     /// Validate and plan exact scalar lookups against the same captured head.
     fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
         self.ensure_snapshot_only()?;
