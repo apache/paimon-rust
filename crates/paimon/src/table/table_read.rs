@@ -91,6 +91,9 @@ fn coalesce_batches(
                     return;
                 }
             };
+            if batch.num_rows() == 0 {
+                continue;
+            }
             let size = batch.get_array_memory_size();
             if !pending.is_empty() && (size > max_bytes - bytes || batch.num_rows() > target - rows) {
                 yield flush(&mut pending)?;
@@ -3221,6 +3224,21 @@ pub(super) mod tests {
             Arc::new(StringArray::from(values.to_vec())) as ArrayRef,
         )])
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_coalescing_skips_empty_batches_without_copying_single_batch() {
+        let empty = descriptors(&[]);
+        let input = stream::iter([Ok(empty.clone()), Ok(empty.clone())]).boxed();
+        let mut output = coalesce_batches(input, 4, usize::MAX);
+        assert!(output.next().await.is_none());
+
+        let batch = descriptors(&[Some("a")]);
+        let input = stream::iter([Ok(empty.clone()), Ok(batch.clone()), Ok(empty)]).boxed();
+        let mut output = coalesce_batches(input, 4, usize::MAX);
+        let actual = output.try_next().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(actual.column(0), batch.column(0)));
+        assert!(output.next().await.is_none());
     }
 
     #[tokio::test]
