@@ -35,6 +35,8 @@ def test_object_table_load_read_and_restore(tmp_path):
     table = catalog.get_table(("d", "objects"))
     assert isinstance(table, Table)
     assert table.location() == str(root)
+    assert table.uuid() == table.copy({}).uuid() == "d.objects"
+    assert Table.parse_table_type("OBJECT-TABLE") == "object-table"
     schema = table.schema_json()
     assert json.loads(schema)["comment"] == "objects"
     splits = table.new_read_builder().new_scan().plan().splits()

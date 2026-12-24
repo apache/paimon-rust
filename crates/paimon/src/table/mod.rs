@@ -744,6 +744,11 @@ impl Table {
         if let Some(uuid) = self.rest_table_uuid() {
             return Ok(uuid.to_owned());
         }
+        // Java FormatTable and ObjectTable use Table.uuid() without consulting
+        // the file-store schema history, which a directory need not have.
+        if self.object_table.is_some() || self.is_format_table() {
+            return Ok(self.identifier.full_name());
+        }
         let name = self.identifier.with_branch(self.branch())?.full_name();
         let created = self.schema_manager.earliest_creation_time().await?;
         Ok(format!("{name}.{created}"))

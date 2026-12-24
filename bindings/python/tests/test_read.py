@@ -2327,3 +2327,16 @@ def test_indexed_lookup_checks_index_key_encoding(tmp_path, kind):
     with pytest.raises(ValueError, match="complete"):
         catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
     assert lookup.plan([1]).splits()
+
+
+def test_format_table_type_and_uuid(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    catalog.create_table(("d", "fmt"), json.dumps({
+        "fields": [{"id": 0, "name": "id", "type": "INT"}],
+        "partitionKeys": [], "primaryKeys": [],
+        "options": {"type": "FORMAT-TABLE", "file.format": "parquet"},
+    }))
+    table = catalog.get_table(("d", "fmt"))
+    assert table.parse_table_type("Format-Table") == "format-table"
+    assert table.uuid() == "d.fmt"

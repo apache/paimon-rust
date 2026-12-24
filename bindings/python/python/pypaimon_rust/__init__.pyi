@@ -486,6 +486,8 @@ class IndexedLookup:
 
 class Table:
     @staticmethod
+    def parse_table_type(value: str) -> str: ...
+    @staticmethod
     def from_path(location: str, *, options: Optional[Dict[str, str]] = None) -> "Table":
         """Open a filesystem table directly. Options configure storage access."""
         ...

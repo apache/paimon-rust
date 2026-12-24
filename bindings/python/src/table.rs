@@ -278,6 +278,15 @@ impl PyTable {
         Ok(Self::new(Arc::new(table)))
     }
 
+    /// Canonicalize a catalog's type option before dispatching on it.
+    #[staticmethod]
+    fn parse_table_type(value: &str) -> PyResult<&'static str> {
+        value
+            .parse::<paimon::spec::TableType>()
+            .map(|kind| kind.as_str())
+            .map_err(to_py_err)
+    }
+
     fn identifier(&self) -> String {
         let id = self.inner.identifier();
         format!("{}.{}", id.database(), id.object())
