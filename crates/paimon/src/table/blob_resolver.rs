@@ -141,7 +141,7 @@ impl BlobReader {
 
     /// Read a descriptor batch in input order.
     pub async fn read_blobs(&self, descriptors: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
-        let mut stream = batch::read_ranges(self.clone(), descriptors, None)?;
+        let mut stream = batch::read_ranges(self.clone(), descriptors, batch::ReadMode::Collect)?;
         let mut values = vec![Vec::new(); descriptors.len()];
         while let Some((indices, bodies)) = stream.try_next().await? {
             for (index, body) in indices.into_iter().zip(bodies) {

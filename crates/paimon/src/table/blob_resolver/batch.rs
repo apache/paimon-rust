@@ -34,6 +34,14 @@ use crate::{Error, Result};
 type Output = (Vec<usize>, Vec<Vec<u8>>);
 pub type BlobBatchStream = BoxStream<'static, Result<Output>>;
 
+pub(super) enum ReadMode {
+    Collect,
+    #[cfg_attr(not(any(test, feature = "internal-api")), allow(dead_code))]
+    Stream {
+        max_buffered_bytes: u64,
+    },
+}
+
 struct Source {
     uri: String,
     reader: OnceCell<Arc<dyn FileRead>>,
@@ -107,7 +115,7 @@ struct State {
     pending: VecDeque<Work>,
     running: FuturesUnordered<BoxFuture<'static, Result<(u64, Output)>>>,
     available: u64,
-    prefetch: bool,
+    mode: ReadMode,
 }
 
 impl State {
@@ -123,7 +131,7 @@ impl State {
             let work = self.pending.pop_front().unwrap();
             self.available -= work.charge;
             let read = work.execute(self.reader.clone());
-            if self.prefetch {
+            if matches!(self.mode, ReadMode::Stream { .. }) {
                 let task = AbortOnDropHandle::new(tokio::spawn(read));
                 self.running.push(
                     async move {
@@ -160,16 +168,21 @@ pub fn stream_blobs(
     read_ranges(
         reader,
         descriptors,
-        Some(max_buffered_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES)),
+        ReadMode::Stream {
+            max_buffered_bytes: max_buffered_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES),
+        },
     )
 }
 
 pub(super) fn read_ranges(
     reader: BlobReader,
     descriptors: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    budget: Option<u64>,
+    mode: ReadMode,
 ) -> Result<BlobBatchStream> {
-    let limit = budget.unwrap_or(u64::MAX);
+    let limit = match mode {
+        ReadMode::Collect => u64::MAX,
+        ReadMode::Stream { max_buffered_bytes } => max_buffered_bytes,
+    };
     if limit == 0 {
         return Err(Error::DataInvalid {
             message: "max_buffered_bytes must be positive".into(),
@@ -207,7 +220,7 @@ pub(super) fn read_ranges(
             })
         };
         // The collecting reader can resolve all unknown lengths in one metadata request.
-        if budget.is_none() && requests.iter().any(|r| r.length.is_none()) {
+        if matches!(mode, ReadMode::Collect) && requests.iter().any(|r| r.length.is_none()) {
             push(Read::ToEnd(requests), 0);
             continue;
         }
@@ -238,7 +251,7 @@ pub(super) fn read_ranges(
         pending,
         running: FuturesUnordered::new(),
         available: limit,
-        prefetch: budget.is_some(),
+        mode,
     };
     Ok(stream::try_unfold(state, |mut state| async move {
         state.fill();
@@ -282,17 +295,43 @@ mod tests {
         BlobDescriptor::new("memory:/blob".to_string(), offset, length).serialize()
     }
 
+    fn streaming(max_buffered_bytes: u64) -> ReadMode {
+        ReadMode::Stream { max_buffered_bytes }
+    }
+
+    #[tokio::test]
+    async fn unknown_length_runs_alone_when_streaming() {
+        let reader = reader().await;
+        let inputs = [descriptor(1, -1), descriptor(0, 1)];
+        let expected = reader.read_blobs(&inputs).await.unwrap();
+        assert_eq!(expected, [b"bcd".to_vec(), b"a".to_vec()]);
+
+        let mut batches = read_ranges(reader, inputs, streaming(64))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        batches.sort_by_key(|(indices, _)| indices[0]);
+        assert_eq!(
+            batches,
+            vec![
+                (vec![0], vec![b"bcd".to_vec()]),
+                (vec![1], vec![b"a".to_vec()])
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn merged_ranges_charge_each_duplicate() {
         let reader = reader().await;
         let inputs = vec![descriptor(0, 2); 600];
-        let mut stream = read_ranges(reader.clone(), &inputs, Some(1200)).unwrap();
+        let mut stream = read_ranges(reader.clone(), &inputs, streaming(1200)).unwrap();
         let (indices, bodies) = stream.try_next().await.unwrap().unwrap();
         assert_eq!(indices, (0..600).collect::<Vec<_>>());
         assert_eq!(bodies, vec![b"ab".to_vec(); 600]);
         assert!(stream.try_next().await.unwrap().is_none());
 
-        let mut stream = read_ranges(reader, &inputs, Some(400)).unwrap();
+        let mut stream = read_ranges(reader, &inputs, streaming(400)).unwrap();
         for _ in 0..3 {
             let (_, bodies) = stream.try_next().await.unwrap().unwrap();
             assert_eq!(bodies, vec![b"ab".to_vec(); 200]);
@@ -309,7 +348,7 @@ mod tests {
             .await
             .unwrap();
         let mut stream =
-            read_ranges(reader, [descriptor(1, 2), descriptor(0, 0)], Some(3)).unwrap();
+            read_ranges(reader, [descriptor(1, 2), descriptor(0, 0)], streaming(3)).unwrap();
         let first = timeout(Duration::from_secs(5), stream.try_next())
             .await
             .unwrap()
@@ -332,7 +371,7 @@ mod tests {
         let _held = bytes.acquire().await.unwrap();
         // The sparse offsets prevent coalescing these reads.
         let inputs = (0..4).map(|i| descriptor(i * 100_000, 1));
-        let mut stream = read_ranges(reader, inputs, Some(4)).unwrap();
+        let mut stream = read_ranges(reader, inputs, streaming(4)).unwrap();
         assert!(poll!(stream.next()).is_pending());
         timeout(Duration::from_secs(5), async {
             while requests.available_permits() != 0 {
