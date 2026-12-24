@@ -3262,25 +3262,30 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn batch_coalescing_stops_at_target_and_propagates_errors() {
-        let input = stream::iter([
-            Ok(descriptors(&[Some("a")])),
-            Err(crate::Error::DataInvalid {
-                message: "read failed".into(),
-                source: None,
-            }),
-        ])
-        .boxed();
-        let mut output = coalesce_batches(input, 1, usize::MAX);
-        assert_eq!(
-            output.try_next().await.unwrap().unwrap(),
-            descriptors(&[Some("a")])
-        );
-        assert!(output
-            .try_next()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("read failed"));
+        for target in [1, 4] {
+            let input = stream::iter([
+                Ok(descriptors(&[Some("a")])),
+                Err(crate::Error::DataInvalid {
+                    message: "read failed".into(),
+                    source: None,
+                }),
+            ])
+            .boxed();
+            let mut output = coalesce_batches(input, target, usize::MAX);
+            if target == 1 {
+                assert_eq!(
+                    output.try_next().await.unwrap().unwrap(),
+                    descriptors(&[Some("a")])
+                );
+            }
+            assert!(output
+                .try_next()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("read failed"));
+            assert!(output.next().await.is_none());
+        }
     }
 
     #[test]
