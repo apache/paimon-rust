@@ -19,8 +19,13 @@ use crate::deletion_vector::core::DeletionVector;
 use crate::io::{FileIO, FileRead};
 use crate::spec::DataFileMeta;
 use crate::Result;
+use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Largest gap between two vectors of one index file that are still read
+/// together. Reading it costs less than another request to object storage.
+const MAX_READ_GAP: u64 = 1024 * 1024;
 
 /// Factory for creating DeletionVector instances from files and metadata.
 ///
@@ -41,19 +46,73 @@ impl DeletionVectorFactory {
         data_files: &[DataFileMeta],
         data_deletion_files: Option<&[Option<crate::DeletionFile>]>,
     ) -> Result<Self> {
-        let mut deletion_vectors = HashMap::new();
         let Some(data_deletion_files) = data_deletion_files else {
-            return Ok(DeletionVectorFactory { deletion_vectors });
+            return Ok(DeletionVectorFactory {
+                deletion_vectors: HashMap::new(),
+            });
         };
 
-        for (data_file, opt_df) in data_files.iter().zip(data_deletion_files.iter()) {
-            let Some(df) = opt_df.as_ref() else {
-                continue;
-            };
-            let dv = Self::read(file_io, df).await?;
-            deletion_vectors.insert(data_file.file_name.clone(), Arc::new(dv));
-        }
+        let files = data_files
+            .iter()
+            .zip(data_deletion_files.iter())
+            .filter_map(|(data_file, df)| Some((data_file.file_name.as_str(), df.as_ref()?)));
+        let deletion_vectors = Self::read_all(file_io, files).await?;
         Ok(DeletionVectorFactory { deletion_vectors })
+    }
+
+    /// Read the deletion vector of each `(data file name, deletion file)`.
+    async fn read_all<'a>(
+        file_io: &FileIO,
+        files: impl IntoIterator<Item = (&'a str, &'a crate::DeletionFile)>,
+    ) -> Result<HashMap<String, Arc<DeletionVector>>> {
+        let mut deletion_vectors = HashMap::new();
+        // The vectors of a split usually sit next to each other in one index
+        // file, so read each index file once instead of once per data file.
+        let mut by_path: IndexMap<&str, Vec<(&str, &crate::DeletionFile)>> = IndexMap::new();
+        for (name, df) in files {
+            by_path.entry(df.path()).or_default().push((name, df));
+        }
+        for (path, mut entries) in by_path {
+            if let [(name, df)] = entries.as_slice() {
+                let dv = Self::read(file_io, df).await?;
+                deletion_vectors.insert(name.to_string(), Arc::new(dv));
+                continue;
+            }
+            entries.sort_by_key(|(_, df)| df.offset());
+            let reader = file_io.new_input(path)?.reader().await?;
+            let mut first = 0;
+            while first < entries.len() {
+                // One read covers vectors whose gaps are at most MAX_READ_GAP.
+                let start = entries[first].1.offset() as u64;
+                let mut end = start.saturating_add(entries[first].1.length() as u64);
+                let mut last = first + 1;
+                while let Some((_, df)) = entries.get(last) {
+                    let offset = df.offset() as u64;
+                    if offset > end.saturating_add(MAX_READ_GAP) {
+                        break;
+                    }
+                    end = end.max(offset.saturating_add(df.length() as u64));
+                    last += 1;
+                }
+                // As in `read`: 4 bytes past the last vector covers a v1 entry,
+                // and a v2 entry ending the file needs the exact range.
+                let bytes = match reader.read(start..end.saturating_add(4)).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => reader.read(start..end).await?,
+                };
+                for (name, df) in &entries[first..last] {
+                    let from = (df.offset() as u64 - start) as usize;
+                    let len = df.length() as u64;
+                    let to = from
+                        .saturating_add(len.saturating_add(4) as usize)
+                        .min(bytes.len());
+                    let dv = DeletionVector::read_from_bytes(&bytes[from.min(to)..to], Some(len))?;
+                    deletion_vectors.insert(name.to_string(), Arc::new(dv));
+                }
+                first = last;
+            }
+        }
+        Ok(deletion_vectors)
     }
 
     /// Get the deletion vector for a specific data file.
@@ -121,6 +180,217 @@ mod tests {
         crc.update(&bytes[4..]);
         bytes.extend_from_slice(&(crc.finalize() as i32).to_be_bytes());
         bytes
+    }
+
+    fn deletion_vector(positions: &[u64]) -> DeletionVector {
+        let mut dv = DeletionVector::empty();
+        for &position in positions {
+            dv.insert(position).unwrap();
+        }
+        dv
+    }
+
+    /// Appends `dv` to an index file and returns its `(offset, length)`.
+    fn append(file: &mut Vec<u8>, dv: &DeletionVector) -> (i64, i64) {
+        let bytes = dv.serialize_to_bytes().unwrap();
+        let range = (
+            file.len() as i64,
+            dv.serialized_length(&bytes).unwrap() as i64,
+        );
+        file.extend_from_slice(&bytes);
+        range
+    }
+
+    /// Vectors read together from one index file are the vectors read one
+    /// by one, for v1 and v2 entries, gaps larger than a read and a v2 entry
+    /// that ends the file.
+    #[test]
+    fn reads_of_an_index_file_match_reading_each_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_io = FileIO::from_path(dir.path().to_string_lossy())
+            .unwrap()
+            .build()
+            .unwrap();
+        let shared = local_file_path(&dir.path().join("index-shared"));
+        let single = local_file_path(&dir.path().join("index-single"));
+
+        let vectors = [
+            deletion_vector(&[0, 3, 7]),
+            deletion_vector(&[1]),
+            deletion_vector(&(0..5000).step_by(3).collect::<Vec<_>>()),
+            deletion_vector(&[2, 9]),
+            deletion_vector(&[4, (i32::MAX as u64) + 10]),
+        ];
+        let mut file = vec![1u8];
+        let mut ranges = Vec::new();
+        for (index, dv) in vectors[..4].iter().enumerate() {
+            if index == 3 {
+                file.resize(file.len() + 2 * MAX_READ_GAP as usize, 0);
+            }
+            ranges.push(append(&mut file, dv));
+        }
+        ranges.push(append(&mut file, &vectors[4]));
+        let mut single_file = vec![1u8];
+        let single_range = append(&mut single_file, &vectors[0]);
+
+        let mut deletion_files: Vec<(String, crate::DeletionFile)> = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, &(offset, length))| {
+                let df = crate::DeletionFile::new(shared.clone(), offset, length, None);
+                (format!("data-{index}"), df)
+            })
+            .collect();
+        deletion_files.reverse();
+        deletion_files.push((
+            "data-single".to_string(),
+            crate::DeletionFile::new(single.clone(), single_range.0, single_range.1, None),
+        ));
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for (path, bytes) in [(&shared, file), (&single, single_file)] {
+                file_io
+                    .new_output(path)
+                    .unwrap()
+                    .write(Bytes::from(bytes))
+                    .await
+                    .unwrap();
+            }
+            let read = DeletionVectorFactory::read_all(
+                &file_io,
+                deletion_files.iter().map(|(name, df)| (name.as_str(), df)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(read.len(), deletion_files.len());
+            for (name, df) in &deletion_files {
+                let expected = DeletionVectorFactory::read(&file_io, df).await.unwrap();
+                let actual = &read[name];
+                assert_eq!(
+                    actual.iter().collect::<Vec<_>>(),
+                    expected.iter().collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    actual.serialize_to_bytes().unwrap(),
+                    expected.serialize_to_bytes().unwrap()
+                );
+            }
+        });
+    }
+
+    /// Serves `bytes` over HTTP and counts the range requests.
+    #[cfg(feature = "storage-oss")]
+    async fn serve_index_file(
+        bytes: Bytes,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> String {
+        use axum::body::Body;
+        use axum::extract::State;
+        use axum::http::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+        use axum::http::{HeaderMap, Response, StatusCode};
+
+        type ServerState = (Bytes, Arc<std::sync::atomic::AtomicUsize>);
+        async fn get(
+            State((bytes, requests)): State<ServerState>,
+            headers: HeaderMap,
+        ) -> Response<Body> {
+            let range = headers
+                .get(RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("bytes="))
+                .and_then(|value| value.split_once('-'))
+                .and_then(|(start, end)| {
+                    Some((start.parse::<usize>().ok()?, end.parse::<usize>().ok()?))
+                });
+            let Some((start, end)) = range else {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_LENGTH, bytes.len())
+                    .body(Body::from(bytes))
+                    .unwrap();
+            };
+            requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if end >= bytes.len() {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            let body = bytes.slice(start..=end);
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_LENGTH, body.len())
+                .header(
+                    CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{}", bytes.len()),
+                )
+                .body(Body::from(body))
+                .unwrap()
+        }
+
+        let app = axum::Router::new()
+            .fallback(axum::routing::get(get))
+            .with_state((bytes, requests));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{address}")
+    }
+
+    /// The vectors of one index file take one range request, not one each.
+    #[cfg(feature = "storage-oss")]
+    #[test]
+    fn vectors_of_one_index_file_take_one_request() {
+        use opendal::{Configurator, HttpTransporter, OperationContext, Operator};
+        use opendal_http_transport_reqwest::ReqwestTransport;
+        use opendal_service_oss::OssConfig;
+
+        let mut file = vec![1u8];
+        let ranges: Vec<_> = (0..32u64)
+            .map(|index| append(&mut file, &deletion_vector(&[index, index * 7 + 100])))
+            .collect();
+        let deletion_files: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .map(|(index, &(offset, length))| {
+                (
+                    format!("data-{index}"),
+                    crate::DeletionFile::new("/index".to_string(), offset, length, None),
+                )
+            })
+            .collect();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let endpoint = serve_index_file(Bytes::from(file), requests.clone()).await;
+            let mut config = OssConfig::default();
+            config.endpoint = Some(endpoint.clone());
+            config.addressing_style = Some("path".to_string());
+            config.skip_signature = true;
+            let operator = Operator::new(config.into_builder().bucket("bucket"))
+                .unwrap()
+                .with_context(
+                    OperationContext::new()
+                        .with_http_transport(HttpTransporter::new(ReqwestTransport::default())),
+                );
+            let file_io = crate::io::FileIOBuilder::new("fs")
+                .with_prop("fs.oss.endpoint", endpoint)
+                .with_fs_operator(operator)
+                .build()
+                .unwrap();
+
+            let read = DeletionVectorFactory::read_all(
+                &file_io,
+                deletion_files.iter().map(|(name, df)| (name.as_str(), df)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(read.len(), 32);
+            assert_eq!(read["data-5"].iter().collect::<Vec<_>>(), [5, 135]);
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+        });
     }
 
     /// A v2 vector that ends the index file must still be readable. Its
