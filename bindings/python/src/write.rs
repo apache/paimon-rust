@@ -3369,6 +3369,12 @@ impl PyTwoPhaseCommitMessage {
             .ok_or_else(|| PyRuntimeError::new_err("Missing staged Format Table file"))
     }
 
+    /// Return the row count and size in bytes of the staged file.
+    fn file_stats(slf: PyRef<'_, Self>) -> PyResult<(i64, i64)> {
+        paimon::table::internal::format_file_stats(&slf.as_super().inner)
+            .ok_or_else(|| PyRuntimeError::new_err("Missing staged Format Table file"))
+    }
+
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<FormatMessagePickle> {
         let message = slf.as_super().borrow();
         let origin = message
