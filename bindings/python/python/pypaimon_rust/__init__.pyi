@@ -506,12 +506,13 @@ class Table:
         ...
     @staticmethod
     def from_resolved_schema(
-        location: str, schema_json: str, *, database: str = "default",
-        table: str = "table", branch: Optional[str] = None,
+        location: str, schema_json: str, *, database: Optional[str] = None,
+        table: Optional[str] = None, branch: Optional[str] = None,
         options: Optional[Dict[str, str]] = None,
     ) -> "Table":
         """Preserve a resolved Java-format TableSchema; options configures FileIO.
 
+        Omit both database and table to infer the literal directory identity.
         No catalog lookup or schema time-travel resolution is performed. Snapshot
         selection still uses the supplied schema's options. Use a catalog when
         REST authorization or credential refresh is required.
@@ -542,6 +543,7 @@ class Table:
         Missing branches fail immediately. Unresolved snapshot selectors fail at scan planning."""
         ...
     def identifier(self) -> str: ...
+    def identifier_parts(self) -> Tuple[str, str]: ...
     def branch(self) -> str: ...
     def location(self) -> str: ...
     def schema(self) -> TableSchema: ...

@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use paimon::catalog::{Identifier, RESTToken};
+use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
 use paimon::io::FileIO;
 use paimon::spec::{TableSchema, TableType};
 use paimon::Options;
@@ -159,10 +159,10 @@ impl PyTable {
         };
         let table = paimon::table::Table::from_resolved_schema(
             file_io,
-            Identifier::new("default", "table"),
+            Identifier::from_path(&location),
             location,
             Arc::unwrap_or_clone(schema),
-            paimon::catalog::DEFAULT_MAIN_BRANCH,
+            DEFAULT_MAIN_BRANCH,
         )
         .map_err(to_py_err)?;
         Ok(Self::new(Arc::new(table)))
@@ -175,17 +175,25 @@ impl PyTable {
     /// `options` configures FileIO, not table reads. `branch` selects the metadata
     /// namespace. REST authorization and credential refresh require a catalog.
     #[staticmethod]
-    #[pyo3(signature = (location, schema_json, *, database="default", table="table", branch=None, options=None))]
+    #[pyo3(signature = (location, schema_json, *, database=None, table=None, branch=None, options=None))]
     fn from_resolved_schema(
         location: String,
         schema_json: &str,
-        database: &str,
-        table: &str,
+        database: Option<&str>,
+        table: Option<&str>,
         branch: Option<&str>,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let (identifier, branch) =
-            resolved_table_identifier(&Identifier::new(database, table), branch)?;
+        let (identifier, branch) = match (database, table) {
+            (None, None) => (
+                Identifier::from_path(&location),
+                branch.unwrap_or(DEFAULT_MAIN_BRANCH).to_owned(),
+            ),
+            _ => resolved_table_identifier(
+                &Identifier::new(database.unwrap_or("default"), table.unwrap_or("table")),
+                branch,
+            )?,
+        };
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
         let io_path = Self::resolved_file_io_path(&schema, &location);
@@ -303,8 +311,13 @@ impl PyTable {
     }
 
     fn identifier(&self) -> String {
+        self.inner.identifier().full_name()
+    }
+
+    /// Unambiguous physical database and object names, including embedded dots.
+    fn identifier_parts(&self) -> (&str, &str) {
         let id = self.inner.identifier();
-        format!("{}.{}", id.database(), id.object())
+        (id.database(), id.object())
     }
 
     /// Branch whose schema, snapshots, and tags this table reads.

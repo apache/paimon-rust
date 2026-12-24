@@ -754,7 +754,13 @@ impl Table {
         if self.object_table.is_some() || self.is_format_table() {
             return Ok(self.identifier.full_name());
         }
-        let name = self.identifier.with_branch(self.branch())?.full_name();
+        // The physical identifier and branch were separated at load time.
+        // Parsing the directory name again would strip literal '$' suffixes.
+        let mut name = self.identifier.full_name();
+        if !self.is_main_branch() {
+            name.push_str("$branch_");
+            name.push_str(self.branch());
+        }
         let created = self.schema_manager.earliest_creation_time().await?;
         Ok(format!("{name}.{created}"))
     }

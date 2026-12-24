@@ -113,6 +113,18 @@ impl Identifier {
         }
     }
 
+    /// Infer a physical table name as in Java SchemaManager.identifierFromPath.
+    /// Directory names are literal, including any branch or system-table suffix.
+    pub fn from_path(location: &str) -> Self {
+        let mut parts = location.trim_end_matches('/').rsplit('/');
+        let name = parts.next().unwrap_or_default();
+        let database = parts
+            .next()
+            .and_then(|parent| parent.rsplit_once(DB_SUFFIX))
+            .map_or(UNKNOWN_DATABASE, |(database, _)| database);
+        Self::new(database, name)
+    }
+
     /// Validate this identifier's database and object names.
     pub(crate) fn validate(&self) -> Result<()> {
         Self::validate_database_name(&self.database)?;

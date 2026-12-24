@@ -123,6 +123,8 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
     for path in (str(root), root.as_uri()):
         table = Table.from_path(path, options={})
         assert table.schema().comment() == "latest"
+        assert table.identifier() == main.identifier()
+        assert table.uuid() == main.uuid()
         assert table.latest_snapshot().id() == 2
         assert table.get_schema(0) is not None
         assert table.latest_snapshot(branch="blue").id() == 1
@@ -131,6 +133,27 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
     (root / "schema" / "schema-4").write_text("{")
     with pytest.raises(ValueError, match="parse schema"):
         Table.from_path(str(root))
+
+
+@pytest.mark.parametrize("directory, database", [("analytics.v2.db", "analytics.v2"), ("data", "unknown")])
+def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables, directory, database):
+    main, _, _ = branch_tables
+    name = "events.v2$branch_archive"
+    root = tmp_path / directory / name
+    shutil.copytree(main.location(), root)
+    full_name = name if database == "unknown" else f"{database}.{name}"
+    os.utime(root / "schema" / "schema-0", (1700000000, 1700000000))
+    table = Table.from_path(str(root) + "/")
+    restored = Table.from_resolved_schema(str(root), table.schema_json())
+    for view in (table, restored):
+        assert view.identifier() == full_name
+        assert view.identifier_parts() == (database, name)
+        assert view.branch() == "main"
+        assert view.uuid() == f"{full_name}.1700000000000"
+        assert view.latest_snapshot().id() == 2
+    blue = Table.from_resolved_schema(str(root), table.schema_json(), branch="blue")
+    assert blue.uuid().startswith(f"{full_name}$branch_blue.")
+    assert blue.latest_snapshot().id() == 1
 
 
 def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
