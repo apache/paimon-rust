@@ -16,6 +16,7 @@
 # under the License.
 
 import gc
+import multiprocessing
 import struct
 import sys
 import threading
@@ -289,6 +290,36 @@ def test_stream_blobs_groups_by_file_and_preserves_positions(tmp_path):
     for indices, bodies in table.stream_blobs(inputs, max_buffered_bytes=4):
         assert sum(map(len, bodies)) <= 4
         assert bodies == [expected[i] for i in indices]
+
+
+@pytest.mark.skipif('fork' not in multiprocessing.get_all_start_methods(), reason='requires fork')
+def test_stream_blobs_rejects_inherited_reader(tmp_path):
+    _, table = _table(tmp_path)
+    path = tmp_path / 'values.bin'
+    path.write_bytes(b'ab')
+    inputs = [_file_descriptor(path, i) for i in range(2)]
+    reader = table.stream_blobs(inputs, max_buffered_bytes=1)
+    assert next(reader) == ([0], [b'a'])
+
+    def check_child():
+        with pytest.raises(pypaimon_rust.ForkSafetyError):
+            next(reader)
+        with pytest.raises(pypaimon_rust.ForkSafetyError):
+            reader.close()
+
+    child = multiprocessing.get_context('fork').Process(target=check_child)
+    child.start()
+    try:
+        child.join(10)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+        child.close()
+
+    assert list(reader) == [([1], [b'b'])]
+    reader.close()
 
 
 def test_stream_blobs_boundaries_and_close(tmp_path):

@@ -229,6 +229,7 @@ with closing(table.stream_blobs(descriptors)) as batches:
 
 `max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
 Oversized payloads run alone. Open-ended ranges share one size lookup per URI.
+After `fork()`, create a new reader in the child process.
 
 ### Scan statistics
 
