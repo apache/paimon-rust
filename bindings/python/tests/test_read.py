@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -2329,6 +2329,21 @@ def test_indexed_lookup_checks_index_key_encoding(tmp_path, kind):
     assert lookup.plan([1]).splits()
 
 
+def test_table_type_enum():
+    from enum import Enum
+
+    assert issubclass(TableType, Enum)
+    assert [kind.name for kind in TableType] == [
+        "TABLE", "FORMAT_TABLE", "MATERIALIZED_TABLE", "OBJECT_TABLE", "LANCE_TABLE", "ICEBERG_TABLE",
+    ]
+    for kind in TableType:
+        assert TableType(kind.value.upper()) is kind
+        assert pickle.loads(pickle.dumps(kind)) is kind
+    assert TableType("Format-Table") is TableType.FORMAT_TABLE
+    with pytest.raises(ValueError):
+        TableType("unknown")
+
+
 def test_format_table_type_and_uuid(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
@@ -2338,5 +2353,5 @@ def test_format_table_type_and_uuid(tmp_path):
         "options": {"type": "FORMAT-TABLE", "file.format": "parquet"},
     }))
     table = catalog.get_table(("d", "fmt"))
-    assert table.parse_table_type("Format-Table") == "format-table"
+    assert table.table_type() is TableType.FORMAT_TABLE
     assert table.uuid() == "d.fmt"

@@ -278,13 +278,17 @@ impl PyTable {
         Ok(Self::new(Arc::new(table)))
     }
 
-    /// Canonicalize a catalog's type option before dispatching on it.
-    #[staticmethod]
-    fn parse_table_type(value: &str) -> PyResult<&'static str> {
-        value
-            .parse::<paimon::spec::TableType>()
-            .map(|kind| kind.as_str())
-            .map_err(to_py_err)
+    /// The declared type, defaulting to TableType.TABLE for a file-store table.
+    fn table_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let kind = self
+            .inner
+            .schema()
+            .core_options()
+            .table_type()
+            .map_err(to_py_err)?;
+        py.import("pypaimon_rust")?
+            .getattr("TableType")?
+            .call1((kind.as_str(),))
     }
 
     fn identifier(&self) -> String {

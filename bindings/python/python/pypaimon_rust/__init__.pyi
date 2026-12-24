@@ -16,6 +16,7 @@
 # under the License.
 
 from datetime import datetime
+from enum import Enum
 from typing import (
     Any, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple,
     TypeAlias, Union,
@@ -484,9 +485,16 @@ class IndexedLookup:
     def snapshot(self) -> Snapshot: ...
     def plan(self, keys: Sequence[Union[int, str]]) -> Plan: ...
 
+class TableType(Enum):
+    TABLE = "table"
+    FORMAT_TABLE = "format-table"
+    MATERIALIZED_TABLE = "materialized-table"
+    OBJECT_TABLE = "object-table"
+    LANCE_TABLE = "lance-table"
+    ICEBERG_TABLE = "iceberg-table"
+
 class Table:
-    @staticmethod
-    def parse_table_type(value: str) -> str: ...
+    def table_type(self) -> TableType: ...
     @staticmethod
     def from_path(location: str, *, options: Optional[Dict[str, str]] = None) -> "Table":
         """Open a filesystem table directly. Options configure storage access."""
