@@ -79,7 +79,18 @@ fn coalesce_batches(
     Box::pin(async_stream::try_stream! {
         let mut pending = Vec::new();
         let (mut rows, mut bytes) = (0usize, 0usize);
-        while let Some(batch) = input.try_next().await? {
+        while let Some(result) = input.next().await {
+            let batch = match result {
+                Ok(batch) => batch,
+                Err(error) => {
+                    drop(input);
+                    if !pending.is_empty() {
+                        yield flush(&mut pending)?;
+                    }
+                    Err(error)?;
+                    return;
+                }
+            };
             let size = batch.get_array_memory_size();
             if !pending.is_empty() && (size > max_bytes - bytes || batch.num_rows() > target - rows) {
                 yield flush(&mut pending)?;
@@ -3272,12 +3283,10 @@ pub(super) mod tests {
             ])
             .boxed();
             let mut output = coalesce_batches(input, target, usize::MAX);
-            if target == 1 {
-                assert_eq!(
-                    output.try_next().await.unwrap().unwrap(),
-                    descriptors(&[Some("a")])
-                );
-            }
+            assert_eq!(
+                output.try_next().await.unwrap().unwrap(),
+                descriptors(&[Some("a")])
+            );
             assert!(output
                 .try_next()
                 .await
