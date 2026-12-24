@@ -404,6 +404,9 @@ class ReadBuilder:
         """Set the maximum number of concurrent BLOB range reads. Must be positive."""
         ...
     def with_filter(self, predicate: Dict[str, Any]) -> "ReadBuilder": ...
+    def with_partition_spec(self, spec: Dict[str, Any]) -> "ReadBuilder":
+        """Select partitions by column values. None and the default name select NULL."""
+        ...
     def with_partition_filter(self, predicate: Optional[Dict[str, Any]]) -> "ReadBuilder":
         """Replace scan-only partition selection; None restores derived pruning.
 

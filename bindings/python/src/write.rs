@@ -44,7 +44,7 @@ use crate::error::to_py_err;
 use crate::predicate::{dict_to_table_predicate, py_to_datum};
 
 type PartitionSpec = HashMap<String, Option<Datum>>;
-type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
+pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
 
 fn delete_row_id_arrays(row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>> {
     let py = row_ids.py();
@@ -189,7 +189,7 @@ fn partition_value(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<O
     py_to_datum(value, data_type).map(Some)
 }
 
-fn partition_spec(
+pub(crate) fn partition_spec(
     py: Python<'_>,
     table: &Table,
     spec: PythonPartitionSpec,
