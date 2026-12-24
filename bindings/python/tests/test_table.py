@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table, TableSchema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -1207,3 +1207,29 @@ def test_invalid_identifier_types(tmp_path, identifier):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     with pytest.raises(TypeError):
         catalog.get_table(identifier)
+
+
+def test_dynamic_options_across_branch_copies(branch_tables):
+    main, _, _ = branch_tables
+    assert main.copy({"type": "TABLE"}).schema_json() == main.schema_json()
+    schema = TableSchema.copy_with_options(main.schema_json(), {"read.batch-size": "42"})
+    assert schema.options()["read.batch-size"] == "42"
+    view = main.copy({"read.batch-size": "7", "read.parallelism": "2"})
+    updated = view.copy({"read.parallelism": None}).copy({"branch": "blue"})
+    options = json.loads(updated.schema_json())["options"]
+    assert updated.branch() == "blue"
+    assert options["read.batch-size"] == "7" and "read.parallelism" not in options
+    assert updated.copy({"branch": None}).branch() == "main"
+    for key, value in [
+        ("bucket", "13"),
+        ("video-frame-field", "id"),
+        ("data-file.path-directory", "/other"),
+        ("partial-update.remove-record-on-delete", "true"),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            main.copy({key: value})
+    auth = main.copy({"query-auth.enabled": "true"})
+    with pytest.raises(ValueError, match="query-auth.enabled"):
+        auth.copy({"query-auth.enabled": None})
+    view = main.copy({"scan.snapshot-id": "999"}, resolve_time_travel=False)
+    assert json.loads(view.schema_json())["options"]["scan.snapshot-id"] == "999"
