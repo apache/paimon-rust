@@ -93,14 +93,29 @@ impl<'a> FormatTableScan<'a> {
             .to_string();
 
         let partition_fields = self.table.schema().partition_fields();
-        let table_depth = path_segments(&table_path).len();
+        let table_segments = path_segments(&table_path);
+        let default_dir = core_options
+            .format_table_partition_only_value_in_path()
+            .then(|| escape_path_name(core_options.partition_default_name()));
+        let default_dir = default_dir.as_deref();
         let scan_roots = self.scan_roots(&core_options, &table_path).await?;
         // A table with many partitions pays one listing per partition, so they run concurrently.
         // `buffered` keeps the roots in order and stops at the first failure.
         let table_path = table_path.as_str();
+        let table_segments = table_segments.as_slice();
         let partition_fields = partition_fields.as_slice();
         let listed: Vec<Vec<crate::DataSplit>> = futures::stream::iter(scan_roots)
             .map(|scan_root| async move {
+                // A partition filter may start the listing inside a hidden staging tree.
+                if !self.table.has_catalog_managed_partitions()
+                    && is_hidden_path(
+                        table_segments,
+                        default_dir.map(|name| (name, partition_fields.len())),
+                        &scan_root.path,
+                    )
+                {
+                    return Ok(Vec::new());
+                }
                 let root_segments = path_segments(&scan_root.path);
                 // Catalog locations may live at any filesystem depth. A root
                 // with a complete catalog partition has no partition levels
@@ -113,12 +128,12 @@ impl<'a> FormatTableScan<'a> {
                 } else {
                     partition_fields
                         .len()
-                        .saturating_sub(root_segments.len().saturating_sub(table_depth))
+                        .saturating_sub(root_segments.len().saturating_sub(table_segments.len()))
                 };
                 let files = list_format_table_data_files(
                     self.table.file_io(),
                     &scan_root.path,
-                    partition_levels_below_root,
+                    default_dir.map(|name| (name, partition_levels_below_root)),
                     format_extension,
                 )
                 .await?;
@@ -449,16 +464,10 @@ fn is_format_table_data_file_name(file_name: &str) -> bool {
 pub(crate) async fn list_format_table_data_files(
     file_io: &crate::io::FileIO,
     root: &str,
-    partition_levels_below_root: usize,
+    default_partition: Option<(&str, usize)>,
     format_extension: &str,
 ) -> crate::Result<Vec<crate::io::FileStatus>> {
-    list_format_table_files(
-        file_io,
-        root,
-        partition_levels_below_root,
-        Some(format_extension),
-    )
-    .await
+    list_format_table_files(file_io, root, default_partition, Some(format_extension)).await
 }
 
 /// As [`list_format_table_data_files`], with every non-hidden file when `format_extension` is
@@ -466,7 +475,7 @@ pub(crate) async fn list_format_table_data_files(
 pub(crate) async fn list_format_table_files(
     file_io: &crate::io::FileIO,
     root: &str,
-    partition_levels_below_root: usize,
+    default_partition: Option<(&str, usize)>,
     format_extension: Option<&str>,
 ) -> crate::Result<Vec<crate::io::FileStatus>> {
     let statuses = match file_io.list_status_recursive_stream(root, None).await {
@@ -477,7 +486,7 @@ pub(crate) async fn list_format_table_files(
     let root_segments = path_segments(root);
     let mut files = Vec::with_capacity(statuses.len());
     for status in statuses {
-        if is_hidden_below_partitions(&root_segments, partition_levels_below_root, &status.path) {
+        if is_hidden_path(&root_segments, default_partition, &status.path) {
             continue;
         }
         let is_data_file = split_parent_and_file(&status.path).is_some_and(|(_, file_name)| {
@@ -521,16 +530,11 @@ async fn collect_listing(
     Ok(statuses)
 }
 
-/// Whether a listed file is, or lies inside, an entry whose name starts with `.` or `_` below
-/// the partition directories, such as a committer staging tree (`_temporary`, `__magic_*`)
-/// whose files may never be committed.
-///
-/// Partition directories are exempt: a value-only layout names the null partition
-/// `__DEFAULT_PARTITION__`. `partition_levels_below_root` is how many partition levels still
-/// lie under the scan root.
-fn is_hidden_below_partitions(
+/// Java FormatTableScan hides dot and underscore names at every depth. In value-only
+/// layouts, only the escaped null partition name is exempt at a partition level.
+fn is_hidden_path(
     root_segments: &[&str],
-    partition_levels_below_root: usize,
+    default_partition: Option<(&str, usize)>,
     file_path: &str,
 ) -> bool {
     let segments = path_segments(file_path);
@@ -540,10 +544,10 @@ fn is_hidden_below_partitions(
     let Some(below_root) = segments.strip_prefix(root_segments) else {
         return false;
     };
-    below_root
-        .iter()
-        .skip(partition_levels_below_root)
-        .any(|segment| segment.starts_with('.') || segment.starts_with('_'))
+    below_root.iter().enumerate().any(|(depth, segment)| {
+        (segment.starts_with('.') || segment.starts_with('_'))
+            && !default_partition.is_some_and(|(name, levels)| depth < levels && *segment == name)
+    })
 }
 
 /// The non-empty segments of a path, without its scheme.
@@ -1175,46 +1179,46 @@ mod tests {
     }
 
     #[test]
-    fn test_hidden_names_count_only_below_the_partition_levels() {
+    fn test_hidden_paths_respect_default_partition_depth() {
         let table_root = path_segments("file:///warehouse/db.db/t");
-        assert!(!is_hidden_below_partitions(
+        assert!(!is_hidden_path(
             &table_root,
-            2,
+            Some(("__DEFAULT_PARTITION__", 2)),
             "file:/warehouse/db.db/t/__DEFAULT_PARTITION__/b/part-0.parquet"
         ));
-        assert!(is_hidden_below_partitions(
+        assert!(is_hidden_path(
             &table_root,
-            2,
+            Some(("__DEFAULT_PARTITION__", 2)),
             "file:/warehouse/db.db/t/a/b/_temporary/0/part-0.parquet"
         ));
-        assert!(is_hidden_below_partitions(
+        assert!(is_hidden_path(
             &table_root,
-            2,
+            Some(("__DEFAULT_PARTITION__", 2)),
             "file:/warehouse/db.db/t/a/b/.part-0.parquet"
         ));
 
         // A root one level down, as a leading-equality scan plans it, has one partition level left.
         let leading_root = path_segments("file:///warehouse/db.db/t/dt=a");
-        assert!(!is_hidden_below_partitions(
+        assert!(!is_hidden_path(
             &leading_root,
-            1,
+            None,
             "file:/warehouse/db.db/t/dt=a/hh=__DEFAULT_PARTITION__/part-0.parquet"
         ));
-        assert!(is_hidden_below_partitions(
+        assert!(is_hidden_path(
             &leading_root,
-            1,
+            None,
             "file:/warehouse/db.db/t/dt=a/hh=1/__magic_job/part-0.parquet"
         ));
 
         let partition_root = path_segments("file:///warehouse/db.db/t/dt=a/hh=1");
-        assert!(!is_hidden_below_partitions(
+        assert!(!is_hidden_path(
             &partition_root,
-            0,
+            None,
             "file:/warehouse/db.db/t/dt=a/hh=1/part-0.parquet"
         ));
-        assert!(!is_hidden_below_partitions(
+        assert!(!is_hidden_path(
             &partition_root,
-            0,
+            None,
             "file:/elsewhere/_temporary/part-0.parquet"
         ));
     }
@@ -1290,6 +1294,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_value_only_scan_hides_staging_at_every_partition_level() {
+        let table = format_table(
+            "memory:/value_only_staging",
+            &["dt", "hour"],
+            &[
+                ("format-table.partition-path-only-value", "true"),
+                ("partition.default-name", "_null/value"),
+            ],
+        );
+        write_files(
+            &table,
+            &[
+                "_temporary/job/staged.parquet",
+                "a/.staging/other.parquet",
+                "a/_null%2Fvalue/part.parquet",
+                "a/_null%2Fvalue/_null%2Fvalue/hidden.parquet",
+            ],
+        )
+        .await;
+        let expected = vec!["a/_null%2Fvalue/part.parquet"];
+        assert_eq!(planned_files(&table, None).await, expected);
+        let null_hour = partition_set(&table, &[&[Some("a"), None]]);
+        assert_eq!(planned_files(&table, Some(null_hour)).await, expected);
+        let staging = partition_set(&table, &[&[Some("_temporary"), Some("job")]]);
+        assert!(planned_files(&table, Some(staging)).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_scan_still_reads_a_value_only_default_partition_directory() {
         let table = format_table(
             "memory:/staging_value_only",
@@ -1342,7 +1374,7 @@ mod tests {
         };
 
         let partition = format!("{}/dt=a", table.location());
-        let listed = list_format_table_data_files(table.file_io(), &partition, 0, ".parquet")
+        let listed = list_format_table_data_files(table.file_io(), &partition, None, ".parquet")
             .await
             .unwrap();
         assert_eq!(file_names(listed), vec!["part-0.parquet"]);
@@ -1354,7 +1386,7 @@ mod tests {
         // A partition whose directory is gone holds no files rather than failing the listing.
         let missing = format!("{}/dt=b", table.location());
         assert!(
-            list_format_table_data_files(table.file_io(), &missing, 0, ".parquet")
+            list_format_table_data_files(table.file_io(), &missing, None, ".parquet")
                 .await
                 .unwrap()
                 .is_empty()

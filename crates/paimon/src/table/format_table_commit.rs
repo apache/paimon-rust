@@ -174,7 +174,7 @@ impl<'a> FormatTableCommit<'a> {
         if overwrite.is_some() {
             for spec in &selected {
                 let directory = self.partition_directory(spec)?;
-                for status in list_format_table_files(self.table.file_io(), &directory, 0, None)
+                for status in list_format_table_files(self.table.file_io(), &directory, None, None)
                     .await?
                     .into_iter()
                     .filter(|status| !status.is_dir)
