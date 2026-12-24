@@ -886,9 +886,29 @@ impl Table {
     /// selectors retain a verified historical snapshot and its schema.
     pub fn copy_with_resolved_schema(&self, schema: TableSchema, branch: &str) -> Result<Self> {
         if self.object_table.is_some() {
-            return Err(crate::Error::Unsupported {
-                message: "Object tables do not support replacing their resolved schema".into(),
-            });
+            // Java ObjectTable.copy retains the fixed row type, directory and FileIO.
+            // REST may omit the fixed fields in the original table response.
+            let schema = if schema.fields().is_empty()
+                && schema.partition_keys().is_empty()
+                && schema.primary_keys().is_empty()
+            {
+                schema.with_unkeyed_fields(ObjectTable::fields())
+            } else {
+                schema
+            };
+            if branch != self.branch || !self.schema.has_same_definition(&schema) {
+                return Err(crate::Error::Unsupported {
+                    message: "Object tables cannot change schema or branch".into(),
+                });
+            }
+            let table = Self {
+                schema: self
+                    .schema
+                    .copy_with_replaced_dynamic_options(schema.options().clone()),
+                ..self.clone()
+            };
+            table.object_table_for_read()?;
+            return Ok(table);
         }
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
