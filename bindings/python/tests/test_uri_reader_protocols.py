@@ -32,6 +32,7 @@ import types
 # Model the dynamic submodule created by the extension. Load the real Python
 # package bootstrap and protocol source without loading an installed extension.
 engine = types.ModuleType('pypaimon_rust.pypaimon_rust')
+engine._TABLE_TYPES = ['table']
 engine.datafusion = types.ModuleType('pypaimon_rust.datafusion')
 engine.__all__ = ['datafusion']
 sys.modules[engine.__name__] = engine
