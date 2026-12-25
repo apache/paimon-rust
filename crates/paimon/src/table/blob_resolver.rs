@@ -29,6 +29,8 @@ use std::io::SeekFrom;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(super) mod batch;
+
 const BLOB_RANGE_MERGE_GAP: u64 = 64 * 1024;
 const BLOB_RANGE_MERGE_MAX_SPAN: u64 = 8 * 1024 * 1024;
 const BLOB_RANGE_MERGE_MAX_AMPLIFICATION: u64 = 2;
@@ -81,6 +83,15 @@ impl BlobReader {
         }
     }
 
+    fn file_io_for(&self, uri: &str) -> Result<FileIO> {
+        match &self.file_io {
+            Some(io) => Ok(io.clone()),
+            None => FileIO::from_path(uri)?
+                .with_props(self.storage_options.iter())
+                .build(),
+        }
+    }
+
     /// Open one descriptor for incremental reads.
     pub fn open_blob(&self, bytes: &[u8]) -> Result<BlobStream> {
         let descriptor = BlobDescriptor::deserialize(bytes)
@@ -88,12 +99,9 @@ impl BlobReader {
         let range = descriptor
             .range_spec()
             .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?;
-        let file_io = match &self.file_io {
-            Some(file_io) => file_io.clone(),
-            None => FileIO::from_path(descriptor.uri())
-                .and_then(|builder| builder.with_props(self.storage_options.iter()).build())
-                .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?,
-        };
+        let file_io = self
+            .file_io_for(descriptor.uri())
+            .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?;
 
         Ok(BlobStream {
             file_io,
@@ -133,59 +141,11 @@ impl BlobReader {
 
     /// Read a descriptor batch in input order.
     pub async fn read_blobs(&self, descriptors: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
-        let mut by_uri = HashMap::<String, Vec<BlobReadRequestSpec>>::new();
-        for (index, bytes) in descriptors.iter().enumerate() {
-            let descriptor = BlobDescriptor::deserialize(bytes)
-                .map_err(|error| blob_error_with_context(error, &[index], None))?;
-            let range = descriptor.range_spec().map_err(|error| {
-                blob_error_with_context(error, &[index], Some(descriptor.uri()))
-            })?;
-            by_uri
-                .entry(descriptor.uri().to_string())
-                .or_default()
-                .push(BlobReadRequestSpec {
-                    row: index,
-                    offset: range.offset(),
-                    length: range.length(),
-                });
-        }
-
-        let limiter = self.limiter.clone();
-        let blob_parallelism = limiter.parallelism();
-        let mut groups = stream::iter(by_uri)
-            .map(|(uri, requests)| {
-                let limiter = limiter.clone();
-                async move {
-                    let indices = requests
-                        .iter()
-                        .map(|request| request.row)
-                        .collect::<Vec<_>>();
-                    let result = async {
-                        let file_io = match &self.file_io {
-                            Some(file_io) => file_io.clone(),
-                            None => FileIO::from_path(&uri)?
-                                .with_props(self.storage_options.iter())
-                                .build()?,
-                        };
-                        let (group, _) =
-                            BlobReadGroup::plan(&file_io, &uri, requests, &limiter).await?;
-                        match group {
-                            Some(group) => group.read(limiter).await,
-                            None => Ok(Vec::new()),
-                        }
-                    };
-                    result
-                        .await
-                        .map_err(|error| blob_error_with_context(error, &indices, Some(&uri)))
-                }
-            })
-            .buffer_unordered(blob_parallelism);
-
-        // Empty ranges produce no read and keep their empty output slot.
+        let mut stream = batch::read_ranges(self.clone(), descriptors, batch::ReadMode::Collect)?;
         let mut values = vec![Vec::new(); descriptors.len()];
-        while let Some(reads) = groups.try_next().await? {
-            for read in reads {
-                values[read.row] = read.data.to_vec();
+        while let Some((indices, bodies)) = stream.try_next().await? {
+            for (index, body) in indices.into_iter().zip(bodies) {
+                values[index] = body;
             }
         }
         Ok(values)
@@ -560,7 +520,8 @@ pub(super) async fn resolve_blob_column(
 
     let mut read_groups = Vec::with_capacity(requests_by_uri.len());
     for (uri, requests) in requests_by_uri {
-        let (group, empty_rows) = BlobReadGroup::plan(file_io, &uri, requests, &limiter).await?;
+        let (group, empty_rows) =
+            BlobReadGroup::plan(file_io, &uri, requests, &limiter, u64::MAX).await?;
         for row in empty_rows {
             cells[row] = Some(Bytes::new());
         }
@@ -626,6 +587,7 @@ impl BlobReadGroup {
         uri: &str,
         requests: Vec<BlobReadRequestSpec>,
         limiter: &BlobReadLimiter,
+        output_limit: u64,
     ) -> Result<(Option<Self>, Vec<usize>)> {
         let input = UriInput::new(file_io, uri)?;
         let file_size = if requests.iter().any(|request| request.length.is_none()) {
@@ -677,7 +639,7 @@ impl BlobReadGroup {
         let group = Self {
             uri: uri.to_string(),
             reader: input.reader().await?,
-            reads: merge_blob_read_requests(bounded_requests),
+            reads: merge_with_output_limit(bounded_requests, output_limit),
         };
         Ok((Some(group), empty_rows))
     }
@@ -790,13 +752,20 @@ async fn read_merged_blob_ranges(
         .map(|results: Vec<Vec<ResolvedBlobRead>>| results.into_iter().flatten().collect())
 }
 
-fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlobRead> {
+#[cfg(test)]
+fn merge_blob_read_requests(requests: Vec<BlobReadRequest>) -> Vec<MergedBlobRead> {
+    merge_with_output_limit(requests, u64::MAX)
+}
+
+fn merge_with_output_limit(mut requests: Vec<BlobReadRequest>, limit: u64) -> Vec<MergedBlobRead> {
     if requests.is_empty() {
         return Vec::new();
     }
 
     requests.sort_by_key(|request| (request.offset, request.length, request.row));
     let mut merged = Vec::new();
+    // Duplicates share physical bytes but each produces its own payload.
+    let mut output_bytes = requests[0].length;
     let mut current = MergedBlobRead {
         start: requests[0].offset,
         end: requests[0].offset + requests[0].length,
@@ -816,12 +785,18 @@ fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlo
         let merged_span = merged_end - current.start;
         let amplification_bounded =
             merged_span <= selected_bytes.saturating_mul(BLOB_RANGE_MERGE_MAX_AMPLIFICATION);
-        if close_enough && merged_span <= BLOB_RANGE_MERGE_MAX_SPAN && amplification_bounded {
+        if close_enough
+            && merged_span <= BLOB_RANGE_MERGE_MAX_SPAN
+            && amplification_bounded
+            && request.length <= limit.saturating_sub(output_bytes)
+        {
+            output_bytes += request.length;
             current.end = merged_end;
             current.selected_bytes = selected_bytes;
             current.requests.push(request);
         } else {
             merged.push(current);
+            output_bytes = request.length;
             current = MergedBlobRead {
                 start: request.offset,
                 end: request_end,
@@ -1437,7 +1412,7 @@ mod tests {
                 length: Some(0),
             },
         ];
-        let (group, empty_rows) = BlobReadGroup::plan(&io, uri, requests, &limiter)
+        let (group, empty_rows) = BlobReadGroup::plan(&io, uri, requests, &limiter, u64::MAX)
             .await
             .unwrap();
         let mut group = group.unwrap();

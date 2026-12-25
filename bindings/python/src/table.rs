@@ -27,6 +27,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::blob_batch::{into_bytes, PyBlobBatchReader};
 use crate::catalog::{execute, resolved_table_identifier};
 use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
@@ -110,6 +111,33 @@ pub(crate) fn copy_error(err: paimon::Error) -> PyErr {
 
 #[pymethods]
 impl PyTable {
+    /// Fetch BLOB payloads in descriptor order, preserving duplicates.
+    fn read_blobs<'py>(
+        &self,
+        py: Python<'py>,
+        descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
+        let reader = paimon::table::BlobReader::from_file_io(self.inner.file_io().clone());
+        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
+        let bodies = py
+            .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
+            .map_err(to_py_err)?;
+        Ok(into_bytes(py, bodies))
+    }
+
+    /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
+    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None))]
+    fn stream_blobs(
+        &self,
+        py: Python<'_>,
+        descriptors: Vec<Bound<'_, pyo3::types::PyBytes>>,
+        max_buffered_bytes: Option<u64>,
+    ) -> PyResult<PyBlobBatchReader> {
+        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
+        let io = self.inner.file_io().clone();
+        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes))
+    }
+
     fn _execute_search_task<'py>(
         &self,
         py: Python<'py>,

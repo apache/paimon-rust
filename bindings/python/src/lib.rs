@@ -19,6 +19,7 @@ use pyo3::prelude::*;
 
 mod arrow_input;
 mod blob;
+mod blob_batch;
 mod blob_uri_reader;
 mod catalog;
 mod catalog_version;
@@ -81,6 +82,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_class::<table::PyTable>()?;
     m.add_class::<read::PyIndexedLookup>()?;
+    m.add_class::<blob_batch::PyBlobBatchReader>()?;
     m.add_class::<system_table::PySystemRead>()?;
     m.add_class::<index_build::PyGlobalIndexBuildBuilder>()?;
     m.add_class::<index_build::PyGlobalIndexBuildPlan>()?;

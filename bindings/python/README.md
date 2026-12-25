@@ -213,6 +213,25 @@ available core, up to 4 GiB). Oversized groups run alone. Setting the budget
 explicitly also isolates groups with only unknown sizes. The budget excludes
 descriptors, decoder memory and batches held by the caller.
 
+### Fetch BLOBs by descriptor
+
+Pass non-null serialized descriptors. `read_blobs()` returns all payloads in input
+order. `stream_blobs()` returns a `BlobBatchReader` that yields batches as reads
+finish, with the original input indices.
+
+```python
+from contextlib import closing
+
+with closing(table.stream_blobs(descriptors)) as batches:
+    for indices, images in batches:
+        for i, image in zip(indices, images):
+            process(i, image)
+```
+
+`max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
+Oversized payloads run alone. Open-ended ranges share one size lookup per URI.
+After `fork()`, create a new reader in the child process.
+
 ### Scan statistics
 
 Every scan collects lightweight counters during ordinary metadata planning:

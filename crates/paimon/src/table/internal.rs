@@ -25,6 +25,7 @@
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
+pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::update_input::parse_timestamp_text;
 use super::{
