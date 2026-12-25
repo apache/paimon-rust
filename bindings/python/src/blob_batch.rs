@@ -41,7 +41,7 @@ pub(crate) fn into_bytes(py: Python<'_>, bodies: Bodies) -> PyBodies<'_> {
 }
 
 /// Single-consumer iterator over prefetched BLOB batches.
-#[pyclass(name = "_BlobBatchReader", module = "pypaimon_rust")]
+#[pyclass(name = "BlobBatchReader", module = "pypaimon_rust")]
 pub(crate) struct PyBlobBatchReader {
     process_id: u32,
     state: Mutex<Option<BlobBatchStream>>,

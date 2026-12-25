@@ -343,8 +343,8 @@ def test_stream_blobs_boundaries_and_close(tmp_path):
             assert len(indices) == 1
         else:
             assert sum(map(len, bodies)) <= 4
-    assert not hasattr(pypaimon_rust, 'BlobBatchReader')
     reader = table.stream_blobs(inputs * 10, max_buffered_bytes=1)
+    assert isinstance(reader, pypaimon_rust.BlobBatchReader)
     assert iter(reader) is reader
     assert next(reader)[1]
     reader.close()

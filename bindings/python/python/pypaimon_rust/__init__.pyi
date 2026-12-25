@@ -339,8 +339,8 @@ class StreamTableScan:
     def notify_checkpoint_complete(self, next_snapshot: Optional[int]) -> None: ...
 
 
-class _BlobBatchReader:
-    def __iter__(self) -> "_BlobBatchReader": ...
+class BlobBatchReader:
+    def __iter__(self) -> "BlobBatchReader": ...
     def __next__(self) -> Tuple[List[int], List[bytes]]: ...
     def close(self) -> None:
         """Cancel pending reads and discard queued batches."""
@@ -542,7 +542,7 @@ class Table:
     def uuid(self) -> str: ...
     def new_system_read(self, name: str) -> SystemRead: ...
     def stream_blobs(self, descriptors: Sequence[bytes], *,
-                     max_buffered_bytes: Optional[int] = None) -> _BlobBatchReader:
+                     max_buffered_bytes: Optional[int] = None) -> BlobBatchReader:
         """Yield (indices, payloads) in completion order, preserving duplicates.
 
         Indices are positions in the input sequence. The prefetch budget defaults

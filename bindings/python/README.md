@@ -216,7 +216,8 @@ descriptors, decoder memory and batches held by the caller.
 ### Fetch BLOBs by descriptor
 
 Pass non-null serialized descriptors. `read_blobs()` returns all payloads in input
-order. `stream_blobs()` yields batches as reads finish, with original input indices.
+order. `stream_blobs()` returns a `BlobBatchReader` that yields batches as reads
+finish, with the original input indices.
 
 ```python
 from contextlib import closing
