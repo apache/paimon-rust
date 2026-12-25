@@ -161,7 +161,7 @@ impl WriteContext {
             inner: Mutex::new(Some(WriteTarget::Table(Box::new(
                 builder.new_write().map_err(to_py_err)?,
             )))),
-            table_location: self.table.location().to_string(),
+            table: Arc::clone(&self.table),
             commit_user: self.commit_user.clone(),
             blob_consumers: Vec::new(),
             uri_references: None,
@@ -568,7 +568,7 @@ impl PyPostponeFixedBucketWriteBuilder {
                 inner: Mutex::new(Some(WriteTarget::PostponeFixed(Box::new(
                     builder.new_write().map_err(to_py_err)?,
                 )))),
-                table_location: context.table.location().to_string(),
+                table: Arc::clone(&context.table),
                 commit_user: context.commit_user.clone(),
                 blob_consumers: Vec::new(),
                 uri_references: None,
@@ -586,7 +586,7 @@ struct WriteState {
     // Encoders are Send but not Sync. PyO3's exclusive borrow protects methods;
     // get_mut keeps that access lock-free while allowing GC/drop on any thread.
     inner: Mutex<Option<WriteTarget>>,
-    table_location: String,
+    table: Arc<Table>,
     commit_user: String,
     // Core keeps prior consumers in captured partition/bucket settings. Expose
     // every owned Python reference to GC, including replaced consumers.
@@ -1099,6 +1099,97 @@ impl WriteState {
         bucket: Option<i32>,
     ) -> PyResult<()> {
         let batch = crate::arrow_input::write_batch_from_pyarrow(batch)?;
+        self.write_batch(py, batch, bucket)
+    }
+
+    fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
+        let schema = self.table.schema();
+        let event = schema
+            .core_options()
+            .rowkind_field()
+            .map(|name| {
+                values
+                    .get_item(name)?
+                    .filter(|value| !value.is_none())
+                    .ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "Row kind cannot be null. Check field '{name}'."
+                        ))
+                    })?
+                    .extract::<String>()
+            })
+            .transpose()?;
+        let present = values
+            .iter()
+            .filter(|(_, v)| !v.is_none())
+            .map(|(key, _)| key.extract::<String>())
+            .collect::<PyResult<_>>()?;
+        let with_kind = !schema.primary_keys().is_empty() && event.is_none();
+        let header = paimon::spec::RowKind::from_value(kind).map_err(to_py_err)?;
+        let row = match self.writer_mut()? {
+            WriteTarget::Table(writer) => writer.prepare_row(header, event.as_deref(), &present),
+            WriteTarget::PostponeFixed(writer) => {
+                writer.prepare_row(header, event.as_deref(), &present)
+            }
+        };
+        let Some((kind, fields)) = row.map_err(to_py_err)? else {
+            return Ok(());
+        };
+
+        // Resolve the complete input before consuming any live values.
+        let input = fields
+            .iter()
+            .map(|field| {
+                let name = field.name();
+                values.get_item(name)?.ok_or_else(|| {
+                    PyValueError::new_err(format!("write_row requires row field(s) ['{name}']"))
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let array = py.import("pyarrow")?.getattr("array")?;
+        let mut schema = Vec::with_capacity(fields.len());
+        let mut columns = Vec::with_capacity(fields.len());
+        for (field, value) in fields.into_iter().zip(input) {
+            let field = paimon::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())
+                .map_err(to_py_err)?;
+            // A live BLOB can supply its one-element transport array lazily.
+            let column = if value.hasattr("__arrow_array__")? {
+                array.call1((value,))?
+            } else {
+                array.call1((vec![value], field.data_type().to_pyarrow(py)?))?
+            };
+            let column = crate::arrow_input::array_from_pyarrow(&column)?;
+            if column.len() != 1 {
+                return Err(PyValueError::new_err("Expected exactly one row"));
+            }
+            schema.push(
+                field
+                    .with_data_type(column.data_type().clone())
+                    .with_nullable(true),
+            );
+            columns.push(column);
+        }
+        if with_kind {
+            schema.push(arrow::datatypes::Field::new(
+                paimon::spec::VALUE_KIND_FIELD_NAME,
+                ArrowDataType::Int8,
+                false,
+            ));
+            columns.push(Arc::new(arrow::array::Int8Array::from(vec![
+                kind.to_value()
+            ])));
+        }
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(schema)), columns)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        self.write_batch(py, batch, None)
+    }
+
+    fn write_batch(
+        &mut self,
+        py: Python<'_>,
+        batch: RecordBatch,
+        bucket: Option<i32>,
+    ) -> PyResult<()> {
         let inner = self.writer_mut()?;
         let result = py.detach(|| runtime().block_on(inner.write_arrow(&batch, bucket)));
         self.prune_callbacks();
@@ -1114,7 +1205,7 @@ impl WriteState {
         let result = py.detach(|| runtime().block_on(inner.prepare_commit(commit_identifier)));
         self.prune_callbacks();
         let messages = result.map_err(to_callback_error)?;
-        wrap_messages(messages, &self.table_location, &self.commit_user)
+        wrap_messages(messages, self.table.location(), &self.commit_user)
             .into_iter()
             .map(|message| {
                 if paimon::table::internal::format_target_path(&message.inner).is_some() {
@@ -1525,6 +1616,12 @@ impl PyBatchTableWrite {
         self.state.clear_callbacks();
     }
 
+    /// Encode exactly one row after applying the table's row kind and null checks.
+    #[pyo3(signature = (values, kind=0))]
+    fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
+        self.state.write_row(py, values, kind)
+    }
+
     #[pyo3(signature = (batch, bucket=None))]
     fn write_arrow(
         &mut self,
@@ -1594,6 +1691,12 @@ impl PyStreamTableWrite {
             py.detach(|| runtime().block_on(writer.close()));
         }
         self.state.clear_callbacks();
+    }
+
+    /// Encode exactly one row after applying the table's row kind and null checks.
+    #[pyo3(signature = (values, kind=0))]
+    fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
+        self.state.write_row(py, values, kind)
     }
 
     #[pyo3(signature = (batch, bucket=None))]
