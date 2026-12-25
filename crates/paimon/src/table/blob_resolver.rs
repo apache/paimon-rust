@@ -109,6 +109,11 @@ impl BlobReader {
     pub fn open_blob(&self, bytes: &[u8]) -> Result<BlobStream> {
         let descriptor = BlobDescriptor::deserialize(bytes)
             .map_err(|error| blob_error_with_context(error, &[0], None))?;
+        self.open_descriptor(&descriptor)
+    }
+
+    /// Open a descriptor already decoded by a caller selecting its FileIO.
+    pub fn open_descriptor(&self, descriptor: &BlobDescriptor) -> Result<BlobStream> {
         let range = descriptor
             .range_spec()
             .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?;
@@ -122,6 +127,7 @@ impl BlobReader {
             offset: range.offset(),
             length: range.length(),
             position: 0,
+            reader: None,
             limiter: self.limiter.clone(),
         })
     }
@@ -166,17 +172,31 @@ impl BlobReader {
 }
 
 /// Incremental reader for one serialized [`BlobDescriptor`].
-#[derive(Debug)]
 pub struct BlobStream {
     file_io: FileIO,
     uri: String,
     offset: u64,
     length: Option<u64>,
     position: u64,
+    reader: Option<Arc<dyn FileRead>>,
     limiter: BlobReadLimiter,
 }
 
+impl std::fmt::Debug for BlobStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobStream")
+            .field("position", &self.position)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BlobStream {
+    /// Current position relative to the descriptor start.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
     async fn presign(
         &self,
         range: std::ops::Range<u64>,
@@ -244,20 +264,24 @@ impl BlobStream {
             SeekFrom::Current(offset) => i128::from(self.position) + i128::from(offset),
             SeekFrom::End(offset) => i128::from(self.length().await?) + i128::from(offset),
         };
-        self.position = u64::try_from(position).map_err(|_| crate::Error::DataInvalid {
+        let position = u64::try_from(position).map_err(|_| crate::Error::DataInvalid {
             message: "invalid BlobDescriptor stream seek".to_string(),
             source: None,
         })?;
-        Ok(self.position)
+        if position != self.position {
+            self.reader = None;
+            self.position = position;
+        }
+        Ok(position)
     }
 
     async fn length(&mut self) -> Result<u64> {
         if let Some(length) = self.length {
             return Ok(length);
         }
-        let input = self.file_io.new_input(&self.uri)?;
+        let input = UriInput::new(&self.file_io, &self.uri)?;
         let _permit = self.limiter.acquire_request(&self.uri, "metadata").await?;
-        let length = input.metadata().await?.size.saturating_sub(self.offset);
+        let length = input.size().await?.saturating_sub(self.offset);
         self.length = Some(length);
         Ok(length)
     }
@@ -286,9 +310,17 @@ impl BlobStream {
                 message: "BlobDescriptor stream range overflows u64".to_string(),
                 source: None,
             })?;
-        let input = self.file_io.new_input(&self.uri)?;
-        let reader = input.reader().await?;
         let _permits = self.limiter.acquire_read(length, &self.uri).await?;
+        // HTTP offsets address decoded bytes. Keep the response across consecutive
+        // reads so a decoder does not download the same prefix for every chunk.
+        let reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => {
+                UriInput::new(&self.file_io, &self.uri)?
+                    .reader_for_range(start..start + remaining)
+                    .await?
+            }
+        };
         let bytes = reader.read(start..end).await?;
         if bytes.len() as u64 != length {
             return Err(crate::Error::DataInvalid {
@@ -298,6 +330,9 @@ impl BlobStream {
                 ),
                 source: None,
             });
+        }
+        if length < remaining {
+            self.reader = Some(reader);
         }
         self.position += length;
         Ok(bytes.to_vec())
