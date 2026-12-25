@@ -995,7 +995,7 @@ async fn scalar_matched_row_ids(
         message: "Scalar vector filter refinement requires table context".to_string(),
         source: None,
     })?;
-    let table = table.copy_with_options(HashMap::from([(
+    let table = table.with_options(HashMap::from([(
         "scalar-index.search-mode".into(),
         "full".into(),
     )]));
