@@ -26,6 +26,68 @@ pub(super) struct RoutingInput {
 }
 
 impl TableWrite {
+    fn routing_columns(&self) -> Vec<String> {
+        let mut names = self.partition_keys.clone();
+        if self.table.schema().core_options().bucket() > 1 {
+            names.extend(self.table.schema().bucket_keys());
+        }
+        names
+    }
+
+    fn routing_and_event_columns(&self) -> HashSet<String> {
+        let mut names: HashSet<_> = self.routing_columns().into_iter().collect();
+        if let Some(generator) = &self.row_kind_generator {
+            names.insert(generator.field_name().to_owned());
+        }
+        names
+    }
+
+    /// Apply Java's InternalRow checks before materializing live BLOBs. Only
+    /// selected fields and the extra columns needed for routing are consumed.
+    #[cfg(feature = "internal-api")]
+    pub fn prepare_row(
+        &self,
+        header: RowKind,
+        event: Option<&str>,
+        present: &HashSet<String>,
+    ) -> Result<Option<(RowKind, Vec<&DataField>)>> {
+        let kind = event
+            .map(RowKind::from_short_string)
+            .transpose()?
+            .unwrap_or(header);
+        let required = if kind == RowKind::Delete {
+            self.table.delete_not_null_fields()?
+        } else {
+            None
+        };
+        for field in &self.write_fields {
+            let name = field.name();
+            if !field.data_type().is_nullable()
+                && !present.contains(name)
+                && required.as_ref().is_none_or(|keys| keys.contains(name))
+            {
+                return Err(crate::Error::DataInvalid {
+                    message: format!("Cannot write null to non-null column({name})"),
+                    source: None,
+                });
+            }
+        }
+        if !self.keep_row_kind(kind, header)? {
+            return Ok(None);
+        }
+
+        let mut fields: Vec<_> = self.write_fields.iter().collect();
+        let schema = self.table.schema();
+        if fields.len() < schema.fields().len() {
+            let extra = self.routing_and_event_columns();
+            fields.extend(schema.fields().iter().filter(|field| {
+                extra.contains(field.name())
+                    && self.write_schema.column_with_name(field.name()).is_none()
+            }));
+        }
+        Ok(Some((kind, fields)))
+    }
+
     /// Accept the declared table layout or the selected write layout with
     /// additional routing/event columns. The selected columns keep their order.
     /// The empty schema check intentionally does not inspect unwritten values:
@@ -54,19 +116,7 @@ impl TableWrite {
                 .iter()
                 .map(|field| field.name())
                 .collect::<HashSet<_>>();
-            let mut routing = self
-                .partition_keys
-                .iter()
-                .map(String::as_str)
-                .collect::<HashSet<_>>();
-            let bucket_keys = self.table.schema().bucket_keys();
-            let options = CoreOptions::new(self.table.schema().options());
-            if options.bucket() > 1 {
-                routing.extend(bucket_keys.iter().map(String::as_str));
-            }
-            if let Some(field) = options.rowkind_field() {
-                routing.insert(field);
-            }
+            let routing = self.routing_and_event_columns();
             let schema = input.schema();
             let mut names = HashSet::new();
             if !schema.fields().iter().all(|field| {
@@ -172,10 +222,7 @@ impl TableWrite {
             // The sparse write projection already restored table positions.
             return Ok(None);
         }
-        let mut names = self.partition_keys.clone();
-        if CoreOptions::new(self.table.schema().options()).bucket() > 1 {
-            names.extend(self.table.schema().bucket_keys());
-        }
+        let names = self.routing_columns();
         if names
             .iter()
             .all(|name| self.write_fields.iter().any(|field| field.name() == name))

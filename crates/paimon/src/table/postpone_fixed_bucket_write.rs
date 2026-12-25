@@ -39,6 +39,17 @@ pub struct PostponeFixedBucketTableWrite {
 }
 
 impl PostponeFixedBucketTableWrite {
+    /// Use the same row checks and write projection before buffering for routing.
+    #[cfg(feature = "internal-api")]
+    pub fn prepare_row(
+        &self,
+        header: crate::spec::RowKind,
+        event: Option<&str>,
+        present: &std::collections::HashSet<String>,
+    ) -> Result<Option<(crate::spec::RowKind, Vec<&crate::spec::DataField>)>> {
+        self.inner.prepare_row(header, event, present)
+    }
+
     /// Select or reorder the columns supplied to a sparse-update table.
     pub fn with_write_type(&mut self, columns: Vec<String>) -> Result<&mut Self> {
         self.ensure_writable()?;

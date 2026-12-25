@@ -295,11 +295,16 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
     writer = builder.new_write()
     schema = pa.schema([("id", pa.int32()), ("name", pa.string()), ("op", pa.string())])
     try:
-        writer.with_write_type(["id", "op"])
+        writer.with_write_type(["id"])
+        with pytest.raises(ValueError, match="Row kind cannot be null"):
+            writer.write_row({"id": object(), "op": None})
+        writer.write_row({"id": object(), "op": "-D"})
+        with pytest.raises(ValueError, match="Append only writer"):
+            writer.write_row({"id": object(), "op": "+I"}, kind=3)
         writer.write_arrow(pa.record_batch([[1], ["ignored"], ["-D"]], schema=schema))
-        assert writer.with_write_type(["name", "op"]) is writer
-        writer.write_arrow(pa.record_batch([[2], ["accepted"], ["+I"]], schema=schema))
-        assert writer.with_write_type(["name", "op"]) is writer
+        assert writer.with_write_type(["name"]) is writer
+        writer.write_row({"id": object(), "name": "accepted", "op": "+I"})
+        assert writer.with_write_type(["name"]) is writer
         with pytest.raises(ValueError, match="before any write"):
             writer.with_write_type(["id", "op"])
         messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
@@ -309,6 +314,29 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
         writer.close()
     assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pydict() == {
         "id": [None], "name": ["accepted"]}
+
+
+def test_write_row_retains_primary_key_header_and_checks_nulls_before_filtering(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, name STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket' = '1', 'ignore-update-before' = 'true')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        with pytest.raises(ValueError, match=r"non-null column\(id\)"):
+            writer.write_row({"id": None, "name": object()}, kind=1)
+        writer.write_row({"id": 1, "name": "removed"})
+        writer.write_row({"id": 1, "name": None}, kind=3)
+        writer.write_row({"id": 2, "name": "kept"}, kind=2)
+        writer.write_row({"id": 2, "name": object()}, kind=1)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pydict() == {
+        "id": [2], "name": ["kept"]}
 
 
 @pytest.mark.parametrize("streaming", [False, True])
