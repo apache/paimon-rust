@@ -715,7 +715,7 @@ impl FromStr for BinaryType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(BinaryType { nullable, length })
+        Self::with_nullable(nullable, length)
     }
 }
 
@@ -938,7 +938,7 @@ impl FromStr for CharType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(CharType { nullable, length })
+        Self::with_nullable(nullable, length)
     }
 }
 
@@ -1361,10 +1361,7 @@ impl FromStr for LocalZonedTimestampType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(LocalZonedTimestampType {
-            nullable,
-            precision,
-        })
+        Self::with_nullable(nullable, precision)
     }
 }
 
@@ -1511,10 +1508,7 @@ impl FromStr for TimeType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(TimeType {
-            nullable,
-            precision,
-        })
+        Self::with_nullable(nullable, precision)
     }
 }
 
@@ -1614,10 +1608,7 @@ impl FromStr for TimestampType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(TimestampType {
-            nullable,
-            precision,
-        })
+        Self::with_nullable(nullable, precision)
     }
 }
 
@@ -1773,7 +1764,7 @@ impl FromStr for VarBinaryType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(VarBinaryType { nullable, length })
+        Self::try_new(nullable, length)
     }
 }
 
@@ -1878,7 +1869,7 @@ impl FromStr for VarCharType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(VarCharType { nullable, length })
+        Self::with_nullable(nullable, length)
     }
 }
 
@@ -3452,5 +3443,42 @@ mod tests {
         assert!(serde_json::from_str::<DataType>(r#"{"type":"TUPLE","element":"INT"}"#).is_err());
         assert!(serde_json::from_str::<DataType>(r#"{"element":"INT"}"#).is_err());
         assert!(serde_json::from_str::<DataType>("7").is_err());
+    }
+
+    #[test]
+    fn test_datatype_parse_rejects_out_of_range_parameters() {
+        for invalid in [
+            "VARCHAR(0)",
+            "VARCHAR(4294967295)",
+            "CHAR(0)",
+            "CHAR(256)",
+            "BINARY(0)",
+            "VARBINARY(0)",
+            "TIME(10)",
+            "TIMESTAMP(10)",
+            "TIMESTAMP_LTZ(10)",
+            "TIMESTAMP(10) WITH LOCAL TIME ZONE",
+        ] {
+            assert!(
+                serde_json::from_value::<DataType>(serde_json::json!(invalid)).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+
+        for valid in [
+            "VARCHAR(1)",
+            "VARCHAR(2147483647)",
+            "CHAR(255)",
+            "BINARY(1)",
+            "VARBINARY(1)",
+            "TIME(9)",
+            "TIMESTAMP(9)",
+            "TIMESTAMP_LTZ(9)",
+        ] {
+            assert!(
+                serde_json::from_value::<DataType>(serde_json::json!(valid)).is_ok(),
+                "{valid} must stay valid"
+            );
+        }
     }
 }
