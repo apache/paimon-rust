@@ -107,7 +107,7 @@ impl BlobReader {
 
     /// Open one descriptor for incremental reads.
     pub fn open_blob(&self, bytes: &[u8]) -> Result<BlobStream> {
-        let descriptor = BlobDescriptor::deserialize(bytes)
+        let descriptor = BlobDescriptor::deserialize_payload(bytes)
             .map_err(|error| blob_error_with_context(error, &[0], None))?;
         self.open_descriptor(&descriptor)
     }

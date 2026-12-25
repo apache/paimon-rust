@@ -62,11 +62,13 @@ impl PyBlobReaderRegistry {
 #[pymethods]
 impl PyBlobReaderRegistry {
     fn open_blob_descriptor_stream(&self, raw_value: &[u8]) -> PyResult<Option<PyBlobInputStream>> {
-        if !BlobDescriptor::is_blob_descriptor(raw_value) {
+        if !BlobDescriptor::is_blob_descriptor(raw_value)
+            && !paimon::spec::VideoFrameDescriptor::is_video_frame_descriptor(raw_value)
+        {
             return Ok(None);
         }
 
-        let descriptor = BlobDescriptor::deserialize(raw_value).map_err(to_py_err)?;
+        let descriptor = BlobDescriptor::deserialize_payload(raw_value).map_err(to_py_err)?;
         let Some(file_io) = self.inner.resolve(descriptor.uri()) else {
             return Ok(None);
         };
