@@ -1205,8 +1205,13 @@ impl TableCommit {
         // Java records static overwrite/truncate operations even when no files
         // match. Dynamic empty overwrite exits before constructing this plan.
         let commit_empty_overwrite = plan.commit_kind_hint() == CommitKind::OVERWRITE;
-        let commit_empty_append =
-            !self.ignore_empty_commit && matches!(plan, CommitEntriesPlan::Direct { .. });
+        // Java checks for an empty append before filtering active files on each attempt.
+        // A replay can therefore publish a snapshot with an empty delta.
+        let commit_empty_append = matches!(
+            &plan,
+            CommitEntriesPlan::Direct { entries, .. }
+                if !self.ignore_empty_commit || (self.discard_duplicate_files && !entries.is_empty())
+        );
         let mut check_recovery = filter_committed;
 
         let mut publication_uncertain = false;
