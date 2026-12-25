@@ -23,7 +23,8 @@ use crate::spec::{
     PredicateBuilder, Schema, TableSchema, VarCharType, ROW_ID_FIELD_NAME,
 };
 use crate::table::{
-    GlobalIndexBuildPlan, RowRange, SnapshotManager, Table, TableCommit, TableWrite,
+    GlobalIndexBuildPlan, GlobalIndexBuildShard, RowRange, SnapshotManager, Table, TableCommit,
+    TableWrite,
 };
 use crate::Error;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray};
@@ -163,6 +164,83 @@ fn text_batch(row_ids: Vec<i64>, names: Vec<Option<&str>>) -> RecordBatch {
         ],
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn many_shards_share_plan_context_and_move_the_raw_buffer() {
+    let mut options = table_options("1");
+    options.insert("global-index.build.parallelism".into(), "1".into());
+    let table = test_table("memory:/ft_many_planned_shards", options);
+    setup_dirs(&table).await;
+    write_rows(&table, (0..1000).collect(), vec![Some("paimon"); 1000]).await;
+
+    let plan = table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .plan()
+        .await
+        .unwrap();
+    let snapshot_id = plan.snapshot_id().unwrap();
+    let json = serde_json::to_value(&plan).unwrap();
+    let expected = serde_json::json!({
+        "context": json["context"],
+        "shard": json["shards"][0],
+    });
+    let restored: GlobalIndexBuildPlan = serde_json::from_value(json).unwrap();
+    for mut plan in [plan, restored] {
+        let shards = plan.shards();
+        assert_eq!(shards.len(), 1000);
+        for shard in &shards {
+            assert!(plan.shares_context_with(shard));
+            assert!(plan.shares_schema_fields_with(shard));
+        }
+
+        let json = serde_json::to_value(&shards[0]).unwrap();
+        assert_eq!(json, expected);
+        let transported: GlobalIndexBuildShard = serde_json::from_value(json).unwrap();
+        assert_eq!(serde_json::to_value(&transported).unwrap(), expected);
+        assert!(!plan.shares_context_with(&transported));
+        assert!(!plan.shares_schema_fields_with(&transported));
+
+        let ptr = plan.raw_shards().as_ptr();
+        let raw = plan.take_shards();
+        assert_eq!(raw.as_ptr(), ptr);
+        assert_eq!(raw.len(), 1000);
+        assert!(plan.raw_shards().is_empty());
+        assert_eq!(plan.snapshot_id(), Some(snapshot_id));
+    }
+}
+
+#[tokio::test]
+async fn execute_builds_many_searchable_shards_with_parallelism_one() {
+    let mut options = table_options("1");
+    options.insert("global-index.build.parallelism".into(), "1".into());
+    let table = test_table("memory:/ft_many_local_shards", options);
+    setup_dirs(&table).await;
+    let mut names = vec![Some("lake"); 64];
+    for row in [0, 31, 63] {
+        names[row] = Some("paimon");
+    }
+    write_rows(&table, (0..64).collect(), names).await;
+
+    let count = table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(count, 64);
+    assert_eq!(full_text_entries(&table).await.len(), 64);
+    assert_eq!(
+        search(&table, "paimon").await,
+        vec![
+            RowRange::new(0, 0),
+            RowRange::new(31, 31),
+            RowRange::new(63, 63)
+        ]
+    );
 }
 
 #[tokio::test]

@@ -18,6 +18,7 @@
 //! Snapshot-bound index tasks, independent of their scheduling framework.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +32,7 @@ use super::{CommitMessage, RowRange, Table};
 use crate::spec::{IndexManifestEntry, Snapshot, TableSchema};
 use crate::{Error, Result};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct BuildContext {
     location: String,
     identifier: String,
@@ -47,7 +48,7 @@ struct BuildContext {
 /// Contains metadata only: clients, FileIO and runtime handles stay in Table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalIndexBuildPlan {
-    context: BuildContext,
+    context: Arc<BuildContext>,
     shards: Vec<VectorIndexShard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     replacements: Vec<IndexManifestEntry>,
@@ -63,7 +64,7 @@ impl GlobalIndexBuildPlan {
         shards: Vec<VectorIndexShard>,
     ) -> Self {
         Self {
-            context: BuildContext {
+            context: Arc::new(BuildContext {
                 location: table.location().to_string(),
                 identifier: table.identifier().full_name(),
                 branch: table.branch().to_string(),
@@ -72,7 +73,7 @@ impl GlobalIndexBuildPlan {
                 column,
                 index_type,
                 options,
-            },
+            }),
             shards,
             replacements: Vec::new(),
         }
@@ -113,17 +114,36 @@ impl GlobalIndexBuildPlan {
             .iter()
             .cloned()
             .map(|shard| GlobalIndexBuildShard {
-                context: self.context.clone(),
+                context: Arc::clone(&self.context),
                 shard,
             })
             .collect()
+    }
+
+    pub(super) fn take_shards(&mut self) -> Vec<VectorIndexShard> {
+        std::mem::take(&mut self.shards)
+    }
+}
+
+#[cfg(test)]
+impl GlobalIndexBuildPlan {
+    pub(super) fn shares_context_with(&self, shard: &GlobalIndexBuildShard) -> bool {
+        Arc::ptr_eq(&self.context, &shard.context)
+    }
+
+    pub(super) fn shares_schema_fields_with(&self, shard: &GlobalIndexBuildShard) -> bool {
+        self.context.schema.fields().as_ptr() == shard.context.schema.fields().as_ptr()
+    }
+
+    pub(super) fn raw_shards(&self) -> &[VectorIndexShard] {
+        &self.shards
     }
 }
 
 /// A complete physical row range and its files, executable on another worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalIndexBuildShard {
-    context: BuildContext,
+    context: Arc<BuildContext>,
     shard: VectorIndexShard,
 }
 
