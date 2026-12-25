@@ -16,6 +16,7 @@
 # under the License.
 
 import gc
+import io
 import multiprocessing
 import struct
 import sys
@@ -266,6 +267,33 @@ def _file_descriptor(path, offset=0, length=1):
     uri = path.as_uri().encode()
     return (struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
             + uri + struct.pack('<qq', offset, length))
+
+
+def test_open_blob_binary_io(tmp_path):
+    _, table = _table(tmp_path)
+    source = tmp_path / "lines.bin"
+    source.write_bytes(b"_ab\ncd_")
+    desc = _file_descriptor(source, 1, 5)
+    with table.open_blob(desc) as stream:
+        with pytest.raises(TypeError):
+            stream.readinto(b"readonly")
+        assert stream.tell() == 0
+        assert stream.readline(1) == b"a"
+        assert stream.readline() == b"b\n"
+        assert stream.tell() == 3
+        target = bytearray(b"----")
+        assert stream.readinto(memoryview(target)[1:]) == 2
+        assert target == b"-cd-"
+        assert stream.readinto(target) == 0
+        stream.seek(0)
+        assert stream.read(None) == b"ab\ncd"
+        stream.seek(0)
+        assert list(stream) == [b"ab\n", b"cd"]
+    with io.BufferedReader(table.open_blob(desc), 2) as buffered:
+        assert buffered.read(3) == b"ab\n"
+        assert buffered.read() == b"cd"
+    with pytest.raises(ValueError):
+        stream.readinto(target)
 
 
 def test_open_blob_uses_descriptor_relative_offsets(tmp_path):
