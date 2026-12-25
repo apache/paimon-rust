@@ -258,7 +258,7 @@ pub(super) fn read_ranges(
     }
     let mut groups = BTreeMap::<String, Vec<BlobReadRequestSpec>>::new();
     for (row, bytes) in descriptors.into_iter().enumerate() {
-        let desc = BlobDescriptor::deserialize(bytes.as_ref())
+        let desc = BlobDescriptor::deserialize_payload(bytes.as_ref())
             .map_err(|err| blob_error_with_context(err, &[row], None))?;
         let range = desc
             .range_spec()

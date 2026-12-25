@@ -364,7 +364,7 @@ impl PyTable {
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(
             self.inner.file_io().clone(),
-            BlobDescriptor::deserialize(descriptor).map_err(to_py_err)?,
+            BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
         )
     }
 

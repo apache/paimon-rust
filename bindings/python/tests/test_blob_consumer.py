@@ -295,6 +295,21 @@ def _collect(reader):
     return [body for _, body in items]
 
 
+def test_video_frame_reads_the_encoded_payload(tmp_path):
+    _, table = _table(tmp_path)
+    source = tmp_path / "packed.video"
+    source.write_bytes(b"__payload__")
+    uri = source.as_uri().encode()
+    header = struct.pack("<BQi", 1, 0x564944454F46524D, len(uri)) + uri
+    frames = [header + struct.pack("<qqqqq", 2, 7, index, 2, 4) for index in (4, 5)]
+    assert table.read_blobs(frames) == [b"payload"] * 2
+    assert _collect(table.stream_blobs(frames)) == [b"payload"] * 2
+    with table.open_blob(frames[0]) as stream:
+        assert stream.read() == b"payload"
+    with pytest.raises(ValueError):
+        table.open_blob(frames[0][:-1])
+
+
 def test_stream_blobs_groups_by_file_and_preserves_positions(tmp_path):
     _, table = _table(tmp_path)
     files = [tmp_path / name for name in ('a.bin', 'b.bin')]

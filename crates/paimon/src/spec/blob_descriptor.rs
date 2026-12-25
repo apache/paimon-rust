@@ -151,6 +151,18 @@ impl BlobDescriptor {
         buf
     }
 
+    /// Decode the physical payload of a BLOB or a logical video frame.
+    /// Frame ordinals and moov hints belong to the decoder, not the byte range.
+    pub fn deserialize_payload(bytes: &[u8]) -> crate::Result<Self> {
+        use super::VideoFrameDescriptor;
+        if VideoFrameDescriptor::is_video_frame_descriptor(bytes) {
+            return Ok(VideoFrameDescriptor::deserialize(bytes)?
+                .payload_descriptor()
+                .clone());
+        }
+        Self::deserialize(bytes)
+    }
+
     pub fn deserialize(bytes: &[u8]) -> crate::Result<Self> {
         if bytes.len() < 1 + 8 + 4 {
             return Err(Error::DataInvalid {
