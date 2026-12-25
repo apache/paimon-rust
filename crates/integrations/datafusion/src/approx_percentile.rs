@@ -216,10 +216,10 @@ impl ApproxPercentile {
 fn percentage_data_type(ty: &DataType) -> DataType {
     match decoded(ty) {
         // Avoid Arrow's lossy Decimal -> Double cast before rank selection.
-        DataType::Decimal32(p, s)
-        | DataType::Decimal64(p, s)
-        | DataType::Decimal128(p, s)
-        | DataType::Decimal256(p, s) => DataType::Decimal128(*p, *s),
+        DataType::Decimal32(p, s) | DataType::Decimal64(p, s) | DataType::Decimal128(p, s) => {
+            DataType::Decimal128(*p, *s)
+        }
+        DataType::Decimal256(p, s) => DataType::Decimal256(*p, *s),
         _ => DataType::Float64,
     }
 }
@@ -264,7 +264,7 @@ fn read_accuracy(value: ScalarValue) -> Result<u32> {
     }
 }
 
-fn decimal_double(unscaled: i128, scale: i8) -> Result<f64> {
+fn decimal_double(unscaled: impl std::fmt::Display, scale: i8) -> Result<f64> {
     // BigDecimal.doubleValue rounds the exact decimal once. Casting the integer
     // first and dividing by 10^scale would round twice, changing values and ranks.
     format!("{unscaled}e{}", -i32::from(scale))
@@ -273,14 +273,15 @@ fn decimal_double(unscaled: i128, scale: i8) -> Result<f64> {
 }
 
 fn scalar_double(value: ScalarValue) -> Result<f64> {
-    if let ScalarValue::Decimal128(Some(value), _, scale) = value {
-        return decimal_double(value, scale);
-    }
-    match value.cast_to(&DataType::Float64)? {
-        ScalarValue::Float64(Some(value)) => Ok(value),
-        _ => Err(error(
-            "approx_percentile could not convert a numeric value to double",
-        )),
+    match value {
+        ScalarValue::Decimal128(Some(value), _, scale) => decimal_double(value, scale),
+        ScalarValue::Decimal256(Some(value), _, scale) => decimal_double(value, scale),
+        _ => match value.cast_to(&DataType::Float64)? {
+            ScalarValue::Float64(Some(value)) => Ok(value),
+            _ => Err(error(
+                "approx_percentile could not convert a numeric value to double",
+            )),
+        },
     }
 }
 
