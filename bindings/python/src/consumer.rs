@@ -52,14 +52,9 @@ impl PyConsumerManager {
         execute(py, self.inner.min_next_snapshot())
     }
 
-    #[pyo3(signature = (including=None, excluding=None))]
-    fn clear(
-        &self,
-        py: Python<'_>,
-        including: Option<&str>,
-        excluding: Option<&str>,
-    ) -> PyResult<()> {
-        execute(py, self.inner.clear(including, excluding))
+    #[pyo3(signature = (including=".*", excluding=None))]
+    fn clear(&self, py: Python<'_>, including: &str, excluding: Option<&str>) -> PyResult<()> {
+        execute(py, self.inner.clear(Some(including), excluding))
     }
 
     fn expire(&self, py: Python<'_>, cutoff_millis: i64) -> PyResult<()> {

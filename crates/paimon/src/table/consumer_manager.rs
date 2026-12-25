@@ -123,9 +123,9 @@ impl ConsumerManager {
     /// Delete consumer files whose ids fully match the inclusion regex but not the exclusion.
     ///
     /// Patterns use Rust `regex` syntax, including Unicode classes and inline flags, but
-    /// not look-around or backreferences. Omitted, empty, or Java-whitespace-only inclusion
-    /// defaults to `.*`; the equivalent exclusion means no exclusions. Nonblank patterns
-    /// are never trimmed. Both patterns are validated before listing or deleting files.
+    /// not look-around or backreferences. Only an omitted inclusion defaults to `.*`.
+    /// Explicit patterns (including empty strings) are matched verbatim, as in Java
+    /// ConsumerManager. Both patterns are validated before listing or deleting files.
     /// Only filenames are inspected, so corrupt consumer JSON can also be cleared.
     /// Missing directories are a no-op; other storage errors are propagated. Deletion is
     /// not atomic, and a running consumer can recreate its progress at checkpoint completion.
@@ -134,14 +134,9 @@ impl ConsumerManager {
         including_consumers: Option<&str>,
         excluding_consumers: Option<&str>,
     ) -> crate::Result<()> {
-        let including = consumer_pattern(
-            including_consumers
-                .filter(|pattern| !is_java_blank(pattern))
-                .unwrap_or(".*"),
-            "including_consumers",
-        )?;
+        let including =
+            consumer_pattern(including_consumers.unwrap_or(".*"), "including_consumers")?;
         let excluding = excluding_consumers
-            .filter(|pattern| !is_java_blank(pattern))
             .map(|pattern| consumer_pattern(pattern, "excluding_consumers"))
             .transpose()?;
 
@@ -369,23 +364,6 @@ fn consumer_pattern(pattern: &str, argument: &str) -> crate::Result<Regex> {
         .map_err(invalid)
 }
 
-fn is_java_blank(value: &str) -> bool {
-    // Character.isWhitespace excludes nonbreaking spaces, unlike Rust's trim().
-    value.chars().all(|c| {
-        matches!(
-            c,
-            '\u{0009}'..='\u{000d}'
-                | '\u{001c}'..='\u{0020}'
-                | '\u{1680}'
-                | '\u{2000}'..='\u{2006}'
-                | '\u{2008}'..='\u{200a}'
-                | '\u{2028}'..='\u{2029}'
-                | '\u{205f}'
-                | '\u{3000}'
-        )
-    })
-}
-
 #[derive(Deserialize, Serialize)]
 struct Consumer {
     #[serde(rename = "nextSnapshot")]
@@ -514,14 +492,15 @@ mod tests {
                 .exists_dir(&format!("{table_path}/consumer"))
                 .await
                 .unwrap());
-            for blank in [None, Some(""), Some(" \t\r\n"), Some("\u{001c}\u{3000}")] {
-                manager.reset("job", 1).await.unwrap();
-                manager.clear(blank, Some("job")).await.unwrap();
+            manager.reset("job", 1).await.unwrap();
+            for blank in ["", " \t\r\n", "\u{001c}\u{3000}"] {
+                manager.clear(Some(blank), None).await.unwrap();
                 assert_eq!(manager.get("job").await.unwrap(), Some(1));
-                manager.clear(blank, blank).await.unwrap();
-                assert_eq!(manager.get("job").await.unwrap(), None);
-                manager.clear(blank, blank).await.unwrap();
             }
+            manager.clear(None, Some("job")).await.unwrap();
+            assert_eq!(manager.get("job").await.unwrap(), Some(1));
+            manager.clear(None, Some("")).await.unwrap();
+            assert_eq!(manager.get("job").await.unwrap(), None);
             manager.reset("job", 1).await.unwrap();
             for nonblank in [
                 "\u{0085}", "\u{00a0}", "\u{2007}", "\u{202f}", " job", "job ",
