@@ -1598,8 +1598,71 @@ impl PySplit {
     }
 }
 
+type SplitDeletion = (String, i64, i64, Option<i64>);
+
+/// Query policy captured during planning, as in Java TableQueryAuthResult.
+#[pyclass(
+    name = "TableQueryAuthResult",
+    module = "pypaimon_rust",
+    frozen,
+    get_all
+)]
+pub struct PyTableQueryAuthResult {
+    filter: Option<Vec<String>>,
+    column_masking: Option<std::collections::HashMap<String, String>>,
+}
+
 #[pymethods]
 impl PySplit {
+    fn snapshot_id(&self) -> i64 {
+        self.inner.snapshot_id()
+    }
+    fn bucket(&self) -> i32 {
+        self.inner.bucket()
+    }
+    fn bucket_path(&self) -> &str {
+        self.inner.bucket_path()
+    }
+    fn total_buckets(&self) -> Option<i32> {
+        paimon::table::internal::split_bucket_count(&self.inner)
+    }
+    fn raw_convertible(&self) -> bool {
+        self.inner.raw_convertible()
+    }
+    fn partition_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.partition().to_serialized_bytes())
+    }
+    fn data_files(&self) -> Vec<crate::commit_callback::PyDataFileMeta> {
+        crate::commit_callback::data_files(self.inner.data_files())
+    }
+    fn deletion_files(&self) -> Option<Vec<Option<SplitDeletion>>> {
+        self.inner.data_deletion_files().map(|files| {
+            files
+                .iter()
+                .map(|f| {
+                    f.as_ref()
+                        .map(|f| (f.path().to_owned(), f.offset(), f.length(), f.cardinality()))
+                })
+                .collect()
+        })
+    }
+    fn row_ranges(&self) -> Option<Vec<(i64, i64)>> {
+        self.inner
+            .row_ranges()
+            .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect())
+    }
+    fn scores(&self) -> Option<Vec<f32>> {
+        self.inner.scores().map(<[_]>::to_vec)
+    }
+    fn auth_result(&self) -> PyResult<Option<PyTableQueryAuthResult>> {
+        Ok(paimon::table::internal::split_authorization(&self.inner)
+            .map_err(to_py_err)?
+            .map(|response| PyTableQueryAuthResult {
+                filter: response.filter.clone(),
+                column_masking: response.column_masking.clone(),
+            }))
+    }
+
     /// Physical data files in split order, with external paths resolved.
     fn files(&self) -> Vec<PySplitFile> {
         self.inner

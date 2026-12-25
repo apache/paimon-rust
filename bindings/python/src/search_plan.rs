@@ -23,7 +23,7 @@ use paimon::spec::IndexFileMeta;
 use paimon::table::{RowRange, SearchScanSplit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PySequence, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PySequence, PyString};
 
 use crate::error::to_py_err;
 use crate::read::PySplit;
@@ -31,6 +31,23 @@ use crate::read::PySplit;
 #[pyclass(name = "IndexFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyIndexFileMeta {
     pub(crate) inner: IndexFileMeta,
+}
+
+#[pyclass(name = "DeletionVectorMeta", module = "pypaimon_rust", frozen, get_all)]
+pub struct PyDeletionVectorMeta {
+    offset: i32,
+    length: i32,
+    cardinality: Option<i64>,
+}
+
+#[pyclass(name = "GlobalIndexMeta", module = "pypaimon_rust", frozen, get_all)]
+pub struct PyGlobalIndexMeta {
+    row_range_start: i64,
+    row_range_end: i64,
+    index_field_id: i32,
+    extra_field_ids: Option<Vec<i32>>,
+    index_meta: Option<Py<PyBytes>>,
+    source_meta: Option<Py<PyBytes>>,
 }
 
 #[pymethods]
@@ -49,6 +66,46 @@ impl PyIndexFileMeta {
 
     fn row_count(&self) -> i64 {
         self.inner.row_count
+    }
+
+    fn external_path(&self) -> Option<&str> {
+        self.inner.external_path.as_deref()
+    }
+
+    fn deletion_vectors_ranges<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(ranges) = &self.inner.deletion_vectors_ranges else {
+            return Ok(None);
+        };
+        let result = PyDict::new(py);
+        for (name, meta) in ranges {
+            result.set_item(
+                name,
+                PyDeletionVectorMeta {
+                    offset: meta.offset,
+                    length: meta.length,
+                    cardinality: meta.cardinality,
+                },
+            )?;
+        }
+        Ok(Some(result))
+    }
+
+    fn global_index_meta(&self, py: Python<'_>) -> Option<PyGlobalIndexMeta> {
+        let bytes = |data: &[u8]| PyBytes::new(py, data).unbind();
+        self.inner
+            .global_index_meta
+            .as_ref()
+            .map(|meta| PyGlobalIndexMeta {
+                row_range_start: meta.row_range_start,
+                row_range_end: meta.row_range_end,
+                index_field_id: meta.index_field_id,
+                extra_field_ids: meta.extra_field_ids.clone(),
+                index_meta: meta.index_meta.as_deref().map(bytes),
+                source_meta: meta.source_meta.as_deref().map(bytes),
+            })
     }
 
     fn _serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -102,7 +159,7 @@ fn index_files(py: Python<'_>, values: Vec<Py<PyIndexFileMeta>>) -> Vec<IndexFil
         .collect()
 }
 
-fn file_values(values: &[IndexFileMeta]) -> Vec<PyIndexFileMeta> {
+pub(crate) fn file_values(values: &[IndexFileMeta]) -> Vec<PyIndexFileMeta> {
     values
         .iter()
         .cloned()

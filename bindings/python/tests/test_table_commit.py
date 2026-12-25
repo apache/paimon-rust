@@ -182,12 +182,43 @@ def test_static_deserialize_checks_version_and_payload():
         with pytest.raises(ValueError):
             CommitMessage.deserialize(invalid)
     message = CommitMessage.deserialize(body)
+    assert message.is_empty()
+    assert message.partition() == bytes(12)
+    assert (message.bucket(), message.total_buckets(), message.check_from_snapshot()) == (3, None, 7)
+    assert message.new_files_increment().is_empty()
+    assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage
     assert not hasattr(message, "target_path")
     with pytest.raises(TypeError):
         pickle.dumps(message)
     assert message.serialize() == body
     assert CommitMessage.deserialize(body, version=14).serialize() == body
+
+
+def test_commit_increment_views_retain_java_index_metadata():
+    # Captured from Java CommitMessageSerializer v14 with a deletion vector and a global index.
+    body = base64.b64decode(
+        "AAAADAAAAAAAAAAAAAAAAAAAAAMBAAAABQAAAAAAAAAAAAAAAAAAAAEAAADgAAAAAAAAAABEVgAAAAAAgmluZGV4AACFCQAA"
+        "AAAAAAACAAAAAAAAAEgAAABAAAAACwAAAIgAAABIAAAAmAAAAAEAAAAAAAAAOAAAABAAAAAAAAAAAAAAAAwAAAAoAAAAAwAA"
+        "AAAAAAAMAAAAAAAAAAIAAAAAAAAAZGF0YS5wYXJxdWV0AAAAAGZpbGU6L2luZGV4AAAAAAAAAAAAAAAAAAoAAAAAAAAAFAAA"
+        "AAAAAAADAAAAAAAAABAAAAA4AAAAAQIAAAAAAIIDAAAAAAAAgQIAAAAAAAAAAQAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAABAAAAAAAAAAc=")
+    message = CommitMessage.deserialize(body)
+    assert message.total_buckets() == 5
+    assert message.compact_increment().is_empty()
+    data = message.new_files_increment()
+    assert isinstance(data, pypaimon_rust.DataIncrement)
+    del message
+    assert not data.is_empty()
+    assert data.new_files() == data.deleted_files() == data.changelog_files() == []
+    assert not data.deleted_index_files()
+    index, = data.new_index_files()
+    assert index.external_path() == "file:/index"
+    dv = index.deletion_vectors_ranges()["data.parquet"]
+    assert (dv.offset, dv.length, dv.cardinality) == (3, 12, 2)
+    meta = index.global_index_meta()
+    assert (meta.row_range_start, meta.row_range_end, meta.index_field_id) == (10, 20, 3)
+    assert (meta.extra_field_ids, meta.index_meta, meta.source_meta) == ([1, 4], b"\x01\x02", b"\x03")
 
 
 def test_deserialized_batch_commit_uses_target_builder(tmp_path):

@@ -105,6 +105,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vector_search::PyVectorScan>()?;
     m.add_class::<vector_search::PyVectorScanPlan>()?;
     m.add_class::<search_plan::PyIndexFileMeta>()?;
+    m.add_class::<search_plan::PyGlobalIndexMeta>()?;
+    m.add_class::<search_plan::PyDeletionVectorMeta>()?;
     m.add_class::<search_plan::PyIndexVectorSearchSplit>()?;
     m.add_class::<search_plan::PyRawVectorSearchSplit>()?;
     m.add_class::<search_plan::PyPrimaryKeyVectorSearchSplit>()?;
@@ -125,6 +127,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableRead>()?;
     m.add_class::<read::PyRecordBatchReader>()?;
     m.add_class::<read::PySplit>()?;
+    m.add_class::<read::PyTableQueryAuthResult>()?;
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<schema::PyDataField>()?;
@@ -151,6 +154,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyBatchTableCommit>()?;
     m.add_class::<write::PyStreamTableCommit>()?;
     m.add_class::<write::PyCommitMessage>()?;
+    m.add_class::<write::PyDataIncrement>()?;
+    m.add_class::<write::PyCompactIncrement>()?;
     m.add_class::<write::PyTwoPhaseCommitMessage>()?;
     m.add_class::<commit_callback::PyCommitCallbackContext>()?;
     m.add_class::<commit_callback::PyManifestEntry>()?;

@@ -39,9 +39,10 @@ use crate::blob_uri_reader::{
     callback_error, optional_uri_reader_factory, to_callback_error, PythonUriReaderFactory,
     PythonUriReferences,
 };
-use crate::commit_callback::PyCommitCallbackContext;
+use crate::commit_callback::{data_files, PyCommitCallbackContext, PyDataFileMeta};
 use crate::error::to_py_err;
 use crate::predicate::{dict_to_table_predicate, py_to_datum};
+use crate::search_plan::{file_values as index_files, PyIndexFileMeta};
 
 type PartitionSpec = HashMap<String, Option<Datum>>;
 pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
@@ -1944,7 +1945,11 @@ fn collect_and_validate_messages<'py>(
                     origin.table_location, table_location
                 )));
             }
-            if origin.commit_user != commit_user {
+            // File-store messages carry partition and bucket changes independently
+            // of the committer. Only two-phase files belong to a staging user.
+            if origin.commit_user != commit_user
+                && paimon::table::internal::format_target_path(&inner).is_some()
+            {
                 return Err(PyValueError::new_err(
                     "commit message has a different commit_user \
                      (writer and committer must share one commit_user)"
@@ -3413,8 +3418,119 @@ impl PyTwoPhaseCommitMessage {
     }
 }
 
+// Each increment keeps its parent alive. Only the requested file list is copied.
+#[pyclass(name = "DataIncrement", module = "pypaimon_rust", frozen)]
+pub struct PyDataIncrement(Py<PyCommitMessage>);
+
+impl PyDataIncrement {
+    fn empty(message: &CommitMessage) -> bool {
+        message.new_files.is_empty()
+            && message.deleted_files.is_empty()
+            && message.new_changelog_files.is_empty()
+            && message.new_index_files.is_empty()
+            && message.deleted_index_files.is_empty()
+    }
+}
+
+#[pymethods]
+impl PyDataIncrement {
+    fn new_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
+        data_files(&self.0.borrow(py).inner.new_files)
+    }
+
+    fn deleted_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
+        data_files(&self.0.borrow(py).inner.deleted_files)
+    }
+
+    fn changelog_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
+        data_files(&self.0.borrow(py).inner.new_changelog_files)
+    }
+
+    fn new_index_files(&self, py: Python<'_>) -> Vec<PyIndexFileMeta> {
+        index_files(&self.0.borrow(py).inner.new_index_files)
+    }
+
+    fn deleted_index_files(&self, py: Python<'_>) -> Vec<PyIndexFileMeta> {
+        index_files(&self.0.borrow(py).inner.deleted_index_files)
+    }
+
+    fn is_empty(&self, py: Python<'_>) -> bool {
+        Self::empty(&self.0.borrow(py).inner)
+    }
+}
+
+#[pyclass(name = "CompactIncrement", module = "pypaimon_rust", frozen)]
+pub struct PyCompactIncrement(Py<PyCommitMessage>);
+
+impl PyCompactIncrement {
+    fn empty(message: &CommitMessage) -> bool {
+        message.compact_before.is_empty()
+            && message.compact_after.is_empty()
+            && message.compact_changelog_files.is_empty()
+            && message.compact_new_index_files.is_empty()
+            && message.compact_deleted_index_files.is_empty()
+    }
+}
+
+#[pymethods]
+impl PyCompactIncrement {
+    fn compact_before(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
+        data_files(&self.0.borrow(py).inner.compact_before)
+    }
+
+    fn compact_after(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
+        data_files(&self.0.borrow(py).inner.compact_after)
+    }
+
+    fn changelog_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
+        data_files(&self.0.borrow(py).inner.compact_changelog_files)
+    }
+
+    fn new_index_files(&self, py: Python<'_>) -> Vec<PyIndexFileMeta> {
+        index_files(&self.0.borrow(py).inner.compact_new_index_files)
+    }
+
+    fn deleted_index_files(&self, py: Python<'_>) -> Vec<PyIndexFileMeta> {
+        index_files(&self.0.borrow(py).inner.compact_deleted_index_files)
+    }
+
+    fn is_empty(&self, py: Python<'_>) -> bool {
+        Self::empty(&self.0.borrow(py).inner)
+    }
+}
+
 #[pymethods]
 impl PyCommitMessage {
+    fn partition<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.partition)
+    }
+
+    fn bucket(&self) -> i32 {
+        self.inner.bucket
+    }
+
+    fn total_buckets(&self) -> Option<i32> {
+        self.inner.total_buckets
+    }
+
+    fn check_from_snapshot(&self) -> Option<i64> {
+        self.inner.check_from_snapshot
+    }
+
+    fn new_files_increment(slf: &Bound<'_, Self>) -> PyDataIncrement {
+        PyDataIncrement(slf.clone().unbind())
+    }
+
+    fn compact_increment(slf: &Bound<'_, Self>) -> PyCompactIncrement {
+        PyCompactIncrement(slf.clone().unbind())
+    }
+
+    fn is_empty(&self) -> bool {
+        paimon::table::internal::format_target_path(&self.inner).is_none()
+            && PyDataIncrement::empty(&self.inner)
+            && PyCompactIncrement::empty(&self.inner)
+    }
+
     /// Export the Java `CommitMessageSerializer` v14 body (no version header).
     fn serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = self.inner.serialize().map_err(to_py_err)?;
