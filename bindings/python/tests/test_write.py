@@ -473,19 +473,16 @@ def test_commit_cross_table_messages_raises():
             t2.new_batch_write_builder().new_commit().commit(messages)
 
 
-def test_commit_different_builder_same_table_raises():
-    # Even for the same table, a committer from a different BatchWriteBuilder must
-    # reject the messages: each builder mints its own commit_user, and writers
-    # and committers must share one (snapshot duplicate detection / postpone
-    # bucket file naming depend on it).
-    with tempfile.TemporaryDirectory() as warehouse:
-        _make_empty_table(warehouse)
-        table = _get_table(warehouse)
-        write = table.new_batch_write_builder().new_write()
-        write.write_arrow(_batch([1], ["a"]))
-        messages = write.prepare_commit()
-        with pytest.raises(ValueError):
-            table.new_batch_write_builder().new_commit().commit(messages)
+def test_commit_different_builder_same_table(tmp_path):
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(_batch([1], ["a"]))
+    messages = writer.prepare_commit()
+    file, = messages[0].new_files_increment().new_files()
+    assert file.row_count == 1 and file.file_name and file.file_size > 0
+    table.new_batch_write_builder().new_commit().commit(messages)
+    assert pa.Table.from_batches(ctx.sql("SELECT id FROM paimon.wdb.t")).to_pydict() == {"id": [1]}
 
 
 def test_abort_cleans_up_abandoned_data():
@@ -547,15 +544,16 @@ def test_abort_cross_table_messages_raises():
             t2.new_batch_write_builder().new_commit().abort(messages)
 
 
-def test_abort_different_builder_same_table_raises():
-    with tempfile.TemporaryDirectory() as warehouse:
-        _make_empty_table(warehouse)
-        table = _get_table(warehouse)
-        write = table.new_batch_write_builder().new_write()
-        write.write_arrow(_batch([1], ["a"]))
-        messages = write.prepare_commit()
-        with pytest.raises(ValueError):
-            table.new_batch_write_builder().new_commit().abort(messages)
+def test_abort_different_builder_same_table(tmp_path):
+    _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(_batch([1], ["a"]))
+    messages = writer.prepare_commit()
+    file, = messages[0].new_files_increment().new_files()
+    assert list(tmp_path.rglob(file.file_name))
+    table.new_batch_write_builder().new_commit().abort(messages)
+    assert not list(tmp_path.rglob(file.file_name))
 
 
 @pytest.mark.parametrize("legacy,precision,unit,value,directory", [

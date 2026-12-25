@@ -491,6 +491,24 @@ pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> 
     }
 }
 
+/// Preserve an absent bucket count (the reader uses a default of one).
+pub fn split_bucket_count(split: &super::DataSplit) -> Option<i32> {
+    split.declared_total_buckets()
+}
+
+/// Transported rules are metadata only. They never convey a live grant.
+pub fn split_authorization(
+    split: &super::DataSplit,
+) -> crate::Result<Option<&crate::api::AuthTableQueryResponse>> {
+    if !split.query_auth_required() {
+        return Ok(None);
+    }
+    split
+        .query_auth_response()
+        .map(Some)
+        .ok_or_else(|| super::query_auth::unsupported("the split has no live wire authorization"))
+}
+
 // Only primary-key search sources expose a nested data split.
 fn capture_search_partitions(
     table: &Table,
