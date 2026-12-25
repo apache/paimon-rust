@@ -141,7 +141,13 @@ impl VectorScanPlan {
         &self.splits
     }
 
-    pub(super) fn scalar_prefilter_ranges(&self) -> &[RowRange] {
+    /// Mark raw ranges used only for scalar filtering when reconstructing an explicit plan.
+    pub fn with_scalar_prefilter_ranges(mut self, ranges: Vec<RowRange>) -> Self {
+        self.scalar_prefilter_ranges = super::merge_row_ranges(ranges);
+        self
+    }
+
+    pub fn scalar_prefilter_ranges(&self) -> &[RowRange] {
         &self.scalar_prefilter_ranges
     }
 

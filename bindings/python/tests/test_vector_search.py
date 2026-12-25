@@ -1072,3 +1072,21 @@ def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
     assert sorted(result.row_ids()) == [0, 2]
     rows = pa.Table.from_batches(result.new_read_builder().with_projection(['id']).read())
     assert rows.column('id').to_pylist() == [10, 30]
+
+
+def test_shared_result_selection_and_explicit_prefilter_ranges():
+    hits = [GlobalIndexResult.from_scored_row_ids({7: 0.5, 1: 0.75, 4: 1.0}),
+            GlobalIndexResult.from_scored_row_ids({1: 0.5, 4: 1.0})]
+    assert len(GlobalIndexResult.union_row_ids(hits)) == 3
+    assert hits[0].scored_rows()[0].to_pylist() == [1, 4, 7]
+    ids, scores = hits[0].scored_rows(sort_by_score=True)
+    assert ids.to_pylist() == [4, 1, 7] and scores.to_pylist() == [1, 0.75, 0.5]
+    assert GlobalIndexResult.from_splits(3, []).data_splits() == []
+    rows = pa.array([7, 1, 3, 4])
+    selections = GlobalIndexResult.select_rows(hits, rows, limit=2, sort_by_score=True)
+    assert [(pos.to_pylist(), scores.to_pylist()) for pos, scores in selections] == [
+        ([1, 0], [0.75, 0.5]), ([3, 1], [1.0, 0.5])]
+    plan = VectorScanPlan([], scalar_prefilter_ranges=[(1, 3), (4, 5)])
+    assert plan.scalar_prefilter_ranges() == [(1, 5)]
+    with pytest.raises(ValueError, match="ordered"):
+        VectorScanPlan([], scalar_prefilter_ranges=[(2, 1)])

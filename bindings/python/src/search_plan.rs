@@ -81,14 +81,14 @@ fn range(from: i64, to: i64) -> PyResult<RowRange> {
     Ok(RowRange::new(from, to))
 }
 
-fn ranges(values: Vec<(i64, i64)>) -> PyResult<Vec<RowRange>> {
+pub(crate) fn ranges(values: Vec<(i64, i64)>) -> PyResult<Vec<RowRange>> {
     values
         .into_iter()
         .map(|(from, to)| range(from, to))
         .collect()
 }
 
-fn range_values(values: &[RowRange]) -> Vec<(i64, i64)> {
+pub(crate) fn range_values(values: &[RowRange]) -> Vec<(i64, i64)> {
     values
         .iter()
         .map(|value| (value.from(), value.to()))

@@ -337,15 +337,25 @@ pub struct PyVectorScanPlan {
 #[pymethods]
 impl PyVectorScanPlan {
     #[new]
-    #[pyo3(signature = (splits, snapshot=None))]
-    fn new(splits: &Bound<'_, PyAny>, snapshot: Option<PyRef<'_, PySnapshot>>) -> PyResult<Self> {
+    #[pyo3(signature = (splits, snapshot=None, *, scalar_prefilter_ranges=None))]
+    fn new(
+        splits: &Bound<'_, PyAny>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+        scalar_prefilter_ranges: Option<Vec<(i64, i64)>>,
+    ) -> PyResult<Self> {
+        let inner = VectorScanPlan::new(
+            snapshot.map(|snapshot| snapshot.inner.clone()),
+            vector_splits_from_python(splits)?,
+        )
+        .map_err(to_py_err)?;
+        let ranges = crate::search_plan::ranges(scalar_prefilter_ranges.unwrap_or_default())?;
         Ok(Self {
-            inner: VectorScanPlan::new(
-                snapshot.map(|snapshot| snapshot.inner.clone()),
-                vector_splits_from_python(splits)?,
-            )
-            .map_err(to_py_err)?,
+            inner: inner.with_scalar_prefilter_ranges(ranges),
         })
+    }
+
+    fn scalar_prefilter_ranges(&self) -> Vec<(i64, i64)> {
+        crate::search_plan::range_values(self.inner.scalar_prefilter_ranges())
     }
 
     fn snapshot(&self) -> Option<PySnapshot> {
