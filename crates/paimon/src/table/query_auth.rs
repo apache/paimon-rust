@@ -601,6 +601,19 @@ mod tests {
         assert_eq!(copy.query_auth_session(), table.query_auth_session());
         assert!(copy.is_time_traveled());
         assert!(!grant.matches_table(&copy));
+
+        // Removing a selector releases the snapshot, not the historical row type.
+        let selected = copy.copy_with_options(std::collections::HashMap::from([(
+            "scan.snapshot-id".into(),
+            "7".into(),
+        )]));
+        assert!(selected.ensure_read_snapshot_current().is_err());
+        let resumed = selected
+            .copy_with_resolved_schema(copy.schema().clone(), "main")
+            .unwrap();
+        resumed.ensure_read_snapshot_current().unwrap();
+        assert!(resumed.is_time_traveled());
+        assert!(!grant.matches_table(&resumed));
     }
 
     #[tokio::test]

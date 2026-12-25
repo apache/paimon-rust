@@ -454,10 +454,9 @@ pub trait Catalog: Send + Sync {
     /// Reuse metadata already resolved by a language binding, including the
     /// catalog's client, token refresh, FileIO budgets and tag cache.
     #[cfg(feature = "internal-api")]
-    async fn table_from_rest_response(
+    async fn table_from_rest_metadata(
         &self,
-        _identifier: &Identifier,
-        _response: crate::api::GetTableResponse,
+        _metadata: crate::table::RestTableMetadata,
         _token: Option<RESTToken>,
     ) -> Result<Table> {
         Err(Error::Unsupported {

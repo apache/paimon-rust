@@ -768,7 +768,7 @@ impl UpdateContext {
         self.ensure_unplanned()?;
         let source = match source {
             Some(source) => match source.extract::<PyRef<crate::table::PyTable>>() {
-                Ok(table) => paimon::table::MergeSource::table(table.inner.clone()),
+                Ok(table) => paimon::table::MergeSource::table(table.native()?.clone()),
                 Err(_) if source.is_instance_of::<crate::read::PyReadBuilder>() => source
                     .extract::<PyRef<crate::read::PyReadBuilder>>()?
                     .merge_source()?,

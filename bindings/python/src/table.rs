@@ -21,15 +21,17 @@ use std::sync::Arc;
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
 use paimon::io::FileIO;
 use paimon::spec::{BlobDescriptor, TableSchema, TableType};
-use paimon::Options;
+use paimon::table::internal::{cached_table_token, TableView};
+use paimon::table::RestTableMetadata;
 use paimon_datafusion::runtime::runtime;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
 use crate::blob::PyBlobInputStream;
 use crate::blob_batch::{into_bytes, PyBlobBatchReader};
-use crate::catalog::{execute, resolved_table_identifier};
+use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
@@ -49,24 +51,201 @@ type IndexEntry = (
 
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
-    pub(crate) inner: Arc<paimon::table::Table>,
+    source: TableSource,
+    origin: Arc<Origin>,
+}
+
+type Properties = HashMap<String, String>;
+type TablePickle = (Py<PyAny>, (Py<PyBytes>, Option<Py<PaimonCatalog>>));
+
+enum Origin {
+    Path(Properties),
+    Filesystem(Py<PaimonCatalog>),
+    Rest(Py<PaimonCatalog>, bool),
+}
+
+enum TableSource {
+    Native(Arc<paimon::table::Table>),
+    Metadata(Box<RestTableMetadata>),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum TableState {
+    Rest(RestTableMetadata, Option<RESTToken>),
+    Filesystem {
+        id: Identifier,
+        location: String,
+        schema: TableSchema,
+        branch: String,
+        options: Properties,
+    },
 }
 
 impl PyTable {
+    #[cfg(test)]
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
-        Self { inner }
+        Self {
+            source: TableSource::Native(inner),
+            origin: Arc::new(Origin::Path(Properties::new())),
+        }
     }
 
-    fn path_file_io(location: &str, options: Option<&Bound<'_, PyDict>>) -> PyResult<FileIO> {
-        let properties = complete_storage_options(
-            options
-                .map(crate::read::extract_options)
-                .transpose()?
-                .unwrap_or_default(),
-        );
+    pub(crate) fn from_catalog(table: paimon::table::Table, catalog: Py<PaimonCatalog>) -> Self {
+        Self {
+            source: TableSource::Native(Arc::new(table)),
+            origin: Arc::new(Origin::Filesystem(catalog)),
+        }
+    }
+
+    pub(crate) fn from_rest(
+        py: Python<'_>,
+        catalog: Py<PaimonCatalog>,
+        metadata: RestTableMetadata,
+        token: Option<RESTToken>,
+    ) -> PyResult<Self> {
+        let kind = metadata
+            .schema
+            .core_options()
+            .table_type()
+            .map_err(crate::error::to_catalog_py_err)?;
+        let external = metadata.is_external;
+        let source = if kind.requires_table_engine() && kind != TableType::ObjectTable {
+            TableSource::Metadata(Box::new(metadata))
+        } else {
+            let table = execute(
+                py,
+                catalog
+                    .get()
+                    .catalog
+                    .table_from_rest_metadata(metadata, token),
+            )?;
+            TableSource::Native(Arc::new(table))
+        };
+        Ok(Self {
+            source,
+            origin: Arc::new(Origin::Rest(catalog, external)),
+        })
+    }
+
+    fn with_table(&self, table: paimon::table::Table) -> Self {
+        Self {
+            source: TableSource::Native(Arc::new(table)),
+            origin: self.origin.clone(),
+        }
+    }
+
+    fn state(&self) -> (TableState, Option<TableView>) {
+        let table = match &self.source {
+            TableSource::Metadata(metadata) => {
+                return (TableState::Rest((**metadata).clone(), None), None)
+            }
+            TableSource::Native(table) => table,
+        };
+        let state = match self.origin.as_ref() {
+            Origin::Rest(_, external) => TableState::Rest(
+                RestTableMetadata::from_table(table, *external),
+                cached_table_token(table),
+            ),
+            origin => TableState::Filesystem {
+                id: table.identifier().clone(),
+                location: table.location().to_owned(),
+                schema: table.schema().clone(),
+                branch: table.branch().to_owned(),
+                options: match origin {
+                    Origin::Path(options) => options.clone(),
+                    _ => Properties::new(),
+                },
+            },
+        };
+        (state, Some(TableView::capture(table)))
+    }
+
+    fn from_state(
+        py: Python<'_>,
+        (state, view): (TableState, Option<TableView>),
+        catalog: Option<Py<PaimonCatalog>>,
+    ) -> PyResult<Self> {
+        let mut result = match state {
+            TableState::Rest(metadata, token) => {
+                let catalog = catalog
+                    .ok_or_else(|| PyValueError::new_err("REST table requires its catalog"))?;
+                Self::from_rest(py, catalog, metadata, token)?
+            }
+            TableState::Filesystem {
+                id,
+                location,
+                schema,
+                branch,
+                options,
+            } => {
+                if let Some(catalog) = catalog {
+                    let table = catalog
+                        .get()
+                        .filesystem()?
+                        .table_from_resolved_schema(id, location, schema, branch)
+                        .map_err(to_py_err)?;
+                    Self::from_catalog(table, catalog)
+                } else {
+                    Self::from_path_schema(id, location, schema, branch, options)?
+                }
+            }
+        };
+        if let (TableSource::Native(table), Some(view)) = (&mut result.source, view) {
+            view.apply(Arc::make_mut(table));
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn native(&self) -> PyResult<&Arc<paimon::table::Table>> {
+        match &self.source {
+            TableSource::Native(table) => Ok(table),
+            TableSource::Metadata(metadata) => Err(PyNotImplementedError::new_err(format!(
+                "Table '{}' requires an external table engine",
+                metadata.identifier.full_name()
+            ))),
+        }
+    }
+
+    fn table_id(&self) -> &Identifier {
+        match &self.source {
+            TableSource::Native(table) => table.identifier(),
+            TableSource::Metadata(metadata) => &metadata.identifier,
+        }
+    }
+
+    fn table_schema(&self) -> &TableSchema {
+        match &self.source {
+            TableSource::Native(table) => table.schema(),
+            TableSource::Metadata(metadata) => &metadata.schema,
+        }
+    }
+
+    fn path_file_io(location: &str, options: &Properties) -> PyResult<FileIO> {
         FileIO::from_path(location)
-            .and_then(|builder| builder.with_props(properties).build())
+            .and_then(|builder| {
+                builder
+                    .with_props(complete_storage_options(options.clone()))
+                    .build()
+            })
             .map_err(to_py_err)
+    }
+
+    fn from_path_schema(
+        id: Identifier,
+        location: String,
+        schema: TableSchema,
+        branch: String,
+        options: Properties,
+    ) -> PyResult<Self> {
+        let file_io =
+            Self::path_file_io(Self::resolved_file_io_path(&schema, &location), &options)?;
+        let table =
+            paimon::table::Table::from_resolved_schema(file_io, id, location, schema, branch)
+                .map_err(to_py_err)?;
+        Ok(Self {
+            source: TableSource::Native(Arc::new(table)),
+            origin: Arc::new(Origin::Path(options)),
+        })
     }
 
     fn resolved_file_io_path<'a>(schema: &'a TableSchema, location: &'a str) -> &'a str {
@@ -85,15 +264,17 @@ impl PyTable {
     }
 
     fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
-        paimon::table::internal::schema_manager_for_branch(&self.inner, branch).map_err(to_py_err)
+        paimon::table::internal::schema_manager_for_branch(self.native()?, branch)
+            .map_err(to_py_err)
     }
 
     fn snapshot_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SnapshotManager> {
-        paimon::table::internal::snapshot_manager_for_branch(&self.inner, branch).map_err(to_py_err)
+        paimon::table::internal::snapshot_manager_for_branch(self.native()?, branch)
+            .map_err(to_py_err)
     }
 
     async fn tag_snapshot(
-        &self,
+        table: &paimon::table::Table,
         snapshot_id: Option<i64>,
         snapshot: Option<&PySnapshot>,
     ) -> paimon::Result<paimon::spec::Snapshot> {
@@ -103,9 +284,7 @@ impl PyTable {
                 source: None,
             }),
             (_, Some(snapshot)) => Ok(snapshot.inner.clone()),
-            (_, None) => {
-                paimon::table::internal::resolve_tag_snapshot(&self.inner, snapshot_id).await
-            }
+            (_, None) => paimon::table::internal::resolve_tag_snapshot(table, snapshot_id).await,
         }
     }
 }
@@ -138,13 +317,17 @@ impl PyTable {
         } else {
             location
         };
-        let file_io = Self::path_file_io(&location, options)?;
+        let options = options
+            .map(crate::read::extract_options)
+            .transpose()?
+            .unwrap_or_default();
+        let file_io = Self::path_file_io(&location, &options)?;
         let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
         let schema = execute(py, schemas.latest())?
             .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
         let io_path = Self::resolved_file_io_path(&schema, &location);
         let file_io = if io_path != location {
-            Self::path_file_io(io_path, options)?
+            Self::path_file_io(io_path, &options)?
         } else {
             file_io
         };
@@ -156,7 +339,10 @@ impl PyTable {
             DEFAULT_MAIN_BRANCH,
         )
         .map_err(to_py_err)?;
-        Ok(Self::new(Arc::new(table)))
+        Ok(Self {
+            source: TableSource::Native(Arc::new(table)),
+            origin: Arc::new(Origin::Path(options)),
+        })
     }
 
     /// Construct a filesystem table from a Java-format TableSchema JSON document.
@@ -187,13 +373,11 @@ impl PyTable {
         };
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
-        let io_path = Self::resolved_file_io_path(&schema, &location);
-        let file_io = Self::path_file_io(io_path, options)?;
-        let table = paimon::table::Table::from_resolved_schema(
-            file_io, identifier, location, schema, branch,
-        )
-        .map_err(to_py_err)?;
-        Ok(Self::new(Arc::new(table)))
+        let options = options
+            .map(crate::read::extract_options)
+            .transpose()?
+            .unwrap_or_default();
+        Self::from_path_schema(identifier, location, schema, branch, options)
     }
 
     /// Reuse the matching REST table response and merged catalog options.
@@ -213,20 +397,13 @@ impl PyTable {
                 PyValueError::new_err(format!("Invalid REST table response JSON: {err}"))
             })?;
         let identifier = Identifier::new(database, table);
-        let rest_options = complete_storage_options(rest_options);
-        let initial_token =
-            initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
-        let table = py
-            .detach(|| {
-                runtime().block_on(paimon::table::Table::from_rest_response_with_token(
-                    identifier,
-                    response,
-                    Options::from_map(rest_options),
-                    initial_token,
-                ))
-            })
-            .map_err(to_py_err)?;
-        Ok(Self::new(Arc::new(table)))
+        let metadata =
+            RestTableMetadata::from_response(&identifier, response).map_err(to_py_err)?;
+        let mut options = rest_options;
+        options.insert("metastore".into(), "rest".into());
+        let catalog = Py::new(py, PaimonCatalog::new(py, options, false)?)?;
+        let token = initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
+        Self::from_rest(py, catalog, metadata, token)
     }
 
     /// Reuse an already obtained table token during REST table construction.
@@ -261,38 +438,38 @@ impl PyTable {
         schema_json: &str,
         branch: Option<&str>,
     ) -> PyResult<Self> {
+        let inner = self.native()?;
         let schema: TableSchema = serde_json::from_str(schema_json)
             .map_err(|err| PyValueError::new_err(format!("Invalid table schema JSON: {err}")))?;
         let table = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::copy_with_resolved_schema(
-                    &self.inner,
+                    inner,
                     schema,
-                    branch.unwrap_or(self.inner.branch()),
+                    branch.unwrap_or(inner.branch()),
                 ))
             })
             .map_err(to_py_err)?;
-        Ok(Self::new(Arc::new(table)))
+        Ok(self.with_table(table))
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
     fn copy(&self, py: Python<'_>, options: HashMap<String, Option<String>>) -> PyResult<Self> {
+        let inner = self.native()?;
         let table = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
-                    &self.inner,
-                    options,
+                    inner, options,
                 ))
             })
             .map_err(copy_error)?;
-        Ok(Self::new(Arc::new(table)))
+        Ok(self.with_table(table))
     }
 
     /// The declared type, defaulting to TableType.TABLE for a file-store table.
     fn table_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let kind = self
-            .inner
-            .schema()
+            .table_schema()
             .core_options()
             .table_type()
             .map_err(to_py_err)?;
@@ -302,24 +479,31 @@ impl PyTable {
     }
 
     fn identifier(&self) -> String {
-        self.inner.identifier().full_name()
+        self.table_id().full_name()
     }
 
     /// Unambiguous physical database and object names, including embedded dots.
     fn identifier_parts(&self) -> (&str, &str) {
-        let id = self.inner.identifier();
+        let id = self.table_id();
         (id.database(), id.object())
     }
 
     /// Branch whose schema, snapshots, and tags this table reads.
     fn branch(&self) -> &str {
-        self.inner.branch()
+        match &self.source {
+            TableSource::Native(table) => table.branch(),
+            TableSource::Metadata(metadata) => metadata
+                .schema
+                .options()
+                .get("branch")
+                .map_or(DEFAULT_MAIN_BRANCH, String::as_str),
+        }
     }
 
     /// Open a seekable stream over a serialized BLOB range using this table's FileIO.
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(
-            self.inner.file_io().clone(),
+            self.native()?.file_io().clone(),
             BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
         )
     }
@@ -332,7 +516,7 @@ impl PyTable {
         descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
         parallelism: Option<usize>,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
-        let mut reader = paimon::table::BlobReader::from_file_io(self.inner.file_io().clone());
+        let mut reader = paimon::table::BlobReader::from_file_io(self.native()?.file_io().clone());
         if let Some(parallelism) = parallelism {
             reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
         }
@@ -353,33 +537,89 @@ impl PyTable {
         parallelism: Option<usize>,
     ) -> PyResult<PyBlobBatchReader> {
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
-        let io = self.inner.file_io().clone();
+        let io = self.native()?.file_io().clone();
         py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
     }
 
     fn location(&self) -> String {
-        self.inner.location().to_string()
+        match &self.source {
+            TableSource::Native(table) => table.location().to_string(),
+            TableSource::Metadata(metadata) => metadata.location.clone(),
+        }
     }
 
     /// Java Table.uuid(), including the filesystem fallback for unregistered tables.
     fn uuid(&self, py: Python<'_>) -> PyResult<String> {
-        execute(py, self.inner.uuid())
+        match &self.source {
+            TableSource::Native(table) => execute(py, table.uuid()),
+            TableSource::Metadata(metadata) => metadata
+                .uuid
+                .clone()
+                .ok_or_else(|| PyValueError::new_err("Table response missing id (uuid)")),
+        }
+    }
+
+    /// Whether the catalog registered this table at an external location.
+    fn is_external(&self) -> bool {
+        matches!(self.origin.as_ref(), Origin::Rest(_, true))
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<TablePickle> {
+        let table = slf.borrow();
+        let py = slf.py();
+        let catalog = match table.origin.as_ref() {
+            Origin::Rest(catalog, _) | Origin::Filesystem(catalog) => Some(catalog.clone_ref(py)),
+            Origin::Path(_) => None,
+        };
+        let state =
+            serde_json::to_vec(&table.state()).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (PyBytes::new(py, &state).unbind(), catalog),
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (state, catalog))]
+    fn _restore(
+        py: Python<'_>,
+        state: &[u8],
+        catalog: Option<Py<PaimonCatalog>>,
+    ) -> PyResult<Self> {
+        let state =
+            serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Self::from_state(py, state, catalog)
+    }
+
+    /// Bind a writable storage variant or replace a client inherited across fork.
+    fn _with_catalog(
+        slf: Py<Self>,
+        py: Python<'_>,
+        catalog: Py<PaimonCatalog>,
+    ) -> PyResult<Py<Self>> {
+        let table = slf.borrow(py);
+        if matches!(table.origin.as_ref(), Origin::Rest(original, _) | Origin::Filesystem(original) if original.is(&catalog))
+        {
+            drop(table);
+            return Ok(slf);
+        }
+        Py::new(py, Self::from_state(py, table.state(), Some(catalog))?)
     }
 
     /// Full Java TableSchema, including version, schema ID, field IDs and time.
     fn schema_json(&self) -> PyResult<String> {
-        serde_json::to_string(self.inner.schema())
+        serde_json::to_string(self.table_schema())
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     fn schema(&self) -> PyTableSchema {
-        PyTableSchema::new(self.inner.schema().clone())
+        PyTableSchema::new(self.table_schema().clone())
     }
 
     /// Refresh this branch's schema, retaining the current options and FileIO.
     fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
-        let table = execute(py, self.inner.copy_with_latest_schema())?;
-        Ok(Self::new(Arc::new(table)))
+        let table = execute(py, self.native()?.copy_with_latest_schema())?;
+        Ok(self.with_table(table))
     }
 
     /// Get a version through the table's schema cache.
@@ -433,10 +673,10 @@ impl PyTable {
         match options {
             Some(dict) if !dict.is_empty() => {
                 let opts = crate::read::extract_options(dict)?;
-                let table = Arc::clone(&self.inner);
+                let table = Arc::clone(self.native()?);
                 py.detach(|| PyReadBuilder::from_options(table, opts))
             }
-            _ => Ok(PyReadBuilder::new(Arc::clone(&self.inner))),
+            _ => Ok(PyReadBuilder::new(Arc::clone(self.native()?))),
         }
     }
 
@@ -449,7 +689,7 @@ impl PyTable {
     ) -> PyResult<Vec<crate::manifest::PyManifestFile>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_manifest_list(&self.inner, name, size),
+            paimon::table::internal::read_manifest_list(self.native()?, name, size),
         )?
         .into_iter()
         .map(crate::manifest::PyManifestFile)
@@ -463,7 +703,7 @@ impl PyTable {
     ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_manifest(&self.inner, name, None),
+            paimon::table::internal::read_manifest(self.native()?, name, None),
         )?
         .into_iter()
         .map(Into::into)
@@ -477,7 +717,7 @@ impl PyTable {
     ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_snapshot_entries(&self.inner, &snapshot.inner),
+            paimon::table::internal::read_snapshot_entries(self.native()?, &snapshot.inner),
         )?
         .into_iter()
         .map(Into::into)
@@ -487,7 +727,7 @@ impl PyTable {
     fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_index_manifest(&self.inner, name),
+            paimon::table::internal::read_index_manifest(self.native()?, name),
         )?
         .into_iter()
         .map(|e| {
@@ -506,7 +746,7 @@ impl PyTable {
     /// Read metadata through the core system reader.
     fn new_system_read(&self, name: &str) -> PyResult<crate::system_table::PySystemRead> {
         Ok(crate::system_table::PySystemRead {
-            inner: self.inner.new_system_read(name).map_err(to_py_err)?,
+            inner: self.native()?.new_system_read(name).map_err(to_py_err)?,
         })
     }
 
@@ -517,7 +757,7 @@ impl PyTable {
     ) -> PyResult<crate::system_table::PySystemRead> {
         Ok(crate::system_table::PySystemRead {
             inner: paimon::table::internal::new_system_read_with_catalog_location(
-                &self.inner,
+                self.native()?,
                 name,
                 catalog_location,
             )
@@ -531,54 +771,76 @@ impl PyTable {
         task: &[u8],
         context: &[u8],
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+        let inner = self.native()?;
         let result = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::execute_search_task(
-                    &self.inner,
-                    task,
-                    context,
+                    inner, task, context,
                 ))
             })
             .map_err(to_py_err)?;
         Ok(pyo3::types::PyBytes::new(py, &result))
     }
 
-    fn new_full_text_search_builder(&self) -> crate::full_text_search::PyFullTextSearchBuilder {
-        crate::full_text_search::PyFullTextSearchBuilder::new(Arc::clone(&self.inner))
+    fn new_full_text_search_builder(
+        &self,
+    ) -> PyResult<crate::full_text_search::PyFullTextSearchBuilder> {
+        Ok(crate::full_text_search::PyFullTextSearchBuilder::new(
+            Arc::clone(self.native()?),
+        ))
     }
 
-    fn new_hybrid_search_builder(&self) -> crate::hybrid_search::PyHybridSearchBuilder {
-        crate::hybrid_search::PyHybridSearchBuilder::new(Arc::clone(&self.inner))
+    fn new_hybrid_search_builder(&self) -> PyResult<crate::hybrid_search::PyHybridSearchBuilder> {
+        Ok(crate::hybrid_search::PyHybridSearchBuilder::new(
+            Arc::clone(self.native()?),
+        ))
     }
 
-    fn new_vector_search_builder(&self) -> crate::vector_search::PyVectorSearchBuilder {
-        crate::vector_search::PyVectorSearchBuilder::new(Arc::clone(&self.inner))
+    fn new_vector_search_builder(&self) -> PyResult<crate::vector_search::PyVectorSearchBuilder> {
+        Ok(crate::vector_search::PyVectorSearchBuilder::new(
+            Arc::clone(self.native()?),
+        ))
     }
 
-    fn new_batch_vector_search_builder(&self) -> crate::vector_search::PyBatchVectorSearchBuilder {
-        crate::vector_search::PyBatchVectorSearchBuilder::new(Arc::clone(&self.inner))
+    fn new_batch_vector_search_builder(
+        &self,
+    ) -> PyResult<crate::vector_search::PyBatchVectorSearchBuilder> {
+        Ok(crate::vector_search::PyBatchVectorSearchBuilder::new(
+            Arc::clone(self.native()?),
+        ))
     }
 
-    fn new_global_index_build_builder(&self) -> crate::index_build::PyGlobalIndexBuildBuilder {
-        crate::index_build::PyGlobalIndexBuildBuilder::new(Arc::clone(&self.inner))
+    fn new_global_index_build_builder(
+        &self,
+    ) -> PyResult<crate::index_build::PyGlobalIndexBuildBuilder> {
+        Ok(crate::index_build::PyGlobalIndexBuildBuilder::new(
+            Arc::clone(self.native()?),
+        ))
     }
 
-    fn new_global_index_drop_builder(&self) -> crate::index_build::PyGlobalIndexDropBuilder {
-        crate::index_build::PyGlobalIndexDropBuilder::new(Arc::clone(&self.inner))
+    fn new_global_index_drop_builder(
+        &self,
+    ) -> PyResult<crate::index_build::PyGlobalIndexDropBuilder> {
+        Ok(crate::index_build::PyGlobalIndexDropBuilder::new(
+            Arc::clone(self.native()?),
+        ))
     }
 
     fn _authorize_update(&self, py: Python<'_>) -> PyResult<()> {
-        execute(py, paimon::table::internal::authorize_update(&self.inner))
+        execute(
+            py,
+            paimon::table::internal::authorize_update(self.native()?),
+        )
     }
 
-    fn new_batch_write_builder(&self) -> PyBatchWriteBuilder {
-        PyBatchWriteBuilder::new(Arc::clone(&self.inner))
+    fn new_batch_write_builder(&self) -> PyResult<PyBatchWriteBuilder> {
+        Ok(PyBatchWriteBuilder::new(Arc::clone(self.native()?)))
     }
 
-    fn changelog_manager(&self) -> crate::changelog::PyChangelogManager {
-        crate::changelog::PyChangelogManager {
-            inner: self.inner.changelog_manager(),
-        }
+    fn changelog_manager(&self) -> PyResult<crate::changelog::PyChangelogManager> {
+        Ok(crate::changelog::PyChangelogManager {
+            inner: self.native()?.changelog_manager(),
+        })
     }
 
     #[pyo3(signature = (*, branch=None))]
@@ -586,27 +848,29 @@ impl PyTable {
         &self,
         branch: Option<&str>,
     ) -> PyResult<crate::consumer::PyConsumerManager> {
-        let inner = paimon::table::internal::consumer_manager_for_branch(&self.inner, branch)
+        let inner = paimon::table::internal::consumer_manager_for_branch(self.native()?, branch)
             .map_err(to_py_err)?;
         Ok(crate::consumer::PyConsumerManager { inner })
     }
 
-    fn new_compact_builder(&self) -> crate::compact::PyCompactBuilder {
-        crate::compact::PyCompactBuilder::new(Arc::clone(&self.inner))
+    fn new_compact_builder(&self) -> PyResult<crate::compact::PyCompactBuilder> {
+        Ok(crate::compact::PyCompactBuilder::new(Arc::clone(
+            self.native()?,
+        )))
     }
 
     fn new_stream_scan(&self) -> PyResult<crate::read::PyStreamTableScan> {
-        PyReadBuilder::new(Arc::clone(&self.inner)).new_stream_scan()
+        PyReadBuilder::new(Arc::clone(self.native()?)).new_stream_scan()
     }
 
     fn new_postpone_fixed_bucket_write_builder(
         &self,
     ) -> PyResult<PyPostponeFixedBucketWriteBuilder> {
-        PyPostponeFixedBucketWriteBuilder::new(Arc::clone(&self.inner))
+        PyPostponeFixedBucketWriteBuilder::new(Arc::clone(self.native()?))
     }
 
-    fn new_stream_write_builder(&self) -> PyStreamWriteBuilder {
-        PyStreamWriteBuilder::new(Arc::clone(&self.inner))
+    fn new_stream_write_builder(&self) -> PyResult<PyStreamWriteBuilder> {
+        Ok(PyStreamWriteBuilder::new(Arc::clone(self.native()?)))
     }
 
     /// Resolve explicit selectors on the current branch, including scan.version tag priority.
@@ -615,7 +879,7 @@ impl PyTable {
         py: Python<'_>,
         selectors: HashMap<String, String>,
     ) -> PyResult<Option<PySnapshot>> {
-        let lookup = paimon::table::internal::snapshot_for_scan(&self.inner, &selectors);
+        let lookup = paimon::table::internal::snapshot_for_scan(self.native()?, &selectors);
         Ok(execute(py, lookup)?.map(PySnapshot::new))
     }
 
@@ -717,20 +981,20 @@ impl PyTable {
     }
 
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
-        execute(py, self.inner.rollback_to(&instant.inner))
+        execute(py, self.native()?.rollback_to(&instant.inner))
     }
 
     fn rollback_to_timestamp(&self, py: Python<'_>, timestamp_millis: i64) -> PyResult<()> {
-        execute(py, self.inner.rollback_to_timestamp(timestamp_millis))
+        execute(py, self.native()?.rollback_to_timestamp(timestamp_millis))
     }
 
     fn tag_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
-        execute(py, self.inner.tag_manager().tag_exists(name))
+        execute(py, self.native()?.tag_manager().tag_exists(name))
     }
 
     /// Return all tag fields, including the local timestamp and fractional retention.
     fn get_tag_json(&self, py: Python<'_>, name: &str) -> PyResult<Option<String>> {
-        execute(py, self.inner.tag_manager().read_tag_file(name))?
+        execute(py, self.native()?.tag_manager().read_tag_file(name))?
             .map(|bytes| {
                 std::str::from_utf8(&bytes)
                     .map(str::to_owned)
@@ -741,7 +1005,7 @@ impl PyTable {
 
     /// Read the tag names without fetching each snapshot file.
     fn list_tag_names(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        execute(py, self.inner.tag_manager().list_all_names())
+        execute(py, self.native()?.tag_manager().list_all_names())
     }
 
     #[pyo3(signature = (name, snapshot_id=None, ignore_if_exists=false, time_retained=None, *, snapshot=None))]
@@ -754,7 +1018,8 @@ impl PyTable {
         time_retained: Option<&str>,
         snapshot: Option<&PySnapshot>,
     ) -> PyResult<()> {
-        let manager = self.inner.tag_manager();
+        let table = self.native()?;
+        let manager = table.tag_manager();
         execute(py, async {
             if manager.tag_exists(name).await? {
                 return if ignore_if_exists {
@@ -765,7 +1030,7 @@ impl PyTable {
                     })
                 };
             }
-            let snapshot = self.tag_snapshot(snapshot_id, snapshot).await?;
+            let snapshot = Self::tag_snapshot(table, snapshot_id, snapshot).await?;
             manager
                 .create_with_retention(name, &snapshot, time_retained)
                 .await
@@ -781,15 +1046,16 @@ impl PyTable {
         time_retained: Option<&str>,
         snapshot: Option<&PySnapshot>,
     ) -> PyResult<()> {
-        let manager = self.inner.tag_manager();
+        let table = self.native()?;
+        let manager = table.tag_manager();
         execute(py, async {
-            let snapshot = self.tag_snapshot(snapshot_id, snapshot).await?;
+            let snapshot = Self::tag_snapshot(table, snapshot_id, snapshot).await?;
             manager.replace(name, &snapshot, time_retained).await
         })
     }
 
     fn delete_tag(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
-        let manager = self.inner.tag_manager();
+        let manager = self.native()?.tag_manager();
         execute(py, async {
             if !manager.tag_exists(name).await? {
                 return Ok(false);
@@ -800,7 +1066,7 @@ impl PyTable {
     }
 
     fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
-        let manager = self.inner.tag_manager();
+        let manager = self.native()?.tag_manager();
         execute(py, manager.rename(source, target))
     }
 
@@ -810,34 +1076,43 @@ impl PyTable {
         if name.trim().is_empty() {
             return Err(PyValueError::new_err("Branch name is blank."));
         }
-        execute(py, self.inner.create_branch(name, from_tag))
+        execute(py, self.native()?.create_branch(name, from_tag))
     }
 
     fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
-        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        let branches = self
+            .native()?
+            .filesystem_branch_manager()
+            .map_err(to_py_err)?;
         execute(py, branches.rename_branch(source, target))
     }
 
     fn list_branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        let branches = self
+            .native()?
+            .filesystem_branch_manager()
+            .map_err(to_py_err)?;
         execute(py, branches.list_all())
     }
 
     fn branch_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
-        let branches = self.inner.filesystem_branch_manager().map_err(to_py_err)?;
+        let branches = self
+            .native()?
+            .filesystem_branch_manager()
+            .map_err(to_py_err)?;
         execute(py, branches.branch_exists(name))
     }
 
     fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        execute(py, self.inner.drop_branch(name))
+        execute(py, self.native()?.drop_branch(name))
     }
 
     fn fast_forward(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        execute(py, self.inner.fast_forward_from_filesystem(name))
+        execute(py, self.native()?.fast_forward_from_filesystem(name))
     }
 
     fn list_tags(&self) -> PyResult<Vec<PyTag>> {
-        let tm = self.inner.tag_manager();
+        let tm = self.native()?.tag_manager();
         let tags = runtime().block_on(tm.list_all()).map_err(to_py_err)?;
         Ok(tags
             .into_iter()
@@ -847,14 +1122,14 @@ impl PyTable {
 
     fn list_partitions(&self) -> PyResult<Vec<HashMap<String, String>>> {
         let stats = runtime()
-            .block_on(self.inner.partition_stats())
+            .block_on(self.native()?.partition_stats())
             .map_err(to_py_err)?;
         Ok(stats.into_iter().map(|s| s.partition).collect())
     }
 
     fn partition_stats(&self) -> PyResult<Vec<PyPartitionStat>> {
         let stats = runtime()
-            .block_on(self.inner.partition_stats())
+            .block_on(self.native()?.partition_stats())
             .map_err(to_py_err)?;
         Ok(stats.into_iter().map(PyPartitionStat::from).collect())
     }

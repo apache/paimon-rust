@@ -81,7 +81,7 @@ pub trait FileBlockCache: std::fmt::Debug + Send + Sync + 'static {
 /// The local block cache requires a stable storage namespace. For immutable
 /// data and index files, decoded caches can also use the original file path.
 #[async_trait::async_trait]
-pub trait FileIOProvider: std::fmt::Debug + Send + Sync + 'static {
+pub trait FileIOProvider: std::fmt::Debug + Send + Sync + std::any::Any {
     /// Return an operator and its relative path, preserving literal object keys.
     ///
     /// Empty paths and `/` denote the operator root. For directory listings, the
@@ -417,6 +417,16 @@ impl FileIO {
     /// subsequently created by [`Self::new_input`] and [`Self::new_output`].
     pub fn with_provider(self, provider: Arc<dyn FileIOProvider>) -> Self {
         self.with_internal_provider(provider, true)
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn provider_as<T: 'static>(&self) -> Option<&T> {
+        match &self.backend {
+            FileIOBackend::Provider { provider, .. } => {
+                (provider.as_ref() as &dyn std::any::Any).downcast_ref()
+            }
+            FileIOBackend::Storage(_) => None,
+        }
     }
 
     pub(crate) fn with_internal_provider(

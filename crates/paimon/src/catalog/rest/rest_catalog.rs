@@ -28,8 +28,8 @@ use async_trait::async_trait;
 use crate::api::rest_api::RESTApi;
 use crate::api::rest_error::RestError;
 use crate::api::{
-    DataPolicy, GetTableResponse, GetTagResponse, ListPermissionsRequest, ListPoliciesRequest,
-    PagedList, PermissionAssignment, PermissionResource, PolicyType,
+    DataPolicy, GetTagResponse, ListPermissionsRequest, ListPoliciesRequest, PagedList,
+    PermissionAssignment, PermissionResource, PolicyType,
 };
 use crate::catalog::{
     list_partitions_from_file_system, Catalog, Database, Identifier, LoadedTable, DB_LOCATION_PROP,
@@ -148,15 +148,13 @@ impl RESTCatalog {
         }
     }
 
-    async fn build_table_from_response(
+    async fn build_table(
         &self,
-        identifier: &Identifier,
-        response: GetTableResponse,
+        metadata: crate::table::RestTableMetadata,
         token: Option<super::RESTToken>,
     ) -> Result<Table> {
         RESTEnv::build_table_with_token(
-            identifier,
-            response,
+            metadata,
             self.api.clone(),
             self.options.clone(),
             self.data_token_enabled,
@@ -374,15 +372,13 @@ impl Catalog for RESTCatalog {
     }
 
     #[cfg(feature = "internal-api")]
-    async fn table_from_rest_response(
+    async fn table_from_rest_metadata(
         &self,
-        identifier: &Identifier,
-        response: GetTableResponse,
+        metadata: crate::table::RestTableMetadata,
         token: Option<super::RESTToken>,
     ) -> Result<Table> {
-        identifier.validate()?;
-        self.build_table_from_response(identifier, response, token)
-            .await
+        metadata.identifier.validate()?;
+        self.build_table(metadata, token).await
     }
 
     async fn load_table(&self, identifier: &Identifier) -> Result<LoadedTable> {
@@ -400,9 +396,12 @@ impl Catalog for RESTCatalog {
                 );
             }
         }
-        self.build_table_from_response(identifier, response, None)
-            .await
-            .map(Table::into_loaded_table)
+        self.build_table(
+            crate::table::RestTableMetadata::from_response(identifier, response)?,
+            None,
+        )
+        .await
+        .map(Table::into_loaded_table)
     }
 
     async fn list_tables(&self, database_name: &str) -> Result<Vec<String>> {

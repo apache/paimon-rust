@@ -20,6 +20,7 @@
 import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import pickle
 import threading
 from urllib.parse import parse_qs, urlsplit
 import zlib
@@ -168,7 +169,11 @@ def rollback_table(transport, tmp_path):
     response = dict(id="main-id", database="db", name="t", schemaId=2, path=str(tmp_path),
                     isExternal=False, schema=dict(fields=[dict(id=0, name="id", type="INT")],
                                                   partitionKeys=[], primaryKeys=[], options={}))
-    return server, catalog.table_from_rest_response("db.t", json.dumps(response))
+    server.body = response
+    table = catalog.get_table("db.t")
+    server.requests.clear()
+    server.body = None
+    return server, table
 
 
 def test_table_rollback_uses_copied_branch_identity(rollback_table):
@@ -354,28 +359,64 @@ def test_invalid_field_ids_never_publish_a_table(tmp_path):
     assert catalog.list_tables("d") == []
 
 
-@pytest.mark.parametrize("options", [
-    {"bucket": "-1"},
-    {"type": "format-table", "file.format": "parquet"},
-], ids=["ordinary", "format"])
-def test_catalog_reuses_one_rest_response(transport, tmp_path, options):
+@pytest.mark.parametrize("by_id", [False, True])
+@pytest.mark.parametrize("kind", ["table", "format-table", "object-table", "iceberg-table", "lance-table"])
+@pytest.mark.parametrize("external", [False, True])
+def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, external):
     server, catalog = transport
-    server.body = dict(id="uuid", database="db", name="t", schemaId=7, owner="owner",
-                       path=str(tmp_path), isExternal=False, schema=dict(
-                           fields=[dict(id=0, name="id", type="INT")], partitionKeys=[],
-                           primaryKeys=[], options=options))
-    response = catalog.get_table_response(("db", "t"))
-    assert json.loads(response)["owner"] == "owner"
-    table = catalog.table_from_rest_response(("db", "t"), response)
-    assert isinstance(table, Table)
-    assert table.uuid() == "uuid"
-    assert json.loads(table.schema_json())["id"] == 7
+    identifier = ("db.one", "t.two")
+    fields = [] if kind == "object-table" else [dict(id=0, name="id", type="INT")]
+    server.body = dict(id="u/+~", database=identifier[0], name=identifier[1], schemaId=7,
+                       owner="alice", createdAt=42, createdBy="bob", updatedAt=43, updatedBy="eve",
+                       path=str(tmp_path), isExternal=external, schema=dict(
+                           fields=fields, partitionKeys=[], primaryKeys=[],
+                           options={"type": kind, "owner": "old", "file.format": "parquet"}))
+    if by_id:
+        table = catalog.get_table_by_id("u/+~")
+        assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
+    else:
+        table = catalog.get_table(identifier)
+    server.body = None
+    worker_catalog, restored = pickle.loads(pickle.dumps((catalog, table)))
+    assert restored._with_catalog(worker_catalog) is restored
+    for resolved in (table, restored):
+        assert isinstance(resolved, Table)
+        assert resolved.identifier_parts() == identifier
+        assert resolved.uuid() == "u/+~"
+        assert resolved.is_external() is external
+        assert resolved.location() == str(tmp_path)
+        schema = json.loads(resolved.schema_json())
+        assert schema["id"] == 7
+        assert {"owner": "alice", "createdAt": "42", "createdBy": "bob", "updatedAt": "43",
+                "updatedBy": "eve", "path": str(tmp_path)}.items() <= schema["options"].items()
+        if kind == "table":
+            stored = json.loads(resolved.get_schema(7).to_json())["options"]
+            assert stored["owner"] == "old"
+            assert "createdAt" not in stored and "path" not in stored
+        if kind in ("iceberg-table", "lance-table"):
+            with pytest.raises(NotImplementedError, match="external table engine"):
+                resolved.new_read_builder()
+            with pytest.raises(NotImplementedError, match="external table engine"):
+                resolved.new_batch_write_builder()
     assert len(server.requests) == 1
-    with pytest.raises(ValueError):
-        catalog.table_from_rest_response("db.other", response)
+
+
+def test_pickle_keeps_branch_and_requested_database(transport, tmp_path):
+    server, catalog = transport
+    server.body = dict(id="uuid", name="t$branch_dev", schemaId=7, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                   partitionKeys=[], primaryKeys=[], options={"path": "old"}))
+    table = catalog.get_table(("db", "t$branch_dev"))
+    table = table.copy({"read.batch-size": "256"})
+    restored = pickle.loads(pickle.dumps(table))
+    assert json.loads(restored.schema_json()) == json.loads(table.schema_json())
+    assert json.loads(restored.schema_json())["options"]["read.batch-size"] == "256"
+    assert restored.identifier_parts() == ("db", "t$branch_dev")
+    assert restored.branch() == "dev"
+    options = json.loads(restored.schema_json())["options"]
+    assert options["path"] == str(tmp_path)
+    assert options["branch"] == "dev"
     assert len(server.requests) == 1
-    assert json.loads(catalog.get_table_by_id("u/+~"))["id"] == "uuid"
-    assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
 
 
 def test_function_pages_preserve_identifiers_details_and_cursors(transport):
