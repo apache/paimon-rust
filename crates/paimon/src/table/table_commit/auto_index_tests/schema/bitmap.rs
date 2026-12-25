@@ -183,7 +183,16 @@ async fn legacy_bitmap_exact_lookups_keep_verified_shards() {
 #[tokio::test]
 async fn explicit_build_restores_legacy_bitmap_coverage() {
     let (table, verified) = mixed_bitmap_shards().await;
+    assert!(matches!(
+        table.new_read_builder().new_indexed_lookup("value").await,
+        Err(crate::Error::DataInvalid { message, .. }) if message.contains("coverage is incomplete")
+    ));
     assert_eq!(build(&table, "bitmap", &["value"]).await, 1);
+    table
+        .new_read_builder()
+        .new_indexed_lookup("value")
+        .await
+        .unwrap();
     let current = indexes(&table).await;
     assert_eq!(current.len(), 2);
     assert!(current.contains(&verified));

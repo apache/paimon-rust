@@ -111,9 +111,11 @@ impl IndexedLookup {
                 .as_ref()
                 .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
         });
-        // As in ordinary scans, a changed key encoding or a sparse run with
-        // deletion vectors disabled cannot prove coverage of live rows.
-        let entries = GlobalIndexSchema::new(table).filter_entries(entries).await;
+        // The IN predicate is built later in plan(), but only Bitmap shards
+        // with a verified key encoding can count toward exact coverage.
+        let mut index_schema = GlobalIndexSchema::new(table);
+        index_schema.require_bitmap_schema(field.id());
+        let entries = index_schema.filter_entries(entries, &[]).await;
         if entries.is_empty() {
             return Err(missing());
         }
