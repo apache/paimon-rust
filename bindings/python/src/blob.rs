@@ -70,7 +70,7 @@ impl PyBlobReaderRegistry {
     }
 }
 
-#[pyclass(name = "BlobInputStream")]
+#[pyclass(name = "BlobInputStream", dict)]
 pub(crate) struct PyBlobInputStream {
     file_io: FileIO,
     uri: String,
@@ -199,10 +199,72 @@ impl PyBlobInputStream {
         false
     }
 
-    #[pyo3(signature = (size = -1))]
-    fn read<'py>(&mut self, py: Python<'py>, size: isize) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self.read_bytes(py, size)?;
+    fn writable(&self) -> bool {
+        false
+    }
+
+    fn flush(&self) -> PyResult<()> {
+        self.ensure_open()
+    }
+
+    #[pyo3(signature = (size = None))]
+    fn read<'py>(&mut self, py: Python<'py>, size: Option<isize>) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self.read_bytes(py, size.unwrap_or(-1))?;
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn readinto(&mut self, py: Python<'_>, buffer: &Bound<'_, PyAny>) -> PyResult<usize> {
+        use pyo3::types::{PyMemoryView, PySlice};
+
+        self.ensure_open()?;
+        // Cast before reading so a bad destination never advances the cursor.
+        let view = PyMemoryView::from(buffer)?.call_method1("cast", ("B",))?;
+        if view.getattr("readonly")?.is_truthy()? {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "readinto requires a writable buffer",
+            ));
+        }
+        let data = self.read_bytes(py, view.len()? as isize)?;
+        view.set_item(
+            PySlice::new(py, 0, data.len() as isize, 1),
+            PyBytes::new(py, &data),
+        )?;
+        Ok(data.len())
+    }
+
+    #[pyo3(signature = (size = None))]
+    fn readline<'py>(
+        &mut self,
+        py: Python<'py>,
+        size: Option<isize>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.ensure_open()?;
+        let limit = size
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX);
+        let mut line = Vec::new();
+        while line.len() < limit {
+            let chunk = self.read_bytes(py, (limit - line.len()).min(8192) as isize)?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(index) = chunk.iter().position(|&b| b == b'\n') {
+                line.extend_from_slice(&chunk[..=index]);
+                self.seek(py, (index + 1) as i64 - chunk.len() as i64, 1)?;
+                break;
+            }
+            line.extend_from_slice(&chunk);
+        }
+        Ok(PyBytes::new(py, &line))
+    }
+
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let line = self.readline(py, None)?;
+        Ok((!line.as_bytes().is_empty()).then_some(line))
     }
 
     #[pyo3(signature = (pos, whence = 0))]
