@@ -19,7 +19,8 @@
 
 use crate::error::to_py_err;
 use crate::schema::PyDataField;
-use arrow::pyarrow::ToPyArrow;
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
+use arrow::record_batch::RecordBatch;
 use paimon::table::SystemRead;
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
@@ -75,6 +76,53 @@ impl PySystemRead {
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.inner.with_limit(limit);
         slf
+    }
+
+    /// Reuse a transported metadata split without opening the catalog or table.
+    #[staticmethod]
+    #[pyo3(signature = (batch, projection=None, predicate=None, limit=None))]
+    fn read_batch(
+        py: Python<'_>,
+        batch: &Bound<'_, PyAny>,
+        projection: Option<Vec<String>>,
+        predicate: Option<&Bound<'_, PyDict>>,
+        limit: Option<usize>,
+    ) -> PyResult<Py<PyAny>> {
+        let batch = RecordBatch::from_pyarrow_bound(batch)?;
+        let schema = batch.schema();
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| field.as_ref().clone())
+            .collect::<Vec<_>>();
+        let fields = paimon::arrow::arrow_fields_to_paimon(&fields).map_err(to_py_err)?;
+        let predicate = predicate
+            .map(|p| crate::predicate::dict_to_predicate(p, &fields, true))
+            .transpose()?;
+        let projection = projection
+            .map(|columns| {
+                columns
+                    .iter()
+                    .map(|name| {
+                        schema
+                            .index_of(name)
+                            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+                    })
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .transpose()?;
+        let output = py
+            .detach(|| {
+                SystemRead::read_batch(
+                    batch,
+                    &fields,
+                    predicate.as_ref(),
+                    projection.as_deref(),
+                    limit,
+                )
+            })
+            .map_err(to_py_err)?;
+        Ok(output.to_pyarrow(py)?.unbind())
     }
 
     fn read(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

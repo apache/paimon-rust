@@ -259,16 +259,33 @@ impl SystemRead {
 
     fn finish_batch(
         &self,
-        mut batch: RecordBatch,
+        batch: RecordBatch,
         projection: Option<&[usize]>,
         limit: Option<usize>,
     ) -> Result<RecordBatch> {
-        if let Some(predicate) = &self.predicate {
+        Self::read_batch(
+            batch,
+            &self.fields,
+            self.predicate.as_ref(),
+            projection,
+            limit,
+        )
+    }
+
+    /// Filter, project and limit captured metadata without opening the table again.
+    pub fn read_batch(
+        mut batch: RecordBatch,
+        fields: &[DataField],
+        predicate: Option<&Predicate>,
+        projection: Option<&[usize]>,
+        limit: Option<usize>,
+    ) -> Result<RecordBatch> {
+        if let Some(predicate) = predicate {
             let mask = crate::arrow::residual::evaluate_predicates_mask(
                 &batch,
                 std::slice::from_ref(predicate),
-                &self.fields,
-                &self.fields,
+                fields,
+                fields,
             )?
             .ok_or_else(|| invalid("System-table predicate could not be evaluated exactly"))?;
             batch =

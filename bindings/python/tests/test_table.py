@@ -1406,3 +1406,16 @@ def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     (directory / "changelog-2").write_text("{")
     with pytest.raises(ValueError, match="Invalid changelog"):
         logs.list_all()
+
+
+def test_system_reader_reuses_captured_rows(branch_tables):
+    main, _, _ = branch_tables
+    batch = main.new_system_read("snapshots").read()
+    assert batch.num_rows == 2
+    for snapshot_id in (1, 2):
+        from pypaimon_rust import SystemRead
+        predicate = {"method": "equal", "field": "snapshot_id", "literals": [snapshot_id]}
+        assert SystemRead.read_batch(batch, ["snapshot_id"], predicate, 1).to_pydict() == {
+            "snapshot_id": [snapshot_id]}
+    with pytest.raises(ValueError, match="missing"):
+        SystemRead.read_batch(batch, ["missing"])
