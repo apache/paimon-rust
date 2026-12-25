@@ -215,6 +215,9 @@ descriptors, decoder memory and batches held by the caller.
 
 ### Fetch BLOBs by descriptor
 
+Both methods accept an optional positive `parallelism` to limit concurrent
+storage requests independently of the byte budget.
+
 Pass non-null serialized descriptors. `read_blobs()` returns all payloads in input
 order. `stream_blobs()` returns a `BlobBatchReader` that yields batches as reads
 finish, with the original input indices.

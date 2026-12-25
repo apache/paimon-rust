@@ -332,8 +332,13 @@ def test_stream_blobs_boundaries_and_close(tmp_path):
 
     inputs = [descriptor(2, 2), descriptor(0, 2), descriptor(0, 2),
               descriptor(0, 5), descriptor(3, -1), descriptor(1, 0)]
-    assert list(table.stream_blobs([])) == []
     expected = [b'cd', b'ab', b'ab', b'abcde', b'defgh', b'']
+    assert list(table.stream_blobs([])) == []
+    assert table.read_blobs(inputs, parallelism=1) == expected
+    assert _collect(table.stream_blobs(inputs, parallelism=2, max_buffered_bytes=4)) == expected
+    for read in (table.read_blobs, table.stream_blobs):
+        with pytest.raises(ValueError, match='parallelism'):
+            read(inputs, parallelism=0)
     assert table.read_blobs(inputs) == expected
     assert _collect(table.stream_blobs(inputs, max_buffered_bytes=None)) == expected
     batches = list(table.stream_blobs(inputs, max_buffered_bytes=4))

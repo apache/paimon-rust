@@ -112,12 +112,17 @@ pub(crate) fn copy_error(err: paimon::Error) -> PyErr {
 #[pymethods]
 impl PyTable {
     /// Fetch BLOB payloads in descriptor order, preserving duplicates.
+    #[pyo3(signature = (descriptors, *, parallelism=None))]
     fn read_blobs<'py>(
         &self,
         py: Python<'py>,
         descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
+        parallelism: Option<usize>,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
-        let reader = paimon::table::BlobReader::from_file_io(self.inner.file_io().clone());
+        let mut reader = paimon::table::BlobReader::from_file_io(self.inner.file_io().clone());
+        if let Some(parallelism) = parallelism {
+            reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
+        }
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
         let bodies = py
             .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
@@ -126,16 +131,17 @@ impl PyTable {
     }
 
     /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
-    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None))]
+    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None, parallelism=None))]
     fn stream_blobs(
         &self,
         py: Python<'_>,
         descriptors: Vec<Bound<'_, pyo3::types::PyBytes>>,
         max_buffered_bytes: Option<u64>,
+        parallelism: Option<usize>,
     ) -> PyResult<PyBlobBatchReader> {
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
         let io = self.inner.file_io().clone();
-        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes))
+        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
     }
 
     fn _execute_search_task<'py>(
