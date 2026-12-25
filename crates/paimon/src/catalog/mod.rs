@@ -821,16 +821,17 @@ pub trait Catalog: Send + Sync {
         })
     }
 
-    /// Unregister table partition metadata from the catalog, keeping directories and data files.
-    /// Missing specs are ignored so callers can safely retry the request.
+    /// Drop matching partitions through a batch commit. Catalog-managed Format Table
+    /// partitions are unregistered by their catalog instead.
     async fn drop_partitions(
         &self,
-        _identifier: &Identifier,
-        _partition_specs: Vec<HashMap<String, String>>,
+        identifier: &Identifier,
+        partition_specs: Vec<HashMap<String, String>>,
     ) -> Result<()> {
-        Err(Error::Unsupported {
-            message: "Catalog does not support dropping partitions".to_string(),
-        })
+        if partition_specs.is_empty() {
+            return Ok(());
+        }
+        truncate_partitions(self.load_table(identifier).await?, partition_specs).await
     }
 
     /// Return those of the given complete partition specs that are registered.
@@ -888,6 +889,52 @@ pub trait Catalog: Send + Sync {
             None,
         ))
     }
+}
+
+/// Resolve the Java string specs against the same schema used for the commit.
+async fn truncate_partitions(
+    loaded: LoadedTable,
+    specs: Vec<HashMap<String, String>>,
+) -> Result<()> {
+    let unsupported = |kind: TableType| Error::Unsupported {
+        message: format!("drop_partitions is not supported for table type '{kind:?}'"),
+    };
+    let table = match loaded {
+        LoadedTable::Paimon(table) => table,
+        LoadedTable::Object(_) => return Err(unsupported(TableType::ObjectTable)),
+        LoadedTable::External(external) => return Err(unsupported(external.declared())),
+    };
+    let options = crate::spec::CoreOptions::new(table.schema().options());
+    let kind = options.table_type()?;
+    if !matches!(kind, TableType::Table | TableType::MaterializedTable) {
+        return Err(unsupported(kind));
+    }
+    let fields = table.schema().partition_fields();
+    let mut partitions = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut partition = HashMap::with_capacity(spec.len());
+        for (key, value) in spec {
+            let field = fields
+                .iter()
+                .find(|field| field.name() == key)
+                .ok_or_else(|| Error::DataInvalid {
+                    message: format!("Partition spec key '{key}' is not a partition column"),
+                    source: None,
+                })?;
+            let datum = if value == options.partition_default_name() {
+                None
+            } else {
+                crate::table::parse_partition_spec_value(&value, field.data_type())?
+            };
+            partition.insert(key, datum);
+        }
+        partitions.push(partition);
+    }
+    table
+        .new_write_builder()
+        .new_commit()
+        .truncate_partitions(partitions)
+        .await
 }
 
 #[cfg(test)]

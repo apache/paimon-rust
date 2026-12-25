@@ -3332,6 +3332,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn catalog_drop_partitions_resolves_typed_and_default_values() {
+        use arrow_array::{Int32Array, RecordBatch};
+
+        let (_dir, catalog) = create_test_catalog();
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("pt", DataType::Int(IntType::new()))
+            .partition_keys(["pt"])
+            .option("partition.default-name", "unknown")
+            .build()
+            .unwrap();
+        let id = setup_table(&catalog, schema).await;
+        let table = catalog.get_table(&id).await.unwrap();
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        let batch = RecordBatch::try_new(
+            crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![Some(10), Some(20), None])),
+            ],
+        )
+        .unwrap();
+        writer.write_arrow_batch(&batch).await.unwrap();
+        builder
+            .new_commit()
+            .commit(writer.prepare_commit().await.unwrap())
+            .await
+            .unwrap();
+        let spec = |v: &str| HashMap::from([("pt".to_string(), v.to_string())]);
+        assert!(catalog
+            .drop_partitions(&id, vec![spec("10"), spec("invalid")])
+            .await
+            .is_err());
+        assert_eq!(catalog.list_partitions(&id).await.unwrap().len(), 3);
+        catalog
+            .drop_partitions(&id, vec![spec("10"), spec("unknown"), spec("99")])
+            .await
+            .unwrap();
+        let remaining = catalog.list_partitions(&id).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].spec, spec("20"));
+    }
+
     /// Mirrors Java `CatalogTestBase.testListPartitionsPaged`: the default impl
     /// returns the same full result regardless of `max_results` / `page_token`.
     #[tokio::test]
