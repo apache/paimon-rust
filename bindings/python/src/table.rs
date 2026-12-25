@@ -20,13 +20,14 @@ use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
 use paimon::io::FileIO;
-use paimon::spec::{TableSchema, TableType};
+use paimon::spec::{BlobDescriptor, TableSchema, TableType};
 use paimon::Options;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::blob::PyBlobInputStream;
 use crate::blob_batch::{into_bytes, PyBlobBatchReader};
 use crate::catalog::{execute, resolved_table_identifier};
 use crate::catalog_version::PyInstant;
@@ -351,6 +352,14 @@ impl PyTable {
     /// Branch whose schema, snapshots, and tags this table reads.
     fn branch(&self) -> &str {
         self.inner.branch()
+    }
+
+    /// Open a seekable stream over a serialized BLOB range using this table's FileIO.
+    fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
+        PyBlobInputStream::new(
+            self.inner.file_io().clone(),
+            BlobDescriptor::deserialize(descriptor).map_err(to_py_err)?,
+        )
     }
 
     fn location(&self) -> String {

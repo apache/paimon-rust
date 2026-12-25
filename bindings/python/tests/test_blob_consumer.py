@@ -268,6 +268,23 @@ def _file_descriptor(path, offset=0, length=1):
             + uri + struct.pack('<qq', offset, length))
 
 
+def test_open_blob_uses_descriptor_relative_offsets(tmp_path):
+    _, table = _table(tmp_path)
+    source = tmp_path / 'values.bin'
+    source.write_bytes(b'abcdefgh')
+    with table.open_blob(_file_descriptor(source, 2, 4)) as stream:
+        assert stream.read(2) == b'cd'
+        assert stream.tell() == 2
+        assert stream.seek(-1, 2) == 3
+        assert stream.read() == b'f'
+        assert stream.read() == b''
+    assert stream.closed
+    with table.open_blob(_file_descriptor(source, 5, -1)) as stream:
+        assert stream.read() == b'fgh'
+    with pytest.raises(ValueError):
+        table.open_blob(b'bad')
+
+
 def _collect(reader):
     items = []
     for indices, bodies in reader:

@@ -71,7 +71,7 @@ impl PyBlobReaderRegistry {
 }
 
 #[pyclass(name = "BlobInputStream")]
-struct PyBlobInputStream {
+pub(crate) struct PyBlobInputStream {
     file_io: FileIO,
     uri: String,
     offset: u64,
@@ -81,7 +81,7 @@ struct PyBlobInputStream {
 }
 
 impl PyBlobInputStream {
-    fn new(file_io: FileIO, descriptor: BlobDescriptor) -> PyResult<Self> {
+    pub(crate) fn new(file_io: FileIO, descriptor: BlobDescriptor) -> PyResult<Self> {
         if descriptor.offset() < 0 {
             return Err(PyValueError::new_err(format!(
                 "BlobDescriptor has negative offset: {}",
