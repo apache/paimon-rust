@@ -43,6 +43,7 @@ mod bucket_function;
 mod bucket_router;
 mod centroid_index;
 mod centroid_scalar;
+mod changelog_manager;
 mod chunk_shuffle;
 mod column_defaults;
 mod commit_callback;
@@ -228,6 +229,7 @@ pub use batch_vector_search_builder::BatchVectorSearchBuilder;
 pub use blob_resolver::{BlobReader, BlobStream, PresignedBlob};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
+pub use changelog_manager::ChangelogManager;
 pub use column_defaults::column_default_value;
 pub(crate) use column_defaults::validate_default_value;
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
@@ -646,6 +648,11 @@ impl Table {
 
     pub fn tag_manager(&self) -> TagManager {
         TagManager::for_table(self)
+    }
+
+    /// Access the long-lived changelogs of the current branch.
+    pub fn changelog_manager(&self) -> ChangelogManager {
+        ChangelogManager::new(self.snapshot_manager())
     }
 
     pub fn consumer_manager(&self) -> ConsumerManager {

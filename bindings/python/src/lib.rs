@@ -22,6 +22,7 @@ mod blob;
 mod blob_uri_reader;
 mod catalog;
 mod catalog_version;
+mod changelog;
 mod commit_callback;
 mod compact;
 mod consumer;
@@ -126,6 +127,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
+    m.add_class::<changelog::PyChangelogManager>()?;
     m.add_class::<consumer::PyConsumerManager>()?;
     m.add_class::<compact::PyCompactBuilder>()?;
     m.add_class::<write::PyPostponeFixedBucketWriteBuilder>()?;
