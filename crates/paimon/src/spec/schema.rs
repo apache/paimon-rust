@@ -20,8 +20,8 @@ use crate::spec::core_options::{
     BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
     BLOB_VIEW_FIELD_OPTION, BUCKET_KEY_OPTION, CHANGELOG_PRODUCER_OPTION,
     INDEX_FILE_IN_DATA_FILE_DIR_OPTION, POSTPONE_BUCKET, PRIMARY_KEY_NULLABLE_OPTION,
-    QUERY_AUTH_ENABLED_OPTION, SEQUENCE_FIELD_OPTION, TABLE_READ_SEQUENCE_NUMBER_ENABLED_OPTION,
-    TABLE_TYPE_OPTION, VIDEO_FRAME_FIELD_OPTION,
+    QUERY_AUTH_ENABLED_OPTION, SEQUENCE_FIELD_OPTION, SNAPSHOT_SEQUENCE_ORDERING_OPTION,
+    TABLE_READ_SEQUENCE_NUMBER_ENABLED_OPTION, TABLE_TYPE_OPTION, VIDEO_FRAME_FIELD_OPTION,
 };
 use crate::spec::types::{ArrayType, DataType, MapType, MultisetType, RowType};
 use crate::spec::{
@@ -341,6 +341,7 @@ impl TableSchema {
             INDEX_FILE_IN_DATA_FILE_DIR_OPTION,
             "data-file.path-directory",
             PRIMARY_KEY_NULLABLE_OPTION,
+            SNAPSHOT_SEQUENCE_ORDERING_OPTION,
         ]
         .into_iter()
         .chain(format_keys.into_iter().flatten())
@@ -9048,6 +9049,78 @@ mod tests {
                 .map(String::as_str),
             Some("true")
         );
+    }
+
+    #[test]
+    fn dynamic_options_preserve_snapshot_sequence_ordering() {
+        // Normal table (unset) cannot dynamically enable snapshot ordering.
+        let unset = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .build()
+                .unwrap(),
+        );
+        let copied = unset.copy_with_options(HashMap::from([(
+            SNAPSHOT_SEQUENCE_ORDERING_OPTION.into(),
+            "true".into(),
+        )]));
+        assert!(!copied.core_options().snapshot_sequence_ordering().unwrap());
+        assert_eq!(
+            copied.options().get(SNAPSHOT_SEQUENCE_ORDERING_OPTION),
+            None
+        );
+
+        // Explicitly false table cannot dynamically enable snapshot ordering.
+        let explicit_false = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SNAPSHOT_SEQUENCE_ORDERING_OPTION, "false")
+                .build()
+                .unwrap(),
+        );
+        let copied = explicit_false.copy_with_options(HashMap::from([(
+            SNAPSHOT_SEQUENCE_ORDERING_OPTION.into(),
+            "true".into(),
+        )]));
+        assert!(!copied.core_options().snapshot_sequence_ordering().unwrap());
+        assert_eq!(
+            copied
+                .options()
+                .get(SNAPSHOT_SEQUENCE_ORDERING_OPTION)
+                .map(String::as_str),
+            Some("false")
+        );
+
+        // Snapshot-ordered table cannot dynamically disable or drop the option,
+        // while mutable options like `write-only` remain overridable.
+        let ordered = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option(SNAPSHOT_SEQUENCE_ORDERING_OPTION, "true")
+                .option("write-only", "true")
+                .build()
+                .unwrap(),
+        );
+        let copied = ordered.copy_with_options(HashMap::from([
+            (SNAPSHOT_SEQUENCE_ORDERING_OPTION.into(), "false".into()),
+            ("write-only".into(), "false".into()),
+        ]));
+        assert!(copied.core_options().snapshot_sequence_ordering().unwrap());
+        assert_eq!(
+            copied.options().get("write-only").map(String::as_str),
+            Some("false")
+        );
+        let replaced = ordered.copy_with_replaced_dynamic_options(HashMap::new());
+        assert!(replaced
+            .core_options()
+            .snapshot_sequence_ordering()
+            .unwrap());
     }
 
     #[test]

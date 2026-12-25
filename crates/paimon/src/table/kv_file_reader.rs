@@ -2008,10 +2008,7 @@ mod tests {
             file.max_sequence_number = stamp;
             files.push(file);
         }
-        let ordered = table.copy_with_options(HashMap::from([(
-            "sequence.snapshot-ordering".to_string(),
-            "true".to_string(),
-        )]));
+        let ordered = pk_table(&io, path, &[("sequence.snapshot-ordering", "true")]);
         async fn read(table: &Table, files: Vec<DataFileMeta>) -> crate::Result<Vec<i32>> {
             let split = DataSplitBuilder::new()
                 .with_snapshot(2)

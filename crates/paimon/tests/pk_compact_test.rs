@@ -1059,3 +1059,143 @@ async fn snapshot_ordering_compaction_preserves_stamped_sequences_across_rounds(
         ));
     }
 }
+
+#[tokio::test]
+async fn snapshot_ordering_dynamic_override_cannot_corrupt_normal_or_ordered_compaction() {
+    // 1. Reproduce the normal-table dynamic override scenario:
+    //    Writer B prepares [(7,70),(8,80),(1,20)] (physical seq 0..=2) and holds its commit.
+    //    Then commit [(9,90)] and [(1,10)], then commit B last.
+    let normal = table(&[]).await;
+    let mut writer_b = normal.new_write_builder().new_write().unwrap();
+    writer_b
+        .write_arrow_batch(&make_batch(vec![7, 8, 1], vec![70, 80, 20]))
+        .await
+        .unwrap();
+    let pending_b = writer_b.prepare_commit().await.unwrap();
+
+    write_batch(&normal, &make_batch(vec![9], vec![90])).await;
+    write_batch(&normal, &make_batch(vec![1], vec![10])).await;
+    normal
+        .new_write_builder()
+        .new_commit()
+        .commit(pending_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // Dynamic copy attempting to turn snapshot ordering on must preserve the
+    // persisted (disabled) setting for both reads and compaction.
+    let overridden = normal.copy_with_options(std::collections::HashMap::from([(
+        "sequence.snapshot-ordering".to_string(),
+        "true".to_string(),
+    )]));
+    assert_eq!(
+        rows(&overridden).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    let compact = overridden.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    let results = execute(&overridden, &plan).await;
+    compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(results)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rows(&overridden).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // 2. Even if a caller bypasses `copy_with_options` (e.g. via
+    //    `copy_with_replaced_options` with the same schema_id), commit_compact
+    //    must reject the persisted-schema mismatch before publishing.
+    let mut mismatched_options = normal.schema().options().clone();
+    mismatched_options.insert("sequence.snapshot-ordering".to_string(), "true".to_string());
+    let mismatched = Table::new(
+        normal.file_io().clone(),
+        normal.identifier().clone(),
+        normal.location().to_string(),
+        normal
+            .schema()
+            .copy_with_replaced_options(mismatched_options),
+        None,
+    );
+    assert_eq!(mismatched.schema().id(), normal.schema().id());
+    write_batch(&normal, &make_batch(vec![1], vec![25])).await;
+    let bad_compact = mismatched.new_compact_builder();
+    let bad_plan = bad_compact.new_planner().unwrap().plan().await.unwrap();
+    let bad_results = execute(&mismatched, &bad_plan).await;
+    let err = bad_compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(bad_results)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+        "expected DataInvalid on persisted schema mismatch, got: {err}"
+    );
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 25), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // 3. Reverse direction: a genuine snapshot-ordered table preserves the
+    //    option across dynamic copies (e.g. compaction overriding write-only)
+    //    even if a caller also passes `sequence.snapshot-ordering=false`.
+    let ordered = table(&[("sequence.snapshot-ordering", "true")]).await;
+    let plain = Table::new(
+        ordered.file_io().clone(),
+        ordered.identifier().clone(),
+        ordered.location().to_string(),
+        pk_schema(&[]),
+        None,
+    );
+    commit_java_stamped(
+        &plain,
+        &ordered,
+        &make_batch(vec![7, 8, 1], vec![70, 80, 10]),
+        1,
+    )
+    .await;
+    commit_java_stamped(&plain, &ordered, &make_batch(vec![1], vec![20]), 2).await;
+
+    let dynamic_compact_view = ordered.copy_with_options(std::collections::HashMap::from([
+        (
+            "sequence.snapshot-ordering".to_string(),
+            "false".to_string(),
+        ),
+        ("write-only".to_string(), "false".to_string()),
+    ]));
+    assert_eq!(
+        rows(&dynamic_compact_view).await,
+        vec![(1, 20), (7, 70), (8, 80)]
+    );
+
+    let compact = dynamic_compact_view.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    let results = execute(&dynamic_compact_view, &plan).await;
+    compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(results)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rows(&dynamic_compact_view).await,
+        vec![(1, 20), (7, 70), (8, 80)]
+    );
+    assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 70), (8, 80)]);
+    assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 1), (8, 1)]);
+}

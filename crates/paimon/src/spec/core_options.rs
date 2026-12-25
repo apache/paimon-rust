@@ -124,7 +124,7 @@ pub(crate) const MOSAIC_READ_PREFETCH_MAX_BYTES_OPTION: &str = "mosaic.read.pref
 pub(crate) const TABLE_READ_SEQUENCE_NUMBER_ENABLED_OPTION: &str =
     "table-read.sequence-number.enabled";
 pub(crate) const SEQUENCE_FIELD_OPTION: &str = "sequence.field";
-const SNAPSHOT_SEQUENCE_ORDERING_OPTION: &str = "sequence.snapshot-ordering";
+pub(crate) const SNAPSHOT_SEQUENCE_ORDERING_OPTION: &str = "sequence.snapshot-ordering";
 const SEQUENCE_FIELD_SORT_ORDER_OPTION: &str = "sequence.field.sort-order";
 pub(crate) const DISABLE_EXPLICIT_TYPE_CASTING_OPTION: &str = "disable-explicit-type-casting";
 pub(crate) const DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL_OPTION: &str =

@@ -1761,6 +1761,10 @@ impl TableCommit {
                     &schema.core_options(),
                 )?;
             }
+            Self::ensure_snapshot_ordering_matches_persisted(
+                &self.table.schema().core_options(),
+                &schema.core_options(),
+            )?;
             self.validate_row_id_update_fields(&schema, &resolved.update_files)
                 .await?;
             schema.id()
@@ -1803,22 +1807,26 @@ impl TableCommit {
     }
 
     async fn latest_schema_id_for_commit(&self, check_snapshot_ordering: bool) -> Result<i64> {
+        let table_options = CoreOptions::new(self.table.schema().options());
         if check_snapshot_ordering {
-            super::write_builder::ensure_snapshot_ordering_write_supported(&CoreOptions::new(
-                self.table.schema().options(),
-            ))?;
+            super::write_builder::ensure_snapshot_ordering_write_supported(&table_options)?;
         }
         if let Some(env) = &self.table.rest_env {
             let response = env
                 .api()
                 .get_table(&env.identifier().with_branch(self.table.branch())?)
                 .await?;
-            if check_snapshot_ordering {
-                if let Some(schema) = response.schema.as_ref() {
+            if let Some(schema) = response.schema.as_ref() {
+                let persisted_options = CoreOptions::new(schema.options());
+                if check_snapshot_ordering {
                     super::write_builder::ensure_snapshot_ordering_write_supported(
-                        &CoreOptions::new(schema.options()),
+                        &persisted_options,
                     )?;
                 }
+                Self::ensure_snapshot_ordering_matches_persisted(
+                    &table_options,
+                    &persisted_options,
+                )?;
             }
             return response.schema_id.ok_or_else(|| crate::Error::DataInvalid {
                 message: "REST table response is missing schemaId".into(),
@@ -1827,11 +1835,11 @@ impl TableCommit {
         }
         let latest = self.table.schema_manager().latest().await?;
         if let Some(schema) = latest {
+            let persisted_options = schema.core_options();
             if check_snapshot_ordering {
-                super::write_builder::ensure_snapshot_ordering_write_supported(
-                    &schema.core_options(),
-                )?;
+                super::write_builder::ensure_snapshot_ordering_write_supported(&persisted_options)?;
             }
+            Self::ensure_snapshot_ordering_matches_persisted(&table_options, &persisted_options)?;
             return Ok(schema.id());
         }
         // A resolved schema may open a main table without on-disk metadata.
@@ -1844,6 +1852,23 @@ impl TableCommit {
                 source: None,
             })
         }
+    }
+
+    fn ensure_snapshot_ordering_matches_persisted(
+        table_options: &CoreOptions<'_>,
+        persisted_options: &CoreOptions<'_>,
+    ) -> Result<()> {
+        let effective = table_options.snapshot_sequence_ordering()?;
+        let persisted = persisted_options.snapshot_sequence_ordering()?;
+        if effective != persisted {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Table handle 'sequence.snapshot-ordering' = {effective} does not match persisted schema value {persisted}"
+                ),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     async fn inherited_statistics(
