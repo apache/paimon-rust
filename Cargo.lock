@@ -5852,6 +5852,7 @@ dependencies = [
  "paimon-datafusion",
  "paimon-vindex-core",
  "pyo3",
+ "regex",
  "roaring",
  "serde",
  "serde_json",

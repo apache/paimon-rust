@@ -1140,6 +1140,13 @@ def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch
     # Java's filesystem catalog returns every partition in a single page.
     assert token is None
     assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    rows, token, keys = catalog.filesystem_partition_page("bdb.t", 1)
+    assert keys == ["dt"] and token == "1"
+    assert json.loads(rows)[0]["spec"] == {"dt": "blue"}
+    rows, token, _ = catalog.filesystem_partition_page("bdb.t", 1, token)
+    assert token is None and json.loads(rows)[0]["spec"] == {"dt": "main"}
+    rows, _, _ = catalog.filesystem_partition_page("bdb.t", partition_name_pattern="dt=b*")
+    assert [p["spec"] for p in json.loads(rows)] == [{"dt": "blue"}]
     rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
     part, = json.loads(rows)
     assert part["spec"] == {"dt": "blue"}

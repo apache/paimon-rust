@@ -44,6 +44,7 @@ use crate::error::{to_catalog_py_err, to_py_err};
 use crate::table::PyTable;
 
 type Properties = HashMap<String, String>;
+type PartitionPage = (String, Option<String>, Vec<String>);
 type StringPage = (Vec<String>, Option<String>);
 
 pub(crate) fn execute<T: Send>(
@@ -58,7 +59,7 @@ fn decode<T: DeserializeOwned>(value: &str) -> PyResult<T> {
     serde_json::from_str(value).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
-fn encode(value: &impl Serialize) -> PyResult<String> {
+fn encode(value: &(impl Serialize + ?Sized)) -> PyResult<String> {
     serde_json::to_string(value).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
@@ -516,6 +517,59 @@ impl PaimonCatalog {
             self.catalog
                 .list_partitions_paged(&id, max_results, page_token),
         )?)
+    }
+
+    /// PyPaimon's filesystem API pages the single manifest listing returned
+    /// by Java's AbstractCatalog. Keep that extension out of the catalog API.
+    #[pyo3(signature = (identifier, max_results=None, page_token=None, partition_name_pattern=None))]
+    fn filesystem_partition_page(
+        &self,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+        max_results: Option<i64>,
+        page_token: Option<&str>,
+        partition_name_pattern: Option<&str>,
+    ) -> PyResult<PartitionPage> {
+        use paimon::catalog::{list_partitions_from_file_system, LoadedTable};
+        use paimon::spec::Partition;
+        let id = catalog_table_identifier(identifier)?;
+        let catalog = self.filesystem()?;
+        let (mut rows, keys) = execute(py, async {
+            match catalog.load_table(&id).await? {
+                LoadedTable::Paimon(table) => Ok((
+                    list_partitions_from_file_system(&table).await?,
+                    table.schema().partition_keys().to_vec(),
+                )),
+                LoadedTable::Object(_) => Ok((vec![], vec![])),
+                _ => Ok((catalog.list_partitions(&id).await?, vec![])),
+            }
+        })?;
+        let name = |row: &Partition, order: &[String]| {
+            order
+                .iter()
+                .map(|key| format!("{key}={}", row.spec[key]))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        if let Some(pattern) = partition_name_pattern.filter(|p| !p.is_empty()) {
+            let glob = regex::escape(pattern).replace(r"\*", ".*");
+            let re = regex::Regex::new(&format!(r"\A{glob}\z"))
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            rows.retain(|row| re.is_match(&name(row, &keys)));
+        }
+        // Stable display-name ordering preserves distinct binary partition keys.
+        let mut sorted = keys.clone();
+        sorted.sort();
+        rows.sort_by_cached_key(|row| name(row, &sorted));
+        let offset = page_token
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0usize);
+        let limit = max_results
+            .filter(|n| *n > 0)
+            .map_or(rows.len(), |n| n as usize);
+        let end = offset.saturating_add(limit).min(rows.len());
+        let next = (end < rows.len()).then(|| end.to_string());
+        Ok((encode(&rows[offset.min(end)..end])?, next, keys))
     }
 
     fn list_partitions_by_names(
