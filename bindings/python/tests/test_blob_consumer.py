@@ -397,3 +397,39 @@ def test_stream_blobs_reports_original_input_indices(tmp_path):
     with pytest.raises(ValueError, match=r'input indices \[256, 258\]'):
         list(reader)
     assert list(reader) == []
+
+
+def test_open_blob_http_uses_the_same_uri_reader_as_batch(tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        requests = 0
+
+        def do_GET(self):
+            Handler.requests += 1
+            # A server may ignore Range. Descriptor offsets still apply.
+            self.send_response(200)
+            self.send_header("Content-Length", "6")
+            self.end_headers()
+            self.wfile.write(b"abcdef")
+
+    _, table = _table(tmp_path)
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            uri = f"http://127.0.0.1:{server.server_port}/source".encode()
+            header = struct.pack("<BQi", 2, 0x424C4F4244455343, len(uri)) + uri
+            for length, expected in [(3, b"bcd"), (-1, b"bcdef")]:
+                desc = header + struct.pack("<qq", 1, length)
+                assert table.read_blobs([desc]) == [expected]
+                with table.open_blob(desc) as stream:
+                    assert stream.read(1) == b"b"
+                    requests = Handler.requests
+                    assert stream.read(1) == b"c"
+                    assert Handler.requests == requests
+                    assert stream.seek(-2, 2) == len(expected) - 2
+                    assert stream.read() == expected[-2:]
+        finally:
+            server.shutdown()
+            worker.join()

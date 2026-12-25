@@ -16,9 +16,11 @@
 // under the License.
 
 use std::future::Future;
+use std::io::SeekFrom;
 
-use paimon::io::{FileIO, FileRead};
+use paimon::io::FileIO;
 use paimon::spec::BlobDescriptor;
+use paimon::table::{BlobReader, BlobStream};
 use paimon_datafusion::runtime::runtime;
 use paimon_datafusion::BlobReaderRegistry;
 use pyo3::exceptions::PyValueError;
@@ -29,14 +31,17 @@ use crate::error::to_py_err;
 
 fn block_on_runtime<F>(future: F, panic_error: &'static str) -> F::Output
 where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
+    F: Future + Send,
+    F::Output: Send,
 {
     if tokio::runtime::Handle::try_current().is_ok() {
         let handle = runtime();
-        std::thread::spawn(move || handle.block_on(future))
-            .join()
-            .expect(panic_error)
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || handle.block_on(future))
+                .join()
+                .expect(panic_error)
+        })
     } else {
         runtime().block_on(future)
     }
@@ -72,97 +77,35 @@ impl PyBlobReaderRegistry {
 
 #[pyclass(name = "BlobInputStream")]
 pub(crate) struct PyBlobInputStream {
-    file_io: FileIO,
-    uri: String,
-    offset: u64,
-    length: Option<u64>,
-    position: u64,
-    closed: bool,
+    stream: Option<BlobStream>,
 }
 
 impl PyBlobInputStream {
     pub(crate) fn new(file_io: FileIO, descriptor: BlobDescriptor) -> PyResult<Self> {
-        if descriptor.offset() < 0 {
-            return Err(PyValueError::new_err(format!(
-                "BlobDescriptor has negative offset: {}",
-                descriptor.offset()
-            )));
-        }
-        if descriptor.length() < -1 {
-            return Err(PyValueError::new_err(format!(
-                "BlobDescriptor has invalid length: {}",
-                descriptor.length()
-            )));
-        }
-
+        let stream = BlobReader::from_file_io(file_io)
+            .open_descriptor(&descriptor)
+            .map_err(to_py_err)?;
         Ok(Self {
-            file_io,
-            uri: descriptor.uri().to_string(),
-            offset: descriptor.offset() as u64,
-            length: (descriptor.length() >= 0).then_some(descriptor.length() as u64),
-            position: 0,
-            closed: false,
+            stream: Some(stream),
         })
+    }
+
+    fn closed_error() -> PyErr {
+        PyValueError::new_err("I/O operation on closed file.")
     }
 
     fn ensure_open(&self) -> PyResult<()> {
-        if self.closed {
-            Err(PyValueError::new_err("I/O operation on closed file."))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn stream_length(&self, py: Python<'_>) -> PyResult<u64> {
-        if let Some(length) = self.length {
-            return Ok(length);
-        }
-
-        let file_io = self.file_io.clone();
-        let uri = self.uri.clone();
-        let offset = self.offset;
-        py.detach(|| {
-            block_on_runtime(
-                async move {
-                    let input = file_io.new_input(&uri).map_err(to_py_err)?;
-                    let metadata = input.metadata().await.map_err(to_py_err)?;
-                    Ok(metadata.size.saturating_sub(offset))
-                },
-                "paimon blob metadata read thread panicked",
-            )
-        })
+        self.stream
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(Self::closed_error)
     }
 
     fn read_bytes(&mut self, py: Python<'_>, size: isize) -> PyResult<Vec<u8>> {
-        self.ensure_open()?;
-        let stream_length = self.stream_length(py)?;
-        let remaining = stream_length.saturating_sub(self.position);
-        if remaining == 0 || size == 0 {
-            return Ok(Vec::new());
-        }
-
-        let to_read = if size < 0 {
-            remaining
-        } else {
-            remaining.min(size as u64)
-        };
-        let start = self.offset + self.position;
-        let end = start + to_read;
-        let file_io = self.file_io.clone();
-        let uri = self.uri.clone();
-        let bytes = py.detach(|| {
-            block_on_runtime(
-                async move {
-                    let input = file_io.new_input(&uri).map_err(to_py_err)?;
-                    let reader = input.reader().await.map_err(to_py_err)?;
-                    let bytes = reader.read(start..end).await.map_err(to_py_err)?;
-                    Ok::<_, PyErr>(bytes.to_vec())
-                },
-                "paimon blob range read thread panicked",
-            )
-        })?;
-        self.position += bytes.len() as u64;
-        Ok(bytes)
+        let stream = self.stream.as_mut().ok_or_else(Self::closed_error)?;
+        let size = usize::try_from(size).unwrap_or(usize::MAX);
+        py.detach(|| block_on_runtime(stream.read(size), "paimon blob read thread panicked"))
+            .map_err(to_py_err)
     }
 }
 
@@ -176,17 +119,21 @@ impl PyBlobInputStream {
         true
     }
 
-    fn tell(&self) -> u64 {
-        self.position
+    fn tell(&self) -> PyResult<u64> {
+        self.stream
+            .as_ref()
+            .map(BlobStream::position)
+            .ok_or_else(Self::closed_error)
     }
 
     #[getter]
     fn closed(&self) -> bool {
-        self.closed
+        self.stream.is_none()
     }
 
-    fn __enter__(slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
-        slf
+    fn __enter__(slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
+        slf.ensure_open()?;
+        Ok(slf)
     }
 
     fn __exit__(
@@ -207,26 +154,21 @@ impl PyBlobInputStream {
 
     #[pyo3(signature = (pos, whence = 0))]
     fn seek(&mut self, py: Python<'_>, pos: i64, whence: i32) -> PyResult<u64> {
-        self.ensure_open()?;
-        let base = match whence {
-            0 => 0,
-            1 => self.position as i64,
-            2 => self.stream_length(py)? as i64,
+        let stream = self.stream.as_mut().ok_or_else(Self::closed_error)?;
+        let from = match whence {
+            0 => SeekFrom::Start(
+                u64::try_from(pos)
+                    .map_err(|_| PyValueError::new_err(format!("Negative seek position: {pos}")))?,
+            ),
+            1 => SeekFrom::Current(pos),
+            2 => SeekFrom::End(pos),
             other => return Err(PyValueError::new_err(format!("Invalid whence: {other}"))),
         };
-        let target = base
-            .checked_add(pos)
-            .ok_or_else(|| PyValueError::new_err("Seek position overflow"))?;
-        if target < 0 {
-            return Err(PyValueError::new_err(format!(
-                "Negative seek position: {target}"
-            )));
-        }
-        self.position = target as u64;
-        Ok(self.position)
+        py.detach(|| block_on_runtime(stream.seek(from), "paimon blob seek thread panicked"))
+            .map_err(to_py_err)
     }
 
     fn close(&mut self) {
-        self.closed = true;
+        self.stream = None;
     }
 }
