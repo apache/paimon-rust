@@ -37,9 +37,9 @@ use crate::catalog::{
 use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
 use crate::io::cache::{create_local_cache_with_namespace_async, LocalCache};
-use crate::io::FileIOCacheContext;
+use crate::io::{FileIO, FileIOCacheContext};
 use crate::spec::{CoreOptions, Partition, PartitionStatistics, Schema, SchemaChange, TableType};
-use crate::table::{RESTEnv, Table};
+use crate::table::{RESTEnv, SchemaManager, Table};
 use crate::Result;
 
 const PARTITION_BATCH_SIZE: usize = 1000;
@@ -123,6 +123,29 @@ impl RESTCatalog {
     /// Whether data token is enabled.
     pub fn data_token_enabled(&self) -> bool {
         self.data_token_enabled
+    }
+
+    async fn infer_schema_if_external_table(&self, schema: Schema) -> Result<Schema> {
+        let options = CoreOptions::new(schema.options());
+        let Some(path) = options.path() else {
+            return Ok(schema);
+        };
+        if options.table_type()? != TableType::Table {
+            return Ok(schema);
+        }
+
+        // Registration reads the existing location with catalog credentials.
+        // No table token is available until the table has been registered.
+        let file_io = FileIO::from_path(path)?
+            .with_props(self.options.to_map())
+            .with_cache_context(self.file_io_cache.clone())
+            .with_local_cache(self.local_cache.clone())
+            .build()?;
+        let manager = SchemaManager::new(file_io, path.to_string());
+        match manager.latest().await? {
+            Some(latest) => schema.resolve_external_table(&latest),
+            None => Ok(schema),
+        }
     }
 
     async fn build_table_from_response(
@@ -396,6 +419,7 @@ impl Catalog for RESTCatalog {
         ignore_if_exists: bool,
     ) -> Result<()> {
         identifier.validate_new_table_name()?;
+        let creation = self.infer_schema_if_external_table(creation).await?;
         let request = match RESTApi::prepare_create_table(identifier, creation) {
             Ok(request) => request,
             Err(error) if ignore_if_exists => {
@@ -1287,6 +1311,98 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn register_external_table_uses_latest_schema_without_writing_it() {
+        use crate::spec::{DataField, DataType, IntType, RowType, TableSchema};
+        use axum::routing::post;
+        use axum::{Json, Router};
+        use serde_json::{json, Value};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let schema_dir = dir.path().join("schema");
+        std::fs::create_dir(&schema_dir).unwrap();
+        let stored = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column(
+                "payload",
+                DataType::Row(RowType::with_nullable(
+                    true,
+                    vec![DataField::new(
+                        3,
+                        "value".into(),
+                        DataType::Int(IntType::new()),
+                    )],
+                )),
+            )
+            .option("owner", "original")
+            .option("bucket", "-1")
+            .comment(Some("stored comment".into()))
+            .build()
+            .unwrap();
+        let bytes = serde_json::to_vec(&TableSchema::new(2, &stored)).unwrap();
+        std::fs::write(schema_dir.join("schema-2"), &bytes).unwrap();
+        std::fs::write(schema_dir.join("schema-0"), b"not the latest").unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/v1/databases/:db/tables",
+            post(move |Json(body): Json<Value>| async move {
+                tx.send(body["schema"].clone()).unwrap();
+                Json(json!({}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut options = Options::new();
+        options.set(CatalogOptions::URI, format!("http://{address}"));
+        options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
+        options.set(CatalogOptions::TOKEN, "test-token");
+        let catalog = RESTCatalog::new(options, false).await.unwrap();
+        let id = Identifier::new("db", "external");
+        let request = Schema::builder().option("path", path).build().unwrap();
+        catalog.create_table(&id, request, false).await.unwrap();
+        let mut expected = serde_json::to_value(&stored).unwrap();
+        expected["options"]["path"] = json!(path);
+        assert_eq!(rx.recv().await.unwrap(), expected);
+
+        let mut explicit = expected.clone();
+        explicit["fields"][0]["id"] = json!(100);
+        explicit["fields"][1]["type"]["fields"][0]["id"] = json!(101);
+        explicit["options"]["owner"] = json!("new");
+        explicit["comment"] = json!("ignored");
+        catalog
+            .create_table(
+                &id,
+                serde_json::from_value(explicit.clone()).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        expected["options"]["owner"] = json!("new");
+        assert_eq!(rx.recv().await.unwrap(), expected);
+
+        for (pointer, value) in [
+            ("/fields/1/type/fields/0/name", json!("other")),
+            ("/primaryKeys", json!(["id"])),
+            ("/partitionKeys", json!(["id"])),
+            ("/options/bucket", json!("2")),
+        ] {
+            let mut invalid = explicit.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            let schema = serde_json::from_value(invalid).unwrap();
+            assert!(matches!(
+                catalog.create_table(&id, schema, true).await,
+                Err(Error::ConfigInvalid { .. })
+            ));
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(std::fs::read(schema_dir.join("schema-2")).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(&schema_dir).unwrap().count(), 2);
+        server.abort();
+    }
 
     #[tokio::test]
     async fn create_table_maps_http_errors_by_resource() {

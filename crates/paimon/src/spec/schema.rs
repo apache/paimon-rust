@@ -1953,6 +1953,47 @@ impl Schema {
         )
     }
 
+    /// Validate the supplied parts of an external table definition, preserving
+    /// the stored schema and its field IDs as in Java FileSystemSchemaManager.
+    pub(crate) fn resolve_external_table(self, latest: &TableSchema) -> crate::Result<Self> {
+        let mut existing = latest.to_schema();
+        if !self.fields.is_empty() {
+            // Assign deterministic IDs only to the rows used for comparison.
+            let row = |schema: &Self| reassign_field_ids(DataType::Row(schema.row_type()), &mut 0);
+            if row(&self) != row(&existing) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: "External table fields do not match the existing schema.".into(),
+                });
+            }
+        }
+        for (name, supplied, stored) in [
+            (
+                "partition keys",
+                &self.partition_keys,
+                &existing.partition_keys,
+            ),
+            ("primary keys", &self.primary_keys, &existing.primary_keys),
+        ] {
+            if !supplied.is_empty() && supplied != stored {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("External table {name} do not match the existing schema."),
+                });
+            }
+        }
+        for (key, value) in self.options {
+            if matches!(key.as_str(), "owner" | "path") {
+                existing.options.insert(key, value);
+            } else if existing.options.get(&key) != Some(&value) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "External table option '{key}' does not match the existing schema."
+                    ),
+                });
+            }
+        }
+        Ok(existing)
+    }
+
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
         for key in self.options.keys() {
             super::validate_schema_option(key)?;
