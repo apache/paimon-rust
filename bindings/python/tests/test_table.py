@@ -1363,3 +1363,41 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
     assert view.schema().options()["incremental-between"] == "1,2"
     assert "scan.snapshot-id" not in view.schema().options()
     assert view.new_read_builder().new_scan().plan().snapshot_id() == 2
+
+
+def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
+    main, blue, _ = branch_tables
+    logs = main.changelog_manager()
+    branch = blue.changelog_manager()
+    assert logs.list_ids() == []
+    assert logs.latest_id() is None
+    assert logs.earliest_id() is None
+    assert logs.get(1) is None
+    first, second = main.snapshots_by_id([1, 2])
+    logs.commit(1, first)
+    logs.set_earliest_hint(1)
+    logs.set_latest_hint(1)
+    logs.commit(2, second)
+    assert logs.exists(2)
+    assert logs.latest_id() == 2
+    assert logs.earliest_id() == 1
+    assert logs.list_ids() == [1, 2]
+    assert [log.id() for log in logs.list_all()] == [1, 2]
+    assert logs.get(2).id() == second.id()
+    assert branch.list_ids() == []
+    branch.commit(1, first)
+    directory = Path(main.location()) / "changelog"
+    assert json.loads((directory / "changelog-2").read_text())["id"] == 2
+    (directory / "changelog-1").unlink()
+    (directory / "changelog-ignored").touch()
+    (directory / "LATEST").write_text("invalid")
+    assert logs.latest_id() == logs.earliest_id() == 2
+    assert logs.get(1) is None
+    assert branch.get(1).id() == 1
+    logs.set_earliest_hint(None)
+    logs.set_latest_hint(None)
+    assert not (directory / "LATEST").exists()
+    assert not (directory / "EARLIEST").exists()
+    (directory / "changelog-2").write_text("{")
+    with pytest.raises(ValueError, match="Invalid changelog"):
+        logs.list_all()

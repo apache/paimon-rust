@@ -163,7 +163,7 @@ impl SnapshotManager {
     /// is being deleted, or contains invalid content.
     ///
     /// Reference: [HintFileUtils.readHint](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/HintFileUtils.java)
-    async fn read_hint(&self, path: &str) -> Option<i64> {
+    pub(super) async fn read_hint(&self, path: &str) -> Option<i64> {
         let input = self.file_io.new_input(path).ok()?;
         let content = input.read().await.ok()?;
         let id_str = str::from_utf8(&content).ok()?;

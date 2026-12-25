@@ -490,6 +490,12 @@ impl PyTable {
         PyBatchWriteBuilder::new(Arc::clone(&self.inner))
     }
 
+    fn changelog_manager(&self) -> crate::changelog::PyChangelogManager {
+        crate::changelog::PyChangelogManager {
+            inner: self.inner.changelog_manager(),
+        }
+    }
+
     #[pyo3(signature = (*, branch=None))]
     fn consumer_manager(
         &self,
