@@ -579,14 +579,16 @@ class Table:
     def uuid(self) -> str: ...
     def new_system_read(self, name: str) -> SystemRead: ...
     def stream_blobs(self, descriptors: Sequence[bytes], *,
-                     max_buffered_bytes: Optional[int] = None) -> BlobBatchReader:
+                     max_buffered_bytes: Optional[int] = None,
+                     parallelism: Optional[int] = None) -> BlobBatchReader:
         """Yield (indices, payloads) in completion order, preserving duplicates.
 
         Indices are positions in the input sequence. The prefetch budget defaults
         to 512 MiB. Oversized payloads run alone.
         """
         ...
-    def read_blobs(self, descriptors: Sequence[bytes]) -> List[bytes]:
+    def read_blobs(self, descriptors: Sequence[bytes], *,
+                   parallelism: Optional[int] = None) -> List[bytes]:
         """Materialize all payloads in descriptor order, preserving duplicates.
 
         Pass non-null serialized descriptors. Use stream_blobs for large batches.

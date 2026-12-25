@@ -83,6 +83,19 @@ impl BlobReader {
         }
     }
 
+    /// Set the maximum number of concurrent requests without changing the byte budget.
+    pub fn with_parallelism(mut self, parallelism: usize) -> Result<Self> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&parallelism) {
+            return Err(Error::DataInvalid {
+                message: format!("Invalid BLOB read parallelism: {parallelism}"),
+                source: None,
+            });
+        }
+        self.limiter.requests = Arc::new(Semaphore::new(parallelism));
+        self.limiter.parallelism = parallelism;
+        Ok(self)
+    }
+
     fn file_io_for(&self, uri: &str) -> Result<FileIO> {
         match &self.file_io {
             Some(io) => Ok(io.clone()),
@@ -1241,6 +1254,15 @@ mod tests {
         assert_eq!(results.len(), 12);
         assert!(reader.max_in_flight() > 1);
         assert!(reader.max_in_flight() <= BLOB_DESCRIPTOR_READ_CONCURRENCY);
+    }
+
+    #[test]
+    fn test_blob_reader_parallelism_limits_requests() {
+        let reader = BlobReader::default().with_parallelism(3).unwrap();
+        assert_eq!(reader.limiter.parallelism(), 3);
+        assert_eq!(reader.limiter.requests.available_permits(), 3);
+        assert!(BlobReader::default().with_parallelism(0).is_err());
+        assert!(BlobReader::default().with_parallelism(usize::MAX).is_err());
     }
 
     #[tokio::test]

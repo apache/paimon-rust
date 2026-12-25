@@ -221,6 +221,7 @@ pub fn stream_blobs(
     file_io: crate::io::FileIO,
     descriptors: impl IntoIterator<Item = impl AsRef<[u8]>>,
     max_buffered_bytes: Option<u64>,
+    parallelism: Option<usize>,
 ) -> Result<BlobBatchStream> {
     const MAX_REQUESTS: usize = 64;
     const IO_BYTES: u64 = 512 * 1024 * 1024;
@@ -231,6 +232,9 @@ pub fn stream_blobs(
         IO_BYTES,
         super::BLOB_DESCRIPTOR_READ_BYTE_UNIT,
     );
+    if let Some(parallelism) = parallelism {
+        reader = reader.with_parallelism(parallelism)?;
+    }
     read_ranges(
         reader,
         descriptors,

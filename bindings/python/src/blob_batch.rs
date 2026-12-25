@@ -54,8 +54,10 @@ impl PyBlobBatchReader {
         io: FileIO,
         descriptors: Vec<&[u8]>,
         max_buffered_bytes: Option<u64>,
+        parallelism: Option<usize>,
     ) -> PyResult<Self> {
-        let stream = stream_blobs(io, descriptors, max_buffered_bytes).map_err(to_py_err)?;
+        let stream =
+            stream_blobs(io, descriptors, max_buffered_bytes, parallelism).map_err(to_py_err)?;
         Ok(Self {
             process_id: std::process::id(),
             state: Mutex::new(Some(stream)),
