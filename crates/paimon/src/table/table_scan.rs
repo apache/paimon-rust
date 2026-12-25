@@ -853,7 +853,7 @@ fn build_deletion_files_map(
 ///
 /// Collecting deletes first (rather than insert/remove while iterating) makes
 /// the result independent of ADD/DELETE ordering, matching the Java scan path.
-fn merge_manifest_entries(mut entries: Vec<ManifestEntry>) -> Vec<ManifestEntry> {
+pub(super) fn merge_manifest_entries(mut entries: Vec<ManifestEntry>) -> Vec<ManifestEntry> {
     use crate::spec::Identifier;
     let deleted: HashSet<Identifier> = entries
         .iter()

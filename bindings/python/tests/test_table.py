@@ -1370,6 +1370,17 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
     assert view.new_read_builder().new_scan().plan().snapshot_id() == 2
 
 
+def test_physical_manifest_readers(branch_tables):
+    main, _, _ = branch_tables
+    snapshot = main.latest_snapshot()
+    metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
+    assert metas and main.read_manifest(metas[0].file_name)
+    assert main.read_snapshot_entries(snapshot)
+    assert not main.read_index_manifest("absent")
+    with pytest.raises(ValueError, match="manifest file name"):
+        main.read_manifest("../other")
+
+
 def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     main, blue, _ = branch_tables
     logs = main.changelog_manager()
