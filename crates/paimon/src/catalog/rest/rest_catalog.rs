@@ -837,17 +837,11 @@ impl Catalog for RESTCatalog {
         if partition_specs.is_empty() {
             return Ok(());
         }
-        // The endpoint only unregisters metadata, which is the whole drop only for a Format Table
-        // whose catalog owns the partitions; any other table would keep its data.
-        let table = self.get_table(identifier).await?;
-        if !table.has_catalog_managed_partitions() {
-            return Err(Error::Unsupported {
-                message: format!(
-                    "Dropping partitions through the REST catalog is supported only for Format \
-                     Tables with catalog-managed partitions, and {} is not one",
-                    identifier.full_name()
-                ),
-            });
+        let loaded = self.load_table(identifier).await?;
+        // Only a catalog-managed Format Table uses the metadata-only REST endpoint.
+        if !matches!(&loaded, LoadedTable::Paimon(table) if table.has_catalog_managed_partitions())
+        {
+            return crate::catalog::truncate_partitions(loaded, partition_specs).await;
         }
         for batch in partition_specs.chunks(PARTITION_BATCH_SIZE) {
             self.api

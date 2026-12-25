@@ -501,8 +501,35 @@ async fn test_rest_catalog_skips_empty_and_batches_drop_partitions() {
 }
 
 #[tokio::test]
-async fn test_rest_catalog_refuses_to_drop_partitions_it_does_not_manage() {
+async fn test_rest_catalog_drop_partitions_rejects_external_engine() {
     let ctx = setup_catalog(vec!["default"]).await;
+    let schema = Schema::builder()
+        .column("id", DataType::BigInt(BigIntType::new()))
+        .option("type", "iceberg-table")
+        .build()
+        .unwrap();
+    ctx.server
+        .add_table_with_schema("default", "ice", schema, "file:///unused");
+    let err = ctx
+        .catalog
+        .drop_partitions(
+            &Identifier::new("default", "ice"),
+            vec![HashMap::from([("id".to_string(), "1".to_string())])],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, paimon::Error::Unsupported { ref message }
+        if message.contains("IcebergTable")),
+        "{err:?}"
+    );
+    assert!(ctx.server.drop_partitions_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_rest_catalog_drop_partitions_truncates_file_store_table() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    let dir = tempfile::tempdir().unwrap();
     let identifier = Identifier::new("default", "paimon_table");
     let schema = Schema::builder()
         .column("dt", DataType::VarChar(VarCharType::new(255).unwrap()))
@@ -514,29 +541,33 @@ async fn test_rest_catalog_refuses_to_drop_partitions_it_does_not_manage() {
         "default",
         "paimon_table",
         schema,
-        "file:///tmp/test_warehouse/default.db/paimon_table",
+        dir.path().to_str().unwrap(),
     );
-
-    // Unregistering would report success and leave every data file of a Paimon table in place.
-    let error = ctx
-        .catalog
+    let table = ctx.catalog.get_table(&identifier).await.unwrap();
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "dt",
+            Arc::new(StringArray::from(vec!["a", "b"])) as arrow_array::ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, batch, "seed").await;
+    ctx.catalog
         .drop_partitions(
             &identifier,
-            vec![HashMap::from([(
-                "dt".to_string(),
-                "2026-07-22".to_string(),
-            )])],
+            vec![HashMap::from([("dt".into(), "a".into())])],
         )
         .await
-        .unwrap_err();
-
-    assert!(
-        matches!(
-            &error,
-            paimon::Error::Unsupported { message } if message.contains("default.paimon_table")
-        ),
-        "{error}"
-    );
+        .unwrap();
+    let remaining = paimon::catalog::list_partitions_from_file_system(&table)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].spec["dt"], "b");
     assert!(ctx.server.drop_partitions_calls().is_empty());
 }
 
