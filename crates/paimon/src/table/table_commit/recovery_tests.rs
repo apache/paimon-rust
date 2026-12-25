@@ -45,7 +45,7 @@ async fn discard_duplicate_files_only_skips_active_files_on_append() {
         "commit.discard-duplicate-files".into(),
         "true".into(),
     )]));
-    let commit = TableCommit::new(table, "writer".into());
+    let commit = TableCommit::new(table.clone(), "writer".into());
     let message = |pt| {
         CommitMessage::new(
             partition_bytes(pt),
@@ -54,8 +54,24 @@ async fn discard_duplicate_files_only_skips_active_files_on_append() {
         )
     };
     commit.commit(vec![message("a")]).await.unwrap();
-    commit.commit(vec![message("a")]).await.unwrap();
+    commit.commit(vec![]).await.unwrap();
     assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), 1);
+
+    // A non-empty append still publishes the new writer's snapshot after deduplication.
+    TableCommit::new(table, "replay".into())
+        .commit(vec![message("a")])
+        .await
+        .unwrap();
+    let replay = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(replay.id(), 2);
+    assert_eq!(replay.commit_user(), "replay");
+    assert_eq!(replay.total_record_count(), Some(10));
+    assert_eq!(replay.delta_record_count(), Some(0));
+    assert!(commit
+        .read_delta_entries(None, &replay)
+        .await
+        .unwrap()
+        .is_empty());
 
     // The same file name in a different partition is a new file.
     commit

@@ -248,6 +248,8 @@ Set `commit.discard-duplicate-files=true` to skip data files already active in
 the latest snapshot during an APPEND. This option defaults to `false`. Each
 attempt checks file identifiers in the affected partitions, so a retry can
 skip files published by another writer and still append the remaining files.
+If all submitted data files are already active, the append still publishes a
+snapshot with zero added rows.
 Two files with the same name in different partitions or buckets are distinct.
 The option does not deduplicate rows or change overwrite and compaction commits.
 
