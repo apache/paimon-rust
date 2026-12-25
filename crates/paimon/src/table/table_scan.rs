@@ -2917,7 +2917,7 @@ impl<'a> PaimonTableScan<'a> {
                 .data_predicates
                 .iter()
                 .any(Predicate::contains_text_match);
-        let mut index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
+        let index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
         let entries = if deletion_vectors_needed && self.partition_filter.is_none() {
             // Every live deletion-vector entry survives when there is no partition filter,
             // so decode DV ranges in place in a single pass instead of bookmarking & rewinding.
@@ -2976,7 +2976,11 @@ impl<'a> PaimonTableScan<'a> {
             )
             .await?
         };
-        Ok(Some(index_schema.filter_entries(entries).await))
+        Ok(Some(
+            index_schema
+                .filter_entries(entries, &self.data_predicates)
+                .await,
+        ))
     }
 
     async fn evaluate_global_index(

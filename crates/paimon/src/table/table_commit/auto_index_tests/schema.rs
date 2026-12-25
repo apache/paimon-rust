@@ -17,10 +17,12 @@
 
 use super::*;
 use crate::spec::{
-    DataEvolutionIndexSourceMeta, FloatType, IndexFileMeta, PredicateBuilder, SchemaChange,
-    VarCharType,
+    DataEvolutionIndexSourceMeta, FloatType, IndexFileMeta, Predicate, PredicateBuilder,
+    SchemaChange, VarCharType,
 };
 use arrow_array::{ArrayRef, Float32Array, StringArray};
+
+mod bitmap;
 
 async fn evolve(table: &Table, changes: Vec<SchemaChange>) -> Table {
     let schema = table.schema().apply_changes(changes).unwrap();
@@ -69,16 +71,19 @@ async fn float_messages(table: &Table, id: i32, value: f32) -> Vec<CommitMessage
 }
 
 async fn matching_ids(table: &Table, value: Datum, indexed: bool) -> Vec<i32> {
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("value", value)
+        .unwrap();
+    filtered_ids(table, filter, indexed).await
+}
+
+async fn filtered_ids(table: &Table, filter: Predicate, indexed: bool) -> Vec<i32> {
     let table = table.copy_with_options(HashMap::from([(
         "global-index.enabled".into(),
         indexed.to_string(),
     )]));
     let mut read = table.new_read_builder();
-    read.with_filter(
-        PredicateBuilder::new(table.schema().fields())
-            .equal("value", value)
-            .unwrap(),
-    );
+    read.with_filter(filter);
     let plan = read.new_scan().plan().await.unwrap();
     let batches: Vec<RecordBatch> = read
         .new_read()

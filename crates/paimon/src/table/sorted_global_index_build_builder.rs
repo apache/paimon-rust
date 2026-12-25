@@ -230,6 +230,11 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             HashSet::new()
         };
         let mut index_schema = GlobalIndexSchema::new(self.table);
+        // An explicit build should restore exact lookup coverage. Automatic
+        // maintenance keeps legacy shards until an explicit rebuild.
+        if self.view.is_none() {
+            index_schema.require_bitmap_schema(index_field.id());
+        }
         let mut retained_indexes = Vec::new();
         let mut replaced_by_bucket = HashMap::new();
         let unpartitioned = self.table.schema().partition_keys().is_empty();
