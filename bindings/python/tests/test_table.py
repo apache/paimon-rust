@@ -1091,6 +1091,11 @@ def test_consumer_manager_is_branch_local_and_expires_by_file_time(branch_tables
     assert main.consumer_manager(branch="blue").get("a") == 5
     assert blue.consumer_manager(branch="main").list_all() == {"a": 3, "ab": 2}
     assert manager.min_next_snapshot() == 2
+    for pattern in ("", "   "):
+        manager.clear(pattern)
+    with pytest.raises(TypeError):
+        manager.clear(None)
+    assert manager.list_all() == {"a": 3, "ab": 2}
     manager.clear("a.*", "a")
     assert manager.list_all_ids() == ["a"]
     directory = Path(main.location()) / "consumer"
