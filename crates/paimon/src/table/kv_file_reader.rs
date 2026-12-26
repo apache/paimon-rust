@@ -564,7 +564,7 @@ impl KeyValueFileReader {
         config: &KeyValueReadConfig,
         merge_output_fields: &[DataField],
     ) -> crate::Result<Box<dyn MergeFunction>> {
-        let inner = Self::new_unwrapped_merge_function(config, merge_output_fields)?;
+        let inner = Self::new_unwrapped_merge_function(config, merge_output_fields, false)?;
         Ok(
             if config.merge_engine != MergeEngine::FirstRow
                 && (reduces_singletons(&config.table_options)
@@ -583,17 +583,20 @@ impl KeyValueFileReader {
     pub(super) fn new_unwrapped_merge_function(
         config: &KeyValueReadConfig,
         merge_output_fields: &[DataField],
+        check_first_values: bool,
     ) -> crate::Result<Box<dyn MergeFunction>> {
         match config.merge_engine {
             MergeEngine::Deduplicate => Ok(Box::new(DeduplicateMergeFunction)),
             MergeEngine::PartialUpdate => {
-                Ok(Box::new(PartialUpdateMergeFunction::new_with_schema(
+                let mut merge = PartialUpdateMergeFunction::new_with_schema(
                     &config.table_options,
                     &config.table_name,
                     &config.table_fields,
                     merge_output_fields,
                     &config.table_primary_keys,
-                )?))
+                )?;
+                merge.check_first_values = check_first_values;
+                Ok(Box::new(merge))
             }
             MergeEngine::SparseUpdate => Ok(Box::new(SparseUpdateMergeFunction::new(
                 merge_output_fields,

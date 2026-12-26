@@ -131,13 +131,11 @@ impl PickValueAgg {
                     self.winner = Some((array.slice(row_idx, 1), 0));
                 }
             }
-            // Preserve Java's stateful first_non_null_value behavior for
-            // aggReversed(accumulator, input) == agg(input, accumulator).
+            // Java first_non_null_value: the input precedes the accumulator,
+            // so a non-null input is the first one.
             PickPolicy::FirstNonNull => {
-                let current_is_non_null = self.winner_is_null() == Some(false);
-                if !self.initialized && current_is_non_null {
+                if !is_null {
                     self.initialized = true;
-                } else {
                     self.winner = Some((array.slice(row_idx, 1), 0));
                 }
             }
@@ -216,6 +214,19 @@ macro_rules! pick_agg {
             fn result(&self) -> crate::Result<ArrayRef> {
                 Ok(self.0.result())
             }
+            fn first_value_replayable(&self, has_sequence: bool) -> bool {
+                // DELETE installs a payload without initializing either first
+                // value. An INSERT with a sequence initializes first_value even
+                // for NULL, but first_non_null_value only for a non-null cell.
+                match self.0.policy {
+                    PickPolicy::First => self.0.initialized == has_sequence,
+                    PickPolicy::FirstNonNull => {
+                        self.0.initialized
+                            == (has_sequence && self.0.winner_is_null() == Some(false))
+                    }
+                    _ => true,
+                }
+            }
         }
     };
 }
@@ -240,6 +251,8 @@ mod delete_tests {
 
     #[test]
     fn delete_replaces_cell_without_resetting_first_non_null_state() {
+        // The aggregation merge keeps this state; partial update resets the
+        // aggregators itself when a DELETE removes the row.
         let mut agg = FirstNonNullValueAgg::new(
             "value",
             &DataType::VarChar(crate::spec::VarCharType::new(10).unwrap()),
@@ -494,22 +507,29 @@ mod tests {
     }
 
     #[test]
-    fn test_first_non_null_reversed_matches_java_initialized_state() {
+    fn test_first_non_null_reversed_takes_older_non_null() {
+        // Java aggReversed: an older non-null input comes first and initializes
+        // the aggregator, so a later forward input is ignored.
         let mut agg = FirstNonNullValueAgg::new("v", &DataType::Int(IntType::new())).unwrap();
-        let arr = Int32Array::from(vec![None, Some(7), Some(5)]);
+        let arr = Int32Array::from(vec![None, Some(7), Some(5), Some(9)]);
         agg.agg(&arr, 0).unwrap();
         agg.agg_reversed(&arr, 1).unwrap();
-        agg.agg_reversed(&arr, 2).unwrap();
         assert_eq!(collect_i32(agg.result().unwrap()), Some(7));
+        agg.agg_reversed(&arr, 2).unwrap();
+        assert_eq!(collect_i32(agg.result().unwrap()), Some(5));
+        agg.agg_reversed(&arr, 0).unwrap();
+        assert_eq!(collect_i32(agg.result().unwrap()), Some(5));
+        agg.agg(&arr, 3).unwrap();
+        assert_eq!(collect_i32(agg.result().unwrap()), Some(5));
     }
 
     #[test]
-    fn test_first_non_null_reversed_after_forward_initialization_uses_older_input() {
+    fn test_first_non_null_reversed_keeps_value_over_older_null() {
         let mut agg = FirstNonNullValueAgg::new("v", &DataType::Int(IntType::new())).unwrap();
         let arr = Int32Array::from(vec![Some(10), None, Some(5)]);
         agg.agg(&arr, 0).unwrap();
         agg.agg_reversed(&arr, 1).unwrap();
-        assert_eq!(collect_i32(agg.result().unwrap()), None);
+        assert_eq!(collect_i32(agg.result().unwrap()), Some(10));
         agg.agg_reversed(&arr, 2).unwrap();
         assert_eq!(collect_i32(agg.result().unwrap()), Some(5));
     }

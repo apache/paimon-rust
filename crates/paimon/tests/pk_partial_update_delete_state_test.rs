@@ -24,7 +24,7 @@ use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::spec::{DataType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME};
-use paimon::table::Table;
+use paimon::table::{CommitMessage, Table, TableCommit, COMMIT_MESSAGE_SERIALIZER_VERSION};
 
 const FIELDS: [&str; 6] = [
     "id",
@@ -105,11 +105,32 @@ async fn table(options: &[(&str, &str)]) -> Table {
 }
 
 async fn write(table: &Table, events: &[Event]) {
+    write_with_kinds(table, events, event_kinds(events)).await;
+}
+
+fn event_kinds(events: &[Event]) -> Int8Array {
+    Int8Array::from_iter_values(events.iter().map(|event| event.kind.to_value()))
+}
+
+async fn write_with_kinds(table: &Table, events: &[Event], kinds: Int8Array) {
+    let (commit, messages) = prepare(table, events, kinds).await;
+    commit.commit(messages).await.unwrap();
+}
+
+async fn prepare(
+    table: &Table,
+    events: &[Event],
+    kinds: Int8Array,
+) -> (TableCommit, Vec<CommitMessage>) {
     let mut fields = FIELDS
         .iter()
         .map(|name| Field::new(*name, ArrowType::Int32, *name != "id"))
         .collect::<Vec<_>>();
-    fields.push(Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false));
+    fields.push(Field::new(
+        VALUE_KIND_FIELD_NAME,
+        ArrowType::Int8,
+        kinds.null_count() > 0,
+    ));
     let mut columns = (0..FIELDS.len())
         .map(|index| {
             Arc::new(Int32Array::from(
@@ -120,18 +141,12 @@ async fn write(table: &Table, events: &[Event]) {
             )) as ArrayRef
         })
         .collect::<Vec<_>>();
-    columns.push(Arc::new(Int8Array::from(
-        events
-            .iter()
-            .map(|event| event.kind.to_value())
-            .collect::<Vec<_>>(),
-    )));
+    columns.push(Arc::new(kinds));
     let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
     writer.write_arrow_batch(&batch).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    builder.new_commit().commit(messages).await.unwrap();
+    (builder.new_commit(), writer.prepare_commit().await.unwrap())
 }
 
 async fn write_layout(table: &Table, events: &[Event], boundaries: usize) {
@@ -527,4 +542,275 @@ async fn aggregate_retraction_without_whole_row_delete() {
             "{error}"
         );
     }
+}
+
+#[tokio::test]
+async fn whole_row_delete_restarts_first_value_aggregation() {
+    // Java PartialUpdateMergeFunctionTest.testFirstNonNullValueAfterSequenceGroupDelete
+    // (apache/paimon#10990): the whole-row delete resets the field
+    // aggregators, so the reinserted row starts a new first value. In the
+    // second case the removed value came from an older record.
+    let left = |kind, sequence, value| event(kind, (Some(sequence), value), (None, None), None);
+    let delete = left(RowKind::Delete, 11, None);
+    let restored = left(RowKind::Insert, 12, Some(80));
+    for function in ["first_non_null_value", "first_value"] {
+        let options = [
+            ("fields.seq_left.sequence-group", "left_value"),
+            ("fields.seq_right.sequence-group", "right_value"),
+            ("partial-update.remove-record-on-sequence-group", "seq_left"),
+            ("fields.left_value.aggregate-function", function),
+        ];
+        for mut events in [
+            vec![left(RowKind::Insert, 10, Some(70)), delete],
+            vec![
+                left(RowKind::Insert, 10, None),
+                left(RowKind::Insert, 4, Some(70)),
+                delete,
+            ],
+        ] {
+            assert_deleted_then_restored(&options, &events, restored, restored.values).await;
+            events.push(restored);
+            assert_all_layouts(&options, &events, restored.values).await;
+        }
+    }
+}
+
+fn stale_delete_options() -> Vec<(&'static str, &'static str)> {
+    let mut options = group_options(false, true);
+    options.extend([
+        (
+            "fields.left_value.aggregate-function",
+            "first_non_null_value",
+        ),
+        ("fields.left_value.ignore-retract", "true"),
+    ]);
+    options
+}
+
+fn stale_delete_history() -> [Event; 4] {
+    [
+        event(
+            RowKind::Insert,
+            (Some(10), Some(70)),
+            (Some(1), Some(20)),
+            None,
+        ),
+        event(RowKind::Insert, (None, None), (Some(2), Some(10)), None),
+        event(RowKind::Delete, (Some(3), None), (Some(3), Some(5)), None),
+        event(
+            RowKind::Insert,
+            (Some(11), Some(80)),
+            (Some(4), Some(7)),
+            None,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn concurrent_insert_makes_prepared_delete_stale() {
+    // Reserve sequence zero for another key so the concurrent INSERT sorts
+    // before every prepared update to id 1. The padding tombstone stays hidden.
+    let mut padding = DELETED;
+    padding.values[0] = Some(2);
+    let [initial, prefix, delete, restored] = stale_delete_history();
+    let events = [
+        padding,
+        prefix,
+        delete,
+        restored,
+        event(
+            RowKind::Insert,
+            (Some(12), Some(90)),
+            (Some(5), Some(9)),
+            None,
+        ),
+    ];
+    // If the reduction is published first, an older prepared INSERT must
+    // not be allowed to sort ahead of the DELETE that discarded its prefix.
+    let reverse = table(&stale_delete_options()).await;
+    let (other, insert) = prepare(&reverse, &[initial], event_kinds(&[initial])).await;
+    write(&reverse, &events).await;
+    let error = other.commit(insert).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+
+    let table = table(&stale_delete_options()).await;
+    let (commit, prepared) = prepare(&table, &events, event_kinds(&events)).await;
+    let decoded = CommitMessage::deserialize(
+        COMMIT_MESSAGE_SERIALIZER_VERSION,
+        &prepared[0].serialize().unwrap(),
+    )
+    .unwrap();
+    let (other, insert) = prepare(&table, &[initial], event_kinds(&[initial])).await;
+    // Submitting both writers in one commit must not bypass the conflict check.
+    let combined = [insert.clone(), prepared.clone()].concat();
+    let error = commit.commit(combined).await.unwrap_err();
+    assert!(
+        error.to_string().contains("same partition and bucket"),
+        "{error}"
+    );
+    other.commit(insert).await.unwrap();
+    let error = commit.commit(vec![decoded]).await.unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+    assert_projections(&table, Some(initial.values), 0).await;
+    commit.abort(&prepared).await.unwrap();
+
+    // The DELETE at 3 can only retract 5. It cannot discard the preceding 10.
+    write(&table, &events).await;
+    let expected = [Some(1), Some(12), Some(70), Some(5), Some(41), None];
+    assert_projections(&table, Some(expected), 1).await;
+}
+
+#[tokio::test]
+async fn stale_delete_preserves_updates_before_it_across_merge_boundaries() {
+    let options = stale_delete_options();
+    // Sequence 10 makes the DELETE at 3 a retraction even when the writer
+    // only sees the right group's update before it. Keep 20 + 10 - 5 + 7.
+    let events = stale_delete_history();
+    let expected = [Some(1), Some(11), Some(70), Some(4), Some(32), None];
+    assert_all_layouts(&options, &events, expected).await;
+
+    // A null kind also means INSERT when the prefix is written separately.
+    let table = table(&options).await;
+    write(&table, &events[..1]).await;
+    write_with_kinds(
+        &table,
+        &events[1..],
+        Int8Array::from(vec![None, Some(3), Some(0)]),
+    )
+    .await;
+    assert_projections(&table, Some(expected), 1).await;
+}
+
+#[tokio::test]
+async fn descending_composite_first_value_keeps_the_last_older_non_null_input() {
+    let mut options = group_options(true, true);
+    options.extend([
+        (
+            "fields.seq_left,seq_tie.sequence-group.sort-order",
+            "descending",
+        ),
+        (
+            "fields.left_value.aggregate-function",
+            "first_non_null_value",
+        ),
+    ]);
+    let add = |tie, value, seq, amount| {
+        event(
+            RowKind::Insert,
+            (Some(10), value),
+            (Some(seq), Some(amount)),
+            Some(tie),
+        )
+    };
+    // With tie 5 in a previous file, 9 and 8 are older, 7 is null, and
+    // 4 advances the sequence. All five inputs contribute to the sum.
+    let events = [
+        add(5, Some(70), 1, 20),
+        add(9, Some(90), 2, 2),
+        add(8, Some(80), 3, 3),
+        add(7, None, 4, 4),
+        add(4, Some(40), 5, 5),
+    ];
+    assert_all_layouts(
+        &options,
+        &events,
+        [Some(1), Some(10), Some(80), Some(5), Some(34), Some(4)],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn older_insert_after_delete_initializes_first_value_across_merge_boundaries() {
+    let mut options = group_options(false, false);
+    options.push(("fields.left_value.aggregate-function", "first_value"));
+    // The older insert initializes first_value with the DELETE's null
+    // without restoring the row. The insert at 12 must keep that null.
+    let events = [
+        event(RowKind::Delete, (Some(11), None), (None, None), None),
+        event(RowKind::Insert, (Some(9), Some(60)), (None, None), None),
+        event(RowKind::Insert, (Some(12), Some(80)), (None, None), None),
+    ];
+    assert_all_layouts(
+        &options,
+        &events,
+        [Some(1), Some(12), None, None, None, None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn reinsert_applies_delete_payload_once_across_merge_boundaries() {
+    let mut options = group_options(false, true);
+    options.push((
+        "fields.left_value.aggregate-function",
+        "first_not_null_value",
+    ));
+    let delete = event(
+        RowKind::Delete,
+        (Some(2), Some(10)),
+        (Some(2), Some(5)),
+        None,
+    );
+    let restored = event(
+        RowKind::UpdateAfter,
+        (Some(3), Some(40)),
+        (Some(3), Some(7)),
+        None,
+    );
+    let later = event(
+        RowKind::Insert,
+        (Some(4), Some(50)),
+        (Some(4), Some(8)),
+        None,
+    );
+    assert_all_layouts(
+        &options,
+        &[INITIAL, delete, restored, later],
+        [Some(1), Some(4), Some(40), Some(4), Some(20), None],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn retraction_between_delete_and_reinsert_applies_once_across_merge_boundaries() {
+    // The UPDATE_BEFORE retracts 2 from the DELETE payload's sum of 5 before
+    // the reinsert adds 7, and the reinsert restarts the first non-null value.
+    let mut options = group_options(false, true);
+    options.push((
+        "fields.left_value.aggregate-function",
+        "first_non_null_value",
+    ));
+    let events = [
+        INITIAL,
+        event(
+            RowKind::Delete,
+            (Some(2), Some(10)),
+            (Some(2), Some(5)),
+            None,
+        ),
+        event(
+            RowKind::UpdateBefore,
+            (None, None),
+            (Some(3), Some(2)),
+            None,
+        ),
+        event(
+            RowKind::Insert,
+            (Some(4), Some(40)),
+            (Some(4), Some(7)),
+            None,
+        ),
+    ];
+    assert_all_layouts(
+        &options,
+        &events,
+        [Some(1), Some(4), Some(40), Some(4), Some(10), None],
+    )
+    .await;
 }

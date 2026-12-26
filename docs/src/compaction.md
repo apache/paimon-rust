@@ -544,6 +544,13 @@ the source files.
 Partial-update retracts ignored by `ignore-delete=true` do not trigger this
 restriction.
 
+There is one exception for first-value fields. With
+`partial-update.remove-record-on-sequence-group` and no global `sequence.field`,
+compaction can rewrite a restored row if replaying the INSERT reproduces the
+initialization state of every first-value field. For example, a non-null DELETE
+payload alone does not initialize `first_non_null_value`. Compaction must retain
+the inputs until a later update initializes that field or clears the payload.
+
 The engine's logical merged state remains unchanged. Physical record counts and
 `rows_written` can decrease as older versions are removed; the latter includes
 retained retract records. Append and input-changelog incremental reads do not
@@ -566,6 +573,15 @@ There is no multipass merge yet; too many overlapping runs fail without
 publishing a snapshot. The captured snapshot must remain available until each
 task subset is successfully committed; retries of an already committed subset remain
 idempotent after its read snapshot expires.
+
+For first-value fields with sequence-group removal, the writer may read the
+bucket's keys and sequence columns to determine which updates it can combine.
+It keeps order-sensitive inputs in separate runs. A commit fails if another
+writer changes the bucket used to combine updates or if the prepared rows
+would sort before already committed updates. Prepare the original updates
+again against the latest snapshot. Each commit attempt also
+checks the resulting bucket against the 256-run limit. If the new files would
+exceed that limit, compact the existing runs before retrying the write.
 
 ## Lookup changelog producer
 

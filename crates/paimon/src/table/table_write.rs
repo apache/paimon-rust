@@ -26,8 +26,8 @@ use crate::resource::ResourceContext;
 use crate::spec::PartitionComputer;
 use crate::spec::{
     first_row_supports_changelog_producer, BinaryRow, ChangelogProducer, CoreOptions, DataField,
-    DataType, MergeEngine, PartialUpdateConfig, RowKind, RowKindFilter, EMPTY_SERIALIZED_ROW,
-    POSTPONE_BUCKET, VALUE_KIND_FIELD_NAME,
+    DataFileMeta, DataType, MergeEngine, PartialUpdateConfig, RowKind, RowKindFilter,
+    EMPTY_SERIALIZED_ROW, POSTPONE_BUCKET, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::bucket_assigner::{BatchAssignOutput, BucketAssignerEnum, PartitionBucketKey};
 use crate::table::bucket_assigner_constant::ConstantBucketAssigner;
@@ -146,6 +146,17 @@ impl FileWriter {
     }
 }
 
+#[derive(Default)]
+pub(super) struct BucketSequence {
+    pub(super) next: i64,
+    pub(super) files: Vec<DataFileMeta>,
+}
+
+pub(super) struct PartitionSequences {
+    pub(super) snapshot_id: i64,
+    pub(super) buckets: HashMap<i32, BucketSequence>,
+}
+
 /// TableWrite writes Arrow RecordBatches to Paimon data files.
 ///
 /// Each (partition, bucket) pair gets its own writer held in a HashMap.
@@ -188,7 +199,7 @@ pub struct TableWrite {
     changelog_file_prefix: String,
     changelog_file_format: String,
     changelog_file_compression: String,
-    partition_seq_cache: HashMap<Vec<u8>, HashMap<i32, i64>>,
+    partition_seq_cache: HashMap<Vec<u8>, PartitionSequences>,
     sequence_snapshot: Option<Option<Snapshot>>,
     restore_snapshot_id: Option<i64>,
     commit_user: String,
@@ -596,13 +607,13 @@ impl TableWrite {
         })
     }
 
-    /// Scan the latest snapshot for a specific partition and return a map of
-    /// bucket → (max_sequence_number + 1) for each bucket in that partition.
-    async fn scan_partition_sequence_numbers(
+    /// Restore the next sequence and, for first-value resets, its source files
+    /// from the same partition snapshot.
+    pub(super) async fn scan_partition_sequence_numbers(
         table: &Table,
         sequence_snapshot: Option<Option<Snapshot>>,
         partition_bytes: &[u8],
-    ) -> crate::Result<HashMap<i32, i64>> {
+    ) -> crate::Result<PartitionSequences> {
         let latest_snapshot = match sequence_snapshot {
             Some(snapshot) => snapshot,
             None => {
@@ -610,8 +621,17 @@ impl TableWrite {
                 snapshot_manager.get_latest_snapshot().await?
             }
         };
-        let mut bucket_seq: HashMap<i32, i64> = HashMap::new();
+        let mut sequences = PartitionSequences {
+            snapshot_id: latest_snapshot.as_ref().map_or(0, Snapshot::id),
+            buckets: HashMap::new(),
+        };
         if let Some(snapshot) = latest_snapshot {
+            let partial = PartialUpdateConfig::new(table.schema().options());
+            let keep_files = partial.is_enabled()
+                && partial.has_first_value_resets(
+                    table.schema().fields(),
+                    table.schema().primary_keys(),
+                )?;
             let partition_filter = Self::build_partition_filter(table, partition_bytes)?;
             let scan = TableScan::new(table, partition_filter, vec![], None, None, None)
                 .with_scan_all_files();
@@ -619,13 +639,14 @@ impl TableWrite {
             for entry in &entries {
                 let bucket = entry.bucket();
                 let max_seq = entry.file().max_sequence_number;
-                let current = bucket_seq.entry(bucket).or_insert(0);
-                if max_seq + 1 > *current {
-                    *current = max_seq + 1;
+                let current = sequences.buckets.entry(bucket).or_default();
+                current.next = current.next.max(max_seq + 1);
+                if keep_files {
+                    current.files.push(entry.file().clone());
                 }
             }
         }
-        Ok(bucket_seq)
+        Ok(sequences)
     }
 
     pub(super) async fn pin_sequence_snapshot(&mut self) -> Result<i64> {
@@ -1020,7 +1041,8 @@ impl TableWrite {
         let config = PartialUpdateConfig::new(self.table.schema().options());
         let batch = if !self.primary_key_indices.is_empty()
             && config.is_enabled()
-            && config.remove_record_on_delete()
+            && (config.remove_record_on_delete()
+                || config.remove_record_on_sequence_group().is_some())
         {
             let batch = if batch
                 .schema()
@@ -1037,7 +1059,8 @@ impl TableWrite {
             let schema = batch.schema();
             let kind_index = schema.index_of(VALUE_KIND_FIELD_NAME).unwrap();
             let mut columns = batch.columns().to_vec();
-            // Input changelogs require non-null kinds; NULL means Insert.
+            // Input changelogs and separately written sequence-group rows
+            // require non-null kinds. NULL means INSERT.
             if columns[kind_index].null_count() > 0 {
                 let kinds = columns[kind_index]
                     .as_any()
@@ -1765,6 +1788,7 @@ impl TableWrite {
                         }
                     }
                     let mut message = CommitMessage::new(partition_bytes, bucket, files.data_files);
+                    message.check_from_snapshot = files.check_from_snapshot;
                     message.new_changelog_files = files.changelog_files;
                     messages.push(message);
                 }
@@ -2082,8 +2106,8 @@ impl TableWrite {
         Ok(self
             .partition_seq_cache
             .get(partition_bytes)
-            .and_then(|m| m.get(&bucket))
-            .copied()
+            .and_then(|m| m.buckets.get(&bucket))
+            .map(|state| state.next)
             .unwrap_or(0))
     }
 
@@ -2095,6 +2119,12 @@ impl TableWrite {
         partition_bytes: &[u8],
     ) -> Result<FileWriter> {
         let next_seq = self.next_bucket_sequence(partition_bytes, bucket).await?;
+        let partition = self.partition_seq_cache.get_mut(partition_bytes);
+        let snapshot_id = partition.as_ref().map(|p| p.snapshot_id);
+        let files = partition
+            .and_then(|p| p.buckets.get_mut(&bucket))
+            .map(|state| std::mem::take(&mut state.files))
+            .unwrap_or_default();
 
         Ok(FileWriter::KeyValue(
             KeyValueFileWriter::new(
@@ -2126,6 +2156,13 @@ impl TableWrite {
                 },
                 next_seq,
             )?
+            .with_history(
+                &self.table,
+                partition_bytes,
+                files,
+                snapshot_id,
+                !self.is_overwrite && self.sequence_snapshot.is_none(),
+            )
             .with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())
             .with_resources(self.resources.clone()),
         ))
