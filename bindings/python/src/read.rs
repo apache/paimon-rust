@@ -1276,7 +1276,11 @@ impl PyTableRead {
                 read
             };
             let splits = runtime()
-                .block_on(read.authorize_splits(&splits))
+                .block_on(async {
+                    let splits = read.authorize_splits(&splits).await?;
+                    paimon::table::internal::validate_split_schema(&read, &splits).await?;
+                    Ok(splits)
+                })
                 .map_err(to_py_err)?;
             if self.include_row_kind {
                 read.to_arrow_with_row_kind(&splits).map_err(to_py_err)

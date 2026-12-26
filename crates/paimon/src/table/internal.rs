@@ -25,6 +25,62 @@
 mod manifest;
 pub use manifest::{read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries};
 
+/// A worker may receive newer files than the schema captured by its reader.
+/// Only check columns actually read from these Data Evolution files.
+pub async fn validate_split_schema(
+    read: &super::TableRead<'_>,
+    splits: &[crate::DataSplit],
+) -> crate::Result<()> {
+    use crate::spec::DataType;
+    let table = read.table();
+    let schema = table.schema();
+    if !schema.core_options().data_evolution_enabled() || !schema.primary_keys().is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let requested = std::cell::OnceCell::new();
+    for file in splits.iter().flat_map(crate::DataSplit::data_files) {
+        if file.schema_id <= schema.id()
+            || !seen.insert((file.schema_id, file.write_cols.as_deref()))
+        {
+            continue;
+        }
+        let ids = requested.get_or_init(|| {
+            super::read_builder::projected_read_field_ids_with_predicates(
+                Some(read.read_type()),
+                read.data_predicates(),
+                schema.fields(),
+            )
+        });
+        let newer = table.schema_manager().schema(file.schema_id).await?;
+        let written = super::data_evolution_reader::resolve_field_ids(file, newer.fields())?;
+        for field in newer.fields() {
+            if ids.as_ref().is_some_and(|ids| !ids.contains(&field.id()))
+                || !written.contains(&field.id())
+            {
+                continue;
+            }
+            let Some(old) = schema.fields().iter().find(|old| old.id() == field.id()) else {
+                continue;
+            };
+            let types = match (old.data_type(), field.data_type()) {
+                (DataType::Array(a), DataType::Array(b)) => (a.element_type(), b.element_type()),
+                types => types,
+            };
+            if matches!(
+                types,
+                (DataType::Int(_), DataType::BigInt(_)) | (DataType::Float(_), DataType::Double(_))
+            ) {
+                return Err(crate::Error::DataInvalid {
+                    message: format!("Table {} uses an older schema for widened column {} ({} versus {}). Reload the table before reading newer files.", table.identifier().full_name(), old.name(), old.data_type(), field.data_type()),
+                    source: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
