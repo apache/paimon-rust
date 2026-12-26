@@ -627,6 +627,57 @@ async fn test_select_branch_table_reads_branch_snapshot() {
     .await;
 }
 
+#[tokio::test]
+async fn test_session_branch_cannot_redirect_writes_to_main() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog).await;
+    common::exec(&ctx, "CREATE TABLE t (id INT, pt INT) PARTITIONED BY (pt)").await;
+    common::exec(&ctx, "INSERT INTO t VALUES (10, 1), (20, 2)").await;
+    common::exec(
+        &ctx,
+        "CALL sys.create_branch(table => 'default.t', branch => 'empty')",
+    )
+    .await;
+
+    for branch in ["empty", "missing"] {
+        common::exec(&ctx, &format!("SET 'paimon.branch' = '{branch}'")).await;
+        if branch == "empty" {
+            assert_eq!(common::row_count(&ctx, "SELECT * FROM t").await, 0);
+        }
+        for sql in [
+            "UPDATE t SET id = 11 WHERE pt = 1",
+            "DELETE FROM t WHERE pt = 2",
+            "INSERT OVERWRITE t PARTITION (pt = 1) VALUES (42)",
+            "ALTER TABLE t DROP PARTITION (pt = 1)",
+            "TRUNCATE TABLE t PARTITION (pt = 1)",
+            "TRUNCATE TABLE t",
+        ] {
+            assert_sql_error_contains(&ctx, sql, &format!("branch '{branch}'")).await;
+        }
+        common::exec(&ctx, "RESET 'paimon.branch'").await;
+        assert_eq!(
+            common::collect_id_value(&ctx, "SELECT id, pt AS value FROM t").await,
+            [(10, 1), (20, 2)]
+        );
+        assert_eq!(
+            collect_i64_column(&ctx, "SELECT snapshot_id FROM t$snapshots", "snapshot_id").await,
+            [1]
+        );
+    }
+
+    // A session selecting main still reads the ordinary, writable main table.
+    common::exec(&ctx, "SET 'paimon.branch' = 'main'").await;
+    assert_eq!(
+        common::dml_count(&ctx, "UPDATE t SET id = 11 WHERE pt = 1").await,
+        1
+    );
+    common::exec(&ctx, "RESET 'paimon.branch'").await;
+    assert_eq!(
+        common::dml_count(&ctx, "DELETE FROM t WHERE pt = 2").await,
+        1
+    );
+}
+
 /// A statistic the catalog never had reported to it has to read as NULL.
 ///
 /// The alternative is what this used to do: declare the columns non-nullable and let

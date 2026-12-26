@@ -27,6 +27,8 @@ use paimon_datafusion::{PaimonCatalogProvider, SQLContext};
 use tempfile::TempDir;
 
 mod common;
+#[path = "create_branch/support.rs"]
+mod resolved_catalog;
 
 async fn setup_evolved_table() -> (TempDir, SQLContext) {
     let (tmp, catalog) = common::create_test_env();
@@ -399,6 +401,61 @@ async fn test_session_scan_version_uses_snapshot_schema() {
         .unwrap();
     assert_eq!(ids.iter().collect::<Vec<_>>(), vec![Some(6), Some(7)]);
     assert_eq!(ages.iter().collect::<Vec<_>>(), vec![None, Some(17)]);
+}
+
+#[tokio::test]
+async fn test_write_guard_rejects_catalog_selected_views() {
+    use common::{assert_sql_error, collect_id_value, exec};
+    use paimon::catalog::{Catalog, Identifier};
+    use std::collections::HashMap;
+
+    let (_tmp, catalog) = common::create_test_env();
+    let live = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE TABLE paimon.default.t (id INT, pt INT) PARTITIONED BY (pt)",
+        "INSERT INTO paimon.default.t VALUES (10, 1)",
+        "CALL sys.create_tag(table => 'default.t', tag => 'first')",
+        "CALL sys.create_branch(table => 'default.t', branch => 'dev', tag => 'first')",
+        "INSERT INTO paimon.default.t VALUES (20, 2)",
+    ] {
+        exec(&live, sql).await;
+    }
+    let table = catalog
+        .get_table(&Identifier::new("default", "t"))
+        .await
+        .unwrap();
+    let selector = HashMap::from([("scan.snapshot-id".into(), "1".into())]);
+    let pinned = table
+        .copy_with_time_travel_strict(selector.clone())
+        .await
+        .unwrap();
+    let branch = table.copy_with_branch("dev").await.unwrap();
+    let query = "SELECT id, pt AS value FROM paimon.default.t";
+
+    // No session option or table suffix identifies these read-only views.
+    for (view, error) in [
+        (table.copy_with_options(selector), "historical"),
+        (pinned, "historical"),
+        (branch.clone(), "branch"),
+    ] {
+        let ctx = resolved_catalog::context_with_table(catalog.clone(), view).await;
+        assert_eq!(collect_id_value(&ctx, query).await, [(10, 1)]);
+        for sql in [
+            "UPDATE paimon.default.t SET id = 11 WHERE pt = 1",
+            "DELETE FROM paimon.default.t WHERE pt = 1",
+            "INSERT OVERWRITE paimon.default.t PARTITION (pt = 1) VALUES (11)",
+            "ALTER TABLE paimon.default.t DROP PARTITION (pt = 1)",
+            "TRUNCATE TABLE paimon.default.t",
+        ] {
+            assert_sql_error(&ctx, sql, error).await;
+        }
+    }
+    assert_eq!(collect_id_value(&live, query).await, [(10, 1), (20, 2)]);
+    assert_eq!(
+        table.snapshot_manager().list_all_ids().await.unwrap(),
+        [1, 2]
+    );
+    assert_eq!(branch.snapshot_manager().list_all_ids().await.unwrap(), [1]);
 }
 
 #[tokio::test]
