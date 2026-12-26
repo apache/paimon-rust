@@ -86,7 +86,31 @@ fn external_basename_must_be_unique_across_live_ranges() {
 }
 
 #[test]
-fn only_global_sorted_runs_can_share_a_range() {
+fn custom_shard_commit_does_not_require_a_registered_factory() {
+    let domain = IndexDomain::GlobalRowIds;
+    let mut files = ["first.index", "second.index"].map(|name| {
+        let mut entry = entry(domain, name, 0, 1);
+        entry.index_file.index_type = "external-index".into();
+        entry
+    });
+    assert!(domain.validate_added_global_index_overlap(&files).is_err());
+    for entry in &mut files {
+        let meta = entry.index_file.global_index_meta.as_mut().unwrap();
+        meta.source_meta = Some(DataEvolutionIndexSourceMeta::new(1).unwrap().serialize());
+    }
+    domain.validate_added_global_index_overlap(&files).unwrap();
+    let live = TableCommit::merge_index_entries(vec![], &files, domain).unwrap();
+    for entry in &mut files {
+        entry.kind = FileKind::Delete;
+    }
+    assert!(TableCommit::merge_index_entries(live.clone(), &files[..1], domain).is_err());
+    assert!(TableCommit::merge_index_entries(live, &files, domain)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn disjoint_ranges_reject_sibling_files() {
     let domain = IndexDomain::DisjointRanges;
     let first = entry(domain, "first.index", 0, 1);
     let second = entry(domain, "second.index", 0, 1);

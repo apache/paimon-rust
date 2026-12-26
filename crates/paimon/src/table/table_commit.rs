@@ -198,7 +198,7 @@ fn validate_direct_messages(messages: &[CommitMessage]) -> Result<()> {
             message: "Committing a compact increment requires a separate COMPACT snapshot.".into(),
         });
     }
-    index_commit::validate_vector_shard_owners(messages)
+    index_commit::validate_shard_owners(messages)
 }
 
 /// Table commit logic for Paimon write operations.

@@ -21,10 +21,10 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
-use crate::spec::{GlobalIndexMeta, IndexFileMeta};
+use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
 use crate::table::global_index_types::{
-    global_index_identity_type, sorted_run_key, sorted_run_type,
+    builtin_global_index_type, global_index_identity_type, sorted_run_key, sorted_run_type,
 };
 use std::borrow::Cow;
 
@@ -80,14 +80,14 @@ pub(super) enum IndexDomain {
 
 // All files of a custom shard come from one writer. Check this before
 // flattening messages, so two tasks cannot publish the same range.
-pub(super) fn validate_vector_shard_owners(messages: &[CommitMessage]) -> Result<()> {
+pub(super) fn validate_shard_owners(messages: &[CommitMessage]) -> Result<()> {
     if messages.len() < 2 {
         return Ok(());
     }
     let mut owners = HashMap::new();
     for (owner, message) in messages.iter().enumerate() {
         for file in &message.new_index_files {
-            let Some(key) = custom_vector_key(file) else {
+            let Some(key) = custom_shard_key(file) else {
                 continue;
             };
             if owners
@@ -95,7 +95,7 @@ pub(super) fn validate_vector_shard_owners(messages: &[CommitMessage]) -> Result
                 .is_some_and(|other| other != owner)
             {
                 return Err(crate::Error::DataInvalid {
-                    message: "Multiple tasks produced the same vector index shard".into(),
+                    message: "Multiple tasks produced the same index shard".into(),
                     source: None,
                 });
             }
@@ -303,7 +303,7 @@ impl TableCommit {
             .collect::<Vec<_>>();
         let mut retired_centroids = Vec::new();
         let mut retired_runs = HashSet::new();
-        let mut retired_vectors = HashSet::new();
+        let mut retired_shards = HashSet::new();
         for deletion in deletions {
             let global_index = !matches!(
                 deletion.index_file.index_type.as_str(),
@@ -341,8 +341,8 @@ impl TableCommit {
                 {
                     retired_centroids.push(retired);
                 } else if domain == IndexDomain::GlobalRowIds {
-                    if let Some(key) = custom_vector_key(&deletion.index_file) {
-                        retired_vectors.insert(key);
+                    if let Some(key) = custom_shard_key(&deletion.index_file) {
+                        retired_shards.insert(key);
                     } else if let Some(key) = sorted_run_key(deletion) {
                         retired_runs.insert(key);
                     }
@@ -368,14 +368,13 @@ impl TableCommit {
         }
         // Every rotated file advertises the whole row range. Leaving one
         // behind would hide the missing rows from both scans and rebuilds.
-        if !retired_vectors.is_empty()
+        if !retired_shards.is_empty()
             && all.iter().any(|entry| {
-                custom_vector_key(&entry.index_file)
-                    .is_some_and(|key| retired_vectors.contains(&key))
+                custom_shard_key(&entry.index_file).is_some_and(|key| retired_shards.contains(&key))
             })
         {
             return Err(crate::Error::DataInvalid {
-                message: "Cannot partially delete a vector index shard".into(),
+                message: "Cannot partially delete an index shard".into(),
                 source: None,
             });
         }
@@ -582,8 +581,7 @@ impl IndexDomain {
                 {
                     sorted_runs.push(SortedRun::prepare(run)?);
                 } else if let Some(&(other, other_meta)) = run.get(1) {
-                    if self != Self::GlobalRowIds || custom_vector_key(&first.index_file).is_none()
-                    {
+                    if self != Self::GlobalRowIds || custom_shard_key(&first.index_file).is_none() {
                         return Err(global_index_overlap_error(first, meta, other, other_meta));
                     }
                     let mut names = HashSet::new();
@@ -604,9 +602,19 @@ impl IndexDomain {
     }
 }
 
-fn custom_vector_key(file: &IndexFileMeta) -> Option<(&str, i32, i64, i64)> {
+fn custom_shard_key(file: &IndexFileMeta) -> Option<(&str, i32, i64, i64)> {
     let meta = file.global_index_meta.as_ref()?;
-    crate::vector_index::factory(&file.index_type)?;
+    // A committer may not have the writer's plugin. Built-in layouts have
+    // their own overlap rules; custom shards share a single DE source range.
+    if !DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
+        || meta
+            .extra_field_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+        || builtin_global_index_type(&file.index_type).is_some()
+    {
+        return None;
+    }
     Some((
         &file.index_type,
         meta.index_field_id,
