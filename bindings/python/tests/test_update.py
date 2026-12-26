@@ -825,3 +825,29 @@ def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_pa
     reader = builder._new_merge_read()
     assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
         '_ROW_ID': [0, 1], 'id': [1, 2]}
+
+
+def test_stale_reader_checks_widened_data_evolution_columns(tmp_path):
+    import json
+
+    context = SQLContext()
+    options = {'warehouse': str(tmp_path)}
+    context.register_catalog('paimon', options)
+    context.sql('CREATE SCHEMA paimon.stale')
+    context.sql("""CREATE TABLE paimon.stale.t (id INT, score INT) WITH (
+        'bucket' = '-1', 'row-tracking.enabled' = 'true',
+        'data-evolution.enabled' = 'true')""")
+    context.sql('INSERT INTO paimon.stale.t (id, score) VALUES (1, 10)')
+    catalog = PaimonCatalog(options)
+    stale = catalog.get_table('stale.t')
+    reader = stale.new_read_builder().with_projection(['score']).new_read()
+    before = stale.new_read_builder().new_scan().plan().splits()
+    catalog.alter_table('stale.t', json.dumps([
+        dict(action='updateColumnType', fieldNames=['score'], newDataType='BIGINT', keepNullability=True)]))
+    context.sql('INSERT INTO paimon.stale.t (id, score) VALUES (2, 1099511627776)')
+    after = catalog.get_table('stale.t').new_read_builder().new_scan().plan().splits()
+    assert pa.Table.from_batches(reader.read(before))['score'].to_pylist() == [10]
+    with pytest.raises(ValueError, match='older schema for widened column score'):
+        reader.read(after)
+    ids = stale.new_read_builder().with_projection(['id']).new_read().read(after)
+    assert sorted(pa.Table.from_batches(ids)['id'].to_pylist()) == [1, 2]
