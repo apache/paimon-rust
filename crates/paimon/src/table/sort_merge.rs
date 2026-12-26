@@ -171,6 +171,9 @@ struct MergeMode {
     pick: bool,
     /// Only check that the rows are supported.
     validate_only: bool,
+    /// Merge a removing DELETE like a DELETE older than the row, see
+    /// [`PartialUpdateMergeFunction::merge_before_last_removal`].
+    no_removal: bool,
 }
 
 /// What [`PartialUpdateMergeFunction::merge_rows`] found in a write buffer
@@ -180,6 +183,8 @@ struct FlushCheck {
     /// The index of the first row that removed the row under
     /// `partial-update.remove-record-on-sequence-group`.
     first_reset: Option<usize>,
+    /// The index of the last such row.
+    last_reset: Option<usize>,
     /// Whether an aggregate result does not hold its exact value.
     inexact: bool,
     /// Whether the merged row would revive a removed row differently from
@@ -191,8 +196,8 @@ struct FlushCheck {
 enum FlushMerge {
     /// The group as one row.
     Merged(MergeResult),
-    /// The row at this index removed the row.
-    RemovedAt(usize),
+    /// The rows at these indexes removed the row first and last.
+    RemovedAt(usize, usize),
     /// A retraction after the add at this index holds a higher sequence.
     RevivesDifferently(usize),
     /// One row cannot hold the exact result.
@@ -926,7 +931,25 @@ impl PartialUpdateMergeFunction {
                 len: rows.len(),
                 merged: Some(result),
             }),
-            FlushMerge::RemovedAt(removed) => {
+            FlushMerge::RemovedAt(first, last) => {
+                // The rows before the last removal can merge into one row,
+                // then the removing DELETE and the rows after it.
+                if first < last {
+                    if let Some(merged) = self.merge_before_last_removal(
+                        &rows[..last],
+                        batch_buffer,
+                        source_output_col_indices,
+                        output_schema,
+                    )? {
+                        segments.push(FlushSegment {
+                            len: last,
+                            merged: Some(merged),
+                        });
+                        segments.push(FlushSegment::single());
+                        return split(&rows[last + 1..], segments);
+                    }
+                }
+                let removed = first;
                 split(&rows[..removed], segments)?;
                 segments.push(FlushSegment::single());
                 split(&rows[removed + 1..], segments)?;
@@ -963,9 +986,10 @@ impl PartialUpdateMergeFunction {
             .and_then(Self::unpicked);
         match check {
             FlushCheck {
-                first_reset: Some(removed),
+                first_reset: Some(first),
+                last_reset: Some(last),
                 ..
-            } => Ok(FlushMerge::RemovedAt(removed)),
+            } => Ok(FlushMerge::RemovedAt(first, last.max(first))),
             FlushCheck { inexact: true, .. } => Ok(FlushMerge::Inexact),
             FlushCheck {
                 revives_differently: Some(last_add),
@@ -973,6 +997,67 @@ impl PartialUpdateMergeFunction {
             } => Ok(FlushMerge::RevivesDifferently(last_add)),
             _ => result.map(FlushMerge::Merged),
         }
+    }
+
+    /// Merges the rows before the last removing DELETE of a write buffer
+    /// group as if none of their DELETEs removed the row.
+    ///
+    /// The last removing DELETE holds a sequence of its group no older than
+    /// any row before it. A later merge either finds the row's sequence no
+    /// newer, and that DELETE removes the row whatever the rows before it did,
+    /// or newer, and then every DELETE before it is older than the row too, so
+    /// it only retracts. The merged row says the same when one row can hold
+    /// the result: every aggregate is a sum, whose additions and retractions
+    /// combine in any order, and one sequence group removes the row. Returns
+    /// `None` otherwise.
+    fn merge_before_last_removal(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+    ) -> crate::Result<Option<MergeResult>> {
+        let removing_groups = self
+            .sequence_groups
+            .iter()
+            .filter(|group| {
+                group
+                    .sequence_indices
+                    .iter()
+                    .any(|field| self.sequence_group_partial_delete.contains(field))
+            })
+            .count();
+        let only_sums = match &self.aggregators {
+            Some(aggregators) => aggregators
+                .lock()
+                .map_err(|e| Error::UnexpectedError {
+                    message: format!("PartialUpdateMergeFunction aggregator mutex poisoned: {e}"),
+                    source: None,
+                })?
+                .iter()
+                .flatten()
+                .all(|aggregator| aggregator.name() == "sum"),
+            None => true,
+        };
+        if removing_groups != 1 || !only_sums || rows.len() < 2 {
+            return Ok(None);
+        }
+        let mut check = FlushCheck::default();
+        let result = self.merge_rows(
+            rows,
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+            MergeMode {
+                no_removal: true,
+                ..MergeMode::default()
+            },
+            Some(&mut check),
+        )?;
+        if check.first_reset.is_some() || check.inexact || check.revives_differently.is_some() {
+            return Ok(None);
+        }
+        Self::unpicked(result).map(Some)
     }
 
     /// Fails when the table does not support this retraction. Only the
@@ -1013,6 +1098,7 @@ impl PartialUpdateMergeFunction {
         let MergeMode {
             pick,
             validate_only,
+            no_removal,
         } = mode;
         if rows.is_empty() {
             return Err(Error::UnexpectedError {
@@ -1130,7 +1216,10 @@ impl PartialUpdateMergeFunction {
                         };
                         Ok(Some(ordering))
                     };
-                    if kind == RowKind::Delete && !self.sequence_group_partial_delete.is_empty() {
+                    if kind == RowKind::Delete
+                        && !no_removal
+                        && !self.sequence_group_partial_delete.is_empty()
+                    {
                         for (index, group) in self.sequence_groups.iter().enumerate() {
                             if group
                                 .sequence_indices
@@ -1152,6 +1241,7 @@ impl PartialUpdateMergeFunction {
                                 group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
                                 if let Some(flush) = flush.as_deref_mut() {
                                     flush.first_reset.get_or_insert(row_idx);
+                                    flush.last_reset = Some(row_idx);
                                 }
                                 continue 'rows;
                             }

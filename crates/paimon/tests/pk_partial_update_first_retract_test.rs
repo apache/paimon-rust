@@ -250,18 +250,6 @@ async fn required_sum_with_skipped_sequence_group() {
     assert_eq!(amounts(&table).await, vec![Some(22)]);
 }
 
-async fn try_write(
-    table: &Table,
-    rows: &[(RowKind, i64, Option<i32>)],
-    required: bool,
-) -> paimon::Result<()> {
-    let builder = table.new_write_builder();
-    let mut writer = builder.new_write()?;
-    writer.write_arrow_batch(&batch(rows, required)).await?;
-    let messages = writer.prepare_commit().await?;
-    builder.new_commit().commit(messages).await
-}
-
 /// Retractions that sum to the minimum of a checked sum merge with the
 /// inserts of the same commit. When a key only has such retractions, no
 /// one retraction can represent them, so the flush writes them as they are
@@ -812,23 +800,46 @@ async fn removing_delete_and_many_inserts_stay_compactable() {
     assert_eq!(amounts(&table).await, vec![Some(255)]);
 }
 
-/// A flush that would write more rows of one key than compaction can merge
-/// with other files fails before the commit.
+/// When the last removing DELETE of a key resets the row, the rows before it
+/// do not matter, and when it does not, the DELETEs before it are older than
+/// the row too and only retract. So the rows before it merge into one row, and
+/// a flush of many removals of one key writes three rows.
 #[tokio::test]
-async fn flush_with_too_many_removing_deletes_of_one_key_fails() {
-    let table = table_with(false, &REMOVE_ON_SEQ).await;
-    write(&table, &[(Insert, 10, Some(1))], false).await;
-    let rows: Vec<Row> = (0..9)
-        .flat_map(|i| [(Delete, 0, Some(2 + 2 * i)), (Insert, 1, Some(3 + 2 * i))])
+async fn many_removing_deletes_of_one_key_in_one_flush() {
+    let rows: Vec<Row> = (0..64)
+        .flat_map(|i| [(Delete, 2, Some(2 + 2 * i)), (Insert, 1, Some(3 + 2 * i))])
         .collect();
-    let error = try_write(&table, &rows, false).await.unwrap_err();
-    assert!(error.to_string().contains("rows of one"), "{error}");
-    assert_eq!(amounts(&table).await, vec![Some(10)]);
-    // Eight pairs fit.
-    write(&table, &rows[2..], false).await;
-    assert_eq!(amounts(&table).await, vec![Some(1)]);
-    compact(&table).await;
-    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    // The stored row is older than every DELETE, or newer than all of them.
+    for stored in [1, 1000] {
+        let mut reads = Vec::new();
+        for together in [true, false] {
+            let table = table_with(false, &REMOVE_ON_SEQ).await;
+            write(&table, &[(Insert, 10, Some(stored))], false).await;
+            if together {
+                write(&table, &rows, false).await;
+                let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+                let files: usize = plan
+                    .splits()
+                    .iter()
+                    .map(|split| split.data_files().len())
+                    .sum();
+                assert_eq!(files, 4);
+                let read = amounts(&table).await;
+                try_compact(&table).await.unwrap();
+                assert_eq!(amounts(&table).await, read);
+            } else {
+                for row in &rows {
+                    write(&table, &[*row], false).await;
+                }
+            }
+            reads.push(amounts(&table).await);
+        }
+        assert_eq!(reads[0], reads[1], "{stored}");
+        // The last DELETE resets the row to its payload, or every DELETE
+        // retracts its amount and every insert adds one.
+        let expected = if stored == 1 { 2 + 1 } else { 10 - 64 };
+        assert_eq!(reads[0], vec![Some(expected)], "{stored}");
+    }
 }
 
 /// An add older than a removed row does not revive it, so a flush whose
@@ -861,4 +872,71 @@ async fn older_add_and_newer_retraction_do_not_revive_a_removed_row() {
         reads.push(read);
     }
     assert_eq!(reads[0], reads[1]);
+}
+
+/// The further files of all flushes of one commit count together, so many
+/// flushes of one writer cannot publish more overlapping files than
+/// compaction can merge.
+#[tokio::test]
+async fn many_flushes_of_one_writer_stay_compactable() {
+    let mut options = REMOVE_ON_SEQ.to_vec();
+    // Flush after every batch.
+    options.push(("write.parquet-buffer-size", "1 B"));
+    let pairs = |first: i32, count: i32| -> Vec<Row> {
+        (0..count)
+            .flat_map(|pair| {
+                let s = first + 2 * pair;
+                [(Delete, 0, Some(s)), (Insert, 1, Some(s + 1))]
+            })
+            .collect()
+    };
+    let write_batches = |table: Table, batches: Vec<Vec<Row>>| async move {
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write()?;
+        for rows in &batches {
+            writer.write_arrow_batch(&batch(rows, false)).await?;
+        }
+        let messages = writer.prepare_commit().await?;
+        builder.new_commit().commit(messages).await
+    };
+    let file_count = |table: Table| async move {
+        let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+        plan.splits()
+            .iter()
+            .map(|split| split.data_files().len())
+            .sum::<usize>()
+    };
+
+    // 16 flushes of eight pairs each fail before the commit.
+    let table = table_with(false, &options).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    let batches = (0..16).map(|index| pairs(2 + 16 * index, 8)).collect();
+    let error = write_batches(table.clone(), batches).await.unwrap_err();
+    assert!(error.to_string().contains("further files"), "{error}");
+    assert_eq!(amounts(&table).await, vec![Some(10)]);
+    assert_eq!(file_count(table.clone()).await, 1);
+
+    // 15 flushes of one pair each fit: one file per flush and one further
+    // file each.
+    let table = table_with(false, &options).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    let batches = (0..15).map(|index| pairs(2 + 2 * index, 1)).collect();
+    write_batches(table.clone(), batches).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    assert_eq!(file_count(table.clone()).await, 31);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+
+    // A 16th fails, and the count starts again for the next commit.
+    let table = table_with(false, &options).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    let batches = (0..16).map(|index| pairs(2 + 2 * index, 1)).collect();
+    assert!(write_batches(table.clone(), batches).await.is_err());
+    let batches = (0..15).map(|index| pairs(2 + 2 * index, 1)).collect();
+    write_batches(table.clone(), batches).await.unwrap();
+    let batches = (0..15).map(|index| pairs(40 + 2 * index, 1)).collect();
+    write_batches(table.clone(), batches).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
 }

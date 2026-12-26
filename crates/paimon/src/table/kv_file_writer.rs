@@ -70,6 +70,9 @@ pub(crate) struct KeyValueFileWriter {
     buffer_reservation: Option<MemoryReservation>,
     /// Completed file metadata.
     written_files: Vec<DataFileMeta>,
+    /// Files in `written_files` that hold the further rows of partial-update
+    /// key groups, see `MAX_LATER_RUNS_PER_COMMIT`.
+    later_runs: usize,
     /// Completed changelog file metadata.
     written_changelog_files: Vec<DataFileMeta>,
     managed_blob_writer: ManagedBlobWriteState,
@@ -160,6 +163,7 @@ impl KeyValueFileWriter {
             resources: None,
             buffer_reservation: None,
             written_files: Vec::new(),
+            later_runs: 0,
             written_changelog_files: Vec::new(),
             managed_blob_writer,
         })
@@ -381,6 +385,7 @@ impl KeyValueFileWriter {
                 .write_indexed_files(&batch, seq.as_ref(), &identity, false)
                 .await?;
             self.written_files.extend(files);
+            self.later_runs += 1;
         }
 
         // Each flush owns independent format factories; rolled files share
@@ -798,6 +803,9 @@ impl KeyValueFileWriter {
             .collect();
         let key_rows = self.convert_key_rows(batch)?;
         let buffers = [BufferedBatch::Source(batch.clone())];
+        // Each further row of a key group takes a file, and the earlier
+        // flushes of this commit already took `later_runs`.
+        let max_rows_per_key = MAX_LATER_RUNS_PER_COMMIT.saturating_sub(self.later_runs) + 1;
         let mut layers = vec![FlushLayer::default()];
         let mut start = 0;
         while start < rows.len() {
@@ -818,16 +826,16 @@ impl KeyValueFileWriter {
                     &buffers,
                     &output_indices,
                     &output_schema,
-                    MAX_FLUSH_ROWS_PER_KEY,
+                    max_rows_per_key,
                 )?
             };
-            if segments.len() > MAX_FLUSH_ROWS_PER_KEY {
+            if segments.len() > max_rows_per_key {
                 return Err(crate::Error::Unsupported {
                     message: format!(
-                        "A flush would write more than {MAX_FLUSH_ROWS_PER_KEY} rows of one \
-                         primary key to keep its partial-update retractions and removing \
-                         DELETEs exact, which compaction could not merge with other files. \
-                         Write these changes of the key in more commits"
+                        "A commit would write more than {MAX_LATER_RUNS_PER_COMMIT} further \
+                         files to keep the partial-update retractions and removing DELETEs of \
+                         one primary key exact across its flushes, which compaction could not \
+                         merge with other files. Write these changes of the key in more commits"
                     ),
                 });
             }
@@ -1015,6 +1023,7 @@ impl KeyValueFileWriter {
     pub(crate) async fn abort(&mut self) {
         self.buffer.clear();
         self.buffer_bytes = 0;
+        self.later_runs = 0;
         if let Some(reservation) = &mut self.buffer_reservation {
             let _ = reservation.try_resize(0);
         }
@@ -1035,6 +1044,7 @@ impl KeyValueFileWriter {
     pub(crate) async fn prepare_commit(&mut self) -> Result<PreparedFiles> {
         self.flush().await?;
         self.managed_blob_writer.prepare_commit().await?;
+        self.later_runs = 0;
         Ok(PreparedFiles {
             data_files: std::mem::take(&mut self.written_files),
             changelog_files: std::mem::take(&mut self.written_changelog_files),
@@ -1063,10 +1073,12 @@ pub(crate) fn build_physical_schema(user_schema: &ArrowSchema) -> Arc<ArrowSchem
     Arc::new(ArrowSchema::new(physical_fields))
 }
 
-/// The most rows a flush writes for one primary key. Each goes to its own
-/// file, and compaction merges at most `MAX_MERGE_INPUT_STREAMS` overlapping
-/// files, so this leaves room for the files of other commits.
-const MAX_FLUSH_ROWS_PER_KEY: usize = 16;
+/// The most files a commit writes, over all its flushes, for the further rows
+/// of partial-update key groups that one row cannot hold. Each overlaps the
+/// other files of the commit, and compaction merges at most
+/// `MAX_MERGE_INPUT_STREAMS` overlapping files, so a commit adds at most
+/// this many on top of its one file per flush.
+const MAX_LATER_RUNS_PER_COMMIT: usize = 15;
 
 /// The rows a flush writes to one file, with their value kinds and the
 /// buffer rows whose sequence numbers they take.
