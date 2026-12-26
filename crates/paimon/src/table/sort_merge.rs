@@ -164,6 +164,62 @@ pub(crate) struct PickedRow {
     values: Vec<Option<ArrayRef>>,
 }
 
+/// How [`PartialUpdateMergeFunction::merge_rows`] merges.
+#[derive(Clone, Copy, Default)]
+struct MergeMode {
+    /// Return a live row as the input rows its columns come from.
+    pick: bool,
+    /// Only check that the rows are supported.
+    validate_only: bool,
+    /// Merge a removing DELETE like a DELETE older than the row, see
+    /// [`PartialUpdateMergeFunction::merge_before_last_removal`].
+    no_removal: bool,
+}
+
+/// What [`PartialUpdateMergeFunction::merge_rows`] found in a write buffer
+/// group.
+#[derive(Default)]
+struct FlushCheck {
+    /// The index of the first row that removed the row under
+    /// `partial-update.remove-record-on-sequence-group`.
+    first_reset: Option<usize>,
+    /// The index of the last such row.
+    last_reset: Option<usize>,
+    /// Whether an aggregate result does not hold its exact value.
+    inexact: bool,
+    /// Whether the merged row would revive a removed row differently from
+    /// its adds, with the index of the last add.
+    revives_differently: Option<usize>,
+}
+
+/// What [`PartialUpdateMergeFunction::merge_flush_group`] returns.
+enum FlushMerge {
+    /// The group as one row.
+    Merged(MergeResult),
+    /// The rows at these indexes removed the row first and last.
+    RemovedAt(usize, usize),
+    /// A retraction after the add at this index holds a higher sequence.
+    RevivesDifferently(usize),
+    /// One row cannot hold the exact result.
+    Inexact,
+}
+
+/// Consecutive rows of a write buffer group written as one row.
+pub(crate) struct FlushSegment {
+    pub(crate) len: usize,
+    /// The merged row, or `None` to write the single row as it is.
+    pub(crate) merged: Option<MergeResult>,
+}
+
+impl FlushSegment {
+    fn single() -> Self {
+        Self {
+            len: 1,
+            merged: None,
+        }
+    }
+}
+
 /// What [`MergeFunction::merge_picked`] returns.
 pub(crate) enum PickedMerge {
     Picked(PickedRow),
@@ -511,6 +567,52 @@ impl PartialUpdateMergeFunction {
         Ok(())
     }
 
+    /// Seeds a merge that starts with a retraction under sequence groups:
+    /// required fields take the row's values, aggregates start empty when
+    /// they can (from NULL when nullable), and other nullable fields stay
+    /// NULL. Like Java, an aggregator without an empty accumulator, such as
+    /// `first_value`, keeps the row's value.
+    #[allow(clippy::too_many_arguments)]
+    fn init_from_retraction(
+        &self,
+        selected_by_col: &mut [Option<(usize, usize)>],
+        mut aggregators: Option<&mut [Option<Box<dyn FieldAggregator>>]>,
+        group_sequence_rows: &mut [Option<(usize, usize)>],
+        row: &MergeRow,
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+    ) -> crate::Result<()> {
+        let source = Some((row.batch_idx, row.row_idx));
+        for (index, field) in output_schema.fields().iter().enumerate() {
+            let aggregator = aggregators
+                .as_mut()
+                .and_then(|aggregators| aggregators.get_mut(index))
+                .and_then(Option::as_mut);
+            let nullable = field.is_nullable();
+            selected_by_col[index] = if nullable { None } else { source };
+            if let Some(aggregator) = aggregator {
+                aggregator.reset();
+                if !aggregator.start_empty(nullable) {
+                    selected_by_col[index] = source;
+                    aggregator.replace_with_delete(
+                        batch_buffer[row.batch_idx]
+                            .column_for_output(index, source_output_col_indices),
+                        row.row_idx,
+                    )?;
+                }
+            }
+        }
+        for (group, current) in self.sequence_groups.iter().zip(group_sequence_rows) {
+            let required = group
+                .sequence_indices
+                .iter()
+                .all(|&index| !output_schema.field(index).is_nullable());
+            *current = if required { source } else { None };
+        }
+        Ok(())
+    }
+
     /// Java `updateNonNullFields`: ungrouped fields take the row's non-null
     /// values, or feed their aggregator.
     fn update_non_null_fields(
@@ -714,7 +816,11 @@ impl MergeFunction for PartialUpdateMergeFunction {
             batch_buffer,
             source_output_col_indices,
             output_schema,
-            true,
+            MergeMode {
+                pick: true,
+                ..MergeMode::default()
+            },
+            None,
         )
         .map(Some)
     }
@@ -733,27 +839,267 @@ impl PartialUpdateMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
     ) -> crate::Result<MergeResult> {
-        match self.merge_rows(
+        Self::unpicked(self.merge_rows(
             rows,
             batch_buffer,
             source_output_col_indices,
             output_schema,
-            false,
-        )? {
+            MergeMode::default(),
+            None,
+        )?)
+    }
+
+    fn unpicked(merge: PickedMerge) -> crate::Result<MergeResult> {
+        match merge {
             PickedMerge::Result(result) => Ok(result),
             PickedMerge::Picked(_) => unreachable!("picked rows are only returned when requested"),
         }
     }
 
-    /// With `pick`, a live row is returned as the input rows its columns come from.
+    /// Splits a key group of the write buffer into the rows written as one
+    /// row each, in order. One row cannot say how the whole group combines
+    /// with earlier files in three cases:
+    ///
+    /// - A DELETE removed the row under
+    ///   `partial-update.remove-record-on-sequence-group`. Whether it resets
+    ///   the row in a later merge depends on the sequence of earlier files, so
+    ///   it is written as it is, and the rows before and after it are merged
+    ///   separately.
+    /// - Under that option, a retraction holds a higher sequence than every
+    ///   add. Whether an add revives a removed row then depends on the
+    ///   earlier sequence, so the retractions after the last add are merged
+    ///   separately.
+    /// - A merged aggregate does not fit its type, such as a sum of
+    ///   retractions beyond a DECIMAL precision. Its rows are written as they
+    ///   are.
+    ///
+    /// A later read merges these rows as it merges separate commits. Stops
+    /// once there are more than `max` segments.
+    pub(super) fn flush_segments(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+        max: usize,
+    ) -> crate::Result<Vec<FlushSegment>> {
+        let mut segments = Vec::new();
+        self.split_flush_rows(
+            rows,
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+            max,
+            &mut segments,
+        )?;
+        Ok(segments)
+    }
+
+    fn split_flush_rows(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+        max: usize,
+        segments: &mut Vec<FlushSegment>,
+    ) -> crate::Result<()> {
+        let split = |rows: &[MergeRow], segments: &mut Vec<FlushSegment>| {
+            self.split_flush_rows(
+                rows,
+                batch_buffer,
+                source_output_col_indices,
+                output_schema,
+                max,
+                segments,
+            )
+        };
+        if rows.is_empty() || segments.len() > max {
+            return Ok(());
+        }
+        if rows.len() == 1 {
+            segments.push(FlushSegment::single());
+            return Ok(());
+        }
+        match self.merge_flush_group(
+            rows,
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+        )? {
+            FlushMerge::Merged(result) => segments.push(FlushSegment {
+                len: rows.len(),
+                merged: Some(result),
+            }),
+            FlushMerge::RemovedAt(first, last) => {
+                // The rows before the last removal can merge into one row,
+                // then the removing DELETE and the rows after it.
+                if first < last {
+                    if let Some(merged) = self.merge_before_last_removal(
+                        &rows[..last],
+                        batch_buffer,
+                        source_output_col_indices,
+                        output_schema,
+                    )? {
+                        segments.push(FlushSegment {
+                            len: last,
+                            merged: Some(merged),
+                        });
+                        segments.push(FlushSegment::single());
+                        return split(&rows[last + 1..], segments);
+                    }
+                }
+                let removed = first;
+                split(&rows[..removed], segments)?;
+                segments.push(FlushSegment::single());
+                split(&rows[removed + 1..], segments)?;
+            }
+            // The retractions after the last add merge without it.
+            FlushMerge::RevivesDifferently(last_add) if last_add + 1 < rows.len() => {
+                split(&rows[..=last_add], segments)?;
+                split(&rows[last_add + 1..], segments)?;
+            }
+            FlushMerge::RevivesDifferently(_) | FlushMerge::Inexact => {
+                segments.extend(rows.iter().map(|_| FlushSegment::single()))
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_flush_group(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+    ) -> crate::Result<FlushMerge> {
+        let mut check = FlushCheck::default();
+        let result = self
+            .merge_rows(
+                rows,
+                batch_buffer,
+                source_output_col_indices,
+                output_schema,
+                MergeMode::default(),
+                Some(&mut check),
+            )
+            .and_then(Self::unpicked);
+        match check {
+            FlushCheck {
+                first_reset: Some(first),
+                last_reset: Some(last),
+                ..
+            } => Ok(FlushMerge::RemovedAt(first, last.max(first))),
+            FlushCheck { inexact: true, .. } => Ok(FlushMerge::Inexact),
+            FlushCheck {
+                revives_differently: Some(last_add),
+                ..
+            } => Ok(FlushMerge::RevivesDifferently(last_add)),
+            _ => result.map(FlushMerge::Merged),
+        }
+    }
+
+    /// Merges the rows before the last removing DELETE of a write buffer
+    /// group as if none of their DELETEs removed the row.
+    ///
+    /// The last removing DELETE holds a sequence of its group no older than
+    /// any row before it. A later merge either finds the row's sequence no
+    /// newer, and that DELETE removes the row whatever the rows before it did,
+    /// or newer, and then every DELETE before it is older than the row too, so
+    /// it only retracts. The merged row says the same when one row can hold
+    /// the result: every aggregate is a sum, whose additions and retractions
+    /// combine in any order, and one sequence group removes the row. Returns
+    /// `None` otherwise.
+    fn merge_before_last_removal(
+        &self,
+        rows: &[MergeRow],
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+    ) -> crate::Result<Option<MergeResult>> {
+        let removing_groups = self
+            .sequence_groups
+            .iter()
+            .filter(|group| {
+                group
+                    .sequence_indices
+                    .iter()
+                    .any(|field| self.sequence_group_partial_delete.contains(field))
+            })
+            .count();
+        let only_sums = match &self.aggregators {
+            Some(aggregators) => aggregators
+                .lock()
+                .map_err(|e| Error::UnexpectedError {
+                    message: format!("PartialUpdateMergeFunction aggregator mutex poisoned: {e}"),
+                    source: None,
+                })?
+                .iter()
+                .flatten()
+                .all(|aggregator| aggregator.name() == "sum"),
+            None => true,
+        };
+        if removing_groups != 1 || !only_sums || rows.len() < 2 {
+            return Ok(None);
+        }
+        let mut check = FlushCheck::default();
+        let result = self.merge_rows(
+            rows,
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+            MergeMode {
+                no_removal: true,
+                ..MergeMode::default()
+            },
+            Some(&mut check),
+        )?;
+        if check.first_reset.is_some() || check.inexact || check.revives_differently.is_some() {
+            return Ok(None);
+        }
+        Self::unpicked(result).map(Some)
+    }
+
+    /// Fails when the table does not support this retraction. Only the
+    /// support is checked, so the row starts from the retracted value and
+    /// its retraction cannot overflow a sum.
+    pub(super) fn validate_retract(
+        &self,
+        row: &MergeRow,
+        batch_buffer: &[BufferedBatch],
+        source_output_col_indices: &[usize],
+        output_schema: &SchemaRef,
+    ) -> crate::Result<()> {
+        self.merge_rows(
+            std::slice::from_ref(row),
+            batch_buffer,
+            source_output_col_indices,
+            output_schema,
+            MergeMode {
+                validate_only: true,
+                ..MergeMode::default()
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+
+    /// With `flush`, a write buffer group is also checked for what one row
+    /// cannot hold, see [`FlushCheck`].
     fn merge_rows(
         &self,
         rows: &[MergeRow],
         batch_buffer: &[BufferedBatch],
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
-        pick: bool,
+        mode: MergeMode,
+        mut flush: Option<&mut FlushCheck>,
     ) -> crate::Result<PickedMerge> {
+        let MergeMode {
+            pick,
+            validate_only,
+            no_removal,
+        } = mode;
         if rows.is_empty() {
             return Err(Error::UnexpectedError {
                 message: "merge called with empty rows".to_string(),
@@ -781,6 +1127,11 @@ impl PartialUpdateMergeFunction {
         if let Some(aggregators) = aggregators.as_mut() {
             for aggregator in aggregators.iter_mut().flatten() {
                 aggregator.reset();
+                // A write buffer group is split where one row cannot hold
+                // the exact result, so its partial sums may leave the type.
+                if flush.is_some() {
+                    aggregator.keep_exact();
+                }
             }
         }
         let mut saw_add = false;
@@ -790,6 +1141,13 @@ impl PartialUpdateMergeFunction {
         let mut meet_delete = false;
         let mut initialized = false;
         let mut latest_row = None;
+        // Whether every retracted aggregate can replay its retractions from
+        // one result row, see the result kind below.
+        let mut replayable_retractions = true;
+        // Per sequence group, whether an add holds the group's highest
+        // sequence, see the flush check below.
+        let mut add_at_max = vec![false; self.sequence_groups.len()];
+        let mut last_add = None;
 
         'rows: for row_idx in ordered_row_indices {
             let row = &rows[row_idx];
@@ -799,18 +1157,34 @@ impl PartialUpdateMergeFunction {
                     continue;
                 }
                 if !initialized {
-                    // Java initializes the row from the first retract before
-                    // checking ignore-delete or applying sequence-group
-                    // retractions. Keep that payload for later sparse updates.
-                    Self::replace_with_source(
-                        &mut selected_by_col,
-                        aggregators.as_mut().map(|guard| guard.as_mut_slice()),
-                        row.batch_idx,
-                        row.row_idx,
-                        batch_buffer,
-                        source_output_col_indices,
-                    )?;
-                    group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
+                    if self.sequence_group_enabled && !self.ignore_delete && !validate_only {
+                        // The retraction is applied to the groups below, so
+                        // seed only the required fields, with aggregates
+                        // empty: seeding the retracted value would let the
+                        // retraction cancel it and keep the old value.
+                        self.init_from_retraction(
+                            &mut selected_by_col,
+                            aggregators.as_mut().map(|guard| guard.as_mut_slice()),
+                            &mut group_sequence_rows,
+                            row,
+                            batch_buffer,
+                            source_output_col_indices,
+                            output_schema,
+                        )?;
+                    } else {
+                        // Java initializes the row from the first retract before
+                        // checking ignore-delete. Keep that payload for later
+                        // sparse updates.
+                        Self::replace_with_source(
+                            &mut selected_by_col,
+                            aggregators.as_mut().map(|guard| guard.as_mut_slice()),
+                            row.batch_idx,
+                            row.row_idx,
+                            batch_buffer,
+                            source_output_col_indices,
+                        )?;
+                        group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
+                    }
                     initialized = true;
                 }
                 if self.ignore_delete {
@@ -842,7 +1216,10 @@ impl PartialUpdateMergeFunction {
                         };
                         Ok(Some(ordering))
                     };
-                    if kind == RowKind::Delete && !self.sequence_group_partial_delete.is_empty() {
+                    if kind == RowKind::Delete
+                        && !no_removal
+                        && !self.sequence_group_partial_delete.is_empty()
+                    {
                         for (index, group) in self.sequence_groups.iter().enumerate() {
                             if group
                                 .sequence_indices
@@ -862,6 +1239,10 @@ impl PartialUpdateMergeFunction {
                                     source_output_col_indices,
                                 )?;
                                 group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
+                                if let Some(flush) = flush.as_deref_mut() {
+                                    flush.first_reset.get_or_insert(row_idx);
+                                    flush.last_reset = Some(row_idx);
+                                }
                                 continue 'rows;
                             }
                         }
@@ -873,6 +1254,9 @@ impl PartialUpdateMergeFunction {
                             continue;
                         };
                         let advance = ordering.is_ge();
+                        if ordering.is_gt() {
+                            add_at_max[group_idx] = false;
+                        }
                         if advance {
                             group_sequence_rows[group_idx] = Some((row.batch_idx, row.row_idx));
                             for &index in &group.sequence_indices {
@@ -888,6 +1272,7 @@ impl PartialUpdateMergeFunction {
                                 let source = batch_buffer[row.batch_idx]
                                     .column_for_output(index, source_output_col_indices);
                                 aggregator.retract(source, row.row_idx)?;
+                                replayable_retractions &= aggregator.replays_retraction();
                             } else if advance {
                                 selected_by_col[index] = None;
                             }
@@ -932,6 +1317,7 @@ impl PartialUpdateMergeFunction {
                 });
             }
             saw_add = true;
+            last_add = Some(row_idx);
             initialized = true;
             if !self.sequence_group_enabled {
                 current_delete_row = false;
@@ -992,6 +1378,7 @@ impl PartialUpdateMergeFunction {
                 if !should_advance {
                     continue;
                 }
+                add_at_max[group_idx] = true;
 
                 if group
                     .sequence_indices
@@ -1022,6 +1409,14 @@ impl PartialUpdateMergeFunction {
             }
         } else if saw_add {
             RowKind::Insert
+        } else if self.sequence_group_enabled && !self.ignore_delete && replayable_retractions {
+            // The groups only retracted, and none removed the row. A DELETE
+            // would remove the row when a later merge replays this result
+            // with partial-update.remove-record-on-sequence-group, so keep
+            // the retraction an UPDATE_BEFORE. Other aggregates, such as
+            // product or last_non_null_value, stay a DELETE, which compaction
+            // leaves in its source files.
+            RowKind::UpdateBefore
         } else {
             RowKind::Delete
         };
@@ -1063,6 +1458,46 @@ impl PartialUpdateMergeFunction {
             }));
         }
 
+        // Validation only checks support, so it never negates the seed.
+        let only_retractions = !validate_only
+            && self.sequence_group_enabled
+            && !saw_add
+            && !current_delete_row
+            && !self.ignore_delete
+            && replayable_retractions;
+        if let Some(flush) = flush {
+            // An add revives a removed row in a later merge only when its
+            // sequence is not older than the row's, but one merged INSERT
+            // revives it at the group's highest sequence. They agree when an
+            // add holds that sequence.
+            let revives_differently = saw_add
+                && self
+                    .sequence_groups
+                    .iter()
+                    .enumerate()
+                    .any(|(index, group)| {
+                        group
+                            .sequence_indices
+                            .iter()
+                            .any(|field| self.sequence_group_partial_delete.contains(field))
+                            && group_sequence_rows[index].is_some()
+                            && !add_at_max[index]
+                    });
+            let inexact = aggregators.as_ref().is_some_and(|aggregators| {
+                aggregators
+                    .iter()
+                    .flatten()
+                    .any(|aggregator| !aggregator.result_is_exact(only_retractions))
+            });
+            if inexact {
+                flush.inexact = true;
+                return Ok(PickedMerge::Result(MergeResult::Omit));
+            }
+            if revives_differently {
+                flush.revives_differently = last_add;
+                return Ok(PickedMerge::Result(MergeResult::Omit));
+            }
+        }
         let output_columns: Vec<ArrayRef> = output_schema
             .fields()
             .iter()
@@ -1076,6 +1511,8 @@ impl PartialUpdateMergeFunction {
                     .and_then(|aggregators| aggregators.get(output_col_idx))
                     .and_then(Option::as_ref)
                 {
+                    // A later merge retracts this result again.
+                    Some(aggregator) if only_retractions => aggregator.retraction_result()?,
                     Some(aggregator) => aggregator.result()?,
                     None => match selected_by_col[output_col_idx] {
                         Some((batch_idx, row_idx)) => batch_buffer[batch_idx]

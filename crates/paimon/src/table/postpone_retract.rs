@@ -127,7 +127,7 @@ impl PostponeRetractValidator {
                     merge.merge(&[row], &buffer, &self.value_indices, &schema)?;
                 }
                 RetractMerge::PartialUpdate(merge) => {
-                    merge.merge_unreduced(&[row], &buffer, &self.value_indices, &schema)?;
+                    merge.validate_retract(&row, &buffer, &self.value_indices, &schema)?;
                 }
                 RetractMerge::Aggregate(merge) => {
                     merge.merge_ordered(&[&row], &buffer, &self.value_indices, &schema)?;

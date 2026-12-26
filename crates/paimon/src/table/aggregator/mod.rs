@@ -116,6 +116,38 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
 
     /// Materialize the current accumulator as a 1-row Arrow array.
     fn result(&self) -> crate::Result<ArrayRef>;
+
+    /// Start a merge that begins with a retraction from the accumulator
+    /// before any input, or from NULL when `nullable`. Called after `reset`.
+    /// Returns false when the aggregator has no such accumulator.
+    fn start_empty(&mut self, _nullable: bool) -> bool {
+        false
+    }
+
+    /// The cell of a retract result built only from retractions. A later merge
+    /// retracts this value again, so it must undo the accumulated retractions.
+    fn retraction_result(&self) -> crate::Result<ArrayRef> {
+        self.result()
+    }
+
+    /// Whether retracting `retraction_result` later has the same effect as
+    /// the retractions it was built from. Only then may a merge of
+    /// retractions be kept as one row.
+    fn replays_retraction(&self) -> bool {
+        false
+    }
+
+    /// Keep the exact value of this merge even when a partial result leaves
+    /// the field type, so that `result_is_exact` can tell. Called after
+    /// `reset`.
+    fn keep_exact(&mut self) {}
+
+    /// Whether `result`, or `retraction_result` when `retraction`, holds the
+    /// exact accumulated value, which a sum that does not fit its type does
+    /// not.
+    fn result_is_exact(&self, _retraction: bool) -> bool {
+        true
+    }
 }
 
 /// Construct an aggregator by `name` for a column of type `data_type`.
@@ -255,6 +287,18 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn result(&self) -> crate::Result<ArrayRef> {
         self.0.result()
+    }
+    fn start_empty(&mut self, nullable: bool) -> bool {
+        self.0.start_empty(nullable)
+    }
+    fn replays_retraction(&self) -> bool {
+        self.0.replays_retraction()
+    }
+    fn keep_exact(&mut self) {
+        self.0.keep_exact()
+    }
+    fn result_is_exact(&self, retraction: bool) -> bool {
+        self.0.result_is_exact(retraction)
     }
 }
 

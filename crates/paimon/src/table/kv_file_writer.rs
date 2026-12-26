@@ -40,8 +40,8 @@ use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::managed_blob_writer::ManagedBlobWriteState;
 use crate::table::prepared_files::PreparedFiles;
 use crate::table::sort_merge::{
-    AggregateMergeFunction, BufferedBatch, FirstRowMergeFunction, MergeFunction, MergeResult,
-    MergeRow, PartialUpdateMergeFunction,
+    AggregateMergeFunction, BufferedBatch, FirstRowMergeFunction, FlushSegment, MergeFunction,
+    MergeResult, MergeRow, PartialUpdateMergeFunction,
 };
 use crate::Result;
 use arrow_array::{Array, BooleanArray, Int64Array, Int8Array, RecordBatch, UInt32Array};
@@ -70,6 +70,9 @@ pub(crate) struct KeyValueFileWriter {
     buffer_reservation: Option<MemoryReservation>,
     /// Completed file metadata.
     written_files: Vec<DataFileMeta>,
+    /// Files in `written_files` that hold the further rows of partial-update
+    /// key groups, see `MAX_LATER_RUNS_PER_COMMIT`.
+    later_runs: usize,
     /// Completed changelog file metadata.
     written_changelog_files: Vec<DataFileMeta>,
     managed_blob_writer: ManagedBlobWriteState,
@@ -160,6 +163,7 @@ impl KeyValueFileWriter {
             resources: None,
             buffer_reservation: None,
             written_files: Vec::new(),
+            later_runs: 0,
             written_changelog_files: Vec::new(),
             managed_blob_writer,
         })
@@ -330,13 +334,20 @@ impl KeyValueFileWriter {
         //   PartialUpdate → per column, keep the latest non-null value
         //   SparseUpdate  → per column, keep the latest supplied value
         //   Aggregation   → apply per-field aggregators in sequence order
+        // Further rows of a key group, one file per position in the group.
+        let mut later_layers = Vec::new();
         let (data_batch, data_seq, data_indices): (_, Arc<dyn Array>, _) = match self
             .config
             .merge_engine
         {
             MergeEngine::PartialUpdate => {
-                let (merged, merged_seq) =
-                    self.merge_partial_update_rows(&combined, seq_array.as_ref(), &sorted_indices)?;
+                let mut layers = self.merge_partial_update_rows_in_layers(
+                    &combined,
+                    seq_array.as_ref(),
+                    &sorted_indices,
+                )?;
+                later_layers = layers.split_off(1);
+                let (merged, merged_seq) = layers.pop().unwrap();
                 let identity =
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
                 (merged, merged_seq, identity)
@@ -364,6 +375,18 @@ impl KeyValueFileWriter {
                 )
             }
         };
+
+        // A file holds one row per key, so each further row of a key group
+        // gets its own file. Reads order them by sequence number.
+        for (batch, seq) in later_layers {
+            let identity =
+                UInt32Array::from_iter_values(0..u32::try_from(batch.num_rows()).unwrap());
+            let files = self
+                .write_indexed_files(&batch, seq.as_ref(), &identity, false)
+                .await?;
+            self.written_files.extend(files);
+            self.later_runs += 1;
+        }
 
         // Each flush owns independent format factories; rolled files share
         // format history only within that flush.
@@ -704,15 +727,31 @@ impl KeyValueFileWriter {
         Ok((merged, merged_seq))
     }
 
-    /// Merge each key group with the same function used by scans and compaction.
-    /// The buffer is already sorted by PK, user sequence, and auto sequence, so
-    /// equal-sequence MergeRows retain that established order.
+    #[cfg(test)]
     fn merge_partial_update_rows(
         &self,
         batch: &RecordBatch,
         seq_array: &dyn Array,
         sorted_indices: &UInt32Array,
     ) -> Result<(RecordBatch, Arc<dyn Array>)> {
+        let mut layers =
+            self.merge_partial_update_rows_in_layers(batch, seq_array, sorted_indices)?;
+        assert_eq!(layers.len(), 1, "unexpected later layers");
+        Ok(layers.pop().unwrap())
+    }
+
+    /// Merge each key group with the same function used by scans and compaction.
+    /// The buffer is already sorted by PK, user sequence, and auto sequence, so
+    /// equal-sequence MergeRows retain that established order. A key group
+    /// that one row cannot hold is written as several rows, see
+    /// `PartialUpdateMergeFunction::flush_segments`; layer `i` holds the
+    /// `i`-th row of each key group, with its sequence numbers.
+    fn merge_partial_update_rows_in_layers(
+        &self,
+        batch: &RecordBatch,
+        seq_array: &dyn Array,
+        sorted_indices: &UInt32Array,
+    ) -> Result<Vec<(RecordBatch, Arc<dyn Array>)>> {
         let schema = batch.schema();
         let value_kind_idx = schema
             .fields()
@@ -764,9 +803,10 @@ impl KeyValueFileWriter {
             .collect();
         let key_rows = self.convert_key_rows(batch)?;
         let buffers = [BufferedBatch::Source(batch.clone())];
-        let mut merged = MergedRows::default();
-        let mut merged_kinds = Vec::new();
-        let mut last_indices = Vec::new();
+        // Each further row of a key group takes a file, and the earlier
+        // flushes of this commit already took `later_runs`.
+        let max_rows_per_key = MAX_LATER_RUNS_PER_COMMIT.saturating_sub(self.later_runs) + 1;
+        let mut layers = vec![FlushLayer::default()];
         let mut start = 0;
         while start < rows.len() {
             let mut end = start + 1;
@@ -775,30 +815,61 @@ impl KeyValueFileWriter {
             {
                 end += 1;
             }
-            if end - start == 1 {
-                merged.keep(rows[start].row_idx);
-                merged_kinds.push(rows[start].value_kind);
-                last_indices.push(sorted_indices.value(start));
-                start = end;
-                continue;
+            let segments = if end - start == 1 {
+                vec![FlushSegment {
+                    len: 1,
+                    merged: None,
+                }]
+            } else {
+                merge.flush_segments(
+                    &rows[start..end],
+                    &buffers,
+                    &output_indices,
+                    &output_schema,
+                    max_rows_per_key,
+                )?
+            };
+            if segments.len() > max_rows_per_key {
+                return Err(crate::Error::Unsupported {
+                    message: format!(
+                        "A commit would write more than {MAX_LATER_RUNS_PER_COMMIT} further \
+                         files to keep the partial-update retractions and removing DELETEs of \
+                         one primary key exact across its flushes, which compaction could not \
+                         merge with other files. Write these changes of the key in more commits"
+                    ),
+                });
             }
-            match merge.merge(&rows[start..end], &buffers, &output_indices, &output_schema)? {
-                MergeResult::MaterializedRow(row) => {
-                    merged.push(row);
-                    merged_kinds.push(RowKind::Insert as i8);
-                    last_indices.push(sorted_indices.value(end - 1));
+            let mut offset = start;
+            for (index, segment) in segments.into_iter().enumerate() {
+                if layers.len() == index {
+                    layers.push(FlushLayer::default());
                 }
-                MergeResult::MaterializedRetractRow(row, kind) => {
-                    merged.push(row);
-                    merged_kinds.push(kind as i8);
-                    last_indices.push(sorted_indices.value(end - 1));
-                }
-                MergeResult::Omit => {}
-                MergeResult::SourceRow { .. } => {
-                    return Err(crate::Error::UnexpectedError {
-                        message: "Partial-update merge returned an unmaterialized row".into(),
-                        source: None,
-                    });
+                let layer = &mut layers[index];
+                offset += segment.len;
+                let last = sorted_indices.value(offset - 1);
+                match segment.merged {
+                    None => {
+                        layer.rows.keep(rows[offset - 1].row_idx);
+                        layer.kinds.push(rows[offset - 1].value_kind);
+                        layer.last_indices.push(last);
+                    }
+                    Some(MergeResult::MaterializedRow(row)) => {
+                        layer.rows.push(row);
+                        layer.kinds.push(RowKind::Insert as i8);
+                        layer.last_indices.push(last);
+                    }
+                    Some(MergeResult::MaterializedRetractRow(row, kind)) => {
+                        layer.rows.push(row);
+                        layer.kinds.push(kind as i8);
+                        layer.last_indices.push(last);
+                    }
+                    Some(MergeResult::Omit) => {}
+                    Some(MergeResult::SourceRow { .. }) => {
+                        return Err(crate::Error::UnexpectedError {
+                            message: "Partial-update merge returned an unmaterialized row".into(),
+                            source: None,
+                        });
+                    }
                 }
             }
             start = end;
@@ -807,20 +878,29 @@ impl KeyValueFileWriter {
             message: format!("Failed to build merged partial-update batch: {e}"),
             source: Some(Box::new(e)),
         };
-        let merged = merged
-            .finish(batch, &output_indices, &output_schema)
-            .map_err(arrow_error)?;
-        let merged = if let Some(idx) = value_kind_idx {
-            let mut columns = merged.columns().to_vec();
-            columns.insert(idx, Arc::new(Int8Array::from(merged_kinds)));
-            RecordBatch::try_new(schema, columns).map_err(arrow_error)?
-        } else {
-            merged
-        };
-        let merged_seq =
-            arrow_select::take::take(seq_array, &UInt32Array::from(last_indices), None)
+        layers
+            .into_iter()
+            .map(|layer| {
+                let merged = layer
+                    .rows
+                    .finish(batch, &output_indices, &output_schema)
+                    .map_err(arrow_error)?;
+                let merged = if let Some(idx) = value_kind_idx {
+                    let mut columns = merged.columns().to_vec();
+                    columns.insert(idx, Arc::new(Int8Array::from(layer.kinds)));
+                    RecordBatch::try_new(schema.clone(), columns).map_err(arrow_error)?
+                } else {
+                    merged
+                };
+                let merged_seq = arrow_select::take::take(
+                    seq_array,
+                    &UInt32Array::from(layer.last_indices),
+                    None,
+                )
                 .map_err(arrow_error)?;
-        Ok((merged, merged_seq))
+                Ok((merged, merged_seq))
+            })
+            .collect()
     }
 
     /// Convert the primary-key columns into arrow-row `Rows` so same-key rows
@@ -943,6 +1023,7 @@ impl KeyValueFileWriter {
     pub(crate) async fn abort(&mut self) {
         self.buffer.clear();
         self.buffer_bytes = 0;
+        self.later_runs = 0;
         if let Some(reservation) = &mut self.buffer_reservation {
             let _ = reservation.try_resize(0);
         }
@@ -963,6 +1044,7 @@ impl KeyValueFileWriter {
     pub(crate) async fn prepare_commit(&mut self) -> Result<PreparedFiles> {
         self.flush().await?;
         self.managed_blob_writer.prepare_commit().await?;
+        self.later_runs = 0;
         Ok(PreparedFiles {
             data_files: std::mem::take(&mut self.written_files),
             changelog_files: std::mem::take(&mut self.written_changelog_files),
@@ -989,6 +1071,22 @@ pub(crate) fn build_physical_schema(user_schema: &ArrowSchema) -> Arc<ArrowSchem
         }
     }
     Arc::new(ArrowSchema::new(physical_fields))
+}
+
+/// The most files a commit writes, over all its flushes, for the further rows
+/// of partial-update key groups that one row cannot hold. Each overlaps the
+/// other files of the commit, and compaction merges at most
+/// `MAX_MERGE_INPUT_STREAMS` overlapping files, so a commit adds at most
+/// this many on top of its one file per flush.
+const MAX_LATER_RUNS_PER_COMMIT: usize = 15;
+
+/// The rows a flush writes to one file, with their value kinds and the
+/// buffer rows whose sequence numbers they take.
+#[derive(Default)]
+struct FlushLayer {
+    rows: MergedRows,
+    kinds: Vec<i8>,
+    last_indices: Vec<u32>,
 }
 
 /// Rows of a flushed key-value buffer after merging: a lone version of a key is
@@ -2054,11 +2152,11 @@ mod tests {
 
     #[test]
     fn test_flush_partial_update_sequence_group_delete_preserves_tombstone() {
-        for (direction, sequences, expected_kind) in [
-            ("ascending", vec![10, 20], 3),
-            ("descending", vec![20, 10], 3),
-            ("descending", vec![10, 20], 0),
-            ("descending", vec![10, 10], 3),
+        for (direction, sequences, removes) in [
+            ("ascending", vec![10, 20], true),
+            ("descending", vec![20, 10], true),
+            ("descending", vec![10, 20], false),
+            ("descending", vec![10, 10], true),
         ] {
             let schema = Arc::new(ArrowSchema::new(vec![
                 ArrowField::new("id", ArrowDataType::Int32, false),
@@ -2091,23 +2189,28 @@ mod tests {
             let writer =
                 KeyValueFileWriter::new(FileIOBuilder::new("memory").build().unwrap(), config, 0)
                     .unwrap();
-            let (merged, _) = writer
-                .merge_partial_update_rows(
+            let layers = writer
+                .merge_partial_update_rows_in_layers(
                     &batch,
                     &Int64Array::from(vec![0, 1]),
                     &UInt32Array::from(vec![0, 1]),
                 )
                 .unwrap();
-            assert_eq!(merged.num_rows(), 1);
-            assert_eq!(
-                merged
-                    .column(2)
-                    .as_any()
-                    .downcast_ref::<Int8Array>()
-                    .unwrap()
-                    .value(0),
-                expected_kind
-            );
+            // The INSERT is merged, and a removing DELETE is written as it
+            // is after it.
+            let kinds: Vec<Vec<i8>> = layers
+                .iter()
+                .map(|(batch, _)| {
+                    let kinds = batch.column(2).as_any().downcast_ref::<Int8Array>();
+                    kinds.unwrap().values().to_vec()
+                })
+                .collect();
+            let expected = if removes {
+                vec![vec![0], vec![3]]
+            } else {
+                vec![vec![0]]
+            };
+            assert_eq!(kinds, expected);
         }
     }
 
