@@ -503,6 +503,66 @@ async fn local_index_builds_authorize_once_before_reading_any_shard() {
 }
 
 #[tokio::test]
+async fn full_text_plans_and_transported_shards_require_fresh_whole_table_grants() {
+    let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+    fixture.append("seed-one", &[(1, "a", 10)], false).await;
+    fixture.append("seed-two", &[(2, "b", 20)], false).await;
+    let table = &fixture.table;
+    let state = &fixture.state;
+    let mut builder = table.new_global_index_build_builder();
+    builder.with_index_type("full-text").with_index_column("p");
+    let files = || table.file_io().list_status_recursive(table.location());
+    let before = files().await.unwrap().len();
+    assert!(builder.plan().await.is_err());
+    state.deny_query.store(false, Ordering::SeqCst);
+    let plan = builder.plan().await.unwrap();
+    let shards: Vec<crate::table::GlobalIndexBuildShard> =
+        serde_json::from_slice(&serde_json::to_vec(&plan.shards()).unwrap()).unwrap();
+    assert_eq!(shards.len(), 2);
+
+    state.deny_query.store(true, Ordering::SeqCst);
+    let denied = builder.build_shard(&shards[0]).await.unwrap_err();
+    let mut json = serde_json::to_value(&shards[0]).unwrap();
+    json["context"]["index_type"] = "unknown".into();
+    let unknown = serde_json::from_value(json).unwrap();
+    let requests = state.query_requests.load(Ordering::SeqCst);
+    let error = builder.build_shard(&unknown).await.unwrap_err();
+    assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
+    assert_eq!(error.to_string(), denied.to_string());
+
+    state.deny_query.store(false, Ordering::SeqCst);
+    for response in restricted_responses() {
+        *state.query_response.lock().await = response;
+        assert!(matches!(
+            builder.plan().await,
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            builder.build_shard(&shards[0]).await,
+            Err(crate::Error::Unsupported { .. })
+        ));
+    }
+    *state.query_response.lock().await = serde_json::json!({});
+    let mut json = serde_json::to_value(&shards[0]).unwrap();
+    json["shard"]["bucket_path"] = "memory:/unrelated".into();
+    let changed = serde_json::from_value(json).unwrap();
+    let error = builder.build_shard(&changed).await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not match its snapshot"),
+        "{error}"
+    );
+    assert_eq!(files().await.unwrap().len(), before);
+
+    for shard in &shards {
+        let requests = state.query_requests.load(Ordering::SeqCst);
+        let messages = builder.build_shard(shard).await.unwrap();
+        assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].new_index_files[0].index_type, "full-text");
+    }
+}
+
+#[tokio::test]
 async fn vector_index_builds_authorize_local_reads_and_each_transported_shard() {
     use crate::spec::{ArrayType, FloatType};
     use arrow_array::builder::{Float32Builder, ListBuilder};

@@ -110,11 +110,12 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     fn configured_table(&self, columns: &[&str], index_type: &str) -> Result<Table> {
         if columns.len() != 1
             || index_type == RTREE_GLOBAL_INDEX_TYPE
+            || index_type == FULL_TEXT_GLOBAL_INDEX_TYPE
             || crate::vindex::is_vindex_index_type(index_type)
         {
             return Ok(self.table.clone());
         }
-        // Native vector builders keep declarations in their own option layer.
+        // Full-text and vector builders resolve declarations in their own option layer.
         let overrides = super::global_index_options::build_table_options(
             self.table.schema().options(),
             &self.options,
@@ -150,7 +151,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         Ok(self.prepare().await?.messages)
     }
 
-    /// Capture independently executable vector-index shards without writing files.
+    /// Capture independently executable vindex and full-text shards without writing files.
     ///
     /// The plan owns its snapshot, schema and build options. Workers execute a
     /// shard rather than replanning the table or publishing its commit messages.
@@ -162,9 +163,18 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
                 message: format!("Unsupported global index type: {}", self.index_type),
             }
         })?;
-        if !crate::vindex::is_vindex_index_type(index_type) {
+        if index_type != FULL_TEXT_GLOBAL_INDEX_TYPE
+            && !crate::vindex::is_vindex_index_type(index_type)
+        {
             return Err(Error::Unsupported {
-                message: "Global index build plans currently support only vindex indexes".into(),
+                message:
+                    "Global index build plans currently support only vindex and full-text indexes"
+                        .into(),
+            });
+        }
+        if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE && self.options.contains_key("extra_fields") {
+            return Err(Error::ConfigInvalid {
+                message: "'extra_fields' is supported by centroid vector indexes".into(),
             });
         }
         let columns = self.columns.as_ref().ok_or_else(|| Error::DataInvalid {
@@ -172,6 +182,15 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             source: None,
         })?;
         let fields = resolve_index_fields(self.table, columns, index_type)?;
+        if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
+            let mut builder = FullTextIndexBuildBuilder::new(self.table);
+            builder
+                .with_index_column(fields[0].name())
+                .with_options(self.options.clone());
+            builder.partition_filter = self.partition_filter.clone();
+            builder.read = read;
+            return builder.plan().await;
+        }
         let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder
             .with_index_column(fields[0].name())
@@ -366,11 +385,12 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
             let mut builder = FullTextIndexBuildBuilder::new(&table);
             builder.view = view;
-            builder.with_index_column(columns[0]).with_options(
-                super::global_index_options::build_options(&self.options, columns[0], index_type)?,
-            );
+            builder
+                .with_index_column(columns[0])
+                .with_options(self.options.clone());
             builder.partition_filter = self.partition_filter.clone();
-            return Ok(builder.prepare(&read).await?.into());
+            builder.read = read;
+            return Ok(builder.prepare().await?.into());
         }
         let mut builder = VindexIndexBuildBuilder::new(&table, index_type);
         builder.view = view;

@@ -19,10 +19,13 @@ use super::{native_full_text_options, serialize_index_meta, ShardCursor};
 use crate::catalog::Identifier;
 use crate::io::FileIOBuilder;
 use crate::spec::{
-    DataType, IndexManifest, IndexManifestEntry, IntType, Schema, TableSchema, VarCharType,
-    ROW_ID_FIELD_NAME,
+    DataEvolutionIndexSourceMeta, DataType, Datum, IndexManifest, IndexManifestEntry, IntType,
+    PredicateBuilder, Schema, TableSchema, VarCharType, ROW_ID_FIELD_NAME,
 };
-use crate::table::{RowRange, SnapshotManager, Table, TableCommit, TableWrite};
+use crate::table::{
+    GlobalIndexBuildPlan, GlobalIndexBuildShard, RowRange, SnapshotManager, Table, TableCommit,
+    TableWrite,
+};
 use crate::Error;
 use arrow_array::{ArrayRef, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
@@ -42,9 +45,18 @@ fn table_options(rows_per_shard: &str) -> HashMap<String, String> {
 }
 
 fn test_table(table_path: &str, options: HashMap<String, String>) -> Table {
+    test_table_with_partitions(table_path, options, vec![])
+}
+
+fn test_table_with_partitions(
+    table_path: &str,
+    options: HashMap<String, String>,
+    partitions: Vec<&str>,
+) -> Table {
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
         .column("name", DataType::VarChar(VarCharType::string_type()))
+        .partition_keys(partitions)
         .options(options)
         .build()
         .unwrap();
@@ -152,6 +164,567 @@ fn text_batch(row_ids: Vec<i64>, names: Vec<Option<&str>>) -> RecordBatch {
         ],
     )
     .unwrap()
+}
+
+#[tokio::test]
+async fn many_shards_share_plan_context_and_move_the_raw_buffer() {
+    let mut options = table_options("1");
+    options.insert("global-index.build.parallelism".into(), "1".into());
+    let table = test_table("memory:/ft_many_planned_shards", options);
+    setup_dirs(&table).await;
+    write_rows(&table, (0..1000).collect(), vec![Some("paimon"); 1000]).await;
+
+    let plan = table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .plan()
+        .await
+        .unwrap();
+    let snapshot_id = plan.snapshot_id().unwrap();
+    let json = serde_json::to_value(&plan).unwrap();
+    let expected = serde_json::json!({
+        "context": json["context"],
+        "shard": json["shards"][0],
+    });
+    let restored: GlobalIndexBuildPlan = serde_json::from_value(json).unwrap();
+    for mut plan in [plan, restored] {
+        let shards = plan.shards();
+        assert_eq!(shards.len(), 1000);
+        for shard in &shards {
+            assert!(plan.shares_context_with(shard));
+            assert!(plan.shares_schema_fields_with(shard));
+        }
+
+        let json = serde_json::to_value(&shards[0]).unwrap();
+        assert_eq!(json, expected);
+        let transported: GlobalIndexBuildShard = serde_json::from_value(json).unwrap();
+        assert_eq!(serde_json::to_value(&transported).unwrap(), expected);
+        assert!(!plan.shares_context_with(&transported));
+        assert!(!plan.shares_schema_fields_with(&transported));
+
+        let ptr = plan.raw_shards().as_ptr();
+        let raw = plan.take_shards();
+        assert_eq!(raw.as_ptr(), ptr);
+        assert_eq!(raw.len(), 1000);
+        assert!(plan.raw_shards().is_empty());
+        assert_eq!(plan.snapshot_id(), Some(snapshot_id));
+    }
+}
+
+#[tokio::test]
+async fn execute_builds_many_searchable_shards_with_parallelism_one() {
+    let mut options = table_options("1");
+    options.insert("global-index.build.parallelism".into(), "1".into());
+    let table = test_table("memory:/ft_many_local_shards", options);
+    setup_dirs(&table).await;
+    let mut names = vec![Some("lake"); 64];
+    for row in [0, 31, 63] {
+        names[row] = Some("paimon");
+    }
+    write_rows(&table, (0..64).collect(), names).await;
+
+    let count = table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(count, 64);
+    assert_eq!(full_text_entries(&table).await.len(), 64);
+    assert_eq!(
+        search(&table, "paimon").await,
+        vec![
+            RowRange::new(0, 0),
+            RowRange::new(31, 31),
+            RowRange::new(63, 63)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn planned_shard_keeps_snapshot_options_and_physical_rows_after_append() {
+    let mut options = table_options("10");
+    options.insert("deletion-vectors.enabled".into(), "true".into());
+    let table = test_table("memory:/ft_planned_shard", options);
+    setup_dirs(&table).await;
+    write_rows(&table, vec![1, 2, 3, 4], vec![Some("Running"); 4]).await;
+    let write = table.new_write_builder();
+    let deletes = write
+        .new_update()
+        .unwrap()
+        .delete_by_row_id(vec![1])
+        .await
+        .unwrap();
+    write.new_commit().commit(deletes).await.unwrap();
+
+    let mut builder = table.new_global_index_build_builder();
+    let options = HashMap::from([
+        ("global-index.row-count-per-shard".into(), "2".into()),
+        ("full-text.stem".into(), "false".into()),
+    ]);
+    builder
+        .with_index_type(" Full-Text ")
+        .with_index_column("name")
+        .with_options(options.clone());
+    let plan = builder.plan().await.unwrap();
+    let snapshot_id = plan.snapshot_id().unwrap();
+    let plan: GlobalIndexBuildPlan =
+        serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let shards = plan.shards();
+    assert_eq!(shards.len(), 2);
+    assert_eq!(shards[0].snapshot_id(), snapshot_id);
+    assert_eq!(shards[0].row_range(), RowRange::new(0, 1));
+    assert!(plan.replacement_messages().is_empty());
+
+    builder
+        .with_index_column("id")
+        .with_options(HashMap::from([("full-text.stem".into(), "true".into())]));
+    write_rows(&table, vec![5], vec![Some("Running")]).await;
+    let messages = builder.build_shard(&shards[0]).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].bucket, 0);
+    assert_eq!(messages[0].new_index_files.len(), 1);
+    let file = &messages[0].new_index_files[0];
+    assert_eq!(file.row_count, 2, "physical coverage includes deleted rows");
+    let meta = file.global_index_meta.as_ref().unwrap();
+    assert_eq!(
+        (
+            meta.row_range_start,
+            meta.row_range_end,
+            meta.index_field_id
+        ),
+        (0, 1, 1)
+    );
+    assert_eq!(
+        meta.index_meta.as_deref(),
+        Some(br#"{"stem":"false"}"#.as_slice())
+    );
+    let source =
+        DataEvolutionIndexSourceMeta::deserialize(meta.source_meta.as_deref().unwrap()).unwrap();
+    assert_eq!(source.scan_snapshot_id(), snapshot_id);
+    assert!(full_text_entries(&table).await.is_empty());
+    assert_eq!(
+        table
+            .file_io()
+            .list_status(&format!("{}/index/", table.location()))
+            .await
+            .unwrap()
+            .iter()
+            .filter(|s| s.path.contains("full-text-global-index-"))
+            .count(),
+        1
+    );
+
+    write.new_commit().commit(messages).await.unwrap();
+    assert_eq!(search(&table, "running").await, vec![RowRange::new(0, 0)]);
+    assert!(search(&table, "run").await.is_empty());
+    let next = builder
+        .with_index_column("name")
+        .with_options(options)
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(
+        next.shards()
+            .iter()
+            .map(|s| s.row_range())
+            .collect::<Vec<_>>(),
+        vec![RowRange::new(2, 3), RowRange::new(4, 4)]
+    );
+}
+
+#[tokio::test]
+async fn plan_respects_partition_filter_and_skips_empty_or_covered_ranges() {
+    let table =
+        test_table_with_partitions("memory:/ft_partition_plan", table_options("10"), vec!["id"]);
+    setup_dirs(&table).await;
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("full-text")
+        .with_index_column("name");
+    let empty = builder.plan().await.unwrap();
+    assert_eq!(empty.snapshot_id(), None);
+    assert!(empty.shards().is_empty());
+
+    write_rows(&table, vec![1], vec![Some("first")]).await;
+    write_rows(&table, vec![2], vec![Some("second")]).await;
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("id", Datum::Int(2))
+        .unwrap();
+    builder.with_partition_filter(filter).unwrap();
+    let shards = builder.plan().await.unwrap().shards();
+    assert_eq!(shards.len(), 1);
+    assert_eq!(shards[0].row_range(), RowRange::new(1, 1));
+    let messages = builder.build_shard(&shards[0]).await.unwrap();
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(messages)
+        .await
+        .unwrap();
+    assert_eq!(search(&table, "second").await, vec![RowRange::new(1, 1)]);
+    let covered = builder.plan().await.unwrap();
+    assert!(covered.snapshot_id().is_some());
+    assert!(covered.shards().is_empty());
+}
+
+#[tokio::test]
+async fn local_and_transported_shards_resolve_field_defaults_and_procedure_overrides() {
+    let table = test_table("memory:/ft_declared_options", table_options("10"));
+    setup_dirs(&table).await;
+    write_rows(
+        &table,
+        vec![1, 2],
+        vec![Some("Running paimon"), Some("lake")],
+    )
+    .await;
+    let table = table.copy_with_options(HashMap::from([
+        ("global-index.full-text.index-columns".into(), "name".into()),
+        (
+            "fields.name.index-options".into(),
+            r#"{"stem":true,"stop-words":["paimon","lake"]}"#.into(),
+        ),
+        ("full-text.columns".into(), r#"["name"]"#.into()),
+        ("write-only".into(), "true".into()),
+        ("full-text-index.search-mode".into(), "fast".into()),
+    ]));
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .with_options(HashMap::from([("full-text.stem".into(), "false".into())]));
+    let local = builder.build().await.unwrap();
+    let plan = builder.plan().await.unwrap();
+    let shard = serde_json::from_value(serde_json::to_value(&plan.shards()[0]).unwrap()).unwrap();
+    let messages = builder.build_shard(&shard).await.unwrap();
+    let meta = messages[0].new_index_files[0]
+        .global_index_meta
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        Some(meta),
+        local[0].new_index_files[0].global_index_meta.as_ref()
+    );
+    assert_eq!(
+        meta.index_meta.as_deref(),
+        Some(br#"{"columns":"name","stem":"false","stop-words":"paimon;lake"}"#.as_slice())
+    );
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(messages)
+        .await
+        .unwrap();
+    assert_eq!(search(&table, "running").await, vec![RowRange::new(0, 0)]);
+    assert!(search(&table, "paimon").await.is_empty());
+    assert!(builder.plan().await.unwrap().shards().is_empty());
+}
+
+#[tokio::test]
+async fn plan_and_validate_reject_invalid_options_before_snapshot_io() {
+    let table = test_table("memory:/ft_bad_plan", table_options("10"))
+        .copy_with_options(HashMap::from([("scan.snapshot-id".into(), "999".into())]));
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("full-text")
+        .with_index_column("name");
+    for (key, value, expected) in [
+        ("extra_fields", "id", "extra_fields"),
+        ("global-index.build.parallelism", "0", "parallelism"),
+        (
+            "full-text.tokenizer",
+            "invalid",
+            "Invalid full-text index options",
+        ),
+    ] {
+        builder.with_options(HashMap::from([(key.into(), value.into())]));
+        for error in [
+            builder.validate().await.unwrap_err(),
+            builder.plan().await.unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn transported_shard_checks_index_type_worker_identity_and_query_auth() {
+    let table = test_table("memory:/ft_shard_checks", table_options("10"));
+    setup_dirs(&table).await;
+    write_rows(&table, vec![1], vec![Some("paimon")]).await;
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("full-text")
+        .with_index_column("name");
+    let shard = &builder.plan().await.unwrap().shards()[0];
+    for kind in ["btree", "unknown"] {
+        let mut json = serde_json::to_value(shard).unwrap();
+        json["context"]["index_type"] = kind.into();
+        let changed = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            builder.build_shard(&changed).await,
+            Err(Error::Unsupported { .. })
+        ));
+    }
+    for (worker, expected) in [
+        (
+            test_table("memory:/other_table", table_options("10")),
+            "different table",
+        ),
+        (
+            table.copy_with_options(HashMap::from([(
+                "query-auth.enabled".into(),
+                "true".into(),
+            )])),
+            "query-auth",
+        ),
+    ] {
+        let error = worker
+            .new_global_index_build_builder()
+            .build_shard(shard)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    let mut extra_json = serde_json::to_value(shard).unwrap();
+    extra_json["context"]["options"]["extra_fields"] = "id".into();
+    let extra_shard = serde_json::from_value(extra_json).unwrap();
+    let error = builder.build_shard(&extra_shard).await.unwrap_err();
+    assert!(error.to_string().contains("extra_fields"), "{error}");
+
+    for (key, value, expected) in [
+        ("row-tracking.enabled", "false", "row-tracking.enabled"),
+        ("bucket", "4", "unaware-bucket"),
+    ] {
+        let mut json = serde_json::to_value(shard).unwrap();
+        json["context"]["schema"]["options"][key] = value.into();
+        let invalid = serde_json::from_value(json).unwrap();
+        let error = builder.build_shard(&invalid).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn field_json_external_path_applies_to_local_and_transported_full_text_builds() {
+    let external = "memory:/ft_field_external_path";
+    let table = test_table("memory:/ft_field_external_table", table_options("10"));
+    setup_dirs(&table).await;
+    write_rows(&table, vec![1, 2], vec![Some("paimon"), Some("lake")]).await;
+    let table = table.copy_with_options(HashMap::from([
+        (
+            "fields.name.index-options".into(),
+            format!(r#"{{"global-index.external-path":"{external}"}}"#),
+        ),
+        ("full-text-index.search-mode".into(), "fast".into()),
+    ]));
+
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("full-text")
+        .with_index_column("name");
+
+    let local = builder.build().await.unwrap();
+    let local_path = local[0].new_index_files[0]
+        .external_path
+        .as_deref()
+        .unwrap();
+    assert!(
+        local_path.starts_with(&format!("{external}/full-text-global-index-")),
+        "{local_path}"
+    );
+    assert!(table.file_io().exists(local_path).await.unwrap());
+
+    let plan = builder.plan().await.unwrap();
+    let shard = serde_json::from_value(serde_json::to_value(&plan.shards()[0]).unwrap()).unwrap();
+    let messages = builder.build_shard(&shard).await.unwrap();
+    let planned_path = messages[0].new_index_files[0]
+        .external_path
+        .as_deref()
+        .unwrap();
+    assert!(
+        planned_path.starts_with(&format!("{external}/full-text-global-index-")),
+        "{planned_path}"
+    );
+    assert!(table.file_io().exists(planned_path).await.unwrap());
+    assert!(!table
+        .file_io()
+        .exists(&format!(
+            "{}/index/{}",
+            table.location(),
+            messages[0].new_index_files[0].file_name
+        ))
+        .await
+        .unwrap());
+
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(messages)
+        .await
+        .unwrap();
+    assert_eq!(search(&table, "paimon").await, vec![RowRange::new(0, 0)]);
+}
+
+#[tokio::test]
+async fn undeclared_table_json_arrays_and_echoed_overrides_match_full_text_contract() {
+    for echo_schema in [false, true] {
+        let table = test_table(
+            &format!("memory:/ft_undeclared_arrays_{echo_schema}"),
+            table_options("10"),
+        );
+        setup_dirs(&table).await;
+        write_rows(
+            &table,
+            vec![1, 2],
+            vec![Some("paimon running"), Some("lake")],
+        )
+        .await;
+        let table = table.copy_with_options(HashMap::from([
+            ("full-text.stop-words".into(), r#"["paimon","lake"]"#.into()),
+            ("full-text.columns".into(), r#"["name"]"#.into()),
+            ("full-text-index.search-mode".into(), "fast".into()),
+        ]));
+        let mut builder = table.new_global_index_build_builder();
+        builder
+            .with_index_type("full-text")
+            .with_index_column("name");
+        if echo_schema {
+            builder.with_options(table.schema().options().clone());
+        }
+        let local = builder.build().await.unwrap();
+        let shard = serde_json::from_value(
+            serde_json::to_value(&builder.plan().await.unwrap().shards()[0]).unwrap(),
+        )
+        .unwrap();
+        let messages = builder.build_shard(&shard).await.unwrap();
+        let meta = messages[0].new_index_files[0]
+            .global_index_meta
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            Some(meta),
+            local[0].new_index_files[0].global_index_meta.as_ref()
+        );
+        assert_eq!(
+            meta.index_meta.as_deref(),
+            Some(br#"{"columns":"name","stop-words":"paimon;lake"}"#.as_slice())
+        );
+        table
+            .new_write_builder()
+            .new_commit()
+            .commit(messages)
+            .await
+            .unwrap();
+        assert!(search(&table, "paimon").await.is_empty());
+        assert_eq!(search(&table, "running").await, vec![RowRange::new(0, 0)]);
+
+        let empty_stops = table.copy_with_options(HashMap::from([
+            ("full-text.stop-words".into(), "[]".into()),
+            ("full-text.remove-stop-words".into(), "false".into()),
+        ]));
+        let mut empty_stops_builder = empty_stops.new_global_index_build_builder();
+        empty_stops_builder
+            .with_index_type("full-text")
+            .with_index_column("name");
+        if echo_schema {
+            empty_stops_builder.with_options(empty_stops.schema().options().clone());
+        }
+        assert!(empty_stops_builder.plan().await.is_ok());
+        assert!(empty_stops_builder.build().await.is_ok());
+    }
+
+    for field_key in [
+        "fields.name.global-index.full-text.index-options",
+        "fields.name.pk-full-text.index.options",
+    ] {
+        let table = test_table("memory:/ft_echoed_non_shared", table_options("10"));
+        setup_dirs(&table).await;
+        write_rows(&table, vec![1], vec![Some("Running")]).await;
+        let table = table.copy_with_options(HashMap::from([(
+            field_key.into(),
+            r#"{"stem":true}"#.into(),
+        )]));
+        let mut echoed = table.schema().options().clone();
+        echoed.insert("full-text.stem".into(), "false".into());
+        let mut builder = table.new_global_index_build_builder();
+        builder
+            .with_index_type("full-text")
+            .with_index_column("name")
+            .with_options(echoed);
+        let shard = serde_json::from_value(
+            serde_json::to_value(&builder.plan().await.unwrap().shards()[0]).unwrap(),
+        )
+        .unwrap();
+        let messages = builder.build_shard(&shard).await.unwrap();
+        assert_eq!(
+            messages[0].new_index_files[0]
+                .global_index_meta
+                .as_ref()
+                .unwrap()
+                .index_meta
+                .as_deref(),
+            Some(br#"{"stem":"false"}"#.as_slice())
+        );
+    }
+
+    let table = test_table("memory:/ft_echoed_shared_override", table_options("10"));
+    setup_dirs(&table).await;
+    write_rows(&table, vec![1, 2, 3], vec![Some("a"), Some("b"), Some("c")]).await;
+    let table = table.copy_with_options(HashMap::from([
+        (
+            "fields.name.index-options".into(),
+            r#"{"tokenizer":"simple"}"#.into(),
+        ),
+        (
+            "fields.name.global-index.row-count-per-shard".into(),
+            "1".into(),
+        ),
+    ]));
+    let mut bad_echoed = table.schema().options().clone();
+    bad_echoed.insert("full-text.tokenizer".into(), "invalid".into());
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .with_options(bad_echoed);
+    assert!(builder.plan().await.is_err());
+    assert!(builder.build().await.is_err());
+
+    let shards = table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .plan()
+        .await
+        .unwrap()
+        .shards();
+    assert_eq!(
+        shards.iter().map(|s| s.row_range()).collect::<Vec<_>>(),
+        vec![
+            RowRange::new(0, 0),
+            RowRange::new(1, 1),
+            RowRange::new(2, 2)
+        ]
+    );
+
+    let mut shard_override = table.schema().options().clone();
+    shard_override.insert("global-index.row-count-per-shard".into(), "2".into());
+    let shards = table
+        .new_global_index_build_builder()
+        .with_index_type("full-text")
+        .with_index_column("name")
+        .with_options(shard_override)
+        .plan()
+        .await
+        .unwrap()
+        .shards();
+    assert_eq!(
+        shards.iter().map(|s| s.row_range()).collect::<Vec<_>>(),
+        vec![RowRange::new(0, 1), RowRange::new(2, 2)]
+    );
 }
 
 #[tokio::test]
