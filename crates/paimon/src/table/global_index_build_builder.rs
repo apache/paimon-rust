@@ -110,7 +110,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     fn configured_table(&self, columns: &[&str], index_type: &str) -> Result<Table> {
         if columns.len() != 1
             || index_type == RTREE_GLOBAL_INDEX_TYPE
-            || crate::vindex::is_vindex_index_type(index_type)
+            || crate::vector_index::is_vector_index_type(index_type)
         {
             return Ok(self.table.clone());
         }
@@ -162,9 +162,9 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
                 message: format!("Unsupported global index type: {}", self.index_type),
             }
         })?;
-        if !crate::vindex::is_vindex_index_type(index_type) {
+        if !crate::vector_index::is_vector_index_type(index_type) {
             return Err(Error::Unsupported {
-                message: "Global index build plans currently support only vindex indexes".into(),
+                message: "Global index build plans currently support only vector indexes".into(),
             });
         }
         let columns = self.columns.as_ref().ok_or_else(|| Error::DataInvalid {

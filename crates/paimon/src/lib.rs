@@ -40,6 +40,7 @@ pub mod rtree;
 pub mod spec;
 pub mod table;
 pub mod variant;
+pub mod vector_index;
 pub mod vector_search;
 pub mod vindex;
 

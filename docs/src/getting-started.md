@@ -669,6 +669,16 @@ while let Some(batch) = stream.next().await {
 }
 ```
 
+### Custom vector indexes
+
+For range-sharded Data Evolution tables, implement `paimon::vector_index::VectorIndexProvider`
+and call `register_vector_index` in each planner and worker before opening the table.
+Pass the provider's identifier to `with_index_type` when building or dropping the index.
+Single-vector Top-K searches discover it from the index manifest.
+
+The [example provider](https://github.com/apache/paimon-rust/blob/main/crates/paimon/tests/vector_index_provider_test.rs)
+shows how to write a shard and filter shard-local row IDs before ranking.
+
 ### Vector distance range search
 
 Use `with_distance_range` on a single-vector column of a Data Evolution (DE)

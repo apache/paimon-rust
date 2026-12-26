@@ -29,7 +29,7 @@ use super::{find_field_id_by_name, merge_row_ranges, DataSplit, RowRange};
 use crate::spec::{
     CoreOptions, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry, Predicate,
 };
-use crate::vindex::is_vindex_index_type;
+use crate::vector_index::is_vector_index_type;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -84,7 +84,7 @@ pub(super) async fn global_search_splits(
             && if full_text {
                 file.index_type == "full-text"
             } else {
-                is_vindex_index_type(&file.index_type)
+                is_vector_index_type(&file.index_type)
             }
     };
     let selected = entries
@@ -357,7 +357,7 @@ pub(super) fn global_entries_from_splits(
                             (if full_text_ranking {
                                 ranked.index_type != FULL_TEXT_GLOBAL_INDEX_TYPE
                             } else {
-                                !is_vindex_index_type(&ranked.index_type)
+                                !is_vector_index_type(&ranked.index_type)
                             }) || ranked
                                 .global_index_meta
                                 .as_ref()

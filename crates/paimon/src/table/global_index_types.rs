@@ -116,7 +116,7 @@ pub(crate) fn normalize_queryable_global_index_type(index_type: &str) -> Option<
         })
 }
 
-/// Human-readable list of the global index types the Rust drop path accepts.
+/// Human-readable list of the built-in global index types the Rust drop path accepts.
 /// Used verbatim in the unsupported-type error of both the builder and the
 /// DataFusion procedure so the two messages stay in sync.
 pub const SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP: &str =
@@ -124,7 +124,7 @@ pub const SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP: &str =
 
 /// Canonicalize any supported global index type to a stable `&'static str`, or
 /// `None` if unsupported. Case-insensitive and shared by build and drop.
-/// Order: scalar -> full-text -> vindex.
+/// Order: scalar -> full-text -> vindex -> registered provider.
 ///
 /// Each vindex type keeps its own identity so dropping one vindex
 /// type never matches another on the same column. Callers should compare the
@@ -142,7 +142,7 @@ pub fn normalize_global_index_type(index_type: &str) -> Option<&'static str> {
     if is_vindex_index_type(&lowered) {
         return canonical_vindex_identifier(&lowered);
     }
-    None
+    crate::vector_index::provider(&lowered).map(|p| p.identifier())
 }
 
 // Map a lowercased vindex identifier to its &'static constant (never return the

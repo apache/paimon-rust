@@ -69,9 +69,12 @@ pub(super) async fn read_index_vector_metric(
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<MetricType>> {
     if entry.index_file.global_index_meta.is_none()
-        || !is_vindex_index_type(&entry.index_file.index_type)
+        || !crate::vector_index::is_vector_index_type(&entry.index_file.index_type)
     {
         return Ok(None);
+    }
+    if let Some(provider) = crate::vector_index::provider(&entry.index_file.index_type) {
+        return Ok(Some(provider.metric()));
     }
     use super::centroid_index::{Descriptor, Role};
     if Descriptor::is_wrapped(&entry.index_file) {
@@ -405,7 +408,7 @@ pub(super) fn validate_global_vector_index_types(
     for entry in entries {
         let file = &entry.index_file;
         if entry.kind != FileKind::Add
-            || !is_vindex_index_type(&file.index_type)
+            || !crate::vector_index::is_vector_index_type(&file.index_type)
             || file
                 .global_index_meta
                 .as_ref()
@@ -466,7 +469,7 @@ pub(super) fn resolve_vector_search_options(
     }
     let table_metric = table.metric.clone();
     if let Some(kind) = table.index_type.as_deref() {
-        if !is_vindex_index_type(kind) {
+        if !crate::vector_index::is_vector_index_type(kind) {
             return Err(crate::Error::ConfigInvalid {
                 message: format!("Unsupported vector index type for {column}: {kind}"),
             });

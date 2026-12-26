@@ -34,7 +34,7 @@ use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
 use crate::table::global_index_build_common::vector::VectorIndexShard;
 use crate::table::global_index_build_plan::GlobalIndexBuildPlan;
 use crate::table::{CommitMessage, RowRange, Table};
-use crate::vindex::{is_vindex_index_type, VindexVectorIndexOptions};
+use crate::vindex::VindexVectorIndexOptions;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -172,10 +172,68 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         Ok((effective, native, centroid))
     }
 
+    fn provider_options(
+        &self,
+        field: &crate::spec::DataField,
+        provider: &dyn crate::vector_index::VectorIndexProvider,
+    ) -> Result<HashMap<String, String>> {
+        super::global_index_build_common::vector::validate_vector_field(field, &self.index_type)?;
+        let mut options = self.table.schema().options().clone();
+        options.extend(self.options.clone());
+        let core = CoreOptions::new(&options);
+        let column = field.name();
+        let resolved = core.vector_index_options(Some(&self.index_type), column, false)?;
+        if !self.table.schema().core_options().data_evolution_enabled()
+            || options.contains_key("extra_fields")
+            || centroid::CentroidBuildOptions::resolve(
+                self.table.schema().options(),
+                &resolved.options,
+                &self.options,
+                &self.index_type,
+                column,
+            )?
+            .is_some()
+        {
+            return Err(Error::Unsupported {
+                message: "Custom vector indexes require range-sharded Data Evolution tables".into(),
+            });
+        }
+        if resolved
+            .options
+            .get(&format!("{}.metric", self.index_type))
+            .is_some_and(|m| m != provider.metric().as_str())
+        {
+            return Err(Error::ConfigInvalid {
+                message: format!("Metric does not match vector provider {}", self.index_type),
+            });
+        }
+        Ok(resolved.options)
+    }
+
+    fn plan_options(
+        &self,
+        index_field: &crate::spec::DataField,
+    ) -> Result<(
+        HashMap<String, String>,
+        Option<centroid::CentroidBuildOptions>,
+    )> {
+        if let Some(provider) = crate::vector_index::provider(&self.index_type) {
+            Ok((self.provider_options(index_field, provider.as_ref())?, None))
+        } else {
+            let (merged, options, centroid) =
+                self.configured_options(index_field.name(), index_field)?;
+            checked_i32(
+                options.dimension() as u64,
+                "vindex dimension is too large for Rust builder",
+            )?;
+            Ok((merged, centroid))
+        }
+    }
+
     pub(super) async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
         self.table.ensure_not_branch_reference_for_write()?;
 
-        if !is_vindex_index_type(&self.index_type) {
+        if !crate::vector_index::is_vector_index_type(&self.index_type) {
             return Err(Error::DataInvalid {
                 message: format!("Unsupported vindex index type: {}", self.index_type),
                 source: None,
@@ -193,18 +251,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         super::global_index_build_common::validate_build_table(self.table)?;
         let index_field = find_index_field(self.table, index_column)?;
         validate_vector_field(index_field)?;
-        let (merged_options, options, centroid) =
-            self.configured_options(index_column, index_field)?;
+        let (merged_options, centroid) = self.plan_options(index_field)?;
         if let Some(centroid) = &centroid {
             centroid.validate_table(self.table)?;
         }
         let core_options = CoreOptions::new(&merged_options);
         let rows_per_shard = core_options.global_index_row_count_per_shard()?;
         core_options.global_index_build_parallelism()?;
-        checked_i32(
-            options.dimension() as u64,
-            "vindex dimension is too large for Rust builder",
-        )?;
         let view = super::global_index_build_common::GlobalIndexBuildView::resolve(
             self.table,
             self.view.as_ref(),
@@ -318,6 +371,15 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             })?;
         let index_field = find_index_field(self.table, index_column)?;
         validate_vector_field(index_field)?;
+        if let Some(provider) = crate::vector_index::provider(&self.index_type) {
+            let options = self.provider_options(index_field, provider.as_ref())?;
+            let meta = self
+                .build_provider_index(shard, index_field, provider.as_ref(), &options)
+                .await?;
+            let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
+            message.new_index_files.push(meta);
+            return Ok(Some((message, None)));
+        }
         let (_, options, centroid) = self.configured_options(index_column, index_field)?;
         if let Some(layout) = centroid {
             layout.validate_table(self.table)?;
@@ -363,8 +425,8 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             .index_column
             .as_deref()
             .expect("plan validates index column");
-        let (options, _, _) =
-            self.configured_options(column, find_index_field(self.table, column)?)?;
+        let field = find_index_field(self.table, column)?;
+        let (options, _) = self.plan_options(field)?;
         let parallelism = CoreOptions::new(&options).global_index_build_parallelism()?;
         let prepared = super::global_index_build_common::preparation::prepare_shards(
             self.table,

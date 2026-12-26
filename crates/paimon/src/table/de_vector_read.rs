@@ -45,6 +45,7 @@ use crate::table::vector_search_common::{
 use crate::table::{
     find_field_id_by_name, merge_row_ranges, ArrowRecordBatchStream, RowRange, Table,
 };
+use crate::vector_index::is_vector_index_type;
 use crate::vector_search::{
     GlobalIndexIOMeta, GlobalIndexResult, RangeCosine, ScoredRowIds, VectorSearch,
     VectorSearchTarget,
@@ -56,7 +57,7 @@ use crate::vindex::executor::{
 use crate::vindex::pkvector::metric::{cosine_norm, cosine_similarity, CosineDot, CosineOutput};
 use crate::vindex::range_reader::{RangeReadLimiter, VindexFileReader};
 use crate::vindex::reader::VindexVectorGlobalIndexReader;
-use crate::vindex::{is_vindex_index_type, vector_search_timing_enabled};
+use crate::vindex::vector_search_timing_enabled;
 use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch};
 use arrow_select::interleave::interleave_record_batch;
 use futures::{future::try_join_all, stream, TryStreamExt};
@@ -382,7 +383,7 @@ async fn execute_vector_file_probes(
         .ok_or_else(|| {
             crate::table::search_task::invalid("Vector task is missing index metadata")
         })?;
-    if !is_vindex_index_type(&work.entry.index_file.index_type) {
+    if !is_vector_index_type(&work.entry.index_file.index_type) {
         return Err(crate::table::search_task::invalid(
             "Unsupported vector task index",
         ));
@@ -484,6 +485,39 @@ async fn execute_vector_file_probes(
     let permit = acquire_process_global_search_permit(concurrency).await?;
     let permit_wait = permit_start.map_or(Duration::ZERO, |start| start.elapsed());
     let input = input?;
+    if let Some(provider) = crate::vector_index::provider(&work.entry.index_file.index_type) {
+        if list_row_count.is_some()
+            || descriptor.is_some()
+            || post_filter.is_some()
+            || vector_searches.iter().any(|q| q.distance_range.is_some())
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Custom vector indexes only support single-vector Top-K with prefilters"
+                    .into(),
+            });
+        }
+        let metric = RawVectorMetric::from_vindex(provider.metric());
+        for query in &vector_searches {
+            query.ensure_distance_metric(metric.as_str())?;
+        }
+        metric_check.check(&metric_file, metric)?;
+        let results = crate::vector_index::search_shard(
+            provider.as_ref(),
+            input,
+            &vector_searches,
+            &options,
+            row_range_start,
+            global_meta.row_range_end,
+        )
+        .await?;
+        return Ok((
+            results,
+            IndexSearchTiming {
+                permit_wait,
+                ..Default::default()
+            },
+        ));
+    }
     let query_count = vector_searches.len();
     let mut file_reader_open = Duration::ZERO;
     let mut full_file_read = None;
@@ -1107,7 +1141,7 @@ async fn evaluate_batch_vector_search_with_executor(
         .iter()
         .filter(|e| {
             e.kind == FileKind::Add
-                && is_vindex_index_type(&e.index_file.index_type)
+                && is_vector_index_type(&e.index_file.index_type)
                 && e.index_file.global_index_meta.as_ref().is_some_and(|m| {
                     m.index_field_id == field_id
                         && row_range.is_none_or(|r| {
@@ -1912,7 +1946,7 @@ pub(super) fn scalar_coverage_gaps(
 }
 
 fn is_vector_global_index_file(index_file: &IndexFileMeta) -> bool {
-    is_vindex_index_type(&index_file.index_type)
+    is_vector_index_type(&index_file.index_type)
 }
 
 /// Collect materialized DE rows, join each row's `(rank, score)` by its global
@@ -2437,7 +2471,7 @@ async fn resolve_raw_vector_metric(
         .iter()
         .filter(|entry| entry.kind == FileKind::Add)
         .find(|entry| {
-            is_vindex_index_type(&entry.index_file.index_type)
+            is_vector_index_type(&entry.index_file.index_type)
                 && entry
                     .index_file
                     .global_index_meta
@@ -2500,7 +2534,7 @@ async fn resolve_raw_vector_metric_resolved(
             .iter()
             .filter(|entry| {
                 entry.kind == FileKind::Add
-                    && is_vindex_index_type(&entry.index_file.index_type)
+                    && is_vector_index_type(&entry.index_file.index_type)
                     && entry
                         .index_file
                         .global_index_meta

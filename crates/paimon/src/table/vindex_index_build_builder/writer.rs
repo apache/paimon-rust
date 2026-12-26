@@ -224,6 +224,51 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         index_field_id: i32,
         row_count: i64,
     ) -> Result<IndexFileMeta> {
+        self.index_file_writer(shard, index_field_id)
+            .await?
+            .write(self.table, |output| async move {
+                serialize_writer(writer, output).await?;
+                Ok(Some(IndexPayload {
+                    row_count,
+                    index_meta: b"{}".to_vec(),
+                }))
+            })
+            .await
+            .map(|file| file.expect("trained vector payload"))
+    }
+
+    pub(super) async fn build_provider_index(
+        &self,
+        shard: &VindexIndexShard,
+        field: &crate::spec::DataField,
+        provider: &dyn crate::vector_index::VectorIndexProvider,
+        options: &std::collections::HashMap<String, String>,
+    ) -> Result<IndexFileMeta> {
+        let split = data_split_for_shard(shard)?;
+        let mut read = self.table.new_read_builder();
+        read.with_projection(&[field.name(), ROW_ID_FIELD_NAME])?;
+        let batches = self.read.to_arrow(read.new_read()?, vec![split])?;
+        let row_count = checked_row_count(shard.row_range_start, shard.row_range_end)?;
+        self.index_file_writer(shard, field.id())
+            .await?
+            .write(self.table, |output| async move {
+                provider
+                    .build(batches, shard.row_range_start, options, output)
+                    .await?;
+                Ok(Some(IndexPayload {
+                    row_count,
+                    index_meta: b"{}".to_vec(),
+                }))
+            })
+            .await
+            .map(|file| file.expect("provider index payload"))
+    }
+
+    async fn index_file_writer(
+        &self,
+        shard: &VindexIndexShard,
+        index_field_id: i32,
+    ) -> Result<IndexFileWriter> {
         let file_name = new_global_index_file_name(&format!("vector-{}", self.index_type));
         let meta = GlobalIndexMeta {
             row_range_start: shard.row_range_start,
@@ -249,15 +294,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             "",
             meta,
         )
-        .await?
-        .write(self.table, |output| async move {
-            serialize_writer(writer, output).await?;
-            Ok(Some(IndexPayload {
-                row_count,
-                index_meta: b"{}".to_vec(),
-            }))
-        })
         .await
-        .map(|file| file.expect("trained vector payload"))
     }
 }
