@@ -630,16 +630,17 @@ async fn test_select_branch_table_reads_branch_snapshot() {
 #[tokio::test]
 async fn test_session_branch_cannot_redirect_writes_to_main() {
     let (_tmp, catalog) = create_test_env();
-    let ctx = create_sql_context(catalog).await;
-    common::exec(&ctx, "CREATE TABLE t (id INT, pt INT) PARTITIONED BY (pt)").await;
-    common::exec(&ctx, "INSERT INTO t VALUES (10, 1), (20, 2)").await;
-    common::exec(
-        &ctx,
+    // Keep large SQL futures off the test thread's stack in debug builds.
+    let ctx = Box::pin(create_sql_context(catalog)).await;
+    for sql in [
+        "CREATE TABLE t (id INT, pt INT) PARTITIONED BY (pt)",
+        "INSERT INTO t VALUES (10, 1), (20, 2)",
         "CALL sys.create_branch(table => 'default.t', branch => 'empty')",
-    )
-    .await;
+    ] {
+        Box::pin(common::exec(&ctx, sql)).await;
+    }
 
-    for branch in ["empty", "missing"] {
+    let assert_writes_rejected = async |branch: &str| {
         common::exec(&ctx, &format!("SET 'paimon.branch' = '{branch}'")).await;
         if branch == "empty" {
             assert_eq!(common::row_count(&ctx, "SELECT * FROM t").await, 0);
@@ -663,19 +664,22 @@ async fn test_session_branch_cannot_redirect_writes_to_main() {
             collect_i64_column(&ctx, "SELECT snapshot_id FROM t$snapshots", "snapshot_id").await,
             [1]
         );
+    };
+    for branch in ["empty", "missing"] {
+        Box::pin(assert_writes_rejected(branch)).await;
     }
 
     // A session selecting main still reads the ordinary, writable main table.
-    common::exec(&ctx, "SET 'paimon.branch' = 'main'").await;
-    assert_eq!(
-        common::dml_count(&ctx, "UPDATE t SET id = 11 WHERE pt = 1").await,
-        1
-    );
-    common::exec(&ctx, "RESET 'paimon.branch'").await;
-    assert_eq!(
-        common::dml_count(&ctx, "DELETE FROM t WHERE pt = 2").await,
-        1
-    );
+    for (setting, sql) in [
+        (
+            "SET 'paimon.branch' = 'main'",
+            "UPDATE t SET id = 11 WHERE pt = 1",
+        ),
+        ("RESET 'paimon.branch'", "DELETE FROM t WHERE pt = 2"),
+    ] {
+        Box::pin(common::exec(&ctx, setting)).await;
+        assert_eq!(Box::pin(common::dml_count(&ctx, sql)).await, 1);
+    }
 }
 
 /// A statistic the catalog never had reported to it has to read as NULL.
