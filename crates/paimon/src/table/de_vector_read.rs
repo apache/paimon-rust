@@ -499,7 +499,8 @@ async fn execute_vector_file_probes(
         let indexer = crate::vector_index::for_read(
             factory.as_ref(),
             evaluation.schema_fields,
-            global_meta,
+            &work.entry.index_file,
+            &work.extra_files,
             &options,
         )?;
         let metric = RawVectorMetric::from_vindex(indexer.metric());
@@ -507,8 +508,18 @@ async fn execute_vector_file_probes(
             query.ensure_distance_metric(metric.as_str())?;
         }
         metric_check.check(&metric_file, metric)?;
+        let mut files = vec![input];
+        for file in &work.extra_files {
+            let path = IndexFileLocation::Global { table_path }
+                .resolve(&file.file_name, file.external_path.as_deref());
+            files.push(evaluation.file_io.new_input(&path)?);
+        }
+        let count = super::index_build::vector_validation::checked_row_count(
+            row_range_start,
+            global_meta.row_range_end,
+        )?;
         let results = crate::vector_index::search_shard(
-            indexer.create_reader(input)?.as_ref(),
+            indexer.create_reader(files, count)?.as_ref(),
             &vector_searches,
             row_range_start,
             global_meta.row_range_end,
@@ -1160,7 +1171,8 @@ async fn evaluate_batch_vector_search_with_executor(
         return Ok(vec![ScoredRowIds::empty(); result_count]);
     }
 
-    let (vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    let (mut vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    let mut extra_files = crate::vector_index::group_files(&mut vector_search_entries);
     let raw_index_type = sources
         .into_iter()
         .flatten()
@@ -1569,6 +1581,7 @@ async fn evaluate_batch_vector_search_with_executor(
                 Ok::<_, crate::Error>(VectorIndexWork {
                     proven,
                     entry: entry.clone(),
+                    extra_files: extra_files.remove(name).unwrap_or_default(),
                     centroid_files,
                     centroid_filter,
                     queries: searches,
@@ -1602,6 +1615,7 @@ async fn evaluate_batch_vector_search_with_executor(
                     let work = VectorIndexTask {
                         proven,
                         entry: work.entry,
+                        extra_files: work.extra_files,
                         centroid_files: work.centroid_files,
                         centroid_filter: work.centroid_filter,
                         queries: TaskVectorQueries::capture(&work.queries)?,
@@ -2527,7 +2541,7 @@ async fn resolve_raw_vector_metric_resolved(
     field_name: &str,
     check: &VectorMetricCheck,
 ) -> crate::Result<RawVectorMetric> {
-    let unchecked = {
+    let (unchecked, extra_files) = {
         let state = check.lock_state()?;
         if let Some(metric) = state.resolved {
             return Ok(metric);
@@ -2546,15 +2560,17 @@ async fn resolve_raw_vector_metric_resolved(
                         .is_some_and(|meta| meta.index_field_id == field_id)
             })
             .collect::<Vec<_>>();
-        centroid::plan(&candidates)?
-            .0
+        let (mut entries, _) = centroid::plan(&candidates)?;
+        let extra_files = crate::vector_index::group_files(&mut entries);
+        let unchecked = entries
             .into_iter()
             .filter(|entry| {
                 !state
                     .validated_files
                     .contains(VectorMetricCheck::file_key(&entry.index_file))
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (unchecked, extra_files)
     };
     if !unchecked.is_empty() {
         let options = CoreOptions::new(evaluation.table_options);
@@ -2568,6 +2584,9 @@ async fn resolve_raw_vector_metric_resolved(
                     evaluation.file_io,
                     table_path,
                     entry,
+                    extra_files
+                        .get(entry.index_file.file_name.as_str())
+                        .map_or(&[], Vec::as_slice),
                     evaluation.schema_fields,
                     &configuration.resolved.options,
                 )
@@ -4029,6 +4048,8 @@ struct VectorIndexTask {
     proven: Vec<u8>,
     entry: IndexManifestEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_files: Vec<IndexFileMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     centroid_files: Vec<IndexManifestEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     centroid_filter: Option<centroid::ScalarWork>,
@@ -4042,6 +4063,7 @@ struct VectorIndexTask {
 struct VectorIndexWork {
     proven: Option<Arc<RoaringTreemap>>,
     entry: IndexManifestEntry,
+    extra_files: Vec<IndexFileMeta>,
     centroid_files: Vec<IndexManifestEntry>,
     centroid_filter: Option<centroid::ScalarWork>,
     queries: Vec<VectorSearch>,
@@ -4185,6 +4207,7 @@ pub(super) async fn execute_search_task(
                         ))
                     },
                     entry: work.entry,
+                    extra_files: work.extra_files,
                     centroid_files: work.centroid_files,
                     centroid_filter: work.centroid_filter,
                     queries: work.queries.restore(range_search)?,

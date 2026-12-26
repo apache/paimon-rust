@@ -116,28 +116,44 @@ impl IndexFileWriter {
         })
     }
 
-    pub async fn write<F, Fut>(mut self, table: &Table, build: F) -> Result<Option<IndexFileMeta>>
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) async fn finish(
+        mut self,
+        table: &Table,
+        row_count: i64,
+        index_meta: Option<Vec<u8>>,
+    ) -> Result<IndexFileMeta> {
+        self.meta.file_size =
+            i64::try_from(table.file_io().get_status(&self.path).await?.size).map_err(error)?;
+        self.meta.row_count = row_count;
+        self.meta
+            .global_index_meta
+            .as_mut()
+            .expect("native index metadata")
+            .index_meta = index_meta;
+        Ok(self.meta)
+    }
+
+    pub async fn write<F, Fut>(self, table: &Table, build: F) -> Result<Option<IndexFileMeta>>
     where
         F: FnOnce(OutputFile) -> Fut,
         Fut: Future<Output = Result<Option<IndexPayload>>>,
     {
+        let path = self.path.clone();
         let result = async {
             let Some(payload) = build(table.file_io().new_output(&self.path)?).await? else {
                 return Ok(None);
             };
-            self.meta.file_size =
-                i64::try_from(table.file_io().get_status(&self.path).await?.size).map_err(error)?;
-            self.meta.row_count = payload.row_count;
-            self.meta
-                .global_index_meta
-                .as_mut()
-                .expect("native index metadata")
-                .index_meta = Some(payload.index_meta);
-            Ok(Some(self.meta))
+            self.finish(table, payload.row_count, Some(payload.index_meta))
+                .await
+                .map(Some)
         }
         .await;
         if result.is_err() {
-            let _ = table.file_io().delete_file(&self.path).await;
+            let _ = table.file_io().delete_file(&path).await;
         }
         result
     }

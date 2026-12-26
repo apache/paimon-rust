@@ -318,6 +318,7 @@ pub(super) fn declared_options(
         format!("fields.{column}.pk-{family}."),
     ];
     if declares_column(options, column, family)
+        || crate::vector_index::factory(index_type).is_some()
         || options.contains_key(&format!("fields.{column}.index-options"))
         || options
             .keys()

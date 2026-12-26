@@ -242,24 +242,42 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         shard: &VindexIndexShard,
         field: &crate::spec::DataField,
         indexer: &dyn crate::vector_index::VectorGlobalIndexer,
-    ) -> Result<IndexFileMeta> {
+    ) -> Result<Vec<IndexFileMeta>> {
         let split = data_split_for_shard(shard)?;
         let mut read = self.table.new_read_builder();
         read.with_projection(&[field.name(), ROW_ID_FIELD_NAME])?;
         let batches = self.read.to_arrow(read.new_read()?, vec![split])?;
-        let row_count = checked_row_count(shard.row_range_start, shard.row_range_end)?;
-        self.index_file_writer(shard, field.id())
-            .await?
-            .write(self.table, |output| async move {
-                let mut writer = indexer.create_writer(output)?;
-                writer.write(batches, shard.row_range_start).await?;
-                Ok(Some(IndexPayload {
-                    row_count,
-                    index_meta: writer.finish().await?,
-                }))
-            })
-            .await
-            .map(|file| file.expect("custom index payload"))
+        let mut outputs = ShardOutputs {
+            builder: self,
+            shard,
+            field_id: field.id(),
+            files: Default::default(),
+        };
+        let result = async {
+            let mut writer = indexer.create_writer(&mut outputs)?;
+            writer.write(batches, shard.row_range_start).await?;
+            let entries = writer.finish().await?;
+            if entries.len() != outputs.files.len() {
+                return Err(invalid_output());
+            }
+            let mut files = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let file = outputs
+                    .files
+                    .get_mut(&entry.file_path)
+                    .and_then(Option::take)
+                    .ok_or_else(invalid_output)?;
+                files.push(file.finish(self.table, entry.row_count, entry.meta).await?);
+            }
+            Ok(files)
+        }
+        .await;
+        if result.is_err() {
+            for path in outputs.files.keys() {
+                let _ = self.table.file_io().delete_file(path).await;
+            }
+        }
+        result
     }
 
     async fn index_file_writer(
@@ -293,5 +311,32 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             meta,
         )
         .await
+    }
+}
+
+fn invalid_output() -> Error {
+    Error::DataInvalid {
+        message: "Expected one result per allocated vector index file".into(),
+        source: None,
+    }
+}
+
+struct ShardOutputs<'a, 't> {
+    builder: &'a VindexIndexBuildBuilder<'t>,
+    shard: &'a VindexIndexShard,
+    field_id: i32,
+    files: std::collections::HashMap<String, Option<IndexFileWriter>>,
+}
+
+#[async_trait::async_trait]
+impl crate::vector_index::GlobalIndexFileWriter for ShardOutputs<'_, '_> {
+    async fn new_output(&mut self) -> Result<crate::io::OutputFile> {
+        let file = self
+            .builder
+            .index_file_writer(self.shard, self.field_id)
+            .await?;
+        let output = self.builder.table.file_io().new_output(file.path())?;
+        self.files.insert(file.path().to_string(), Some(file));
+        Ok(output)
     }
 }

@@ -18,7 +18,7 @@
 //! Process-local factories for range-sharded Data Evolution vector indexes.
 
 use crate::io::{InputFile, OutputFile};
-use crate::spec::{DataField, GlobalIndexMeta};
+use crate::spec::{CoreOptions, DataField, IndexFileMeta, IndexManifestEntry};
 use crate::table::ArrowRecordBatchStream;
 use crate::vector_search::ScoredRowIds;
 use crate::{Error, Result};
@@ -42,16 +42,42 @@ pub trait GlobalIndexerFactory: Send + Sync {
         &self,
         fields: &[DataField],
         options: &HashMap<String, String>,
-        _index_meta: Option<&[u8]>,
+        _files: &[&IndexFileMeta],
     ) -> Result<Box<dyn VectorGlobalIndexer>> {
-        self.create(fields, options)
+        let resolved = CoreOptions::new(options).vector_index_options(
+            Some(self.identifier()),
+            fields[0].name(),
+            true,
+        )?;
+        self.create(fields, &resolved.options)
     }
 }
 
 pub trait VectorGlobalIndexer: Send + Sync {
     fn metric(&self) -> MetricType;
-    fn create_writer(&self, output: OutputFile) -> Result<Box<dyn GlobalIndexWriter>>;
-    fn create_reader(&self, input: InputFile) -> Result<Box<dyn GlobalIndexReader>>;
+    fn create_writer<'a>(
+        &self,
+        files: &'a mut dyn GlobalIndexFileWriter,
+    ) -> Result<Box<dyn GlobalIndexWriter + 'a>>;
+    /// Files follow the order passed to create_for_read and share one local ID space.
+    fn create_reader(
+        &self,
+        files: Vec<InputFile>,
+        total_row_count: i64,
+    ) -> Result<Box<dyn GlobalIndexReader>>;
+}
+
+#[async_trait::async_trait]
+pub trait GlobalIndexFileWriter: Send {
+    /// Allocate a private output in the table's configured index storage.
+    async fn new_output(&mut self) -> Result<OutputFile>;
+}
+
+/// One file in a shard. Use the path returned by OutputFile::location.
+pub struct ResultEntry {
+    pub file_path: String,
+    pub row_count: i64,
+    pub meta: Option<Vec<u8>>,
 }
 
 #[async_trait::async_trait]
@@ -59,8 +85,8 @@ pub trait GlobalIndexWriter: Send {
     /// Batches contain the vector and _ROW_ID. Preserve gaps for null vectors.
     async fn write(&mut self, batches: ArrowRecordBatchStream, first_row_id: i64) -> Result<()>;
 
-    /// Finish the file and return its opaque manifest metadata.
-    async fn finish(self: Box<Self>) -> Result<Vec<u8>>;
+    /// Return every allocated file once, with its own manifest metadata.
+    async fn finish(self: Box<Self>) -> Result<Vec<ResultEntry>>;
 }
 
 #[async_trait::async_trait]
@@ -116,12 +142,51 @@ pub(crate) fn is_vector_index_type(name: &str) -> bool {
     crate::vindex::is_vindex_index_type(name) || factory(name).is_some()
 }
 
+/// Keep one work item per custom shard. The caller selects a single column.
+pub(crate) fn group_files<'a>(
+    entries: &mut Vec<&'a IndexManifestEntry>,
+) -> HashMap<&'a str, Vec<IndexFileMeta>> {
+    let mut first = HashMap::new();
+    let mut extra = HashMap::<_, Vec<_>>::new();
+    entries.retain(|entry| {
+        let file = &entry.index_file;
+        if crate::vindex::is_vindex_index_type(&file.index_type) {
+            return true;
+        }
+        let meta = file
+            .global_index_meta
+            .as_ref()
+            .expect("selected global index");
+        let key = (
+            file.index_type.as_str(),
+            meta.row_range_start,
+            meta.row_range_end,
+        );
+        match first.entry(key) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(file.file_name.as_str());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(slot) => {
+                extra.entry(*slot.get()).or_default().push(file.clone());
+                false
+            }
+        }
+    });
+    extra
+}
+
 pub(crate) fn for_read(
     factory: &dyn GlobalIndexerFactory,
     fields: &[DataField],
-    meta: &GlobalIndexMeta,
+    file: &IndexFileMeta,
+    extra: &[IndexFileMeta],
     options: &HashMap<String, String>,
 ) -> Result<Box<dyn VectorGlobalIndexer>> {
+    let meta = file
+        .global_index_meta
+        .as_ref()
+        .expect("selected global index");
     let field = fields
         .iter()
         .find(|f| f.id() == meta.index_field_id)
@@ -129,11 +194,8 @@ pub(crate) fn for_read(
             message: format!("Unknown vector field {}", meta.index_field_id),
             source: None,
         })?;
-    factory.create_for_read(
-        std::slice::from_ref(field),
-        options,
-        meta.index_meta.as_deref(),
-    )
+    let files = std::iter::once(file).chain(extra).collect::<Vec<_>>();
+    factory.create_for_read(std::slice::from_ref(field), options, &files)
 }
 
 pub(crate) async fn search_shard(

@@ -185,7 +185,7 @@ fn validate_fixed_bucket_commit_mode(messages: &[CommitMessage], overwrite: bool
     Ok(())
 }
 
-fn reject_compact_increment(messages: &[CommitMessage]) -> Result<()> {
+fn validate_direct_messages(messages: &[CommitMessage]) -> Result<()> {
     // Java writes this increment in a separate COMPACT snapshot.
     if messages.iter().any(|message| {
         !message.compact_before.is_empty()
@@ -198,7 +198,7 @@ fn reject_compact_increment(messages: &[CommitMessage]) -> Result<()> {
             message: "Committing a compact increment requires a separate COMPACT snapshot.".into(),
         });
     }
-    Ok(())
+    index_commit::validate_vector_shard_owners(messages)
 }
 
 /// Table commit logic for Paimon write operations.
@@ -349,7 +349,7 @@ impl TableCommit {
                 message: "Row-ID conflict checks require a data-evolution table".into(),
             });
         }
-        reject_compact_increment(messages)?;
+        validate_direct_messages(messages)?;
         let latest = self
             .snapshot_manager
             .get_snapshot(latest_snapshot_id)
@@ -451,7 +451,7 @@ impl TableCommit {
     }
 
     async fn check_recovery_files(&self, messages: &[CommitMessage]) -> Result<()> {
-        reject_compact_increment(messages)?;
+        validate_direct_messages(messages)?;
         self.check_recovery_entries(
             &self.messages_to_entries(messages),
             &self.messages_to_changelog_entries(messages),
@@ -595,7 +595,7 @@ impl TableCommit {
         // A refusal here must not clean up: a retry with an identifier that
         // already committed names files a snapshot references.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
-        reject_compact_increment(&commit_messages)?;
+        validate_direct_messages(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, false)?;
         validate_bucket_ownership(&commit_messages)?;
 
@@ -644,7 +644,7 @@ impl TableCommit {
     ) -> Result<()> {
         // A commit validates against the existing snapshot.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
-        reject_compact_increment(&commit_messages)?;
+        validate_direct_messages(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, false)?;
         validate_bucket_ownership(&commit_messages)?;
 
@@ -729,7 +729,7 @@ impl TableCommit {
     ) -> Result<()> {
         // A commit validates against the existing snapshot.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
-        reject_compact_increment(&commit_messages)?;
+        validate_direct_messages(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, true)?;
         validate_bucket_ownership(&commit_messages)?;
 
@@ -4452,8 +4452,8 @@ mod tests {
         message
             .compact_changelog_files
             .push(test_data_file("changelog", 1));
-        assert!(reject_compact_increment(&[message]).is_err());
-        assert!(reject_compact_increment(&[CommitMessage::new(Vec::new(), 0, Vec::new())]).is_ok());
+        assert!(validate_direct_messages(&[message]).is_err());
+        assert!(validate_direct_messages(&[CommitMessage::new(Vec::new(), 0, Vec::new())]).is_ok());
     }
 
     #[tokio::test]

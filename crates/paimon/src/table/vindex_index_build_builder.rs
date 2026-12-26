@@ -206,7 +206,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             defaults,
             user,
             centroid,
-        } = self.build_options(field.name(), false, false)?;
+        } = self.build_options(field.name(), true, false)?;
         table.extend(defaults);
         table.extend(user);
         if !self.table.schema().core_options().data_evolution_enabled()
@@ -276,16 +276,30 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         if let Some(factory) = crate::vector_index::factory(&self.index_type) {
             let fields = std::slice::from_ref(index_field);
             let metric = factory.create(fields, &merged_options)?.metric();
-            for meta in view.index_entries().iter().filter_map(|entry| {
-                super::global_index_build_common::matching_index_meta(
-                    entry,
-                    &self.index_type,
-                    index_field.id(),
-                    None,
-                )
-            }) {
-                let existing =
-                    factory.create_for_read(fields, &merged_options, meta.index_meta.as_deref())?;
+            let mut entries = view
+                .index_entries()
+                .iter()
+                .filter(|entry| {
+                    super::global_index_build_common::matching_index_meta(
+                        entry,
+                        &self.index_type,
+                        index_field.id(),
+                        None,
+                    )
+                    .is_some()
+                })
+                .collect::<Vec<_>>();
+            let mut extra = crate::vector_index::group_files(&mut entries);
+            for entry in entries {
+                let file = &entry.index_file;
+                let others = extra.remove(file.file_name.as_str()).unwrap_or_default();
+                let existing = crate::vector_index::for_read(
+                    factory.as_ref(),
+                    fields,
+                    file,
+                    &others,
+                    &merged_options,
+                )?;
                 if existing.metric() != metric {
                     return Err(Error::ConfigInvalid {
                         message: format!(
@@ -407,11 +421,14 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         if let Some(factory) = crate::vector_index::factory(&self.index_type) {
             let options = self.custom_options(index_field)?;
             let indexer = factory.create(std::slice::from_ref(index_field), &options)?;
-            let meta = self
+            let files = self
                 .build_custom_index(shard, index_field, indexer.as_ref())
                 .await?;
             let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
-            message.new_index_files.push(meta);
+            if files.is_empty() {
+                return Ok(None);
+            }
+            message.new_index_files = files;
             return Ok(Some((message, None)));
         }
         let (_, options, centroid) = self.configured_options(index_column, index_field)?;

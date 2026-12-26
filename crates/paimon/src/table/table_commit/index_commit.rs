@@ -78,6 +78,32 @@ pub(super) enum IndexDomain {
     PrimaryKeyLevel,
 }
 
+// All files of a custom shard come from one writer. Check this before
+// flattening messages, so two tasks cannot publish the same range.
+pub(super) fn validate_vector_shard_owners(messages: &[CommitMessage]) -> Result<()> {
+    if messages.len() < 2 {
+        return Ok(());
+    }
+    let mut owners = HashMap::new();
+    for (owner, message) in messages.iter().enumerate() {
+        for file in &message.new_index_files {
+            let Some(key) = custom_vector_key(file) else {
+                continue;
+            };
+            if owners
+                .insert(key, owner)
+                .is_some_and(|other| other != owner)
+            {
+                return Err(crate::Error::DataInvalid {
+                    message: "Multiple tasks produced the same vector index shard".into(),
+                    source: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl IndexDomain {
     pub(super) fn index_type(self, entry: &IndexManifestEntry) -> &str {
         let kind = &entry.index_file.index_type;
@@ -277,6 +303,7 @@ impl TableCommit {
             .collect::<Vec<_>>();
         let mut retired_centroids = Vec::new();
         let mut retired_runs = HashSet::new();
+        let mut retired_vectors = HashSet::new();
         for deletion in deletions {
             let global_index = !matches!(
                 deletion.index_file.index_type.as_str(),
@@ -314,7 +341,9 @@ impl TableCommit {
                 {
                     retired_centroids.push(retired);
                 } else if domain == IndexDomain::GlobalRowIds {
-                    if let Some(key) = sorted_run_key(deletion) {
+                    if let Some(key) = custom_vector_key(&deletion.index_file) {
+                        retired_vectors.insert(key);
+                    } else if let Some(key) = sorted_run_key(deletion) {
                         retired_runs.insert(key);
                     }
                 }
@@ -339,6 +368,17 @@ impl TableCommit {
         }
         // Every rotated file advertises the whole row range. Leaving one
         // behind would hide the missing rows from both scans and rebuilds.
+        if !retired_vectors.is_empty()
+            && all.iter().any(|entry| {
+                custom_vector_key(&entry.index_file)
+                    .is_some_and(|key| retired_vectors.contains(&key))
+            })
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Cannot partially delete a vector index shard".into(),
+                source: None,
+            });
+        }
         if !retired_runs.is_empty() {
             for entry in &all {
                 if sorted_run_key(entry).is_some_and(|key| retired_runs.contains(&key)) {
@@ -542,13 +582,37 @@ impl IndexDomain {
                 {
                     sorted_runs.push(SortedRun::prepare(run)?);
                 } else if let Some(&(other, other_meta)) = run.get(1) {
-                    return Err(global_index_overlap_error(first, meta, other, other_meta));
+                    if self != Self::GlobalRowIds || custom_vector_key(&first.index_file).is_none()
+                    {
+                        return Err(global_index_overlap_error(first, meta, other, other_meta));
+                    }
+                    let mut names = HashSet::new();
+                    for (entry, part) in run {
+                        if part.source_meta != meta.source_meta
+                            || entry.partition != first.partition
+                            || entry.bucket != first.bucket
+                            || !names.insert(&entry.index_file.file_name)
+                        {
+                            return Err(global_index_overlap_error(first, meta, entry, part));
+                        }
+                    }
                 }
                 previous = Some((first, meta));
             }
         }
         Ok(sorted_runs)
     }
+}
+
+fn custom_vector_key(file: &IndexFileMeta) -> Option<(&str, i32, i64, i64)> {
+    let meta = file.global_index_meta.as_ref()?;
+    crate::vector_index::factory(&file.index_type)?;
+    Some((
+        &file.index_type,
+        meta.index_field_id,
+        meta.row_range_start,
+        meta.row_range_end,
+    ))
 }
 
 fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {
