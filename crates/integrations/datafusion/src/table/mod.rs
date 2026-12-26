@@ -51,7 +51,9 @@ use crate::filter_pushdown::{
 use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
 
+mod map_selected_keys;
 mod object;
+pub(crate) use map_selected_keys::PushDownMapSelectedKeys;
 pub(crate) use object::ObjectTableProvider;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
@@ -137,6 +139,8 @@ pub struct PaimonTableProvider {
     table: Table,
     pub(crate) snapshot: Option<paimon::table::ReadSnapshot>,
     schema: ArrowSchemaRef,
+    // Scan-local replacement for the table fields when selecting MAP keys.
+    selected_read_fields: Option<Vec<DataField>>,
     schema_force_view_types: bool,
     table_definition: Option<String>,
 }
@@ -165,6 +169,7 @@ impl PaimonTableProvider {
         Ok(Self {
             table,
             snapshot: None,
+            selected_read_fields: None,
             schema,
             schema_force_view_types,
             table_definition,
@@ -192,6 +197,12 @@ impl PaimonTableProvider {
         Self::try_new_with_table_definition(table, table_definition)
     }
 
+    fn read_fields(&self) -> Vec<DataField> {
+        self.selected_read_fields
+            .clone()
+            .unwrap_or_else(|| datafusion_read_fields(&self.table))
+    }
+
     pub(crate) fn with_schema_force_view_types(
         mut self,
         schema_force_view_types: bool,
@@ -199,7 +210,7 @@ impl PaimonTableProvider {
         if self.schema_force_view_types == schema_force_view_types {
             return Ok(self);
         }
-        let fields = datafusion_read_fields(&self.table);
+        let fields = self.read_fields();
         self.schema = query_auth_output_schema(
             &self.table,
             datafusion_arrow_schema(&fields, schema_force_view_types)?,
@@ -577,7 +588,7 @@ impl TableProvider for PaimonTableProvider {
         // direct ReadBuilder API (core / C / Python), not via SQL.
         let case_sensitive = true;
         // Plan splits eagerly so we know partition count upfront.
-        let read_fields = datafusion_read_fields(&self.table);
+        let read_fields = self.read_fields();
         let core_options = self.table.schema().core_options();
         // Row ID lookups use range pruning. Mixed predicates keep the regular
         // scan path and DataFusion evaluates the row ID filter on its results.
@@ -609,6 +620,8 @@ impl TableProvider for PaimonTableProvider {
                 .map(|&i| read_fields[i].clone())
                 .collect::<Vec<_>>();
             read_builder.with_read_type(read_type);
+        } else if self.selected_read_fields.is_some() {
+            read_builder.with_read_type(read_fields.clone());
         }
         if let Some(filter) = filter_analysis.scan_predicate {
             read_builder.with_filter(filter);

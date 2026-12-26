@@ -430,9 +430,8 @@ fn top_level_read_fields(
                 return projected.clone();
             };
             let mut source = source.clone();
-            if projected.description().is_some_and(|description| {
-                description.starts_with(crate::spec::MAP_SELECTED_KEYS_METADATA_KEY)
-            }) {
+            // Expanding a MAP must not restore an old comment as a key selection.
+            if matches!(source.data_type(), crate::spec::DataType::Map(_)) {
                 source = source.with_description(projected.description().map(str::to_string));
             }
             source

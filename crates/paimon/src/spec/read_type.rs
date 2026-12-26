@@ -163,7 +163,13 @@ pub(crate) fn validate_selected_map_fields(
         let Some(field) = source.iter().find(|field| field.id() == target.id()) else {
             continue;
         };
-        if crate::spec::is_map_selected_keys_field(target) {
+        // A persisted ROW comment can start with the selected-key marker.
+        // Its children are still ordinary field projections.
+        if let (DataType::Row(source_row), DataType::Row(target_row)) =
+            (field.data_type(), target.data_type())
+        {
+            validate_selected_map_fields(source_row.fields(), target_row.fields())?;
+        } else if crate::spec::is_map_selected_keys_field(target) {
             let (DataType::Map(map), DataType::Row(row)) = (field.data_type(), target.data_type())
             else {
                 return Err(invalid("Selected-key ROW requires a MAP source field"));
@@ -180,10 +186,6 @@ pub(crate) fn validate_selected_map_fields(
                     target.name()
                 )));
             }
-        } else if let (DataType::Row(source_row), DataType::Row(target_row)) =
-            (field.data_type(), target.data_type())
-        {
-            validate_selected_map_fields(source_row.fields(), target_row.fields())?;
         }
     }
     Ok(())
@@ -222,6 +224,28 @@ mod tests {
 
     fn path(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).into()).collect()
+    }
+
+    #[test]
+    fn row_comments_do_not_interfere_with_nested_map_validation() {
+        let mut source = fields();
+        source[0] = source[0]
+            .clone()
+            .with_description(Some("__PAIMON_MAP_SELECTED_KEYS:key1".into()));
+        let read = project_read_type(&source, &[path(&["profile", "attrs", "a"])]).unwrap();
+        validate_selected_map_fields(&source, &read).unwrap();
+
+        // The parent comment must not prevent checking the actual MAP request.
+        let DataType::Row(row) = read[0].data_type() else {
+            panic!()
+        };
+        let malformed = row.fields()[0]
+            .clone()
+            .with_description(Some("__PAIMON_MAP_SELECTED_KEYS:a;b".into()));
+        let invalid = read[0]
+            .clone()
+            .with_data_type(DataType::Row(RowType::new(vec![malformed])));
+        assert!(validate_selected_map_fields(&source, &[invalid]).is_err());
     }
 
     #[test]
