@@ -111,6 +111,10 @@ async fn percentiles_validate_foldable_arguments_even_for_empty_input() {
         "1.1",
         "array(0.5, 1.1)",
         "array('0.5','1')",
+        "CAST(NULL AS DECIMAL(39, 10))",
+        "array(CAST('0.3' AS DECIMAL(39, 39)), CAST(NULL AS DECIMAL(39, 39)))",
+        "CAST('-0.1' AS DECIMAL(39, 39))",
+        "CAST('1.1' AS DECIMAL(39, 38))",
     ] {
         assert_error(
             &ctx,
@@ -134,6 +138,12 @@ async fn percentiles_validate_foldable_arguments_even_for_empty_input() {
     assert_error(
         &ctx,
         "SELECT approx_percentile(v, p) FROM (VALUES (1, 0.5), (2, 0.6)) t(v, p)",
+        "constant",
+    )
+    .await;
+    assert_error(
+        &ctx,
+        "SELECT approx_percentile(v, p) FROM (VALUES (1, CAST('0.5' AS DECIMAL(39, 10)))) t(v, p)",
         "constant",
     )
     .await;
@@ -180,15 +190,44 @@ async fn invalid_parameters_are_rejected_before_limit_zero_eliminates_execution(
 async fn decimal_percentages_use_correctly_rounded_double_ranks() {
     let ctx = SQLContext::new();
     let rows = "(VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) t(v)";
-    assert_eq!(
-        value(
-            &ctx,
-            &format!("SELECT approx_percentile(v, CAST('0.3' AS DECIMAL(38,38))) FROM {rows}")
+    for (percentage, expected) in [
+        ("CAST('0.3' AS DECIMAL(38, 38))", 2),
+        ("CAST('0.3' AS DECIMAL(39, 39))", 2),
+        // Arrow's Float64 cast gives 0.30000000000000004, selecting rank 4 instead of 3.
+        ("CAST('0.3' AS DECIMAL(41, 41))", 2),
+        ("CAST('0.5' AS DECIMAL(50, 50))", 4),
+        ("CAST('0.3' AS DECIMAL(76, 76))", 2),
+        ("CAST('0.5' AS DECIMAL(39, 10))", 4),
+        ("CAST('0.1' AS DECIMAL(39, 39))", 0),
+    ] {
+        let sql = format!("SELECT approx_percentile(v, {percentage}) FROM {rows}");
+        assert_eq!(
+            value(&ctx, &sql).await,
+            ScalarValue::Int64(Some(expected)),
+            "{sql}"
+        );
+    }
+    for precision in [38, 39, 41, 76] {
+        let ty = format!("DECIMAL({precision}, {precision})");
+        let sql = format!(
+            "SELECT approx_percentile(v, array(CAST('0.3' AS {ty}), CAST('0.7' AS {ty}))) FROM {rows}"
+        );
+        assert_eq!(value(&ctx, &sql).await, ints(&[2, 6]), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn decimal256_window_percentages_are_validated_before_limit_zero() {
+    let ctx = SQLContext::new();
+    let sql = |p: &str| {
+        format!(
+            "SELECT approx_percentile(v, CAST('{p}' AS DECIMAL(39, 39))) OVER () \
+             FROM (VALUES (1)) t(v) LIMIT 0"
         )
-        .await,
-        ScalarValue::Int64(Some(2))
-    );
-    assert_eq!(value(&ctx, &format!("SELECT approx_percentile(v, array(CAST('0.3' AS DECIMAL(38,38)),CAST('0.7' AS DECIMAL(38,38)))) FROM {rows}")).await, ints(&[2,6]));
+    };
+    let batches = ctx.sql(&sql("0.3")).await.unwrap().collect().await.unwrap();
+    assert!(batches.iter().all(|batch| batch.num_rows() == 0));
+    assert_error(&ctx, &sql("-0.1"), "percentage").await;
 }
 
 #[tokio::test]
@@ -248,6 +287,12 @@ async fn null_empty_and_filter_contracts_follow_spark() {
 #[tokio::test]
 async fn numeric_and_temporal_results_keep_the_input_type() {
     let ctx = SQLContext::new();
+    assert_error(
+        &ctx,
+        "SELECT approx_percentile(CAST('1' AS DECIMAL(39, 2)), 0.5)",
+        "Spark decimal precision between 1 and 38",
+    )
+    .await;
     for (ty, expected) in [
         ("TINYINT", ScalarValue::Int8(Some(1))),
         ("SMALLINT", ScalarValue::Int16(Some(1))),
