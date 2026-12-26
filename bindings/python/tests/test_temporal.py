@@ -22,7 +22,7 @@ from fractions import Fraction
 
 import pyarrow as pa
 import pytest
-from pypaimon_rust import temporal_match
+from pypaimon_rust import TemporalGroups, TemporalWindows, temporal_match
 
 
 def call(times, targets, mode="nearest", starts=None, ends=None, dtype=pa.int64(), **kwargs):
@@ -178,3 +178,29 @@ def test_distances_may_span_the_entire_timestamp_range():
     assert call([low], [high], tolerance=high - low - 1)["first"] == [-1]
     assert call([low, high], [low], "window", following=1 << 64,
                 right_closed=False) == {"first": [0], "second": [2]}
+
+
+def test_composite_temporal_groups():
+    keys = pa.record_batch({"a": ["ab", "ab", "a"], "b": ["c", "c", "bc"]})
+    groups = TemporalGroups(keys)
+    targets = pa.record_batch({"a": ["a", "x", "ab"], "b": ["bc", "z", "c"]})
+    assert groups.bounds(targets).to_pydict() == {"start": [2, 0, 0], "end": [3, 0, 2]}
+    with pytest.raises(ValueError):
+        TemporalGroups(keys.take([0, 2, 1]))
+
+
+def test_temporal_windows():
+    windows = TemporalWindows(pa.array([5, 1, 2, -1, 1]), pa.array([6, 3, 4, -1, 4]), 6)
+    assert windows.indices().to_pylist() == [1, 2, 3, 5]
+    values = pa.array([4, None, 2, None])
+    for op, expected in {
+        'count': [0, 1, 1, 0, 2], 'mean': [None, 4., 2., None, 3.],
+        'first': [None, 4, 2, None, 4], 'last': [None, 4, 2, None, 2],
+        'min': [None, 4, 2, None, 2], 'max': [None, 4, 2, None, 4],
+    }.items():
+        assert windows.aggregate(values, op).to_pylist() == expected
+    assert windows.aggregate(pa.array([[1], None, [2], None]), 'last').to_pylist()[-1] == [2]
+    with pytest.raises(ValueError):
+        TemporalWindows(pa.array([1]), pa.array([3]), 2)
+    with pytest.raises(ValueError):
+        windows.aggregate(values.slice(0, 2), "min")

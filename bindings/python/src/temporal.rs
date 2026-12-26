@@ -17,6 +17,9 @@
 
 //! Batch temporal matching over sorted, non-null integer or floating-point keys.
 
+mod groups;
+pub use groups::{TemporalGroups, TemporalWindows};
+
 use arrow::array::{Array, ArrayData, Int64Array, PrimitiveArray};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Int64Type};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
