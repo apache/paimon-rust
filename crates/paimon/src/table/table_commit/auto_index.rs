@@ -166,7 +166,7 @@ impl TableCommit {
                     }
                     messages.extend(plan.deletions);
                 }
-                Ok(())
+                commit.validate_shard_owners(&messages)
             }
             .await;
             if let Err(error) = prepared {

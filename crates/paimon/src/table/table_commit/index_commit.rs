@@ -78,32 +78,6 @@ pub(super) enum IndexDomain {
     PrimaryKeyLevel,
 }
 
-// All files of a custom shard come from one writer. Check this before
-// flattening messages, so two tasks cannot publish the same range.
-pub(super) fn validate_shard_owners(messages: &[CommitMessage]) -> Result<()> {
-    if messages.len() < 2 {
-        return Ok(());
-    }
-    let mut owners = HashMap::new();
-    for (owner, message) in messages.iter().enumerate() {
-        for file in &message.new_index_files {
-            let Some(key) = custom_shard_key(file) else {
-                continue;
-            };
-            if owners
-                .insert(key, owner)
-                .is_some_and(|other| other != owner)
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: "Multiple tasks produced the same index shard".into(),
-                    source: None,
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
 impl IndexDomain {
     pub(super) fn index_type(self, entry: &IndexManifestEntry) -> &str {
         let kind = &entry.index_file.index_type;
@@ -131,6 +105,25 @@ pub(super) struct ResolvedIndexes {
 }
 
 impl TableCommit {
+    // Once flattened, files from two competing builds look like siblings.
+    pub(super) fn validate_shard_owners(&self, messages: &[CommitMessage]) -> Result<()> {
+        if messages.len() < 2 || self.direct_index_domain() != IndexDomain::GlobalRowIds {
+            return Ok(());
+        }
+        let mut owners = HashMap::new();
+        for (owner, message) in messages.iter().enumerate() {
+            for key in message.new_index_files.iter().filter_map(custom_shard_key) {
+                if *owners.entry(key).or_insert(owner) != owner {
+                    return Err(crate::Error::DataInvalid {
+                        message: "Multiple tasks produced the same index shard".into(),
+                        source: None,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn direct_index_domain(&self) -> IndexDomain {
         if self.row_tracking_enabled && self.table.schema().primary_keys().is_empty() {
             IndexDomain::GlobalRowIds
@@ -368,22 +361,15 @@ impl TableCommit {
         }
         // Every rotated file advertises the whole row range. Leaving one
         // behind would hide the missing rows from both scans and rebuilds.
-        if !retired_shards.is_empty()
-            && all.iter().any(|entry| {
-                custom_shard_key(&entry.index_file).is_some_and(|key| retired_shards.contains(&key))
-            })
-        {
-            return Err(crate::Error::DataInvalid {
-                message: "Cannot partially delete an index shard".into(),
-                source: None,
-            });
-        }
-        if !retired_runs.is_empty() {
+        if !retired_runs.is_empty() || !retired_shards.is_empty() {
             for entry in &all {
-                if sorted_run_key(entry).is_some_and(|key| retired_runs.contains(&key)) {
+                if sorted_run_key(entry).is_some_and(|key| retired_runs.contains(&key))
+                    || custom_shard_key(&entry.index_file)
+                        .is_some_and(|key| retired_shards.contains(&key))
+                {
                     return Err(crate::Error::DataInvalid {
                         message: format!(
-                            "Cannot partially delete a sorted global index run. File '{}' would remain.",
+                            "Cannot partially delete an index shard. File '{}' would remain.",
                             entry.index_file.file_name
                         ),
                         source: None,
@@ -584,11 +570,10 @@ impl IndexDomain {
                     if self != Self::GlobalRowIds || custom_shard_key(&first.index_file).is_none() {
                         return Err(global_index_overlap_error(first, meta, other, other_meta));
                     }
+                    // Siblings belong to one message, so partition and bucket already match.
                     let mut names = HashSet::new();
                     for (entry, part) in run {
                         if part.source_meta != meta.source_meta
-                            || entry.partition != first.partition
-                            || entry.bucket != first.bucket
                             || !names.insert(&entry.index_file.file_name)
                         {
                             return Err(global_index_overlap_error(first, meta, entry, part));

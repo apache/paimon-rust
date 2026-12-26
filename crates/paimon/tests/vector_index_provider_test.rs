@@ -312,7 +312,16 @@ async fn custom_index_build_search_and_drop() {
         .unwrap()
         .is_empty());
     build.with_options(HashMap::new());
-    commit_multi_file_shard(&table, build.build().await.unwrap()).await;
+    let prepared = build.build().await.unwrap();
+    let mut duplicate = prepared.clone();
+    duplicate.extend(build.build().await.unwrap());
+    assert!(TableCommit::new(table.clone(), "duplicate".into())
+        .commit(duplicate)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("Multiple tasks"));
+    commit_multi_file_shard(&table, prepared).await;
     append([None, Some(6.)]).await;
     assert_eq!(build.execute().await.unwrap(), 1);
     assert_eq!(build.execute().await.unwrap(), 0);
@@ -396,17 +405,6 @@ async fn commit_multi_file_shard(table: &Table, prepared: Vec<CommitMessage>) {
     assert_eq!(prepared.len(), 1);
     assert_eq!(prepared[0].new_index_files.len(), 2);
     let commit = |user: &str| TableCommit::new(table.clone(), user.to_owned());
-    let mut separate = prepared.clone();
-    let mut second = separate[0].clone();
-    second.new_index_files.remove(0);
-    separate[0].new_index_files.pop();
-    separate.push(second);
-    assert!(commit("duplicate")
-        .commit(separate)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("Multiple tasks"));
     let mut overlap = prepared.clone();
     overlap[0].new_index_files[1]
         .global_index_meta
