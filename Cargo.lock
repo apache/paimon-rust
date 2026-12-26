@@ -5848,6 +5848,8 @@ dependencies = [
  "datafusion",
  "datafusion-ffi",
  "futures",
+ "num-rational",
+ "num-traits",
  "paimon",
  "paimon-datafusion",
  "paimon-vindex-core",

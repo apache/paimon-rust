@@ -39,6 +39,8 @@ chrono = "0.4.38"
 datafusion = { workspace = true }
 datafusion-ffi = { workspace = true }
 futures = "0.3"
+num-rational = "0.4"
+num-traits = "0.2"
 paimon = { path = "../../crates/paimon", features = ["storage-all", "internal-api"] }
 paimon-datafusion = { path = "../../crates/integrations/datafusion" }
 paimon-vindex-core = "0.7.0"

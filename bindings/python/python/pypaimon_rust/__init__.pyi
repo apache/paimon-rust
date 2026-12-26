@@ -27,6 +27,11 @@ import pyarrow
 from . import data as data, datafusion as datafusion
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
+def temporal_interpolate(
+    before: pyarrow.Array, after: pyarrow.Array, targets: pyarrow.Array,
+    left: pyarrow.Array, right: pyarrow.Array,
+) -> pyarrow.Array: ...
+
 class ForkSafetyError(RuntimeError): ...
 
 class RowIdExistenceConflict(RuntimeError):
