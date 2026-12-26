@@ -722,7 +722,9 @@ impl FromStr for BinaryType {
 impl BinaryType {
     pub const MIN_LENGTH: usize = 1;
 
-    pub const MAX_LENGTH: usize = usize::MAX;
+    // Aligned with Java `BinaryType.MAX_LENGTH = Integer.MAX_VALUE`, which Java's
+    // `DataTypeJsonParser` cannot exceed either.
+    pub const MAX_LENGTH: usize = i32::MAX as usize;
 
     pub const DEFAULT_LENGTH: usize = 1;
 
@@ -731,9 +733,13 @@ impl BinaryType {
     }
 
     pub fn with_nullable(nullable: bool, length: usize) -> Result<Self, Error> {
-        if length < Self::MIN_LENGTH {
+        if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&length) {
             return DataTypeInvalidSnafu {
-                message: "Binary string length must be at least 1.".to_string(),
+                message: format!(
+                    "Binary string length must be between {} and {} (both inclusive).",
+                    Self::MIN_LENGTH,
+                    Self::MAX_LENGTH
+                ),
             }
             .fail();
         }
@@ -3038,6 +3044,7 @@ mod tests {
         assert_eq!(VarCharType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE);
         assert_eq!(VarBinaryType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE);
         assert_eq!(CharType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE as usize);
+        assert_eq!(BinaryType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE as usize);
 
         assert_eq!(VarCharType::string_type().to_string(), STRING_TYPE_NAME);
 
@@ -3463,6 +3470,7 @@ mod tests {
             "VARCHAR(4294967295)",
             "CHAR(0)",
             "BINARY(0)",
+            "BINARY(2147483648)",
             "VARBINARY(0)",
             "VARBINARY(2147483648)",
             "TIME(10)",
@@ -3484,6 +3492,7 @@ mod tests {
             "CHAR(256)",
             "CHAR(2147483647)",
             "BINARY(1)",
+            "BINARY(2147483647)",
             "VARBINARY(1)",
             "VARBINARY(2147483647)",
             "TIME(9)",
