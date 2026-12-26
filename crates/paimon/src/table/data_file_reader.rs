@@ -218,6 +218,45 @@ impl DataFileReader {
         Ok(projected)
     }
 
+    /// Resolve the logical `_SEQUENCE_NUMBER` stamped onto a primary-key data
+    /// file when `sequence.snapshot-ordering` is enabled.
+    ///
+    /// Java stamps an APPEND file at commit with the snapshot id, so every row
+    /// in the file has the same logical sequence regardless of the physical
+    /// `_SEQUENCE_NUMBER` stored by the writer. A COMPACT file already
+    /// materializes the winning snapshot id per row, so its physical sequences
+    /// must survive. Only primary-key KV files carry `_VALUE_KIND`; append-only,
+    /// data-evolution and row-tracking files must never activate this override.
+    fn snapshot_sequence_for_file(
+        &self,
+        file_meta: &DataFileMeta,
+        data_schema_fields: &[DataField],
+        options: &crate::spec::CoreOptions,
+    ) -> crate::Result<Option<i64>> {
+        if !options.snapshot_sequence_ordering()?
+            || options.row_tracking_enabled()
+            || options.data_evolution_enabled()
+            || !data_schema_fields
+                .iter()
+                .any(|field| field.id() == crate::spec::VALUE_KIND_FIELD_ID)
+        {
+            return Ok(None);
+        }
+        match file_meta.file_source {
+            Some(source) if source == crate::spec::FileSource::Append as i32 => {
+                Ok(Some(file_meta.min_sequence_number))
+            }
+            Some(source) if source == crate::spec::FileSource::Compact as i32 => Ok(None),
+            _ => Err(Error::DataInvalid {
+                message: format!(
+                    "sequence.snapshot-ordering requires a known file_source for {}",
+                    file_meta.file_name
+                ),
+                source: None,
+            }),
+        }
+    }
+
     pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
         debug_assert!(blob_parallelism > 0);
         self.blob_parallelism = blob_parallelism;
@@ -597,15 +636,34 @@ impl DataFileReader {
         let mut read_type = output_read_type.clone();
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
-        let predicates = self.predicates.clone();
         let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
         let data_schema_fields =
             self.physical_data_fields(&file_meta, &file_fields, data_schema_fields.as_deref())?;
         let projects_row_id = read_type
             .iter()
             .any(|field| field.name() == ROW_ID_FIELD_NAME);
-        let row_tracking_enabled =
-            crate::spec::CoreOptions::new(&self.table_options).row_tracking_enabled();
+        let options = crate::spec::CoreOptions::new(&self.table_options);
+        let row_tracking_enabled = options.row_tracking_enabled();
+        let snapshot_sequence =
+            self.snapshot_sequence_for_file(&file_meta, &data_schema_fields, &options)?;
+        // An APPEND file's logical `_SEQUENCE_NUMBER` is the file-level stamp,
+        // not the stale physical value. Fold every `_SEQUENCE_NUMBER` leaf
+        // against that constant before pushdown so a format reader never
+        // filters on (or reads) the physical column.
+        let mut predicates = self.predicates.clone();
+        if let Some(sequence) = snapshot_sequence {
+            let mut folded = Vec::with_capacity(predicates.len());
+            for predicate in &predicates {
+                let predicate = fold_snapshot_sequence_predicate(predicate, sequence);
+                if matches!(predicate, Predicate::AlwaysFalse) {
+                    return Ok(futures::stream::empty().boxed());
+                }
+                if !matches!(predicate, Predicate::AlwaysTrue) {
+                    folded.push(predicate);
+                }
+            }
+            predicates = folded;
+        }
         let mut refs = Vec::new();
         for predicate in &predicates {
             crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut refs);
@@ -637,6 +695,10 @@ impl DataFileReader {
         let partition_predicate =
             references_partition_fields(&refs, &table_fields, &partition_fields);
         let requires_unfiltered_read = evolved_predicate
+            || (snapshot_sequence.is_some()
+                && refs
+                    .iter()
+                    .any(|(name, _)| *name == crate::spec::SEQUENCE_NUMBER_FIELD_NAME))
             || (projects_row_id
                 && predicates
                     .iter()
@@ -727,6 +789,12 @@ impl DataFileReader {
         {
             // Dedicated files carry the sequence in their metadata. Do not
             // bind a synthetic field to a Vortex physical projection.
+            projected_read_fields
+                .retain(|field| field.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
+        }
+        if snapshot_sequence.is_some() {
+            // The logical sequence is synthesized from metadata below, so never
+            // read or decode the stale physical `_SEQUENCE_NUMBER` column.
             projected_read_fields
                 .retain(|field| field.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
         }
@@ -875,6 +943,12 @@ impl DataFileReader {
                             selected_row_ids.as_mut(),
                         )?));
                         continue;
+                    }
+                    if let Some(sequence) = snapshot_sequence {
+                        if read_type[i].id() == crate::spec::SEQUENCE_NUMBER_FIELD_ID {
+                            columns.push(Arc::new(Int64Array::from(vec![sequence; num_rows])));
+                            continue;
+                        }
                     }
 
                     // The field the decoded column comes from: through the
@@ -1038,8 +1112,16 @@ impl DataFileReader {
         let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
         let file_fields = data_fields.clone().unwrap_or_else(|| table_fields.clone());
         let data_schema_fields = self.physical_data_fields(&file_meta, &file_fields, None)?;
+        let options = crate::spec::CoreOptions::new(&self.table_options);
+        let snapshot_sequence =
+            self.snapshot_sequence_for_file(&file_meta, &data_schema_fields, &options)?;
         // What the reader is asked for.
-        let projected_read_fields = self.projected_data_fields(&data_schema_fields, &read_type)?;
+        let mut projected_read_fields =
+            self.projected_data_fields(&data_schema_fields, &read_type)?;
+        if snapshot_sequence.is_some() {
+            projected_read_fields
+                .retain(|field| field.id() != crate::spec::SEQUENCE_NUMBER_FIELD_ID);
+        }
         let path_to_read = split.data_file_path(&file_meta);
         let configured_reader = create_format_reader_with_budget(
             &path_to_read,
@@ -1102,22 +1184,106 @@ impl DataFileReader {
                 )
                 .await?;
 
+            let projection = FileBatchProjection {
+                target_schema: &target_schema,
+                read_type: &read_type,
+                table_fields: &table_fields,
+                index_mapping: index_mapping.as_deref(),
+                source_fields: source_fields.as_deref(),
+                partition: (split.partition(), &partition_fields),
+                snapshot_sequence,
+            };
             while let Some(batch) = batch_stream.next().await {
                 let batch = batch?;
-                let result = project_file_batch(
-                    &batch,
-                    &target_schema,
-                    &read_type,
-                    &table_fields,
-                    index_mapping.as_deref(),
-                    source_fields.as_deref(),
-                    (split.partition(), &partition_fields),
-                )?;
-                yield result;
+                yield project_file_batch(&batch, &projection)?;
             }
         }
         .boxed())
     }
+}
+
+/// Fold a predicate containing [`Predicate::Leaf`] references to the logical
+/// `_SEQUENCE_NUMBER` against a file-level stamped constant.
+///
+/// Any unfoldable `_SEQUENCE_NUMBER` leaf is preserved in the result, so the
+/// caller sees `_SEQUENCE_NUMBER` among the remaining predicate references and
+/// forces [`DataFileReader`] to evaluate the predicate after the sequence
+/// override instead of pushing it to the format reader.
+fn fold_snapshot_sequence_predicate(predicate: &Predicate, sequence: i64) -> Predicate {
+    match predicate {
+        Predicate::Leaf {
+            column,
+            data_type,
+            op,
+            literals,
+            ..
+        } if column == crate::spec::SEQUENCE_NUMBER_FIELD_NAME => {
+            match evaluate_sequence_leaf(*op, literals, data_type, sequence) {
+                Some(true) => Predicate::AlwaysTrue,
+                Some(false) => Predicate::AlwaysFalse,
+                None => predicate.clone(),
+            }
+        }
+        Predicate::Leaf { .. } | Predicate::NestedLeaf { .. } => predicate.clone(),
+        Predicate::And(children) => {
+            let mut folded = Vec::with_capacity(children.len());
+            for child in children {
+                let child = fold_snapshot_sequence_predicate(child, sequence);
+                if matches!(child, Predicate::AlwaysFalse) {
+                    return Predicate::AlwaysFalse;
+                }
+                if !matches!(child, Predicate::AlwaysTrue) {
+                    folded.push(child);
+                }
+            }
+            Predicate::and(folded)
+        }
+        Predicate::Or(children) => {
+            let mut folded = Vec::with_capacity(children.len());
+            for child in children {
+                let child = fold_snapshot_sequence_predicate(child, sequence);
+                if matches!(child, Predicate::AlwaysTrue) {
+                    return Predicate::AlwaysTrue;
+                }
+                if !matches!(child, Predicate::AlwaysFalse) {
+                    folded.push(child);
+                }
+            }
+            Predicate::or(folded)
+        }
+        Predicate::Not(inner) => match fold_snapshot_sequence_predicate(inner, sequence) {
+            Predicate::AlwaysTrue => Predicate::AlwaysFalse,
+            Predicate::AlwaysFalse => Predicate::AlwaysTrue,
+            other => Predicate::Not(Box::new(other)),
+        },
+        Predicate::AlwaysTrue | Predicate::AlwaysFalse => predicate.clone(),
+    }
+}
+
+/// Evaluate one `_SEQUENCE_NUMBER` leaf against the non-null constant value.
+/// Uses the same exact evaluator as the post-read residual so operators have
+/// identical semantics. Returns `None` when the leaf cannot be evaluated, so
+/// the caller can keep it for residual filtering instead of mis-folding it.
+fn evaluate_sequence_leaf(
+    op: crate::spec::PredicateOperator,
+    literals: &[crate::spec::Datum],
+    data_type: &DataType,
+    sequence: i64,
+) -> Option<bool> {
+    let array: arrow_array::ArrayRef = Arc::new(Int64Array::from(vec![sequence]));
+    // The logical `_SEQUENCE_NUMBER` column is always BIGINT. Any predicate
+    // bound to another type is evaluated against BIGINT when its literal is
+    // representable; otherwise evaluation fails and the leaf falls back to the
+    // post-read residual.
+    let eval_type = if matches!(data_type, DataType::BigInt(_)) {
+        data_type.clone()
+    } else {
+        DataType::BigInt(crate::spec::BigIntType::new())
+    };
+    let mask =
+        crate::arrow::residual::evaluate_exact_leaf_predicate(&array, &eval_type, op, literals)
+            .ok()?;
+    Some(mask.is_valid(0) && mask.value(0))
 }
 
 /// Filtering may have masked a column or marked a BLOB as resolved. Preserve
@@ -1221,25 +1387,45 @@ pub(super) fn missing_file_column(
     }
 }
 
-/// Project one decoded file `batch` onto `target_schema`, resolving each target
-/// column through the field-ID `index_mapping` (or by name when the file schema
-/// matches the table schema), casting on type mismatch and null-filling absent
-/// columns. Unlike the inline projection in
+struct FileBatchProjection<'a> {
+    target_schema: &'a Arc<arrow_schema::Schema>,
+    read_type: &'a [DataField],
+    table_fields: &'a [DataField],
+    index_mapping: Option<&'a [i32]>,
+    source_fields: Option<&'a [DataField]>,
+    partition: (&'a crate::spec::BinaryRow, &'a [DataField]),
+    snapshot_sequence: Option<i64>,
+}
+
+/// Project one decoded file `batch` onto `projection.target_schema`, resolving
+/// each target column through the field-ID `index_mapping` (or by name when the
+/// file schema matches the table schema), casting on type mismatch and
+/// null-filling absent columns. Unlike the inline projection in
 /// [`DataFileReader::read_single_file_stream`], this never materializes `_ROW_ID`:
 /// the local-selection PK-vector read path never projects it.
 fn project_file_batch(
     batch: &RecordBatch,
-    target_schema: &Arc<arrow_schema::Schema>,
-    read_type: &[DataField],
-    table_fields: &[DataField],
-    index_mapping: Option<&[i32]>,
-    source_fields: Option<&[DataField]>,
-    partition: (&crate::spec::BinaryRow, &[DataField]),
+    projection: &FileBatchProjection<'_>,
 ) -> crate::Result<RecordBatch> {
+    let FileBatchProjection {
+        target_schema,
+        read_type,
+        table_fields,
+        index_mapping,
+        source_fields,
+        partition,
+        snapshot_sequence,
+    } = *projection;
     let num_rows = batch.num_rows();
     let batch_schema = batch.schema();
     let mut columns: Vec<Arc<dyn Array>> = Vec::with_capacity(target_schema.fields().len());
     for (i, target_field) in target_schema.fields().iter().enumerate() {
+        if let Some(sequence) = snapshot_sequence {
+            if read_type[i].id() == crate::spec::SEQUENCE_NUMBER_FIELD_ID {
+                columns.push(Arc::new(Int64Array::from(vec![sequence; num_rows])));
+                continue;
+            }
+        }
         let source_field: Option<&DataField> = if let Some(idx_map) = index_mapping {
             let data_idx = idx_map[i];
             if data_idx == NULL_FIELD_INDEX {
@@ -1701,6 +1887,7 @@ mod row_tests {
     use crate::spec::{
         is_variant_extraction_row_type, variant_extraction_row, BigIntType, BinaryRow,
         DataFileMeta, DataType, Datum, IntType, Predicate, PredicateBuilder, RowType, VarCharType,
+        SEQUENCE_NUMBER_FIELD_NAME,
     };
     use crate::table::source::DataSplitBuilder;
     use crate::variant::variant_shredding_type;
@@ -2680,6 +2867,247 @@ mod row_tests {
         for format in ["row", "parquet"] {
             assert_row_id_with_data_predicate(format).await;
         }
+    }
+
+    #[tokio::test]
+    async fn local_ranges_snapshot_sequence_override_respects_file_source() {
+        let logical_fields = vec![
+            field(0, "id", DataType::Int(IntType::new())),
+            field(1, "value", DataType::Int(IntType::new())),
+        ];
+        let sequence_field = crate::spec::sequence_number_data_field();
+        let physical_fields = vec![
+            logical_fields[0].clone(),
+            logical_fields[1].clone(),
+            sequence_field.clone(),
+            field(
+                crate::spec::VALUE_KIND_FIELD_ID,
+                crate::spec::VALUE_KIND_FIELD_NAME,
+                DataType::TinyInt(crate::spec::TinyIntType::new()),
+            ),
+        ];
+        let schema = build_target_arrow_schema(&physical_fields).unwrap();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![7, 8])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![Some(0), Some(1)])),
+                Arc::new(arrow_array::Int8Array::from(vec![Some(0), Some(0)])),
+            ],
+        )
+        .unwrap();
+
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let table_path = "memory:/local_ranges_snapshot_sequence";
+        let bucket_path = format!("{table_path}/bucket-0");
+        let file_name = "part-0.parquet";
+        let output = file_io
+            .new_output(&format!("{bucket_path}/{file_name}"))
+            .unwrap();
+        let mut writer = create_format_writer(&output, schema, "zstd", 1, None, None, None)
+            .await
+            .unwrap();
+        writer.write(&batch).await.unwrap();
+        let file_size = writer.close().await.unwrap().file_size as i64;
+
+        let schema_id = 1;
+        let make_split = |file: DataFileMeta| {
+            DataSplitBuilder::new()
+                .with_snapshot(1)
+                .with_partition(BinaryRow::new(0))
+                .with_bucket(0)
+                .with_bucket_path(bucket_path.clone())
+                .with_total_buckets(1)
+                .with_data_files(vec![file])
+                .build()
+                .unwrap()
+        };
+        let mut append_file = data_file(file_name, file_size, 2, schema_id);
+        append_file.min_sequence_number = 1;
+        append_file.max_sequence_number = 1;
+        append_file.file_source = Some(crate::spec::FileSource::Append as i32);
+        let split = make_split(append_file.clone());
+
+        let make_reader = |read_type: Vec<DataField>| {
+            DataFileReader::new(
+                file_io.clone(),
+                SchemaManager::new(file_io.clone(), table_path.to_string()),
+                schema_id,
+                logical_fields.clone(),
+                {
+                    let physical_fields = physical_fields.clone();
+                    move |_| Ok(physical_fields.clone())
+                },
+                read_type,
+                Vec::new(),
+            )
+            .with_table_options(Arc::new(HashMap::from([(
+                "sequence.snapshot-ordering".to_string(),
+                "true".to_string(),
+            )])))
+        };
+        let sequence_of = |batches: &[RecordBatch]| -> Vec<i64> {
+            batches
+                .iter()
+                .flat_map(|batch| {
+                    let index = batch.schema().index_of(SEQUENCE_NUMBER_FIELD_NAME).unwrap();
+                    let array = batch
+                        .column(index)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap();
+                    (0..array.len()).map(|i| array.value(i)).collect::<Vec<_>>()
+                })
+                .collect()
+        };
+
+        let read_type = vec![logical_fields[0].clone(), sequence_field.clone()];
+        let reader = make_reader(read_type);
+        let batches = reader
+            .read_single_file_stream_local(&split, append_file.clone(), None, None, vec![0, 1])
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(sequence_of(&batches), vec![1, 1]);
+
+        // Projecting only `_SEQUENCE_NUMBER` still preserves row count.
+        let only_sequence = make_reader(vec![sequence_field.clone()]);
+        let batches = only_sequence
+            .read_single_file_stream_local(&split, append_file.clone(), None, None, vec![0, 1])
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(sequence_of(&batches), vec![1, 1]);
+
+        // COMPACT keeps the physical per-row sequences.
+        let mut compact_file = append_file;
+        compact_file.file_source = Some(crate::spec::FileSource::Compact as i32);
+        let compact_split = make_split(compact_file.clone());
+        let reader = make_reader(vec![sequence_field.clone()]);
+        let batches = reader
+            .read_single_file_stream_local(&compact_split, compact_file, None, None, vec![0, 1])
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(sequence_of(&batches), vec![0, 1]);
+
+        // Missing file_source is rejected only for primary-key snapshot reads.
+        let mut missing_source = split.data_files()[0].clone();
+        missing_source.file_source = None;
+        let missing_split = make_split(missing_source.clone());
+        let error = make_reader(vec![sequence_field.clone()])
+            .read_single_file_stream_local(
+                &missing_split,
+                missing_source.clone(),
+                None,
+                None,
+                vec![0, 1],
+            )
+            .err()
+            .expect("missing file_source must be rejected");
+        assert!(
+            error.to_string().contains("file_source") && error.to_string().contains(file_name),
+            "unexpected error: {error}"
+        );
+
+        // Without _VALUE_KIND the file is not a KV file, so the option is inert
+        // and the missing source is not an error.
+        let plain_fields = vec![logical_fields[0].clone(), sequence_field.clone()];
+        let plain_schema = build_target_arrow_schema(&plain_fields).unwrap();
+        let plain_batch = RecordBatch::try_new(
+            plain_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![7, 8])),
+                Arc::new(Int64Array::from(vec![Some(0), Some(1)])),
+            ],
+        )
+        .unwrap();
+        let plain_name = "plain.parquet";
+        let plain_output = file_io
+            .new_output(&format!("{bucket_path}/{plain_name}"))
+            .unwrap();
+        let mut writer =
+            create_format_writer(&plain_output, plain_schema, "zstd", 1, None, None, None)
+                .await
+                .unwrap();
+        writer.write(&plain_batch).await.unwrap();
+        let plain_size = writer.close().await.unwrap().file_size as i64;
+        let mut plain_file = data_file(plain_name, plain_size, 2, schema_id);
+        plain_file.file_source = None;
+        let plain_split = make_split(plain_file.clone());
+        let plain_reader = DataFileReader::new(
+            file_io.clone(),
+            SchemaManager::new(file_io.clone(), table_path.to_string()),
+            schema_id,
+            logical_fields,
+            {
+                let plain_fields = plain_fields.clone();
+                move |_| Ok(plain_fields.clone())
+            },
+            vec![sequence_field.clone()],
+            Vec::new(),
+        )
+        .with_table_options(Arc::new(HashMap::from([(
+            "sequence.snapshot-ordering".to_string(),
+            "true".to_string(),
+        )])));
+        let batches = plain_reader
+            .read_single_file_stream_local(&plain_split, plain_file, None, None, vec![0, 1])
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(sequence_of(&batches), vec![0, 1]);
+
+        // Row-tracking tables are never treated as KV files either, even if a
+        // physical `_VALUE_KIND` column is present and the source is missing.
+        let row_tracking_reader = DataFileReader::new(
+            file_io.clone(),
+            SchemaManager::new(file_io.clone(), table_path.to_string()),
+            schema_id,
+            vec![
+                field(0, "id", DataType::Int(IntType::new())),
+                field(1, "value", DataType::Int(IntType::new())),
+            ],
+            {
+                let physical_fields = physical_fields.clone();
+                move |_| {
+                    let mut fields = physical_fields.clone();
+                    fields.push(field(
+                        crate::spec::ROW_ID_FIELD_ID,
+                        crate::spec::ROW_ID_FIELD_NAME,
+                        DataType::BigInt(BigIntType::new()),
+                    ));
+                    Ok(fields)
+                }
+            },
+            vec![sequence_field.clone()],
+            Vec::new(),
+        )
+        .with_table_options(Arc::new(HashMap::from([
+            ("sequence.snapshot-ordering".to_string(), "true".to_string()),
+            ("row-tracking.enabled".to_string(), "true".to_string()),
+        ])));
+        let mut row_tracking_file = missing_source.clone();
+        row_tracking_file.file_source = None;
+        let row_tracking_split = make_split(row_tracking_file.clone());
+        let batches = row_tracking_reader
+            .read_single_file_stream_local(
+                &row_tracking_split,
+                row_tracking_file,
+                None,
+                None,
+                vec![0, 1],
+            )
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(sequence_of(&batches), vec![0, 1]);
     }
 }
 
@@ -4240,6 +4668,141 @@ mod tests {
 
         assert_eq!(batches.iter().map(|b| b.num_columns()).max(), Some(1));
         assert!(collect_ids(&batches).is_empty());
+    }
+
+    #[test]
+    fn fold_snapshot_sequence_predicate_simplifies_sequence_leaves() {
+        let id = data_field(0, "id", DataType::Int(IntType::new()));
+        let sequence = crate::spec::sequence_number_data_field();
+        let fields = vec![id.clone(), sequence.clone()];
+        let builder = PredicateBuilder::new(&fields);
+        let id_eq = builder.equal("id", Datum::Int(7)).unwrap();
+        let seq_eq = |value: i64| {
+            builder
+                .equal(crate::spec::SEQUENCE_NUMBER_FIELD_NAME, Datum::Long(value))
+                .unwrap()
+        };
+
+        // A matching sequence conjunct folds away, leaving the non-sequence
+        // predicate intact for pushdown.
+        assert_eq!(
+            fold_snapshot_sequence_predicate(&Predicate::and(vec![id_eq.clone(), seq_eq(1)]), 1),
+            id_eq
+        );
+        assert_eq!(
+            fold_snapshot_sequence_predicate(&Predicate::and(vec![id_eq.clone(), seq_eq(0)]), 1),
+            Predicate::AlwaysFalse
+        );
+        assert_eq!(
+            fold_snapshot_sequence_predicate(&Predicate::or(vec![id_eq.clone(), seq_eq(1)]), 1),
+            Predicate::AlwaysTrue
+        );
+        assert_eq!(
+            fold_snapshot_sequence_predicate(&Predicate::or(vec![id_eq.clone(), seq_eq(0)]), 1),
+            id_eq
+        );
+
+        // An unfoldable `_SEQUENCE_NUMBER` leaf is preserved so the caller can
+        // route the predicate to the post-read residual instead of swallowing it.
+        let unfoldable = [
+            Predicate::Leaf {
+                column: crate::spec::SEQUENCE_NUMBER_FIELD_NAME.to_string(),
+                index: 1,
+                data_type: sequence.data_type().clone(),
+                op: PredicateOperator::Eq,
+                literals: vec![],
+            },
+            Predicate::Leaf {
+                column: crate::spec::SEQUENCE_NUMBER_FIELD_NAME.to_string(),
+                index: 1,
+                data_type: sequence.data_type().clone(),
+                op: PredicateOperator::BBoxIntersects,
+                literals: vec![],
+            },
+        ];
+        for leaf in unfoldable {
+            let folded = fold_snapshot_sequence_predicate(&leaf, 1);
+            assert_eq!(folded, leaf);
+            let mut refs = Vec::new();
+            crate::arrow::residual::collect_predicate_leaf_refs(&folded, &mut refs);
+            assert!(
+                refs.iter()
+                    .any(|(name, _)| *name == crate::spec::SEQUENCE_NUMBER_FIELD_NAME),
+                "unfoldable sequence leaf must remain visible to requires_unfiltered_read"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_sequence_false_folds_to_empty_without_opening_file() {
+        let logical_fields = vec![
+            data_field(0, "id", DataType::Int(IntType::new())),
+            data_field(1, "value", DataType::Int(IntType::new())),
+        ];
+        let sequence_field = crate::spec::sequence_number_data_field();
+        let physical_fields = vec![
+            logical_fields[0].clone(),
+            logical_fields[1].clone(),
+            sequence_field.clone(),
+            data_field(
+                crate::spec::VALUE_KIND_FIELD_ID,
+                crate::spec::VALUE_KIND_FIELD_NAME,
+                DataType::TinyInt(crate::spec::TinyIntType::new()),
+            ),
+        ];
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let table_path = "memory:/snapshot_sequence_empty";
+        let bucket_path = format!("{table_path}/bucket-0");
+        let mut append_file = data_file("missing.parquet", 1, 2, 0);
+        append_file.min_sequence_number = 1;
+        append_file.max_sequence_number = 1;
+        append_file.file_source = Some(crate::spec::FileSource::Append as i32);
+        let split = DataSplitBuilder::new()
+            .with_snapshot(1)
+            .with_partition(crate::spec::BinaryRow::new(0))
+            .with_bucket(0)
+            .with_bucket_path(bucket_path)
+            .with_total_buckets(1)
+            .with_data_files(vec![append_file])
+            .build()
+            .unwrap();
+
+        let mut predicate_fields = logical_fields.clone();
+        predicate_fields.push(sequence_field);
+        let builder = PredicateBuilder::new(&predicate_fields);
+        let seq_eq_zero = builder
+            .equal(crate::spec::SEQUENCE_NUMBER_FIELD_NAME, Datum::Long(0))
+            .unwrap();
+        let id_and_seq = Predicate::and(vec![
+            builder.equal("id", Datum::Int(7)).unwrap(),
+            seq_eq_zero.clone(),
+        ]);
+
+        for predicate in [seq_eq_zero, id_and_seq] {
+            let reader = DataFileReader::new(
+                file_io.clone(),
+                SchemaManager::new(file_io.clone(), table_path.to_string()),
+                0,
+                logical_fields.clone(),
+                {
+                    let physical_fields = physical_fields.clone();
+                    move |_| Ok(physical_fields.clone())
+                },
+                vec![logical_fields[0].clone()],
+                vec![predicate],
+            )
+            .with_table_options(Arc::new(HashMap::from([(
+                "sequence.snapshot-ordering".to_string(),
+                "true".to_string(),
+            )])));
+            let batches = reader
+                .read(std::slice::from_ref(&split))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert!(batches.is_empty());
+        }
     }
 }
 

@@ -124,6 +124,7 @@ pub(crate) const MOSAIC_READ_PREFETCH_MAX_BYTES_OPTION: &str = "mosaic.read.pref
 pub(crate) const TABLE_READ_SEQUENCE_NUMBER_ENABLED_OPTION: &str =
     "table-read.sequence-number.enabled";
 pub(crate) const SEQUENCE_FIELD_OPTION: &str = "sequence.field";
+pub(crate) const SNAPSHOT_SEQUENCE_ORDERING_OPTION: &str = "sequence.snapshot-ordering";
 const SEQUENCE_FIELD_SORT_ORDER_OPTION: &str = "sequence.field.sort-order";
 pub(crate) const DISABLE_EXPLICIT_TYPE_CASTING_OPTION: &str = "disable-explicit-type-casting";
 pub(crate) const DISABLE_ALTER_COLUMN_NULL_TO_NOT_NULL_OPTION: &str =
@@ -939,6 +940,20 @@ impl<'a> CoreOptions<'a> {
             return Vec::new();
         }
         names.split(',').map(java_trim).collect()
+    }
+
+    /// Order primary-key updates by commit snapshot rather than writer-local sequence.
+    pub(crate) fn snapshot_sequence_ordering(&self) -> crate::Result<bool> {
+        match self.options.get(SNAPSHOT_SEQUENCE_ORDERING_OPTION) {
+            None => Ok(false),
+            Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
+            Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
+            Some(value) => Err(crate::Error::ConfigInvalid {
+                message: format!(
+                    "Option '{SNAPSHOT_SEQUENCE_ORDERING_OPTION}' must be true or false, got '{value}'"
+                ),
+            }),
+        }
     }
 
     /// User sequence fields sort ascending unless explicitly configured descending.

@@ -293,7 +293,9 @@ impl TableWrite {
 
     pub(crate) fn new(table: &Table, commit_user: String) -> crate::Result<Self> {
         super::write_builder::ensure_table_write_authorized(table)?;
-        CoreOptions::new(table.schema().options()).validate_data_file_path_directory()?;
+        let options = CoreOptions::new(table.schema().options());
+        super::write_builder::ensure_snapshot_ordering_write_supported(&options)?;
+        options.validate_data_file_path_directory()?;
         let is_overwrite = false;
         let schema = table.schema();
         crate::spec::Schema::validate_primary_key_blob_configuration(

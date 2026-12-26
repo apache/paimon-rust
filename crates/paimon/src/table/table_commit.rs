@@ -585,6 +585,18 @@ impl TableCommit {
             .map(|_| ())
     }
 
+    fn ensure_snapshot_ordering_commit_allowed(&self, messages: &[CommitMessage]) -> Result<()> {
+        if messages
+            .iter()
+            .any(|message| !message.new_files.is_empty() || !message.new_changelog_files.is_empty())
+        {
+            super::write_builder::ensure_snapshot_ordering_write_supported(&CoreOptions::new(
+                self.table.schema().options(),
+            ))?;
+        }
+        Ok(())
+    }
+
     async fn commit_with_identifier_impl(
         &self,
         commit_messages: Vec<CommitMessage>,
@@ -595,6 +607,7 @@ impl TableCommit {
         // A refusal here must not clean up: a retry with an identifier that
         // already committed names files a snapshot references.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
+        self.ensure_snapshot_ordering_commit_allowed(&commit_messages)?;
         reject_compact_increment(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, false)?;
         validate_bucket_ownership(&commit_messages)?;
@@ -644,6 +657,7 @@ impl TableCommit {
     ) -> Result<()> {
         // A commit validates against the existing snapshot.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
+        self.ensure_snapshot_ordering_commit_allowed(&commit_messages)?;
         reject_compact_increment(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, false)?;
         validate_bucket_ownership(&commit_messages)?;
@@ -729,6 +743,7 @@ impl TableCommit {
     ) -> Result<()> {
         // A commit validates against the existing snapshot.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
+        self.ensure_snapshot_ordering_commit_allowed(&commit_messages)?;
         reject_compact_increment(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, true)?;
         validate_bucket_ownership(&commit_messages)?;
@@ -1728,12 +1743,28 @@ impl TableCommit {
                 .write_index_manifest(file_io, &manifest_dir, entries, created_files)
                 .await?;
         }
+        let check_snapshot_ordering = resolved.kind != CommitKind::COMPACT
+            && (resolved
+                .entries
+                .iter()
+                .any(|entry| *entry.kind() == FileKind::Add)
+                || !resolved.changelog_entries.is_empty());
         let schema_id = if resolved.update_files.is_empty() {
-            self.latest_schema_id().await?
+            self.latest_schema_id_for_commit(check_snapshot_ordering)
+                .await?
         } else {
             // Every CAS retry resolves the schema again. Validate against the
             // same schema recorded by this attempt, including catalog-only DDL.
             let schema = self.latest_row_id_schema().await?;
+            if check_snapshot_ordering {
+                super::write_builder::ensure_snapshot_ordering_write_supported(
+                    &schema.core_options(),
+                )?;
+            }
+            Self::ensure_snapshot_ordering_matches_persisted(
+                &self.table.schema().core_options(),
+                &schema.core_options(),
+            )?;
             self.validate_row_id_update_fields(&schema, &resolved.update_files)
                 .await?;
             schema.id()
@@ -1772,19 +1803,43 @@ impl TableCommit {
     }
 
     async fn latest_schema_id(&self) -> Result<i64> {
+        self.latest_schema_id_for_commit(false).await
+    }
+
+    async fn latest_schema_id_for_commit(&self, check_snapshot_ordering: bool) -> Result<i64> {
+        let table_options = CoreOptions::new(self.table.schema().options());
+        if check_snapshot_ordering {
+            super::write_builder::ensure_snapshot_ordering_write_supported(&table_options)?;
+        }
         if let Some(env) = &self.table.rest_env {
-            return env
+            let response = env
                 .api()
                 .get_table(&env.identifier().with_branch(self.table.branch())?)
-                .await?
-                .schema_id
-                .ok_or_else(|| crate::Error::DataInvalid {
-                    message: "REST table response is missing schemaId".into(),
-                    source: None,
-                });
+                .await?;
+            if let Some(schema) = response.schema.as_ref() {
+                let persisted_options = CoreOptions::new(schema.options());
+                if check_snapshot_ordering {
+                    super::write_builder::ensure_snapshot_ordering_write_supported(
+                        &persisted_options,
+                    )?;
+                }
+                Self::ensure_snapshot_ordering_matches_persisted(
+                    &table_options,
+                    &persisted_options,
+                )?;
+            }
+            return response.schema_id.ok_or_else(|| crate::Error::DataInvalid {
+                message: "REST table response is missing schemaId".into(),
+                source: None,
+            });
         }
         let latest = self.table.schema_manager().latest().await?;
         if let Some(schema) = latest {
+            let persisted_options = schema.core_options();
+            if check_snapshot_ordering {
+                super::write_builder::ensure_snapshot_ordering_write_supported(&persisted_options)?;
+            }
+            Self::ensure_snapshot_ordering_matches_persisted(&table_options, &persisted_options)?;
             return Ok(schema.id());
         }
         // A resolved schema may open a main table without on-disk metadata.
@@ -1797,6 +1852,23 @@ impl TableCommit {
                 source: None,
             })
         }
+    }
+
+    fn ensure_snapshot_ordering_matches_persisted(
+        table_options: &CoreOptions<'_>,
+        persisted_options: &CoreOptions<'_>,
+    ) -> Result<()> {
+        let effective = table_options.snapshot_sequence_ordering()?;
+        let persisted = persisted_options.snapshot_sequence_ordering()?;
+        if effective != persisted {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Table handle 'sequence.snapshot-ordering' = {effective} does not match persisted schema value {persisted}"
+                ),
+                source: None,
+            });
+        }
+        Ok(())
     }
 
     async fn inherited_statistics(

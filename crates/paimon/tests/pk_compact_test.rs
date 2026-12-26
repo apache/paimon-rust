@@ -843,3 +843,359 @@ async fn pk_compaction_read_failure_removes_already_flushed_unsubmitted_files() 
         Some(2)
     );
 }
+
+async fn commit_java_stamped(plain: &Table, ordered: &Table, batch: &RecordBatch, stamp: i64) {
+    // Temporarily write and commit through the plain schema to model a Java
+    // writer whose commit stamps the APPEND file with its snapshot id.
+    persist_table_schema(plain.file_io(), plain.location(), plain.schema()).await;
+    let builder = plain.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(batch).await.unwrap();
+    let mut messages = writer.prepare_commit().await.unwrap();
+    for message in &mut messages {
+        for file in &mut message.new_files {
+            file.min_sequence_number = stamp;
+            file.max_sequence_number = stamp;
+        }
+    }
+    builder.new_commit().commit(messages).await.unwrap();
+    persist_table_schema(ordered.file_io(), ordered.location(), ordered.schema()).await;
+}
+
+#[tokio::test]
+async fn snapshot_ordering_rejects_unstamped_rust_writes_and_commits() {
+    let ordered = table(&[("sequence.snapshot-ordering", "true")]).await;
+    let write_err = match ordered.new_write_builder().new_write() {
+        Ok(_) => panic!("expected snapshot-ordering table write to be rejected"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(write_err, paimon::Error::Unsupported { ref message } if message.contains("sequence.snapshot-ordering")),
+        "expected Unsupported error for write, got: {write_err}"
+    );
+
+    // Prepare a real unstamped CommitMessage using a separate staging table
+    // without snapshot-ordering, then try committing it to the ordered table
+    // through both the ordered handle and a stale handle missing the option.
+    let plain_schema = pk_schema(&[]);
+    let stale_plain = Table::new(
+        ordered.file_io().clone(),
+        ordered.identifier().clone(),
+        ordered.location().to_string(),
+        plain_schema,
+        None,
+    );
+    let mut staging_writer = stale_plain.new_write_builder().new_write().unwrap();
+    staging_writer
+        .write_arrow_batch(&make_batch(vec![7, 8, 1], vec![70, 80, 20]))
+        .await
+        .unwrap();
+    let messages = staging_writer.prepare_commit().await.unwrap();
+
+    for err in [
+        ordered
+            .new_write_builder()
+            .new_commit()
+            .commit(messages.clone())
+            .await
+            .unwrap_err(),
+        ordered
+            .new_write_builder()
+            .new_commit()
+            .overwrite(messages.clone(), None)
+            .await
+            .unwrap_err(),
+        ordered
+            .new_write_builder()
+            .new_commit()
+            .filter_and_commit(vec![(1, messages.clone())])
+            .await
+            .unwrap_err(),
+        stale_plain
+            .new_write_builder()
+            .new_commit()
+            .commit(messages)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(err, paimon::Error::Unsupported { ref message } if message.contains("sequence.snapshot-ordering")),
+            "expected Unsupported error for commit, got: {err}"
+        );
+    }
+
+    assert_eq!(
+        ordered
+            .snapshot_manager()
+            .get_latest_snapshot_id()
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Delete-only commits (such as truncate) add no unstamped APPEND files and
+    // remain permitted.
+    ordered
+        .new_write_builder()
+        .new_commit()
+        .truncate_table()
+        .await
+        .unwrap();
+    assert_eq!(
+        ordered
+            .snapshot_manager()
+            .get_latest_snapshot_id()
+            .await
+            .unwrap(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn snapshot_ordering_compaction_preserves_stamped_sequences_across_rounds() {
+    for extra_options in [
+        &[][..],
+        &[("deletion-vectors.enabled", "true")][..],
+        &[("changelog-producer", "lookup")][..],
+        &[("file.format", "orc")][..],
+    ] {
+        let mut ordered_options = vec![("sequence.snapshot-ordering", "true")];
+        ordered_options.extend_from_slice(extra_options);
+        let ordered = table(&ordered_options).await;
+        let plain = Table::new(
+            ordered.file_io().clone(),
+            ordered.identifier().clone(),
+            ordered.location().to_string(),
+            pk_schema(extra_options),
+            None,
+        );
+        let dv_enabled = extra_options
+            .iter()
+            .any(|(k, v)| *k == "deletion-vectors.enabled" && *v == "true");
+
+        // Round 1: two concurrent writers. Writer 1 gives id=1 physical
+        // sequence 2, while later writer 2 gives id=1 physical sequence 0.
+        commit_java_stamped(
+            &plain,
+            &ordered,
+            &make_batch(vec![7, 8, 1], vec![70, 80, 10]),
+            1,
+        )
+        .await;
+        commit_java_stamped(&plain, &ordered, &make_batch(vec![1], vec![20]), 2).await;
+
+        if !dv_enabled {
+            assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 70), (8, 80)]);
+            assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 1), (8, 1)]);
+        }
+
+        let compact = ordered.new_compact_builder();
+        let plan = compact.new_planner().unwrap().plan().await.unwrap();
+        let results = execute(&ordered, &plan).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].files().len(), 1);
+        let compacted = &results[0].files()[0];
+        assert_eq!(compacted.file_source, Some(1)); // COMPACT
+        assert_eq!(
+            (compacted.min_sequence_number, compacted.max_sequence_number),
+            (1, 2)
+        );
+        compact
+            .new_commit()
+            .unwrap()
+            .commit_compact(results)
+            .await
+            .unwrap();
+
+        let snap = ordered
+            .snapshot_manager()
+            .get_latest_snapshot()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.commit_kind(), &CommitKind::COMPACT);
+        assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 70), (8, 80)]);
+        assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 1), (8, 1)]);
+
+        // Round 2: an update and a delete from two more independent writers
+        // (both physical sequence 0) stamped at snapshots 4 and 5, followed by
+        // another compaction.
+        commit_java_stamped(&plain, &ordered, &make_batch(vec![7], vec![700]), 4).await;
+        commit_java_stamped(
+            &plain,
+            &ordered,
+            &make_batch_with_kinds(vec![8], vec![80], vec![3]),
+            5,
+        )
+        .await;
+
+        if !dv_enabled {
+            assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 700)]);
+            assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 4)]);
+        }
+
+        let compact = ordered.new_compact_builder();
+        let plan = compact.new_planner().unwrap().plan().await.unwrap();
+        let results = execute(&ordered, &plan).await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0]
+            .files()
+            .iter()
+            .all(|file| file.file_source == Some(1)));
+        compact
+            .new_commit()
+            .unwrap()
+            .commit_compact(results)
+            .await
+            .unwrap();
+
+        assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 700)]);
+        assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 4)]);
+
+        // Unstamped Rust writes remain rejected after compaction.
+        assert!(matches!(
+            ordered.new_write_builder().new_write(),
+            Err(paimon::Error::Unsupported { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn snapshot_ordering_dynamic_override_cannot_corrupt_normal_or_ordered_compaction() {
+    // 1. Reproduce the normal-table dynamic override scenario:
+    //    Writer B prepares [(7,70),(8,80),(1,20)] (physical seq 0..=2) and holds its commit.
+    //    Then commit [(9,90)] and [(1,10)], then commit B last.
+    let normal = table(&[]).await;
+    let mut writer_b = normal.new_write_builder().new_write().unwrap();
+    writer_b
+        .write_arrow_batch(&make_batch(vec![7, 8, 1], vec![70, 80, 20]))
+        .await
+        .unwrap();
+    let pending_b = writer_b.prepare_commit().await.unwrap();
+
+    write_batch(&normal, &make_batch(vec![9], vec![90])).await;
+    write_batch(&normal, &make_batch(vec![1], vec![10])).await;
+    normal
+        .new_write_builder()
+        .new_commit()
+        .commit(pending_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // Dynamic copy attempting to turn snapshot ordering on must preserve the
+    // persisted (disabled) setting for both reads and compaction.
+    let overridden = normal.copy_with_options(std::collections::HashMap::from([(
+        "sequence.snapshot-ordering".to_string(),
+        "true".to_string(),
+    )]));
+    assert_eq!(
+        rows(&overridden).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    let compact = overridden.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    let results = execute(&overridden, &plan).await;
+    compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(results)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rows(&overridden).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // 2. Even if a caller bypasses `copy_with_options` (e.g. via
+    //    `copy_with_replaced_options` with the same schema_id), commit_compact
+    //    must reject the persisted-schema mismatch before publishing.
+    let mut mismatched_options = normal.schema().options().clone();
+    mismatched_options.insert("sequence.snapshot-ordering".to_string(), "true".to_string());
+    let mismatched = Table::new(
+        normal.file_io().clone(),
+        normal.identifier().clone(),
+        normal.location().to_string(),
+        normal
+            .schema()
+            .copy_with_replaced_options(mismatched_options),
+        None,
+    );
+    assert_eq!(mismatched.schema().id(), normal.schema().id());
+    write_batch(&normal, &make_batch(vec![1], vec![25])).await;
+    let bad_compact = mismatched.new_compact_builder();
+    let bad_plan = bad_compact.new_planner().unwrap().plan().await.unwrap();
+    let bad_results = execute(&mismatched, &bad_plan).await;
+    let err = bad_compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(bad_results)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+        "expected DataInvalid on persisted schema mismatch, got: {err}"
+    );
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 25), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // 3. Reverse direction: a genuine snapshot-ordered table preserves the
+    //    option across dynamic copies (e.g. compaction overriding write-only)
+    //    even if a caller also passes `sequence.snapshot-ordering=false`.
+    let ordered = table(&[("sequence.snapshot-ordering", "true")]).await;
+    let plain = Table::new(
+        ordered.file_io().clone(),
+        ordered.identifier().clone(),
+        ordered.location().to_string(),
+        pk_schema(&[]),
+        None,
+    );
+    commit_java_stamped(
+        &plain,
+        &ordered,
+        &make_batch(vec![7, 8, 1], vec![70, 80, 10]),
+        1,
+    )
+    .await;
+    commit_java_stamped(&plain, &ordered, &make_batch(vec![1], vec![20]), 2).await;
+
+    let dynamic_compact_view = ordered.copy_with_options(std::collections::HashMap::from([
+        (
+            "sequence.snapshot-ordering".to_string(),
+            "false".to_string(),
+        ),
+        ("write-only".to_string(), "false".to_string()),
+    ]));
+    assert_eq!(
+        rows(&dynamic_compact_view).await,
+        vec![(1, 20), (7, 70), (8, 80)]
+    );
+
+    let compact = dynamic_compact_view.new_compact_builder();
+    let plan = compact.new_planner().unwrap().plan().await.unwrap();
+    let results = execute(&dynamic_compact_view, &plan).await;
+    compact
+        .new_commit()
+        .unwrap()
+        .commit_compact(results)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rows(&dynamic_compact_view).await,
+        vec![(1, 20), (7, 70), (8, 80)]
+    );
+    assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 70), (8, 80)]);
+    assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 1), (8, 1)]);
+}
