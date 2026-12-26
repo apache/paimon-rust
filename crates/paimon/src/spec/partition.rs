@@ -24,8 +24,8 @@ use std::collections::HashMap;
 /// A partition with aggregate statistics and audit metadata, as tracked by the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Partition {
-    pub spec: HashMap<String, String>,
+pub struct Partition<S = HashMap<String, String>> {
+    pub spec: S,
     /// Statistics are optional on the wire: one the catalog leaves out was never reported, so it
     /// reads as [`Self::UNKNOWN`] rather than as an exact zero.
     #[serde(default = "unknown_statistic")]

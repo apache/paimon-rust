@@ -1134,6 +1134,18 @@ def test_consumer_expiry_distinguishes_trailing_spaces(branch_tables):
     assert manager.list_all_ids() == ["job"]
 
 
+def test_filesystem_partition_spec_uses_schema_order(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, z INT, a INT) PARTITIONED BY (z, a)")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 42, 11), (2, 43, 22)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    rows, token = catalog.list_partitions_paged("db.t", max_results=1)
+    assert token is None
+    assert [list(part["spec"]) for part in json.loads(rows)] == [["z", "a"], ["z", "a"]]
+
+
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
