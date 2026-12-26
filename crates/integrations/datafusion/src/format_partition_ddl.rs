@@ -550,7 +550,7 @@ pub(crate) fn parse_format_partition_spec(
 
 /// The string a SQL partition literal stands for, as Spark hands it to Paimon; `None` is NULL.
 /// A number is canonical, so `month = 01` and `month = 1` name the same partition.
-fn partition_literal_to_string(expr: &SqlExpr) -> DFResult<Option<String>> {
+pub(crate) fn partition_literal_to_string(expr: &SqlExpr) -> DFResult<Option<String>> {
     use datafusion::sql::sqlparser::ast::{DataType as SqlDataType, UnaryOperator};
 
     let unsupported =
