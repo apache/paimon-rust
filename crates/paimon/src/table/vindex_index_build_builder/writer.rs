@@ -237,12 +237,11 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             .map(|file| file.expect("trained vector payload"))
     }
 
-    pub(super) async fn build_provider_index(
+    pub(super) async fn build_custom_index(
         &self,
         shard: &VindexIndexShard,
         field: &crate::spec::DataField,
-        provider: &dyn crate::vector_index::VectorIndexProvider,
-        options: &std::collections::HashMap<String, String>,
+        indexer: &dyn crate::vector_index::VectorGlobalIndexer,
     ) -> Result<IndexFileMeta> {
         let split = data_split_for_shard(shard)?;
         let mut read = self.table.new_read_builder();
@@ -252,16 +251,15 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         self.index_file_writer(shard, field.id())
             .await?
             .write(self.table, |output| async move {
-                provider
-                    .build(batches, shard.row_range_start, options, output)
-                    .await?;
+                let mut writer = indexer.create_writer(output)?;
+                writer.write(batches, shard.row_range_start).await?;
                 Ok(Some(IndexPayload {
                     row_count,
-                    index_meta: b"{}".to_vec(),
+                    index_meta: writer.finish().await?,
                 }))
             })
             .await
-            .map(|file| file.expect("provider index payload"))
+            .map(|file| file.expect("custom index payload"))
     }
 
     async fn index_file_writer(

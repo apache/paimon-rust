@@ -671,10 +671,12 @@ while let Some(batch) = stream.next().await {
 
 ### Custom vector indexes
 
-For range-sharded Data Evolution tables, implement `paimon::vector_index::VectorIndexProvider`
+For range-sharded Data Evolution tables, implement `paimon::vector_index::GlobalIndexerFactory`
 and call `register_vector_index` in each planner and worker before opening the table.
-Pass the provider's identifier to `with_index_type` when building or dropping the index.
-Single-vector Top-K searches discover it from the index manifest.
+Pass the factory's identifier to `with_index_type` when building or dropping the index.
+The factory creates a `VectorGlobalIndexer` for the selected fields and options.
+For configurable metrics, return the metric in `GlobalIndexWriter::finish` metadata
+and restore it in `create_for_read` for Top-K searches.
 
 The [example provider](https://github.com/apache/paimon-rust/blob/main/crates/paimon/tests/vector_index_provider_test.rs)
 shows how to write a shard and filter shard-local row IDs before ranking.

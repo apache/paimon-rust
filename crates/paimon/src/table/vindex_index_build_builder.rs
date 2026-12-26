@@ -172,11 +172,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         Ok((effective, native, centroid))
     }
 
-    fn provider_options(
-        &self,
-        field: &crate::spec::DataField,
-        provider: &dyn crate::vector_index::VectorIndexProvider,
-    ) -> Result<HashMap<String, String>> {
+    fn custom_options(&self, field: &crate::spec::DataField) -> Result<HashMap<String, String>> {
         super::global_index_build_common::vector::validate_vector_field(field, &self.index_type)?;
         let mut options = self.table.schema().options().clone();
         options.extend(self.options.clone());
@@ -198,15 +194,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
                 message: "Custom vector indexes require range-sharded Data Evolution tables".into(),
             });
         }
-        if resolved
-            .options
-            .get(&format!("{}.metric", self.index_type))
-            .is_some_and(|m| m != provider.metric().as_str())
-        {
-            return Err(Error::ConfigInvalid {
-                message: format!("Metric does not match vector provider {}", self.index_type),
-            });
-        }
         Ok(resolved.options)
     }
 
@@ -217,8 +204,8 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         HashMap<String, String>,
         Option<centroid::CentroidBuildOptions>,
     )> {
-        if let Some(provider) = crate::vector_index::provider(&self.index_type) {
-            Ok((self.provider_options(index_field, provider.as_ref())?, None))
+        if crate::vector_index::factory(&self.index_type).is_some() {
+            Ok((self.custom_options(index_field)?, None))
         } else {
             let (merged, options, centroid) =
                 self.configured_options(index_field.name(), index_field)?;
@@ -263,6 +250,29 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             self.view.as_ref(),
         )
         .await?;
+        if let Some(factory) = crate::vector_index::factory(&self.index_type) {
+            let fields = std::slice::from_ref(index_field);
+            let metric = factory.create(fields, &merged_options)?.metric();
+            for meta in view.index_entries().iter().filter_map(|entry| {
+                super::global_index_build_common::matching_index_meta(
+                    entry,
+                    &self.index_type,
+                    index_field.id(),
+                    None,
+                )
+            }) {
+                let existing =
+                    factory.create_for_read(fields, &merged_options, meta.index_meta.as_deref())?;
+                if existing.metric() != metric {
+                    return Err(Error::ConfigInvalid {
+                        message: format!(
+                            "Cannot change the metric of an existing {} index",
+                            self.index_type
+                        ),
+                    });
+                }
+            }
+        }
         let Some(snapshot) = view.snapshot() else {
             return Ok(GlobalIndexBuildPlan::new(
                 self.table,
@@ -371,10 +381,11 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             })?;
         let index_field = find_index_field(self.table, index_column)?;
         validate_vector_field(index_field)?;
-        if let Some(provider) = crate::vector_index::provider(&self.index_type) {
-            let options = self.provider_options(index_field, provider.as_ref())?;
+        if let Some(factory) = crate::vector_index::factory(&self.index_type) {
+            let options = self.custom_options(index_field)?;
+            let indexer = factory.create(std::slice::from_ref(index_field), &options)?;
             let meta = self
-                .build_provider_index(shard, index_field, provider.as_ref(), &options)
+                .build_custom_index(shard, index_field, indexer.as_ref())
                 .await?;
             let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
             message.new_index_files.push(meta);

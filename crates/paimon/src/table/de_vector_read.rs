@@ -485,7 +485,7 @@ async fn execute_vector_file_probes(
     let permit = acquire_process_global_search_permit(concurrency).await?;
     let permit_wait = permit_start.map_or(Duration::ZERO, |start| start.elapsed());
     let input = input?;
-    if let Some(provider) = crate::vector_index::provider(&work.entry.index_file.index_type) {
+    if let Some(factory) = crate::vector_index::factory(&work.entry.index_file.index_type) {
         if list_row_count.is_some()
             || descriptor.is_some()
             || post_filter.is_some()
@@ -496,16 +496,20 @@ async fn execute_vector_file_probes(
                     .into(),
             });
         }
-        let metric = RawVectorMetric::from_vindex(provider.metric());
+        let indexer = crate::vector_index::for_read(
+            factory.as_ref(),
+            evaluation.schema_fields,
+            global_meta,
+            &options,
+        )?;
+        let metric = RawVectorMetric::from_vindex(indexer.metric());
         for query in &vector_searches {
             query.ensure_distance_metric(metric.as_str())?;
         }
         metric_check.check(&metric_file, metric)?;
         let results = crate::vector_index::search_shard(
-            provider.as_ref(),
-            input,
+            indexer.create_reader(input)?.as_ref(),
             &vector_searches,
-            &options,
             row_range_start,
             global_meta.row_range_end,
         )
@@ -2561,11 +2565,23 @@ async fn resolve_raw_vector_metric_resolved(
         for batch in unchecked.chunks(concurrency) {
             let mut reads = Vec::with_capacity(batch.len());
             for entry in batch {
-                reads.push(read_index_vector_metric(
-                    evaluation.file_io,
-                    table_path,
-                    entry,
-                ));
+                reads.push(async {
+                    let file = &entry.index_file;
+                    if let Some(factory) = crate::vector_index::factory(&file.index_type) {
+                        let meta = file
+                            .global_index_meta
+                            .as_ref()
+                            .expect("filtered vector index");
+                        let indexer = crate::vector_index::for_read(
+                            factory.as_ref(),
+                            evaluation.schema_fields,
+                            meta,
+                            &configuration.resolved.options,
+                        )?;
+                        return Ok(Some(indexer.metric()));
+                    }
+                    read_index_vector_metric(evaluation.file_io, table_path, entry).await
+                });
             }
             for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
                 if let Some(metric) = metric {

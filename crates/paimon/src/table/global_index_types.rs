@@ -124,7 +124,7 @@ pub const SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP: &str =
 
 /// Canonicalize any supported global index type to a stable `&'static str`, or
 /// `None` if unsupported. Case-insensitive and shared by build and drop.
-/// Order: scalar -> full-text -> vindex -> registered provider.
+/// Order: scalar -> full-text -> vindex -> registered factory.
 ///
 /// Each vindex type keeps its own identity so dropping one vindex
 /// type never matches another on the same column. Callers should compare the
@@ -142,7 +142,7 @@ pub fn normalize_global_index_type(index_type: &str) -> Option<&'static str> {
     if is_vindex_index_type(&lowered) {
         return canonical_vindex_identifier(&lowered);
     }
-    crate::vector_index::provider(&lowered).map(|p| p.identifier())
+    crate::vector_index::factory(&lowered).map(|p| p.identifier())
 }
 
 // Map a lowercased vindex identifier to its &'static constant (never return the

@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Process-local providers for range-sharded Data Evolution vector indexes.
+//! Process-local factories for range-sharded Data Evolution vector indexes.
 
 use crate::io::{InputFile, OutputFile};
+use crate::spec::{DataField, GlobalIndexMeta};
 use crate::table::ArrowRecordBatchStream;
 use crate::vector_search::ScoredRowIds;
 use crate::{Error, Result};
@@ -26,33 +27,49 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 pub use paimon_vindex_core::distance::MetricType;
 
-/// An algorithm and file format identified by one stable name and metric.
-/// Register the same implementation in every planner and worker process.
-#[async_trait::async_trait]
-pub trait VectorIndexProvider: Send + Sync {
+/// Register the factory in each planner and worker. Fields are in index order.
+pub trait GlobalIndexerFactory: Send + Sync {
     fn identifier(&self) -> &'static str;
 
-    /// Determines how Paimon scores rows outside index coverage.
+    fn create(
+        &self,
+        fields: &[DataField],
+        options: &HashMap<String, String>,
+    ) -> Result<Box<dyn VectorGlobalIndexer>>;
+
+    /// Bind scoring to the persisted settings when the metric is configurable.
+    fn create_for_read(
+        &self,
+        fields: &[DataField],
+        options: &HashMap<String, String>,
+        _index_meta: Option<&[u8]>,
+    ) -> Result<Box<dyn VectorGlobalIndexer>> {
+        self.create(fields, options)
+    }
+}
+
+pub trait VectorGlobalIndexer: Send + Sync {
     fn metric(&self) -> MetricType;
+    fn create_writer(&self, output: OutputFile) -> Result<Box<dyn GlobalIndexWriter>>;
+    fn create_reader(&self, input: InputFile) -> Result<Box<dyn GlobalIndexReader>>;
+}
 
-    /// Write one file. Batches contain the vector and _ROW_ID, in that order.
-    /// Store offsets relative to first_row_id, preserving gaps for null vectors.
-    async fn build(
-        &self,
-        batches: ArrowRecordBatchStream,
-        first_row_id: i64,
-        options: &HashMap<String, String>,
-        output: OutputFile,
-    ) -> Result<()>;
+#[async_trait::async_trait]
+pub trait GlobalIndexWriter: Send {
+    /// Batches contain the vector and _ROW_ID. Preserve gaps for null vectors.
+    async fn write(&mut self, batches: ArrowRecordBatchStream, first_row_id: i64) -> Result<()>;
 
-    /// Return one result per query, with shard-local IDs and higher-is-better
-    /// scores: dot product, cosine similarity, or 1 / (1 + squared L2).
-    /// Apply the optional ID filter before selecting top K.
-    async fn search(
+    /// Finish the file and return its opaque manifest metadata.
+    async fn finish(self: Box<Self>) -> Result<Vec<u8>>;
+}
+
+#[async_trait::async_trait]
+pub trait GlobalIndexReader: Send + Sync {
+    /// Apply the ID filter before Top-K. Return shard-local IDs and scores
+    /// (dot product, cosine similarity, or 1 / (1 + squared L2)) per query.
+    async fn visit_batch_vector_search(
         &self,
-        input: InputFile,
         queries: &[VectorIndexQuery<'_>],
-        options: &HashMap<String, String>,
     ) -> Result<Vec<ScoredRowIds>>;
 }
 
@@ -63,13 +80,13 @@ pub struct VectorIndexQuery<'a> {
     pub include_row_ids: Option<&'a roaring::RoaringTreemap>,
 }
 
-type Providers = HashMap<&'static str, Arc<dyn VectorIndexProvider>>;
-static PROVIDERS: LazyLock<RwLock<Providers>> = LazyLock::new(Default::default);
+type Factories = HashMap<&'static str, Arc<dyn GlobalIndexerFactory>>;
+static FACTORIES: LazyLock<RwLock<Factories>> = LazyLock::new(Default::default);
 
-/// Register a provider once, before building or reading tables. Built-in
-/// names and previously registered providers cannot be replaced.
-pub fn register_vector_index(provider: Arc<dyn VectorIndexProvider>) -> Result<()> {
-    let name = provider.identifier();
+/// Register a factory once, before building or reading tables. Built-in
+/// names and previously registered factories cannot be replaced.
+pub fn register_vector_index(factory: Arc<dyn GlobalIndexerFactory>) -> Result<()> {
+    let name = factory.identifier();
     if name.is_empty()
         || name == "vector"
         || !name
@@ -81,34 +98,52 @@ pub fn register_vector_index(provider: Arc<dyn VectorIndexProvider>) -> Result<(
             message: format!("Invalid or reserved vector index type: {name}"),
         });
     }
-    let mut providers = PROVIDERS.write().unwrap();
-    if providers.contains_key(name) {
+    let mut factories = FACTORIES.write().unwrap();
+    if factories.contains_key(name) {
         return Err(Error::ConfigInvalid {
             message: format!("Vector index already registered: {name}"),
         });
     }
-    providers.insert(name, provider);
+    factories.insert(name, factory);
     Ok(())
 }
 
-pub(crate) fn provider(name: &str) -> Option<Arc<dyn VectorIndexProvider>> {
-    PROVIDERS.read().unwrap().get(name).cloned()
+pub(crate) fn factory(name: &str) -> Option<Arc<dyn GlobalIndexerFactory>> {
+    FACTORIES.read().unwrap().get(name).cloned()
 }
 
 pub(crate) fn is_vector_index_type(name: &str) -> bool {
-    crate::vindex::is_vindex_index_type(name) || provider(name).is_some()
+    crate::vindex::is_vindex_index_type(name) || factory(name).is_some()
+}
+
+pub(crate) fn for_read(
+    factory: &dyn GlobalIndexerFactory,
+    fields: &[DataField],
+    meta: &GlobalIndexMeta,
+    options: &HashMap<String, String>,
+) -> Result<Box<dyn VectorGlobalIndexer>> {
+    let field = fields
+        .iter()
+        .find(|f| f.id() == meta.index_field_id)
+        .ok_or_else(|| Error::DataInvalid {
+            message: format!("Unknown vector field {}", meta.index_field_id),
+            source: None,
+        })?;
+    factory.create_for_read(
+        std::slice::from_ref(field),
+        options,
+        meta.index_meta.as_deref(),
+    )
 }
 
 pub(crate) async fn search_shard(
-    provider: &dyn VectorIndexProvider,
-    input: InputFile,
+    reader: &dyn GlobalIndexReader,
     searches: &[crate::vector_search::VectorSearch],
-    options: &HashMap<String, String>,
     start: i64,
     end: i64,
 ) -> Result<Vec<ScoredRowIds>> {
     let invalid = |reason: &str| Error::DataInvalid {
-        message: format!("Invalid {} vector index: {reason}", provider.identifier()),
+        message: format!("Invalid vector index: {reason}"),
         source: None,
     };
     if start < 0 || end < start {
@@ -122,7 +157,7 @@ pub(crate) async fn search_shard(
             include_row_ids: q.effective_include_row_ids(),
         })
         .collect();
-    let mut results = provider.search(input, &queries, options).await?;
+    let mut results = reader.visit_batch_vector_search(&queries).await?;
     if results.len() != queries.len() {
         return Err(invalid("expected one result per query"));
     }

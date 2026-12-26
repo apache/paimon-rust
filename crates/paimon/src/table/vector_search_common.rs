@@ -69,12 +69,9 @@ pub(super) async fn read_index_vector_metric(
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<MetricType>> {
     if entry.index_file.global_index_meta.is_none()
-        || !crate::vector_index::is_vector_index_type(&entry.index_file.index_type)
+        || !is_vindex_index_type(&entry.index_file.index_type)
     {
         return Ok(None);
-    }
-    if let Some(provider) = crate::vector_index::provider(&entry.index_file.index_type) {
-        return Ok(Some(provider.metric()));
     }
     use super::centroid_index::{Descriptor, Role};
     if Descriptor::is_wrapped(&entry.index_file) {
