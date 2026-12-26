@@ -25,6 +25,23 @@ import pytest
 from pypaimon_rust import temporal_match
 
 
+def test_interpolate_gathered_columns():
+    from pypaimon_rust import temporal_interpolate
+
+    times = [pa.array([t, t, t]) for t in (2 ** 60, 2 ** 60 + 2, 2 ** 60 + 1)]
+    x = pa.array([-(2 ** 63), None, 10])
+    y = pa.array([2 ** 63 - 1, 2, 20])
+    assert temporal_interpolate(*times, x, y).to_pylist() == [-0.5, None, 15.0]
+    ty = pa.list_(pa.float32(), 2)
+    left = pa.array([[1, 2], None, [4, None]], type=ty)
+    right = pa.array([[2, 3], [2, 4], [0, 4]], type=ty)
+    result = temporal_interpolate(*times, left, right)
+    assert result.type == ty
+    assert result.to_pylist() == [[1.5, 2.5], None, [2.0, None]]
+    with pytest.raises(ValueError):
+        temporal_interpolate(*times, x, y.slice(0, 1))
+
+
 def call(times, targets, mode="nearest", starts=None, ends=None, dtype=pa.int64(), **kwargs):
     arrays = [times, targets, starts if starts is not None else [0] * len(targets),
               ends if ends is not None else [len(times)] * len(targets)]
