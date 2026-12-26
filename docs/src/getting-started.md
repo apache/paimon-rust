@@ -669,6 +669,18 @@ while let Some(batch) = stream.next().await {
 }
 ```
 
+### Custom vector indexes
+
+For range-sharded Data Evolution tables, implement `paimon::vector_index::GlobalIndexerFactory`
+and call `register_vector_index` in each planner and worker before opening the table.
+Pass the factory's identifier to `with_index_type` when building or dropping the index.
+The default metric is `inner_product`. Return one `ResultEntry` per output file from
+`finish`. Each reader receives all files for one row range and uses shard-local row IDs.
+Restore any persisted metric in `create_for_read` for Top-K searches.
+
+The [example provider](https://github.com/apache/paimon-rust/blob/main/crates/paimon/tests/vector_index_provider_test.rs)
+shows how to write a shard and filter shard-local row IDs before ranking.
+
 ### Vector distance range search
 
 Use `with_distance_range` on a single-vector column of a Data Evolution (DE)

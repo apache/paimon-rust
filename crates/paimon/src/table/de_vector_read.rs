@@ -45,6 +45,7 @@ use crate::table::vector_search_common::{
 use crate::table::{
     find_field_id_by_name, merge_row_ranges, ArrowRecordBatchStream, RowRange, Table,
 };
+use crate::vector_index::is_vector_index_type;
 use crate::vector_search::{
     GlobalIndexIOMeta, GlobalIndexResult, RangeCosine, ScoredRowIds, VectorSearch,
     VectorSearchTarget,
@@ -56,7 +57,7 @@ use crate::vindex::executor::{
 use crate::vindex::pkvector::metric::{cosine_norm, cosine_similarity, CosineDot, CosineOutput};
 use crate::vindex::range_reader::{RangeReadLimiter, VindexFileReader};
 use crate::vindex::reader::VindexVectorGlobalIndexReader;
-use crate::vindex::{is_vindex_index_type, vector_search_timing_enabled};
+use crate::vindex::vector_search_timing_enabled;
 use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch};
 use arrow_select::interleave::interleave_record_batch;
 use futures::{future::try_join_all, stream, TryStreamExt};
@@ -382,7 +383,7 @@ async fn execute_vector_file_probes(
         .ok_or_else(|| {
             crate::table::search_task::invalid("Vector task is missing index metadata")
         })?;
-    if !is_vindex_index_type(&work.entry.index_file.index_type) {
+    if !is_vector_index_type(&work.entry.index_file.index_type) {
         return Err(crate::table::search_task::invalid(
             "Unsupported vector task index",
         ));
@@ -484,6 +485,54 @@ async fn execute_vector_file_probes(
     let permit = acquire_process_global_search_permit(concurrency).await?;
     let permit_wait = permit_start.map_or(Duration::ZERO, |start| start.elapsed());
     let input = input?;
+    if let Some(factory) = crate::vector_index::factory(&work.entry.index_file.index_type) {
+        if list_row_count.is_some()
+            || descriptor.is_some()
+            || post_filter.is_some()
+            || vector_searches.iter().any(|q| q.distance_range.is_some())
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Custom vector indexes only support single-vector Top-K with prefilters"
+                    .into(),
+            });
+        }
+        let indexer = crate::vector_index::for_read(
+            factory.as_ref(),
+            evaluation.schema_fields,
+            &work.entry.index_file,
+            &work.extra_files,
+            &options,
+        )?;
+        let metric = RawVectorMetric::from_vindex(indexer.metric());
+        for query in &vector_searches {
+            query.ensure_distance_metric(metric.as_str())?;
+        }
+        metric_check.check(&metric_file, metric)?;
+        let mut files = vec![input];
+        for file in &work.extra_files {
+            let path = IndexFileLocation::Global { table_path }
+                .resolve(&file.file_name, file.external_path.as_deref());
+            files.push(evaluation.file_io.new_input(&path)?);
+        }
+        let count = super::index_build::vector_validation::checked_row_count(
+            row_range_start,
+            global_meta.row_range_end,
+        )?;
+        let results = crate::vector_index::search_shard(
+            indexer.create_reader(files, count)?.as_ref(),
+            &vector_searches,
+            row_range_start,
+            global_meta.row_range_end,
+        )
+        .await?;
+        return Ok((
+            results,
+            IndexSearchTiming {
+                permit_wait,
+                ..Default::default()
+            },
+        ));
+    }
     let query_count = vector_searches.len();
     let mut file_reader_open = Duration::ZERO;
     let mut full_file_read = None;
@@ -1107,7 +1156,7 @@ async fn evaluate_batch_vector_search_with_executor(
         .iter()
         .filter(|e| {
             e.kind == FileKind::Add
-                && is_vindex_index_type(&e.index_file.index_type)
+                && is_vector_index_type(&e.index_file.index_type)
                 && e.index_file.global_index_meta.as_ref().is_some_and(|m| {
                     m.index_field_id == field_id
                         && row_range.is_none_or(|r| {
@@ -1122,7 +1171,8 @@ async fn evaluate_batch_vector_search_with_executor(
         return Ok(vec![ScoredRowIds::empty(); result_count]);
     }
 
-    let (vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    let (mut vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    let mut extra_files = crate::vector_index::group_files(&mut vector_search_entries);
     let raw_index_type = sources
         .into_iter()
         .flatten()
@@ -1531,6 +1581,7 @@ async fn evaluate_batch_vector_search_with_executor(
                 Ok::<_, crate::Error>(VectorIndexWork {
                     proven,
                     entry: entry.clone(),
+                    extra_files: extra_files.remove(name).unwrap_or_default(),
                     centroid_files,
                     centroid_filter,
                     queries: searches,
@@ -1564,6 +1615,7 @@ async fn evaluate_batch_vector_search_with_executor(
                     let work = VectorIndexTask {
                         proven,
                         entry: work.entry,
+                        extra_files: work.extra_files,
                         centroid_files: work.centroid_files,
                         centroid_filter: work.centroid_filter,
                         queries: TaskVectorQueries::capture(&work.queries)?,
@@ -1912,7 +1964,7 @@ pub(super) fn scalar_coverage_gaps(
 }
 
 fn is_vector_global_index_file(index_file: &IndexFileMeta) -> bool {
-    is_vindex_index_type(&index_file.index_type)
+    is_vector_index_type(&index_file.index_type)
 }
 
 /// Collect materialized DE rows, join each row's `(rank, score)` by its global
@@ -2437,7 +2489,7 @@ async fn resolve_raw_vector_metric(
         .iter()
         .filter(|entry| entry.kind == FileKind::Add)
         .find(|entry| {
-            is_vindex_index_type(&entry.index_file.index_type)
+            is_vector_index_type(&entry.index_file.index_type)
                 && entry
                     .index_file
                     .global_index_meta
@@ -2489,7 +2541,7 @@ async fn resolve_raw_vector_metric_resolved(
     field_name: &str,
     check: &VectorMetricCheck,
 ) -> crate::Result<RawVectorMetric> {
-    let unchecked = {
+    let (unchecked, extra_files) = {
         let state = check.lock_state()?;
         if let Some(metric) = state.resolved {
             return Ok(metric);
@@ -2500,7 +2552,7 @@ async fn resolve_raw_vector_metric_resolved(
             .iter()
             .filter(|entry| {
                 entry.kind == FileKind::Add
-                    && is_vindex_index_type(&entry.index_file.index_type)
+                    && is_vector_index_type(&entry.index_file.index_type)
                     && entry
                         .index_file
                         .global_index_meta
@@ -2508,15 +2560,17 @@ async fn resolve_raw_vector_metric_resolved(
                         .is_some_and(|meta| meta.index_field_id == field_id)
             })
             .collect::<Vec<_>>();
-        centroid::plan(&candidates)?
-            .0
+        let (mut entries, _) = centroid::plan(&candidates)?;
+        let extra_files = crate::vector_index::group_files(&mut entries);
+        let unchecked = entries
             .into_iter()
             .filter(|entry| {
                 !state
                     .validated_files
                     .contains(VectorMetricCheck::file_key(&entry.index_file))
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (unchecked, extra_files)
     };
     if !unchecked.is_empty() {
         let options = CoreOptions::new(evaluation.table_options);
@@ -2525,14 +2579,18 @@ async fn resolve_raw_vector_metric_resolved(
             .min(options.global_index_vindex_read_thread_num()?);
         let table_path = evaluation.table_path.trim_end_matches('/');
         for batch in unchecked.chunks(concurrency) {
-            let mut reads = Vec::with_capacity(batch.len());
-            for entry in batch {
-                reads.push(read_index_vector_metric(
+            let reads = batch.iter().map(|entry| {
+                read_index_vector_metric(
                     evaluation.file_io,
                     table_path,
                     entry,
-                ));
-            }
+                    extra_files
+                        .get(entry.index_file.file_name.as_str())
+                        .map_or(&[], Vec::as_slice),
+                    evaluation.schema_fields,
+                    &configuration.resolved.options,
+                )
+            });
             for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
                 if let Some(metric) = metric {
                     check.check(
@@ -3990,6 +4048,8 @@ struct VectorIndexTask {
     proven: Vec<u8>,
     entry: IndexManifestEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_files: Vec<IndexFileMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     centroid_files: Vec<IndexManifestEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     centroid_filter: Option<centroid::ScalarWork>,
@@ -4003,6 +4063,7 @@ struct VectorIndexTask {
 struct VectorIndexWork {
     proven: Option<Arc<RoaringTreemap>>,
     entry: IndexManifestEntry,
+    extra_files: Vec<IndexFileMeta>,
     centroid_files: Vec<IndexManifestEntry>,
     centroid_filter: Option<centroid::ScalarWork>,
     queries: Vec<VectorSearch>,
@@ -4146,6 +4207,7 @@ pub(super) async fn execute_search_task(
                         ))
                     },
                     entry: work.entry,
+                    extra_files: work.extra_files,
                     centroid_files: work.centroid_files,
                     centroid_filter: work.centroid_filter,
                     queries: work.queries.restore(range_search)?,

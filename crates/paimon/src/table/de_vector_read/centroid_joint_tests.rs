@@ -163,6 +163,7 @@ async fn run_queries(
             row_range: None,
         },
         VectorIndexWork {
+            extra_files: vec![],
             proven: None,
             entry: entries[0].clone(),
             centroid_files: entries.to_vec(),

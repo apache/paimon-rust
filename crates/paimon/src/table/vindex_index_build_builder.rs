@@ -34,9 +34,16 @@ use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
 use crate::table::global_index_build_common::vector::VectorIndexShard;
 use crate::table::global_index_build_plan::GlobalIndexBuildPlan;
 use crate::table::{CommitMessage, RowRange, Table};
-use crate::vindex::{is_vindex_index_type, VindexVectorIndexOptions};
+use crate::vindex::VindexVectorIndexOptions;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
+
+struct BuildOptions {
+    table: HashMap<String, String>,
+    defaults: HashMap<String, String>,
+    user: HashMap<String, String>,
+    centroid: Option<centroid::CentroidBuildOptions>,
+}
 
 pub(super) struct VindexIndexBuildBuilder<'a> {
     table: &'a Table,
@@ -83,6 +90,48 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         self.resolve_options(column, field, false)
     }
 
+    fn build_options(
+        &self,
+        column: &str,
+        default_metric: bool,
+        append_centroid: bool,
+    ) -> Result<BuildOptions> {
+        let procedure = super::global_index_options::build_procedure_options(
+            self.table.schema().options(),
+            &self.options,
+        );
+        let effective = super::global_index_options::build_table_options(
+            self.table.schema().options(),
+            &procedure,
+            column,
+        );
+        let defaults = super::global_index_options::declared_options(
+            &effective,
+            column,
+            "vector",
+            &self.index_type,
+            default_metric,
+        )?;
+        let mut user =
+            super::global_index_options::build_options(&procedure, column, &self.index_type)?;
+        if append_centroid {
+            user.insert(format!("fields.{column}.sharding"), "centroid".into());
+        }
+        let centroid = centroid::CentroidBuildOptions::resolve(
+            &effective,
+            &defaults,
+            &user,
+            &self.index_type,
+            column,
+        )?;
+        Ok(BuildOptions {
+            table: effective,
+            defaults,
+            user,
+            centroid,
+        })
+    }
+
     fn resolve_options(
         &self,
         column: &str,
@@ -93,35 +142,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         VindexVectorIndexOptions,
         Option<centroid::CentroidBuildOptions>,
     )> {
-        let procedure = super::global_index_options::build_procedure_options(
-            self.table.schema().options(),
-            &self.options,
-        );
-        let mut effective = super::global_index_options::build_table_options(
-            self.table.schema().options(),
-            &procedure,
-            column,
-        );
         let multi_vector = crate::vindex::multi_vector::embedding_type(field.data_type()).is_some();
-        let defaults = super::global_index_options::declared_options(
-            &effective,
-            column,
-            "vector",
-            &self.index_type,
-            !multi_vector,
-        )?;
-        let mut user =
-            super::global_index_options::build_options(&procedure, column, &self.index_type)?;
-        if append_centroid {
-            user.insert(format!("fields.{column}.sharding"), "centroid".into());
-        }
-        let mut centroid = centroid::CentroidBuildOptions::resolve(
-            &effective,
-            &defaults,
-            &user,
-            &self.index_type,
-            column,
-        )?;
+        let BuildOptions {
+            table: mut effective,
+            defaults,
+            user,
+            mut centroid,
+        } = self.build_options(column, !multi_vector, append_centroid)?;
         if multi_vector {
             if !self.table.schema().core_options().data_evolution_enabled() {
                 return Err(crate::vindex::multi_vector::invalid(
@@ -172,10 +199,51 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         Ok((effective, native, centroid))
     }
 
+    fn custom_options(&self, field: &crate::spec::DataField) -> Result<HashMap<String, String>> {
+        super::global_index_build_common::vector::validate_vector_field(field, &self.index_type)?;
+        let BuildOptions {
+            mut table,
+            defaults,
+            user,
+            centroid,
+        } = self.build_options(field.name(), true, false)?;
+        table.extend(defaults);
+        table.extend(user);
+        if !self.table.schema().core_options().data_evolution_enabled()
+            || table.contains_key("extra_fields")
+            || centroid.is_some()
+        {
+            return Err(Error::Unsupported {
+                message: "Custom vector indexes require range-sharded Data Evolution tables".into(),
+            });
+        }
+        Ok(table)
+    }
+
+    fn plan_options(
+        &self,
+        index_field: &crate::spec::DataField,
+    ) -> Result<(
+        HashMap<String, String>,
+        Option<centroid::CentroidBuildOptions>,
+    )> {
+        if crate::vector_index::factory(&self.index_type).is_some() {
+            Ok((self.custom_options(index_field)?, None))
+        } else {
+            let (merged, options, centroid) =
+                self.configured_options(index_field.name(), index_field)?;
+            checked_i32(
+                options.dimension() as u64,
+                "vindex dimension is too large for Rust builder",
+            )?;
+            Ok((merged, centroid))
+        }
+    }
+
     pub(super) async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
         self.table.ensure_not_branch_reference_for_write()?;
 
-        if !is_vindex_index_type(&self.index_type) {
+        if !crate::vector_index::is_vector_index_type(&self.index_type) {
             return Err(Error::DataInvalid {
                 message: format!("Unsupported vindex index type: {}", self.index_type),
                 source: None,
@@ -193,23 +261,55 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         super::global_index_build_common::validate_build_table(self.table)?;
         let index_field = find_index_field(self.table, index_column)?;
         validate_vector_field(index_field)?;
-        let (merged_options, options, centroid) =
-            self.configured_options(index_column, index_field)?;
+        let (merged_options, centroid) = self.plan_options(index_field)?;
         if let Some(centroid) = &centroid {
             centroid.validate_table(self.table)?;
         }
         let core_options = CoreOptions::new(&merged_options);
         let rows_per_shard = core_options.global_index_row_count_per_shard()?;
         core_options.global_index_build_parallelism()?;
-        checked_i32(
-            options.dimension() as u64,
-            "vindex dimension is too large for Rust builder",
-        )?;
         let view = super::global_index_build_common::GlobalIndexBuildView::resolve(
             self.table,
             self.view.as_ref(),
         )
         .await?;
+        if let Some(factory) = crate::vector_index::factory(&self.index_type) {
+            let fields = std::slice::from_ref(index_field);
+            let metric = factory.create(fields, &merged_options)?.metric();
+            let mut entries = view
+                .index_entries()
+                .iter()
+                .filter(|entry| {
+                    super::global_index_build_common::matching_index_meta(
+                        entry,
+                        &self.index_type,
+                        index_field.id(),
+                        None,
+                    )
+                    .is_some()
+                })
+                .collect::<Vec<_>>();
+            let mut extra = crate::vector_index::group_files(&mut entries);
+            for entry in entries {
+                let file = &entry.index_file;
+                let others = extra.remove(file.file_name.as_str()).unwrap_or_default();
+                let existing = crate::vector_index::for_read(
+                    factory.as_ref(),
+                    fields,
+                    file,
+                    &others,
+                    &merged_options,
+                )?;
+                if existing.metric() != metric {
+                    return Err(Error::ConfigInvalid {
+                        message: format!(
+                            "Cannot change the metric of an existing {} index",
+                            self.index_type
+                        ),
+                    });
+                }
+            }
+        }
         let Some(snapshot) = view.snapshot() else {
             return Ok(GlobalIndexBuildPlan::new(
                 self.table,
@@ -318,6 +418,19 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             })?;
         let index_field = find_index_field(self.table, index_column)?;
         validate_vector_field(index_field)?;
+        if let Some(factory) = crate::vector_index::factory(&self.index_type) {
+            let options = self.custom_options(index_field)?;
+            let indexer = factory.create(std::slice::from_ref(index_field), &options)?;
+            let files = self
+                .build_custom_index(shard, index_field, indexer.as_ref())
+                .await?;
+            let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
+            if files.is_empty() {
+                return Ok(None);
+            }
+            message.new_index_files = files;
+            return Ok(Some((message, None)));
+        }
         let (_, options, centroid) = self.configured_options(index_column, index_field)?;
         if let Some(layout) = centroid {
             layout.validate_table(self.table)?;
@@ -363,8 +476,8 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             .index_column
             .as_deref()
             .expect("plan validates index column");
-        let (options, _, _) =
-            self.configured_options(column, find_index_field(self.table, column)?)?;
+        let field = find_index_field(self.table, column)?;
+        let (options, _) = self.plan_options(field)?;
         let parallelism = CoreOptions::new(&options).global_index_build_parallelism()?;
         let prepared = super::global_index_build_common::preparation::prepare_shards(
             self.table,

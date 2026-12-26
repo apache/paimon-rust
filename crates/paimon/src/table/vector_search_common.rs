@@ -62,16 +62,26 @@ impl IndexVectorSemantics {
     }
 }
 
-/// Read the scoring metric from the centroid descriptor or the native file header.
+/// Resolve the metric of a persisted shard, including shards skipped by prefilters.
 pub(super) async fn read_index_vector_metric(
     file_io: &FileIO,
     table_path: &str,
     entry: &IndexManifestEntry,
+    extra_files: &[crate::spec::IndexFileMeta],
+    fields: &[DataField],
+    options: &HashMap<String, String>,
 ) -> crate::Result<Option<MetricType>> {
-    if entry.index_file.global_index_meta.is_none()
-        || !is_vindex_index_type(&entry.index_file.index_type)
-    {
+    let file = &entry.index_file;
+    if file.global_index_meta.is_none() {
         return Ok(None);
+    }
+    if !is_vindex_index_type(&file.index_type) {
+        return crate::vector_index::factory(&file.index_type)
+            .map(|factory| {
+                crate::vector_index::for_read(factory.as_ref(), fields, file, extra_files, options)
+                    .map(|indexer| indexer.metric())
+            })
+            .transpose();
     }
     use super::centroid_index::{Descriptor, Role};
     if Descriptor::is_wrapped(&entry.index_file) {
@@ -405,7 +415,7 @@ pub(super) fn validate_global_vector_index_types(
     for entry in entries {
         let file = &entry.index_file;
         if entry.kind != FileKind::Add
-            || !is_vindex_index_type(&file.index_type)
+            || !crate::vector_index::is_vector_index_type(&file.index_type)
             || file
                 .global_index_meta
                 .as_ref()
@@ -466,7 +476,7 @@ pub(super) fn resolve_vector_search_options(
     }
     let table_metric = table.metric.clone();
     if let Some(kind) = table.index_type.as_deref() {
-        if !is_vindex_index_type(kind) {
+        if !crate::vector_index::is_vector_index_type(kind) {
             return Err(crate::Error::ConfigInvalid {
                 message: format!("Unsupported vector index type for {column}: {kind}"),
             });
@@ -1049,9 +1059,16 @@ mod tests {
         entry.index_file.file_size = 0;
         entry.index_file.row_count = 0;
         assert_eq!(
-            read_index_vector_metric(&file_io, "memory:/metric-empty-centroid", &entry)
-                .await
-                .unwrap(),
+            read_index_vector_metric(
+                &file_io,
+                "memory:/metric-empty-centroid",
+                &entry,
+                &[],
+                &[],
+                &HashMap::new()
+            )
+            .await
+            .unwrap(),
             None
         );
     }
@@ -1074,7 +1091,7 @@ mod tests {
         ] {
             let entry = entry(index_meta);
             assert_eq!(
-                read_index_vector_metric(&file_io, table_path, &entry)
+                read_index_vector_metric(&file_io, table_path, &entry, &[], &[], &HashMap::new())
                     .await
                     .unwrap(),
                 Some(MetricType::L2)
@@ -1232,7 +1249,7 @@ mod tests {
         query_entry.index_file.file_size = size as i64;
         for _ in 0..2 {
             assert_eq!(
-                read_index_vector_metric(&io, "/table", &query_entry)
+                read_index_vector_metric(&io, "/table", &query_entry, &[], &[], &HashMap::new())
                     .await
                     .unwrap(),
                 Some(MetricType::L2)

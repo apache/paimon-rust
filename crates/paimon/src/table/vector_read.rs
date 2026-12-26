@@ -213,7 +213,7 @@ impl BatchVectorRead {
                             &self.context.column,
                         );
                         if index_files.iter().any(|file| {
-                            !crate::vindex::is_vindex_index_type(&file.index_type)
+                            !crate::vector_index::is_vector_index_type(&file.index_type)
                                 || file
                                     .global_index_meta
                                     .as_ref()
