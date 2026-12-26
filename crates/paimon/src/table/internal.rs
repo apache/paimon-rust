@@ -609,6 +609,20 @@ pub async fn copy_with_resolved_schema(
 /// Apply Java's dynamic options, including removals, and resolve the selected schema.
 pub async fn copy_with_dynamic_options(
     table: &Table,
+    changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<Table> {
+    let view = copy_without_time_travel(table, changes).await?;
+    if view.object_table.is_some() {
+        return Ok(view);
+    }
+    // Java Table.copy keeps unresolved selectors for scan planning.
+    view.resolve_time_travel(false).await
+}
+
+/// Like Java FileStoreTable.copyWithoutTimeTravel, apply dynamic options to
+/// the branch schema without resolving a new snapshot or replacing its fields.
+pub async fn copy_without_time_travel(
+    table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
@@ -650,8 +664,7 @@ pub async fn copy_with_dynamic_options(
     {
         view.travel_snapshot = None;
     }
-    // Java Table.copy keeps unresolved selectors for scan planning.
-    view.resolve_time_travel(false).await
+    Ok(view)
 }
 
 /// Change options on a resolved schema without opening a catalog or resolving a branch.
