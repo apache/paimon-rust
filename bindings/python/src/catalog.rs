@@ -26,10 +26,9 @@ use datafusion_ffi::catalog_provider::FFI_CatalogProvider;
 use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use paimon::api::rest_api::RESTApi;
 use paimon::api::{CreateFunctionRequest, ListPermissionsRequest, ListPoliciesRequest, PagedList};
-use paimon::catalog::{
-    FileSystemCatalog, Function, Identifier, ParsedObjectName, RESTCatalog, RESTToken,
-};
+use paimon::catalog::{FileSystemCatalog, Function, Identifier, ParsedObjectName, RESTCatalog};
 use paimon::spec::{Schema, SchemaChange};
+use paimon::table::{RESTEnv, RestTableMetadata};
 use paimon::{Catalog, CatalogFactory, Options};
 use paimon_datafusion::runtime::runtime;
 use paimon_datafusion::PaimonCatalogProvider;
@@ -76,17 +75,19 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
 }
 
 impl PaimonCatalog {
-    fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
+    pub(crate) fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
         self.catalog
             .as_any()
             .and_then(|catalog| catalog.downcast_ref::<FileSystemCatalog>())
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
     }
 
+    fn as_rest(&self) -> Option<&RESTCatalog> {
+        self.catalog.as_any()?.downcast_ref::<RESTCatalog>()
+    }
+
     fn rest_catalog(&self) -> PyResult<&RESTCatalog> {
-        self.catalog
-            .as_any()
-            .and_then(|catalog| catalog.downcast_ref::<RESTCatalog>())
+        self.as_rest()
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a REST catalog"))
     }
 
@@ -137,9 +138,10 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_Logic
 }
 
 /// A Paimon catalog for native table operations and DataFusion integration.
-#[pyclass(name = "PaimonCatalog", module = "pypaimon_rust")]
+#[pyclass(name = "PaimonCatalog", module = "pypaimon_rust", frozen)]
 pub struct PaimonCatalog {
-    catalog: Arc<dyn Catalog>,
+    pub(crate) catalog: Arc<dyn Catalog>,
+    options: Properties,
     provider: Arc<PaimonCatalogProvider>,
 }
 
@@ -202,12 +204,18 @@ impl PaimonCatalog {
     /// Create a Paimon catalog that can be registered into a DataFusion session.
     #[new]
     #[pyo3(signature = (catalog_options, *, config_required=true))]
-    fn new(
+    pub(crate) fn new(
         py: Python<'_>,
         catalog_options: HashMap<String, String>,
         config_required: bool,
     ) -> PyResult<Self> {
-        let catalog = py.detach(|| build_paimon_catalog(catalog_options, config_required))?;
+        let catalog =
+            py.detach(|| build_paimon_catalog(catalog_options.clone(), config_required))?;
+        let options = catalog
+            .as_any()
+            .and_then(|c| c.downcast_ref::<RESTCatalog>())
+            .map(|rest| rest.options().to_map().clone())
+            .unwrap_or(catalog_options);
         let provider = Arc::new(
             PaimonCatalogProvider::new(
                 None,
@@ -218,7 +226,25 @@ impl PaimonCatalog {
             )
             .with_schema_force_view_types(false),
         );
-        Ok(Self { catalog, provider })
+        Ok(Self {
+            catalog,
+            provider,
+            options,
+        })
+    }
+
+    // Pickle memoizes this loader across tables. Workers open one client from the
+    // merged options, without another config request or inherited runtime handles.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Properties,))> {
+        Ok((
+            slf.get_type().getattr("_from_options")?.unbind(),
+            (slf.get().options.clone(),),
+        ))
+    }
+
+    #[staticmethod]
+    fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
+        Self::new(py, options, false)
     }
 
     /// Export this catalog as a DataFusion catalog provider PyCapsule.
@@ -257,10 +283,20 @@ impl PaimonCatalog {
 
     /// Get a table by "db.table" or a (database, table) tuple.
     /// Tuple components preserve dots; the table can include a branch suffix.
-    fn get_table(&self, py: Python<'_>, identifier: &Bound<'_, PyAny>) -> PyResult<PyTable> {
+    fn get_table(
+        slf: Py<Self>,
+        py: Python<'_>,
+        identifier: &Bound<'_, PyAny>,
+    ) -> PyResult<PyTable> {
         let id = catalog_table_identifier(identifier)?;
-        let table = execute(py, self.catalog.get_table(&id))?;
-        Ok(PyTable::new(Arc::new(table)))
+        if let Some(rest) = slf.get().as_rest() {
+            let response = execute(py, RESTEnv::fetch_table_response(&id, rest.api()))?;
+            let metadata =
+                RestTableMetadata::from_response(&id, response).map_err(to_catalog_py_err)?;
+            return PyTable::from_rest(py, slf, metadata, None);
+        }
+        let table = execute(py, slf.get().catalog.get_table(&id))?;
+        Ok(PyTable::from_catalog(table, slf))
     }
 
     /// Effective options after applying REST defaults and overrides.
@@ -273,55 +309,36 @@ impl PaimonCatalog {
         encode(&execute(py, self.rest()?.load_table_token(&id))?)
     }
 
-    /// Fetch one REST response, including external-table and audit fields.
-    /// The caller can choose the correct table type before constructing FileIO.
-    fn get_table_response(
-        &self,
-        py: Python<'_>,
-        identifier: &Bound<'_, PyAny>,
-    ) -> PyResult<String> {
-        let id = catalog_table_identifier(identifier)?;
-        encode(&execute(py, self.rest()?.get_table(&id))?)
-    }
-
-    fn get_table_by_id(&self, py: Python<'_>, table_id: &str) -> PyResult<String> {
-        encode(&execute(py, self.rest()?.get_table_by_id(table_id))?)
-    }
-
-    /// Bind a previously resolved REST table without repeating config or get-table.
-    #[pyo3(signature = (identifier, response_json, *, initial_data_token=None))]
-    fn table_from_rest_response(
-        &self,
-        py: Python<'_>,
-        identifier: &Bound<'_, PyAny>,
-        response_json: &str,
-        initial_data_token: Option<(Properties, i64)>,
-    ) -> PyResult<PyTable> {
-        let id = catalog_table_identifier(identifier)?;
-        let token = initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
-        let table = execute(
-            py,
-            self.catalog
-                .table_from_rest_response(&id, decode(response_json)?, token),
-        )?;
-        Ok(PyTable::new(Arc::new(table)))
+    /// Resolve by UUID without a second lookup by name.
+    fn get_table_by_id(slf: Py<Self>, py: Python<'_>, table_id: &str) -> PyResult<PyTable> {
+        let response = execute(py, slf.get().rest()?.get_table_by_id(table_id))?;
+        let (Some(database), Some(name)) = (&response.database, &response.name) else {
+            return Err(PyValueError::new_err(
+                "Table response missing database or name",
+            ));
+        };
+        let id = Identifier::new(database, name);
+        parse_table_name(&id)?;
+        let metadata =
+            RestTableMetadata::from_response(&id, response).map_err(to_catalog_py_err)?;
+        PyTable::from_rest(py, slf, metadata, None)
     }
 
     /// Restore a filesystem table in a worker without loading a newer schema.
     #[pyo3(signature = (identifier, location, schema_json, *, branch=None))]
     fn table_from_resolved_schema(
-        &self,
+        slf: Py<Self>,
         identifier: &Bound<'_, PyAny>,
         location: String,
         schema_json: &str,
         branch: Option<&str>,
     ) -> PyResult<PyTable> {
-        let catalog = self.filesystem()?;
+        let catalog = slf.get().filesystem()?;
         let (id, branch) = resolved_table_identifier(&catalog_identifier(identifier)?, branch)?;
         let table = catalog
             .table_from_resolved_schema(id, location, decode(schema_json)?, branch)
             .map_err(to_catalog_py_err)?;
-        Ok(PyTable::new(Arc::new(table)))
+        Ok(PyTable::from_catalog(table, slf))
     }
 
     #[pyo3(signature = (max_results=None, page_token=None, database_name_pattern=None))]

@@ -33,6 +33,71 @@ use crate::table::{ObjectTable, Table, TagCache};
 use crate::Result;
 use std::sync::Arc;
 
+/// Java RESTCatalog.toTableMetadata: a resolved schema, storage ownership and identity.
+/// Only the persisted options belong in SchemaManager and the $options system table.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct RestTableMetadata {
+    pub identifier: Identifier,
+    pub schema: TableSchema,
+    pub location: String,
+    branch: String,
+    pub uuid: Option<String>,
+    pub is_external: bool,
+    stored_options: Option<std::collections::HashMap<String, String>>,
+    file_io_identifier: Option<Identifier>,
+}
+
+impl RestTableMetadata {
+    pub fn from_response(requested: &Identifier, response: GetTableResponse) -> Result<Self> {
+        let identifier = response_identifier(requested, &response)?;
+        let missing = |field: &str| Error::DataInvalid {
+            message: format!("Table {} response missing {field}", identifier.full_name()),
+            source: None,
+        };
+        let schema = response.schema.ok_or_else(|| missing("schema"))?;
+        let schema_id = response.schema_id.ok_or_else(|| missing("schema_id"))?;
+        let path = response.path.ok_or_else(|| missing("path"))?;
+        let is_external = response.is_external.ok_or_else(|| missing("is_external"))?;
+        let stored_options = schema.options().clone();
+        let mut options = stored_options.clone();
+        options.insert(PATH_OPTION.to_string(), path.clone());
+        response.audit.put_audit_options_to(&mut options);
+        let parsed = identifier.parsed_object_name()?;
+        if let Some(branch) = parsed.branch() {
+            options.insert("branch".to_string(), branch.to_string());
+        }
+        Ok(Self {
+            identifier,
+            location: path,
+            branch: parsed.branch_or_default().to_owned(),
+            schema: TableSchema::new(schema_id, &schema).copy_with_replaced_options(options),
+            uuid: response.id,
+            is_external,
+            stored_options: Some(stored_options),
+            file_io_identifier: None,
+        })
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub fn from_table(table: &Table, is_external: bool) -> Self {
+        Self {
+            identifier: table.identifier.clone(),
+            location: table.location().to_owned(),
+            branch: table.branch.clone(),
+            schema: table.schema.clone(),
+            uuid: table.rest_table_uuid().map(str::to_owned),
+            is_external,
+            file_io_identifier: table
+                .rest_env()
+                .and_then(|env| env.file_io_identifier.clone()),
+            stored_options: table
+                .schema_manager
+                .cached_schema(table.schema.id())
+                .map(|stored| stored.options().clone()),
+        }
+    }
+}
+
 impl Table {
     pub(crate) fn with_tag_cache(mut self, cache: Option<Arc<TagCache>>) -> Self {
         if let Some(env) = &mut self.rest_env {
@@ -61,7 +126,7 @@ impl Table {
     ) -> Result<Self> {
         identifier.validate()?;
         // Reject a stale or misrouted response before initializing auth or local-cache resources.
-        response_identifier(&identifier, &response)?;
+        let metadata = RestTableMetadata::from_response(&identifier, response)?;
         rest_options
             .get(CatalogOptions::WAREHOUSE)
             .ok_or_else(|| RestError::BadRequest {
@@ -79,8 +144,7 @@ impl Table {
         let fuse_resolver = Arc::new(FusePathResolver::new(api.options()));
         let tag_cache = TagCache::from_options(api.options())?;
         RESTEnv::build_table_with_token(
-            &identifier,
-            response,
+            metadata,
             api,
             rest_options,
             data_token_enabled,
@@ -99,6 +163,8 @@ impl Table {
 #[derive(Clone)]
 pub struct RESTEnv {
     identifier: Identifier,
+    // Java branch copies keep the original FileIO, including its mount and token identity.
+    pub(super) file_io_identifier: Option<Identifier>,
     uuid: String,
     api: Arc<RESTApi>,
     options: Options,
@@ -132,6 +198,7 @@ impl RESTEnv {
         let fuse_resolver = Arc::new(FusePathResolver::new(api.options()));
         Self {
             identifier,
+            file_io_identifier: None,
             uuid,
             api,
             options,
@@ -365,7 +432,7 @@ impl RESTEnv {
     }
 
     /// Fetch the raw table metadata, mapping REST errors to catalog errors.
-    pub(crate) async fn fetch_table_response(
+    pub async fn fetch_table_response(
         identifier: &Identifier,
         api: &RESTApi,
     ) -> Result<crate::api::GetTableResponse> {
@@ -386,8 +453,7 @@ impl RESTEnv {
         fuse_resolver: Arc<FusePathResolver>,
     ) -> Result<Table> {
         Self::build_table_with_token(
-            identifier,
-            response,
+            RestTableMetadata::from_response(identifier, response)?,
             api,
             options,
             data_token_enabled,
@@ -402,8 +468,7 @@ impl RESTEnv {
     // Keep the REST construction inputs explicit, including the optional initial token.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn build_table_with_token(
-        identifier: &Identifier,
-        response: crate::api::GetTableResponse,
+        metadata: RestTableMetadata,
         api: Arc<RESTApi>,
         options: Options,
         data_token_enabled: bool,
@@ -412,48 +477,29 @@ impl RESTEnv {
         initial_token: Option<RESTToken>,
         fuse_resolver: Arc<FusePathResolver>,
     ) -> Result<Table> {
-        if response
-            .schema
-            .as_ref()
-            .is_some_and(|schema| CoreOptions::new(schema.options()).is_object_table())
-        {
-            let uuid = response.id.clone();
-            return Self::build_object_table(
-                identifier,
-                response,
-                api,
-                options,
-                data_token_enabled,
-                local_cache,
-                file_io_cache,
-                initial_token,
-                fuse_resolver,
-            )
-            .await
-            .map(|object| Table::from_object_table(object, uuid));
-        }
-        let identifier = response_identifier(identifier, &response)?;
-        let schema = response.schema.ok_or_else(|| Error::DataInvalid {
-            message: format!("Table {} response missing schema", identifier.full_name()),
-            source: None,
-        })?;
-
-        let table_path = response.path.ok_or_else(|| Error::DataInvalid {
-            message: format!("Table {} response missing path", identifier.full_name()),
-            source: None,
-        })?;
-
-        let schema_id = response.schema_id.ok_or_else(|| Error::DataInvalid {
-            message: format!(
-                "Table {} response missing schema_id",
-                identifier.full_name()
-            ),
-            source: None,
-        })?;
-        // Fail closed: constructed as Paimon, raw `get_table` paths (writes,
-        // procedures, time travel) would misread it.
-        let declared = CoreOptions::new(schema.options()).table_type()?;
-        if declared.requires_table_engine() {
+        let RestTableMetadata {
+            identifier,
+            schema: table_schema,
+            location: table_path,
+            branch,
+            is_external,
+            uuid,
+            stored_options,
+            file_io_identifier,
+        } = metadata;
+        let declared = table_schema.core_options().table_type()?;
+        let object_table = declared == crate::spec::TableType::ObjectTable;
+        if object_table {
+            ObjectTable::validate_identifier(&identifier)?;
+            if table_path.trim().is_empty() {
+                return Err(Error::ConfigInvalid {
+                    message: format!(
+                        "Object table '{}' response requires a non-empty path",
+                        identifier.full_name()
+                    ),
+                });
+            }
+        } else if declared.requires_table_engine() {
             return Err(Error::Unsupported {
                 message: format!(
                     "table '{}' is declared '{declared}' and cannot be read as a Paimon \
@@ -463,34 +509,12 @@ impl RESTEnv {
             });
         }
 
-        let mut table_schema = TableSchema::new(schema_id, &schema);
-        if CoreOptions::new(table_schema.options()).is_format_table() {
-            // The server binds the directory once, before any dynamic copies.
-            let mut options = table_schema.options().clone();
-            options.insert(PATH_OPTION.to_string(), table_path.clone());
-            table_schema = table_schema.copy_with_replaced_options(options);
-        }
         table_schema.validate_resolved_structure()?;
 
-        let is_external = response.is_external.ok_or_else(|| Error::DataInvalid {
-            message: format!(
-                "Table {} response missing is_external",
-                identifier.full_name()
-            ),
-            source: None,
-        })?;
         validate_catalog_managed_format_table(&identifier, &table_schema, is_external)?;
 
-        let uuid = response.id.ok_or_else(|| Error::DataInvalid {
-            message: format!(
-                "Table {} response missing id (uuid)",
-                identifier.full_name()
-            ),
-            source: None,
-        })?;
-
         let file_io = Self::build_file_io(
-            &identifier,
+            file_io_identifier.as_ref().unwrap_or(&identifier),
             &table_path,
             api.clone(),
             &options,
@@ -502,18 +526,29 @@ impl RESTEnv {
         )
         .await?;
 
-        let parsed_identifier = identifier.parsed_object_name()?;
-        let branch = parsed_identifier.branch_or_default().to_string();
-        let branch_reference = parsed_identifier.branch().is_some();
+        if object_table {
+            let object = ObjectTable::try_new(file_io, identifier, &table_schema)?;
+            return Ok(Table::from_object_table(object, uuid));
+        }
+        let uuid = uuid.ok_or_else(|| Error::DataInvalid {
+            message: format!(
+                "Table {} response missing id (uuid)",
+                identifier.full_name()
+            ),
+            source: None,
+        })?;
+        let branch_reference = identifier.parsed_object_name()?.branch().is_some();
         let table = Table::new(file_io, identifier, table_path, table_schema, None);
 
         let mut table = table.copy_with_resolved_schema(table.schema().clone(), &branch)?;
         table.branch_reference = branch_reference;
-        // Cache the catalog definition before any caller applies dynamic
-        // overrides. Historical DV checks must see the stored schema options.
-        table
-            .schema_manager()
-            .cache_resolved_schema(table.schema().clone());
+        // SchemaManager and the $options system table see the stored definition.
+        // Only the loaded table carries the registration path, audit fields and branch.
+        if let Some(options) = stored_options {
+            table
+                .schema_manager()
+                .cache_resolved_schema(table.schema().copy_with_replaced_options(options));
+        }
         if is_external {
             table.external_rest_uuid = Some(uuid);
             return Ok(table);
@@ -529,72 +564,9 @@ impl RESTEnv {
             file_io_cache,
         );
         rest_env.fuse_resolver = fuse_resolver;
+        rest_env.file_io_identifier = file_io_identifier;
         table.rest_env = Some(rest_env);
         Ok(table.with_query_auth_session())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn build_object_table(
-        identifier: &Identifier,
-        response: crate::api::GetTableResponse,
-        api: Arc<RESTApi>,
-        options: Options,
-        data_token_enabled: bool,
-        local_cache: Option<Arc<LocalCache>>,
-        file_io_cache: FileIOCacheContext,
-        initial_token: Option<RESTToken>,
-        fuse_resolver: Arc<FusePathResolver>,
-    ) -> Result<ObjectTable> {
-        let identifier = response_identifier(identifier, &response)?;
-        ObjectTable::validate_identifier(&identifier)?;
-        let schema = response.schema.ok_or_else(|| Error::DataInvalid {
-            message: format!("Table {} response missing schema", identifier.full_name()),
-            source: None,
-        })?;
-        let schema_id = response.schema_id.ok_or_else(|| Error::DataInvalid {
-            message: format!(
-                "Table {} response missing schema_id",
-                identifier.full_name()
-            ),
-            source: None,
-        })?;
-        let object_path = response
-            .path
-            .as_deref()
-            .filter(|path| !path.trim().is_empty())
-            .ok_or_else(|| Error::ConfigInvalid {
-                message: format!(
-                    "Object table '{}' response requires a non-empty path",
-                    identifier.full_name()
-                ),
-            })?
-            .to_string();
-        let mut schema_options = schema.options().clone();
-        schema_options.insert(PATH_OPTION.to_string(), object_path.clone());
-        let table_schema = TableSchema::new(schema_id, &schema).copy_with_options(schema_options);
-        table_schema.validate_resolved_structure()?;
-        let is_external = response.is_external.ok_or_else(|| Error::DataInvalid {
-            message: format!(
-                "Table {} response missing is_external",
-                identifier.full_name()
-            ),
-            source: None,
-        })?;
-
-        let file_io = Self::build_file_io(
-            &identifier,
-            &object_path,
-            api,
-            &options,
-            data_token_enabled && !is_external,
-            local_cache,
-            file_io_cache,
-            initial_token,
-            (!is_external).then_some(fuse_resolver.as_ref()),
-        )
-        .await?;
-
-        ObjectTable::try_new(file_io, identifier, &table_schema)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -786,6 +758,38 @@ mod tests {
     use super::*;
     use crate::common::CatalogOptions;
     use crate::io::cache::create_local_cache;
+
+    #[test]
+    fn table_schema_keeps_registration_fields_out_of_the_stored_schema() {
+        let response: GetTableResponse = serde_json::from_value(serde_json::json!({
+            "database": "db", "name": "t$branch_dev", "schemaId": 7, "path": "file:///data",
+            "id": "uuid", "isExternal": true, "owner": "alice", "createdBy": "bob",
+            "createdAt": 123, "updatedAt": 456, "updatedBy": "eve",
+            "schema": {"fields": [], "partitionKeys": [], "primaryKeys": [],
+                       "options": {"owner": "old", "path": "old", "bucket": "-1"}}
+        }))
+        .unwrap();
+
+        let metadata =
+            RestTableMetadata::from_response(&Identifier::new("db", "t$branch_dev"), response)
+                .unwrap();
+        let schema = metadata.schema;
+        let stored = metadata.stored_options.unwrap();
+        assert_eq!(schema.id(), 7);
+        let options = schema.options();
+        assert_eq!(options["path"], "file:///data");
+        assert_eq!(options["branch"], "dev");
+        assert_eq!(options["owner"], "alice");
+        assert_eq!(options["createdBy"], "bob");
+        assert_eq!(options["createdAt"], "123");
+        assert_eq!(options["updatedBy"], "eve");
+        assert_eq!(options["updatedAt"], "456");
+        assert_eq!(options["bucket"], "-1");
+        assert!(!options.contains_key("id"));
+        assert!(!options.contains_key("isExternal"));
+        assert_eq!(stored["owner"], "old");
+        assert!(!stored.contains_key("branch"));
+    }
 
     #[test]
     fn response_identifier_accepts_canonicalized_ascii_case() {

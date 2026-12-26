@@ -36,6 +36,50 @@ use super::{
     TableWrite, VectorRead, VectorScanPlan,
 };
 
+/// The resolved view travels with a table, while authorization and snapshot verification
+/// always belong to the receiving process.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct TableView {
+    branch_reference: bool,
+    time_traveled: bool,
+    snapshot: Option<crate::spec::Snapshot>,
+    dynamic_keys: std::collections::HashSet<String>,
+    has_session: bool,
+}
+
+impl TableView {
+    pub fn capture(table: &Table) -> Self {
+        Self {
+            branch_reference: table.branch_reference,
+            time_traveled: table.time_traveled,
+            snapshot: table.travel_snapshot().cloned(),
+            dynamic_keys: table.applied_dynamic_option_keys.clone(),
+            has_session: table.query_auth_session.is_some(),
+        }
+    }
+
+    pub fn apply(self, table: &mut Table) {
+        table.branch_reference = self.branch_reference;
+        table.time_traveled = self.time_traveled;
+        table.travel_snapshot = self
+            .snapshot
+            .as_ref()
+            .map(|s| super::ReadSnapshot::new(Some(s)));
+        table.applied_dynamic_option_keys = self.dynamic_keys;
+        if !self.has_session {
+            table.query_auth_session = None;
+        }
+    }
+}
+
+pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
+    let io = table
+        .object_table()
+        .map_or_else(|| table.file_io(), |object| object.file_io());
+    io.provider_as::<crate::catalog::RESTTokenFileIO>()?
+        .cached_token()
+}
+
 /// Physical layout of the requested BLOBs.
 pub enum BlobReadLayout {
     NoBlob,

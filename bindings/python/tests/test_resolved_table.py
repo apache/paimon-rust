@@ -17,6 +17,7 @@
 
 import copy
 import json
+import pickle
 import shutil
 from pathlib import Path
 
@@ -48,6 +49,31 @@ def _read(table, predicate=None):
     plan = builder.new_scan().plan()
     batches = builder.new_read().read(plan.splits())
     return plan.snapshot_id(), pa.Table.from_batches(batches).to_pylist() if batches else []
+
+
+@pytest.mark.parametrize("source", ["catalog", "path", "schema"])
+def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, source):
+    root, schema = resolved_source
+    if source == "catalog":
+        catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+        table = catalog.get_table("db.t")
+    elif source == "path":
+        table = Table.from_path(str(root))
+    else:
+        table = Table.from_resolved_schema(str(root), json.dumps(schema))
+    selected = table.copy({"read.batch-size": "3", "scan.snapshot-id": "1"})
+    payload = pickle.dumps((table, selected))
+    schema_dir = root / "schema"
+    schema_dir.rename(root / "hidden")
+    try:
+        latest, restored = pickle.loads(payload)
+        assert restored.location() == selected.location()
+        assert restored.identifier_parts() == selected.identifier_parts()
+        assert json.loads(restored.schema_json()) == json.loads(selected.schema_json())
+    finally:
+        (root / "hidden").rename(schema_dir)
+    assert _read(restored) == (1, [{"id": 1, "name": "a"}])
+    assert _read(latest)[0] == 2
 
 
 def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
@@ -269,6 +295,8 @@ def test_resolved_rest_response_uses_snapshot_owner_and_refreshes_managed_tokens
         builder.new_commit().close()
         assert len(token_requests) == (0 if external else 1)
         assert all(path.endswith('/token') for path in requests)
+        # Workers must refresh an expired token and keep the original snapshot owner.
+        table = pickle.loads(pickle.dumps(table))
         rows = [{'id': 1, 'name': 'a'}]
         if external:
             expected = (1, rows) if expected_branch == 'dev' else (2, rows + [{'id': 2, 'name': 'b'}])
@@ -284,6 +312,7 @@ def test_resolved_rest_response_uses_snapshot_owner_and_refreshes_managed_tokens
         assert snapshot_paths
         assert all(path.endswith(
             f'/databases/db/tables/{encoded_name}/snapshot') for path in snapshot_paths)
+        assert _read(pickle.loads(pickle.dumps(table))) == (1, rows)
         assert len(token_requests) == 2
     finally:
         server.shutdown()

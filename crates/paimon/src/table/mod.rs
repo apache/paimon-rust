@@ -286,7 +286,7 @@ pub use postpone_fixed_bucket_write::{
 pub use postpone_fixed_bucket_write_builder::PostponeFixedBucketWriteBuilder;
 pub(crate) use read_builder::SnapshotRead;
 pub use read_builder::{ReadBuilder, ReadSnapshot};
-pub use rest_env::RESTEnv;
+pub use rest_env::{RESTEnv, RestTableMetadata};
 pub use scan_stats::ScanStats;
 pub use schema_manager::SchemaManager;
 pub use search_scan_split::SearchScanSplit;
@@ -1285,6 +1285,14 @@ impl Table {
                 });
             }
             table.file_io = self.file_io.clone();
+            if let Some(target) = &mut table.rest_env {
+                target.file_io_identifier = Some(
+                    env.file_io_identifier
+                        .as_ref()
+                        .unwrap_or(env.identifier())
+                        .clone(),
+                );
+            }
             let schema_manager = SchemaManager::new(table.file_io.clone(), table.location.clone());
             table.schema_manager = if branch == DEFAULT_MAIN_BRANCH {
                 schema_manager
@@ -1357,9 +1365,13 @@ impl Table {
         time_travel::resolve_snapshot(self).await
     }
 
-    /// Reject a captured schema whose read selection was subsequently changed.
+    /// A changed selector needs to be resolved again. Removing it releases the
+    /// snapshot but keeps the historical schema and its authorization boundary.
     pub(crate) fn ensure_read_snapshot_current(&self) -> Result<()> {
-        if self.is_time_traveled() && self.travel_snapshot.is_none() {
+        if self.is_time_traveled()
+            && self.travel_snapshot.is_none()
+            && self.schema.core_options().has_time_travel_selector()
+        {
             return Err(crate::Error::DataInvalid {
                 message: "Table options changed after time travel; \
                           use copy_with_time_travel to re-resolve the snapshot and schema"

@@ -2593,7 +2593,7 @@ impl<'a> PaimonTableScan<'a> {
             .authorize_read(query_auth, self.query_auth_select())
             .await?;
         if let Some(grant) = &grant {
-            if let Some(head) = &self.snapshot {
+            if let Some(head) = self.read_snapshot() {
                 head.verify(&self.table).await?;
             }
             let fields = grant.fields(&self.table);

@@ -100,19 +100,20 @@ def test_object_table_nullable_read_type(tmp_path, filtered):
         builder.with_read_type(read_type("length", "STRING")).new_read().read(splits)
 
 
-def test_table_from_rest_response_restores_object_table_without_refetch(tmp_path):
-    catalog = PaimonCatalog({
+def test_restore_object_table_without_refetch(tmp_path):
+    options = {
         "metastore": "rest", "warehouse": "wh", "uri": "http://127.0.0.1:1",
         "token.provider": "bear", "token": "token", "data-token.enabled": "true",
-    }, config_required=False)
+    }
     response = json.dumps({
         "database": "d", "name": "t", "path": str(tmp_path), "schemaId": 3, "isExternal": False,
         "schema": {"fields": [], "options": {"type": "object-table", "path": "unused"},
                    "partitionKeys": [], "primaryKeys": []},
     })
-    table = catalog.table_from_rest_response(
-        ("d", "t"), response, initial_data_token=({}, 2**63 - 1),
+    table = Table.from_rest_response(
+        response, database="d", table="t", rest_options=options, initial_data_token=({}, 2**63 - 1),
     )
+    table = pickle.loads(pickle.dumps(table))
     assert isinstance(table, Table)
     assert json.loads(table.schema_json())["id"] == 3
     assert table.location() == str(tmp_path)
@@ -123,7 +124,7 @@ def test_table_from_rest_response_restores_object_table_without_refetch(tmp_path
 
     branch_response = dict(json.loads(response), name="t$branch_main")
     with pytest.raises(NotImplementedError, match="branch"):
-        catalog.table_from_rest_response(("d", "t$branch_main"), json.dumps(branch_response))
+        Table.from_rest_response(json.dumps(branch_response), database="d", table="t$branch_main", rest_options=options)
 
 
 def test_object_table_restores_options_without_replacing_the_directory(tmp_path):
