@@ -528,6 +528,11 @@ impl PaimonCatalog {
                 rest.list_partitions_by_pattern(&id, max_results, page_token, Some(pattern)),
             )?);
         }
+        if self.filesystem().is_ok() {
+            let table = execute(py, self.catalog.load_table(&id))?;
+            let partitions = execute(py, table.ordered_file_system_partitions(&id))?;
+            return Ok((encode(&partitions)?, None));
+        }
         page(execute(
             py,
             self.catalog

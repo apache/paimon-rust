@@ -340,6 +340,33 @@ impl ExternalTableMetadata {
 }
 
 impl LoadedTable {
+    /// Collect partition fields directly in schema order for clients that
+    /// expose ordered maps, without opening the table a second time.
+    #[cfg(feature = "internal-api")]
+    pub async fn ordered_file_system_partitions(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<Vec<Partition<indexmap::IndexMap<String, String>>>> {
+        self.file_system_partitions(identifier).await
+    }
+
+    async fn file_system_partitions<S: FromIterator<(String, String)>>(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<Vec<Partition<S>>> {
+        match self {
+            LoadedTable::Paimon(table) => partition_listing::list_with_spec(table).await,
+            LoadedTable::Object(_) => Ok(Vec::new()),
+            LoadedTable::External(external) => Err(Error::Unsupported {
+                message: format!(
+                    "table '{}' is declared '{}', so it has no Paimon partitions to list",
+                    identifier.full_name(),
+                    external.declared()
+                ),
+            }),
+        }
+    }
+
     /// Classify `full_name` as external, refusing options no engine can honor
     /// and reads this client cannot authorize.
     ///
@@ -861,17 +888,10 @@ pub trait Catalog: Send + Sync {
     /// `AbstractCatalog.listPartitions`. Catalogs with metastore-tracked
     /// partitions (e.g. `RESTCatalog`) override to return audit fields too.
     async fn list_partitions(&self, identifier: &Identifier) -> Result<Vec<Partition>> {
-        match self.load_table(identifier).await? {
-            LoadedTable::Paimon(table) => list_partitions_from_file_system(&table).await,
-            LoadedTable::Object(_) => Ok(Vec::new()),
-            LoadedTable::External(external) => Err(Error::Unsupported {
-                message: format!(
-                    "table '{}' is declared '{}', so it has no Paimon partitions to list",
-                    identifier.full_name(),
-                    external.declared()
-                ),
-            }),
-        }
+        self.load_table(identifier)
+            .await?
+            .file_system_partitions(identifier)
+            .await
     }
 
     /// Like [`Self::list_partitions`] but paged. Default impl ignores
