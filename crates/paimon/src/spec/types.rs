@@ -947,7 +947,9 @@ impl CharType {
 
     pub const MIN_LENGTH: usize = 1;
 
-    pub const MAX_LENGTH: usize = 255;
+    // Aligned with Java `CharType.MAX_LENGTH = Integer.MAX_VALUE`, so a table
+    // created by Java with a wider CHAR stays readable.
+    pub const MAX_LENGTH: usize = i32::MAX as usize;
 
     pub fn new(length: usize) -> Result<Self, Error> {
         Self::with_nullable(true, length)
@@ -956,7 +958,11 @@ impl CharType {
     pub fn with_nullable(nullable: bool, length: usize) -> Result<Self, Error> {
         if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&length) {
             return DataTypeInvalidSnafu {
-                message: "Char string length must be between 1 and 255.".to_string(),
+                message: format!(
+                    "Char string length must be between {} and {} (both inclusive).",
+                    Self::MIN_LENGTH,
+                    Self::MAX_LENGTH
+                ),
             }
             .fail();
         }
@@ -1782,9 +1788,13 @@ impl VarBinaryType {
     }
 
     pub fn try_new(nullable: bool, length: u32) -> Result<Self, Error> {
-        if length < Self::MIN_LENGTH {
+        if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&length) {
             return DataTypeInvalidSnafu {
-                message: "VarBinary string length must be at least 1.".to_string(),
+                message: format!(
+                    "VarBinary string length must be between {} and {} (both inclusive).",
+                    Self::MIN_LENGTH,
+                    Self::MAX_LENGTH
+                ),
             }
             .fail();
         }
@@ -3027,6 +3037,7 @@ mod tests {
 
         assert_eq!(VarCharType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE);
         assert_eq!(VarBinaryType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE);
+        assert_eq!(CharType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE as usize);
 
         assert_eq!(VarCharType::string_type().to_string(), STRING_TYPE_NAME);
 
@@ -3451,9 +3462,9 @@ mod tests {
             "VARCHAR(0)",
             "VARCHAR(4294967295)",
             "CHAR(0)",
-            "CHAR(256)",
             "BINARY(0)",
             "VARBINARY(0)",
+            "VARBINARY(2147483648)",
             "TIME(10)",
             "TIMESTAMP(10)",
             "TIMESTAMP_LTZ(10)",
@@ -3468,9 +3479,13 @@ mod tests {
         for valid in [
             "VARCHAR(1)",
             "VARCHAR(2147483647)",
+            "CHAR(1)",
             "CHAR(255)",
+            "CHAR(256)",
+            "CHAR(2147483647)",
             "BINARY(1)",
             "VARBINARY(1)",
+            "VARBINARY(2147483647)",
             "TIME(9)",
             "TIMESTAMP(9)",
             "TIMESTAMP_LTZ(9)",
@@ -3480,5 +3495,26 @@ mod tests {
                 "{valid} must stay valid"
             );
         }
+    }
+
+    /// Java allows `CHAR` up to `Integer.MAX_VALUE`, so a schema persisted by
+    /// Java must keep loading.
+    #[test]
+    fn test_stored_schema_with_java_char_length_loads() {
+        let schema: crate::spec::TableSchema = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "id": 0,
+            "fields": [{"id": 0, "name": "c", "type": "CHAR(256)"}],
+            "highestFieldId": 0,
+            "partitionKeys": [],
+            "primaryKeys": [],
+            "options": {}
+        }))
+        .unwrap();
+
+        assert_eq!(
+            schema.fields()[0].data_type(),
+            &DataType::Char(CharType::new(256).unwrap())
+        );
     }
 }
