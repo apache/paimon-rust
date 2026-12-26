@@ -1549,6 +1549,24 @@ impl PaimonTableScan {
         if let Some(scan_stats) = self.scan_stats.as_ref().filter(|_| !hidden) {
             write!(f, ", stats={scan_stats}")?;
         }
+        if !hidden {
+            let selected = self
+                .read_type
+                .iter()
+                .filter_map(|field| {
+                    let keys = paimon::spec::map_selected_keys(field).ok()??;
+                    // An ordinary ROW can have the same prefix in its comment.
+                    self.table.schema().fields().iter().find(|source| {
+                        source.id() == field.id()
+                            && matches!(source.data_type(), paimon::spec::DataType::Map(_))
+                    })?;
+                    Some(format!("{}={keys:?}", field.name()))
+                })
+                .collect::<Vec<_>>();
+            if !selected.is_empty() {
+                write!(f, ", PushedMapKeys=[{}]", selected.join(", "))?;
+            }
+        }
         if let Some(ref pushed_variants) = self.pushed_variants {
             write!(f, ", PushedVariants=[{pushed_variants}]")?;
         }

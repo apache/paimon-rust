@@ -1337,8 +1337,16 @@ fn read_data_fields(
                 nested_field_enabled,
             )? {
                 let mut field = data_field.clone().with_data_type(pruned_type);
-                if crate::spec::is_map_selected_keys_field(expected) {
+                // Only a MAP requested as a synthetic ROW carries instructions
+                // for the format reader. A file schema description is a comment.
+                if matches!(data_field.data_type(), DataType::Map(_))
+                    && crate::spec::is_map_selected_keys_field(expected)
+                {
                     field = field.with_description(expected.description().map(str::to_string));
+                } else if field.description().is_some_and(|description| {
+                    description.starts_with(crate::spec::MAP_SELECTED_KEYS_METADATA_KEY)
+                }) {
+                    field = field.with_description(None);
                 }
                 read_fields.push(field);
             }
