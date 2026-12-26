@@ -76,6 +76,19 @@ def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, 
     assert _read(latest)[0] == 2
 
 
+def test_copy_without_time_travel_keeps_fields_and_applies_removals(resolved_source):
+    root, _ = resolved_source
+    table = Table.from_path(str(root)).copy({"read.batch-size": "123"})
+    selected = table.copy({"scan.snapshot-id": "1"})
+    resumed = selected.copy_without_time_travel({"scan.snapshot-id": None, "read.batch-size": None})
+    assert json.loads(resumed.schema_json())["fields"] == json.loads(selected.schema_json())["fields"]
+    assert "read.batch-size" not in resumed.schema().options()
+    assert "scan.snapshot-id" not in resumed.schema().options()
+    assert _read(pickle.loads(pickle.dumps(resumed)))[0] == 2
+    assert _read(selected)[0] == 1
+    assert table.schema().options()["read.batch-size"] == "123"
+
+
 def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
     root, schema = resolved_source
     # An external catalog has resolved a rename; on-disk data still uses `name`.
