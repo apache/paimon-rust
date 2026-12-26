@@ -27,7 +27,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 pub use paimon_vindex_core::distance::MetricType;
 
-/// Register the factory in each planner and worker. Fields are in index order.
+/// Vector-only subset of Java's GlobalIndexerFactory. Fields are in index order.
 pub trait GlobalIndexerFactory: Send + Sync {
     fn identifier(&self) -> &'static str;
 

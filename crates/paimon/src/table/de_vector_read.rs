@@ -2563,26 +2563,15 @@ async fn resolve_raw_vector_metric_resolved(
             .min(options.global_index_vindex_read_thread_num()?);
         let table_path = evaluation.table_path.trim_end_matches('/');
         for batch in unchecked.chunks(concurrency) {
-            let mut reads = Vec::with_capacity(batch.len());
-            for entry in batch {
-                reads.push(async {
-                    let file = &entry.index_file;
-                    if let Some(factory) = crate::vector_index::factory(&file.index_type) {
-                        let meta = file
-                            .global_index_meta
-                            .as_ref()
-                            .expect("filtered vector index");
-                        let indexer = crate::vector_index::for_read(
-                            factory.as_ref(),
-                            evaluation.schema_fields,
-                            meta,
-                            &configuration.resolved.options,
-                        )?;
-                        return Ok(Some(indexer.metric()));
-                    }
-                    read_index_vector_metric(evaluation.file_io, table_path, entry).await
-                });
-            }
+            let reads = batch.iter().map(|entry| {
+                read_index_vector_metric(
+                    evaluation.file_io,
+                    table_path,
+                    entry,
+                    evaluation.schema_fields,
+                    &configuration.resolved.options,
+                )
+            });
             for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
                 if let Some(metric) = metric {
                     check.check(

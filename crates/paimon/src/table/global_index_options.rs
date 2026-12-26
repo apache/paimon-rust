@@ -192,7 +192,7 @@ fn field_index_option_overrides(
     default_vector_metric: bool,
 ) -> Result<HashMap<String, String>> {
     let core = CoreOptions::new(table_options);
-    let resolved = if crate::vindex::is_vindex_index_type(index_type) {
+    let resolved = if crate::vector_index::is_vector_index_type(index_type) {
         core.vector_index_options(Some(index_type), column, default_vector_metric)?
             .options
     } else {
@@ -269,7 +269,7 @@ pub(super) fn build_options(
     kind: &str,
 ) -> Result<HashMap<String, String>> {
     let core = CoreOptions::new(options);
-    if crate::vindex::is_vindex_index_type(kind) {
+    if crate::vector_index::is_vector_index_type(kind) {
         // Declarations establish defaults in the schema layer. A procedure
         // without a metric must not replace an existing table metric with IP.
         let mut resolved = core.vector_index_options(Some(kind), column, false)?;

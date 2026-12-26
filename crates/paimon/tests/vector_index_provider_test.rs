@@ -189,6 +189,10 @@ async fn custom_index_build_search_and_drop() {
         .option("data-evolution.enabled", "true")
         .option("global-index.enabled", "true")
         .option("global-index.row-count-per-shard", "2")
+        .option(
+            "fields.embedding.index-options",
+            r#"{"metric":"inner_product"}"#,
+        )
         .build()
         .unwrap();
     let path = "memory:/custom_vector";
@@ -199,10 +203,16 @@ async fn custom_index_build_search_and_drop() {
     build
         .with_index_type("test-linear")
         .with_index_column("embedding");
-    for (key, value) in [("sharding", "centroid"), ("test-linear.metric", "cosine")] {
-        build.with_options(HashMap::from([(key.into(), value.into())]));
-        assert!(build.plan().await.is_err());
-    }
+    build.with_options(HashMap::from([("sharding".into(), "centroid".into())]));
+    assert!(build.plan().await.is_err());
+    // Explicit build options override the field's JSON defaults.
+    build.with_options(HashMap::from([(
+        "test-linear.metric".into(),
+        "cosine".into(),
+    )]));
+    assert!(
+        matches!(build.plan().await, Err(paimon::Error::ConfigInvalid { message }) if message.contains("Unsupported metric cosine"))
+    );
     build.with_options(HashMap::new());
     let append = |pair: [Option<f32>; 2]| {
         let array = ListArray::from_iter_primitive::<Float32Type, _, _>(
@@ -273,13 +283,24 @@ async fn custom_index_build_search_and_drop() {
 
     // Reuse the factory with a different build-only metric.
     assert!(build.execute().await.unwrap() > 0);
-    let hits = table
-        .new_vector_search_builder()
+    let mut search = table.new_vector_search_builder();
+    search
         .with_vector_column("embedding")
         .with_query_vector(vec![1.])
-        .with_limit(2)
+        .with_limit(2);
+    let hits = search.execute().await.unwrap();
+    assert_eq!(hits.row_ids().unwrap().row_ids, vec![0, 5]);
+
+    append([Some(3.), Some(7.)]).await;
+    // Only the unindexed tail passes the filter. Use the persisted L2 metric.
+    let hits = search
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "full".into(),
+        )]))
+        .with_include_row_ids([6, 7].into_iter().collect())
         .execute()
         .await
         .unwrap();
-    assert_eq!(hits.row_ids().unwrap().row_ids, vec![0, 5]);
+    assert_eq!(hits.row_ids().unwrap().row_ids, vec![6, 7]);
 }

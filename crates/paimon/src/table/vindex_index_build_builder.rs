@@ -38,6 +38,13 @@ use crate::vindex::VindexVectorIndexOptions;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 
+struct BuildOptions {
+    table: HashMap<String, String>,
+    defaults: HashMap<String, String>,
+    user: HashMap<String, String>,
+    centroid: Option<centroid::CentroidBuildOptions>,
+}
+
 pub(super) struct VindexIndexBuildBuilder<'a> {
     table: &'a Table,
     index_column: Option<String>,
@@ -83,6 +90,48 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         self.resolve_options(column, field, false)
     }
 
+    fn build_options(
+        &self,
+        column: &str,
+        default_metric: bool,
+        append_centroid: bool,
+    ) -> Result<BuildOptions> {
+        let procedure = super::global_index_options::build_procedure_options(
+            self.table.schema().options(),
+            &self.options,
+        );
+        let effective = super::global_index_options::build_table_options(
+            self.table.schema().options(),
+            &procedure,
+            column,
+        );
+        let defaults = super::global_index_options::declared_options(
+            &effective,
+            column,
+            "vector",
+            &self.index_type,
+            default_metric,
+        )?;
+        let mut user =
+            super::global_index_options::build_options(&procedure, column, &self.index_type)?;
+        if append_centroid {
+            user.insert(format!("fields.{column}.sharding"), "centroid".into());
+        }
+        let centroid = centroid::CentroidBuildOptions::resolve(
+            &effective,
+            &defaults,
+            &user,
+            &self.index_type,
+            column,
+        )?;
+        Ok(BuildOptions {
+            table: effective,
+            defaults,
+            user,
+            centroid,
+        })
+    }
+
     fn resolve_options(
         &self,
         column: &str,
@@ -93,35 +142,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         VindexVectorIndexOptions,
         Option<centroid::CentroidBuildOptions>,
     )> {
-        let procedure = super::global_index_options::build_procedure_options(
-            self.table.schema().options(),
-            &self.options,
-        );
-        let mut effective = super::global_index_options::build_table_options(
-            self.table.schema().options(),
-            &procedure,
-            column,
-        );
         let multi_vector = crate::vindex::multi_vector::embedding_type(field.data_type()).is_some();
-        let defaults = super::global_index_options::declared_options(
-            &effective,
-            column,
-            "vector",
-            &self.index_type,
-            !multi_vector,
-        )?;
-        let mut user =
-            super::global_index_options::build_options(&procedure, column, &self.index_type)?;
-        if append_centroid {
-            user.insert(format!("fields.{column}.sharding"), "centroid".into());
-        }
-        let mut centroid = centroid::CentroidBuildOptions::resolve(
-            &effective,
-            &defaults,
-            &user,
-            &self.index_type,
-            column,
-        )?;
+        let BuildOptions {
+            table: mut effective,
+            defaults,
+            user,
+            mut centroid,
+        } = self.build_options(column, !multi_vector, append_centroid)?;
         if multi_vector {
             if !self.table.schema().core_options().data_evolution_enabled() {
                 return Err(crate::vindex::multi_vector::invalid(
@@ -174,27 +201,23 @@ impl<'a> VindexIndexBuildBuilder<'a> {
 
     fn custom_options(&self, field: &crate::spec::DataField) -> Result<HashMap<String, String>> {
         super::global_index_build_common::vector::validate_vector_field(field, &self.index_type)?;
-        let mut options = self.table.schema().options().clone();
-        options.extend(self.options.clone());
-        let core = CoreOptions::new(&options);
-        let column = field.name();
-        let resolved = core.vector_index_options(Some(&self.index_type), column, false)?;
+        let BuildOptions {
+            mut table,
+            defaults,
+            user,
+            centroid,
+        } = self.build_options(field.name(), false, false)?;
+        table.extend(defaults);
+        table.extend(user);
         if !self.table.schema().core_options().data_evolution_enabled()
-            || options.contains_key("extra_fields")
-            || centroid::CentroidBuildOptions::resolve(
-                self.table.schema().options(),
-                &resolved.options,
-                &self.options,
-                &self.index_type,
-                column,
-            )?
-            .is_some()
+            || table.contains_key("extra_fields")
+            || centroid.is_some()
         {
             return Err(Error::Unsupported {
                 message: "Custom vector indexes require range-sharded Data Evolution tables".into(),
             });
         }
-        Ok(resolved.options)
+        Ok(table)
     }
 
     fn plan_options(
