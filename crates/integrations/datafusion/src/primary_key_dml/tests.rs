@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use bytes::Bytes;
 use datafusion::arrow::array::{Int32Array, UInt64Array};
 use datafusion::arrow::datatypes::DataType as ArrowType;
+use datafusion::common::TableReference;
 use datafusion::logical_expr::{create_udf, Volatility};
 use datafusion::sql::sqlparser::{ast::Statement, dialect::GenericDialect, parser::Parser};
 use opendal::{services::Memory, Operator};
@@ -232,7 +233,8 @@ impl Mutation {
                 .unwrap() else {
                     unreachable!()
                 };
-                crate::update::execute_update(ctx, &update, table.clone(), true).await
+                let target = TableReference::full(ctx.current_catalog_name(), "default", "target");
+                crate::update::execute_update(ctx, &update, table.clone(), &target, true).await
             }
         }
     }

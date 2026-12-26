@@ -54,6 +54,7 @@ pub(crate) async fn execute_update(
     ctx: &SQLContext,
     update: &Update,
     table: Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     if let TableFactor::Table { alias: Some(a), .. } = &update.table.relation {
@@ -107,11 +108,11 @@ pub(crate) async fn execute_update(
     let core_options = CoreOptions::new(schema.options());
 
     if core_options.data_evolution_enabled() {
-        execute_data_evolution_update(ctx, update, table, enable_ident_normalization).await
+        execute_data_evolution_update(ctx, update, table, target, enable_ident_normalization).await
     } else if schema.trimmed_primary_keys().is_empty() {
-        execute_cow_update(ctx, update, &table, enable_ident_normalization).await
+        execute_cow_update(ctx, update, &table, target, enable_ident_normalization).await
     } else {
-        execute_primary_key_update(ctx, update, &table, enable_ident_normalization).await
+        execute_primary_key_update(ctx, update, &table, target, enable_ident_normalization).await
     }
 }
 
@@ -119,6 +120,7 @@ async fn execute_primary_key_update(
     ctx: &SQLContext,
     update: &Update,
     table: &Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     primary_key_dml::validate_table(table, "UPDATE")?;
@@ -144,7 +146,7 @@ async fn execute_primary_key_update(
     }
     let schema = table.schema();
     let (columns, expressions) =
-        extract_set_assignments(ctx, update, table, enable_ident_normalization)?;
+        extract_set_assignments(update, table, target, enable_ident_normalization)?;
     for column in &columns {
         if schema.primary_keys().contains(column) || schema.partition_keys().contains(column) {
             return Err(DataFusionError::Plan(format!(
@@ -198,10 +200,11 @@ async fn execute_data_evolution_update(
     ctx: &SQLContext,
     update: &Update,
     table: Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     retry_on_conflict("UPDATE", is_row_id_conflict, || {
-        execute_update_once(ctx, update, &table, enable_ident_normalization)
+        execute_update_once(ctx, update, &table, target, enable_ident_normalization)
     })
     .await
 }
@@ -211,10 +214,12 @@ async fn execute_update_once(
     ctx: &SQLContext,
     update: &Update,
     table: &Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     // 1. Extract SET assignments
-    let (columns, exprs) = extract_set_assignments(ctx, update, table, enable_ident_normalization)?;
+    let (columns, exprs) =
+        extract_set_assignments(update, table, target, enable_ident_normalization)?;
 
     // 2. Plan the target rows with filtering, ordering, and limit.
     let table_ref = update.table.to_string();
@@ -309,10 +314,11 @@ async fn execute_cow_update(
     ctx: &SQLContext,
     update: &Update,
     table: &Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
     retry_on_conflict("CoW UPDATE", is_delete_conflict, || {
-        execute_cow_update_once(ctx, update, table, enable_ident_normalization)
+        execute_cow_update_once(ctx, update, table, target, enable_ident_normalization)
     })
     .await
 }
@@ -322,9 +328,11 @@ async fn execute_cow_update_once(
     ctx: &SQLContext,
     update: &Update,
     table: &Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<DataFrame> {
-    let (columns, exprs) = extract_set_assignments(ctx, update, table, enable_ident_normalization)?;
+    let (columns, exprs) =
+        extract_set_assignments(update, table, target, enable_ident_normalization)?;
 
     let mut writer = CopyOnWriteMergeWriter::new(table, columns.clone(), None)
         .await
@@ -441,26 +449,18 @@ async fn execute_cow_update_inner(
 
 /// Resolve SET targets before planning expressions or opening a writer.
 fn extract_set_assignments(
-    ctx: &SQLContext,
     update: &Update,
     table: &Table,
+    target: &TableReference,
     enable_ident_normalization: bool,
 ) -> DFResult<(Vec<String>, Vec<String>)> {
-    let TableFactor::Table { name, .. } = &update.table.relation else {
-        return Err(DataFusionError::Plan("Expected a table in UPDATE".into()));
-    };
-    // Resolve omitted namespaces on the target only. A qualifier may omit
-    // them, but every part it supplies must match the actual target.
-    let target = object_name_to_table_reference(name.clone(), enable_ident_normalization)?
-        .resolve(&ctx.current_catalog_name(), table.identifier().database())
-        .into();
     let fields = table.schema().fields();
     let mut columns = Vec::new();
     let mut exprs = Vec::new();
     for assignment in &update.assignments {
         let col_name = match &assignment.target {
             AssignmentTarget::ColumnName(name) => {
-                resolve_set_column(name, &target, fields, enable_ident_normalization)?
+                resolve_set_column(name, target, fields, enable_ident_normalization)?
             }
             AssignmentTarget::Tuple(_) => {
                 return Err(DataFusionError::Plan(
@@ -551,7 +551,9 @@ mod tests {
         (temp_dir, sql_context, catalog)
     }
 
-    async fn setup_data_evolution_table(name: &str) -> (TempDir, SQLContext, Table) {
+    async fn setup_data_evolution_table(
+        name: &str,
+    ) -> (TempDir, SQLContext, Table, TableReference) {
         let (tmp, sql_context, catalog) = setup_sql_context().await;
 
         sql_context
@@ -576,7 +578,8 @@ mod tests {
             .await
             .unwrap();
 
-        (tmp, sql_context, table)
+        let target = TableReference::full("paimon", "test_db", name);
+        (tmp, sql_context, table, target)
     }
 
     fn parse_update(sql: &str) -> Update {
@@ -687,11 +690,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_with_where() {
-        let (_tmp, sql_context, table) = setup_data_evolution_table("t_with_where").await;
+        let (_tmp, sql_context, table, target) = setup_data_evolution_table("t_with_where").await;
 
         let update =
             parse_update("UPDATE paimon.test_db.t_with_where SET name = 'ALICE' WHERE id = 1");
-        execute_update(&sql_context, &update, table, true)
+        execute_update(&sql_context, &update, table, &target, true)
             .await
             .unwrap();
 
@@ -716,10 +719,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_without_where() {
-        let (_tmp, sql_context, table) = setup_data_evolution_table("t_without_where").await;
+        let (_tmp, sql_context, table, target) =
+            setup_data_evolution_table("t_without_where").await;
 
         let update = parse_update("UPDATE paimon.test_db.t_without_where SET VALUE = 99");
-        execute_update(&sql_context, &update, table, true)
+        execute_update(&sql_context, &update, table, &target, true)
             .await
             .unwrap();
 
@@ -744,12 +748,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_multiple_columns() {
-        let (_tmp, sql_context, table) = setup_data_evolution_table("t_multi_col").await;
+        let (_tmp, sql_context, table, target) = setup_data_evolution_table("t_multi_col").await;
 
         let update = parse_update(
             "UPDATE paimon.test_db.t_multi_col SET name = 'updated', value = 0 WHERE id = 2",
         );
-        execute_update(&sql_context, &update, table, true)
+        execute_update(&sql_context, &update, table, &target, true)
             .await
             .unwrap();
 
@@ -774,11 +778,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_no_matching_rows() {
-        let (_tmp, sql_context, table) = setup_data_evolution_table("t_no_match").await;
+        let (_tmp, sql_context, table, target) = setup_data_evolution_table("t_no_match").await;
 
         let update =
             parse_update("UPDATE paimon.test_db.t_no_match SET name = 'nobody' WHERE id = 99");
-        let result = execute_update(&sql_context, &update, table, true)
+        let result = execute_update(&sql_context, &update, table, &target, true)
             .await
             .unwrap();
         let batches = result.collect().await.unwrap();
@@ -793,7 +797,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_update_row_id_stability() {
-        let (_tmp, sql_context, table) = setup_data_evolution_table("t_row_id").await;
+        let (_tmp, sql_context, table, target) = setup_data_evolution_table("t_row_id").await;
 
         // Get row IDs before update
         let before = sql_context
@@ -805,7 +809,7 @@ mod tests {
             .unwrap();
 
         let update = parse_update("UPDATE paimon.test_db.t_row_id SET name = 'ALICE' WHERE id = 1");
-        execute_update(&sql_context, &update, table, true)
+        execute_update(&sql_context, &update, table, &target, true)
             .await
             .unwrap();
 
