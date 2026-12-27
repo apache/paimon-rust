@@ -91,7 +91,9 @@ use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datafusion_spark::SessionStateBuilderSpark;
 use futures::StreamExt;
-use paimon::catalog::{parse_object_name, Catalog, Identifier, ParsedObjectName};
+use paimon::catalog::{
+    parse_object_name, Catalog, Identifier, ParsedObjectName, DEFAULT_MAIN_BRANCH,
+};
 use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
     CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
@@ -99,6 +101,7 @@ use paimon::spec::{
     MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType,
     TinyIntType, VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
 };
+use paimon::table::Table;
 
 use crate::catalog::{PaimonCatalogProvider, PaimonSchemaProvider};
 use crate::error::to_datafusion_error;
@@ -2163,20 +2166,35 @@ impl SQLContext {
         ok_result(&self.ctx)
     }
 
-    /// Reject latest-table statement executors while a session-level
-    /// time-travel selector is active.
-    ///
-    /// These executors load the latest catalog table, while session reads
-    /// resolve the selected snapshot schema. Silently ignoring the selector
-    /// here would be inconsistent. Ordinary INSERT uses the resolved provider
-    /// and its selected schema, so it does not need this guard.
+    /// Reject writes that require the latest snapshot while the session is
+    /// pinned. Ordinary INSERT uses the selected schema and skips this check.
     pub(crate) fn ensure_no_time_travel_for_write(&self, operation: &str) -> DFResult<()> {
+        Self::check_time_travel_options(&self.dynamic_options.read().unwrap(), operation)
+    }
+
+    /// Direct catalog lookups bypass the provider that applies session options
+    /// to reads. Check both selectors together before loading a write target.
+    fn ensure_main_branch_session(&self, operation: &str) -> DFResult<()> {
+        let options = self.dynamic_options.read().unwrap();
+        Self::check_time_travel_options(&options, operation)?;
+        if let Some(branch) = options.get("branch").filter(|b| *b != DEFAULT_MAIN_BRANCH) {
+            return Err(DataFusionError::Plan(format!(
+                "Cannot execute {operation} while Paimon branch '{branch}' is selected. \
+                 RESET 'paimon.branch' first"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_time_travel_options(
+        options: &HashMap<String, String>,
+        operation: &str,
+    ) -> DFResult<()> {
         use paimon::spec::{
             SCAN_SNAPSHOT_ID_OPTION, SCAN_TAG_NAME_OPTION, SCAN_TIMESTAMP_MILLIS_OPTION,
             SCAN_TIMESTAMP_OPTION, SCAN_VERSION_OPTION, SCAN_WATERMARK_OPTION,
         };
 
-        let options = self.dynamic_options.read().unwrap();
         for key in [
             SCAN_VERSION_OPTION,
             SCAN_TIMESTAMP_MILLIS_OPTION,
@@ -2256,38 +2274,58 @@ impl SQLContext {
         Ok(merge)
     }
 
+    /// A catalog may supply a branch or a historical view even when the
+    /// session and SQL target name have no selectors.
+    fn ensure_main_branch_head(table: &Table, operation: &str) -> DFResult<()> {
+        if table.is_branch_reference() {
+            return Err(DataFusionError::NotImplemented(format!(
+                "{operation} on Paimon branch '{}' is not supported",
+                table.branch()
+            )));
+        }
+        if table.is_time_traveled()
+            || table.has_resolved_travel_snapshot()
+            || table.schema().core_options().has_time_travel_selector()
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Cannot execute {operation} on a historical view of '{}'",
+                table.identifier().full_name()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn resolve_dml_target(&self, name: &ObjectName, operation: &str) -> DFResult<Table> {
+        self.ensure_main_branch_session(operation)?;
+        Self::ensure_main_branch_write_target(name, operation)?;
+        self.reject_temporary_write_target(name, operation).await?;
+        let (catalog, _, identifier) = self.resolve_catalog_and_table(name)?;
+        let table = catalog
+            .get_table(&identifier)
+            .await
+            .map_err(to_datafusion_error)?;
+        Self::ensure_main_branch_head(&table, operation)?;
+        Ok(table)
+    }
+
     async fn handle_update(
         &self,
         update: &Update,
         enable_ident_normalization: bool,
     ) -> DFResult<DataFrame> {
-        self.ensure_no_time_travel_for_write("UPDATE")?;
         let table_name = match &update.table.relation {
-            TableFactor::Table { name, .. } => name.clone(),
+            TableFactor::Table { name, .. } => name,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "Unsupported target table in UPDATE: {other}"
                 )))
             }
         };
-        Self::ensure_main_branch_write_target(&table_name, "UPDATE")?;
-        if self.temp_table_for(&table_name).await?.is_some() {
-            return Err(DataFusionError::NotImplemented(
-                "UPDATE on temporary tables or views is not supported".into(),
-            ));
-        }
-        let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
-
-        let table = catalog
-            .get_table(&identifier)
-            .await
-            .map_err(to_datafusion_error)?;
-
+        let table = self.resolve_dml_target(table_name, "UPDATE").await?;
         crate::update::execute_update(self, update, table, enable_ident_normalization).await
     }
 
     async fn handle_delete(&self, delete: &Delete) -> DFResult<DataFrame> {
-        self.ensure_no_time_travel_for_write("DELETE")?;
         let tables = match &delete.from {
             FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
         };
@@ -2296,26 +2334,14 @@ impl SQLContext {
             .map(|t| &t.relation)
             .ok_or_else(|| DataFusionError::Plan("DELETE requires a target table".to_string()))?;
         let table_name = match table_factor {
-            TableFactor::Table { name, .. } => name.clone(),
+            TableFactor::Table { name, .. } => name,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "Unsupported target table in DELETE: {other}"
                 )))
             }
         };
-        Self::ensure_main_branch_write_target(&table_name, "DELETE")?;
-        if self.temp_table_for(&table_name).await?.is_some() {
-            return Err(DataFusionError::NotImplemented(
-                "DELETE on temporary tables or views is not supported".into(),
-            ));
-        }
-        let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
-
-        let table = catalog
-            .get_table(&identifier)
-            .await
-            .map_err(to_datafusion_error)?;
-
+        let table = self.resolve_dml_target(table_name, "DELETE").await?;
         let table_ref = table_name.to_string();
         crate::delete::execute_delete(self, delete, table, &table_ref).await
     }
@@ -2350,32 +2376,24 @@ impl SQLContext {
                 "{clause} is not supported in INSERT OVERWRITE PARTITION"
             )));
         }
-        self.ensure_no_time_travel_for_write("INSERT OVERWRITE")?;
         let table_name = match &insert.table {
-            TableObject::TableName(name) => name.clone(),
+            TableObject::TableName(name) => name,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "Unsupported target table in INSERT OVERWRITE: {other}"
                 )))
             }
         };
-        Self::ensure_main_branch_write_target(&table_name, "INSERT OVERWRITE")?;
-        self.reject_temporary_write_target(&table_name, "INSERT OVERWRITE")
+        let table = self
+            .resolve_dml_target(table_name, "INSERT OVERWRITE")
             .await?;
-        let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
-        let table = catalog
-            .get_table(&identifier)
-            .await
-            .map_err(to_datafusion_error)?;
 
         let partition_exprs = insert.partitioned.as_ref().ok_or_else(|| {
             DataFusionError::Plan("INSERT OVERWRITE PARTITION requires a PARTITION clause".into())
         })?;
-        let partition_fields = table.schema().partition_fields();
         let static_partitions = parse_static_partitions(
             partition_exprs,
-            &partition_fields,
-            table.schema().fields(),
+            table.schema(),
             enable_ident_normalization,
             &self.ctx.state(),
         )?;
@@ -2506,7 +2524,7 @@ impl SQLContext {
         truncate: &Truncate,
         enable_ident_normalization: bool,
     ) -> DFResult<DataFrame> {
-        self.ensure_no_time_travel_for_write("TRUNCATE TABLE")?;
+        self.ensure_main_branch_session("TRUNCATE TABLE")?;
         if truncate.table_names.len() > 1 {
             return Err(DataFusionError::Plan(
                 "TRUNCATE TABLE does not support multiple tables".to_string(),
@@ -2516,11 +2534,8 @@ impl SQLContext {
             DataFusionError::Plan("TRUNCATE TABLE requires a table name".to_string())
         })?;
         Self::ensure_main_branch_write_target(&target.name, "TRUNCATE TABLE")?;
-        if self.temp_table_for(&target.name).await?.is_some() {
-            return Err(DataFusionError::NotImplemented(
-                "TRUNCATE TABLE on temporary tables or views is not supported".into(),
-            ));
-        }
+        self.reject_temporary_write_target(&target.name, "TRUNCATE TABLE")
+            .await?;
         let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&target.name)?;
         let table = match catalog.get_table(&identifier).await {
             Ok(t) => t,
@@ -2529,6 +2544,7 @@ impl SQLContext {
             }
             Err(e) => return Err(to_datafusion_error(e)),
         };
+        Self::ensure_main_branch_head(&table, "TRUNCATE TABLE")?;
         if CoreOptions::new(table.schema().options()).is_format_table() {
             return crate::format_table_truncate::execute_truncate(
                 self,
@@ -3026,10 +3042,7 @@ impl SQLContext {
         ignore_if_table_not_exists: bool,
         enable_ident_normalization: bool,
     ) -> DFResult<DataFrame> {
-        // DROP PARTITION commits a data-deleting snapshot, so — like the other
-        // write operations — it must not run while the session is pinned to a
-        // historical snapshot via a time-travel scan option.
-        self.ensure_no_time_travel_for_write("ALTER TABLE DROP PARTITION")?;
+        self.ensure_main_branch_session("ALTER TABLE DROP PARTITION")?;
         if requests
             .iter()
             .any(|(expressions, _)| expressions.is_empty())
@@ -3045,6 +3058,7 @@ impl SQLContext {
             }
             Err(error) => return Err(to_datafusion_error(error)),
         };
+        Self::ensure_main_branch_head(&table, "ALTER TABLE DROP PARTITION")?;
 
         if table.has_catalog_managed_partitions() {
             return crate::format_partition_ddl::drop_catalog_managed_partitions(
@@ -4385,13 +4399,7 @@ fn rewrite_sparse_insert(
 ) -> DFResult<Insert> {
     let mut insert = insert.clone();
     let partitioned = insert.partitioned.take().unwrap_or_default();
-    let partitions = parse_static_partitions(
-        &partitioned,
-        &schema.partition_fields(),
-        schema.fields(),
-        normalize,
-        state,
-    )?;
+    let partitions = parse_static_partitions(&partitioned, schema, normalize, state)?;
     let supplied = if !insert.columns.is_empty() {
         insert
             .columns
@@ -4925,16 +4933,15 @@ fn parse_partition_values(
 /// they will be read from the source query.
 fn parse_static_partitions(
     exprs: &[SqlExpr],
-    partition_fields: &[PaimonDataField],
-    all_fields: &[PaimonDataField],
+    schema: &paimon::spec::TableSchema,
     enable_ident_normalization: bool,
     state: &SessionState,
 ) -> DFResult<HashMap<String, Option<Datum>>> {
     let mut result = HashMap::new();
     let mut seen_columns = HashSet::new();
     let field_map: HashMap<&str, &PaimonDataField> =
-        all_fields.iter().map(|f| (f.name(), f)).collect();
-    let partition_names: Vec<&str> = partition_fields.iter().map(|f| f.name()).collect();
+        schema.fields().iter().map(|f| (f.name(), f)).collect();
+    let is_format_table = CoreOptions::new(schema.options()).is_format_table();
 
     for expr in exprs {
         let (col_name, val_expr) = match expr {
@@ -4971,7 +4978,7 @@ fn parse_static_partitions(
                 "Duplicate partition column '{col_name}'"
             )));
         }
-        if !partition_names.contains(&col_name.as_str()) {
+        if !schema.partition_keys().contains(&col_name) {
             return Err(DataFusionError::Plan(format!(
                 "Column '{col_name}' is not a partition column"
             )));
@@ -4984,11 +4991,42 @@ fn parse_static_partitions(
         let field = field_map.get(col_name.as_str()).ok_or_else(|| {
             DataFusionError::Plan(format!("Column '{col_name}' not found in table schema"))
         })?;
-        let datum = sql_expr_to_datum(val_expr, field.data_type(), state)?;
+        let data_type = field.data_type();
+        let datum = if is_format_table
+            && matches!(data_type, PaimonDataType::Decimal(_))
+            && is_untyped_numeric_literal(val_expr)
+        {
+            // Use the same literal text as ADD PARTITION. Going through Float64 can
+            // round a decimal to a different partition before the overwrite.
+            crate::format_partition_ddl::partition_literal_to_string(val_expr)?
+                .and_then(|text| {
+                    paimon::table::parse_format_partition_value(text.trim(), data_type)
+                })
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Invalid partition value {val_expr} for type {data_type:?}"
+                    ))
+                })?
+        } else {
+            sql_expr_to_datum(val_expr, data_type, state)?
+        };
         result.insert(col_name, Some(datum));
     }
 
     Ok(result)
+}
+
+fn is_untyped_numeric_literal(expr: &SqlExpr) -> bool {
+    use datafusion::sql::sqlparser::ast::UnaryOperator;
+
+    let value = match expr {
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    matches!(value, SqlExpr::Value(v) if matches!(v.value, SqlValue::Number(..)))
 }
 
 /// Convert a SQL literal expression to a Paimon Datum.
@@ -5571,7 +5609,6 @@ mod tests {
     use paimon::spec::{
         DataField as PaimonDataField, DataType as PaimonDataType, IntType, Schema as PaimonSchema,
     };
-    use paimon::table::Table;
 
     #[test]
     fn test_sql_context_sql_future_is_send() {

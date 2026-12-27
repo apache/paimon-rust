@@ -174,53 +174,28 @@ impl BitmapGlobalIndexReader {
             }
             PredicateOperator::IsNull => self.is_null().await,
             PredicateOperator::IsNotNull => self.is_not_null().await,
-            PredicateOperator::Lt => {
+            PredicateOperator::Lt | PredicateOperator::LtEq => {
                 let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.scan_dictionary(
-                    data_type,
-                    |candidate, cmp| Ok(cmp(candidate, &key)?.is_lt()),
-                )
-                .await
+                let inclusive = op == PredicateOperator::LtEq;
+                self.scan_dictionary(data_type, None, Some((&key, inclusive)))
+                    .await
             }
-            PredicateOperator::LtEq => {
+            PredicateOperator::Gt | PredicateOperator::GtEq => {
                 let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.scan_dictionary(data_type, |candidate, cmp| {
-                    Ok(!cmp(candidate, &key)?.is_gt())
-                })
-                .await
-            }
-            PredicateOperator::Gt => {
-                let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.scan_dictionary(
-                    data_type,
-                    |candidate, cmp| Ok(cmp(candidate, &key)?.is_gt()),
-                )
-                .await
-            }
-            PredicateOperator::GtEq => {
-                let key = serialize_bitmap_datum(&literals[0], data_type);
-                self.scan_dictionary(data_type, |candidate, cmp| {
-                    Ok(!cmp(candidate, &key)?.is_lt())
-                })
-                .await
+                let inclusive = op == PredicateOperator::GtEq;
+                self.scan_dictionary(data_type, Some((&key, inclusive)), None)
+                    .await
             }
             PredicateOperator::Between => {
                 let from = serialize_bitmap_datum(&literals[0], data_type);
                 let to = serialize_bitmap_datum(&literals[1], data_type);
-                self.scan_dictionary(data_type, |candidate, cmp| {
-                    Ok(!cmp(candidate, &from)?.is_lt() && !cmp(candidate, &to)?.is_gt())
-                })
-                .await
+                self.range_query(&from, &to, data_type, true, true).await
             }
             PredicateOperator::NotBetween => {
                 let mut result = self.is_not_null().await?;
                 let from = serialize_bitmap_datum(&literals[0], data_type);
                 let to = serialize_bitmap_datum(&literals[1], data_type);
-                let inside = self
-                    .scan_dictionary(data_type, |candidate, cmp| {
-                        Ok(!cmp(candidate, &from)?.is_lt() && !cmp(candidate, &to)?.is_gt())
-                    })
-                    .await?;
+                let inside = self.range_query(&from, &to, data_type, true, true).await?;
                 result -= inside;
                 Ok(result)
             }
@@ -294,12 +269,11 @@ impl BitmapGlobalIndexReader {
         if is_floating_point(data_type) {
             return self.is_not_null().await;
         }
-        self.scan_dictionary(data_type, |candidate, cmp| {
-            let from_cmp = cmp(candidate, from)?;
-            let to_cmp = cmp(candidate, to)?;
-            Ok((from_cmp.is_gt() || (from_inclusive && from_cmp.is_eq()))
-                && (to_cmp.is_lt() || (to_inclusive && to_cmp.is_eq())))
-        })
+        self.scan_dictionary(
+            data_type,
+            Some((from, from_inclusive)),
+            Some((to, to_inclusive)),
+        )
         .await
     }
 
@@ -383,19 +357,64 @@ impl BitmapGlobalIndexReader {
     async fn scan_dictionary(
         &self,
         data_type: &DataType,
-        predicate: impl Fn(&[u8], &IoKeyComparator<'_>) -> io::Result<bool>,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
     ) -> io::Result<RoaringTreemap> {
         let cmp = io_key_comparator(data_type);
-        self.scan_serialized_dictionary(|candidate| predicate(candidate, &cmp))
-            .await
+        if let (Some((from, from_inclusive)), Some((to, to_inclusive))) = (lower, upper) {
+            match cmp(from, to)? {
+                Ordering::Greater => return Ok(RoaringTreemap::new()),
+                Ordering::Equal if !from_inclusive || !to_inclusive => {
+                    return Ok(RoaringTreemap::new());
+                }
+                _ => {}
+            }
+        }
+
+        let blocks = &self.index.dictionary_blocks;
+        // A block covers [first_key, next_first_key). Even an exclusive lower
+        // bound can match later entries in the block starting at that key.
+        let start = match lower {
+            Some((key, _)) => self
+                .dictionary_block_end(key, true, &cmp)?
+                .saturating_sub(1),
+            None => 0,
+        };
+        let end = match upper {
+            Some((key, inclusive)) => self.dictionary_block_end(key, inclusive, &cmp)?,
+            None => blocks.len(),
+        };
+        self.scan_dictionary_blocks(&blocks[start..end], |candidate| {
+            if let Some((key, inclusive)) = lower {
+                let order = cmp(candidate, key)?;
+                if order.is_lt() || (!inclusive && order.is_eq()) {
+                    return Ok(false);
+                }
+            }
+            if let Some((key, inclusive)) = upper {
+                let order = cmp(candidate, key)?;
+                return Ok(order.is_lt() || (inclusive && order.is_eq()));
+            }
+            Ok(true)
+        })
+        .await
     }
 
     async fn scan_serialized_dictionary(
         &self,
         predicate: impl Fn(&[u8]) -> io::Result<bool>,
     ) -> io::Result<RoaringTreemap> {
+        self.scan_dictionary_blocks(&self.index.dictionary_blocks, predicate)
+            .await
+    }
+
+    async fn scan_dictionary_blocks(
+        &self,
+        blocks: &[DictionaryBlockMeta],
+        predicate: impl Fn(&[u8]) -> io::Result<bool>,
+    ) -> io::Result<RoaringTreemap> {
         let mut result = RoaringTreemap::new();
-        for block_meta in &self.index.dictionary_blocks {
+        for block_meta in blocks {
             for entry in self.read_dictionary_block(block_meta.block).await?.iter() {
                 if predicate(&entry.key)? {
                     result |= self.read_bitmap(entry.bitmap_block).await?.as_ref();
@@ -410,22 +429,30 @@ impl BitmapGlobalIndexReader {
         key: &[u8],
         compare: impl Fn(&[u8], &[u8]) -> io::Result<Ordering>,
     ) -> io::Result<Option<&DictionaryBlockMeta>> {
-        if self.index.dictionary_blocks.is_empty() {
-            return Ok(None);
-        }
+        let end = self.dictionary_block_end(key, true, compare)?;
+        Ok(self.index.dictionary_blocks[..end].last())
+    }
+
+    /// Number of blocks whose first key is below the bound, including ties
+    /// only for an inclusive bound. First keys are sorted in logical order.
+    fn dictionary_block_end(
+        &self,
+        key: &[u8],
+        inclusive: bool,
+        compare: impl Fn(&[u8], &[u8]) -> io::Result<Ordering>,
+    ) -> io::Result<usize> {
         let mut low = 0usize;
         let mut high = self.index.dictionary_blocks.len();
         while low < high {
             let mid = (low + high) / 2;
-            if compare(&self.index.dictionary_blocks[mid].first_key, key)? != Ordering::Greater {
+            let order = compare(&self.index.dictionary_blocks[mid].first_key, key)?;
+            if order.is_lt() || (inclusive && order.is_eq()) {
                 low = mid + 1;
             } else {
                 high = mid;
             }
         }
-        Ok(low
-            .checked_sub(1)
-            .and_then(|index| self.index.dictionary_blocks.get(index)))
+        Ok(low)
     }
 
     fn block_key(&self, block: BlockInfo) -> IndexKey {
@@ -1069,6 +1096,135 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn open_tracked_bitmap(
+        bytes: Vec<u8>,
+        content_budget: usize,
+    ) -> (BitmapGlobalIndexReader, Arc<Mutex<Vec<Range<u64>>>>) {
+        let ranges = Arc::new(Mutex::new(Vec::new()));
+        let context = Arc::new(GlobalIndexCacheContext::new(1024, content_budget)).context();
+        let size = bytes.len() as u64;
+        let reader = BitmapGlobalIndexReader::open_with_context(
+            Box::new(TrackingFileRead {
+                bytes: Bytes::from(bytes),
+                ranges: Arc::clone(&ranges),
+            }),
+            size,
+            &context,
+        )
+        .await
+        .unwrap();
+        ranges.lock().unwrap().clear();
+        (reader, ranges)
+    }
+
+    #[tokio::test]
+    async fn ordered_predicates_read_only_intersecting_dictionary_blocks() {
+        use PredicateOperator::{Between, Gt, GtEq, Lt, LtEq, NotBetween};
+
+        let ty = DataType::Int(IntType::new());
+        // Two keys per block. In little-endian byte order 256 sorts before 1.
+        let keys = [-300, -256, -9, -1, 1, 2, 256, 257];
+        let values = keys
+            .iter()
+            .enumerate()
+            .map(|(id, &key)| (Datum::Int(key), id as i64))
+            .collect::<Vec<_>>();
+        let bytes = write_bitmap_bytes(&ty, &values, 18).await;
+        let (reader, ranges) = open_tracked_bitmap(bytes, 0).await;
+        let blocks = &reader.index.dictionary_blocks;
+        assert_eq!(blocks.len(), 4);
+        let blocks_read = || {
+            ranges
+                .lock()
+                .unwrap()
+                .drain(..)
+                .filter_map(|read| blocks.iter().position(|m| m.block.offset == read.start))
+                .collect::<Vec<_>>()
+        };
+
+        for (op, literals, expected_rows, expected_blocks) in [
+            (Lt, vec![-9], vec![0, 1], vec![0]),
+            (LtEq, vec![-9], vec![0, 1, 2], vec![0, 1]),
+            (Gt, vec![1], vec![5, 6, 7], vec![2, 3]),
+            (GtEq, vec![256], vec![6, 7], vec![3]),
+            (Lt, vec![-300], vec![], vec![]),
+            (Between, vec![-1, 2], vec![3, 4, 5], vec![1, 2]),
+            (NotBetween, vec![1, 2], vec![0, 1, 2, 3, 6, 7], vec![2]),
+            (Between, vec![2, 1], vec![], vec![]),
+        ] {
+            let literals = literals.into_iter().map(Datum::Int).collect::<Vec<_>>();
+            let rows = reader.query(op, &literals, &ty).await.unwrap();
+            assert_eq!(
+                rows.iter().collect::<Vec<_>>(),
+                expected_rows,
+                "{op} {literals:?}"
+            );
+            assert_eq!(blocks_read(), expected_blocks, "{op} {literals:?}");
+        }
+
+        for (lo, hi, include_lo, include_hi, expected_blocks) in [
+            (-9, 1, false, false, vec![1]),
+            (-9, 1, true, true, vec![1, 2]),
+            (-5, 256, true, false, vec![1, 2]),
+            (1, 256, false, true, vec![2, 3]),
+            (1, 2, true, false, vec![2]),
+            (2, 2, true, true, vec![2]),
+            (2, 2, true, false, vec![]),
+            (2, 2, false, true, vec![]),
+            (-400, -301, true, true, vec![]),
+            (-400, 300, true, true, vec![0, 1, 2, 3]),
+        ] {
+            let from = serialize_bitmap_datum(&Datum::Int(lo), &ty);
+            let to = serialize_bitmap_datum(&Datum::Int(hi), &ty);
+            let rows = reader
+                .range_query(&from, &to, &ty, include_lo, include_hi)
+                .await
+                .unwrap();
+            let expected = keys
+                .iter()
+                .enumerate()
+                .filter(|&(_, &key)| {
+                    (key > lo || include_lo && key == lo) && (key < hi || include_hi && key == hi)
+                })
+                .map(|(id, _)| id as u64)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), expected, "{lo}..{hi}");
+            assert_eq!(blocks_read(), expected_blocks, "{lo}..{hi}");
+        }
+    }
+
+    #[tokio::test]
+    async fn range_query_reuses_cached_blocks_and_postings() {
+        let ty = DataType::Int(IntType::new());
+        let values = [(Datum::Int(1), 0), (Datum::Int(2), 1), (Datum::Int(256), 2)];
+        let bytes = write_bitmap_bytes(&ty, &values, 1).await;
+        let (reader, ranges) = open_tracked_bitmap(bytes, usize::MAX).await;
+        let expected = reader
+            .query(PredicateOperator::In, &[Datum::Int(1), Datum::Int(2)], &ty)
+            .await
+            .unwrap();
+        ranges.lock().unwrap().clear();
+        let rows = reader
+            .range_query(&1i32.to_le_bytes(), &256i32.to_le_bytes(), &ty, true, false)
+            .await
+            .unwrap();
+        assert_eq!(rows, expected);
+        assert!(ranges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn range_lookup_reports_incompatible_dictionary_keys_before_reading_blocks() {
+        let bytes = BitmapGlobalIndexReader::test_bitmap_bytes().await;
+        let (reader, ranges) = open_tracked_bitmap(bytes, 0).await;
+        let widened = DataType::BigInt(crate::spec::BigIntType::new());
+        let error = reader
+            .query(PredicateOperator::Lt, &[Datum::Long(42)], &widened)
+            .await
+            .unwrap_err();
+        assert!(crate::btree::key_serde::is_key_comparison_failure(&error));
+        assert!(ranges.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

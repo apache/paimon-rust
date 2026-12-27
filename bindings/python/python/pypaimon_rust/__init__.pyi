@@ -42,6 +42,15 @@ class RowIdExistenceConflict(RuntimeError):
     current_first_row_id: Optional[int]
     current_row_count: Optional[int]
 
+class TemporalGroups:
+    def __init__(self, keys: pyarrow.RecordBatch) -> None: ...
+    def bounds(self, keys: pyarrow.RecordBatch) -> pyarrow.RecordBatch: ...
+
+class TemporalWindows:
+    def __init__(self, starts: pyarrow.Array, ends: pyarrow.Array, source_len: int) -> None: ...
+    def indices(self) -> pyarrow.Array: ...
+    def aggregate(self, values: pyarrow.Array, operation: str) -> pyarrow.Array: ...
+
 def temporal_match(
     times: pyarrow.Array, targets: pyarrow.Array, starts: pyarrow.Array, ends: pyarrow.Array,
     mode: str, exact: bool = True, tolerance: Optional[float] = None,
@@ -291,7 +300,11 @@ class VindexVectorGlobalIndexReader:
     def close(self) -> None: ...
 
 class GlobalIndexResult:
-    """Index selection shared by table searches and scans; PK selections retain their snapshot."""
+    """Index selection shared by table searches and scans.
+
+    Pickle preserves scores, positions, splits and the snapshot ID. Pass a restored
+    selection to a table scan. Direct ranked reads require the original search table.
+    """
     @staticmethod
     def from_splits(snapshot_id: Optional[int], splits: Iterable[Split]) -> "GlobalIndexResult": ...
     @staticmethod
@@ -789,7 +802,7 @@ class GlobalIndexBuildBuilder:
     def with_options(self, options: Dict[str, str]) -> "GlobalIndexBuildBuilder": ...
     def with_partition_filter(self, predicate: Dict[str, Any]) -> "GlobalIndexBuildBuilder": ...
     def plan(self) -> GlobalIndexBuildPlan:
-        """Capture independently executable vindex shards at one snapshot."""
+        """Capture independently executable vindex and full-text shards at one snapshot."""
         ...
     def build_shard(self, shard: GlobalIndexBuildShard) -> List["CommitMessage"]:
         """Build one captured shard with fresh worker authorization.

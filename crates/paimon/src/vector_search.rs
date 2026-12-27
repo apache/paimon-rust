@@ -158,7 +158,7 @@ impl GlobalIndexIOMeta {
 
 /// Global row IDs and aligned scores used by DE index evaluation and ranking.
 /// Table searches return [`GlobalIndexResult`], which also represents PK file positions.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ScoredRowIds {
     pub row_ids: Vec<u64>,
     pub scores: Vec<f32>,

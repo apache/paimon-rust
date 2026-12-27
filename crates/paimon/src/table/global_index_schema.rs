@@ -41,7 +41,18 @@ fn requires_bitmap_key_order(op: PredicateOperator) -> bool {
     use PredicateOperator::*;
     matches!(
         op,
-        Eq | NotEq | In | NotIn | ArrayContains | ArraysOverlap | ArrayContainsAll
+        Eq | NotEq
+            | In
+            | NotIn
+            | Lt
+            | LtEq
+            | Gt
+            | GtEq
+            | Between
+            | NotBetween
+            | ArrayContains
+            | ArraysOverlap
+            | ArrayContainsAll
     )
 }
 
@@ -185,7 +196,7 @@ impl<'a> GlobalIndexSchema<'a> {
             _ => UNKNOWN_SCHEMA_ID,
         };
         // Old keys can decode successfully in a different order. Exclude only
-        // unverified shards before exact lookups use file bounds or coverage.
+        // unverified shards before using file bounds or computing coverage.
         if source_schema_id == UNKNOWN_SCHEMA_ID && lookup.is_some() {
             return false;
         }
