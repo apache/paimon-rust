@@ -359,6 +359,21 @@ impl<'a> TableRead<'a> {
         })
     }
 
+    #[cfg(feature = "internal-api")]
+    pub(super) fn splits_for_schema_validation<'s>(
+        &self,
+        splits: &'s [DataSplit],
+    ) -> crate::Result<Cow<'s, [DataSplit]>> {
+        match &self.kind {
+            TableReadKind::Paimon(read) if read.partition_predicate.is_some() => {
+                // As in execute_splits, check the entire grant set before pruning.
+                read.ensure_authorized_by_splits(&read.table.schema().core_options(), splits)?;
+                read.matching_splits(splits)
+            }
+            _ => Ok(Cow::Borrowed(splits)),
+        }
+    }
+
     /// Set the maximum number of concurrent BLOB range reads across split workers.
     /// Workers divide this limit evenly, so some capacity may remain unused.
     pub fn with_blob_parallelism(self, blob_parallelism: usize) -> crate::Result<Self> {

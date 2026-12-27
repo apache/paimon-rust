@@ -37,6 +37,7 @@ pub async fn validate_split_schema(
     if !schema.core_options().data_evolution_enabled() || !schema.primary_keys().is_empty() {
         return Ok(());
     }
+    let splits = read.splits_for_schema_validation(splits)?;
     let mut seen = std::collections::HashSet::new();
     let requested = std::cell::OnceCell::new();
     for file in splits.iter().flat_map(crate::DataSplit::data_files) {
