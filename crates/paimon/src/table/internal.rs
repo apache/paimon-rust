@@ -660,9 +660,21 @@ pub async fn copy_without_time_travel(
     if base.is_format_table() {
         base.ensure_format_table_partition_options_unchanged(options)?;
     }
-    if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
-    {
-        view.travel_snapshot = None;
+    if let Some(snapshot) = base.travel_snapshot() {
+        // A scan mode change leaves the point-in-time selection intact. A reader
+        // can also replace a tag or timestamp with the ID it already resolved.
+        let selector_changed = crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .any(|&key| base.schema().options().get(key) != options.get(key));
+        if selector_changed
+            && !matches!(
+                view.schema.core_options().try_time_travel_selector(),
+                Ok(Some(crate::spec::TimeTravelSelector::SnapshotId { value, .. }))
+                    if value.parse::<i64>() == Ok(snapshot.id())
+            )
+        {
+            view.travel_snapshot = None;
+        }
     }
     Ok(view)
 }
