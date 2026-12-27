@@ -1504,13 +1504,59 @@ pub struct PyRowIdPlan {
     inner: paimon::table::RowIdPlan,
 }
 
-impl PyRowIdPlan {
-    fn row_ids(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
-        crate::arrow_input::array_from_pyarrow(value)?
-            .as_any()
-            .downcast_ref::<Int64Array>()
+fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
+    crate::arrow_input::array_from_pyarrow(value)?
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .cloned()
+        .ok_or_else(|| PyTypeError::new_err("Row-ID routing requires an Int64Array"))
+}
+
+#[pyclass(name = "RowIdReadIndex", module = "pypaimon_rust", frozen)]
+pub struct PyRowIdReadIndex {
+    inner: paimon::table::RowIdReadIndex,
+}
+
+#[pymethods]
+impl PyRowIdReadIndex {
+    #[new]
+    fn new(py: Python<'_>, splits: Vec<PyRef<'_, PySplit>>) -> Self {
+        let splits = splits.iter().map(|s| s.inner.clone()).collect();
+        Self {
+            inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
+        }
+    }
+
+    fn __getnewargs__(&self) -> (Vec<PySplit>,) {
+        (self
+            .inner
+            .splits()
+            .iter()
             .cloned()
-            .ok_or_else(|| PyTypeError::new_err("Row-ID routing requires an Int64Array"))
+            .map(|inner| PySplit { inner })
+            .collect(),)
+    }
+
+    fn __contains__(&self, row_id: i64) -> bool {
+        self.inner.contains(row_id)
+    }
+
+    fn disjoint_ranges(&self) -> Option<Vec<(i64, i64)>> {
+        self.inner
+            .disjoint_ranges()
+            .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect())
+    }
+
+    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<PySplit>> {
+        let ids = row_id_array(row_ids)?;
+        if ids.null_count() != 0 {
+            return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
+        }
+        Ok(py
+            .detach(|| self.inner.select(ids.values()))
+            .into_iter()
+            .map(|inner| PySplit { inner })
+            .collect())
     }
 }
 
@@ -1549,7 +1595,7 @@ impl PyRowIdPlan {
 
     /// Return the owning file group's first row ID in input order.
     fn route(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = Self::row_ids(row_ids)?;
+        let row_ids = row_id_array(row_ids)?;
         let groups = py
             .detach(|| self.inner.route(&row_ids))
             .map_err(to_py_err)?;
@@ -1558,7 +1604,7 @@ impl PyRowIdPlan {
 
     /// Return one routing ID per captured partition/bucket, preserving order.
     fn route_by_bucket(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = Self::row_ids(row_ids)?;
+        let row_ids = row_id_array(row_ids)?;
         let groups = py
             .detach(|| self.inner.route_by_bucket(&row_ids))
             .map_err(to_py_err)?;
@@ -1567,7 +1613,7 @@ impl PyRowIdPlan {
 
     /// Select rows for reading while retaining complete groups and their grants.
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
-        let row_ids = Self::row_ids(row_ids)?;
+        let row_ids = row_id_array(row_ids)?;
         py.detach(|| self.inner.select(&row_ids))
             .map(Into::into)
             .map_err(to_py_err)

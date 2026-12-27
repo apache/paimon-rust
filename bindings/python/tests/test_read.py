@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split, TableType
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, RowIdReadIndex, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -430,6 +430,37 @@ def test_chunk_shuffle_reads_split_local_ranges_across_files():
 
         assert sorted(len(chunk) for chunk in chunks) == [1, 3]
         assert sorted(value for chunk in chunks for value in chunk) == [1, 2, 3, 4]
+
+
+def test_index_captured_row_id_selections():
+    with tempfile.TemporaryDirectory() as warehouse:
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", {"warehouse": warehouse})
+        ctx.sql("CREATE SCHEMA paimon.rdb")
+        ctx.sql("""CREATE TABLE paimon.rdb.de (id INT, name STRING) WITH (
+            'row-tracking.enabled' = 'true',
+            'data-evolution.enabled' = 'true')""")
+        ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
+            VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
+        table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
+        builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
+        splits = builder.new_scan().plan().splits()
+        index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
+        assert index.disjoint_ranges() == [(0, 0), (2, 3)]
+        assert 2 in index and 1 not in index
+        assert index.select(pa.array([], type=pa.int64())) == []
+        assert index.select(pa.array([1, 4])) == []
+        with pytest.raises(ValueError, match="null"):
+            index.select(pa.array([1, None]))
+
+        selected = index.select(pa.array([2, 3, 1, 0, 3]).slice(1))
+        rows = pa.Table.from_batches(builder.new_read().read(selected))
+        assert rows.column("id").to_pylist() == [1, 4]
+        assert len(index.select(pa.array([2]))) == 1
+
+        overlap = RowIdReadIndex(splits * 2)
+        assert overlap.disjoint_ranges() is None
+        assert len(overlap.select(pa.array([3]))) == 2
 
 
 def test_with_row_ranges():
