@@ -16,7 +16,9 @@
 // under the License.
 
 use super::array;
-use arrow::array::{make_array, Array, ArrayData, ArrayRef, Float64Array, Int64Array};
+use arrow::array::{
+    make_array, Array, ArrayData, ArrayRef, Decimal128Array, Float64Array, Int64Array,
+};
 use arrow::compute::{cast, take};
 use arrow::datatypes::DataType;
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
@@ -51,6 +53,9 @@ impl TemporalGroups {
     #[new]
     fn new(py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Self> {
         let keys = RecordBatch::from_pyarrow_bound(keys)?;
+        if keys.num_columns() == 0 {
+            return Err(invalid("Expected at least one temporal key column"));
+        }
         py.detach(move || {
             let fields = keys
                 .columns()
@@ -176,6 +181,10 @@ impl TemporalWindows {
 impl TemporalWindows {
     fn reduce(&self, values: &ArrayRef, op: &str) -> PyResult<ArrayRef> {
         if op == "count" {
+            // NullArray has no validity bitmap. For dictionaries count valid keys.
+            if values.data_type() == &DataType::Null {
+                return Ok(Arc::new(Int64Array::from(vec![0; self.ranges.len()])));
+            }
             let mut counts = Vec::with_capacity(values.len() + 1);
             counts.push(0_i64);
             for i in 0..values.len() {
@@ -185,39 +194,37 @@ impl TemporalWindows {
                 self.ranges.iter().map(|r| counts[r.end] - counts[r.start]),
             )));
         }
-        let valid = values.logical_nulls();
-        let present = |i: &usize| valid.as_ref().is_none_or(|nulls| nulls.is_valid(*i));
         let indices = match op {
-            "first" | "last" => Int64Array::from_iter(self.ranges.iter().cloned().map(|mut r| {
-                if op == "first" {
-                    r.find(present)
-                } else {
-                    r.rfind(present)
-                }
-                .map(|i| i as i64)
-            })),
+            "first" | "last" => {
+                let valid = values.logical_nulls();
+                let present = |i: &usize| valid.as_ref().is_none_or(|nulls| nulls.is_valid(*i));
+                Int64Array::from_iter(self.ranges.iter().cloned().map(|mut r| {
+                    if op == "first" {
+                        r.find(present)
+                    } else {
+                        r.rfind(present)
+                    }
+                    .map(|i| i as i64)
+                }))
+            }
             "mean" | "min" | "max" => {
                 let integer = values.data_type().is_integer();
                 let ty = if integer {
                     DataType::Decimal128(38, 0)
-                } else {
+                } else if values.data_type().is_floating() {
                     DataType::Float64
+                } else {
+                    return Err(invalid(format!(
+                        "{op} requires integer or floating-point values"
+                    )));
                 };
                 let numeric = cast(values, &ty).map_err(invalid)?;
                 if integer {
                     return self.numeric(
-                        numeric
-                            .as_any()
-                            .downcast_ref::<arrow::array::Decimal128Array>()
-                            .unwrap(),
+                        numeric.as_any().downcast_ref::<Decimal128Array>().unwrap(),
                         values,
                         op,
-                        |a, range| {
-                            let items = range.filter(|&i| a.is_valid(i)).map(|i| a.value(i));
-                            let sum: i128 = items.clone().sum();
-                            let count = items.count();
-                            (count > 0).then(|| sum as f64 / count as f64)
-                        },
+                        integer_mean,
                     );
                 }
                 return self.numeric(
@@ -264,7 +271,38 @@ impl TemporalWindows {
     }
 }
 
+fn integer_mean(data: &Decimal128Array, range: std::ops::Range<usize>) -> Option<f64> {
+    let mut sum = 0_i128;
+    let mut count = 0_i128;
+    for i in range {
+        if data.is_valid(i) {
+            sum += data.value(i);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if sum as f64 as i128 == sum {
+        return Some(sum as f64 / count as f64);
+    }
+    // Divide before rounding the sum. Include any rounding of the quotient in the remainder.
+    let quotient = (sum / count) as f64;
+    let remainder = sum - quotient as i128 * count;
+    Some(quotient + remainder as f64 / count as f64)
+}
+
 fn float_mean(data: &Float64Array, range: std::ops::Range<usize>) -> Option<f64> {
+    fn add_with_error(a: f64, b: f64) -> (f64, f64) {
+        let sum = a + b;
+        let error = if a.abs() >= b.abs() {
+            (a - sum) + b
+        } else {
+            (b - sum) + a
+        };
+        (sum, error)
+    }
+
     let items = range.filter(|&i| data.is_valid(i)).map(|i| data.value(i));
     let count = items.clone().count();
     if count == 0 {
@@ -275,16 +313,16 @@ fn float_mean(data: &Float64Array, range: std::ops::Range<usize>) -> Option<f64>
         let mut sum = 0.0_f64;
         let mut correction = 0.0;
         for value in items.clone() {
-            let x = value / scale;
-            let next = sum + x;
-            correction += if sum.abs() >= x.abs() {
-                (sum - next) + x
-            } else {
-                (x - next) + sum
-            };
+            let (next, error) = add_with_error(sum, value / scale);
+            correction += error;
             sum = next;
         }
-        ((sum + correction) / count as f64) * scale
+        // Carry any low bits lost in the final addition through the division.
+        let (total, error) = add_with_error(sum, correction);
+        let count = count as f64;
+        let quotient = total / count;
+        let remainder = (-quotient).mul_add(count, total) + error;
+        (quotient + remainder / count) * scale
     };
     let result = mean(1.);
     Some(if result.is_finite() {
