@@ -2371,11 +2371,9 @@ impl SQLContext {
         let partition_exprs = insert.partitioned.as_ref().ok_or_else(|| {
             DataFusionError::Plan("INSERT OVERWRITE PARTITION requires a PARTITION clause".into())
         })?;
-        let partition_fields = table.schema().partition_fields();
         let static_partitions = parse_static_partitions(
             partition_exprs,
-            &partition_fields,
-            table.schema().fields(),
+            table.schema(),
             enable_ident_normalization,
             &self.ctx.state(),
         )?;
@@ -4385,13 +4383,7 @@ fn rewrite_sparse_insert(
 ) -> DFResult<Insert> {
     let mut insert = insert.clone();
     let partitioned = insert.partitioned.take().unwrap_or_default();
-    let partitions = parse_static_partitions(
-        &partitioned,
-        &schema.partition_fields(),
-        schema.fields(),
-        normalize,
-        state,
-    )?;
+    let partitions = parse_static_partitions(&partitioned, schema, normalize, state)?;
     let supplied = if !insert.columns.is_empty() {
         insert
             .columns
@@ -4925,16 +4917,15 @@ fn parse_partition_values(
 /// they will be read from the source query.
 fn parse_static_partitions(
     exprs: &[SqlExpr],
-    partition_fields: &[PaimonDataField],
-    all_fields: &[PaimonDataField],
+    schema: &paimon::spec::TableSchema,
     enable_ident_normalization: bool,
     state: &SessionState,
 ) -> DFResult<HashMap<String, Option<Datum>>> {
     let mut result = HashMap::new();
     let mut seen_columns = HashSet::new();
     let field_map: HashMap<&str, &PaimonDataField> =
-        all_fields.iter().map(|f| (f.name(), f)).collect();
-    let partition_names: Vec<&str> = partition_fields.iter().map(|f| f.name()).collect();
+        schema.fields().iter().map(|f| (f.name(), f)).collect();
+    let is_format_table = CoreOptions::new(schema.options()).is_format_table();
 
     for expr in exprs {
         let (col_name, val_expr) = match expr {
@@ -4971,7 +4962,7 @@ fn parse_static_partitions(
                 "Duplicate partition column '{col_name}'"
             )));
         }
-        if !partition_names.contains(&col_name.as_str()) {
+        if !schema.partition_keys().contains(&col_name) {
             return Err(DataFusionError::Plan(format!(
                 "Column '{col_name}' is not a partition column"
             )));
@@ -4984,11 +4975,42 @@ fn parse_static_partitions(
         let field = field_map.get(col_name.as_str()).ok_or_else(|| {
             DataFusionError::Plan(format!("Column '{col_name}' not found in table schema"))
         })?;
-        let datum = sql_expr_to_datum(val_expr, field.data_type(), state)?;
+        let data_type = field.data_type();
+        let datum = if is_format_table
+            && matches!(data_type, PaimonDataType::Decimal(_))
+            && is_untyped_numeric_literal(val_expr)
+        {
+            // Use the same literal text as ADD PARTITION. Going through Float64 can
+            // round a decimal to a different partition before the overwrite.
+            crate::format_partition_ddl::partition_literal_to_string(val_expr)?
+                .and_then(|text| {
+                    paimon::table::parse_format_partition_value(text.trim(), data_type)
+                })
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Invalid partition value {val_expr} for type {data_type:?}"
+                    ))
+                })?
+        } else {
+            sql_expr_to_datum(val_expr, data_type, state)?
+        };
         result.insert(col_name, Some(datum));
     }
 
     Ok(result)
+}
+
+fn is_untyped_numeric_literal(expr: &SqlExpr) -> bool {
+    use datafusion::sql::sqlparser::ast::UnaryOperator;
+
+    let value = match expr {
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    matches!(value, SqlExpr::Value(v) if matches!(v.value, SqlValue::Number(..)))
 }
 
 /// Convert a SQL literal expression to a Paimon Datum.
