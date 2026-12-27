@@ -60,6 +60,7 @@ mod partition;
 mod snapshot;
 mod tag;
 mod temporal;
+mod temporal_interpolation;
 
 #[pymodule]
 fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -69,6 +70,10 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<temporal::TemporalGroups>()?;
     m.add_class::<temporal::TemporalWindows>()?;
     m.add_function(wrap_pyfunction!(temporal::temporal_match, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        temporal_interpolation::temporal_interpolate,
+        m
+    )?)?;
     variant::register_module(py, m)?;
     evolution::register_module(m)?;
     video::register_module(m)?;
