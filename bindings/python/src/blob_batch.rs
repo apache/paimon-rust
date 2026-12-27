@@ -20,11 +20,12 @@ use std::sync::Mutex;
 
 use futures::TryStreamExt;
 use paimon::io::FileIO;
+use paimon::spec::{BlobDescriptor, BlobViewStruct, VideoFrameDescriptor};
 use paimon::table::internal::{stream_blobs, BlobBatchStream};
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use tokio::sync::Notify;
 
 use crate::error::to_py_err;
@@ -38,6 +39,114 @@ pub(crate) fn into_bytes(py: Python<'_>, bodies: Bodies) -> PyBodies<'_> {
         .into_iter()
         .map(|body| PyBytes::new(py, &body))
         .collect()
+}
+
+// Store the result slot only for external references. Inline values and NULLs
+// are already in their final positions when the first I/O request is issued.
+struct BlobSlot<'py> {
+    output: Bound<'py, PyList>,
+    index: usize,
+    key: Option<Bound<'py, PyAny>>,
+}
+
+impl<'py> BlobSlot<'py> {
+    fn set(&self, value: &Bound<'py, PyAny>) -> PyResult<()> {
+        if let Some(key) = &self.key {
+            self.output.set_item(self.index, (key, value))
+        } else {
+            self.output.set_item(self.index, value)
+        }
+    }
+}
+
+/// Resolve projected columns together, preserving ARRAY order and duplicate MAP keys.
+pub(crate) fn read_blob_columns<'py>(
+    py: Python<'py>,
+    io: FileIO,
+    columns: &Bound<'py, PyDict>,
+    map_columns: &[String],
+    parallelism: Option<usize>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let result = PyDict::new(py);
+    let mut descriptors = Vec::new();
+    let mut slots = Vec::new();
+    let mut append = |output: &Bound<'py, PyList>, key, value: Bound<'py, PyAny>| -> PyResult<()> {
+        let slot = BlobSlot {
+            output: output.clone(),
+            index: output.len(),
+            key,
+        };
+        output.append(py.None())?;
+        if value.is_none() {
+            return slot.set(&value);
+        }
+        let raw = if value.is_instance_of::<PyBytes>() {
+            value
+        } else {
+            PyBytes::new(py, &value.extract::<Vec<u8>>()?).into_any()
+        };
+        let bytes = raw.cast::<PyBytes>()?.as_bytes();
+        if BlobViewStruct::is_blob_view_struct(bytes) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "read_blobs does not support unresolved blob-view columns",
+            ));
+        }
+        if BlobDescriptor::is_blob_descriptor(bytes)
+            || VideoFrameDescriptor::is_video_frame_descriptor(bytes)
+        {
+            descriptors.push(bytes.to_vec());
+            slots.push(slot);
+            Ok(())
+        } else {
+            slot.set(&raw)
+        }
+    };
+    for (name, column) in columns.iter() {
+        let is_map = map_columns.contains(&name.extract::<String>()?);
+        let values = PyList::empty(py);
+        for cell in column.try_iter()? {
+            let cell = cell?;
+            if cell.is_none() {
+                values.append(py.None())?;
+            } else if is_map {
+                let items = PyList::empty(py);
+                if let Ok(dict) = cell.cast::<PyDict>() {
+                    for (key, value) in dict.iter() {
+                        append(&items, Some(key), value)?;
+                    }
+                } else {
+                    for pair in cell.try_iter()? {
+                        let pair = pair?;
+                        append(&items, Some(pair.get_item(0)?), pair.get_item(1)?)?;
+                    }
+                }
+                values.append(items)?;
+            } else if cell.is_instance_of::<PyList>() || cell.is_instance_of::<PyTuple>() {
+                let items = PyList::empty(py);
+                for item in cell.try_iter()? {
+                    append(&items, None, item?)?;
+                }
+                values.append(items)?;
+            } else {
+                append(&values, None, cell)?;
+            }
+        }
+        result.set_item(name, values)?;
+    }
+    if !descriptors.is_empty() {
+        let mut stream = py
+            .detach(|| stream_blobs(io, descriptors, None, parallelism))
+            .map_err(to_py_err)?;
+        while let Some((indices, bodies)) = py
+            .detach(|| runtime().block_on(stream.try_next()))
+            .map_err(to_py_err)?
+        {
+            for (index, body) in indices.into_iter().zip(bodies) {
+                slots[index].set(&PyBytes::new(py, &body))?;
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Single-consumer iterator over prefetched BLOB batches.

@@ -269,6 +269,23 @@ def _file_descriptor(path, offset=0, length=1):
             + uri + struct.pack('<qq', offset, length))
 
 
+def test_read_blob_columns_preserves_shape_and_duplicate_keys(tmp_path):
+    _, table = _table(tmp_path)
+    path = tmp_path / 'data.bin'
+    path.write_bytes(b'abcdef')
+    a, b = _file_descriptor(path, 1, 2), _file_descriptor(path, 4, -1)
+    columns = {'image': [a, b'', None], 'clips': [[b, None, b'raw'], [], None],
+               'map': [[('k', a), ('k', b)], {'image': None}, []]}
+    assert table.read_blob_columns(columns, map_columns=['map'], parallelism=2) == {
+        'image': [b'bc', b'', None], 'clips': [[b'ef', None, b'raw'], [], None],
+        'map': [[('k', b'bc'), ('k', b'ef')], [('image', None)], []],
+    }
+    assert columns['image'][0] == a
+    assert table.read_blob_columns({'empty': [], 'inline': [None, b'']}) == {'empty': [], 'inline': [None, b'']}
+    with pytest.raises((ValueError, RuntimeError, OSError)):
+        table.read_blob_columns({'image': [a, _file_descriptor(tmp_path / 'missing')]})
+
+
 def test_open_blob_binary_io(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / "lines.bin"

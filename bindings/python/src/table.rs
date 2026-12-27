@@ -544,6 +544,24 @@ impl PyTable {
         Ok(into_bytes(py, bodies))
     }
 
+    /// Resolve inline values and serialized references in scalar, ARRAY and MAP columns.
+    #[pyo3(signature = (columns, *, map_columns=None, parallelism=None))]
+    fn read_blob_columns<'py>(
+        &self,
+        py: Python<'py>,
+        columns: &Bound<'py, PyDict>,
+        map_columns: Option<Vec<String>>,
+        parallelism: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::blob_batch::read_blob_columns(
+            py,
+            self.native()?.file_io().clone(),
+            columns,
+            &map_columns.unwrap_or_default(),
+            parallelism,
+        )
+    }
+
     /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
     #[pyo3(signature = (descriptors, *, max_buffered_bytes=None, parallelism=None))]
     fn stream_blobs(
