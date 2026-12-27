@@ -215,6 +215,15 @@ impl PyReadBuilder {
         Ok(())
     }
 
+    fn snapshot_builder(&self) -> PyResult<paimon::table::ReadBuilder<'_>> {
+        self.ensure_snapshot_only()?;
+        let mut builder = self.table.new_read_builder();
+        if let Some(head) = &self.snapshot {
+            builder.with_snapshot(head.clone());
+        }
+        Ok(builder)
+    }
+
     pub(crate) fn merge_source(&self) -> PyResult<paimon::table::MergeSource> {
         self.ensure_snapshot_only()?;
         Ok(paimon::table::MergeSource::Table {
@@ -322,13 +331,16 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
+    /// List partition metadata at the selected snapshot, in schema order.
+    fn list_partitions_from_file_system(&self, py: Python<'_>) -> PyResult<String> {
+        let builder = self.snapshot_builder()?;
+        let rows = crate::catalog::execute(py, builder.ordered_file_system_partitions())?;
+        crate::catalog::encode(&rows)
+    }
+
     /// Validate and plan exact scalar lookups against the same captured head.
     fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
-        self.ensure_snapshot_only()?;
-        let mut builder = self.table.new_read_builder();
-        if let Some(head) = &self.snapshot {
-            builder.with_snapshot(head.clone());
-        }
+        let builder = self.snapshot_builder()?;
         Ok(PyIndexedLookup {
             inner: crate::catalog::execute(py, builder.new_indexed_lookup(key))?,
             partitions: SplitPartitions::new(self.table.schema()).map_err(to_py_err)?,

@@ -39,6 +39,8 @@ pub use factory::*;
 pub use filesystem::*;
 pub use function::*;
 pub use partition_listing::list_partitions_from_file_system;
+#[cfg(feature = "internal-api")]
+pub(crate) use partition_listing::list_with_spec;
 pub(crate) use partition_listing::{list_partition_entries, FileSystemPartitionEntry};
 pub use rest::*;
 use serde::{Deserialize, Serialize};
@@ -355,7 +357,7 @@ impl LoadedTable {
         identifier: &Identifier,
     ) -> Result<Vec<Partition<S>>> {
         match self {
-            LoadedTable::Paimon(table) => partition_listing::list_with_spec(table).await,
+            LoadedTable::Paimon(table) => partition_listing::list_with_spec(table, None).await,
             LoadedTable::Object(_) => Ok(Vec::new()),
             LoadedTable::External(external) => Err(Error::Unsupported {
                 message: format!(

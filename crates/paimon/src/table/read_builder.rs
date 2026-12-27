@@ -568,6 +568,18 @@ impl<'a> ReadBuilder<'a> {
             .await
     }
 
+    /// Read catalog-style partition metadata at this read's selected snapshot.
+    #[cfg(feature = "internal-api")]
+    pub async fn ordered_file_system_partitions(
+        &self,
+    ) -> Result<Vec<crate::spec::Partition<indexmap::IndexMap<String, String>>>> {
+        let table = self.source();
+        if let Some(head) = &self.snapshot {
+            head.verify(table).await?;
+        }
+        crate::catalog::list_with_spec(table, self.snapshot.clone()).await
+    }
+
     /// Count from the same selected manifests as a fallback data scan.
     pub async fn exact_partition_row_counts_with_filter(
         &self,

@@ -1143,7 +1143,23 @@ def test_filesystem_partition_spec_uses_schema_order(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     rows, token = catalog.list_partitions_paged("db.t", max_results=1)
     assert token is None
+    table = catalog.get_table("db.t")
+    assert table.new_read_builder().list_partitions_from_file_system() == rows
     assert [list(part["spec"]) for part in json.loads(rows)] == [["z", "a"], ["z", "a"]]
+
+
+def test_filesystem_partition_metadata_follows_selected_snapshot(branch_tables):
+    main, _, empty = branch_tables
+    view = main.copy({"scan.snapshot-id": "1"})
+    part, = json.loads(view.new_read_builder().list_partitions_from_file_system())
+    assert part["spec"] == {"dt": "blue"}
+    assert part["recordCount"] == part["fileCount"] == 1
+    assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
+    assert len(json.loads(main.new_read_builder().list_partitions_from_file_system())) == 2
+    builder = main.new_read_builder().with_snapshot(main.snapshots_by_id([1])[0])
+    assert json.loads(builder.list_partitions_from_file_system()) == [part]
+    assert json.loads(builder.with_snapshot(None).list_partitions_from_file_system()) == []
+    assert json.loads(empty.new_read_builder().list_partitions_from_file_system()) == []
 
 
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):

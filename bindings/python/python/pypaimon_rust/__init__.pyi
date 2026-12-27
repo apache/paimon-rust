@@ -422,6 +422,9 @@ class TableRead:
 
 class ReadBuilder:
     def with_full_scan(self) -> "ReadBuilder": ...
+    def list_partitions_from_file_system(self) -> str:
+        """Return partition records as JSON for the selected snapshot, with specs in schema order."""
+        ...
     def new_indexed_lookup(self, key: str) -> "IndexedLookup": ...
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "ReadBuilder":
         """Bound this read by the supplied head, retaining the input table's schema.
