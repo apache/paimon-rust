@@ -48,6 +48,12 @@ use crate::Result;
 /// delta manifests; duplicate `ADD` entries for the same identifier are
 /// unsupported and are not deduplicated.
 pub async fn list_partitions_from_file_system(table: &Table) -> Result<Vec<Partition>> {
+    list_with_spec(table).await
+}
+
+pub(super) async fn list_with_spec<S: FromIterator<(String, String)>>(
+    table: &Table,
+) -> Result<Vec<Partition<S>>> {
     let schema = table.schema();
     let core = CoreOptions::new(schema.options());
     let computer = PartitionComputer::new(
