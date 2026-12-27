@@ -22,7 +22,7 @@ from fractions import Fraction
 
 import pyarrow as pa
 import pytest
-from pypaimon_rust import temporal_match
+from pypaimon_rust import TemporalGroups, TemporalWindows, temporal_match
 
 
 def call(times, targets, mode="nearest", starts=None, ends=None, dtype=pa.int64(), **kwargs):
@@ -178,3 +178,98 @@ def test_distances_may_span_the_entire_timestamp_range():
     assert call([low], [high], tolerance=high - low - 1)["first"] == [-1]
     assert call([low, high], [low], "window", following=1 << 64,
                 right_closed=False) == {"first": [0], "second": [2]}
+
+
+def test_composite_temporal_groups():
+    keys = pa.record_batch({"a": ["ab", "ab", "a"], "b": ["c", "c", "bc"]})
+    groups = TemporalGroups(keys)
+    targets = pa.record_batch({"a": ["a", "x", "ab"], "b": ["bc", "z", "c"]})
+    assert groups.bounds(targets).to_pydict() == {"start": [2, 0, 0], "end": [3, 0, 2]}
+    with pytest.raises(ValueError):
+        TemporalGroups(keys.take([0, 2, 1]))
+
+
+def test_temporal_groups_empty_keys():
+    keys = pa.record_batch({"key": [1, 2]})
+    with pytest.raises(ValueError):
+        TemporalGroups(keys.select([]))
+    empty = keys.slice(0, 0)
+    groups = TemporalGroups(empty)
+    assert groups.bounds(empty).to_pydict() == {"start": [], "end": []}
+    assert groups.bounds(keys).to_pydict() == {"start": [0, 0], "end": [0, 0]}
+    with pytest.raises(ValueError):
+        groups.bounds(keys.select([]))
+
+
+def test_temporal_windows():
+    windows = TemporalWindows(pa.array([5, 1, 2, -1, 1]), pa.array([6, 3, 4, -1, 4]), 6)
+    assert windows.indices().to_pylist() == [1, 2, 3, 5]
+    values = pa.array([4, None, 2, None])
+    for op, expected in {
+        'count': [0, 1, 1, 0, 2], 'mean': [None, 4., 2., None, 3.],
+        'first': [None, 4, 2, None, 4], 'last': [None, 4, 2, None, 2],
+        'min': [None, 4, 2, None, 2], 'max': [None, 4, 2, None, 4],
+    }.items():
+        assert windows.aggregate(values, op).to_pylist() == expected
+    assert windows.aggregate(pa.array([[1], None, [2], None]), 'last').to_pylist()[-1] == [2]
+    with pytest.raises(ValueError):
+        TemporalWindows(pa.array([1]), pa.array([3]), 2)
+    with pytest.raises(ValueError):
+        windows.aggregate(values.slice(0, 2), "min")
+
+
+@pytest.mark.parametrize("positions", [[], [0, -1]])
+def test_empty_temporal_windows(positions):
+    empty = pa.array([], type=pa.int64())
+    bounds = pa.array(positions, type=pa.int64())
+    windows = TemporalWindows(bounds, bounds, 0)
+    assert windows.indices().to_pylist() == []
+    assert windows.aggregate(empty, "count").to_pylist() == [0] * len(positions)
+    for op in ("first", "last", "min", "max", "mean"):
+        assert windows.aggregate(empty, op).to_pylist() == [None] * len(positions)
+
+
+def test_temporal_window_count_nulls():
+    windows = TemporalWindows(pa.array([0, 1, 2]), pa.array([3, 3, 2]), 3)
+    assert windows.aggregate(pa.nulls(3), "count").to_pylist() == [0, 0, 0]
+    values = pa.DictionaryArray.from_arrays(pa.array([0, 1, None]), pa.array(["a", None]))
+    # Count valid keys even when the dictionary entry is null.
+    assert windows.aggregate(values, "count").to_pylist() == [2, 1, 0]
+
+
+@pytest.mark.parametrize("op", ["min", "max", "mean"])
+@pytest.mark.parametrize("values", [
+    pa.array(["10", "2"]),
+    pa.array([1, 2], type=pa.decimal128(10, 0)),
+    pa.array([1, 2], type=pa.timestamp("ns")),
+    pa.array([True, False]),
+    pa.array([2**60, 2**60 + 1]).dictionary_encode(),
+])
+def test_temporal_window_rejects_non_numeric_values(op, values):
+    windows = TemporalWindows(pa.array([0]), pa.array([2]), 2)
+    with pytest.raises(ValueError):
+        windows.aggregate(values, op)
+
+
+@pytest.mark.parametrize("values", [
+    pa.array([2**64 - 1, 2**64 - 2], type=pa.uint64()),
+    pa.array([1.5, 0.25], type=pa.float32()),
+])
+def test_temporal_window_extrema_preserve_type_and_precision(values):
+    windows = TemporalWindows(pa.array([0]), pa.array([2]), 2)
+    assert windows.aggregate(values, "min").equals(values.slice(1, 1))
+    assert windows.aggregate(values, "max").equals(values.slice(0, 1))
+
+
+@pytest.mark.parametrize("values, expected", [
+    ([1, 2, 2], 5 / 3),
+    ([2**53, 1, 0], 3002399751580331.0),
+    ([2**53 + 1, 2**53 + 2], float(2**53 + 2)),
+    ([-2**53, None, -1, -1], -(2**53 + 2) / 3),
+    ([float(2**53), 1.0, 0.0], 3002399751580331.0),
+    ([1e16, 1.0, None, -1e16], 1 / 3),
+    ([1e18, 0.75, -1e18, -1.0, 0.0], -0.05),
+])
+def test_temporal_window_mean(values, expected):
+    windows = TemporalWindows(pa.array([0]), pa.array([len(values)]), len(values))
+    assert windows.aggregate(pa.array(values), "mean").to_pylist() == [expected]
