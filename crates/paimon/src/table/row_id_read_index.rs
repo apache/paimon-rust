@@ -27,6 +27,8 @@ pub struct RowIdReadIndex {
     splits: Vec<DataSplit>,
     intervals: Vec<(i64, i64, usize)>,
     max_ends: Vec<i64>,
+    // Exclusive position end and first row ID, in original split order.
+    positions: Option<Vec<(u64, i64)>>,
 }
 
 impl RowIdReadIndex {
@@ -49,7 +51,16 @@ impl RowIdReadIndex {
                     .map(|r| (r.from(), r.to(), index)),
             );
         }
+        let mut count = 0_u64;
+        let positions = intervals
+            .iter()
+            .map(|&(start, end, _)| {
+                count = count.checked_add(start.abs_diff(end))?.checked_add(1)?;
+                Some((count, start))
+            })
+            .collect::<Option<Vec<_>>>();
         intervals.sort_unstable();
+        let disjoint = intervals.windows(2).all(|pair| pair[0].1 < pair[1].0);
         let mut last = i64::MIN;
         let max_ends = intervals
             .iter()
@@ -62,6 +73,7 @@ impl RowIdReadIndex {
             splits,
             intervals,
             max_ends,
+            positions: if disjoint { positions } else { None },
         }
     }
 
@@ -70,20 +82,20 @@ impl RowIdReadIndex {
         &self.splits
     }
 
-    /// Disjoint intervals in scan order for random sample offsets. Overlaps
-    /// between splits require reading the actual IDs instead.
-    pub fn disjoint_ranges(&self) -> Option<Vec<RowRange>> {
-        if self.intervals.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
-            return None;
-        }
-        let mut intervals = self.intervals.clone();
-        intervals.sort_by_key(|&(_, _, i)| i);
-        Some(
-            intervals
-                .into_iter()
-                .map(|(first, last, _)| RowRange::new(first, last))
-                .collect(),
-        )
+    /// Number of distinct positions if ranges from separate splits do not overlap.
+    /// Readers with residual filters or deletions still need to read the visible IDs.
+    pub fn position_count(&self) -> Option<u64> {
+        let positions = self.positions.as_ref()?;
+        Some(positions.last().map_or(0, |&(end, _)| end))
+    }
+
+    /// Translate a position in the scan into an ID without expanding the ranges.
+    pub fn row_id_at(&self, position: u64) -> Option<i64> {
+        let positions = self.positions.as_ref()?;
+        let i = positions.partition_point(|&(end, _)| end <= position);
+        let &(_, start) = positions.get(i)?;
+        let previous = if i == 0 { 0 } else { positions[i - 1].0 };
+        start.checked_add_unsigned(position - previous)
     }
 
     pub fn contains(&self, id: i64) -> bool {

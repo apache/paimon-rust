@@ -1541,10 +1541,21 @@ impl PyRowIdReadIndex {
         self.inner.contains(row_id)
     }
 
-    fn disjoint_ranges(&self) -> Option<Vec<(i64, i64)>> {
-        self.inner
-            .disjoint_ranges()
-            .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect())
+    fn position_count(&self) -> Option<u64> {
+        self.inner.position_count()
+    }
+
+    fn row_ids_at(&self, positions: Vec<u64>) -> PyResult<Vec<i64>> {
+        positions
+            .into_iter()
+            .map(|i| {
+                self.inner.row_id_at(i).ok_or_else(|| {
+                    pyo3::exceptions::PyIndexError::new_err(format!(
+                        "No unique row ID at position {i}"
+                    ))
+                })
+            })
+            .collect()
     }
 
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<PySplit>> {

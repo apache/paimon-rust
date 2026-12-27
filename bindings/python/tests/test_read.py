@@ -446,7 +446,10 @@ def test_index_captured_row_id_selections():
         builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
         splits = builder.new_scan().plan().splits()
         index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
-        assert index.disjoint_ranges() == [(0, 0), (2, 3)]
+        assert index.position_count() == 3
+        assert index.row_ids_at([2, 1, 0, 1]) == [3, 2, 0, 2]
+        with pytest.raises(IndexError):
+            index.row_ids_at([3])
         assert 2 in index and 1 not in index
         assert index.select(pa.array([], type=pa.int64())) == []
         assert index.select(pa.array([1, 4])) == []
@@ -459,7 +462,10 @@ def test_index_captured_row_id_selections():
         assert len(index.select(pa.array([2]))) == 1
 
         overlap = RowIdReadIndex(splits * 2)
-        assert overlap.disjoint_ranges() is None
+        assert overlap.position_count() is None
+        with pytest.raises(IndexError):
+            overlap.row_ids_at([0])
+        assert RowIdReadIndex([]).position_count() == 0
         assert len(overlap.select(pa.array([3]))) == 2
 
 
