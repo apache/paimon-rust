@@ -4346,6 +4346,12 @@ Branch references are read-only in DataFusion. `INSERT`, `UPDATE`, `DELETE`,
 `MERGE INTO`, `TRUNCATE TABLE`, and `ALTER TABLE` against a branch reference are
 rejected.
 
+You can also select a branch for session reads with `SET 'paimon.branch' = 'b1'`.
+While a non-main branch is selected, `UPDATE`, `DELETE`, `INSERT OVERWRITE ... PARTITION`,
+`ALTER TABLE ... DROP PARTITION`, and `TRUNCATE TABLE` fail before changing the main
+table. Use `RESET 'paimon.branch'` to return to the default branch. These statements
+also reject a target that the catalog has pinned to a historical snapshot.
+
 ## Table Options
 
 Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET`.
