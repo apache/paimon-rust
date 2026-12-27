@@ -29,6 +29,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
 
+type ResultPickle = (Py<PyAny>, (Py<PyBytes>,));
+
 #[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust")]
 pub struct PyGlobalIndexResult {
     pub(crate) inner: GlobalIndexResult,
@@ -77,6 +79,23 @@ impl PyGlobalIndexResult {
             ),
         }
     }
+
+    #[staticmethod]
+    fn _restore(state: &[u8]) -> PyResult<Self> {
+        serde_json::from_slice(state)
+            .map(Self::new)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<ResultPickle> {
+        let bytes = serde_json::to_vec(&slf.borrow().inner)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (PyBytes::new(slf.py(), &bytes).unbind(),),
+        ))
+    }
+
     /// Shared scan selection for a batch of scored queries.
     #[staticmethod]
     fn union_row_ids(results: Vec<PyRef<'_, Self>>) -> PyResult<Self> {

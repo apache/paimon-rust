@@ -295,7 +295,11 @@ class VindexVectorGlobalIndexReader:
     def close(self) -> None: ...
 
 class GlobalIndexResult:
-    """Index selection shared by table searches and scans; PK selections retain their snapshot."""
+    """Index selection shared by table searches and scans.
+
+    Pickle preserves scores, positions, splits and the snapshot ID. Pass a restored
+    selection to a table scan. Direct ranked reads require the original search table.
+    """
     @staticmethod
     def from_splits(snapshot_id: Optional[int], splits: Iterable[Split]) -> "GlobalIndexResult": ...
     @staticmethod
