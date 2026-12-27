@@ -25,11 +25,16 @@ use serde::{Deserialize, Serialize};
 use super::full_text_index_build_builder::FullTextIndexBuildBuilder;
 use super::global_index_build_common::vector::{plan_vector_index_shards, VectorIndexShard};
 use super::global_index_build_common::IndexBuildRead;
-use super::global_index_types::{normalize_global_index_type, FULL_TEXT_GLOBAL_INDEX_TYPE};
+use super::global_index_types::{
+    normalize_global_index_type, normalize_queryable_global_index_type, FULL_TEXT_GLOBAL_INDEX_TYPE,
+};
+use super::sorted_global_index_build_builder::{
+    plan_sorted_index_shards, SortedGlobalIndexBuildBuilder, SortedGlobalIndexShard,
+};
 use super::vindex_index_build_builder::timing::VectorIndexBuildTiming;
 use super::vindex_index_build_builder::VindexIndexBuildBuilder;
 use super::{CommitMessage, RowRange, Table};
-use crate::spec::{IndexManifestEntry, Snapshot, TableSchema};
+use crate::spec::{BinaryRow, IndexManifestEntry, Snapshot, TableSchema};
 use crate::{Error, Result};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,6 +45,8 @@ struct BuildContext {
     schema: TableSchema,
     snapshot: Option<Snapshot>,
     column: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_columns: Vec<String>,
     index_type: String,
     options: HashMap<String, String>,
 }
@@ -63,6 +70,18 @@ impl GlobalIndexBuildPlan {
         options: HashMap<String, String>,
         shards: Vec<VectorIndexShard>,
     ) -> Self {
+        Self::new_with_columns(table, snapshot, column, vec![], index_type, options, shards)
+    }
+
+    pub(super) fn new_with_columns(
+        table: &Table,
+        snapshot: Option<Snapshot>,
+        column: String,
+        extra_columns: Vec<String>,
+        index_type: String,
+        options: HashMap<String, String>,
+        shards: Vec<VectorIndexShard>,
+    ) -> Self {
         Self {
             context: Arc::new(BuildContext {
                 location: table.location().to_string(),
@@ -71,6 +90,7 @@ impl GlobalIndexBuildPlan {
                 schema: table.schema().clone(),
                 snapshot,
                 column,
+                extra_columns,
                 index_type,
                 options,
             }),
@@ -84,13 +104,20 @@ impl GlobalIndexBuildPlan {
         self
     }
 
-    /// Index removals to publish in the same guarded commit as every built shard.
-    /// A centroid build replaces the previous generation in the selected partitions.
+    /// Publish these removals once, together with all completed shards.
+    /// A rebuild can retire obsolete files even when there are no shards to build.
     pub fn replacement_messages(&self) -> Vec<CommitMessage> {
+        let empty_partition = self
+            .context
+            .schema
+            .partition_keys()
+            .is_empty()
+            .then(|| BinaryRow::new(0).to_serialized_bytes());
         let mut by_partition_bucket = std::collections::BTreeMap::<_, Vec<_>>::new();
         for entry in &self.replacements {
+            let partition = empty_partition.as_ref().unwrap_or(&entry.partition);
             by_partition_bucket
-                .entry((&entry.partition, entry.bucket))
+                .entry((partition, entry.bucket))
                 .or_default()
                 .push(entry.index_file.clone());
         }
@@ -202,26 +229,37 @@ impl GlobalIndexBuildShard {
             Some(read) => read.clone(),
             None => IndexBuildRead::authorize(&table).await?,
         };
-        let index_type = normalize_global_index_type(self.context.index_type.trim())
-            .filter(|kind| {
-                *kind == FULL_TEXT_GLOBAL_INDEX_TYPE || crate::vindex::is_vindex_index_type(kind)
-            })
-            .ok_or_else(|| Error::Unsupported {
-                message: format!(
-                    "Unsupported global index build shard type: {}",
-                    self.context.index_type
-                ),
+        let index_type =
+            normalize_global_index_type(self.context.index_type.trim()).ok_or_else(|| {
+                Error::Unsupported {
+                    message: format!(
+                        "Unsupported global index build shard type: {}",
+                        self.context.index_type
+                    ),
+                }
             })?;
         if local_read.is_none() && authorized {
             super::ReadSnapshot::new(Some(snapshot))
                 .verify(&table)
                 .await?;
-            let index_name = if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
-                FULL_TEXT_GLOBAL_INDEX_TYPE
-            } else {
-                "vindex"
-            };
-            self.validate_source(&table, snapshot, index_name).await?;
+            self.validate_source(&table, snapshot, index_type).await?;
+        }
+        if normalize_queryable_global_index_type(index_type).is_some() {
+            let mut columns = vec![self.context.column.as_str()];
+            columns.extend(self.context.extra_columns.iter().map(String::as_str));
+            let mut builder = SortedGlobalIndexBuildBuilder::new(&table);
+            builder
+                .with_index_columns(&columns)
+                .with_index_type(index_type)
+                .with_options(self.context.options.clone());
+            let shard = SortedGlobalIndexShard::from(&self.shard);
+            let message = builder.build_planned_shard(&read, &shard).await?;
+            return Ok(Some((message, None)));
+        }
+        if !self.context.extra_columns.is_empty() {
+            return Err(Error::Unsupported {
+                message: "Only BTree global indexes support multiple index columns".into(),
+            });
         }
         if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
             let mut builder = FullTextIndexBuildBuilder::new(&table);
@@ -248,7 +286,7 @@ impl GlobalIndexBuildShard {
         &self,
         table: &Table,
         snapshot: &Snapshot,
-        index_name: &str,
+        index_type: &str,
     ) -> Result<()> {
         let shard = &self.shard;
         let mut files = table
@@ -272,17 +310,39 @@ impl GlobalIndexBuildShard {
         if shard.row_range_end < i64::MAX {
             outside.push(RowRange::new(shard.row_range_end + 1, i64::MAX));
         }
-        let expected = plan_vector_index_shards(
-            table.location(),
-            table.schema().partition_keys(),
-            table.schema().fields(),
-            &table.schema().core_options(),
-            snapshot.id(),
-            files,
-            i64::MAX,
-            &outside,
-            index_name,
-        )?;
+        let schema = table.schema();
+        let expected = if normalize_queryable_global_index_type(index_type).is_some() {
+            plan_sorted_index_shards(
+                table.location(),
+                schema.partition_keys(),
+                schema.fields(),
+                &schema.core_options(),
+                snapshot.id(),
+                files,
+                i64::MAX,
+                &outside,
+            )?
+            .into_iter()
+            .map(Into::into)
+            .collect()
+        } else {
+            let index_name = if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
+                FULL_TEXT_GLOBAL_INDEX_TYPE
+            } else {
+                "vindex"
+            };
+            plan_vector_index_shards(
+                table.location(),
+                schema.partition_keys(),
+                schema.fields(),
+                &schema.core_options(),
+                snapshot.id(),
+                files,
+                i64::MAX,
+                &outside,
+                index_name,
+            )?
+        };
         if expected.as_slice() != std::slice::from_ref(shard) {
             return Err(super::query_auth::unsupported(
                 "index shard does not match its snapshot",
