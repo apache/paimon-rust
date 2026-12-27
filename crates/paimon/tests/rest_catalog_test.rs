@@ -501,8 +501,35 @@ async fn test_rest_catalog_skips_empty_and_batches_drop_partitions() {
 }
 
 #[tokio::test]
-async fn test_rest_catalog_refuses_to_drop_partitions_it_does_not_manage() {
+async fn test_rest_catalog_drop_partitions_rejects_external_engine() {
     let ctx = setup_catalog(vec!["default"]).await;
+    let schema = Schema::builder()
+        .column("id", DataType::BigInt(BigIntType::new()))
+        .option("type", "iceberg-table")
+        .build()
+        .unwrap();
+    ctx.server
+        .add_table_with_schema("default", "ice", schema, "file:///unused");
+    let err = ctx
+        .catalog
+        .drop_partitions(
+            &Identifier::new("default", "ice"),
+            vec![HashMap::from([("id".to_string(), "1".to_string())])],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, paimon::Error::Unsupported { ref message }
+        if message.contains("IcebergTable")),
+        "{err:?}"
+    );
+    assert!(ctx.server.drop_partitions_calls().is_empty());
+}
+
+#[tokio::test]
+async fn test_rest_catalog_drop_partitions_truncates_file_store_table() {
+    let ctx = setup_catalog(vec!["default"]).await;
+    let dir = tempfile::tempdir().unwrap();
     let identifier = Identifier::new("default", "paimon_table");
     let schema = Schema::builder()
         .column("dt", DataType::VarChar(VarCharType::new(255).unwrap()))
@@ -514,29 +541,33 @@ async fn test_rest_catalog_refuses_to_drop_partitions_it_does_not_manage() {
         "default",
         "paimon_table",
         schema,
-        "file:///tmp/test_warehouse/default.db/paimon_table",
+        dir.path().to_str().unwrap(),
     );
-
-    // Unregistering would report success and leave every data file of a Paimon table in place.
-    let error = ctx
-        .catalog
+    let table = ctx.catalog.get_table(&identifier).await.unwrap();
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "dt",
+            Arc::new(StringArray::from(vec!["a", "b"])) as arrow_array::ArrayRef,
+        ),
+        (
+            "id",
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, batch, "seed").await;
+    ctx.catalog
         .drop_partitions(
             &identifier,
-            vec![HashMap::from([(
-                "dt".to_string(),
-                "2026-07-22".to_string(),
-            )])],
+            vec![HashMap::from([("dt".into(), "a".into())])],
         )
         .await
-        .unwrap_err();
-
-    assert!(
-        matches!(
-            &error,
-            paimon::Error::Unsupported { message } if message.contains("default.paimon_table")
-        ),
-        "{error}"
-    );
+        .unwrap();
+    let remaining = paimon::catalog::list_partitions_from_file_system(&table)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].spec["dt"], "b");
     assert!(ctx.server.drop_partitions_calls().is_empty());
 }
 
@@ -672,12 +703,24 @@ async fn test_rest_catalog_keeps_managed_partitions_off_the_filesystem_when_list
             .unwrap_err()
     ));
 
-    // A table whose partitions the catalog does not manage still falls back to the file system
-    // listing rather than failing.
-    ctx.catalog
-        .list_partitions(&Identifier::new("default", "unmanaged_table"))
+    // The same directory is a partition of the unmanaged table, even without a snapshot.
+    let unmanaged = Identifier::new("default", "unmanaged_table");
+    let listed = ctx.catalog.list_partitions(&unmanaged).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].spec, partition);
+    let page = ctx
+        .catalog
+        .list_partitions_paged(&unmanaged, None, None)
         .await
         .unwrap();
+    assert_eq!(page.elements, listed);
+    assert_eq!(
+        ctx.catalog
+            .list_partitions_by_names(&unmanaged, vec![partition])
+            .await
+            .unwrap(),
+        listed
+    );
 }
 
 // ==================== Database Tests ====================
@@ -1677,7 +1720,23 @@ async fn test_rest_catalog_validates_dynamic_managed_partition_options() {
             matches!(error, paimon::Error::DataInvalid { .. }) && error.to_string().contains(key),
             "expected {key} validation error, got: {error}"
         );
+
+        let mut options = table.schema().options().clone();
+        options.insert(key.into(), value.into());
+        let schema = table.schema().copy_with_replaced_options(options);
+        let error = table
+            .copy_with_resolved_schema(schema, table.branch())
+            .unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
     }
+
+    let mut options = table.schema().options().clone();
+    options.remove("metastore.partitioned-table");
+    let schema = table.schema().copy_with_replaced_options(options);
+    let error = table
+        .copy_with_resolved_schema(schema, table.branch())
+        .unwrap_err();
+    assert!(error.to_string().contains("metastore.partitioned-table"));
 
     let copied = table
         .copy_with_time_travel(HashMap::from([
@@ -4276,6 +4335,24 @@ async fn guarded(name: &str, columns: &[&str]) -> Guarded {
         identifier,
         _tmp: tmp,
     }
+}
+
+#[tokio::test]
+async fn test_query_auth_index_drop_requires_an_unrestricted_grant() {
+    let g = guarded("index_drop", &["id", "other"]).await;
+    let mut drop = g.table.new_global_index_drop_builder();
+    drop.with_index_type("btree").with_index_column("id");
+
+    // Authorize even when there is no snapshot, and refresh on each call.
+    g.set_rules(&[], &[]);
+    assert!(drop.build().await.unwrap().is_empty());
+    g.set_rules(&[int_leaf(0, "id", "GREATER_THAN", 0)], &[]);
+    assert_refused(drop.with_dry_run(true).execute().await.unwrap_err());
+    g.set_rules(&[], &[("other", field_ref_mask(0, "id", "INT"))]);
+    assert_refused(drop.with_dry_run(false).execute().await.unwrap_err());
+    assert_refused(drop.build().await.unwrap_err());
+    g.set_rules(&[], &[]);
+    assert_eq!(drop.execute().await.unwrap(), 0);
 }
 
 async fn plan_err(table: &Table, why: &str) -> paimon::Error {

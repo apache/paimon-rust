@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::error::to_py_err;
-use arrow::datatypes::i256;
+use arrow::datatypes::{i256, DataType as ArrowType, TimeUnit};
 use paimon::spec::{
     DataField, DataType, Datum, DecimalType, Predicate, PredicateBuilder, TableSchema,
 };
@@ -331,36 +331,54 @@ fn decimal_coefficient(unscaled: i256, precision: u32, scale: u32) -> PyResult<D
 /// Java Decimal.compareTo permits a different precision and scale. Keep the
 /// strict column conversion above for partition writes and other stored values.
 fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<Datum> {
-    // Python datetime cannot represent all Arrow timestamps. In particular
-    // the minimum i64 nanosecond tick must not pass through pandas.NaT.
+    // Preserve fractional ticks without converting through Python datetime. SQL
+    // literals use the field's Arrow unit and timezone, just like a typed scalar.
     if matches!(
         data_type,
         DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
     ) && !value.is_instance_of::<PyDateTime>()
-        && value.is_instance(&value.py().import("pyarrow")?.getattr("TimestampScalar")?)?
     {
-        let ty = value.getattr("type")?;
-        let zoned = !ty.getattr("tz")?.is_none();
-        if zoned != matches!(data_type, DataType::LocalZonedTimestamp(_)) {
-            return Err(PyValueError::new_err(
-                "timestamp scalar timezone does not match field",
-            ));
-        }
-        let ticks: i64 = value.getattr("value")?.extract()?;
-        let (millis, nanos) = match ty.getattr("unit")?.extract::<String>()?.as_str() {
-            "s" => (
+        let zoned = matches!(data_type, DataType::LocalZonedTimestamp(_));
+        let (ticks, unit) = if let Ok(text) = value.cast::<PyString>() {
+            let ArrowType::Timestamp(unit, _) =
+                paimon::arrow::paimon_type_to_arrow(data_type).map_err(to_py_err)?
+            else {
+                unreachable!()
+            };
+            let ticks = paimon::table::internal::parse_timestamp_text(text.to_str()?, &unit, zoned)
+                .ok_or_else(|| PyValueError::new_err("invalid timestamp literal for field"))?;
+            (ticks, unit)
+        } else if value.is_instance(&value.py().import("pyarrow")?.getattr("TimestampScalar")?)? {
+            let ty = value.getattr("type")?;
+            if ty.getattr("tz")?.is_none() == zoned {
+                return Err(PyValueError::new_err(
+                    "timestamp scalar timezone does not match field",
+                ));
+            }
+            let unit = match ty.getattr("unit")?.extract::<String>()?.as_str() {
+                "s" => TimeUnit::Second,
+                "ms" => TimeUnit::Millisecond,
+                "us" => TimeUnit::Microsecond,
+                "ns" => TimeUnit::Nanosecond,
+                _ => return Err(PyValueError::new_err("invalid timestamp unit")),
+            };
+            (value.getattr("value")?.extract::<i64>()?, unit)
+        } else {
+            return py_to_datum(value, data_type);
+        };
+        let (millis, nanos) = match unit {
+            TimeUnit::Second => (
                 ticks
                     .checked_mul(1000)
                     .ok_or_else(|| PyValueError::new_err("timestamp seconds overflow"))?,
                 0,
             ),
-            "ms" => (ticks, 0),
-            "us" => micros_to_millis_nanos(ticks),
-            "ns" => (
+            TimeUnit::Millisecond => (ticks, 0),
+            TimeUnit::Microsecond => micros_to_millis_nanos(ticks),
+            TimeUnit::Nanosecond => (
                 ticks.div_euclid(1_000_000),
                 ticks.rem_euclid(1_000_000) as i32,
             ),
-            _ => return Err(PyValueError::new_err("invalid timestamp unit")),
         };
         return Ok(if zoned {
             Datum::LocalZonedTimestamp { millis, nanos }

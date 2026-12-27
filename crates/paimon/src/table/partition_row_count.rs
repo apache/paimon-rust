@@ -367,7 +367,7 @@ impl Table {
         filter: Option<Predicate>,
     ) -> crate::Result<Vec<PartitionRowCount>> {
         Ok(self
-            .read_partition_row_counts(filter, false)
+            .read_partition_row_counts(filter, false, None)
             .await?
             .expect("partial partition counts never stop early"))
     }
@@ -382,13 +382,14 @@ impl Table {
         &self,
         filter: Option<Predicate>,
     ) -> crate::Result<Option<Vec<PartitionRowCount>>> {
-        self.read_partition_row_counts(filter, true).await
+        self.read_partition_row_counts(filter, true, None).await
     }
 
-    async fn read_partition_row_counts(
+    pub(super) async fn read_partition_row_counts(
         &self,
         filter: Option<Predicate>,
         require_exact: bool,
+        snapshot: Option<&super::ReadSnapshot>,
     ) -> crate::Result<Option<Vec<PartitionRowCount>>> {
         let schema = self.schema();
         let core = CoreOptions::new(schema.options());
@@ -408,7 +409,10 @@ impl Table {
         }
 
         let file_io = self.file_io();
-        let Some(snapshot) = super::time_travel::resolve_snapshot(self).await? else {
+        let Some(snapshot) = (match snapshot {
+            Some(head) => head.snapshot().cloned(),
+            None => self.resolve_read_snapshot().await?,
+        }) else {
             return Ok(Some(Vec::new()));
         };
 

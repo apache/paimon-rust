@@ -168,7 +168,7 @@ impl BatchVectorRead {
     ) -> crate::Result<Vec<GlobalIndexResult>> {
         self.read_impl(plan, Some(executor)).await
     }
-    fn table_for_plan(&self, plan: &VectorScanPlan) -> crate::Result<Table> {
+    fn table_for_plan(&self, plan: &VectorScanPlan) -> crate::Result<super::SnapshotRead> {
         CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
         if let Some(snapshot) = &self.context.prepared_snapshot {
             if snapshot.as_ref() != plan.snapshot() {
@@ -180,7 +180,7 @@ impl BatchVectorRead {
                 });
             }
         }
-        Ok(self.table.copy_with_pinned_snapshot(plan.snapshot()))
+        Ok(super::SnapshotRead::new(self.table.clone()).with_snapshot(plan.snapshot()))
     }
 
     fn primary_key_plan(
@@ -229,8 +229,14 @@ impl BatchVectorRead {
                         }
                     }
                 }
-                let index_entries =
+                let mut index_entries =
                     super::search_scan_split::global_entries_from_splits(plan.splits(), false)?;
+                // A transported plan can acquire its scalar filter at read time.
+                if let Some(filter) = &self.context.filter {
+                    index_entries = super::global_index_schema::GlobalIndexSchema::new(&table)
+                        .filter_entries(index_entries, std::slice::from_ref(filter))
+                        .await;
+                }
                 let work = super::de_vector_scan::DeVectorScanPlan {
                     next_row_id: plan.snapshot().and_then(|snapshot| snapshot.next_row_id()),
                     skip_search: plan.snapshot().is_none() || plan.splits().is_empty(),

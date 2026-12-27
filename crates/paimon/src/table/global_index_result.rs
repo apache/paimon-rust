@@ -50,7 +50,7 @@ enum GlobalIndexSelection {
 /// Context retained only by table searches, for ranked reads without re-searching.
 #[derive(Debug, Clone)]
 struct IndexReadContext {
-    table: Arc<Table>,
+    table: Arc<super::SnapshotRead>,
     vector_column: Option<String>,
     positions: Option<Vec<PrimaryKeySearchPosition>>,
 }
@@ -94,11 +94,11 @@ impl GlobalIndexResult {
     }
 
     pub(super) fn from_row_ids(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         vector_column: String,
         hits: ScoredRowIds,
     ) -> Self {
-        let snapshot_id = table.travel_snapshot().map(|snapshot| snapshot.id());
+        let snapshot_id = table.snapshot().map(|snapshot| snapshot.id());
         Self {
             snapshot_id,
             selection: GlobalIndexSelection::ScoredRowIds(hits),
@@ -110,8 +110,8 @@ impl GlobalIndexResult {
         }
     }
 
-    pub(super) fn from_global_search(table: Arc<Table>, hits: ScoredRowIds) -> Self {
-        let snapshot_id = table.travel_snapshot().map(|snapshot| snapshot.id());
+    pub(super) fn from_global_search(table: Arc<super::SnapshotRead>, hits: ScoredRowIds) -> Self {
+        let snapshot_id = table.snapshot().map(|snapshot| snapshot.id());
         Self {
             snapshot_id,
             selection: GlobalIndexSelection::ScoredRowIds(hits),
@@ -185,7 +185,7 @@ impl GlobalIndexResult {
             selection: GlobalIndexSelection::Splits(splits),
             snapshot_id: (snapshot_id != 0).then_some(snapshot_id),
             read_context: Some(IndexReadContext {
-                table,
+                table: Arc::new(super::SnapshotRead::new(table)),
                 vector_column: None,
                 positions: Some(positions),
             }),
@@ -197,11 +197,22 @@ impl GlobalIndexResult {
         self.snapshot_id
     }
 
+    /// Snapshot from which the scored row IDs were selected.
+    pub fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
+        self.source_read()?.selection.as_ref()
+    }
+
+    pub(super) fn source_read(&self) -> Option<&super::SnapshotRead> {
+        self.read_context
+            .as_ref()
+            .map(|context| context.table.as_ref())
+    }
+
     /// Source table retained by a search. External selections have no read context.
     pub fn table(&self) -> Option<&Table> {
         self.read_context
             .as_ref()
-            .map(|context| context.table.as_ref())
+            .map(|context| context.table.table.as_ref())
     }
 
     /// Number of selected rows (a lower bound for splits with unknown row counts).

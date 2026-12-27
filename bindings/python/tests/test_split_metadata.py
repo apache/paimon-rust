@@ -23,8 +23,21 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from pypaimon_rust import PaimonCatalog, Plan, Split, Table
+from pypaimon_rust import PaimonCatalog, Plan, Split, Table, TableQueryAuthResult
 from pypaimon_rust.datafusion import SQLContext
+
+
+def test_java_split_exposes_query_auth_result():
+    fixture = Path(__file__).resolve().parents[3] / "crates/paimon/src/table/goldens/split_v1_query_auth.bin"
+    split = Split.deserialize(fixture.read_bytes())
+    auth = split.auth_result()
+    assert isinstance(auth, TableQueryAuthResult)
+    assert auth.filter == ["row甲🙂\x00"]
+    assert auth.column_masking == {"𐀀": "supplementary", "\ue000": "bmp"}
+    with pytest.raises(AttributeError):
+        auth.filter = []
+    auth.column_masking.clear()
+    assert split.auth_result().column_masking == auth.column_masking
 
 
 def _format_table(root, partitions=(), options=None):
@@ -107,6 +120,10 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     plan = builder.new_scan().plan()
     [split] = plan.splits()
     paths = list(Path(table.location()).rglob("*.parquet"))
+    assert split.snapshot_id() == plan.snapshot_id()
+    assert split.row_ranges() is split.scores() is split.auth_result() is None
+    assert [f.file_size for f in split.data_files()] == [f.file_size for f in split.files()]
+    assert split.partition_bytes() == Split.deserialize(split.serialize()).partition_bytes()
     assert len(paths) == len(split.files()) == 2
     assert {file.path: file.file_size for file in split.files()} == {
         str(path): path.stat().st_size for path in paths

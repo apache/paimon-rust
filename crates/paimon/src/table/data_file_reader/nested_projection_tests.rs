@@ -433,6 +433,62 @@ fn missing_container_leaves_follow_java_nested_field_mode() {
 }
 
 #[tokio::test]
+async fn orc_map_selection_uses_the_request_not_the_stored_comment() {
+    let bytes = include_bytes!("../../../testdata/map_shredding/shared.orc");
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let path = "memory:/map_projection";
+    let bucket = format!("{path}/bucket-0");
+    io.new_output(&format!("{bucket}/shared.orc"))
+        .unwrap()
+        .write(Bytes::from_static(bytes))
+        .await
+        .unwrap();
+    let file = meta("shared.orc", bytes.len() as u64, 4);
+    let split = DataSplitBuilder::new()
+        .with_snapshot(1)
+        .with_partition(BinaryRow::new(0))
+        .with_bucket(0)
+        .with_bucket_path(bucket)
+        .with_total_buckets(1)
+        .with_data_files(vec![file.clone()])
+        .build()
+        .unwrap();
+
+    let key = string().copy_with_nullable(false).unwrap();
+    let metrics = |name, value| f(1, name, DataType::Map(MapType::new(key.clone(), value)));
+    let physical =
+        metrics("tags", int()).with_description(Some("__PAIMON_MAP_SELECTED_KEYS:a".into()));
+    let current = metrics("metrics", DataType::BigInt(crate::spec::BigIntType::new()));
+    let selected = crate::spec::map_selected_keys_field(&current, &["b".into()]).unwrap();
+    for requested in [current.clone(), selected] {
+        let reader = DataFileReader::new(
+            io.clone(),
+            SchemaManager::new(io.clone(), path.to_string()),
+            2,
+            vec![current.clone()],
+            |fields| Ok(fields.to_vec()),
+            vec![requested],
+            vec![],
+        );
+        let batches = reader
+            .read_single_file_stream(
+                &split,
+                file.clone(),
+                Some(vec![physical.clone()]),
+                None,
+                None,
+            )
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        // The first row has both "a" and "b". Both the full MAP and the
+        // selected-key ROW must retain "b" after the rename and INT widening.
+        assert_eq!(json_rows(&batches[0])[0]["metrics"]["b"], 20);
+    }
+}
+
+#[tokio::test]
 async fn shared_map_value_nested_projection_prunes_direct_and_overflow_sources() {
     let source = vec![fields(false)[3].clone()];
     let target = vec![fields(true)[3].clone()];

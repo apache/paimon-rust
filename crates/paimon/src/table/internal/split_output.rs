@@ -69,7 +69,15 @@ pub fn split_output_requirements(
     // Keep paths in their original schema until exact top-level names
     // (which can contain dots) have been resolved.
     let mut paths_by_schema: HashMap<_, HashSet<_>> = HashMap::new();
+    let mut reads_whole_rows = false;
     for file in splits.iter().flat_map(DataSplit::data_files) {
+        let path = file.external_path.as_ref().unwrap_or(&file.file_name);
+        // Only Parquet prunes nested fields. Dedicated payload files carry no ROWs.
+        reads_whole_rows |= !path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["parquet", "blob", "video"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        });
         let paths = paths_by_schema.entry(file.schema_id).or_default();
         for path in file.write_cols.iter().flatten() {
             if path.contains('.') {
@@ -113,7 +121,6 @@ pub fn split_output_requirements(
             }
         }
     }
-    let partition_keys = schema.partition_keys();
     for field in fields {
         let Some(source) = sources.get(&field.id()) else {
             continue;
@@ -123,15 +130,8 @@ pub fn split_output_requirements(
         if !crate::table::query_auth::contains_field(source, field) {
             return SplitOutputRequirements::Unbudgeted;
         }
-        // Partition strings are repeated from the split for every row.
-        // They are absent from the physical projection.
-        if matches!(source.data_type(), DataType::Char(_) | DataType::VarChar(_))
-            && partition_keys.iter().any(|key| key == source.name())
-        {
-            return SplitOutputRequirements::Unbudgeted;
-        }
         // A sibling provider can supply a hidden child for parent nullness.
-        if partial_rows.contains(&source.id()) {
+        if reads_whole_rows || partial_rows.contains(&source.id()) {
             if let DataType::Row(row) = source.data_type() {
                 requirements = requirements.max(field_requirements(row.fields()));
             }
@@ -295,7 +295,7 @@ mod tests {
         ]);
         assert_eq!(
             split_output_requirements(&builder.new_read().unwrap(), &splits),
-            Unbudgeted
+            Strings
         );
     }
 
@@ -512,7 +512,38 @@ mod tests {
     }
 
     #[test]
-    fn output_requirements_are_independent_of_file_format() {
+    fn top_level_readers_decode_unselected_row_children() {
+        for (sibling, expected) in [
+            (DataType::Int(IntType::new()), FixedWidth),
+            (string(), Strings),
+            (
+                DataType::VarBinary(VarBinaryType::new(4096).unwrap()),
+                Unbudgeted,
+            ),
+        ] {
+            let table = table(DataType::Row(RowType::new(vec![
+                DataField::new(3, "score".into(), DataType::Int(IntType::new())),
+                DataField::new(4, "details".into(), sibling),
+            ])));
+            let read = project_child(&table, "score");
+            let requirements = |input| {
+                split_output_requirements(
+                    &read,
+                    &[split(vec![input, file("image.blob", 0, None)], false)],
+                )
+            };
+            let mut external = file("data.parquet", 0, None);
+            assert_eq!(requirements(external.clone()), FixedWidth);
+            for name in ["data.orc", "data.json", "data.json.gz", "data.json.zst"] {
+                assert_eq!(requirements(file(name, 0, None)), expected, "{name}");
+                external.external_path = Some(format!("memory:/{}", name.to_ascii_uppercase()));
+                assert_eq!(requirements(external.clone()), expected, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_projection_ignores_unselected_top_level_fields() {
         let table = table(string());
         let mut builder = table.new_read_builder();
         builder.with_projection(&["id", "image"]).unwrap();

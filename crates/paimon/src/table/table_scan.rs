@@ -235,6 +235,20 @@ enum IncrementalSplitMode {
     Streaming,
 }
 
+fn created_since(
+    file: &DataFileMeta,
+    since: i64,
+    zone: &jiff::tz::TimeZone,
+) -> crate::Result<bool> {
+    let time = file
+        .creation_time_epoch_millis_in_zone(zone)?
+        .ok_or_else(|| crate::Error::DataInvalid {
+            message: format!("Missing creation time for data file '{}'", file.file_name),
+            source: None,
+        })?;
+    Ok(time >= since)
+}
+
 enum ManifestListSource<'a> {
     /// A full snapshot with an optional inclusive file creation time lower bound.
     Snapshot(&'a Snapshot, Option<i64>),
@@ -281,7 +295,7 @@ async fn read_all_manifest_entries(
     let bucket_function_type =
         bucket_selector.map_or(BucketFunctionType::Default, BucketSelector::function);
     let incremental = !matches!(&source, ManifestListSource::Snapshot(..));
-    let created_since = match &source {
+    let cutoff = match &source {
         ManifestListSource::Snapshot(_, since) => *since,
         _ => None,
     };
@@ -333,7 +347,7 @@ async fn read_all_manifest_entries(
     scan_stats.manifest_files_after_partition_pruning = manifest_files.len();
 
     // Incremental validation must see DELETE entries before physical bucket selection.
-    let restored_buckets = restored_buckets.filter(|_| created_since.is_some());
+    let restored_buckets = restored_buckets.filter(|_| cutoff.is_some());
     let manifest_bucket = selected_bucket.filter(|_| !incremental);
     retain_manifest_buckets(
         &mut manifest_files,
@@ -351,8 +365,8 @@ async fn read_all_manifest_entries(
     }
 
     let manifest_path_prefix = format!("{}/{}", table_path.trim_end_matches('/'), MANIFEST_DIR);
-    let zone = created_since.map(|_| jiff::tz::TimeZone::system());
-    let creation_filter = created_since.zip(zone.as_ref());
+    let zone = cutoff.map(|_| jiff::tz::TimeZone::system());
+    let creation_filter = cutoff.zip(zone.as_ref());
     let shared_cache = SharedSchemaCache::new();
     let (all_entries, mut counters) = futures::stream::iter(manifest_files)
         .map(|meta| {
@@ -427,17 +441,7 @@ async fn read_all_manifest_entries(
                     }
                     // Java applies the manifest entry filter before file statistics.
                     if let Some((since, zone)) = creation_filter {
-                        let file = entry.file();
-                        let time =
-                            file.creation_time_epoch_millis_in_zone(zone)?
-                                .ok_or_else(|| crate::Error::DataInvalid {
-                                    message: format!(
-                                        "Missing creation time for data file '{}'",
-                                        file.file_name
-                                    ),
-                                    source: None,
-                                })?;
-                        if time < since {
+                        if !created_since(entry.file(), since, zone)? {
                             continue;
                         }
                     }
@@ -849,7 +853,7 @@ fn build_deletion_files_map(
 ///
 /// Collecting deletes first (rather than insert/remove while iterating) makes
 /// the result independent of ADD/DELETE ordering, matching the Java scan path.
-fn merge_manifest_entries(mut entries: Vec<ManifestEntry>) -> Vec<ManifestEntry> {
+pub(super) fn merge_manifest_entries(mut entries: Vec<ManifestEntry>) -> Vec<ManifestEntry> {
     use crate::spec::Identifier;
     let deleted: HashSet<Identifier> = entries
         .iter()
@@ -1242,6 +1246,32 @@ fn bucket_shard_conflict() -> crate::Error {
 }
 
 impl<'a> TableScan<'a> {
+    pub(super) fn with_read_snapshot(
+        mut self,
+        snapshot: Option<super::ReadSnapshot>,
+        full_scan: bool,
+    ) -> Self {
+        match &mut self.0 {
+            TableScanKind::Paimon(scan) => {
+                scan.snapshot = snapshot;
+                scan.full_scan = full_scan;
+            }
+            TableScanKind::Object {
+                file_store_selectors,
+                ..
+            } => *file_store_selectors |= snapshot.is_some(),
+            TableScanKind::Format(_) => {}
+        }
+        self
+    }
+
+    pub(super) fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
+        match &self.0 {
+            TableScanKind::Paimon(scan) => scan.read_snapshot(),
+            _ => None,
+        }
+    }
+
     pub(super) fn into_owned_paimon_scan(self) -> crate::Result<TableScan<'static>> {
         let TableScanKind::Paimon(scan) = self.0 else {
             return Err(crate::Error::Unsupported {
@@ -1250,6 +1280,8 @@ impl<'a> TableScan<'a> {
         };
         Ok(TableScan(TableScanKind::Paimon(PaimonTableScan {
             table: ScanTable::Owned(std::sync::Arc::new((*scan.table).clone())),
+            snapshot: scan.snapshot,
+            full_scan: scan.full_scan,
             partition_filter: scan.partition_filter,
             data_predicates: scan.data_predicates,
             bucket_predicate: scan.bucket_predicate,
@@ -1265,7 +1297,7 @@ impl<'a> TableScan<'a> {
         })))
     }
 
-    pub(super) fn snapshot_table(&self) -> &Table {
+    pub(super) fn paimon_table(&self) -> &Table {
         let TableScanKind::Paimon(scan) = &self.0 else {
             unreachable!("snapshot scans only contain Paimon tables")
         };
@@ -1700,7 +1732,7 @@ impl<'a> TableScan<'a> {
             } => {
                 if *file_store_selectors {
                     return Err(unsupported_object_scan(
-                        "partition, bucket or row-range selection",
+                        "snapshot, partition, bucket or row-range selection",
                     ));
                 }
                 let object = table.object_table_for_read()?;
@@ -1746,7 +1778,11 @@ impl<'a> TableScan<'a> {
             return Ok((scan.plan().await?, None));
         }
         let scan = self.authorize_all_files().await?;
-        let Some(snapshot) = scan.snapshot_table().resolve_read_snapshot().await? else {
+        let selected = match scan.read_snapshot() {
+            Some(head) => head.snapshot().cloned(),
+            None => scan.paimon_table().resolve_read_snapshot().await?,
+        };
+        let Some(snapshot) = selected else {
             return Ok((Plan::new(Vec::new()), None));
         };
         let plan = scan
@@ -1771,7 +1807,7 @@ impl<'a> TableScan<'a> {
         let snapshot = match (snapshot, plan.snapshot_id()) {
             (Some(snapshot), _) => snapshot,
             (None, Some(id)) => {
-                self.snapshot_table()
+                self.paimon_table()
                     .snapshot_manager()
                     .get_snapshot(id)
                     .await?
@@ -1784,7 +1820,25 @@ impl<'a> TableScan<'a> {
     /// Mutation predicates can refer to canonical row-tracking metadata only
     /// after the REST server authorizes the entire table without restrictions.
     /// Keep public scans' system-column and row-range refusals unchanged.
+    #[cfg(any(test, feature = "internal-api"))]
     pub(super) async fn plan_for_update(&self) -> crate::Result<Plan> {
+        self.authorized_update_scan()
+            .await?
+            .with_scan_all_files()
+            .plan()
+            .await
+    }
+
+    pub(super) async fn plan_for_update_at_snapshot(&self) -> crate::Result<Plan> {
+        let (plan, _) = self
+            .authorized_update_scan()
+            .await?
+            .plan_full_snapshot()
+            .await?;
+        Ok(plan)
+    }
+
+    async fn authorized_update_scan(&self) -> crate::Result<Self> {
         let mut requested = self.clone();
         if let TableScanKind::Paimon(scan) = &mut requested.0 {
             if scan.table.schema().core_options().query_auth_enabled() {
@@ -1819,7 +1873,7 @@ impl<'a> TableScan<'a> {
         {
             scan.query_auth_grant = authorized.query_auth_grant;
         }
-        requested.with_scan_all_files().plan().await
+        Ok(requested)
     }
 
     /// Validate transported metadata and restore canonical snapshot paths.
@@ -1974,6 +2028,8 @@ impl std::ops::Deref for ScanTable<'_> {
 #[derive(Debug, Clone)]
 struct PaimonTableScan<'a> {
     table: ScanTable<'a>,
+    pub(super) snapshot: Option<super::ReadSnapshot>,
+    pub(super) full_scan: bool,
     partition_filter: Option<PartitionFilter>,
     data_predicates: Vec<Predicate>,
     bucket_predicate: Option<Predicate>,
@@ -1995,7 +2051,7 @@ struct PaimonTableScan<'a> {
     scan_all_files: bool,
     file_scan_options: Option<file_scan::FileScanOptions>,
     incremental_split_mode: Option<IncrementalSplitMode>,
-    projected_read_field_ids: Option<HashSet<i32>>,
+    projected_read_field_ids: Option<Arc<HashSet<i32>>>,
     /// Only set on an ephemeral copy after authorization. Never stored back into
     /// StreamTableScan, and never reconstructed from serialized split metadata.
     query_auth_grant: Option<Arc<super::query_auth::QueryAuthGrant>>,
@@ -2019,7 +2075,8 @@ impl<'a> PaimonTableScan<'a> {
             Some("chunk_shuffle cannot combine with global index results")
         } else if self.scan_all_files || self.is_streaming() {
             Some("Global-index results require a batch data scan")
-        } else if options.has_incremental_scan()
+        } else if !self.full_scan
+            && options.has_incremental_scan()
             && options.incremental_event_mode()? == crate::table::IncrementalScanMode::Diff
         {
             Some("DIFF cannot combine with supplied index results")
@@ -2139,6 +2196,8 @@ impl<'a> PaimonTableScan<'a> {
     ) -> Self {
         Self {
             table: ScanTable::Borrowed(table),
+            snapshot: None,
+            full_scan: false,
             partition_filter,
             data_predicates,
             bucket_predicate,
@@ -2191,7 +2250,7 @@ impl<'a> PaimonTableScan<'a> {
         mut self,
         projected_read_field_ids: Option<HashSet<i32>>,
     ) -> Self {
-        self.projected_read_field_ids = projected_read_field_ids;
+        self.projected_read_field_ids = projected_read_field_ids.map(Arc::new);
         self
     }
 
@@ -2223,11 +2282,20 @@ impl<'a> PaimonTableScan<'a> {
         self.attach_index_scores(plan)
     }
 
+    fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
+        self.snapshot
+            .as_ref()
+            .or(self.table.travel_snapshot.as_ref())
+    }
+
     /// Mirror AbstractDataTableScan.createCreationTimestampStartingScanner.
     /// A creation timestamp inside the retained history selects the first
     /// snapshot at or after it. Outside that history it filters files at HEAD.
     async fn batch_snapshot(&self) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
-        let latest = super::time_travel::resolve_snapshot(&self.table).await?;
+        let latest = match &self.snapshot {
+            Some(head) => head.snapshot().cloned(),
+            None => super::time_travel::resolve_snapshot(&self.table).await?,
+        };
         self.batch_snapshot_at(latest).await
     }
 
@@ -2235,6 +2303,9 @@ impl<'a> PaimonTableScan<'a> {
         &self,
         latest: Option<Snapshot>,
     ) -> crate::Result<(Option<Snapshot>, Option<i64>)> {
+        if self.full_scan {
+            return Ok((latest, None));
+        }
         super::time_travel::apply_creation_time(
             &self.table,
             self.table.schema().core_options(),
@@ -2267,7 +2338,7 @@ impl<'a> PaimonTableScan<'a> {
             stats.record_split_planning(plan.splits().len(), false);
             return Ok((plan, None));
         }
-        if self.table.schema().core_options().has_incremental_scan() {
+        if !self.full_scan && self.table.schema().core_options().has_incremental_scan() {
             let Some(incremental) = self.configured_incremental_scan().await? else {
                 return Ok((Plan::new(Vec::new()), None));
             };
@@ -2348,6 +2419,7 @@ impl<'a> PaimonTableScan<'a> {
         }
         // Keep files for every column used by the rules.
         if let Some(ids) = scan.projected_read_field_ids.as_mut() {
+            let ids = Arc::make_mut(ids);
             let mut columns = rules.filter_columns();
             let mut visible = super::query_auth::leaf_names(&self.data_predicates);
             visible.extend(
@@ -2521,6 +2593,9 @@ impl<'a> PaimonTableScan<'a> {
             .authorize_read(query_auth, self.query_auth_select())
             .await?;
         if let Some(grant) = &grant {
+            if let Some(head) = self.read_snapshot() {
+                head.verify(&self.table).await?;
+            }
             let fields = grant.fields(&self.table);
             let masked: Vec<&str> = grant
                 .rules()
@@ -2654,7 +2729,7 @@ impl<'a> PaimonTableScan<'a> {
     }
 
     fn projected_read_field_ids(&self) -> crate::Result<Option<HashSet<i32>>> {
-        Ok(self.projected_read_field_ids.clone())
+        Ok(self.projected_read_field_ids.as_deref().cloned())
     }
 
     /// Apply a limit-pushdown hint to the generated splits.
@@ -2842,7 +2917,7 @@ impl<'a> PaimonTableScan<'a> {
                 .data_predicates
                 .iter()
                 .any(Predicate::contains_text_match);
-        let mut index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
+        let index_schema = super::global_index_schema::GlobalIndexSchema::new(&self.table);
         let entries = if deletion_vectors_needed && self.partition_filter.is_none() {
             // Every live deletion-vector entry survives when there is no partition filter,
             // so decode DV ranges in place in a single pass instead of bookmarking & rewinding.
@@ -2901,7 +2976,11 @@ impl<'a> PaimonTableScan<'a> {
             )
             .await?
         };
-        Ok(Some(index_schema.filter_entries(entries).await))
+        Ok(Some(
+            index_schema
+                .filter_entries(entries, &self.data_predicates)
+                .await,
+        ))
     }
 
     async fn evaluate_global_index(
@@ -3240,6 +3319,104 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
+    // A deletion vector belongs to the oldest normal file, which can be
+    // outside a creation-time window even when a newer column file survives.
+    // Resolve only those hidden anchors that overlap the retained row IDs.
+    async fn filter_data_evolution_window(
+        &self,
+        entries: Vec<ManifestEntry>,
+        since: i64,
+        index_entries: &[IndexManifestEntry],
+        selection: &mut Option<ScalarSelection>,
+    ) -> crate::Result<Vec<ManifestEntry>> {
+        let zone = jiff::tz::TimeZone::system();
+        let dvs = build_deletion_files_map(index_entries);
+        let mut kept = Vec::new();
+        let mut anchors = Vec::new();
+        for entry in entries {
+            if created_since(entry.file(), since, &zone)? {
+                kept.push(entry);
+                continue;
+            }
+            let key = PartitionBucket::new(
+                super::source::partition_key(entry.partition()).to_vec(),
+                entry.bucket(),
+            );
+            if let Some(dv) = dvs.get(&key).and_then(|m| m.get(&entry.file().file_name)) {
+                anchors.push((entry, dv));
+            }
+        }
+        if kept.is_empty() || anchors.is_empty() {
+            return Ok(kept);
+        }
+
+        let ranges = global_index_detail_data_ranges(&kept);
+        let retained = RowRangeIndex::create(ranges.clone());
+        let schema = self.table.schema();
+        let options = schema.core_options();
+        let computer = (!schema.partition_keys().is_empty())
+            .then(|| {
+                PartitionComputer::new(
+                    schema.partition_keys(),
+                    schema.fields(),
+                    options.partition_default_name(),
+                    options.legacy_partition_name(),
+                )
+            })
+            .transpose()?;
+        let mut deleted = Vec::new();
+        for (entry, dv) in anchors {
+            let file = entry.file();
+            let (first, last) = file
+                .row_id_range()
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!(
+                        "Missing row ID range for deletion vector anchor '{}'",
+                        file.file_name
+                    ),
+                    source: None,
+                })?;
+            if !retained.intersects(first, last) {
+                continue;
+            }
+            let path = bucket_path(
+                &self.table.data_file_location(),
+                computer.as_ref(),
+                &BinaryRow::from_serialized_bytes(entry.partition())?,
+                entry.bucket(),
+            )?;
+            let deletion = dv.resolve(&IndexFileLocation::BucketLocal {
+                table_path: self.table.location().trim_end_matches('/'),
+                bucket_path: &path,
+                index_file_in_data_file_dir: options.index_file_in_data_file_dir(),
+            });
+            let vector = crate::deletion_vector::DeletionVectorFactory::read(
+                self.table.file_io(),
+                &deletion,
+            )
+            .await?;
+            for (start, end) in vector.deleted_ranges() {
+                if start < 0 || end >= file.row_count {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!("Deletion outside anchor '{}'", file.file_name),
+                        source: None,
+                    });
+                }
+                deleted.push(RowRange::new(first + start, first + end));
+            }
+        }
+        if !deleted.is_empty() {
+            let base = match selection {
+                Some(ScalarSelection::Ranges(selected)) => selected.as_slice(),
+                _ => &ranges,
+            };
+            *selection = Some(ScalarSelection::Ranges(super::source::exclude_row_ranges(
+                base, &deleted,
+            )));
+        }
+        Ok(kept)
+    }
+
     async fn plan_snapshot_from_lists(
         &self,
         snapshot: &Snapshot,
@@ -3254,8 +3431,16 @@ impl<'a> PaimonTableScan<'a> {
         }
         let core_options = CoreOptions::new(self.table.schema().options());
         let data_evolution_enabled = core_options.data_evolution_enabled();
-        let global_index_settings =
-            self.global_index_scan_settings(&core_options, data_evolution_enabled)?;
+        let window = match &source {
+            ManifestListSource::Snapshot(_, since) if data_evolution_enabled => *since,
+            _ => None,
+        };
+        // Snapshot scalar indexes can contain values from omitted columns.
+        let global_index_settings = if window.is_some() {
+            None
+        } else {
+            self.global_index_scan_settings(&core_options, data_evolution_enabled)?
+        };
         let pk_sorted_index_definitions = self.pk_sorted_index_definitions()?;
         let index_entries = self
             .read_index_manifest_entries(
@@ -3291,9 +3476,21 @@ impl<'a> PaimonTableScan<'a> {
             }
             _ => None,
         };
-        let entries = self
+        let deferred =
+            window.filter(|_| core_options.deletion_vectors_enabled() && index_entries.is_some());
+        let source = if deferred.is_some() {
+            ManifestListSource::Snapshot(snapshot, None)
+        } else {
+            source
+        };
+        let mut entries = self
             .read_filtered_manifest_entries(source, row_range_index.as_ref(), scan_stats)
             .await?;
+        if let (Some(since), Some(files)) = (deferred, index_entries.as_deref()) {
+            entries = self
+                .filter_data_evolution_window(entries, since, files, &mut selection)
+                .await?;
+        }
         if let Some((settings, files)) = index {
             if settings.search_mode == GlobalIndexSearchMode::Detail {
                 let data_ranges = global_index_detail_data_ranges(&entries);
@@ -6843,8 +7040,13 @@ mod tests {
     async fn test_plan_statistics_preserve_normal_planning_with_limit() {
         let table = scan_stats_test_table("memory:/scan_statistics_limit");
         setup_scan_stats_dirs(&table).await;
-        let empty = table.copy_with_pinned_snapshot(None);
-        let statistics_plan = empty.new_read_builder().new_scan().plan().await.unwrap();
+        let statistics_plan = table
+            .new_read_builder()
+            .with_snapshot(None)
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
         let stats = statistics_plan.stats();
         assert_eq!(stats, &super::super::ScanStats::default());
         TableCommit::new(table.clone(), "statistics".into())
@@ -6892,7 +7094,13 @@ mod tests {
                 assert_eq!(stats.split_candidates_built, 0);
             }
         }
-        let plan = empty.new_read_builder().new_scan().plan().await.unwrap();
+        let plan = table
+            .new_read_builder()
+            .with_snapshot(None)
+            .new_scan()
+            .plan()
+            .await
+            .unwrap();
         let stats = plan.stats();
         assert_eq!(plan.snapshot_id(), None);
         assert!(plan.splits().is_empty());

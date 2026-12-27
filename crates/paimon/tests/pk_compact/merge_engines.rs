@@ -333,7 +333,47 @@ async fn aggregation_compaction_keeps_singleton_retract_and_merged_delete_state(
     compact(&table).await;
     assert!(rows(&table).await.is_empty());
     write_batch(&table, &make_batch(vec![1, 2], vec![7, 3])).await;
-    assert_eq!(rows(&table).await, vec![(1, 12), (2, 43)]);
+    assert_eq!(rows(&table).await, vec![(1, 7), (2, 3)]);
+}
+
+#[tokio::test]
+async fn aggregation_restarts_after_removing_delete() {
+    // Java PR 10952: rows after a removing DELETE start a new aggregate when
+    // the DELETE is merged together with the older rows of the key.
+    let options = [
+        ("merge-engine", "aggregation"),
+        ("fields.value.aggregate-function", "sum"),
+        ("aggregation.remove-record-on-delete", "true"),
+    ];
+    let table = table(&options).await;
+    write_batch(&table, &make_batch(vec![1, 2], vec![10, 10])).await;
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![1, 2], vec![10, 10], vec![3, 3]),
+    )
+    .await;
+    assert!(rows(&table).await.is_empty());
+    // An UPDATE_BEFORE after the DELETE retracts from an empty aggregate.
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![1, 2], vec![3, 4], vec![0, 1]),
+    )
+    .await;
+    write_batch(&table, &make_batch(vec![2], vec![6])).await;
+    assert_eq!(rows(&table).await, vec![(1, 3), (2, 2)]);
+    compact(&table).await;
+    assert_eq!(rows(&table).await, vec![(1, 3), (2, 2)]);
+
+    // As in Java, a DELETE and a later row merged before the older rows, here
+    // in one write buffer, keep the older aggregate.
+    let table = super::table(&options).await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![1, 1], vec![10, 3], vec![3, 0]),
+    )
+    .await;
+    assert_eq!(rows(&table).await, vec![(1, 13)]);
 }
 
 #[tokio::test]

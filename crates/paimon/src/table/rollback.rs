@@ -17,7 +17,7 @@
 
 //! Branch-local rollback, following AbstractFileStoreTable and RollbackHelper.
 
-use super::{Instant, SnapshotManager, Table, TagManager};
+use super::{Instant, Table, TagManager};
 use crate::{Error, Result};
 
 impl Table {
@@ -63,7 +63,7 @@ impl Table {
         for newer in ids.into_iter().rev().take_while(|&n| n > id) {
             snapshots.delete_snapshot(newer).await?;
         }
-        clean_changelogs(&snapshots, id).await?;
+        self.changelog_manager().delete_after(id).await?;
         for (name, snapshot) in all_tags {
             if snapshot.id() > id {
                 tags.delete(&name).await?;
@@ -111,46 +111,4 @@ impl Table {
         })?;
         self.rollback_to(&Instant::snapshot(snapshot.id())).await
     }
-}
-
-async fn clean_changelogs(snapshots: &SnapshotManager, retained: i64) -> Result<()> {
-    let io = snapshots.file_io();
-    let dir = format!("{}/changelog", snapshots.branch_path());
-    let entries = match io.list_status(&dir).await {
-        Ok(entries) => entries,
-        Err(Error::IoUnexpected { ref source, .. })
-            if source.kind() == opendal::ErrorKind::NotFound =>
-        {
-            return Ok(())
-        }
-        Err(error) => return Err(error),
-    };
-    let mut latest = -1;
-    let mut newer = Vec::new();
-    for entry in entries.into_iter().filter(|entry| !entry.is_dir) {
-        let Some(id) = entry
-            .path
-            .rsplit('/')
-            .next()
-            .and_then(|name| name.strip_prefix("changelog-"))
-            .and_then(|suffix| suffix.parse::<i64>().ok())
-        else {
-            continue;
-        };
-        if id > retained {
-            newer.push(id);
-        } else {
-            latest = latest.max(id);
-        }
-    }
-    if !newer.is_empty() {
-        io.new_output(&format!("{dir}/LATEST"))?
-            .write(latest.to_string().into())
-            .await?;
-        newer.sort_unstable();
-        for id in newer.into_iter().rev() {
-            io.delete_file(&format!("{dir}/changelog-{id}")).await?;
-        }
-    }
-    Ok(())
 }

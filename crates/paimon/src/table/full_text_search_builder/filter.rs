@@ -19,7 +19,7 @@
 
 use super::*;
 use crate::table::global_index_scanner::{
-    is_array_row_multivalue, normalize_scan_index_type, GlobalIndexScanner,
+    normalize_scan_index_type, scalar_search_field_id, GlobalIndexScanner,
 };
 use crate::table::global_index_schema::GlobalIndexSchema;
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
@@ -102,10 +102,14 @@ pub(super) async fn matching_rows(
     })?;
     // The caller has already selected which ranges Java permits reading. A
     // candidate refinement must not lose rows to scalar FAST pruning again.
-    let table = table.copy_with_options(HashMap::from([(
+    let options = table.copy_with_options(HashMap::from([(
         "scalar-index.search-mode".into(),
         "full".into(),
     )]));
+    let table = crate::table::SnapshotRead {
+        table: options.into(),
+        selection: table.selection.clone(),
+    };
     let filter = match evaluation.partition_filter {
         Some(partition) => Predicate::and(vec![partition.clone(), filter.clone()]),
         None => filter.clone(),
@@ -118,6 +122,7 @@ pub(super) async fn matching_indexed_rows(
     entries: &[IndexManifestEntry],
     full_text_entries: &[&IndexManifestEntry],
     filter: &Predicate,
+    deleted: Option<&RowRangeIndex>,
 ) -> crate::Result<RoaringTreemap> {
     let core = CoreOptions::new(evaluation.table_options);
     let mode = core.scalar_prefilter_search_mode()?;
@@ -135,19 +140,26 @@ pub(super) async fn matching_indexed_rows(
             Ok(RowRange::new(meta.row_range_start, meta.row_range_end))
         })
         .collect::<crate::Result<Vec<_>>>()?;
+    let covered_ranges = merge_row_ranges(covered_ranges);
+    let covered_ranges = match deleted {
+        Some(deleted) => {
+            crate::table::source::exclude_row_ranges(&covered_ranges, deleted.ranges())
+        }
+        None => covered_ranges,
+    };
     let covered = row_ids(&covered_ranges)?;
     let scalar_entries = entries
         .iter()
         .filter(|entry| {
             supports_index_type(&entry.index_file.index_type).is_some()
-                && !is_array_row_multivalue(&entry.index_file, evaluation.schema_fields)
+                && scalar_search_field_id(&entry.index_file, evaluation.schema_fields).is_some()
         })
         .cloned()
         .collect::<Vec<_>>();
     let scalar_entries = match evaluation.table {
         Some(table) => {
             GlobalIndexSchema::new(table)
-                .filter_entries(scalar_entries)
+                .filter_entries(scalar_entries, std::slice::from_ref(filter))
                 .await
         }
         None => scalar_entries,
@@ -175,18 +187,6 @@ pub(super) async fn matching_indexed_rows(
     let mut decided = &covered - &unindexed;
     let mut matched = RoaringTreemap::new();
     if !decided.is_empty() {
-        // Java createForScalarFilters excludes multi-field definitions: search
-        // pre-filters evaluate individual fields rather than composite keys.
-        let scalar_entries = scalar_entries
-            .into_iter()
-            .filter(|entry| {
-                entry
-                    .index_file
-                    .global_index_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
-            })
-            .collect::<Vec<_>>();
         let resolved = GlobalIndexScanner::read_defaults(
             evaluation.table_options,
             &scalar_entries,
@@ -214,6 +214,7 @@ pub(super) async fn matching_indexed_rows(
             Some(scanner) => {
                 scanner
                     .with_field_options(evaluation.table_options, &scalar_entries)?
+                    .for_search_ranges(&covered_ranges)
                     .indexed_predicate_matches(filter)
                     .await?
             }
@@ -221,9 +222,9 @@ pub(super) async fn matching_indexed_rows(
         };
         match answer {
             Some(answer) => {
-                if term_filter && mode != GlobalIndexSearchMode::Fast {
-                    // A shard built with different analyzer settings may cover the field
-                    // without covering this predicate. Read those rows from the snapshot.
+                if mode != GlobalIndexSearchMode::Fast {
+                    // A field may have files that cannot answer this predicate.
+                    // Only shards used by the scanner can rule out rows.
                     let indexed = row_ids(&answer.indexed_coverage)?;
                     unindexed |= &decided - &indexed;
                     decided &= &indexed;

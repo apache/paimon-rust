@@ -16,7 +16,6 @@
 // under the License.
 
 use super::*;
-use crate::spec::CoreOptions;
 use crate::table::de_vector_read::DeVectorRead;
 use crate::table::vector_read::Read;
 use crate::table::vector_search_test_utils::{
@@ -34,7 +33,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 #[tokio::test]
-async fn prepared_empty_filter_keeps_its_read_table_empty_after_commit() {
+async fn prepared_empty_filter_keeps_its_read_empty_after_commit() {
     let table = vector_test_table().copy_with_options(HashMap::from([
         ("row-tracking.enabled".to_string(), "true".to_string()),
         ("data-evolution.enabled".to_string(), "true".to_string()),
@@ -74,15 +73,17 @@ async fn prepared_empty_filter_keeps_its_read_table_empty_after_commit() {
 
     assert!(table.resolve_read_snapshot().await.unwrap().is_some());
     for prepared in [prepared, indexed_prepared] {
+        assert!(prepared.snapshot().is_none());
         assert!(prepared
             .table()
             .resolve_read_snapshot()
             .await
             .unwrap()
-            .is_none());
+            .is_some());
         assert!(prepared
             .table()
             .new_read_builder()
+            .with_snapshot(prepared.snapshot())
             .new_scan()
             .plan()
             .await
@@ -92,6 +93,7 @@ async fn prepared_empty_filter_keeps_its_read_table_empty_after_commit() {
         assert!(prepared
             .table()
             .new_vector_search_builder()
+            .with_snapshot(prepared.snapshot())
             .with_vector_column("embedding")
             .with_query_vector(vec![1.0, 0.0])
             .with_limit(2)
@@ -118,7 +120,7 @@ async fn reader_uses_planned_snapshot_after_snapshot_files_are_removed() {
     let scan = DeVectorScan::new(&table, None, None, None);
     let read = DeVectorRead::new("embedding", &[&[1.0, 0.0]], 2, &options).unwrap();
     let plan = scan.plan().await.unwrap();
-    let snapshot_id = plan.table.travel_snapshot().unwrap().id();
+    let snapshot_id = plan.table.snapshot().unwrap().id();
     let manager = table.snapshot_manager();
     for id in manager.list_all_ids().await.unwrap() {
         table
@@ -176,7 +178,7 @@ async fn reader_reuses_queries_without_leaking_plan_filters() {
             .plan()
             .await
             .unwrap();
-        let snapshot_id = plan.table.travel_snapshot().unwrap().id();
+        let snapshot_id = plan.table.snapshot().unwrap().id();
         let results = read.read(plan).await.unwrap();
         assert_eq!(results.len(), 2, "empty plans must preserve query count");
         for (result, row_ids) in results.iter().zip(expected) {
@@ -193,7 +195,7 @@ async fn empty_prepared_filter_retains_its_snapshot_without_resolving_latest() {
         .prepare_vector_search_filter(id_gt_filter(&table, 99))
         .await
         .unwrap();
-    let snapshot_id = prepared.table().travel_snapshot().unwrap().id();
+    let snapshot_id = prepared.snapshot().unwrap().id();
     assert!(prepared.include_row_ids().is_empty());
     let manager = table.snapshot_manager();
     for id in manager.list_all_ids().await.unwrap() {
@@ -306,21 +308,27 @@ async fn resolved_vector_snapshot_can_be_reused_by_all_read_stages() {
         .await
         .unwrap()
         .unwrap();
-    let pinned = table.copy_with_resolved_snapshot(&snapshot).await.unwrap();
-
+    let mut builder = table.new_vector_search_builder();
+    builder
+        .with_vector_column("embedding")
+        .with_snapshot(Some(&snapshot));
+    let scan = builder.new_scan().unwrap();
+    builder.with_snapshot(None);
     assert_eq!(
-        pinned.travel_snapshot().map(|snapshot| snapshot.id()),
+        scan.plan().await.unwrap().snapshot_id(),
         Some(snapshot.id())
     );
-    let options = CoreOptions::new(pinned.schema().options());
-    let selector = options.try_time_travel_selector().unwrap().unwrap();
-    assert!(matches!(
-        selector,
-        crate::spec::TimeTravelSelector::SnapshotId {
-            value,
-            option_name: crate::spec::SCAN_SNAPSHOT_ID_OPTION,
-        } if value == snapshot.id().to_string()
-    ));
+    assert_eq!(
+        builder
+            .new_scan()
+            .unwrap()
+            .plan()
+            .await
+            .unwrap()
+            .snapshot_id(),
+        None
+    );
+    assert!(!table.is_time_traveled());
 }
 
 #[tokio::test]
@@ -429,11 +437,10 @@ async fn prepared_fast_filter_ignores_scalar_scan_range_limit() {
                 .prepare_vector_search_filter(filter.clone())
                 .await
                 .unwrap();
-            let snapshot = prepared.table().travel_snapshot().unwrap();
-            let pinned = table.copy_with_pinned_snapshot(Some(snapshot));
+            let snapshot = prepared.snapshot().unwrap();
             assert_eq!(
                 prepared.table().schema().options(),
-                pinned.schema().options()
+                table.schema().options()
             );
             assert_eq!(
                 prepared.include_row_ids().iter().collect::<Vec<_>>(),
@@ -467,7 +474,9 @@ async fn prepared_fast_filter_ignores_scalar_scan_range_limit() {
 #[tokio::test]
 async fn prepared_filter_from_different_table_is_rejected() {
     let prepared = PreparedVectorSearchFilter {
-        table: vector_test_table_at("memory:/prepared_filter_source"),
+        table: crate::table::SnapshotRead::new(vector_test_table_at(
+            "memory:/prepared_filter_source",
+        )),
         include_row_ids: Arc::new(RoaringTreemap::from_iter([1])),
     };
     let target = vector_test_table_at("memory:/prepared_filter_target");

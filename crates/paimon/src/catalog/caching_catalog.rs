@@ -103,14 +103,13 @@ impl Catalog for CachingCatalog {
     }
 
     #[cfg(feature = "internal-api")]
-    async fn table_from_rest_response(
+    async fn table_from_rest_metadata(
         &self,
-        identifier: &Identifier,
-        response: crate::api::GetTableResponse,
+        metadata: crate::table::RestTableMetadata,
         token: Option<super::RESTToken>,
     ) -> Result<Table> {
         self.wrapped
-            .table_from_rest_response(identifier, response, token)
+            .table_from_rest_metadata(metadata, token)
             .await
             .map(|table| table.with_tag_cache(Some(self.tags.clone())))
     }

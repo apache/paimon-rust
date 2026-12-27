@@ -1161,6 +1161,54 @@ async fn write_blob_partition(table: &Table, partition: i32, id: i32, payload: O
 }
 
 #[tokio::test]
+async fn filtered_de_descriptors_coalesce_across_splits_for_large_requested_batches() {
+    let schema = Schema::builder()
+        .column("p", DataType::Int(IntType::new()))
+        .column("id", DataType::Int(IntType::new()))
+        .column("payload", DataType::Blob(BlobType::new()))
+        .partition_keys(["p"])
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .build()
+        .unwrap();
+    let (io, table) = memory_table("memory:/descriptor_batches", TableSchema::new(0, &schema));
+    setup_dirs(&io, table.location()).await;
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    for p in 0..3 {
+        write_blob_partition(&table, p, p, Some(b"image")).await;
+    }
+
+    let table = table.copy_with_options([("blob-as-descriptor".into(), "true".into())].into());
+    let explicit = table.copy_with_options([("read.batch-size".into(), "16384".into())].into());
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .greater_than("id", Datum::Int(-1))
+        .unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let splits = plan.splits();
+    assert_eq!(splits.len(), 3);
+    let mut reads = Vec::new();
+    for (source, workers, expected) in [(&table, 1, 3), (&table, 3, 3), (&explicit, 3, 1)] {
+        let batches = source
+            .new_read_builder()
+            .with_filter(predicate.clone())
+            .new_read()
+            .unwrap()
+            .with_parallelism(workers)
+            .unwrap()
+            .with_ordered(true)
+            .to_arrow(splits)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), expected);
+        reads.push(arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap());
+    }
+    assert_eq!(reads[0], reads[1]);
+    assert_eq!(reads[0], reads[2]);
+}
+
+#[tokio::test]
 async fn blob_budget_reserves_only_the_active_split_in_each_group() {
     use std::time::Duration;
 

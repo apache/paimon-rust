@@ -43,6 +43,7 @@ mod bucket_function;
 mod bucket_router;
 mod centroid_index;
 mod centroid_scalar;
+mod changelog_manager;
 mod chunk_shuffle;
 mod column_defaults;
 mod commit_callback;
@@ -97,6 +98,7 @@ mod global_index_types;
 mod hybrid_search_builder;
 mod incremental_scan;
 mod index_build;
+mod indexed_lookup;
 pub(crate) use index_build::array_row::validate_array_row_index_options;
 pub(crate) mod index_file_path;
 mod inline_blob;
@@ -227,6 +229,7 @@ pub use batch_vector_search_builder::BatchVectorSearchBuilder;
 pub use blob_resolver::{BlobReader, BlobStream, PresignedBlob};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
+pub use changelog_manager::ChangelogManager;
 pub use column_defaults::column_default_value;
 pub(crate) use column_defaults::validate_default_value;
 pub use commit_callback::{CommitCallback, CommitCallbackContext};
@@ -266,6 +269,7 @@ pub use hybrid_search_builder::{
 pub use incremental_scan::{
     IncrementalPlan, IncrementalScan, IncrementalScanMode, IncrementalSplit,
 };
+pub use indexed_lookup::IndexedLookup;
 pub use instant::Instant;
 pub use object_table::{ObjectEntry, ObjectTable};
 pub use partition_row_count::PartitionRowCount;
@@ -280,8 +284,9 @@ pub use postpone_fixed_bucket_write::{
     PostponeFixedBucketTableCommit, PostponeFixedBucketTableWrite,
 };
 pub use postpone_fixed_bucket_write_builder::PostponeFixedBucketWriteBuilder;
-pub use read_builder::ReadBuilder;
-pub use rest_env::RESTEnv;
+pub(crate) use read_builder::SnapshotRead;
+pub use read_builder::{ReadBuilder, ReadSnapshot};
+pub use rest_env::{RESTEnv, RestTableMetadata};
 pub use scan_stats::ScanStats;
 pub use schema_manager::SchemaManager;
 pub use search_scan_split::SearchScanSplit;
@@ -313,27 +318,11 @@ pub use write_builder::WriteBuilder;
 use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
 use crate::spec::{
-    bucket_path, bucket_path_under, BinaryRow, CoreOptions, DataField, PartitionComputer, Snapshot,
-    TableSchema, SCAN_SELECTORS, SCAN_SNAPSHOT_ID_OPTION,
+    bucket_path, bucket_path_under, scan_selectors, BinaryRow, CoreOptions, DataField,
+    PartitionComputer, Snapshot, TableSchema,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-/// A captured read view. Absence of this enum means that the view is unresolved.
-#[derive(Debug, Clone)]
-enum ReadSnapshot {
-    Empty,
-    Snapshot(Arc<Snapshot>, Arc<tokio::sync::OnceCell<()>>),
-}
-
-impl ReadSnapshot {
-    fn snapshot(&self) -> Option<&Snapshot> {
-        match self {
-            Self::Empty => None,
-            Self::Snapshot(snapshot, _) => Some(snapshot),
-        }
-    }
-}
 
 /// Table represents a table in the catalog.
 #[derive(Debug, Clone)]
@@ -535,6 +524,11 @@ impl Table {
 
     /// Get the table's location.
     pub fn location(&self) -> &str {
+        if self.is_format_table() {
+            if let Some(path) = self.schema.options().get(crate::spec::PATH_OPTION) {
+                return path;
+            }
+        }
         &self.location
     }
 
@@ -656,6 +650,11 @@ impl Table {
         TagManager::for_table(self)
     }
 
+    /// Access the long-lived changelogs of the current branch.
+    pub fn changelog_manager(&self) -> ChangelogManager {
+        ChangelogManager::new(self.snapshot_manager())
+    }
+
     pub fn consumer_manager(&self) -> ConsumerManager {
         let manager = ConsumerManager::new(self.file_io.clone(), self.location.clone());
         if self.is_main_branch() {
@@ -669,11 +668,7 @@ impl Table {
     /// on: a time-travel option, a travelled or branch view, or a `$branch_x` /
     /// `$files` name that reads the base table's files.
     pub(crate) fn reads_another_schema(&self) -> Result<bool> {
-        // Presence only; planning validates the selector after adapting
-        // `scan.version`.
-        let travels = !CoreOptions::new(self.schema.options())
-            .configured_time_travel_selectors()
-            .is_empty();
+        let travels = self.schema.core_options().has_time_travel_selector();
         let decorated = self.identifier.branch_name()?.is_some()
             || self.identifier.system_table_name()?.is_some();
         Ok(travels || self.time_traveled || self.branch_reference || decorated)
@@ -725,7 +720,9 @@ impl Table {
         let (response, current) = rest_env
             .table_query_auth(self.schema.id(), self.schema.fields(), select.clone())
             .await?;
-        self.validate_authorized_snapshot(rest_env).await?;
+        if let Some(view) = &self.travel_snapshot {
+            view.verify(self).await?;
+        }
         let fields =
             query_auth::historical_rule_fields(&response, current.fields(), self.schema.fields())?;
         Ok(Some(std::sync::Arc::new(
@@ -735,50 +732,6 @@ impl Table {
                 (current.id(), current.fields()),
             ),
         )))
-    }
-
-    /// A captured snapshot supplied across the API boundary is metadata, not
-    /// proof that its manifest lists belong to this table and branch. Verify
-    /// it once while the authoritative snapshot is available, then retain the
-    /// verified view even if the snapshot file expires during the query.
-    async fn validate_authorized_snapshot(&self, rest_env: &RESTEnv) -> Result<()> {
-        let Some(ReadSnapshot::Snapshot(snapshot, verified)) = &self.travel_snapshot else {
-            return Ok(());
-        };
-        verified
-            .get_or_try_init(|| async {
-                match self.snapshot_manager().get_snapshot(snapshot.id()).await {
-                    Ok(stored) if snapshot.has_same_read_metadata(&stored) => return Ok(()),
-                    Ok(_) | Err(crate::Error::SnapshotNotExist { .. }) => (),
-                    Err(error) => return Err(error),
-                }
-                // A tag can retain a view after expiration or after rollback
-                // reuses its snapshot id for a different commit.
-                // Cached tags cannot prove current snapshot retention.
-                let retained = self.tag_manager().list_all().await;
-                if retained.as_ref().is_ok_and(|tags| {
-                    tags.iter()
-                        .any(|(_, stored)| snapshot.has_same_read_metadata(stored))
-                }) {
-                    return Ok(());
-                }
-                if rest_env
-                    .load_snapshot(&self.branch)
-                    .await?
-                    .as_ref()
-                    .is_some_and(|stored| snapshot.has_same_read_metadata(stored))
-                {
-                    return Ok(());
-                }
-                // Failure of one optional source must not block a matching
-                // authoritative source. Preserve its error if none can verify.
-                retained?;
-                Err(query_auth::unsupported(
-                    "cannot verify the pinned snapshot against this table and branch",
-                ))
-            })
-            .await?;
-        Ok(())
     }
 
     /// Handed out once per catalog-managed table; wraps only after 2^64 loads.
@@ -803,7 +756,18 @@ impl Table {
         if let Some(uuid) = self.rest_table_uuid() {
             return Ok(uuid.to_owned());
         }
-        let name = self.identifier.with_branch(self.branch())?.full_name();
+        // Java FormatTable and ObjectTable use Table.uuid() without consulting
+        // the file-store schema history, which a directory need not have.
+        if self.object_table.is_some() || self.is_format_table() {
+            return Ok(self.identifier.full_name());
+        }
+        // The physical identifier and branch were separated at load time.
+        // Parsing the directory name again would strip literal '$' suffixes.
+        let mut name = self.identifier.full_name();
+        if !self.is_main_branch() {
+            name.push_str("$branch_");
+            name.push_str(self.branch());
+        }
         let created = self.schema_manager.earliest_creation_time().await?;
         Ok(format!("{name}.{created}"))
     }
@@ -908,7 +872,7 @@ impl Table {
         // (a time-travelled schema then has no matching snapshot anymore, and
         // scans of such a copy fail until `copy_with_time_travel` re-resolves
         // it). Unrelated options keep the snapshot/schema pair intact.
-        let selector_changed = extra.keys().any(|k| SCAN_SELECTORS.contains(&k.as_str()));
+        let selector_changed = scan_selectors().any(|key| extra.contains_key(key));
         Self {
             file_io: self.file_io.clone(),
             identifier: self.identifier.clone(),
@@ -945,18 +909,52 @@ impl Table {
     /// selectors retain a verified historical snapshot and its schema.
     pub fn copy_with_resolved_schema(&self, schema: TableSchema, branch: &str) -> Result<Self> {
         if self.object_table.is_some() {
-            return Err(crate::Error::Unsupported {
-                message: "Object tables do not support replacing their resolved schema".into(),
-            });
+            // Java ObjectTable.copy retains the fixed row type, directory and FileIO.
+            // REST may omit the fixed fields in the original table response.
+            let schema = if schema.fields().is_empty()
+                && schema.partition_keys().is_empty()
+                && schema.primary_keys().is_empty()
+            {
+                schema.with_unkeyed_fields(ObjectTable::fields())
+            } else {
+                schema
+            };
+            if branch != self.branch || !self.schema.has_same_definition(&schema) {
+                return Err(crate::Error::Unsupported {
+                    message: "Object tables cannot change schema or branch".into(),
+                });
+            }
+            let table = Self {
+                schema: self
+                    .schema
+                    .copy_with_replaced_dynamic_options(schema.options().clone()),
+                ..self.clone()
+            };
+            table.object_table_for_read()?;
+            return Ok(table);
         }
         schema.validate_resolved_structure()?;
         validate_branch_name(branch)?;
+        if self.is_format_table() {
+            self.ensure_format_table_partition_options_unchanged(schema.options())?;
+            if branch != self.branch || !self.schema.has_same_definition(&schema) {
+                return Err(crate::Error::Unsupported {
+                    message: "Format tables cannot change schema or branch".into(),
+                });
+            }
+            return Ok(Self {
+                schema: self
+                    .schema
+                    .copy_with_replaced_dynamic_options(schema.options().clone()),
+                ..self.clone()
+            });
+        }
         // A restored options-only view carries the caller's overrides too.
         // Keep unchanged catalog defaults local to their owning branch.
         let options_only = branch == self.branch && schema.has_same_definition(&self.schema);
         let mut applied_dynamic_option_keys = HashSet::new();
         if options_only {
-            for key in SCAN_SELECTORS.iter().copied().chain([
+            for key in scan_selectors().chain([
                 "scan.bucket",
                 "incremental-between-scan-mode",
                 "incremental-between-tag-to-snapshot",
@@ -979,9 +977,8 @@ impl Table {
             let schema = self
                 .schema
                 .copy_with_replaced_dynamic_options(schema.options().clone());
-            let changed = SCAN_SELECTORS
-                .iter()
-                .any(|key| schema.options().get(*key) != self.schema.options().get(*key));
+            let changed = scan_selectors()
+                .any(|key| schema.options().get(key) != self.schema.options().get(key));
             return Ok(Self {
                 schema,
                 travel_snapshot: if changed {
@@ -1014,74 +1011,29 @@ impl Table {
         })
     }
 
-    /// Create a read view pinned to an already resolved snapshot.
-    ///
-    /// Replaces any selector that originally resolved the snapshot with an
-    /// explicit `scan.snapshot-id`, so every subsequent scan stage observes the
-    /// same snapshot. The snapshot's schema is loaded when it differs from the
-    /// current table schema.
-    pub async fn copy_with_resolved_snapshot(&self, snapshot: &Snapshot) -> Result<Self> {
-        self.schema
-            .core_options()
-            .ensure_type_paimon_served(&self.identifier.full_name())?;
-        let mut table = self.copy_with_pinned_snapshot(Some(snapshot));
+    /// Refresh the schema on this branch, retaining the current options, storage,
+    /// authorization session and any time-travel selection.
+    pub async fn copy_with_latest_schema(&self) -> Result<Self> {
+        let Some(schema) = self.schema_manager.latest().await? else {
+            return Ok(self.clone());
+        };
+        // Java AbstractFileStoreTable.copyWithLatestSchema overlays the current
+        // options on the latest schema, including defaults absent from this view.
+        let mut options = schema.options().clone();
+        options.extend(self.schema.options().clone());
+        Ok(Self {
+            schema: schema.copy_with_replaced_options(options),
+            ..self.clone()
+        })
+    }
+
+    /// Resolve the historical row type independently of the batch scan.
+    async fn with_snapshot_schema(&self, snapshot: &Snapshot) -> Result<Self> {
+        let mut table = self.clone();
         if snapshot.schema_id() != self.schema.id() {
             table.use_snapshot_schema(snapshot.schema_id()).await?;
         }
         Ok(table)
-    }
-
-    /// Create a read view pinned to a snapshot from this table and branch,
-    /// preserving the current read schema and options other than scan selectors.
-    ///
-    /// Unlike time travel, pinning must not change the fields used by an already
-    /// planned query. The resolved snapshot is cached; query authorization
-    /// verifies its origin on first use before trusting its manifest lists.
-    /// `None` captures an empty view, which remains empty after later commits.
-    pub fn copy_with_pinned_snapshot(&self, snapshot: Option<&Snapshot>) -> Self {
-        let mut options = self.schema.options().clone();
-        for &selector in SCAN_SELECTORS {
-            options.remove(selector);
-        }
-        options.remove("incremental-between-scan-mode");
-        options.remove("incremental-between-tag-to-snapshot");
-        options.insert(
-            "scan.mode".to_string(),
-            if snapshot.is_some() {
-                "from-snapshot"
-            } else {
-                "default"
-            }
-            .to_string(),
-        );
-        if let Some(snapshot) = snapshot {
-            options.insert(
-                SCAN_SNAPSHOT_ID_OPTION.to_string(),
-                snapshot.id().to_string(),
-            );
-        }
-
-        Self {
-            schema: self.schema.copy_with_replaced_options(options),
-            time_traveled: true,
-            travel_snapshot: Some(match snapshot {
-                Some(snapshot) => match &self.travel_snapshot {
-                    Some(view)
-                        if view
-                            .snapshot()
-                            .is_some_and(|known| known.has_same_read_metadata(snapshot)) =>
-                    {
-                        view.clone()
-                    }
-                    _ => ReadSnapshot::Snapshot(
-                        Arc::new(snapshot.clone()),
-                        Arc::new(tokio::sync::OnceCell::new()),
-                    ),
-                },
-                None => ReadSnapshot::Empty,
-            }),
-            ..self.clone()
-        }
     }
 
     /// Create a copy of this table with extra options merged in, switching to
@@ -1098,9 +1050,8 @@ impl Table {
     /// A different `branch` option first loads that branch's schema and, for
     /// catalog-managed tables, its identity. The copy retains the bound FileIO
     /// and preceding dynamic overrides.
-    /// Like Java, resolution failures fall back silently to the current
-    /// schema (the `if let Ok` below swallows them); an invalid selector
-    /// still fails later at scan planning.
+    /// Like Java, keep the current schema if the selector cannot be resolved.
+    /// Scan planning reports invalid selectors.
     pub async fn copy_with_time_travel(&self, extra: HashMap<String, String>) -> Result<Self> {
         self.copy_with_time_travel_mode(extra, false).await
     }
@@ -1115,27 +1066,18 @@ impl Table {
         self.copy_with_time_travel_mode(extra, true).await
     }
 
-    /// Refuse dynamic options that would change where a Format Table loaded from a REST catalog
-    /// takes its partitions from, or, when the catalog manages them, how they are read.
+    /// A Format Table copy must keep its partition source and any catalog-managed layout.
+    /// Validate the complete option set so restoring a schema also checks removed options.
     ///
     /// Mirrors Java `FormatTable.copy`. Java also fixes a Format Table's type, location and
     /// format when the table is loaded; this table reads them from its options, so changing
     /// them is refused here too.
     fn ensure_format_table_partition_options_unchanged(
         &self,
-        extra: &HashMap<String, String>,
+        options: &HashMap<String, String>,
     ) -> Result<()> {
-        let current = CoreOptions::new(self.schema.options());
-        if self.rest_table_uuid().is_none() || !current.is_format_table() {
-            return Ok(());
-        }
-        let mut merged_options = self.schema.options().clone();
-        merged_options.extend(
-            extra
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
-        let merged = CoreOptions::new(&merged_options);
+        let current = self.schema.core_options();
+        let merged = CoreOptions::new(options);
         let managed = current.partitioned_table_in_metastore();
         let changed = if merged.partitioned_table_in_metastore() != managed {
             Some("metastore.partitioned-table")
@@ -1182,10 +1124,14 @@ impl Table {
         // Resolution reads Paimon snapshot paths, so refuse before any IO.
         CoreOptions::new(self.schema.options())
             .ensure_type_paimon_served(&self.identifier.full_name())?;
-        self.ensure_format_table_partition_options_unchanged(&extra)?;
+        if self.is_format_table() {
+            let mut options = self.schema.options().clone();
+            options.extend(extra.clone());
+            self.ensure_format_table_partition_options_unchanged(&options)?;
+        }
         // Resolve a different branch before applying dynamic read options so
         // its schema, REST identity and metadata namespace stay consistent.
-        let mut table = match extra.get("branch") {
+        let table = match extra.get("branch") {
             Some(branch) if branch != self.branch() => {
                 let target = self.copy_with_branch(branch).await?;
                 // Earlier copy() overrides remain in effect on the new branch;
@@ -1207,13 +1153,18 @@ impl Table {
         };
         // Reject unimplemented scan options on the merged view before any IO, so
         // both table-level and per-read options are covered.
-        CoreOptions::new(table.schema().options()).validate_scan_options()?;
-        // travel_to_snapshot returns Ok(None) without IO when the merged
-        // options contain no selector.
+        table.schema().core_options().validate_scan_options()?;
+        table.resolve_time_travel(strict).await
+    }
+
+    async fn resolve_time_travel(mut self, strict: bool) -> Result<Self> {
+        if !self.schema().core_options().has_time_travel_selector() {
+            return Ok(self);
+        }
         let resolved = time_travel::travel_to_snapshot(
-            &table.snapshot_manager(),
-            &table.tag_manager(),
-            table.schema.options(),
+            &self.snapshot_manager(),
+            &self.tag_manager(),
+            self.schema.options(),
         )
         .await;
         let snapshot = if strict {
@@ -1222,18 +1173,15 @@ impl Table {
             resolved.ok().flatten()
         };
         if let Some(snapshot) = snapshot {
-            if snapshot.schema_id() != table.schema.id() {
-                table.use_snapshot_schema(snapshot.schema_id()).await?;
-                table.time_traveled = true;
+            if snapshot.schema_id() != self.schema.id() {
+                self.use_snapshot_schema(snapshot.schema_id()).await?;
+                self.time_traveled = true;
             }
             // Resolved by this table's snapshot/tag manager rather than supplied
             // by a caller; its origin is already known.
-            table.travel_snapshot = Some(ReadSnapshot::Snapshot(
-                Arc::new(snapshot),
-                Arc::new(tokio::sync::OnceCell::new_with(Some(()))),
-            ));
+            self.travel_snapshot = Some(ReadSnapshot::resolved(snapshot, self.query_auth_session));
         }
-        Ok(table)
+        Ok(self)
     }
 
     async fn use_snapshot_schema(&mut self, id: i64) -> Result<()> {
@@ -1245,12 +1193,16 @@ impl Table {
     fn historical_field_options(&self, historical_schema: &TableSchema) -> HashMap<String, String> {
         use crate::spec::{
             BLOB_DESCRIPTOR_FIELD_FALLBACK, BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_FIELD_OPTION,
-            BLOB_VIEW_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
+            BLOB_VIEW_FIELD_OPTION, SEQUENCE_FIELD_OPTION, VIDEO_FRAME_FIELD_OPTION,
         };
         let mut options = self.schema.options().clone();
+        // Keep the current merge engine and other runtime options, even when
+        // the selected snapshot was written with a different engine.
         // Canonical and fallback keys form one override group in Java
         // AbstractFileStoreTable.excludeCurrentSchemaFieldOptions.
         for keys in [
+            // A renamed sequence column must use its name in the selected schema.
+            &[SEQUENCE_FIELD_OPTION][..],
             &["vector-field"][..],
             &[BLOB_FIELD_OPTION][..],
             &[BLOB_DESCRIPTOR_FIELD_OPTION, BLOB_DESCRIPTOR_FIELD_FALLBACK][..],
@@ -1308,7 +1260,7 @@ impl Table {
             // Load their schema and identity through the same catalog. A table
             // copy retains the original FileIO, including its bound FUSE mount.
             let identifier = env.identifier().with_branch(&branch)?;
-            let (current, table) = tokio::try_join!(env.current_table_identity_checked(), async {
+            let (current, table) = tokio::join!(env.current_table_identity_checked(), async {
                 match env.get_table(&identifier).await {
                     Ok(table) => Ok(Some(table)),
                     Err(
@@ -1316,22 +1268,31 @@ impl Table {
                     ) if optional => Ok(None),
                     Err(e) => Err(e),
                 }
-            })?;
-            let Some(mut table) = table else {
+            });
+            let Some(mut table) = table? else {
+                current?;
                 return Ok(None);
             };
-            if current.path.as_deref() != Some(self.location())
-                || table.location() != self.location()
+            if table.location() != self.location()
+                || current?.path.as_deref() != Some(self.location())
             {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
-                        "Branch '{branch}' no longer belongs to the loaded table '{}'; reload the table before switching branches",
+                        "Branch '{branch}' no longer belongs to the loaded table '{}' (different table location); reload the table before switching branches",
                         self.identifier.full_name()
                     ),
                     source: None,
                 });
             }
             table.file_io = self.file_io.clone();
+            if let Some(target) = &mut table.rest_env {
+                target.file_io_identifier = Some(
+                    env.file_io_identifier
+                        .as_ref()
+                        .unwrap_or(env.identifier())
+                        .clone(),
+                );
+            }
             let schema_manager = SchemaManager::new(table.file_io.clone(), table.location.clone());
             table.schema_manager = if branch == DEFAULT_MAIN_BRANCH {
                 schema_manager
@@ -1373,9 +1334,8 @@ impl Table {
         }))
     }
 
-    /// Whether this copy has a time-traveled schema or an explicitly pinned
-    /// read view (including an empty view). Ordinary writes and commits reject
-    /// it; row-level updates retain its snapshot as their conflict baseline.
+    /// Whether this table resolves a historical schema via time-travel options.
+    /// Batch snapshots belong to reads and do not change this flag.
     pub fn is_time_traveled(&self) -> bool {
         self.time_traveled
     }
@@ -1397,7 +1357,7 @@ impl Table {
     }
 
     /// Resolve the selected read view, reusing complete cached metadata or an
-    /// explicitly empty view. Read latest only when no view has been captured.
+    /// a dynamic selector. A batch read may independently choose a snapshot.
     pub async fn resolve_read_snapshot(&self) -> Result<Option<Snapshot>> {
         self.schema
             .core_options()
@@ -1405,9 +1365,13 @@ impl Table {
         time_travel::resolve_snapshot(self).await
     }
 
-    /// Reject a captured schema whose read selection was subsequently changed.
+    /// A changed selector needs to be resolved again. Removing it releases the
+    /// snapshot but keeps the historical schema and its authorization boundary.
     pub(crate) fn ensure_read_snapshot_current(&self) -> Result<()> {
-        if self.is_time_traveled() && self.travel_snapshot.is_none() {
+        if self.is_time_traveled()
+            && self.travel_snapshot.is_none()
+            && self.schema.core_options().has_time_travel_selector()
+        {
             return Err(crate::Error::DataInvalid {
                 message: "Table options changed after time travel; \
                           use copy_with_time_travel to re-resolve the snapshot and schema"

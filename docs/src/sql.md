@@ -625,6 +625,45 @@ Like ordinary BLOB reads, `paimon.blob-as-descriptor = true` makes resolved Blob
 View columns return serialized BLOB descriptors instead of loading the BLOB
 bytes.
 
+### Selecting keys from a shared-shredding MAP
+
+For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
+can push literal key lookups in the SELECT list into the Paimon scan.
+
+```sql
+CREATE TABLE paimon.my_db.events (
+    id BIGINT,
+    features MAP(STRING, BIGINT)
+) WITH (
+    'file.format' = 'parquet',
+    'fields.features.map.storage-layout' = 'shared-shredding'
+);
+
+EXPLAIN SELECT id, features['k1'] AS a, features['k6'] AS b
+FROM paimon.my_db.events;
+```
+
+The physical plan shows `PushedMapKeys=[features=["k1", "k6"]]` on
+`PaimonTableScan`. Each MAP column has its own set of keys. Repeated lookups
+share a read and keep their original output positions and aliases. Keys are
+case-sensitive, and a dot in a key is literal. Missing keys, NULL values,
+NULL maps and empty maps all yield SQL `NULL`.
+
+For each shredded Parquet file, the reader keeps `__field_mapping`, the
+physical columns that can contain the requested keys, and `__overflow` when
+needed. Older files with ordinary MAPs still work. The amount of data skipped
+depends on key placement and how the reader combines byte ranges.
+
+The scan keeps the full MAP if a scan or residual filter uses that column,
+the query also returns it as a whole, or another expression needs the
+original MAP type. This includes list-returning `map_extract` and `element_at`
+calls. Other MAP columns can still use key selection. Dynamic keys, NULL or
+empty keys, keys containing `;`, and keys starting with
+`__PAIMON_MAP_SELECTED_KEYS:` are ineligible. A configured field or default
+aggregate function also disables selection for that column. Tables with
+query authorization keep their original read schema. This optimization
+adds no predicate or statistics pushdown.
+
 ### Variant Usage
 
 `VARIANT` stores semi-structured data using the same logical value + metadata binary shape as Paimon Java. Use it for JSON-like fields whose schema may differ row by row.
@@ -4346,6 +4385,12 @@ Branch references are read-only in DataFusion. `INSERT`, `UPDATE`, `DELETE`,
 `MERGE INTO`, `TRUNCATE TABLE`, and `ALTER TABLE` against a branch reference are
 rejected.
 
+You can also select a branch for session reads with `SET 'paimon.branch' = 'b1'`.
+While a non-main branch is selected, `UPDATE`, `DELETE`, `INSERT OVERWRITE ... PARTITION`,
+`ALTER TABLE ... DROP PARTITION`, and `TRUNCATE TABLE` fail before changing the main
+table. Use `RESET 'paimon.branch'` to return to the default branch. These statements
+also reject a target that the catalog has pinned to a historical snapshot.
+
 ## Table Options
 
 Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET`.
@@ -4510,7 +4555,11 @@ arrives or, with `changelog-producer=lookup`, until it is compacted.
 `DELETE` / `UPDATE_BEFORE` rows are fed to each field aggregator's retract path
 (`AggregateMergeFunction`), except that
 `aggregation.remove-record-on-delete=true` turns a `DELETE` into a full-row
-tombstone via `replace_with_delete` instead of `retract`. Native retract is
+tombstone via `replace_with_delete` instead of `retract`. As in Java, rows
+written for the key after that `DELETE` start a new aggregate, but only when the
+`DELETE` is merged together with the older rows of the key, such as during a
+read or a full compaction. If the `DELETE` and the later rows are merged first,
+for example in one write buffer, the older aggregate is kept. Native retract is
 implemented for `sum`, `product`, `collect`, `merge_map`, `nested_update`,
 `last_value`, `last_non_null_value`, and `primary-key` (which applies `agg` on
 retract). Aggregators without native retract — including `min`, `max`,

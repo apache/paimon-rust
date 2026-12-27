@@ -113,6 +113,7 @@ struct ProjectionRewrite {
 #[derive(Debug, Clone)]
 struct VariantExtractionScanNode {
     table: Table,
+    snapshot: Option<paimon::table::ReadSnapshot>,
     schema: DFSchemaRef,
     arrow_schema: ArrowSchemaRef,
     read_type: Vec<DataField>,
@@ -168,6 +169,10 @@ impl UserDefinedLogicalNode for VariantExtractionScanNode {
     fn dyn_hash(&self, mut state: &mut dyn Hasher) {
         self.name().hash(&mut state);
         self.table.location().hash(&mut state);
+        self.snapshot
+            .as_ref()
+            .map(|s| s.snapshot().map(|s| s.id()))
+            .hash(&mut state);
         self.read_type.hash(&mut state);
         self.filters.hash(&mut state);
         self.fetch.hash(&mut state);
@@ -176,6 +181,8 @@ impl UserDefinedLogicalNode for VariantExtractionScanNode {
     fn dyn_eq(&self, other: &dyn UserDefinedLogicalNode) -> bool {
         other.as_any().downcast_ref::<Self>().is_some_and(|other| {
             self.table.location() == other.table.location()
+                && self.snapshot.as_ref().map(|s| s.snapshot())
+                    == other.snapshot.as_ref().map(|s| s.snapshot())
                 && self.read_type == other.read_type
                 && self.filters == other.filters
                 && self.fetch == other.fetch
@@ -226,6 +233,9 @@ impl ExtensionPlanner for VariantExtractionExtensionPlanner {
             allows_spatial_envelope(&node.table),
         );
         let mut read_builder = node.table.new_read_builder();
+        if let Some(head) = &node.snapshot {
+            read_builder.with_snapshot(head.clone()).with_full_scan();
+        }
         read_builder.with_case_sensitive(case_sensitive);
         read_builder.with_read_type(node.read_type.clone());
         if let Some(filter) = filter_analysis.scan_predicate {
@@ -405,6 +415,7 @@ fn build_projection_rewrite(
     let scan_input = LogicalPlan::Extension(Extension {
         node: Arc::new(VariantExtractionScanNode {
             table: provider.table().clone(),
+            snapshot: provider.snapshot.clone(),
             schema,
             arrow_schema,
             read_type,

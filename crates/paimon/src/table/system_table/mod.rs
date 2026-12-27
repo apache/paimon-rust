@@ -64,7 +64,7 @@ const NAMES: &[&str] = &[
 /// Reads a system table in one batch using the resolved table environment.
 #[derive(Debug, Clone)]
 pub struct SystemRead {
-    table: Table,
+    table: super::SnapshotRead,
     name: &'static str,
     full_schema: SchemaRef,
     fields: Vec<DataField>,
@@ -75,6 +75,12 @@ pub struct SystemRead {
 }
 
 impl SystemRead {
+    /// Select the same data snapshot for all metadata reads in this request.
+    pub fn with_snapshot(&mut self, snapshot: Option<&crate::spec::Snapshot>) -> &mut Self {
+        self.table.selection = Some(super::ReadSnapshot::new(snapshot));
+        self
+    }
+
     pub(super) fn new(table: Table, name: &str, catalog_location: Option<&str>) -> Result<Self> {
         let options = CoreOptions::new(table.schema().options());
         if options.table_type()?.requires_table_engine() {
@@ -117,7 +123,7 @@ impl SystemRead {
         let file_path_roots =
             catalog_location.map(|location| files::FilePathRoots::new(&table, location));
         Ok(Self {
-            table,
+            table: super::SnapshotRead::new(table),
             name,
             fields,
             full_schema,

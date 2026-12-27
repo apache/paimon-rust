@@ -548,10 +548,17 @@ impl DataEvolutionWriter {
 #[must_use = "writer must be used to call prepare_commit()"]
 pub struct DataEvolutionDeleteWriter {
     table: Table,
+    snapshot: Option<super::ReadSnapshot>,
     row_ids: Vec<i64>,
 }
 
 impl DataEvolutionDeleteWriter {
+    /// Resolve the matched row IDs in the same snapshot as the target scan.
+    pub fn with_read_snapshot(mut self, snapshot: super::ReadSnapshot) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
     pub fn new(table: &Table) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
@@ -583,6 +590,7 @@ impl DataEvolutionDeleteWriter {
         }
 
         Ok(Self {
+            snapshot: None,
             table: table.clone(),
             row_ids: Vec::new(),
         })
@@ -630,14 +638,13 @@ impl DataEvolutionDeleteWriter {
 
         // A row filter or mask cannot authorize a physical file mutation.
         let (snapshot, plan) = match captured {
-            Some(plan) => {
-                let (_, snapshot, plan) = authorize_row_id_plan(&self.table, plan).await?;
-                (snapshot, plan)
-            }
+            Some(plan) => authorize_row_id_plan(&self.table, plan).await?,
             None => {
-                let snapshot = super::time_travel::resolve_snapshot(&self.table).await?;
-                let scan_table = self.table.copy_with_pinned_snapshot(snapshot.as_ref());
-                let plan = scan_table.new_read_builder().new_scan().plan_all().await?;
+                let mut read = self.table.new_read_builder();
+                if let Some(head) = self.snapshot.take() {
+                    read.with_snapshot(head);
+                }
+                let (plan, snapshot) = read.new_scan().plan_full_snapshot().await?;
                 (snapshot, plan)
             }
         };
@@ -1092,8 +1099,8 @@ pub(super) struct RowIdFileIndex {
 
 impl RowIdFileIndex {
     pub(super) async fn load_plan(table: &Table, plan: &Plan) -> Result<Self> {
-        let (read_table, _, plan) = authorize_row_id_plan(table, plan).await?;
-        Self::from_splits(read_table, plan.splits())
+        let (_, plan) = authorize_row_id_plan(table, plan).await?;
+        Self::from_splits(table.clone(), plan.splits())
     }
 
     pub(super) async fn load(table: &Table, snapshot_id: Option<i64>) -> Result<Self> {
@@ -1115,11 +1122,10 @@ impl RowIdFileIndex {
                 files: Vec::new(),
             });
         };
-        let read_table = table.copy_with_pinned_snapshot(Some(&snapshot));
         let plan = scan
             .plan_selected_snapshot(snapshot, super::table_scan::SnapshotScanMode::All)
             .await?;
-        Self::from_splits(read_table, plan.splits())
+        Self::from_splits(table.clone(), plan.splits())
     }
 
     pub(super) fn from_splits(read_table: Table, splits: &[DataSplit]) -> Result<Self> {
@@ -1234,7 +1240,7 @@ impl RowIdFileIndex {
 pub(super) async fn authorize_row_id_plan(
     table: &Table,
     plan: &Plan,
-) -> Result<(Table, Option<Snapshot>, Plan)> {
+) -> Result<(Option<Snapshot>, Plan)> {
     let required = table.schema().core_options().query_auth_enabled()
         || plan.splits().iter().any(DataSplit::query_auth_required);
     let grant = table.authorize_read(required, None).await?;
@@ -1326,8 +1332,7 @@ pub(super) async fn authorize_row_id_plan(
             }
         }
     }
-    let read_table = table.copy_with_pinned_snapshot(snapshot.as_ref());
-    Ok((read_table, snapshot, plan.clone().planned(grant)))
+    Ok((snapshot, plan.clone().planned(grant)))
 }
 
 /// Dedicated column files can cross normal-file boundaries. They provide

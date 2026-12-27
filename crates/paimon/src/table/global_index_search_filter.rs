@@ -18,13 +18,13 @@
 //! Exact row-ID filtering shared by global index searches.
 
 use crate::spec::{Predicate, ROW_ID_FIELD_NAME};
-use crate::table::{RowRange, Table};
+use crate::table::RowRange;
 use arrow_array::{Array, Int64Array};
 use futures::TryStreamExt;
 use roaring::RoaringTreemap;
 
 pub(super) async fn matching_row_ids_for_filter(
-    table: &Table,
+    table: &super::SnapshotRead,
     filter: &Predicate,
     ranges: Option<Vec<RowRange>>,
 ) -> crate::Result<RoaringTreemap> {

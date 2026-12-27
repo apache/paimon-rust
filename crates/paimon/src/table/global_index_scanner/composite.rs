@@ -199,6 +199,7 @@ impl GlobalIndexScanner {
                     // Search pre-filters exclude these definitions entirely.
                     fully_evaluated: false,
                     candidate_ranges: Vec::new(),
+                    string_candidates: Vec::new(),
                 },
             }));
         }

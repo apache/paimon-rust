@@ -189,14 +189,21 @@ impl FullTextScanPlan {
 /// Full-text planning follows Java FullTextScan: select one snapshot and prune
 /// index manifest entries by partition. Queries and limits belong to the reader.
 pub struct FullTextScan {
-    pub(in crate::table) table: Table,
+    pub(in crate::table) table: crate::table::SnapshotRead,
     context: PlanContext,
 }
 
 impl FullTextScan {
-    pub(super) fn new(table: &Table, config: &FullTextSearchConfig) -> crate::Result<Self> {
+    pub(super) fn new(
+        table: &Table,
+        config: &FullTextSearchConfig,
+        selection: Option<crate::table::ReadSnapshot>,
+    ) -> crate::Result<Self> {
         Ok(Self {
-            table: table.clone(),
+            table: crate::table::SnapshotRead {
+                table: std::sync::Arc::new(table.clone()),
+                selection,
+            },
             context: PlanContext::new(table, config)?,
         })
     }
@@ -221,11 +228,11 @@ impl FullTextScan {
                 .collect();
             return FullTextScanPlan::new(snapshot, splits);
         }
-        let Some(snapshot) = crate::table::time_travel::resolve_snapshot(&self.table).await? else {
+        let Some(snapshot) = self.table.resolve_read_snapshot().await? else {
             return FullTextScanPlan::new(None, vec![]);
         };
         // Pin only the data: a schema-only rename does not create a snapshot.
-        let table = self.table.copy_with_pinned_snapshot(Some(&snapshot));
+        let table = self.table.clone().with_snapshot(Some(&snapshot));
         let splits = {
             let mut entries = if let Some(name) = snapshot.index_manifest() {
                 let path = table.snapshot_manager().manifest_path(name);

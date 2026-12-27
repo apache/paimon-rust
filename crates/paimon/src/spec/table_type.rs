@@ -41,6 +41,16 @@ pub enum TableType {
 }
 
 impl TableType {
+    /// All declared table types, in the same order as Java's TableType.
+    pub const ALL: [Self; 6] = [
+        Self::Table,
+        Self::FormatTable,
+        Self::MaterializedTable,
+        Self::ObjectTable,
+        Self::LanceTable,
+        Self::IcebergTable,
+    ];
+
     /// The `type` option value of this table type.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -75,19 +85,12 @@ impl FromStr for TableType {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        [
-            TableType::Table,
-            TableType::FormatTable,
-            TableType::MaterializedTable,
-            TableType::ObjectTable,
-            TableType::LanceTable,
-            TableType::IcebergTable,
-        ]
-        .into_iter()
-        .find(|table_type| value.eq_ignore_ascii_case(table_type.as_str()))
-        .ok_or_else(|| Error::Unsupported {
-            message: format!("unknown table type: {value}"),
-        })
+        Self::ALL
+            .into_iter()
+            .find(|table_type| value.eq_ignore_ascii_case(table_type.as_str()))
+            .ok_or_else(|| Error::Unsupported {
+                message: format!("unknown table type: {value}"),
+            })
     }
 }
 
@@ -97,14 +100,7 @@ mod tests {
 
     #[test]
     fn parses_every_declared_value() {
-        for table_type in [
-            TableType::Table,
-            TableType::FormatTable,
-            TableType::MaterializedTable,
-            TableType::ObjectTable,
-            TableType::LanceTable,
-            TableType::IcebergTable,
-        ] {
+        for table_type in TableType::ALL {
             assert_eq!(
                 TableType::from_str(table_type.as_str()).unwrap(),
                 table_type

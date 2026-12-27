@@ -1782,7 +1782,16 @@ async fn retained_history_publishes_new_pk_index_and_deletion_vectors_together()
     .await;
     compact(&table).await;
     let original = indexes(&table).await[0].clone();
-    let historical = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+    let historical = table
+        .copy_with_time_travel_strict(
+            [(
+                "scan.snapshot-id".into(),
+                latest(&table).await.id().to_string(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
     write_batch(&table, &make_batch(vec![42], vec![42000])).await;
     compact(&table).await;
     let active = indexes(&table).await;
@@ -2380,7 +2389,16 @@ async fn indexes_preserve_nulls_tombstones_file_order_and_incremental_history() 
             write_batch(&table, &batch).await;
             let first = compact(&table).await;
             assert!(first[0].files().len() > 1);
-            let historical = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+            let historical = table
+                .copy_with_time_travel_strict(
+                    [(
+                        "scan.snapshot-id".into(),
+                        latest(&table).await.id().to_string(),
+                    )]
+                    .into(),
+                )
+                .await
+                .unwrap();
             let original = indexes(&table).await;
             let source = PrimaryKeyIndexSourceMeta::from_global_index_meta(
                 original[0].index_file.global_index_meta.as_ref().unwrap(),
@@ -2533,7 +2551,16 @@ async fn compaction_retires_old_indexes_and_preserves_hash_and_deletion_vectors(
             .find(|e| e.index_file.index_type == "bitmap")
             .unwrap()
             .clone();
-        let old_snapshot = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+        let old_snapshot = table
+            .copy_with_time_travel_strict(
+                [(
+                    "scan.snapshot-id".into(),
+                    latest(&table).await.id().to_string(),
+                )]
+                .into(),
+            )
+            .await
+            .unwrap();
         write_batch(&table, &make_batch(vec![1, 2], vec![11, 22])).await;
         compact(&table).await;
         let active = indexes(&table).await;

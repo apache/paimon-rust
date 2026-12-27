@@ -314,12 +314,7 @@ impl VindexIndexBuildBuilder<'_> {
             }
         };
         let split = data_split_for_shard_ranges(shard, vec![rows.clone()])?;
-        let read = self
-            .table
-            .new_read_builder()
-            .with_projection(&projection)?
-            .new_read()?;
-        let mut stream = read.to_arrow(&[split])?;
+        let mut stream = self.read.read(self.table, &projection, vec![split])?;
         let mut spill = ScalarSpill::new()?;
         let mut next = rows.from();
         while let Some(data) = stream.try_next().await? {

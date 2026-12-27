@@ -60,7 +60,7 @@ fn wrap_data_fields(fields: &mut [DataField]) -> Result<()> {
 
 impl SystemRead {
     pub(super) async fn read_log(&self, needed: Option<Vec<usize>>) -> Result<RecordBatch> {
-        let mut fields = AuditLogTable::new(self.table.clone()).fields()?;
+        let mut fields = AuditLogTable::new(self.table.table.as_ref().clone()).fields()?;
         // Read each projected or filtered column once. Restore duplicates and
         // caller order after the residual has consumed its extra columns.
         let projection = needed.map(|mut indices| {

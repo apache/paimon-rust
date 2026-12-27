@@ -54,6 +54,10 @@ def test_format_files_survive_worker_transfer(tmp_path):
         restored = pickle.loads(pickle.dumps(messages))
         assert type(restored[0]) is TwoPhaseCommitMessage
         assert restored[0].target_path() == message.target_path()
+        rows, size = message.file_stats()
+        assert rows == 1
+        assert size > 0
+        assert restored[0].file_stats() == (rows, size)
         return restored
 
     messages = prepare()
@@ -71,7 +75,7 @@ def test_format_files_survive_worker_transfer(tmp_path):
     with pytest.raises(ValueError, match="different table"):
         other.new_batch_write_builder().with_commit_user("writer").new_commit().abort(messages)
     builder.new_commit().commit(messages)
-    assert path.is_file()
+    assert path.stat().st_size == messages[0].file_stats()[1]
     another = prepare()
     builder.new_commit().abort(another)
     assert not Path(another[0].target_path()).exists()

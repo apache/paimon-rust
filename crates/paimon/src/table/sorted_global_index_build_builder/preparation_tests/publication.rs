@@ -69,6 +69,18 @@ async fn sparse_runs_cannot_hide_restored_rows() {
                     "false".into(),
                 )]));
                 assert_eq!(read_ids(&unmasked, b.clone()).await, vec![2]);
+                // An exact lookup cannot read uncovered rows to compensate for
+                // disabled deletion vectors.
+                assert!(table
+                    .new_read_builder()
+                    .new_indexed_lookup("name")
+                    .await
+                    .is_ok());
+                assert!(unmasked
+                    .new_read_builder()
+                    .new_indexed_lookup("name")
+                    .await
+                    .is_err());
                 commit.commit(drop_dv).await.unwrap();
             } else {
                 if timing == "before" {

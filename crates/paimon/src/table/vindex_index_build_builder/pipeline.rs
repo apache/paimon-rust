@@ -644,7 +644,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             Some(budget) => read.with_parquet_read_budget(Arc::clone(budget)),
             None => read,
         };
-        read.to_arrow(&[split])
+        self.read.to_arrow(read, vec![split])
     }
 
     pub(super) async fn plan_granules(

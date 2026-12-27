@@ -166,11 +166,8 @@ scan = read_builder.new_scan()
 plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
-# Core schedules a bounded set of split readers and owns their global limit.
-# Set ordered=True to retain the supplied split order. The default emits
-# whichever split group is ready first. Ordered parallel reads disable background
-# Parquet row-group prefetch; split workers still read concurrently.
-reader = read_builder.new_read().read_arrow(plan.splits(), parallelism=4, ordered=False)
+# Stream batches instead of collecting them all.
+reader = read_builder.new_read().read_arrow(plan.splits())
 try:
     for batch in reader:
         print(batch)
@@ -203,12 +200,40 @@ print(f"\nRead: {batches_tt[0].num_rows} rows")
 print(batches_tt[0])
 ```
 
-Parallel BLOB reads with known sizes share a `read.blob.output.max-buffered-bytes`
-budget (default 512 MiB per available core, capped at 4 GiB). Pure unknown-size
-groups retain split concurrency unless this option is explicitly set, which
-makes them run alone. Known-size BLOBs remain budgeted when grouped with
-unknown-size splits. Oversized groups also run alone. Decoder memory and
-caller-held batches are excluded; descriptor reads are unaffected.
+### Split parallelism
+
+By default, `read()` and `read_arrow()` use one worker except for eligible
+filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
+Set `parallelism` to override the worker count and `ordered=True` to preserve
+split order.
+
+Known-size BLOBs share `read.blob.output.max-buffered-bytes` (512 MiB per
+available core, up to 4 GiB). Oversized groups run alone. Setting the budget
+explicitly also isolates groups with only unknown sizes. The budget excludes
+descriptors, decoder memory and batches held by the caller.
+
+### Fetch BLOBs by descriptor
+
+Both methods accept an optional positive `parallelism` to limit concurrent
+storage requests independently of the byte budget.
+
+Pass non-null serialized descriptors. `read_blobs()` returns all payloads in input
+order. `stream_blobs()` returns a `BlobBatchReader` that yields batches as reads
+finish, with the original input indices.
+
+```python
+from contextlib import closing
+
+with closing(table.stream_blobs(descriptors)) as batches:
+    for indices, images in batches:
+        for i, image in zip(indices, images):
+            process(i, image)
+```
+
+`max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
+Oversized payloads run alone. Open-ended ranges share one size lookup per URI.
+After `fork()`, create a new reader in the child process.
 
 ### Scan statistics
 
@@ -574,19 +599,28 @@ the bucket count and last file creation time. A filesystem catalog returns one
 page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
 the catalog manages the table's partitions.
 
-A REST client that needs to inspect table type, path or audit fields can use a
-single metadata request before choosing its table implementation.
+A REST catalog returns a table from a single lookup by name or ID. The
+resolved schema includes the registration path, audit fields and any branch
+name. Use `table.uuid()` and `table.is_external()` for registration identity
+and storage ownership. Iceberg and Lance tables expose their metadata but
+require their own engine for reads and writes.
 
 ```python
-response = catalog.get_table_response(("db", "events"))
-table = catalog.table_from_rest_response(("db", "events"), response)
+import pickle
+
+table = catalog.get_table(("db", "events"))  # or catalog.get_table_by_id(table_id)
+payload = pickle.dumps(table.copy({"read.batch-size": "256"}))
+
+# On the worker
+restored = pickle.loads(payload)
 ```
 
-The returned table keeps the catalog's REST client, FileIO, tag cache and token
-refresh path. `initial_data_token=(properties, expires_at_millis)` lets a client
-reuse a valid data token. `rest_options()` returns the effective properties after
-server configuration. Use `config_required=False` with those merged properties
-when recreating a worker's catalog.
+Pickling a table captures its resolved schema, location, identity, branch and
+read options. Tables serialized together share their catalog in the worker.
+The worker opens new clients and FileIO without fetching the table or the
+catalog configuration again. A valid data token can be reused until refresh.
+Treat pickles as sensitive because they can contain credentials. Only load
+pickles from trusted sources.
 
 For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
 schema_json, branch=None)` restores the captured schema using that catalog's

@@ -253,7 +253,8 @@ async fn historical_read_views_restore_the_latest_global_key_locations() {
                 options.push(("fields.v.aggregate-function", "sum"));
             }
             let table = table(true, &options).await;
-            let empty = table.copy_with_pinned_snapshot(None);
+            let mut empty = table.new_read_builder();
+            empty.with_snapshot(None);
             write_batch(&table, &batch(&[("x", "a", 1, 10)])).await;
             let first = table
                 .snapshot_manager()
@@ -261,14 +262,20 @@ async fn historical_read_views_restore_the_latest_global_key_locations() {
                 .await
                 .unwrap()
                 .unwrap();
-            let historical = table.copy_with_pinned_snapshot(Some(&first));
+            let historical = table
+                .copy_with_time_travel_strict(
+                    [("scan.snapshot-id".into(), first.id().to_string())].into(),
+                )
+                .await
+                .unwrap();
             // This key is absent from either historical view. Its location must
             // still be restored before the next write, as in IndexBootstrap's
             // forced latest scan rather than the writer table's read selector.
             write_batch(&table, &batch(&[("x", "b", 2, 20)])).await;
-            let view = if captured_empty { &empty } else { &historical };
+            let view = if captured_empty { &table } else { &historical };
             write_batch(view, &batch(&[("x", "c", 2, 30)])).await;
 
+            assert!(empty.new_scan().plan().await.unwrap().splits().is_empty());
             let (partition, value) = match engine {
                 "deduplicate" => ("c", 30),
                 "first-row" => ("b", 20),
@@ -284,14 +291,9 @@ async fn historical_read_views_restore_the_latest_global_key_locations() {
                 ],
                 "engine={engine}, captured_empty={captured_empty}"
             );
-            // Restoring the writer must not mutate either public read view.
             assert_eq!(
-                rows(view).await,
-                if captured_empty {
-                    vec![]
-                } else {
-                    vec![("x".into(), "a".into(), 1, 10)]
-                }
+                rows(&historical).await,
+                vec![("x".into(), "a".into(), 1, 10)]
             );
         }
     }

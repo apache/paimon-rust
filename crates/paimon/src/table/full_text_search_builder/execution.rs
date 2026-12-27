@@ -100,7 +100,7 @@ fn decode_bitmap(bytes: Vec<u8>) -> crate::Result<RoaringTreemap> {
 }
 
 pub(super) async fn search_indexes(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     plans: Vec<FullTextIndexSearchPlan>,
     query: &str,
     executor: &dyn SearchTaskExecutor,
@@ -137,7 +137,7 @@ pub(super) async fn search_indexes(
 }
 
 pub(super) async fn search_raw_rows(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     search: &FullTextSearch,
     ranges: &[RowRange],
     options: &HashMap<String, String>,
@@ -173,7 +173,7 @@ pub(super) async fn search_raw_rows(
 
 #[cfg(any(feature = "internal-api", test))]
 pub(crate) async fn execute_search_task(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     kind: &str,
     payload: &Value,
 ) -> crate::Result<Value> {

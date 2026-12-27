@@ -54,6 +54,16 @@ impl PyFullTextSearchBuilder {
 
 #[pymethods]
 impl PyFullTextSearchBuilder {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        slf.inner.with_snapshot(snapshot);
+        slf
+    }
+
     fn with_query(
         mut slf: PyRefMut<'_, Self>,
         field_name: String,

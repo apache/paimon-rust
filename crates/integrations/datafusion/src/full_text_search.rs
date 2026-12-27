@@ -252,6 +252,9 @@ impl TableProvider for FullTextSearchTableProvider {
             DataFusionError::Internal("Full-text search result has no source table".into())
         })?;
         let mut read_builder = table.new_read_builder();
+        if let Some(head) = result.read_snapshot() {
+            read_builder.with_snapshot(head.clone()).with_full_scan();
+        }
         if let Some(limit) = limit {
             read_builder.with_limit(limit);
         }

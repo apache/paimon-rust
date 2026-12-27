@@ -713,6 +713,96 @@ async fn overlapping_bitmap_keeps_btree_hits_in_full_text_filters() {
 }
 
 #[tokio::test]
+async fn string_exactness_depends_on_shards_with_surviving_hits() {
+    let table = new_table(true);
+    append(&table, 0, 4).await;
+    append(&table, 4, 4).await;
+    index(&table, "full-text", "text").await;
+    index(&table, "bitmap", "id").await;
+    let pb = PredicateBuilder::new(table.schema().fields());
+    for (pt, kind) in [(0, "bitmap"), (1, "btree")] {
+        table
+            .new_global_index_build_builder()
+            .with_index_type(kind)
+            .with_index_column("label")
+            .with_partition_filter(pb.equal("pt", Datum::Int(pt)).unwrap())
+            .unwrap()
+            .execute()
+            .await
+            .unwrap();
+    }
+    let contains = pb.contains("label", Datum::String("eep".into())).unwrap();
+    let by_id = |id| {
+        Predicate::and(vec![
+            contains.clone(),
+            pb.equal("id", Datum::Int(id)).unwrap(),
+        ])
+    };
+    let no_refine = table.copy_with_options(HashMap::from([(
+        "global-index.filter.refine-from-data".into(),
+        "false".into(),
+    )]));
+    for (filter, expected) in [
+        (by_id(1), vec![1]),
+        (by_id(5), vec![]),
+        (contains.clone(), vec![]),
+        // Both arms contribute. Java checks the active string predicate
+        // against all surviving rows, including the BTree shard at id 5.
+        (
+            Predicate::or(vec![by_id(1), pb.equal("id", Datum::Int(5)).unwrap()]),
+            vec![],
+        ),
+        (
+            Predicate::or(vec![by_id(99), pb.equal("id", Datum::Int(1)).unwrap()]),
+            vec![1],
+        ),
+    ] {
+        assert_eq!(
+            ids(query(&no_refine)
+                .with_filter(filter)
+                .execute()
+                .await
+                .unwrap()),
+            expected
+        );
+    }
+    assert_eq!(
+        ids(query(&table)
+            .with_filter(contains.clone())
+            .execute()
+            .await
+            .unwrap()),
+        [1, 5, 7]
+    );
+
+    // The BTree shard still overlaps live rows, but its only candidate
+    // surviving the id filter has been deleted.
+    let table = no_refine.copy_with_options(HashMap::from([(
+        "deletion-vectors.enabled".into(),
+        "true".into(),
+    )]));
+    let mut delete = table.new_write_builder().new_delete().unwrap();
+    delete.add_row_ids([5]).unwrap();
+    TableCommit::new(table.clone(), "delete".into())
+        .commit(delete.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    let other = Predicate::or(vec![by_id(5), pb.equal("id", Datum::Int(7)).unwrap()]);
+    assert_eq!(
+        ids(query(&table).with_filter(other).execute().await.unwrap()),
+        [7]
+    );
+    let filter = Predicate::and(vec![
+        contains,
+        pb.is_in("id", vec![Datum::Int(1), Datum::Int(5)]).unwrap(),
+    ]);
+    assert_eq!(
+        ids(query(&table).with_filter(filter).execute().await.unwrap()),
+        [1]
+    );
+}
+
+#[tokio::test]
 async fn empty_string_filters_preserve_java_search_refinement() {
     for kind in ["btree", "bitmap"] {
         let table = new_table(false);
@@ -770,7 +860,7 @@ async fn empty_string_filters_preserve_java_search_refinement() {
                     refine.to_string(),
                 )]));
                 for (name, filter) in &filters {
-                    let mut expected = if refine || *name == "starts-with" {
+                    let mut expected = if refine || kind == "bitmap" || *name == "starts-with" {
                         if *name == "like-empty" {
                             vec![0, 4]
                         } else {

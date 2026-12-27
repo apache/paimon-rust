@@ -922,7 +922,7 @@ async fn raw_search_rejects_mismatched_expected_metric() {
         .unwrap()
         .with_expected_distance_metric("cosine".into());
     let result = read_raw_batch_vector_search_with_executor(
-        &table,
+        &crate::table::SnapshotRead::new(table.clone()),
         &[search],
         &[RowRange::new(0, 3)],
         RawVectorMetric::L2,
@@ -2131,7 +2131,7 @@ async fn filtered_rerank_rejects_metric_from_a_skipped_shard() {
         )]))
         .with_include_row_ids((3..6).collect());
     let evaluation = VectorSearchEvaluation {
-        table: Some(&table),
+        table: Some(&crate::table::SnapshotRead::new(table.clone())),
         file_io: table.file_io(),
         table_path: table.location(),
         table_options: table.schema().options(),
@@ -2869,7 +2869,7 @@ async fn scheduled_raw_vector_merges_bounded_windows_without_losing_late_winners
         ordinal: std::sync::atomic::AtomicUsize::new(0),
     };
     let results = execute_raw_vector_tasks(
-        &table,
+        &crate::table::SnapshotRead::new(table.clone()),
         &splits,
         &queries,
         RawVectorMetric::L2,
@@ -2902,7 +2902,7 @@ async fn scheduled_raw_vector_matches_filtered_pinned_stream() {
         .await
         .unwrap()
         .unwrap();
-    let pinned = table.copy_with_pinned_snapshot(Some(&snapshot));
+    let pinned = crate::table::SnapshotRead::new(table.clone()).with_snapshot(Some(&snapshot));
     let filter = id_gt_filter(&pinned, 1);
     let queries = vec![
         VectorSearch::new(vec![1.0, 0.0], 2, "embedding".into()).unwrap(),

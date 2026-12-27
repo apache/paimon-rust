@@ -29,6 +29,7 @@
 mod audit_read;
 mod commit_messages;
 mod full_text_search;
+mod memory_pool;
 mod read_type;
 mod routing;
 mod table_arrow_schema;

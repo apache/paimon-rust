@@ -46,7 +46,13 @@ pub(crate) struct IndexManifestEntryCandidate<'a> {
     pub partition: &'a [u8],
     pub bucket: i32,
     pub index_type: &'a str,
+    pub file_name: &'a str,
+    pub file_size: i64,
+    pub row_count: i64,
+    pub row_range_start: Option<i64>,
+    pub row_range_end: Option<i64>,
     pub index_field_id: Option<i32>,
+    pub extra_field_ids: Option<&'a [i32]>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +175,13 @@ where
                             partition,
                             bucket,
                             index_type,
+                            file_name,
+                            file_size,
+                            row_count,
+                            row_range_start: None,
+                            row_range_end: None,
                             index_field_id: None,
+                            extra_field_ids: None,
                         })?;
                     }
                 }
@@ -206,7 +218,15 @@ where
             partition,
             bucket,
             index_type,
+            file_name,
+            file_size,
+            row_count,
+            row_range_start: global_index_meta.as_ref().map(|m| m.row_range_start),
+            row_range_end: global_index_meta.as_ref().map(|m| m.row_range_end),
             index_field_id: global_index_meta.as_ref().map(|m| m.index_field_id),
+            extra_field_ids: global_index_meta
+                .as_ref()
+                .and_then(|m| m.extra_field_ids.as_deref()),
         };
         if !keep(&candidate)? {
             return Ok(None);

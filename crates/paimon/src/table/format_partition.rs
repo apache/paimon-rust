@@ -303,7 +303,9 @@ pub fn parse_format_partition_value(value: &str, data_type: &DataType) -> Option
         DataType::Double(_) => parse_java_float(value, false).ok().map(Datum::Double),
         DataType::Char(_) | DataType::VarChar(_) => Some(Datum::String(value.to_string())),
         DataType::Date(_) => parse_partition_date(value).map(Datum::Date),
-        DataType::Decimal(_)
+        DataType::Binary(_)
+        | DataType::VarBinary(_)
+        | DataType::Decimal(_)
         | DataType::Time(_)
         | DataType::Timestamp(_)
         | DataType::LocalZonedTimestamp(_) => {
@@ -453,6 +455,11 @@ mod tests {
 
     #[test]
     fn test_parse_format_partition_value() {
+        let bytes = DataType::VarBinary(crate::spec::VarBinaryType::new(32).unwrap());
+        assert_eq!(
+            parse_format_partition_value("abc", &bytes),
+            Some(Datum::Bytes(b"abc".to_vec()))
+        );
         assert_eq!(
             parse_format_partition_value("true", &DataType::Boolean(BooleanType::new())),
             Some(Datum::Bool(true))

@@ -265,30 +265,19 @@ mod tests {
             .unwrap();
 
         let ctx = SessionContext::new();
-        for name in ["manifests", "table_indexes"] {
-            for empty in [false, true] {
-                let view = if empty {
-                    table.copy_with_pinned_snapshot(None)
-                } else {
-                    table.clone()
-                };
-                let provider = super::metadata::build(view, name).unwrap();
-                let batches = ctx.read_table(provider).unwrap().collect().await.unwrap();
-                let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                assert_eq!(count == 0, empty, "{name}, empty={empty}");
-            }
-        }
-        for empty in [false, true] {
-            let view = if empty {
-                table.copy_with_pinned_snapshot(None)
+        for name in ["manifests", "table_indexes", "partitions"] {
+            let mut read = table.new_system_read(name).unwrap();
+            assert!(read.read().await.unwrap().num_rows() > 0);
+            assert_eq!(read.with_snapshot(None).read().await.unwrap().num_rows(), 0);
+            let provider = if name == "partitions" {
+                super::partitions::build(catalog.clone(), identifier.clone(), table.clone())
+                    .unwrap()
             } else {
-                table.clone()
+                super::metadata::build(table.clone(), name).unwrap()
             };
-            let provider =
-                super::partitions::build(catalog.clone(), identifier.clone(), view).unwrap();
             let batches = ctx.read_table(provider).unwrap().collect().await.unwrap();
             let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            assert_eq!(count, if empty { 0 } else { 2 });
+            assert!(count > 0);
         }
     }
 

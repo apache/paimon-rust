@@ -351,10 +351,7 @@ def test_distributed_centroid_build_replaces_range_indexes(table):
     assert sorted(_single(table).execute().row_ids().values()) == pytest.approx([0, 1, 1])
 
 
-@pytest.mark.parametrize('shared_json', [False, True, 'aliases'])
-@pytest.mark.parametrize('declared', [False, True])
-def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, shared_json, declared):
-    import json
+def _create_text_table(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
     ctx.sql('CREATE SCHEMA paimon.db')
@@ -371,6 +368,35 @@ def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, s
     finally:
         writer.close()
         commit.close()
+    return table
+
+
+def test_distributed_full_text_build(tmp_path):
+    import pickle
+    table = _create_text_table(tmp_path).copy({'full-text-index.search-mode': 'fast'})
+    builder = (table.new_global_index_build_builder().with_index_column('body')
+               .with_index_type('full-text').with_options({'global-index.row-count-per-shard': '1'}))
+    plan = pickle.loads(pickle.dumps(builder.plan()))
+    assert [shard.row_range() for shard in plan.shards()] == [(0, 0), (1, 1)]
+    worker = table.new_global_index_build_builder()
+    messages = []
+    for shard in plan.shards():
+        messages.extend(worker.build_shard(pickle.loads(pickle.dumps(shard))))
+    commit = table.new_batch_write_builder().new_commit()
+    try:
+        commit.commit(messages)
+    finally:
+        commit.close()
+    result = (table.new_full_text_search_builder().with_query('body', '{"match":{"query":"needle"}}')
+              .with_limit(3).execute())
+    assert list(result.row_ids()) == [1]
+
+
+@pytest.mark.parametrize('shared_json', [False, True, 'aliases'])
+@pytest.mark.parametrize('declared', [False, True])
+def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, shared_json, declared):
+    import json
+    table = _create_text_table(tmp_path)
     options = {'global-index.full-text.index-columns': 'body'} if declared else {}
     if shared_json == 'aliases':
         options.update({'full-text.stop-words': json.dumps(['paimon']), 'full-text.columns': json.dumps(['body'])})
@@ -1072,3 +1098,21 @@ def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
     assert sorted(result.row_ids()) == [0, 2]
     rows = pa.Table.from_batches(result.new_read_builder().with_projection(['id']).read())
     assert rows.column('id').to_pylist() == [10, 30]
+
+
+def test_shared_result_selection_and_explicit_prefilter_ranges():
+    hits = [GlobalIndexResult.from_scored_row_ids({7: 0.5, 1: 0.75, 4: 1.0}),
+            GlobalIndexResult.from_scored_row_ids({1: 0.5, 4: 1.0})]
+    assert len(GlobalIndexResult.union_row_ids(hits)) == 3
+    assert hits[0].scored_rows()[0].to_pylist() == [1, 4, 7]
+    ids, scores = hits[0].scored_rows(sort_by_score=True)
+    assert ids.to_pylist() == [4, 1, 7] and scores.to_pylist() == [1, 0.75, 0.5]
+    assert GlobalIndexResult.from_splits(3, []).data_splits() == []
+    rows = pa.array([7, 1, 3, 4])
+    selections = GlobalIndexResult.select_rows(hits, rows, limit=2, sort_by_score=True)
+    assert [(pos.to_pylist(), scores.to_pylist()) for pos, scores in selections] == [
+        ([1, 0], [0.75, 0.5]), ([3, 1], [1.0, 0.5])]
+    plan = VectorScanPlan([], scalar_prefilter_ranges=[(1, 3), (4, 5)])
+    assert plan.scalar_prefilter_ranges() == [(1, 5)]
+    with pytest.raises(ValueError, match="ordered"):
+        VectorScanPlan([], scalar_prefilter_ranges=[(2, 1)])

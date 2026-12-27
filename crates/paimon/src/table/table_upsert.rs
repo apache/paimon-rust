@@ -40,7 +40,7 @@ use crate::spec::{
     batch_to_serialized_bytes, extract_datum_from_arrow, CoreOptions, Predicate, PredicateBuilder,
 };
 use crate::table::source::{DataSplit, Plan};
-use crate::table::{CommitMessage, Table};
+use crate::table::{CommitMessage, SnapshotRead};
 
 const ROW_ID: &str = "_ROW_ID";
 
@@ -104,7 +104,7 @@ fn selected_rows(batch: &RecordBatch, rows: &[usize]) -> crate::Result<RecordBat
 /// keys are updated by row ID; new keys are appended.
 #[must_use = "upsert must be used to call prepare_commit()"]
 pub(super) struct TableUpsert {
-    table: Table,
+    table: SnapshotRead,
     commit_user: String,
     keys: Vec<String>,
     update_columns: Vec<String>,
@@ -114,7 +114,7 @@ pub(super) struct TableUpsert {
 
 impl TableUpsert {
     pub(super) fn new(
-        table: &Table,
+        table: &SnapshotRead,
         commit_user: String,
         mut keys: Vec<String>,
         update_columns: Vec<String>,
@@ -487,17 +487,16 @@ impl TableUpsert {
             ("scalar-index.search-mode".into(), "full".into()),
             ("blob-view.resolve.enabled".into(), "false".into()),
         ]);
-        let mut lookup_table = self.table.copy_with_options(lookup_options);
+        let mut lookup_table = self.table.with_options(lookup_options);
+        lookup_table.capture().await?;
         if lookup_table.schema().core_options().global_index_enabled() {
-            let snapshot = super::time_travel::resolve_snapshot(&lookup_table).await?;
-            lookup_table = lookup_table.copy_with_pinned_snapshot(snapshot.as_ref());
-            if let Some(snapshot) = snapshot {
+            if let Some(snapshot) = lookup_table.snapshot() {
                 let partitions = self.serialized_partitions(source)?.into_iter().collect();
-                if !indexed_columns_unchanged(&lookup_table, &snapshot, &self.keys, &partitions)
+                if !indexed_columns_unchanged(&lookup_table, snapshot, &self.keys, &partitions)
                     .await
                     .unwrap_or(false)
                 {
-                    lookup_table = lookup_table.copy_with_options(HashMap::from([(
+                    lookup_table = lookup_table.with_options(HashMap::from([(
                         "global-index.enabled".into(),
                         "false".into(),
                     )]));
@@ -604,7 +603,7 @@ mod tests {
         TimestampType, VarCharType,
     };
     use crate::spec::{DataField, IntType, Schema as PaimonSchema, TableSchema};
-    use crate::table::TableCommit;
+    use crate::table::{Table, TableCommit};
     use arrow_array::{Array, Int32Array, StringArray};
 
     #[test]
@@ -775,7 +774,7 @@ mod tests {
             .await
             .unwrap();
         let mut upsert = TableUpsert::new(
-            &table,
+            &SnapshotRead::new(table.clone()),
             "upsert".into(),
             vec!["key".into()],
             vec!["value".into()],
@@ -970,7 +969,7 @@ mod tests {
 
     async fn numeric_lookup(table: &Table, key: i32) -> (Plan, Vec<i64>, Vec<usize>) {
         let mut upsert = TableUpsert::new(
-            table,
+            &SnapshotRead::new(table.clone()),
             "upsert".into(),
             vec!["key".into()],
             vec!["value".into()],
@@ -1367,7 +1366,7 @@ mod tests {
                 .unwrap();
 
             let mut upsert = TableUpsert::new(
-                &table,
+                &SnapshotRead::new(table.clone()),
                 "upsert".into(),
                 vec!["key".into(), "tag".into()],
                 vec!["value".into()],
@@ -1760,7 +1759,7 @@ mod tests {
         use crate::catalog::Identifier;
         use crate::io::FileIOBuilder;
         use crate::spec::{IntType, Schema, TableSchema};
-        use crate::table::TableCommit;
+        use crate::table::{Table, TableCommit};
         use arrow_array::{Array, Int32Array, LargeStringArray, StringArray};
 
         let schema = Schema::builder()

@@ -805,6 +805,23 @@ async fn proc_reset_consumer(
     ok_result(ctx)
 }
 
+fn is_java_blank(value: &str) -> bool {
+    // Character.isWhitespace excludes nonbreaking spaces, unlike Rust's trim().
+    value.chars().all(|c| {
+        matches!(
+            c,
+            '\u{0009}'..='\u{000d}'
+                | '\u{001c}'..='\u{0020}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{2006}'
+                | '\u{2008}'..='\u{200a}'
+                | '\u{2028}'..='\u{2029}'
+                | '\u{205f}'
+                | '\u{3000}'
+        )
+    })
+}
+
 async fn proc_clear_consumers(
     ctx: &SessionContext,
     catalog: &Arc<dyn Catalog>,
@@ -822,11 +839,17 @@ async fn proc_clear_consumers(
             "clear_consumers requires a FileStoreTable; format-table is not supported".to_string(),
         ));
     }
+    // ClearConsumersProcedure supplies defaults for blank SQL arguments.
+    let pattern = |key| {
+        args.get(key)
+            .map(String::as_str)
+            .filter(|s| !is_java_blank(s))
+    };
     table
         .consumer_manager()
         .clear(
-            args.get("including_consumers").map(String::as_str),
-            args.get("excluding_consumers").map(String::as_str),
+            pattern("including_consumers"),
+            pattern("excluding_consumers"),
         )
         .await
         .map_err(to_datafusion_error)?;

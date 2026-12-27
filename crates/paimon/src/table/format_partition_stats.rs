@@ -91,7 +91,7 @@ impl<'a> FormatTablePartitionStatsCollector<'a> {
         let listings: Vec<Vec<FileStatus>> = futures::stream::iter(directories)
             .map(|directory| async move {
                 // Each directory is a complete partition, so no partition level lies below it.
-                list_format_table_data_files(file_io, &directory, 0, format_extension).await
+                list_format_table_data_files(file_io, &directory, None, format_extension).await
             })
             .buffered(self.parallelism)
             .try_collect()

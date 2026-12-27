@@ -371,7 +371,7 @@ pub(crate) struct PkVectorScanPlan {
 }
 
 pub(crate) struct PkVectorScan {
-    table: Table,
+    pub(super) table: super::SnapshotRead,
     vector_field_id: i32,
     filter: Option<Predicate>,
 }
@@ -379,7 +379,7 @@ pub(crate) struct PkVectorScan {
 impl PkVectorScan {
     pub(crate) fn new(table: &Table, vector_field_id: i32, filter: Option<Predicate>) -> Self {
         Self {
-            table: table.clone(),
+            table: super::SnapshotRead::new(table.clone()),
             vector_field_id,
             filter,
         }
@@ -1643,7 +1643,8 @@ mod tests {
             let (_tmp, table) = build_pruning_test_table(false).await;
             let snapshot = table.resolve_read_snapshot().await.unwrap().unwrap();
             table.tag_manager().create("kept", &snapshot).await.unwrap();
-            let pinned = table.copy_with_pinned_snapshot(Some(&snapshot));
+            let mut pinned = PkVectorScan::new(&table, prune_vector_field_id(&table), None);
+            pinned.table.selection = Some(crate::table::ReadSnapshot::new(Some(&snapshot)));
             let tagged = table.copy_with_options(HashMap::from([(
                 "scan.tag-name".to_string(),
                 "kept".to_string(),
@@ -1653,19 +1654,17 @@ mod tests {
                 .delete_file(&table.snapshot_manager().snapshot_path(snapshot.id()))
                 .await
                 .unwrap();
-            for view in [pinned, tagged] {
-                let plan = PkVectorScan::new(&view, prune_vector_field_id(&view), None)
-                    .plan()
-                    .await
-                    .unwrap();
+            for scan in [
+                pinned,
+                PkVectorScan::new(&tagged, prune_vector_field_id(&tagged), None),
+            ] {
+                let plan = scan.plan().await.unwrap();
                 assert_eq!(plan.snapshot_id, snapshot.id());
                 assert_eq!(plan.splits.len(), 1);
             }
-            let empty = table.copy_with_pinned_snapshot(None);
-            let plan = PkVectorScan::new(&empty, prune_vector_field_id(&empty), None)
-                .plan()
-                .await
-                .unwrap();
+            let mut empty = PkVectorScan::new(&table, prune_vector_field_id(&table), None);
+            empty.table.selection = Some(crate::table::ReadSnapshot::new(None));
+            let plan = empty.plan().await.unwrap();
             assert_eq!(plan.snapshot_id, 0);
             assert!(plan.splits.is_empty());
         }

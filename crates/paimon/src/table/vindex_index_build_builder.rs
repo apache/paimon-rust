@@ -29,6 +29,7 @@ mod writer;
 use planning::plan_vindex_shards;
 use validation::{checked_i32, find_index_field, validate_vector_field};
 
+use super::global_index_build_common::IndexBuildRead;
 use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
 use crate::table::global_index_build_common::vector::VectorIndexShard;
 use crate::table::global_index_build_plan::GlobalIndexBuildPlan;
@@ -42,6 +43,7 @@ pub(super) struct VindexIndexBuildBuilder<'a> {
     index_column: Option<String>,
     index_type: String,
     options: HashMap<String, String>,
+    pub(super) read: IndexBuildRead,
     pub(super) partition_filter: Option<Predicate>,
     pub(super) view: Option<super::global_index_build_common::GlobalIndexBuildView>,
 }
@@ -53,6 +55,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             index_column: None,
             index_type: index_type.to_string(),
             options: HashMap::new(),
+            read: IndexBuildRead::default(),
             partition_filter: None,
             view: None,
         }
@@ -170,9 +173,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
     }
 
     pub(super) async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
-        // Building the index scans the table's rows.
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
-
         self.table.ensure_not_branch_reference_for_write()?;
 
         if !is_vindex_index_type(&self.index_type) {
@@ -371,7 +371,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             plan.shards(),
             parallelism,
             // Keep the native index build future off the SQL caller's stack.
-            |shard| Box::pin(async move { shard.build(self.table).await }),
+            |shard| Box::pin(async move { shard.build(self.table, Some(&self.read)).await }),
         )
         .await?;
         let mut messages = Vec::with_capacity(prepared.len());

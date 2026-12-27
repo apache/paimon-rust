@@ -25,7 +25,11 @@ async fn raw_table() -> Table {
     let table = de_vector_table().await;
     let snapshot = table.snapshot_manager().get_snapshot(1).await.unwrap();
     table
-        .copy_with_pinned_snapshot(Some(&snapshot))
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+        )
+        .await
+        .unwrap()
         .copy_with_options(HashMap::from([(
             "vector-index.search-mode".into(),
             "full".into(),
@@ -693,7 +697,21 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
         .unwrap_err()
         .to_string()
         .contains("dimension"));
-    let empty = table.copy_with_pinned_snapshot(None);
+    let empty = Table::new(
+        table.file_io().clone(),
+        table.identifier().clone(),
+        format!("{}-empty", table.location()),
+        table.schema().copy_with_replaced_options(
+            table
+                .schema()
+                .options()
+                .iter()
+                .filter(|(k, _)| k.as_str() != "scan.snapshot-id")
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+        None,
+    );
     let plan = empty
         .new_global_index_build_builder()
         .with_index_column("embedding")

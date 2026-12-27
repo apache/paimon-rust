@@ -113,6 +113,18 @@ impl Identifier {
         }
     }
 
+    /// Infer a physical table name as in Java SchemaManager.identifierFromPath.
+    /// Directory names are literal, including any branch or system-table suffix.
+    pub fn from_path(location: &str) -> Self {
+        let mut parts = location.trim_end_matches('/').rsplit('/');
+        let name = parts.next().unwrap_or_default();
+        let database = parts
+            .next()
+            .and_then(|parent| parent.rsplit_once(DB_SUFFIX))
+            .map_or(UNKNOWN_DATABASE, |(database, _)| database);
+        Self::new(database, name)
+    }
+
     /// Validate this identifier's database and object names.
     pub(crate) fn validate(&self) -> Result<()> {
         Self::validate_database_name(&self.database)?;
@@ -328,6 +340,33 @@ impl ExternalTableMetadata {
 }
 
 impl LoadedTable {
+    /// Collect partition fields directly in schema order for clients that
+    /// expose ordered maps, without opening the table a second time.
+    #[cfg(feature = "internal-api")]
+    pub async fn ordered_file_system_partitions(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<Vec<Partition<indexmap::IndexMap<String, String>>>> {
+        self.file_system_partitions(identifier).await
+    }
+
+    async fn file_system_partitions<S: FromIterator<(String, String)>>(
+        &self,
+        identifier: &Identifier,
+    ) -> Result<Vec<Partition<S>>> {
+        match self {
+            LoadedTable::Paimon(table) => partition_listing::list_with_spec(table).await,
+            LoadedTable::Object(_) => Ok(Vec::new()),
+            LoadedTable::External(external) => Err(Error::Unsupported {
+                message: format!(
+                    "table '{}' is declared '{}', so it has no Paimon partitions to list",
+                    identifier.full_name(),
+                    external.declared()
+                ),
+            }),
+        }
+    }
+
     /// Classify `full_name` as external, refusing options no engine can honor
     /// and reads this client cannot authorize.
     ///
@@ -442,10 +481,9 @@ pub trait Catalog: Send + Sync {
     /// Reuse metadata already resolved by a language binding, including the
     /// catalog's client, token refresh, FileIO budgets and tag cache.
     #[cfg(feature = "internal-api")]
-    async fn table_from_rest_response(
+    async fn table_from_rest_metadata(
         &self,
-        _identifier: &Identifier,
-        _response: crate::api::GetTableResponse,
+        _metadata: crate::table::RestTableMetadata,
         _token: Option<RESTToken>,
     ) -> Result<Table> {
         Err(Error::Unsupported {
@@ -809,16 +847,17 @@ pub trait Catalog: Send + Sync {
         })
     }
 
-    /// Unregister table partition metadata from the catalog, keeping directories and data files.
-    /// Missing specs are ignored so callers can safely retry the request.
+    /// Drop matching partitions through a batch commit. Catalog-managed Format Table
+    /// partitions are unregistered by their catalog instead.
     async fn drop_partitions(
         &self,
-        _identifier: &Identifier,
-        _partition_specs: Vec<HashMap<String, String>>,
+        identifier: &Identifier,
+        partition_specs: Vec<HashMap<String, String>>,
     ) -> Result<()> {
-        Err(Error::Unsupported {
-            message: "Catalog does not support dropping partitions".to_string(),
-        })
+        if partition_specs.is_empty() {
+            return Ok(());
+        }
+        truncate_partitions(self.load_table(identifier).await?, partition_specs).await
     }
 
     /// Return those of the given complete partition specs that are registered.
@@ -849,17 +888,10 @@ pub trait Catalog: Send + Sync {
     /// `AbstractCatalog.listPartitions`. Catalogs with metastore-tracked
     /// partitions (e.g. `RESTCatalog`) override to return audit fields too.
     async fn list_partitions(&self, identifier: &Identifier) -> Result<Vec<Partition>> {
-        match self.load_table(identifier).await? {
-            LoadedTable::Paimon(table) => list_partitions_from_file_system(&table).await,
-            LoadedTable::Object(_) => Ok(Vec::new()),
-            LoadedTable::External(external) => Err(Error::Unsupported {
-                message: format!(
-                    "table '{}' is declared '{}', so it has no Paimon partitions to list",
-                    identifier.full_name(),
-                    external.declared()
-                ),
-            }),
-        }
+        self.load_table(identifier)
+            .await?
+            .file_system_partitions(identifier)
+            .await
     }
 
     /// Like [`Self::list_partitions`] but paged. Default impl ignores
@@ -876,6 +908,52 @@ pub trait Catalog: Send + Sync {
             None,
         ))
     }
+}
+
+/// Resolve the Java string specs against the same schema used for the commit.
+async fn truncate_partitions(
+    loaded: LoadedTable,
+    specs: Vec<HashMap<String, String>>,
+) -> Result<()> {
+    let unsupported = |kind: TableType| Error::Unsupported {
+        message: format!("drop_partitions is not supported for table type '{kind:?}'"),
+    };
+    let table = match loaded {
+        LoadedTable::Paimon(table) => table,
+        LoadedTable::Object(_) => return Err(unsupported(TableType::ObjectTable)),
+        LoadedTable::External(external) => return Err(unsupported(external.declared())),
+    };
+    let options = crate::spec::CoreOptions::new(table.schema().options());
+    let kind = options.table_type()?;
+    if !matches!(kind, TableType::Table | TableType::MaterializedTable) {
+        return Err(unsupported(kind));
+    }
+    let fields = table.schema().partition_fields();
+    let mut partitions = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let mut partition = HashMap::with_capacity(spec.len());
+        for (key, value) in spec {
+            let field = fields
+                .iter()
+                .find(|field| field.name() == key)
+                .ok_or_else(|| Error::DataInvalid {
+                    message: format!("Partition spec key '{key}' is not a partition column"),
+                    source: None,
+                })?;
+            let datum = if value == options.partition_default_name() {
+                None
+            } else {
+                crate::table::parse_partition_spec_value(&value, field.data_type())?
+            };
+            partition.insert(key, datum);
+        }
+        partitions.push(partition);
+    }
+    table
+        .new_write_builder()
+        .new_commit()
+        .truncate_partitions(partitions)
+        .await
 }
 
 #[cfg(test)]

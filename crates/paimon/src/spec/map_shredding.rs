@@ -165,7 +165,7 @@ fn validate_with_format(
     validate_file_options(options, "file.compression", validate_compression)
 }
 
-fn validate_file_options(
+pub(super) fn validate_file_options(
     options: &HashMap<String, String>,
     key: &str,
     validate: fn(&str, &str) -> Result<()>,
@@ -292,7 +292,7 @@ fn is_multiset(t: &DataType) -> bool {
     matches!(t, DataType::Multiset(_))
 }
 
-fn contains(t: &DataType, predicate: fn(&DataType) -> bool) -> bool {
+pub(super) fn contains(t: &DataType, predicate: fn(&DataType) -> bool) -> bool {
     if predicate(t) {
         return true;
     }

@@ -710,8 +710,8 @@ def test_prepared_merge_conditions_chunks_and_lazy_literals(tmp_path, stream):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('historical', [False, True])
-def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historical):
+@pytest.mark.parametrize('mode', ['latest', 'historical', 'full'])
+def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, mode):
     import json
     from pathlib import Path
 
@@ -727,7 +727,7 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
         context.sql('INSERT INTO paimon.table_merge.source (source_id, amount, flag) VALUES ' + values)
     catalog = PaimonCatalog({'warehouse': str(tmp_path)})
     target, source = catalog.get_table('table_merge.target'), catalog.get_table('table_merge.source')
-    if historical:
+    if mode == 'historical':
         schema = json.loads((Path(source.location()) / 'schema' / 'schema-0').read_text())
         schema['options']['scan.snapshot-id'] = '2'
         source = source.copy_with_resolved_schema(json.dumps(schema))
@@ -737,8 +737,12 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
                if stream else target.new_batch_write_builder())
     kwargs = dict(commit_identifier=42) if stream else {}
     condition = '"s.flag" = 1'
+    source_read = source
+    if mode == 'full':
+        window = source.copy({'incremental-between': '2,3'})
+        source_read = window.new_read_builder().with_snapshot(source.latest_snapshot()).with_full_scan()
     messages = builder.new_update().merge_into(
-        source, on=[('id', 'source_id')], when_matched=[
+        source_read, on=[('id', 'source_id')], when_matched=[
             WhenMatched.update({'value': MergeAssignment.source_column('amount')}, condition)],
         when_not_matched=[WhenNotMatched({
             'id': MergeAssignment.source_column('source_id'),
@@ -750,7 +754,8 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
     commit.commit(42, messages) if stream else commit.commit(messages)
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, value FROM paimon.table_merge.target ORDER BY id')).to_pylist()
-    assert actual == [dict(id=1, value=11), dict(id=2, value=20 if historical else 22), dict(id=3, value=33)]
+    expected = 20 if mode == 'historical' else 22
+    assert actual == [dict(id=1, value=11), dict(id=2, value=expected), dict(id=3, value=33)]
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -799,3 +804,24 @@ def test_prepared_merge_callable_uses_complete_clause_and_preserves_exception(tm
         update.merge_into(source, on=[('id', 'id')], when_matched=clause,
                           when_not_matched=[], **kwargs)
     assert caught.value is error
+
+
+def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_path):
+    import pickle
+
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.merge_inputs')
+    context.sql("""CREATE TABLE paimon.merge_inputs.t (id INT, value INT) WITH (
+        'bucket' = '-1', 'row-tracking.enabled' = 'true',
+        'data-evolution.enabled' = 'true')""")
+    context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (1, 10), (2, 20)')
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('merge_inputs.t')
+    table._authorize_update()
+    builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
+    plan = builder.new_scan()._plan_for_merge()
+    splits = pickle.loads(pickle.dumps(plan.splits()))
+    context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (3, 30)')
+    reader = builder._new_merge_read()
+    assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
+        '_ROW_ID': [0, 1], 'id': [1, 2]}

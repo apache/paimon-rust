@@ -722,7 +722,7 @@ mod review_java_parity {
         let update = wb.new_update().unwrap();
         let messages = update
             .merge_into(
-                MergeSource::Table(Arc::new(source)),
+                MergeSource::table(Arc::new(source)),
                 vec![("picture".into(), "picture".into())],
                 vec![WhenMatched {
                     condition: None,

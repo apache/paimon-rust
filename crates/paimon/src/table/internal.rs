@@ -22,14 +22,193 @@
 //! global result coordination. Writer adapters forward their existing commit
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
+mod manifest;
+pub use manifest::{read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries};
+
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
+pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
+pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
     TableWrite, VectorRead, VectorScanPlan,
 };
+
+/// The resolved view travels with a table, while authorization and snapshot verification
+/// always belong to the receiving process.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct TableView {
+    branch_reference: bool,
+    time_traveled: bool,
+    snapshot: Option<crate::spec::Snapshot>,
+    dynamic_keys: std::collections::HashSet<String>,
+    has_session: bool,
+}
+
+impl TableView {
+    pub fn capture(table: &Table) -> Self {
+        Self {
+            branch_reference: table.branch_reference,
+            time_traveled: table.time_traveled,
+            snapshot: table.travel_snapshot().cloned(),
+            dynamic_keys: table.applied_dynamic_option_keys.clone(),
+            has_session: table.query_auth_session.is_some(),
+        }
+    }
+
+    pub fn apply(self, table: &mut Table) {
+        table.branch_reference = self.branch_reference;
+        table.time_traveled = self.time_traveled;
+        table.travel_snapshot = self
+            .snapshot
+            .as_ref()
+            .map(|s| super::ReadSnapshot::new(Some(s)));
+        table.applied_dynamic_option_keys = self.dynamic_keys;
+        if !self.has_session {
+            table.query_auth_session = None;
+        }
+    }
+}
+
+pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
+    let io = table
+        .object_table()
+        .map_or_else(|| table.file_io(), |object| object.file_io());
+    io.provider_as::<crate::catalog::RESTTokenFileIO>()?
+        .cached_token()
+}
+
+/// Physical layout of the requested BLOBs.
+pub enum BlobReadLayout {
+    NoBlob,
+    Descriptors,
+    ViewDescriptors,
+    Budgeted,
+    Unknown,
+}
+
+/// Classify BLOB reads without loading historical schemas.
+pub fn blob_read_layout(
+    read: &super::TableRead<'_>,
+    splits: &[super::DataSplit],
+) -> BlobReadLayout {
+    use super::managed_blob_writer::managed_blob_kind;
+    use super::read_execution::{is_video_file, BlobOutputBudget};
+    use crate::arrow::format::decodes_full_record;
+
+    if !read
+        .read_type()
+        .iter()
+        .any(|field| managed_blob_kind(field.data_type()).is_some())
+    {
+        return BlobReadLayout::NoBlob;
+    }
+    let table = read.table();
+    let schema = table.schema();
+    let options = schema.core_options();
+    if options.is_format_table()
+        || splits.iter().any(|split| {
+            split.data_files().iter().any(|file| {
+                decodes_full_record(&split.data_file_path(file))
+                    || file
+                        .extra_files
+                        .iter()
+                        .any(|name| decodes_full_record(name))
+            })
+        })
+    {
+        return BlobReadLayout::Unknown;
+    }
+    let views = options.blob_view_fields();
+    let resolves_view =
+        table.has_blob_view_catalog() && options.blob_view_resolve_enabled() && !views.is_empty();
+    if options.blob_as_descriptor() {
+        return if resolves_view {
+            BlobReadLayout::ViewDescriptors
+        } else {
+            BlobReadLayout::Descriptors
+        };
+    }
+    // Local file sizes cannot bound external payloads.
+    if resolves_view || !options.blob_descriptor_fields().is_empty() {
+        return BlobReadLayout::Unknown;
+    }
+    // Authorization and filters can add hidden payload columns.
+    let mut fields = options.blob_fields();
+    fields.extend(
+        schema
+            .fields()
+            .iter()
+            .filter(|field| managed_blob_kind(field.data_type()).is_some())
+            .map(|field| field.name().to_owned()),
+    );
+    fields.retain(|name| !views.contains(name));
+    // Older files may still store the view column as a payload.
+    if !views.is_empty()
+        && splits
+            .iter()
+            .flat_map(super::DataSplit::data_files)
+            .any(|file| {
+                file.schema_id != schema.id()
+                    || (file.file_name.ends_with(".blob")
+                        && file
+                            .write_cols
+                            .as_ref()
+                            .is_none_or(|cols| cols.iter().any(|name| views.contains(name))))
+            })
+    {
+        return BlobReadLayout::Unknown;
+    }
+    if fields.is_empty() {
+        return BlobReadLayout::Descriptors;
+    }
+    let Ok(max_bytes) = options.blob_output_max_buffered_bytes() else {
+        return BlobReadLayout::Unknown;
+    };
+    // Treat implicit writes as potential BLOB payloads.
+    let budget = BlobOutputBudget::new(
+        max_bytes,
+        fields,
+        schema,
+        table.schema_manager().clone(),
+        true,
+    );
+    let mut layout = BlobReadLayout::Descriptors;
+    for file in splits.iter().flat_map(super::DataSplit::data_files) {
+        if file.file_name.ends_with(".blob") {
+            if file.file_size <= 0 {
+                return BlobReadLayout::Unknown;
+            }
+            layout = BlobReadLayout::Budgeted;
+        } else if !is_video_file(file) && budget.writes_blob_columns(file) {
+            return BlobReadLayout::Unknown;
+        }
+    }
+    layout
+}
+
+/// Authorize a mutation before external work such as starting a distributed job.
+/// Planning and each transported read still acquire their own grants.
+pub async fn authorize_update(table: &Table) -> crate::Result<()> {
+    table
+        .new_read_builder()
+        .new_scan()
+        .authorize_all_files()
+        .await?;
+    Ok(())
+}
+
+/// Distributed MERGE uses the same physical-row scan as the local writer.
+pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super::Plan> {
+    scan.plan_for_update().await
+}
+
+/// Only the mutation reader may consume the canonical row ID under a whole-table grant.
+pub fn read_for_merge<'a>(read: super::TableRead<'a>) -> super::TableRead<'a> {
+    read.for_update()
+}
 
 /// Read system metadata using the catalog URI for managed file paths when the
 /// binding decoded the table location for FileIO.
@@ -48,6 +227,14 @@ pub fn format_target_path(message: &CommitMessage) -> Option<&str> {
         .format_file
         .as_ref()
         .map(|file| file.target_path.as_str())
+}
+
+/// Row count and size in bytes recorded when the staged Format Table file was closed.
+pub fn format_file_stats(message: &CommitMessage) -> Option<(i64, i64)> {
+    message
+        .format_file
+        .as_ref()
+        .map(|file| (file.record_count, file.file_size))
 }
 
 /// Opaque same-version state for transferring a prepared Format Table write
@@ -88,6 +275,20 @@ pub fn format_message_from_state(state: &[u8], location: &str) -> crate::Result<
     let mut message = CommitMessage::new(partition, 0, vec![]);
     message.format_file = Some(file);
     Ok(message)
+}
+
+/// A worker can supply an already resolved head. Check selectors without
+/// looking the snapshot up again (its snapshot file may have expired).
+pub async fn validate_read_snapshot(table: &Table) -> crate::Result<()> {
+    let options = table.schema().core_options();
+    options.validate_scan_options()?;
+    if options.has_time_travel_selector() {
+        let (adapted, _) =
+            super::time_travel::adapt_version(&table.tag_manager(), table.schema().options())
+                .await?;
+        crate::spec::CoreOptions::new(&adapted).try_time_travel_selector()?;
+    }
+    Ok(())
 }
 
 /// Resolve the specified scan selectors with the loaded table's metadata managers.
@@ -337,6 +538,24 @@ pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> 
     }
 }
 
+/// Preserve an absent bucket count (the reader uses a default of one).
+pub fn split_bucket_count(split: &super::DataSplit) -> Option<i32> {
+    split.declared_total_buckets()
+}
+
+/// Transported rules are metadata only. They never convey a live grant.
+pub fn split_authorization(
+    split: &super::DataSplit,
+) -> crate::Result<Option<&crate::api::AuthTableQueryResponse>> {
+    if !split.query_auth_required() {
+        return Ok(None);
+    }
+    split
+        .query_auth_response()
+        .map(Some)
+        .ok_or_else(|| super::query_auth::unsupported("the split has no live wire authorization"))
+}
+
 // Only primary-key search sources expose a nested data split.
 fn capture_search_partitions(
     table: &Table,
@@ -365,4 +584,122 @@ pub async fn plan_full_text_with_partitions(
     let mut plan = scan.scan().await?;
     capture_search_partitions(&scan.table, &mut plan.splits)?;
     Ok(plan)
+}
+
+/// Reuse a REST session only after matching the read schema to catalog metadata.
+/// A captured read may intentionally use a newer schema than its snapshot.
+pub async fn copy_with_resolved_schema(
+    table: &Table,
+    schema: crate::spec::TableSchema,
+    branch: &str,
+) -> crate::Result<Table> {
+    if branch == table.branch()
+        && schema.id() != table.schema().id()
+        && schema.core_options().query_auth_enabled()
+    {
+        // A worker can restore a captured schema without any startup selector.
+        // Match it against the branch's schema file before retaining the session.
+        let mut resolved = table.clone();
+        resolved.use_snapshot_schema(schema.id()).await?;
+        return resolved.copy_with_resolved_schema(schema, branch);
+    }
+    table.copy_with_resolved_schema(schema, branch)
+}
+
+/// Apply Java's dynamic options, including removals, and resolve the selected schema.
+pub async fn copy_with_dynamic_options(
+    table: &Table,
+    mut changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<Table> {
+    check_immutable_options(table.schema(), &changes)?;
+    let current = table.schema().options();
+    let branch = changes
+        .get("branch")
+        .map(|name| name.as_deref().unwrap_or("main"));
+    let switched = if let Some(branch) = branch.filter(|name| *name != table.branch()) {
+        let target = table.copy_with_branch(branch).await?;
+        for key in &table.applied_dynamic_option_keys {
+            changes
+                .entry(key.clone())
+                .or_insert_with(|| current.get(key).cloned());
+        }
+        Some(target)
+    } else {
+        None
+    };
+    let base = switched.as_ref().unwrap_or(table);
+    let mut view = base.clone();
+    if switched.is_some() && current.contains_key("path") {
+        changes.insert("path".into(), Some(base.location().into()));
+    }
+    view.applied_dynamic_option_keys
+        .extend(changes.keys().cloned());
+    view.schema = copy_schema_with_options(base.schema(), changes)?;
+    let options = view.schema.options();
+    if base.object_table.is_some() {
+        view.object_table_for_read()?;
+        return Ok(view);
+    }
+    base.schema()
+        .core_options()
+        .ensure_type_paimon_served(&base.identifier().full_name())?;
+    if base.is_format_table() {
+        base.ensure_format_table_partition_options_unchanged(options)?;
+    }
+    if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
+    {
+        view.travel_snapshot = None;
+    }
+    // Java Table.copy keeps unresolved selectors for scan planning.
+    view.resolve_time_travel(false).await
+}
+
+/// Change options on a resolved schema without opening a catalog or resolving a branch.
+pub fn copy_schema_with_options(
+    schema: &crate::spec::TableSchema,
+    changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<crate::spec::TableSchema> {
+    check_immutable_options(schema, &changes)?;
+    let mut options = schema.options().clone();
+    for (key, value) in changes {
+        if let Some(value) = value {
+            options.insert(key, value);
+        } else {
+            options.remove(&key);
+        }
+    }
+    Ok(schema.copy_with_replaced_dynamic_options(options))
+}
+
+fn check_immutable_options(
+    schema: &crate::spec::TableSchema,
+    changes: &std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<()> {
+    let current = schema.options();
+    for (key, value) in changes {
+        if current.get(key) == value.as_ref() {
+            continue;
+        }
+        let enabled = |s: Option<&String>| s.is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let message = match key.as_str() {
+            "type" if value.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(
+                current.get(key).map_or("table", String::as_str))) => continue,
+            "type" => "Cannot change table type dynamically".to_string(),
+            "query-auth.enabled" if enabled(current.get(key)) && !enabled(value.as_ref()) =>
+                format!("Option '{key}' is not allowed to be disabled dynamically"),
+            "bucket" if value.as_ref().and_then(|s| s.parse().ok()) != Some(schema.core_options().bucket()) =>
+                "Cannot change bucket number".to_string(),
+            "video-frame-field" | "data-file.path-directory" | "index-file-in-data-file-dir" =>
+                format!("Cannot change immutable option {key}"),
+            "partial-update.remove-record-on-delete" if enabled(current.get(key)) != enabled(value.as_ref()) =>
+                format!("Option '{key}' cannot be changed by dynamic options, please use ALTER TABLE instead."),
+            _ => continue,
+        };
+        return Err(crate::Error::DataInvalid {
+            message,
+            source: None,
+        });
+    }
+
+    Ok(())
 }

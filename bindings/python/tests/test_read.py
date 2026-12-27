@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -724,6 +724,23 @@ def _make_partitioned_table(warehouse):
     return catalog.get_table("pdb.pt")
 
 
+def test_partition_spec_uses_typed_values_and_the_default_name(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.pdb")
+    ctx.sql("CREATE TABLE paimon.pdb.spec (pt BOOLEAN, id INT) PARTITIONED BY (pt)")
+    ctx.sql("INSERT INTO paimon.pdb.spec VALUES (false, 1), (NULL, 2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("pdb.spec")
+    builder = table.new_read_builder().with_projection(["id"])
+    for value, ids in [("__DEFAULT_PARTITION__", [2]), (None, [2]), ("false", [1]), (False, [1])]:
+        builder.with_partition_spec({"pt": value})
+        assert _read_partition_ids(builder, builder.new_scan().plan()) == ids
+    with pytest.raises(ValueError, match="not a partition column"):
+        builder.with_partition_spec({"id": 2})
+    builder.with_partition_spec({})
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [1, 2]
+
+
 def test_filter_equal_converts_and_plans():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)
@@ -1077,6 +1094,25 @@ def test_filter_timestamp_literal_prunes_and_reads():
         assert t.column("id").to_pylist() == [2]
 
 
+def test_filter_timestamp_text_preserves_nanoseconds(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.tmp")
+    ctx.sql("CREATE TABLE paimon.tmp.t (id INT, ts TIMESTAMP(9))")
+    ctx.sql("INSERT INTO paimon.tmp.t VALUES "
+            "(1, TIMESTAMP '1969-12-31 23:59:59.999999998'), "
+            "(2, TIMESTAMP '1969-12-31 23:59:59.999999999')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("tmp.t")
+    builder = table.new_read_builder().with_projection(["id"])
+    literal = "1969-12-31 23:59:59.999999999"
+    builder.with_filter({"method": "equal", "field": "ts", "literals": [literal]})
+    batch, = builder.new_read().read(builder.new_scan().plan().splits())
+    assert batch.to_pydict() == {"id": [2]}
+    for invalid in [literal + "Z", literal + "9", "bad"]:
+        with pytest.raises(ValueError, match="timestamp"):
+            builder.with_filter({"method": "equal", "field": "ts", "literals": [invalid]})
+
+
 def test_filter_timestamp_rejects_aware_datetime():
     import datetime
 
@@ -1269,6 +1305,66 @@ def test_read_arrow_close_is_idempotent_and_stops_iteration():
         assert reader.read_next_batch() is None
         assert list(reader) == []
         reader.close()
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
+@pytest.mark.parametrize("descriptors", [False, True])
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("with_caption", [False, True])
+def test_filtered_blob_read_automatic_parallelism(tmp_path, method, descriptors, ordered, with_caption):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB, caption STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'data-evolution.write-cols-optimization.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    for i in range(1, 4):
+        ctx.sql(f"INSERT INTO paimon.db.t (id, payload, caption) VALUES ({i}, X'0{i}', 'text-{i}')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    table = table.copy({"blob-as-descriptor": str(descriptors).lower()})
+    builder = table.new_read_builder().with_filter(
+        {"method": "greaterThan", "field": "id", "literals": [0]}
+    )
+    if not with_caption:
+        builder.with_projection(["id", "payload"])
+    splits = list(reversed(builder.new_scan().plan().splits()))
+    assert len(splits) == 3
+    assert all(any(f.path.endswith(".blob") and f.file_size > 0 for f in split.files())
+               for split in splits)
+    read = builder.new_read()
+    expected = [row for batch in read.read(splits, parallelism=1, ordered=True) for row in batch.to_pylist()]
+    actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=ordered)
+              for row in batch.to_pylist()]
+    if ordered:
+        assert actual == expected
+    else:
+        assert sorted(actual, key=lambda row: row["id"]) == sorted(expected, key=lambda row: row["id"])
+    assert sorted(row["id"] for row in actual) == [1, 2, 3]
+    for row in actual:
+        if with_caption:
+            assert row["caption"] == f"text-{row['id']}"
+        if descriptors:
+            assert len(row["payload"]) > 1
+        else:
+            assert row["payload"] == bytes([row["id"]])
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
+def test_filtered_read_accepts_automatic_parallelism(method):
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_partitioned_table(warehouse)
+        builder = table.new_read_builder().with_projection(["id", "dt"]).with_filter(
+            {"method": "greaterThan", "field": "id", "literals": [0]}
+        )
+        splits = list(reversed(builder.new_scan().plan().splits()))
+        assert len(splits) >= 3
+        read = builder.new_read()
+        expected = [row for batch in read.read(splits, parallelism=1, ordered=True)
+                    for row in batch.to_pylist()]
+        actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=True)
+                  for row in batch.to_pylist()]
+        assert actual == expected
 
 
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
@@ -2000,7 +2096,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         ):
             plan = builder.new_scan().with_row_position_slice(start, end).plan()
             restored = [Split.deserialize(split.serialize()) for split in plan.splits()]
-            batches = builder.new_read().read(restored)
+            batches = builder.new_read().read(restored, ordered=True)
             actual = pa.Table.from_batches(batches).column("id").to_pylist() if batches else []
             assert actual == expected
             assert plan.snapshot_id() == 3
@@ -2008,7 +2104,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         shards = []
         for index, expected in enumerate(([0, 1, 2], [3, 4], [5, 6], [7, 8])):
             plan = builder.new_scan().with_row_position_shard(index, 4).plan()
-            actual = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+            actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
             values = actual.column("id").to_pylist()
             assert values == expected
             shards.extend(values)
@@ -2030,9 +2126,14 @@ def test_append_row_positions_follow_stats_pruned_file_order_before_limit(row_tr
         plan = builder.new_scan().with_row_position_slice(1, 5).plan()
         # Stats remove the first file before positions are assigned. LIMIT
         # must not truncate the candidate files before applying the slice.
-        full_selection = table.new_read_builder().with_projection(["id"]).new_read().read(plan.splits())
+        full_selection = (
+            table.new_read_builder()
+            .with_projection(["id"])
+            .new_read()
+            .read(plan.splits(), ordered=True)
+        )
         assert pa.Table.from_batches(full_selection).column("id").to_pylist() == [4, 5, 6, 7]
-        actual = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+        actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
         # The configured reader enforces the final LIMIT after selection.
         assert actual.column("id").to_pylist() == expected
 
@@ -2051,7 +2152,7 @@ def test_append_incremental_row_positions_use_combined_delta_order():
                 .plan()
             )
             restored = [pickle.loads(pickle.dumps(split)) for split in plan.splits()]
-            actual = pa.Table.from_batches(builder.new_read().read(restored))
+            actual = pa.Table.from_batches(builder.new_read().read(restored, ordered=True))
             assert actual.column("id").to_pylist() == expected
 
 
@@ -2139,6 +2240,28 @@ def test_explicit_partition_selector_is_independent_from_the_row_filter(selector
         assert _read_partition_ids(normal, all_rows) == [3]
 
 
+def test_format_table_partition_selector_overrides_pruning_only(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT, dt STRING) PARTITIONED BY (dt) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    reader = table.new_read_builder().with_projection(["id"])
+    builder = table.new_read_builder().with_projection(["id"])
+    builder.with_filter({"method": "equal", "field": "dt", "literals": ["a"]})
+    builder.with_partition_filter({"method": "equal", "field": "dt", "literals": ["b"]})
+    plan = builder.new_scan().plan()
+    assert _read_partition_ids(reader, plan) == [2]
+    assert _read_partition_ids(builder, plan) == []
+    assert _read_partition_ids(builder, reader.new_scan().plan()) == [1]
+    with pytest.raises(ValueError, match="only partition keys"):
+        builder.with_partition_filter({"method": "equal", "field": "id", "literals": [1]})
+    builder.with_partition_filter(None)
+    assert _read_partition_ids(reader, builder.new_scan().plan()) == [1]
+
+
 def test_partition_selector_replacement_clear_validation_and_case_sensitivity():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_partitioned_table(warehouse)
@@ -2182,3 +2305,111 @@ def test_conflicting_explicit_selector_and_ordinary_partition_filter_return_no_r
         builder.with_partition_filter({"method": "equal", "field": "dt", "literals": ["p1"]})
         builder.with_filter({"method": "equal", "field": "dt", "literals": ["p3"]})
         assert _read_partition_ids(builder, builder.new_scan().plan()) == []
+
+
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("key, needle", [("id", 1), ("name", "a")])
+def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, needle):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b'), (1, 'a'), (NULL, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    with pytest.raises(ValueError, match="complete"):
+        table.new_read_builder().new_indexed_lookup(key)
+    table.new_global_index_build_builder().with_index_type(kind).with_index_column(key).execute()
+    lookup = table.new_read_builder().new_indexed_lookup(key)
+    pinned = lookup.snapshot().id()
+    assert not lookup.plan([]).splits()
+    assert not lookup.plan([42 if key == "id" else "absent"]).splits()
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
+    with pytest.raises(ValueError, match="incomplete"):
+        table.new_read_builder().new_indexed_lookup(key)
+    restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
+    assert restored.plan([needle]).snapshot_id() == pinned
+    plan = lookup.plan([needle, needle])
+    assert plan.snapshot_id() == pinned
+    batches = table.new_read_builder().new_read().read(plan.splits())
+    assert pa.Table.from_batches(batches).column(key).to_pylist() == [needle, needle]
+
+
+def test_indexed_lookup_checks_previous_writer_updates(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("name").execute()
+    builder = table.copy({"global-index.column-update-action": "IGNORE"}).new_batch_write_builder()
+    messages = builder.new_update().update_by_arrow_with_row_id(pa.table({"_ROW_ID": [0], "name": ["c"]}))
+    builder.new_commit().commit(messages)
+    with pytest.raises(ValueError, match="stale"):
+        table.new_read_builder().new_indexed_lookup("name")
+
+
+def test_indexed_lookup_preserves_split_partitions(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, p STRING) PARTITIONED BY (p) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, p) VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    plan = table.new_read_builder().new_indexed_lookup("id").plan([2])
+    assert [split.partition() for split in plan.splits()] == [{"p": "b"}]
+
+
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+def test_indexed_lookup_checks_index_key_encoding(tmp_path, kind):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b')")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type(kind).with_index_column("id").execute()
+
+    # Renaming preserves the field ID and encoding. Widening changes the encoding.
+    catalog.alter_table("rdb.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["id"], newName="key_id")]))
+    lookup = catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
+    catalog.alter_table("rdb.t", json.dumps([
+        dict(action="updateColumnType", fieldNames=["key_id"], newDataType="BIGINT")]))
+    with pytest.raises(ValueError, match="complete"):
+        catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
+    assert lookup.plan([1]).splits()
+
+
+def test_table_type_enum():
+    from enum import Enum
+
+    assert issubclass(TableType, Enum)
+    assert [kind.name for kind in TableType] == [
+        "TABLE", "FORMAT_TABLE", "MATERIALIZED_TABLE", "OBJECT_TABLE", "LANCE_TABLE", "ICEBERG_TABLE",
+    ]
+    for kind in TableType:
+        assert TableType(kind.value.upper()) is kind
+        assert pickle.loads(pickle.dumps(kind)) is kind
+    assert TableType("Format-Table") is TableType.FORMAT_TABLE
+    with pytest.raises(ValueError):
+        TableType("unknown")
+
+
+def test_format_table_type_and_uuid(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    catalog.create_table(("d", "fmt"), json.dumps({
+        "fields": [{"id": 0, "name": "id", "type": "INT"}],
+        "partitionKeys": [], "primaryKeys": [],
+        "options": {"type": "FORMAT-TABLE", "file.format": "parquet"},
+    }))
+    table = catalog.get_table(("d", "fmt"))
+    assert table.table_type() is TableType.FORMAT_TABLE
+    assert table.uuid() == "d.fmt"

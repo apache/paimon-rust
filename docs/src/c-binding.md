@@ -416,8 +416,9 @@ paimon_resource_context_free(budget);
 The builder clones the context, and each read stream retains its own clone.
 The caller may free the context handle after attaching it to the builder; keep
 the handle until after reading if metrics are needed. Reusing one context across
-builders makes their reservations compete for the same limit. A zero-byte limit
-rejects nonempty reservations. Admission failure is reported with
+builders makes their reservations compete for the same limit.
+`paimon_resource_context_create(0)` rejects nonempty reservations.
+Admission failure is reported with
 `ResourceExhausted` (error code `6`), often from
 `paimon_record_batch_reader_next` when the stream actually reads data.
 
@@ -439,6 +440,58 @@ range is clamped to the number of available splits.
     `ArrowSchema` container structs. When writing, the ownership direction is
     reversed: `paimon_table_write_write_arrow_batch` consumes the exported
     Arrow structures, so the caller must not release them again.
+
+### Host Memory Pool
+
+Use `paimon_resource_context_create_with_pool` to charge existing reader or
+writer reservations to a host budget. For example, each split reader can pass
+an owned reference to the same query budget. Each context has its own metrics
+and optional local limit. The host enforces the total across contexts.
+
+The following helper takes one owned host reference. The host supplies the
+three functions declared here.
+
+```c
+int32_t host_try_reserve(void *ref, uintptr_t bytes);
+void host_release(void *ref, uintptr_t bytes);
+void host_drop_ref(void *ref);
+
+paimon_error *attach_host_pool(paimon_read_builder *builder, void *ref) {
+    const paimon_memory_pool_callbacks_v1 callbacks = {
+        .try_reserve = host_try_reserve,
+        .release = host_release,
+        .destroy = host_drop_ref,
+    };
+    paimon_result_resource_context result =
+        paimon_resource_context_create_with_pool(0, &callbacks, ref);
+    if (result.error != NULL) {
+        host_drop_ref(ref);
+        return result.error;
+    }
+    paimon_error *error = paimon_read_builder_with_resources(builder, result.context);
+    paimon_resource_context_free(result.context);
+    return error;
+}
+```
+
+- With this constructor, zero skips the local limit. A positive limit is
+  checked first, so a local refusal never calls the host.
+- `try_reserve` must charge the requested bytes synchronously and return zero
+  on success. A nonzero return must leave host usage unchanged. Paimon rolls
+  back local admission and reports `ResourceExhausted` (code `6`). It never
+  calls `release` for refused bytes. `release` must return the indicated number
+  of bytes without failing. Releases can combine or split earlier charges.
+- A null table or missing callback returns `InvalidInput` (code `4`). On any
+  creation error the caller keeps `user_data` and no callback runs. Success
+  copies the table and transfers ownership of `user_data`. It may be null if
+  all callbacks accept it.
+- Keep the callback code and host state valid through `destroy`. Paimon calls
+  it once per successful construction after the last context clone and
+  reservation are gone. Builders, readers and writers can outlive the C
+  handle. Retaining an exported Arrow batch does not keep the pool alive.
+- Calls may run concurrently on any thread, including Rust runtime threads.
+  Callbacks must be thread-safe and must never unwind across the ABI, call
+  back into a consumer or wait for it to free memory.
 
 ## Current-state Audit Reads
 
@@ -1107,8 +1160,10 @@ after attaching it. Each created writer retains the context it needs even if
 its builder is freed.
 
 These functions return an error for a null builder or context and leave the
-builder unchanged. A zero-byte limit rejects nonempty reservations when writing
-or preparing a commit. The existing `ResourceExhausted` error code is `6`.
+builder unchanged. `paimon_resource_context_create(0)` rejects nonempty
+reservations when writing or preparing a commit. With a
+[host memory pool](#host-memory-pool), zero leaves admission to the host.
+The existing `ResourceExhausted` error code is `6`.
 Use `paimon_resource_context_metrics` while the C handle is available to read
 the current and peak reserved bytes. The current count returns to zero after
 all writers and readers holding reservations have released them; the peak count

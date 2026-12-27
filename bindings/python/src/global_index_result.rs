@@ -16,8 +16,10 @@
 // under the License.
 
 use crate::error::to_py_err;
-use crate::read::extract_splits;
-use arrow::pyarrow::ToPyArrow;
+use crate::read::{extract_splits, PySplit};
+use arrow::array::{Array, ArrayData, Float64Array, Int64Array, UInt64Array};
+use arrow::datatypes::DataType;
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use futures::TryStreamExt;
 use paimon::table::GlobalIndexResult;
 use paimon::table::RowRange;
@@ -38,6 +40,7 @@ impl PyGlobalIndexResult {
     }
 }
 
+type Selection = (Py<PyAny>, Py<PyAny>);
 type PySearchPosition = (Py<PyBytes>, i32, String, i64, f32);
 
 #[pymethods]
@@ -74,6 +77,109 @@ impl PyGlobalIndexResult {
             ),
         }
     }
+    /// Shared scan selection for a batch of scored queries.
+    #[staticmethod]
+    fn union_row_ids(results: Vec<PyRef<'_, Self>>) -> PyResult<Self> {
+        let mut ranges = Vec::new();
+        for result in results {
+            ranges.extend(
+                result
+                    .inner
+                    .row_ids()
+                    .and_then(|hits| hits.to_row_ranges())
+                    .map_err(to_py_err)?,
+            );
+        }
+        Ok(Self::new(GlobalIndexResult::from_row_ranges(ranges)))
+    }
+
+    /// Align each result with a shared physical read. Limit precedes optional score ordering.
+    #[staticmethod]
+    #[pyo3(signature = (results, row_ids, *, limit=None, sort_by_score=false))]
+    fn select_rows(
+        py: Python<'_>,
+        results: Vec<PyRef<'_, Self>>,
+        row_ids: &Bound<'_, PyAny>,
+        limit: Option<usize>,
+        sort_by_score: bool,
+    ) -> PyResult<Vec<Selection>> {
+        let data = ArrayData::from_pyarrow_bound(row_ids)?;
+        if data.data_type() != &DataType::Int64 || data.null_count() != 0 {
+            return Err(PyValueError::new_err("Expected non-null int64 row IDs"));
+        }
+        let ids = Int64Array::from(data);
+        let mut positions = HashMap::with_capacity(ids.len());
+        for (index, &id) in ids.values().iter().enumerate() {
+            let id = u64::try_from(id).map_err(|_| PyValueError::new_err("Negative row ID"))?;
+            positions.insert(id, index as u64);
+        }
+        results
+            .iter()
+            .map(|result| {
+                let hits = result.inner.row_ids().map_err(to_py_err)?;
+                let mut selected: Vec<_> = hits
+                    .row_ids
+                    .iter()
+                    .zip(&hits.scores)
+                    .filter_map(|(&id, &score)| positions.get(&id).map(|&pos| (pos, id, score)))
+                    .collect();
+                selected.sort_unstable_by_key(|row| row.0);
+                if let Some(n) = limit {
+                    selected.truncate(n);
+                }
+                if sort_by_score {
+                    selected.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+                }
+                let indices = UInt64Array::from_iter_values(selected.iter().map(|row| row.0));
+                let scores =
+                    Float64Array::from_iter_values(selected.iter().map(|row| f64::from(row.2)));
+                Ok((
+                    indices.to_data().to_pyarrow(py)?.unbind(),
+                    scores.to_data().to_pyarrow(py)?.unbind(),
+                ))
+            })
+            .collect()
+    }
+
+    /// Return metadata-only hits without passing through a Python bitmap.
+    #[pyo3(signature = (*, sort_by_score=false))]
+    fn scored_rows(&self, py: Python<'_>, sort_by_score: bool) -> PyResult<Selection> {
+        let hits = self.inner.row_ids().map_err(to_py_err)?;
+        let mut rows = hits
+            .row_ids
+            .iter()
+            .zip(&hits.scores)
+            .map(|(&id, &score)| {
+                let id =
+                    i64::try_from(id).map_err(|_| PyValueError::new_err("Row ID exceeds int64"))?;
+                Ok((id, score))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        if sort_by_score {
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        } else {
+            rows.sort_unstable_by_key(|row| row.0);
+        }
+        let ids = Int64Array::from_iter_values(rows.iter().map(|row| row.0));
+        let scores = Float64Array::from_iter_values(rows.iter().map(|row| f64::from(row.1)));
+        Ok((
+            ids.to_data().to_pyarrow(py)?.unbind(),
+            scores.to_data().to_pyarrow(py)?.unbind(),
+        ))
+    }
+
+    /// Primary-key selections in the same representation used by TableRead.
+    fn data_splits(&self) -> PyResult<Vec<PySplit>> {
+        Ok(self
+            .inner
+            .splits()
+            .map_err(to_py_err)?
+            .iter()
+            .cloned()
+            .map(|inner| PySplit { inner })
+            .collect())
+    }
+
     fn snapshot_id(&self) -> Option<i64> {
         self.inner.snapshot_id()
     }

@@ -472,6 +472,16 @@ impl Storage {
         if super::looks_like_windows_drive_path(path) {
             return Ok(Cow::Owned(path.replace('\\', "/")));
         }
+        // Never strip the first character of a foreign URI and open it as
+        // a local file. Table-bound reads must use the supplied FileIO.
+        if path
+            .split_once("://")
+            .is_some_and(|(scheme, _)| !scheme.contains('/'))
+        {
+            return Err(error::Error::ConfigInvalid {
+                message: "Local file storage cannot open a non-file URI".to_string(),
+            });
+        }
         path.get(1..)
             .map(Cow::Borrowed)
             .ok_or_else(|| error::Error::ConfigInvalid {
@@ -793,6 +803,12 @@ mod fs_relative_path_tests {
             rel(r"file:///tmp/consumer/consumer-id\part"),
             r"//tmp/consumer/consumer-id\part"
         );
+    }
+
+    #[test]
+    fn local_storage_rejects_foreign_uris() {
+        assert!(Storage::fs_relative_path("s3://bucket/clip.wav").is_err());
+        assert_eq!(rel("/dir/a://b"), "dir/a://b");
     }
 
     #[test]

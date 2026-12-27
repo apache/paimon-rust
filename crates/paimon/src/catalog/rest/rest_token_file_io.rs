@@ -130,6 +130,13 @@ impl RESTTokenFileIO {
         Ok(file_io)
     }
 
+    #[cfg(feature = "internal-api")]
+    pub(crate) fn cached_token(&self) -> Option<RESTToken> {
+        let state = self.state.try_read().ok()?;
+        let token = &state.as_ref()?.token;
+        (!Self::is_token_expired(token)).then(|| token.clone())
+    }
+
     async fn valid_file_io(&self) -> Option<FileIO> {
         self.state
             .read()

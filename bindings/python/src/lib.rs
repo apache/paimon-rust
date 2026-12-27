@@ -19,9 +19,11 @@ use pyo3::prelude::*;
 
 mod arrow_input;
 mod blob;
+mod blob_batch;
 mod blob_uri_reader;
 mod catalog;
 mod catalog_version;
+mod changelog;
 mod commit_callback;
 mod compact;
 mod consumer;
@@ -32,6 +34,7 @@ mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
 mod index_build;
+mod manifest;
 mod merge_execution;
 mod merge_into;
 mod merge_types;
@@ -75,7 +78,14 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<catalog_version::PyInstant>()?;
     m.add_class::<catalog_version::PyGetTagResponse>()?;
     m.add_class::<catalog_version::PyTableSnapshot>()?;
+    m.add(
+        "_TABLE_TYPES",
+        paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
+    )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<read::PyIndexedLookup>()?;
+    m.add_class::<blob_batch::PyBlobBatchReader>()?;
+    m.add_class::<manifest::PyManifestFile>()?;
     m.add_class::<system_table::PySystemRead>()?;
     m.add_class::<index_build::PyGlobalIndexBuildBuilder>()?;
     m.add_class::<index_build::PyGlobalIndexBuildPlan>()?;
@@ -97,6 +107,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vector_search::PyVectorScan>()?;
     m.add_class::<vector_search::PyVectorScanPlan>()?;
     m.add_class::<search_plan::PyIndexFileMeta>()?;
+    m.add_class::<search_plan::PyGlobalIndexMeta>()?;
+    m.add_class::<search_plan::PyDeletionVectorMeta>()?;
     m.add_class::<search_plan::PyIndexVectorSearchSplit>()?;
     m.add_class::<search_plan::PyRawVectorSearchSplit>()?;
     m.add_class::<search_plan::PyPrimaryKeyVectorSearchSplit>()?;
@@ -117,10 +129,12 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableRead>()?;
     m.add_class::<read::PyRecordBatchReader>()?;
     m.add_class::<read::PySplit>()?;
+    m.add_class::<read::PyTableQueryAuthResult>()?;
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
+    m.add_class::<changelog::PyChangelogManager>()?;
     m.add_class::<consumer::PyConsumerManager>()?;
     m.add_class::<compact::PyCompactBuilder>()?;
     m.add_class::<write::PyPostponeFixedBucketWriteBuilder>()?;
@@ -142,6 +156,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyBatchTableCommit>()?;
     m.add_class::<write::PyStreamTableCommit>()?;
     m.add_class::<write::PyCommitMessage>()?;
+    m.add_class::<write::PyDataIncrement>()?;
+    m.add_class::<write::PyCompactIncrement>()?;
     m.add_class::<write::PyTwoPhaseCommitMessage>()?;
     m.add_class::<commit_callback::PyCommitCallbackContext>()?;
     m.add_class::<commit_callback::PyManifestEntry>()?;

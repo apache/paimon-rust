@@ -80,7 +80,13 @@ fn window(table: &Table, start: i64, end: i64) -> Table {
 }
 
 async fn read(table: &Table, all_files: bool) -> (Option<i64>, Vec<(i32, i32)>) {
-    let builder = table.new_read_builder();
+    read_batch(&table.new_read_builder(), all_files).await
+}
+
+async fn read_batch(
+    builder: &paimon::table::ReadBuilder<'_>,
+    all_files: bool,
+) -> (Option<i64>, Vec<(i32, i32)>) {
     let scan = builder.new_scan();
     let scan = if all_files {
         scan.with_scan_all_files()
@@ -117,6 +123,79 @@ async fn read(table: &Table, all_files: bool) -> (Option<i64>, Vec<(i32, i32)>) 
     }
     rows.sort_unstable();
     (plan.snapshot_id(), rows)
+}
+
+#[tokio::test]
+async fn pinned_batch_scans_keep_their_files_and_events_after_an_append() {
+    for mode in ["append", "pk", "evolution"] {
+        let t = table(&format!("pinned-{mode}"), mode, "none").await;
+        let write = |id, time| {
+            let t = &t;
+            async move {
+                let builder = t.new_write_builder();
+                let mut writer = builder.new_write().unwrap();
+                writer
+                    .write_arrow_batch(&make_batch(vec![id], vec![id * 10]))
+                    .await
+                    .unwrap();
+                let mut messages = writer.prepare_commit().await.unwrap();
+                messages[0].new_files[0].creation_time =
+                    chrono::DateTime::from_timestamp_millis(time);
+                let epoch = messages[0].new_files[0]
+                    .creation_time_epoch_millis()
+                    .unwrap()
+                    .unwrap();
+                builder.new_commit().commit(messages).await.unwrap();
+                writer.close().await;
+                set_time(t, epoch).await;
+                epoch
+            }
+        };
+        let base = write(1, 1_000_000_000_000).await;
+        let second = write(2, 1_000_000_001_000).await;
+        let head = t.snapshot_manager().get_snapshot(2).await.unwrap();
+        let select =
+            |key: &str, value: &str| t.copy_with_options([(key.into(), value.into())].into());
+        let future = select("scan.creation-time-millis", &(base + 2000).to_string());
+        let delta = select("scan.mode", "latest-delta");
+        let mut empty = delta.new_read_builder();
+        empty.with_snapshot(None);
+        let mut fixed = delta.new_read_builder();
+        fixed.with_snapshot(Some(&head));
+        write(3, 1_000_000_002_000).await;
+        assert_eq!(read(&delta, false).await.1, [(3, 30)]);
+        assert_eq!(read_batch(&empty, false).await, (None, vec![]));
+        assert_eq!(read_batch(&fixed, false).await.1, [(2, 20)]);
+        assert_eq!(
+            read_batch(future.new_read_builder().with_snapshot(Some(&head)), false).await,
+            (Some(2), vec![])
+        );
+        for view in [
+            select("scan.mode", "latest-delta"),
+            select("scan.file-creation-time-millis", &second.to_string()),
+            select("incremental-between", "1,2"),
+            select("incremental-between", "1,3"),
+            window(&t, base, base + 3000),
+        ] {
+            let mut builder = view.new_read_builder();
+            builder.with_snapshot(Some(&head));
+            assert_eq!(
+                read_batch(&builder, false).await,
+                (Some(2), vec![(2, 20)]),
+                "{mode} {:?}",
+                view.schema().options()
+            );
+            let files = builder.new_scan().plan_files().await.unwrap();
+            assert_eq!(files.snapshot_id(), Some(2));
+            assert_eq!(files.files().len(), 1);
+        }
+        assert_eq!(
+            read_batch(t.new_read_builder().with_snapshot(Some(&head)), false)
+                .await
+                .1,
+            [(1, 10), (2, 20)]
+        );
+    }
 }
 
 #[tokio::test]
@@ -195,6 +274,7 @@ async fn timestamp_options_select_events_and_preserve_end_snapshot() {
         writer.close().await;
         set_time(&table, 300).await;
         append(&table, 400, vec![5], vec![50]).await;
+        let head = table.snapshot_manager().get_snapshot(5).await.unwrap();
         for (start, end, snapshot, expected) in [
             (100, 200, Some(3), vec![(1, 11), (1, 12), (3, 30), (4, 40)]),
             (200, 300, Some(4), vec![]),
@@ -203,10 +283,17 @@ async fn timestamp_options_select_events_and_preserve_end_snapshot() {
             (0, 100, Some(1), vec![(1, 10), (2, 20)]),
             (200, 400, Some(5), vec![(5, 50)]),
             (100, 100, None, vec![]),
+            (400, 500, Some(5), vec![]),
             (500, 600, None, vec![]),
             (0, 50, None, vec![]),
         ] {
             let selected = window(&table, start, end);
+            let mut pinned = selected.new_read_builder();
+            pinned.with_snapshot(Some(&head));
+            assert_eq!(
+                read_batch(&pinned, false).await,
+                (snapshot, expected.clone())
+            );
             for all_files in [false, true] {
                 let (actual_snapshot, rows) = read(&selected, all_files).await;
                 assert_eq!(actual_snapshot, snapshot, "{mode}: ({start},{end}]");
@@ -380,7 +467,7 @@ async fn core_merge_reads_only_the_timestamp_window_and_keeps_source_independent
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(Arc::new(window(&source, 100, 200))),
+            MergeSource::table(Arc::new(window(&source, 100, 200))),
             vec![("id".into(), "id".into())],
             vec![WhenMatched {
                 condition: None,
@@ -450,7 +537,7 @@ async fn invalid_source_window_fails_before_target_file_staging() {
         .new_update()
         .unwrap()
         .merge_into(
-            MergeSource::Table(Arc::new(window(&source, 200, 100))),
+            MergeSource::table(Arc::new(window(&source, 200, 100))),
             vec![("id".into(), "id".into())],
             vec![WhenMatched {
                 condition: None,
@@ -719,6 +806,104 @@ async fn table_with_separate_blob_commit() -> Table {
     builder.new_commit().commit(msgs).await.unwrap();
     builder.new_commit().commit(second).await.unwrap();
     t
+}
+
+#[tokio::test]
+async fn creation_window_keeps_deletions_from_an_omitted_anchor() {
+    use arrow_array::LargeBinaryArray;
+    use paimon::spec::{Datum, PredicateBuilder};
+    let t = table_with_separate_blob_commit()
+        .await
+        .copy_with_options(HashMap::from([(
+            "deletion-vectors.enabled".into(),
+            "true".into(),
+        )]));
+    let builder = t.new_write_builder();
+    let predicate = PredicateBuilder::new(t.schema().fields())
+        .equal("id", Datum::Int(1))
+        .unwrap();
+    let messages = builder
+        .new_update()
+        .unwrap()
+        .delete_by_predicate(Some(predicate))
+        .await
+        .unwrap();
+    builder.new_commit().commit(messages).await.unwrap();
+    let window = t.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1100000000000".into(),
+    )]));
+    let mut read = window.new_read_builder();
+    read.with_projection(&["left_blob"]).unwrap();
+    let chunks = read
+        .new_scan()
+        .with_chunk_shuffle(42, 1)
+        .unwrap()
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(chunks.splits().len(), 1);
+    assert_eq!(chunks.splits()[0].row_ranges().unwrap()[0].from(), 1);
+    let plan = read.new_scan().plan().await.unwrap();
+    let batches = read
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let values: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .unwrap()
+                .iter()
+        })
+        .collect();
+    assert_eq!(values, vec![Some(&[2u8][..])]);
+}
+
+#[tokio::test]
+async fn creation_window_ignores_scalar_index_on_an_omitted_column() {
+    use paimon::spec::PredicateBuilder;
+    let t = table_with_separate_blob_commit().await;
+    t.new_global_index_build_builder()
+        .with_index_column("id")
+        .with_index_type("bitmap")
+        .execute()
+        .await
+        .unwrap();
+    let window = t.copy_with_options(HashMap::from([(
+        "scan.file-creation-time-millis".into(),
+        "1100000000000".into(),
+    )]));
+    let mut read = window.new_read_builder();
+    read.with_projection(&["id", "left_blob"]).unwrap();
+    read.with_filter(
+        PredicateBuilder::new(window.schema().fields())
+            .is_null("id")
+            .unwrap(),
+    );
+    let plan = read.new_scan().plan().await.unwrap();
+    let batches = read
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(
+        batches
+            .iter()
+            .map(|b| b.column(0).null_count())
+            .sum::<usize>(),
+        2
+    );
 }
 
 #[tokio::test]

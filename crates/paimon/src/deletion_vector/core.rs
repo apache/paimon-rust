@@ -142,6 +142,23 @@ impl DeletionVector {
         DeletionVectorIterator::new(self.bitmap.iter().collect())
     }
 
+    /// Deleted positions in `start..=end`, ascending, without visiting the
+    /// positions outside it.
+    pub(crate) fn deleted_in(&self, start: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
+        self.bitmap
+            .bitmaps()
+            .skip_while(move |(key, _)| u64::from(*key) < start >> 32)
+            .take_while(move |(key, _)| u64::from(*key) <= end >> 32)
+            .flat_map(move |(key, bitmap)| {
+                let base = u64::from(key) << 32;
+                let low = start.saturating_sub(base) as u32;
+                let high = (end - base).min(u64::from(u32::MAX)) as u32;
+                bitmap
+                    .range(low..=high)
+                    .map(move |position| base | u64::from(position))
+            })
+    }
+
     /// Check if the deletion vector is empty (no deleted rows)
     pub fn is_empty(&self) -> bool {
         self.bitmap.is_empty()
@@ -773,6 +790,33 @@ mod tests {
         bytes.extend_from_slice(&[0u8; 8]);
         let err = DeletionVector::read_from_bytes(&bytes, None).expect_err("must not panic");
         assert!(err.to_string().contains("negative"), "got: {err}");
+    }
+
+    #[test]
+    fn deleted_in_matches_filtering_every_position() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        for _ in 0..100 {
+            let mut dv = DeletionVector::empty();
+            for _ in 0..rng.gen_range(0..300) {
+                let bucket = [0u64, 1, 3][rng.gen_range(0..3)];
+                dv.insert((bucket << 32) | rng.gen_range(0..200u64))
+                    .unwrap();
+            }
+            for _ in 0..50 {
+                let mut point =
+                    || [0u64, 1, 2, 3, 4][rng.gen_range(0..5)] << 32 | rng.gen_range(0..220u64);
+                let (a, b) = (point(), point());
+                let (start, end) = (a.min(b), a.max(b));
+                let expected: Vec<u64> = dv.iter().filter(|p| (start..=end).contains(p)).collect();
+                assert_eq!(dv.deleted_in(start, end).collect::<Vec<_>>(), expected);
+            }
+        }
+        let full = DeletionVector::from_bitmap([0, u32::MAX].into_iter().collect());
+        assert_eq!(
+            full.deleted_in(0, u64::from(u32::MAX)).collect::<Vec<_>>(),
+            [0, u64::from(u32::MAX)]
+        );
     }
 
     #[test]

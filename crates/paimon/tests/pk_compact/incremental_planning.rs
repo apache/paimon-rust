@@ -64,7 +64,12 @@ async fn incremental_deduplicate_keeps_large_history_and_preserves_rows_and_snap
             .await
             .unwrap()
             .unwrap();
-        let historical = table.copy_with_pinned_snapshot(Some(&snapshot));
+        let historical = table
+            .copy_with_time_travel_strict(
+                [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+            )
+            .await
+            .unwrap();
         for key in [42, 43] {
             write_batch(
                 &table,

@@ -637,12 +637,9 @@ async fn finish_searches(
     let refine_factor = params.refine_factor;
     let vector_field = params.vector_field.clone();
 
-    // Per query: exact rerank of the approximate candidates when a refine factor is
-    // set (exact-fallback candidates are already exact and are not reranked), then
-    // merge the (possibly reranked) indexed list with the exact list into one
-    // best-first list bounded to the caller's limit. With no refine factor the
-    // rerank is a plain merge, byte-identical to the no-rerank path. Each query
-    // reranks its OWN indexed candidates.
+    // Raw candidates use the table metric. If the ANN index uses a different
+    // metric, rescore its candidates before the two queues compete for top K.
+    // Index-only queries retain the persisted scores unless refinement is set.
     if searches.len() != queries.len() {
         return Err(super::search_task::invalid(
             "Primary-key vector batch result count does not match query count",
@@ -651,7 +648,8 @@ async fn finish_searches(
     let mut per_query_candidates = Vec::with_capacity(searches.len());
     for (query_index, search) in searches.into_iter().enumerate() {
         let query_vector = queries[query_index];
-        let indexed = if refine_factor > 0 && !search.indexed.is_empty() {
+        let mixed_metrics = !search.exact.is_empty() && params.index_metric != metric;
+        let indexed = if (refine_factor > 0 || mixed_metrics) && !search.indexed.is_empty() {
             // Vector-only reader (project just the vector field); the position read
             // appends _PKEY_VECTOR_POSITION itself and injects _ROW_ID internally.
             let rerank_reader = DataFileReader::new(

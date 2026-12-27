@@ -606,7 +606,12 @@ async fn centroid_append_uses_the_latest_snapshot_from_a_pinned_table() {
         .await
         .unwrap()
         .unwrap();
-    let pinned = table.copy_with_pinned_snapshot(Some(&indexed));
+    let pinned = table
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), indexed.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     write_vectors(&table, vec![12], vec![vec![0., 0.]]).await;
 
     let mut append = pinned.new_global_index_build_builder();

@@ -99,7 +99,7 @@ fn validate(
 }
 
 pub(super) async fn update(
-    table: &Table,
+    table: &super::SnapshotRead,
     predicate: Option<Predicate>,
     assignments: Vec<(String, UpdateAssignment)>,
     read_columns: Vec<String>,
@@ -116,15 +116,12 @@ pub(super) async fn update(
             )?;
         }
     }
-    let snapshot = super::time_travel::resolve_snapshot(table).await?;
     // Updates must include unindexed rows even when normal reads request the
     // partial/detail scalar-index search mode.
-    let scan_table = table
-        .copy_with_options(HashMap::from([(
-            "scalar-index.search-mode".into(),
-            "FULL".into(),
-        )]))
-        .copy_with_pinned_snapshot(snapshot.as_ref());
+    let scan_table = table.with_options(HashMap::from([(
+        "scalar-index.search-mode".into(),
+        "FULL".into(),
+    )]));
     let mut read_builder = scan_table.new_read_builder();
     let mut projection = Vec::new();
     for name in &read_columns {
@@ -139,8 +136,11 @@ pub(super) async fn update(
     }
     // Rewrites need all existing column versions, including columns outside
     // the callback/predicate projection, to preserve values of unmatched rows.
-    let plan = read_builder.new_scan().plan_for_update().await?;
-    let index = RowIdFileIndex::from_splits(scan_table.clone(), plan.splits())?;
+    let plan = read_builder
+        .new_scan()
+        .plan_for_update_at_snapshot()
+        .await?;
+    let index = RowIdFileIndex::from_splits((*scan_table.table).clone(), plan.splits())?;
     let groups = ordered_file_groups(plan.splits())?;
     let mut updater = TableUpdateByRowId::with_index(table, index)?;
     updater.with_blob_uri_reader_factory(blob_uri_reader_factory);

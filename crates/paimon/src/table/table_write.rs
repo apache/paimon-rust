@@ -1124,28 +1124,40 @@ impl TableWrite {
         }
         let mut rows = Vec::with_capacity(batch.num_rows());
         for (row, kind) in kinds.into_iter().enumerate() {
-            if self
-                .row_kind_filter
-                .as_ref()
-                .is_some_and(|filter| !filter.test(kind))
-            {
-                continue;
+            if self.keep_row_kind(kind, RowKind::Insert)? {
+                rows.push(row);
             }
-            if self.primary_key_indices.is_empty()
-                && !matches!(kind, RowKind::Insert | RowKind::UpdateAfter)
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Append only writer cannot accept row with RowKind {kind:?}"),
-                    source: None,
-                });
-            }
-            rows.push(row);
         }
         if rows.len() == batch.num_rows() {
             Ok(None)
         } else {
             take_rows(batch, &rows).map(Some)
         }
+    }
+
+    fn keep_row_kind(&self, kind: RowKind, header: RowKind) -> Result<bool> {
+        if self
+            .row_kind_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.test(kind))
+        {
+            return Ok(false);
+        }
+        // For InternalRow the append writer also sees the original header,
+        // even when rowkind.field supplied the event used by the filter.
+        if self.primary_key_indices.is_empty() {
+            for value in [kind, header] {
+                if !value.is_add() {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Append only writer cannot accept row with RowKind {value:?}"
+                        ),
+                        source: None,
+                    });
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(super) async fn write_partition_bucket_batch(

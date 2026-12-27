@@ -28,7 +28,6 @@ use crate::spec::{
 };
 use crate::table::pk_full_text_bucket_state::{PkFullTextBucketState, PK_FULL_TEXT_INDEX_TYPE};
 use crate::table::source::{DataSplit, DataSplitBuilder, DeletionFile};
-use crate::table::Table;
 
 fn data_invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::DataInvalid {
@@ -260,13 +259,17 @@ pub(crate) struct PrimaryKeyFullTextScanPlan {
 }
 
 pub(crate) struct PrimaryKeyFullTextScan<'a> {
-    table: &'a Table,
+    table: &'a super::SnapshotRead,
     text_field_id: i32,
     filter: Option<Predicate>,
 }
 
 impl<'a> PrimaryKeyFullTextScan<'a> {
-    pub(crate) fn new(table: &'a Table, text_field_id: i32, filter: Option<Predicate>) -> Self {
+    pub(crate) fn new(
+        table: &'a super::SnapshotRead,
+        text_field_id: i32,
+        filter: Option<Predicate>,
+    ) -> Self {
         Self {
             table,
             text_field_id,

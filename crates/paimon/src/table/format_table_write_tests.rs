@@ -191,7 +191,7 @@ async fn visible_files(table: &Table, partition: &str) -> Vec<String> {
         format!("{}/{partition}", table.location())
     };
     let mut files =
-        super::format_table_scan::list_format_table_files(table.file_io(), &path, 0, None)
+        super::format_table_scan::list_format_table_files(table.file_io(), &path, None, None)
             .await
             .unwrap()
             .into_iter()

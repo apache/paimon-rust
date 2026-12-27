@@ -274,6 +274,8 @@ async fn test_sql_row_id_predicates_prune_row_files() {
             .find(|line| line.contains("PaimonTableScan:"))
             .unwrap();
         assert_eq!(stats_counter(scan, "files"), 2, "{plan_text}");
+        assert!(!scan.contains("merge_engine="), "{scan}");
+        assert!(!scan.contains("raw_convertible_splits="), "{scan}");
         let rows = common::collect_id_value(&ctx, &sql).await;
         assert_eq!(rows, vec![(11, 110), (12, 120), (31, 310), (32, 320)]);
     }
@@ -433,6 +435,61 @@ async fn test_scan_stats_records_bucket_limit_and_time_travel() {
 }
 
 #[tokio::test]
+async fn explain_primary_key_merge_details() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    for (name, option, engine, raw) in [
+        ("dedup", "", "deduplicate", 1),
+        (
+            "partial",
+            ", 'merge-engine' = 'partial-update'",
+            "partial-update",
+            0,
+        ),
+    ] {
+        let table = format!("paimon.test_db.{name}");
+        common::exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE {table} (id INT NOT NULL, v INT, pt INT NOT NULL, PRIMARY KEY (id, pt))
+                 PARTITIONED BY (pt) WITH ('bucket' = '1', 'write-only' = 'true'{option})"
+            ),
+        )
+        .await;
+        // Only pt=1 has overlapping files. The single file in pt=2 is
+        // raw convertible for deduplicate but not for partial-update.
+        common::exec(
+            &ctx,
+            &format!("INSERT INTO {table} VALUES (1, 10, 1), (2, 20, 2)"),
+        )
+        .await;
+        common::exec(&ctx, &format!("INSERT INTO {table} VALUES (1, 11, 1)")).await;
+
+        for (filter, splits, expected_raw) in [
+            ("", 2, raw),
+            (" WHERE pt = 1", 1, 0),
+            (" WHERE pt = 2", 1, raw),
+            (" WHERE pt = 3", 0, 0),
+        ] {
+            let plan = ctx
+                .sql(&format!("SELECT * FROM {table}{filter}"))
+                .await
+                .unwrap()
+                .create_physical_plan()
+                .await
+                .unwrap();
+            let text = displayable(plan.as_ref()).indent(true).to_string();
+            assert!(text.contains(&format!("merge_engine={engine}")), "{text}");
+            assert_eq!(stats_counter(&text, ", splits"), splits, "{text}");
+            assert_eq!(
+                stats_counter(&text, "raw_convertible_splits"),
+                expected_raw,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_physical_plan_displays_scan_stats_summary() {
     let (_tmp, catalog) = setup_stats_table().await;
     let sql_context = common::create_sql_context(catalog).await;
@@ -445,6 +502,11 @@ async fn test_physical_plan_displays_scan_stats_summary() {
         .unwrap();
     let plan_text = displayable(plan.as_ref()).indent(true).to_string();
 
+    assert!(!plan_text.contains("merge_engine="), "{plan_text}");
+    assert!(
+        !plan_text.contains("raw_convertible_splits="),
+        "{plan_text}"
+    );
     assert!(
         plan_text.contains("stats=") && plan_text.contains("splits_before_limit="),
         "physical plan should include scan scan_stats summary:\n{plan_text}"

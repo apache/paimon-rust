@@ -69,6 +69,7 @@ const DEFAULT_BUCKET: i32 = -1;
 pub const POSTPONE_BUCKET: i32 = -2;
 /// Directory name for postpone bucket files.
 pub const POSTPONE_BUCKET_DIR: &str = "bucket-postpone";
+const COMMIT_DISCARD_DUPLICATE_FILES_OPTION: &str = "commit.discard-duplicate-files";
 const COMMIT_MAX_RETRIES_OPTION: &str = "commit.max-retries";
 const COMMIT_TIMEOUT_OPTION: &str = "commit.timeout";
 const COMMIT_MIN_RETRY_WAIT_OPTION: &str = "commit.min-retry-wait";
@@ -164,21 +165,39 @@ const INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION: &str = "incremental-between-ta
 pub const SCAN_WATERMARK_OPTION: &str = "scan.watermark";
 const SCAN_MODE_OPTION: &str = "scan.mode";
 pub(crate) const SCAN_BUCKET_OPTION: &str = "scan.bucket";
-/// Options that must be replaced together when changing a captured read view.
-pub(crate) const SCAN_SELECTORS: &[&str] = &[
+/// Point-in-time selectors are dynamic only, matching Java CoreOptions.
+pub(crate) const TIME_TRAVEL_KEYS: &[&str] = &[
+    SCAN_VERSION_OPTION,
     SCAN_TIMESTAMP_MILLIS_OPTION,
     SCAN_TIMESTAMP_OPTION,
     SCAN_WATERMARK_OPTION,
-    SCAN_VERSION_OPTION,
     SCAN_SNAPSHOT_ID_OPTION,
     SCAN_TAG_NAME_OPTION,
-    SCAN_MODE_OPTION,
-    SCAN_FILE_CREATION_TIME,
-    SCAN_CREATION_TIME,
-    INCREMENTAL_BETWEEN_OPTION,
-    INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
-    INCREMENTAL_TO_AUTO_TAG_OPTION,
 ];
+
+pub(crate) fn validate_schema_option(key: &str) -> crate::Result<()> {
+    if TIME_TRAVEL_KEYS.contains(&key) || key == "log.scan.timestamp-millis" {
+        return Err(crate::Error::ConfigInvalid {
+            message: format!(
+                "Option '{key}' can only be used as a dynamic option and cannot be stored in the table schema."
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Options that must be replaced together when changing a captured read view.
+pub(crate) fn scan_selectors() -> impl Iterator<Item = &'static str> + Clone {
+    TIME_TRAVEL_KEYS.iter().copied().chain([
+        SCAN_MODE_OPTION,
+        SCAN_FILE_CREATION_TIME,
+        SCAN_CREATION_TIME,
+        INCREMENTAL_BETWEEN_OPTION,
+        INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
+        INCREMENTAL_TO_AUTO_TAG_OPTION,
+    ])
+}
+
 const DEFAULT_SOURCE_SPLIT_TARGET_SIZE: i64 = 128 * 1024 * 1024;
 const DEFAULT_SOURCE_SPLIT_OPEN_FILE_COST: i64 = 4 * 1024 * 1024;
 const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
@@ -601,9 +620,7 @@ impl<'a> CoreOptions<'a> {
     /// The scanner resolves the snapshot or window after authorization.
     pub fn validate_scan_options(&self) -> crate::Result<()> {
         self.scan_bucket()?;
-        let mut selectors = SCAN_SELECTORS
-            .iter()
-            .copied()
+        let mut selectors = scan_selectors()
             .filter(|key| *key != SCAN_MODE_OPTION && self.options.contains_key(*key));
         let invalid = |message| crate::Error::DataInvalid {
             message,
@@ -749,10 +766,14 @@ impl<'a> CoreOptions<'a> {
             Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
                 Ok(IncrementalScanMode::Changelog)
             }
-            Some(mode) => Err(crate::Error::Unsupported {
+            Some(mode) if mode.eq_ignore_ascii_case("diff") => Err(crate::Error::Unsupported {
                 message: format!(
                     "Unsupported incremental-between-scan-mode '{mode}' for batch event scans"
                 ),
+            }),
+            Some(mode) => Err(crate::Error::DataInvalid {
+                message: format!("Invalid incremental-between-scan-mode '{mode}'"),
+                source: None,
             }),
         }
     }
@@ -791,16 +812,23 @@ impl<'a> CoreOptions<'a> {
         let Some(raw) = self.options.get(INCREMENTAL_BETWEEN_OPTION) else {
             return Ok(None);
         };
-        raw.trim_end_matches(',')
+        let window = raw
+            .trim_end_matches(',')
             .split_once(',')
             .filter(|(_, end)| !end.contains(','))
-            .map(Some)
             .ok_or_else(|| crate::Error::DataInvalid {
                 message: format!(
                     "incremental-between requires two snapshot IDs or tags, got '{raw}'"
                 ),
                 source: None,
-            })
+            })?;
+        if window.0.trim().is_empty() || window.1.trim().is_empty() {
+            return Err(crate::Error::DataInvalid {
+                message: "Tag name shouldn't be blank.".into(),
+                source: None,
+            });
+        }
+        Ok(Some(window))
     }
 
     /// The numeric timestamp window supported by PyPaimon. Snapshot resolution
@@ -1581,33 +1609,6 @@ impl<'a> CoreOptions<'a> {
             .and_then(|v| v.parse().ok())
     }
 
-    pub(crate) fn configured_time_travel_selectors(&self) -> Vec<&'static str> {
-        let mut selectors = Vec::with_capacity(6);
-        if self.options.contains_key(SCAN_TIMESTAMP_MILLIS_OPTION) {
-            selectors.push(SCAN_TIMESTAMP_MILLIS_OPTION);
-        }
-        if self.options.contains_key(SCAN_TIMESTAMP_OPTION) {
-            selectors.push(SCAN_TIMESTAMP_OPTION);
-        }
-        if self.options.contains_key(SCAN_WATERMARK_OPTION) {
-            selectors.push(SCAN_WATERMARK_OPTION);
-        }
-        if self.options.contains_key(SCAN_VERSION_OPTION) {
-            selectors.push(SCAN_VERSION_OPTION);
-        }
-        if self.options.contains_key(SCAN_SNAPSHOT_ID_OPTION) {
-            selectors.push(SCAN_SNAPSHOT_ID_OPTION);
-        }
-        if self.options.contains_key(SCAN_TAG_NAME_OPTION) {
-            selectors.push(SCAN_TAG_NAME_OPTION);
-        }
-        selectors
-    }
-
-    /// Validates and normalizes the internal time-travel selector.
-    ///
-    /// This is the semantic owner for selector mutual exclusion and strict
-    /// numeric parsing.
     /// Fails when these options forbid the read outright, or ask for
     /// something a table engine cannot honor: a scan option this client does
     /// not support, or a historical state. Dropping any of them would answer
@@ -1634,11 +1635,17 @@ impl<'a> CoreOptions<'a> {
     /// Whether the table has a point-in-time selector, including a malformed
     /// one. Mirrors Java TimeTravelUtil.hasTimeTravelOptions.
     pub fn has_time_travel_selector(&self) -> bool {
-        !self.configured_time_travel_selectors().is_empty()
+        TIME_TRAVEL_KEYS
+            .iter()
+            .any(|key| self.options.contains_key(*key))
     }
 
     pub(crate) fn try_time_travel_selector(&self) -> crate::Result<Option<TimeTravelSelector<'a>>> {
-        let selectors = self.configured_time_travel_selectors();
+        let selectors: Vec<_> = TIME_TRAVEL_KEYS
+            .iter()
+            .copied()
+            .filter(|key| self.options.contains_key(*key))
+            .collect();
         if selectors.len() > 1 {
             return Err(crate::Error::DataInvalid {
                 message: format!(
@@ -1702,6 +1709,13 @@ impl<'a> CoreOptions<'a> {
         self.options
             .get(SNAPSHOT_IGNORE_EMPTY_COMMIT_OPTION)
             .is_none_or(|value| !value.eq_ignore_ascii_case("false"))
+    }
+
+    /// Skip data files already active in the latest snapshot on APPEND. Defaults to false.
+    pub fn commit_discard_duplicate_files(&self) -> bool {
+        self.options
+            .get(COMMIT_DISCARD_DUPLICATE_FILES_OPTION)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
     pub fn commit_max_retries(&self) -> u32 {
@@ -4041,6 +4055,7 @@ mod tests {
         let options = HashMap::new();
         let core = CoreOptions::new(&options);
         assert_eq!(core.bucket(), -1);
+        assert!(!core.commit_discard_duplicate_files());
         assert_eq!(core.commit_max_retries(), 10);
         assert_eq!(core.commit_timeout_ms(), u64::MAX);
         assert_eq!(core.commit_min_retry_wait_ms(), 10);
@@ -4055,6 +4070,7 @@ mod tests {
     fn test_commit_options_custom() {
         let options = HashMap::from([
             (BUCKET_OPTION.to_string(), "4".to_string()),
+            (COMMIT_DISCARD_DUPLICATE_FILES_OPTION.into(), "TRUE".into()),
             (COMMIT_MAX_RETRIES_OPTION.to_string(), "20".to_string()),
             (COMMIT_TIMEOUT_OPTION.to_string(), "60000".to_string()),
             (COMMIT_MIN_RETRY_WAIT_OPTION.to_string(), "500".to_string()),
@@ -4068,6 +4084,7 @@ mod tests {
         ]);
         let core = CoreOptions::new(&options);
         assert_eq!(core.bucket(), 4);
+        assert!(core.commit_discard_duplicate_files());
         assert_eq!(core.commit_max_retries(), 20);
         assert_eq!(core.commit_timeout_ms(), 60_000);
         assert_eq!(core.commit_min_retry_wait_ms(), 500);
@@ -4374,8 +4391,23 @@ mod tests {
     }
 
     #[test]
+    fn reject_unknown_incremental_modes_as_invalid_options() {
+        let mut options =
+            HashMap::from([("incremental-between-scan-mode".into(), "invalid".into())]);
+        assert!(matches!(
+            CoreOptions::new(&options).incremental_event_mode(),
+            Err(crate::Error::DataInvalid { .. })
+        ));
+        options.insert("incremental-between-scan-mode".into(), "diff".into());
+        assert!(matches!(
+            CoreOptions::new(&options).incremental_event_mode(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
     fn incremental_options_require_a_single_well_formed_window() {
-        for value in ["1", "1,2,3", "start,"] {
+        for value in ["1", "1,2,3", "start,", ",2", " ,end", "start, "] {
             let options = HashMap::from([("incremental-between".into(), value.into())]);
             assert!(CoreOptions::new(&options).validate_scan_options().is_err());
         }
@@ -4510,15 +4542,10 @@ mod tests {
 
     #[test]
     fn latest_delta_rejects_companion_options() {
-        for key in SCAN_SELECTORS
-            .iter()
-            .copied()
-            .filter(|k| *k != SCAN_MODE_OPTION)
-            .chain([
-                INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
-                INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION,
-            ])
-        {
+        for key in scan_selectors().filter(|k| *k != SCAN_MODE_OPTION).chain([
+            INCREMENTAL_BETWEEN_SCAN_MODE_OPTION,
+            INCREMENTAL_BETWEEN_TAG_TO_SNAPSHOT_OPTION,
+        ]) {
             let options = HashMap::from([
                 ("scan.mode".into(), "latest-delta".into()),
                 (key.into(), "1".into()),

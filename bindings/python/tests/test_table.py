@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table, TableSchema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -123,6 +123,8 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
     for path in (str(root), root.as_uri()):
         table = Table.from_path(path, options={})
         assert table.schema().comment() == "latest"
+        assert table.identifier() == main.identifier()
+        assert table.uuid() == main.uuid()
         assert table.latest_snapshot().id() == 2
         assert table.get_schema(0) is not None
         assert table.latest_snapshot(branch="blue").id() == 1
@@ -131,6 +133,27 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
     (root / "schema" / "schema-4").write_text("{")
     with pytest.raises(ValueError, match="parse schema"):
         Table.from_path(str(root))
+
+
+@pytest.mark.parametrize("directory, database", [("analytics.v2.db", "analytics.v2"), ("data", "unknown")])
+def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables, directory, database):
+    main, _, _ = branch_tables
+    name = "events.v2$branch_archive"
+    root = tmp_path / directory / name
+    shutil.copytree(main.location(), root)
+    full_name = name if database == "unknown" else f"{database}.{name}"
+    os.utime(root / "schema" / "schema-0", (1700000000, 1700000000))
+    table = Table.from_path(str(root) + "/")
+    restored = Table.from_resolved_schema(str(root), table.schema_json())
+    for view in (table, restored):
+        assert view.identifier() == full_name
+        assert view.identifier_parts() == (database, name)
+        assert view.branch() == "main"
+        assert view.uuid() == f"{full_name}.1700000000000"
+        assert view.latest_snapshot().id() == 2
+    blue = Table.from_resolved_schema(str(root), table.schema_json(), branch="blue")
+    assert blue.uuid().startswith(f"{full_name}$branch_blue.")
+    assert blue.latest_snapshot().id() == 1
 
 
 def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
@@ -144,6 +167,18 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
     assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
     assert Table.from_path(str(literal)).latest_snapshot() is None
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None
+
+
+@pytest.mark.parametrize("options, error", [
+    ({"scan.snapshot-id": "999"}, "Snapshot 999 does not exist"),
+    ({"scan.snapshot-id": "1", "scan.tag-name": "main"}, "Only one time-travel selector"),
+])
+def test_copy_defers_selector_errors_to_scan(branch_tables, options, error):
+    main, _, _ = branch_tables
+    view = main.copy(options)
+    assert options.items() <= view.schema().options().items()
+    with pytest.raises(ValueError, match=error):
+        view.new_read_builder().new_scan().plan()
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
@@ -173,15 +208,11 @@ def test_log_branch_version_resolved_locally(branch_tables, tag_on_main, name):
 
 
 @pytest.mark.parametrize("name", ["audit_log", "binlog"])
-def test_log_branch_persisted_tag_is_local(branch_tables, tmp_path, name):
+def test_log_branch_dynamic_tag_applies_to_both_branches(branch_tables, name):
     main, blue, _ = branch_tables
     main.create_tag("release", 1)
     blue.create_tag("release", 1)
-    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
-    catalog.alter_table("bdb.t$branch_blue", json.dumps([
-        dict(action="setOption", key="scan.tag-name", value="release"),
-    ]))
-    view = catalog.get_table("bdb.t$branch_blue").copy({"scan.fallback-branch": "main"})
+    view = blue.copy({"scan.fallback-branch": "main"})
     assert view.new_system_read(name).read().num_rows == 2
     pinned = view.copy({"scan.tag-name": "release"})
     assert pinned.new_system_read(name).read().num_rows == 1
@@ -260,13 +291,13 @@ def test_log_branch_uses_fallback_tag_schema(branch_tables, tmp_path, name):
 
     main, _, backup = branch_tables
     append(backup, id=ints(3), dt=pa.array(["extra"]))
+    main.create_tag("release", 2)
     backup.create_tag("release", 1)
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.alter_table("bdb.t$branch_empty", json.dumps([
         dict(action="addColumn", fieldNames=["extra"], dataType="INT"),
-        dict(action="setOption", key="scan.tag-name", value="release"),
     ]))
-    selected = main.copy({"scan.fallback-branch": "empty"})
+    selected = main.copy({"scan.fallback-branch": "empty", "scan.tag-name": "release"})
     rows = selected.new_system_read(name).read()
     assert sorted(rows.column("id").to_pylist()) == ([[1], [2], [3]] if name == "binlog" else [1, 2, 3])
 
@@ -688,6 +719,78 @@ def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
     assert main.snapshot_for_scan({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).id() == 1
 
 
+def test_read_builder_validates_snapshot_options(branch_tables):
+    main, _, _ = branch_tables
+    first = main.earliest_snapshot()
+    for options in ({"scan.mode": "compacted-full"}, {"scan.snapshot-id": "1", "scan.tag-name": "other"}):
+        schema = json.loads(main.schema_json())
+        schema["options"].update(options)
+        view = main.copy_with_resolved_schema(json.dumps(schema))
+        with pytest.raises(ValueError, match="scan.mode|selector"):
+            view.new_read_builder().with_snapshot(first)
+
+
+def test_pin_batch_scan_restores_tag_range_from_options_and_snapshot(branch_tables):
+    main, _, _ = branch_tables
+    main.create_tag("start", 1)
+    options = {"incremental-between": "start,main", "incremental-between-tag-to-snapshot": "true"}
+    import pickle
+
+    head = main.latest_snapshot()
+    restored = pickle.loads(pickle.dumps(head))
+    for snapshot in (head, restored):
+        builder = main.copy(options).new_read_builder().with_snapshot(snapshot)
+        scan = builder.new_scan()
+        assert len(scan.plan_files().files()) == 1
+        assert [row["id"] for batch in builder.new_read().read_arrow(scan.plan().splits())
+                for row in batch.to_pylist()] == [2]
+    earlier = main.copy(options).new_read_builder().with_snapshot(main.earliest_snapshot())
+    assert not earlier.new_scan().plan().splits()
+
+
+def test_pin_batch_scan_caps_delta_and_creation_time(branch_tables):
+    main, _, _ = branch_tables
+    first = main.earliest_snapshot()
+    delta = main.copy({"scan.mode": "latest-delta"})
+    builder = delta.new_read_builder().with_snapshot(first)
+    scan = builder.new_scan()
+    assert not builder.with_snapshot(None).new_scan().plan().splits()
+    assert scan.plan().snapshot_id() == 1
+    events = main.new_read_builder().with_snapshot(first)
+    assert events.new_incremental_scan(0, 2).plan().snapshot_id() == 1
+    assert not events.with_snapshot(None).new_incremental_scan(0, 2).plan().splits()
+    assert delta.new_read_builder().new_scan().plan().snapshot_id() == 2
+    future = str(main.latest_snapshot().commit_time_ms() + 86400000)
+    for key in ("scan.file-creation-time-millis", "scan.creation-time-millis"):
+        builder = main.copy({key: future}).new_read_builder().with_snapshot(first)
+        assert not builder.new_scan().plan().splits()
+        assert not builder.new_scan().plan_files().files()
+    assert len(main.new_read_builder().with_snapshot(first).new_scan().plan().splits()) == 1
+
+
+def test_full_scan_and_window_share_the_original_table(branch_tables):
+    main, _, _ = branch_tables
+    window = main.copy({"incremental-between": "1,2"})
+    head = main.latest_snapshot()
+    builder = window.new_read_builder().with_snapshot(head)
+    delta = builder.new_scan()
+    full = builder.with_full_scan().new_scan()
+
+    assert len(full.plan_files().files()) == 2
+    assert sorted(row["id"] for batch in builder.new_read().read_arrow(full.plan().splits())
+                  for row in batch.to_pylist()) == [1, 2]
+    assert len(delta.plan_files().files()) == 1
+    assert len(window.new_read_builder().new_scan().plan_files().files()) == 1
+
+
+def test_metadata_reads_capture_their_own_snapshot(branch_tables):
+    main, _, _ = branch_tables
+    first = main.earliest_snapshot()
+    assert main.new_system_read("files").with_snapshot(None).read().num_rows == 0
+    assert main.new_system_read("files").with_snapshot(first).read().num_rows == 1
+    assert main.new_system_read("files").read().num_rows == 2
+
+
 def test_branch_history_boundaries(branch_tables):
     main, blue, empty = branch_tables
     first = main.earliest_snapshot()
@@ -988,6 +1091,11 @@ def test_consumer_manager_is_branch_local_and_expires_by_file_time(branch_tables
     assert main.consumer_manager(branch="blue").get("a") == 5
     assert blue.consumer_manager(branch="main").list_all() == {"a": 3, "ab": 2}
     assert manager.min_next_snapshot() == 2
+    for pattern in ("", "   "):
+        manager.clear(pattern)
+    with pytest.raises(TypeError):
+        manager.clear(None)
+    assert manager.list_all() == {"a": 3, "ab": 2}
     manager.clear("a.*", "a")
     assert manager.list_all_ids() == ["a"]
     directory = Path(main.location()) / "consumer"
@@ -1024,6 +1132,18 @@ def test_consumer_expiry_distinguishes_trailing_spaces(branch_tables):
     assert manager.get("job") == 12
     assert not old.exists()
     assert manager.list_all_ids() == ["job"]
+
+
+def test_filesystem_partition_spec_uses_schema_order(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, z INT, a INT) PARTITIONED BY (z, a)")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 42, 11), (2, 43, 22)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    rows, token = catalog.list_partitions_paged("db.t", max_results=1)
+    assert token is None
+    assert [list(part["spec"]) for part in json.loads(rows)] == [["z", "a"], ["z", "a"]]
 
 
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):
@@ -1139,3 +1259,173 @@ def test_invalid_identifier_types(tmp_path, identifier):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     with pytest.raises(TypeError):
         catalog.get_table(identifier)
+
+
+def test_dynamic_options_across_branch_copies(branch_tables):
+    main, _, _ = branch_tables
+    assert main.copy({"type": "TABLE"}).schema_json() == main.schema_json()
+    schema = TableSchema.copy_with_options(main.schema_json(), {"read.batch-size": "42"})
+    assert schema.options()["read.batch-size"] == "42"
+    view = main.copy({"read.batch-size": "7", "read.parallelism": "2"})
+    updated = view.copy({"read.parallelism": None}).copy({"branch": "blue"})
+    options = json.loads(updated.schema_json())["options"]
+    assert updated.branch() == "blue"
+    assert options["read.batch-size"] == "7" and "read.parallelism" not in options
+    assert updated.copy({"branch": None}).branch() == "main"
+    for key, value in [
+        ("bucket", "13"),
+        ("video-frame-field", "id"),
+        ("data-file.path-directory", "/other"),
+        ("partial-update.remove-record-on-delete", "true"),
+    ]:
+        with pytest.raises(ValueError, match=key):
+            main.copy({key: value})
+    auth = main.copy({"query-auth.enabled": "true"})
+    with pytest.raises(ValueError, match="query-auth.enabled"):
+        auth.copy({"query-auth.enabled": None})
+
+
+def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, seq INT, PRIMARY KEY (id) NOT ENFORCED)
+        WITH ('bucket'='1', 'write-only'='true', 'sequence.field'='seq')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 10)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("default.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["seq"], newName="rev"),
+        dict(action="setOption", key="bucket", value="2"),
+    ]))
+    table = catalog.get_table("default.t")
+    options = {"scan.snapshot-id": "1"}
+    schema = TableSchema.copy_with_options(table.schema_json(), options)
+    assert schema.options()["scan.snapshot-id"] == "1"
+    assert schema.options()["sequence.field"] == "rev"
+    assert schema.fields()[1].name() == "rev"
+    assert schema.options()["bucket"] == "2"
+
+    selected = table.copy(options)
+    historical = selected.schema()
+    assert historical.fields()[1].name() == "seq"
+    assert historical.options()["sequence.field"] == "seq"
+    assert historical.options()["bucket"] == "2"
+
+    override = table.copy({"sequence.field": "id"})
+    assert override.copy(options).schema().options()["sequence.field"] == "id"
+    refreshed = selected.copy_with_latest_schema().schema()
+    assert refreshed.fields()[1].name() == "rev"
+    assert refreshed.options()["sequence.field"] == "seq"
+
+
+def test_captured_snapshot_uses_input_table_schema(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT)")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.alter_table("default.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["id"], newName="renamed"),
+    ]))
+    ctx.sql("INSERT INTO paimon.default.t VALUES (2)")
+    table = catalog.get_table("default.t")
+    snapshot = table.snapshots_by_id([1])[0]
+    historical = table.copy({"scan.snapshot-id": "1"})
+    (Path(table.location()) / "snapshot" / "snapshot-1").unlink()
+
+    for source, column in [(table, "renamed"), (historical, "id")]:
+        read = source.new_read_builder().with_snapshot(snapshot)
+        plan = read.new_scan().plan()
+        assert plan.snapshot_id() == 1
+        assert source.schema().fields()[0].name() == column
+        batches = read.new_read().read_arrow(plan.splits())
+        assert [row for batch in batches for row in batch.to_pylist()] == [{column: 1}]
+    assert table.new_read_builder().new_scan().plan().snapshot_id() == 2
+
+
+def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
+    main, blue, _ = branch_tables
+    root = Path(main.location())
+    schema = json.loads(main.schema_json())
+    schema.update(id=1, comment="new schema")
+    schema["options"].update({
+        "read.batch-size": "111", "sequence.field.sort-order": "descending",
+        "partition.default-name": "LATEST", "read.parallelism": "4",
+    })
+    (root / "schema" / "schema-1").write_text(json.dumps(schema))
+    current = main.copy({"read.batch-size": "7", "read.parallelism": None})
+    refreshed = current.copy_with_latest_schema()
+    assert refreshed.schema().comment() == "new schema"
+    assert current.schema().comment() != "new schema"
+    assert refreshed.schema().options()["read.batch-size"] == "7"
+    assert "read.parallelism" not in current.schema().options()
+    assert refreshed.schema().options()["read.parallelism"] == "4"
+    assert refreshed.schema().options()["sequence.field.sort-order"] == "descending"
+    assert blue.copy_with_latest_schema().branch() == "blue"
+    assert json.loads(blue.copy_with_latest_schema().schema_json())["id"] == 0
+    restored = Table.from_resolved_schema(str(root), current.schema_json())
+    assert restored.copy_with_latest_schema().schema().options() == refreshed.schema().options()
+
+    selected = refreshed.copy({"scan.snapshot-id": "1"}).copy_with_latest_schema()
+    assert selected.schema().comment() == "new schema"
+    assert selected.new_read_builder().new_scan().plan().snapshot_id() == 1
+
+
+def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
+    main, _, _ = branch_tables
+    snapshot = main.snapshots_by_id([1])[0]
+    view = main.copy({"partition.default-name": "override", "incremental-between": "1,2"})
+    read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
+    assert read.new_scan().plan().snapshot_id() == 1
+    assert view.schema().options()["partition.default-name"] == "override"
+    assert view.schema().options()["incremental-between"] == "1,2"
+    assert "scan.snapshot-id" not in view.schema().options()
+    assert view.new_read_builder().new_scan().plan().snapshot_id() == 2
+
+
+def test_physical_manifest_readers(branch_tables):
+    main, _, _ = branch_tables
+    snapshot = main.latest_snapshot()
+    metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
+    assert metas and main.read_manifest(metas[0].file_name)
+    assert main.read_snapshot_entries(snapshot)
+    assert not main.read_index_manifest("absent")
+    with pytest.raises(ValueError, match="manifest file name"):
+        main.read_manifest("../other")
+
+
+def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
+    main, blue, _ = branch_tables
+    logs = main.changelog_manager()
+    branch = blue.changelog_manager()
+    assert logs.list_ids() == []
+    assert logs.latest_id() is None
+    assert logs.earliest_id() is None
+    assert logs.get(1) is None
+    first, second = main.snapshots_by_id([1, 2])
+    logs.commit(1, first)
+    logs.set_earliest_hint(1)
+    logs.set_latest_hint(1)
+    logs.commit(2, second)
+    assert logs.exists(2)
+    assert logs.latest_id() == 2
+    assert logs.earliest_id() == 1
+    assert logs.list_ids() == [1, 2]
+    assert [log.id() for log in logs.list_all()] == [1, 2]
+    assert logs.get(2).id() == second.id()
+    assert branch.list_ids() == []
+    branch.commit(1, first)
+    directory = Path(main.location()) / "changelog"
+    assert json.loads((directory / "changelog-2").read_text())["id"] == 2
+    (directory / "changelog-1").unlink()
+    (directory / "changelog-ignored").touch()
+    (directory / "LATEST").write_text("invalid")
+    assert logs.latest_id() == logs.earliest_id() == 2
+    assert logs.get(1) is None
+    assert branch.get(1).id() == 1
+    logs.set_earliest_hint(None)
+    logs.set_latest_hint(None)
+    assert not (directory / "LATEST").exists()
+    assert not (directory / "EARLIEST").exists()
+    (directory / "changelog-2").write_text("{")
+    with pytest.raises(ValueError, match="Invalid changelog"):
+        logs.list_all()

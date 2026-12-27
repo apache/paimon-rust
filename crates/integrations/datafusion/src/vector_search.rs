@@ -57,7 +57,7 @@ use paimon::spec::{
 };
 use paimon::table::{GlobalIndexResult, Table};
 
-use crate::error::{to_datafusion_error, to_datafusion_table_error};
+use crate::error::to_datafusion_error;
 use crate::filter_pushdown::ranked_full_text_predicate;
 use crate::runtime::{await_with_runtime, block_on_with_runtime};
 use crate::table::{datafusion_read_fields, PaimonTableProvider};
@@ -525,11 +525,7 @@ impl VectorSearchExec {
         &self,
         batch_size: usize,
     ) -> DFResult<BoxStream<'static, DFResult<RecordBatch>>> {
-        let snapshot = await_with_runtime(self.table.resolve_read_snapshot())
-            .await
-            .map_err(|error| to_datafusion_table_error(error, self.table.identifier()))?;
-        let search_table = self.table.copy_with_pinned_snapshot(snapshot.as_ref());
-
+        let search_table = &self.table;
         let result = await_with_runtime(async {
             let mut builder = search_table.new_vector_search_builder();
             builder
@@ -557,15 +553,10 @@ impl VectorSearchExec {
         }
         // A pushed LIMIT can truncate ranked row IDs before planning the read.
         if self.params.limit.is_none() && self.output_limit.is_none() {
-            return read_range_hits(
-                &search_table,
-                result,
-                self.output_schema.clone(),
-                batch_size,
-            )
-            .await;
+            return read_range_hits(search_table, result, self.output_schema.clone(), batch_size)
+                .await;
         }
-        let batch = self.read_top_k(&search_table, result).await?;
+        let batch = self.read_top_k(search_table, result).await?;
         Ok(stream::iter([Ok(batch)]).boxed())
     }
 
@@ -582,6 +573,7 @@ impl VectorSearchExec {
                 _ => batch,
             });
         }
+        let head = result.read_snapshot().cloned();
         let mut search_result = result.into_row_ids().map_err(to_datafusion_error)?;
 
         // Apply the outer LIMIT by truncating the ranked result *before* reading, so a
@@ -600,6 +592,9 @@ impl VectorSearchExec {
         let row_ranges = search_result.to_row_ranges().map_err(to_datafusion_error)?;
         let batches = await_with_runtime(async {
             let mut read_builder = search_table.new_read_builder();
+            if let Some(head) = head {
+                read_builder.with_snapshot(head).with_full_scan();
+            }
             read_builder
                 .with_read_type(read_fields)
                 .with_row_ranges(row_ranges);
@@ -766,8 +761,11 @@ pub(crate) async fn read_range_hits(
             })
             .boxed());
     }
-    let scan = table
-        .new_read_builder()
+    let mut builder = table.new_read_builder();
+    if let Some(head) = result.read_snapshot() {
+        builder.with_snapshot(head.clone()).with_full_scan();
+    }
+    let scan = builder
         .with_read_type(fields.clone())
         .new_scan()
         .with_global_index_result(result)

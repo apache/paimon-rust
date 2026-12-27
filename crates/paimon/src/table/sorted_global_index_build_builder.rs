@@ -28,7 +28,8 @@ use planning::SortedGlobalIndexShard;
 use validation::*;
 
 use super::global_index_build_common::{
-    indexed_row_ranges, matching_index_meta, validate_existing_index_overlap, IndexColumns,
+    indexed_row_ranges, matching_index_meta, validate_existing_index_overlap, IndexBuildRead,
+    IndexColumns,
 };
 use super::global_index_schema::GlobalIndexSchema;
 use super::global_index_types::{
@@ -119,10 +120,10 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         )
     }
 
-    pub(super) async fn prepare(&self) -> Result<(Option<i64>, Vec<CommitMessage>)> {
-        // Building the index scans the table's rows.
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
-
+    pub(super) async fn prepare(
+        &self,
+        read: &IndexBuildRead,
+    ) -> Result<(Option<i64>, Vec<CommitMessage>)> {
         self.table.ensure_not_branch_reference_for_write()?;
 
         let index_type = normalize_queryable_global_index_type(&self.index_type).ok_or_else(|| {
@@ -229,6 +230,11 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             HashSet::new()
         };
         let mut index_schema = GlobalIndexSchema::new(self.table);
+        // An explicit build should restore exact lookup coverage. Automatic
+        // maintenance keeps legacy shards until an explicit rebuild.
+        if self.view.is_none() {
+            index_schema.require_bitmap_schema(index_field.id());
+        }
         let mut retained_indexes = Vec::new();
         let mut replaced_by_bucket = HashMap::new();
         let unpartitioned = self.table.schema().partition_keys().is_empty();
@@ -313,7 +319,7 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         let mut messages = Vec::with_capacity(shard_count);
         for shard in shards {
             let index_files = match self
-                .build_index_files(&shard, &index_fields, &write_options)
+                .build_index_files(read, &shard, &index_fields, &write_options)
                 .await
             {
                 Ok(index_file) => index_file,

@@ -136,6 +136,15 @@ jobs:
           cargo fetch --locked
           python3 scripts/release_licenses.py --stage-python ${{ matrix.rust_target }}
 
+      - name: Install host libclang for Vortex bindgen
+        if: runner.os == 'Linux'
+        run: |
+          # Both manylinux builds run bindgen on the x86_64 host, even when targeting ARM.
+          python -m pip install --no-deps --only-binary=:all: --target target/libclang \
+            --require-hashes -r /dev/stdin <<'EOF'
+          libclang==18.1.1 --hash=sha256:c533091d8a3bbf7460a00cb6c1a71da93bffe148f172c7d03b1c31fbf8aa2a0b
+          EOF
+
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: v1.14.1
@@ -145,6 +154,9 @@ jobs:
           args: --release --locked -o dist
           manylinux: ${{ matrix.manylinux || 'auto' }}
           before-script-linux: |
+            export LIBCLANG_PATH="${{ github.workspace }}/target/libclang/clang/native"
+            test -f "$LIBCLANG_PATH/libclang.so"
+
             # Install OpenSSL for x86_64 (manylinux2014 with OpenSSL 1.1)
             if [ "${{ matrix.rust_target }}" = "x86_64-unknown-linux-gnu" ]; then
               yum install -y openssl11-devel
