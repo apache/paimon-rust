@@ -715,14 +715,16 @@ impl FromStr for BinaryType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(BinaryType { nullable, length })
+        Self::with_nullable(nullable, length)
     }
 }
 
 impl BinaryType {
     pub const MIN_LENGTH: usize = 1;
 
-    pub const MAX_LENGTH: usize = usize::MAX;
+    // Aligned with Java `BinaryType.MAX_LENGTH = Integer.MAX_VALUE`, which Java's
+    // `DataTypeJsonParser` cannot exceed either.
+    pub const MAX_LENGTH: usize = i32::MAX as usize;
 
     pub const DEFAULT_LENGTH: usize = 1;
 
@@ -731,9 +733,13 @@ impl BinaryType {
     }
 
     pub fn with_nullable(nullable: bool, length: usize) -> Result<Self, Error> {
-        if length < Self::MIN_LENGTH {
+        if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&length) {
             return DataTypeInvalidSnafu {
-                message: "Binary string length must be at least 1.".to_string(),
+                message: format!(
+                    "Binary string length must be between {} and {} (both inclusive).",
+                    Self::MIN_LENGTH,
+                    Self::MAX_LENGTH
+                ),
             }
             .fail();
         }
@@ -938,7 +944,7 @@ impl FromStr for CharType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(CharType { nullable, length })
+        Self::with_nullable(nullable, length)
     }
 }
 
@@ -947,7 +953,9 @@ impl CharType {
 
     pub const MIN_LENGTH: usize = 1;
 
-    pub const MAX_LENGTH: usize = 255;
+    // Aligned with Java `CharType.MAX_LENGTH = Integer.MAX_VALUE`, so a table
+    // created by Java with a wider CHAR stays readable.
+    pub const MAX_LENGTH: usize = i32::MAX as usize;
 
     pub fn new(length: usize) -> Result<Self, Error> {
         Self::with_nullable(true, length)
@@ -956,7 +964,11 @@ impl CharType {
     pub fn with_nullable(nullable: bool, length: usize) -> Result<Self, Error> {
         if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&length) {
             return DataTypeInvalidSnafu {
-                message: "Char string length must be between 1 and 255.".to_string(),
+                message: format!(
+                    "Char string length must be between {} and {} (both inclusive).",
+                    Self::MIN_LENGTH,
+                    Self::MAX_LENGTH
+                ),
             }
             .fail();
         }
@@ -1361,10 +1373,7 @@ impl FromStr for LocalZonedTimestampType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(LocalZonedTimestampType {
-            nullable,
-            precision,
-        })
+        Self::with_nullable(nullable, precision)
     }
 }
 
@@ -1511,10 +1520,7 @@ impl FromStr for TimeType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(TimeType {
-            nullable,
-            precision,
-        })
+        Self::with_nullable(nullable, precision)
     }
 }
 
@@ -1614,10 +1620,7 @@ impl FromStr for TimestampType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(TimestampType {
-            nullable,
-            precision,
-        })
+        Self::with_nullable(nullable, precision)
     }
 }
 
@@ -1773,7 +1776,7 @@ impl FromStr for VarBinaryType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(VarBinaryType { nullable, length })
+        Self::try_new(nullable, length)
     }
 }
 
@@ -1791,9 +1794,13 @@ impl VarBinaryType {
     }
 
     pub fn try_new(nullable: bool, length: u32) -> Result<Self, Error> {
-        if length < Self::MIN_LENGTH {
+        if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&length) {
             return DataTypeInvalidSnafu {
-                message: "VarBinary string length must be at least 1.".to_string(),
+                message: format!(
+                    "VarBinary string length must be between {} and {} (both inclusive).",
+                    Self::MIN_LENGTH,
+                    Self::MAX_LENGTH
+                ),
             }
             .fail();
         }
@@ -1878,7 +1885,7 @@ impl FromStr for VarCharType {
 
         let nullable = !s[close_bracket..].contains("NOT NULL");
 
-        Ok(VarCharType { nullable, length })
+        Self::with_nullable(nullable, length)
     }
 }
 
@@ -3036,6 +3043,8 @@ mod tests {
 
         assert_eq!(VarCharType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE);
         assert_eq!(VarBinaryType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE);
+        assert_eq!(CharType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE as usize);
+        assert_eq!(BinaryType::MAX_LENGTH, JAVA_INTEGER_MAX_VALUE as usize);
 
         assert_eq!(VarCharType::string_type().to_string(), STRING_TYPE_NAME);
 
@@ -3452,5 +3461,69 @@ mod tests {
         assert!(serde_json::from_str::<DataType>(r#"{"type":"TUPLE","element":"INT"}"#).is_err());
         assert!(serde_json::from_str::<DataType>(r#"{"element":"INT"}"#).is_err());
         assert!(serde_json::from_str::<DataType>("7").is_err());
+    }
+
+    #[test]
+    fn test_datatype_parse_rejects_out_of_range_parameters() {
+        for invalid in [
+            "VARCHAR(0)",
+            "VARCHAR(4294967295)",
+            "CHAR(0)",
+            "BINARY(0)",
+            "BINARY(2147483648)",
+            "VARBINARY(0)",
+            "VARBINARY(2147483648)",
+            "TIME(10)",
+            "TIMESTAMP(10)",
+            "TIMESTAMP_LTZ(10)",
+            "TIMESTAMP(10) WITH LOCAL TIME ZONE",
+        ] {
+            assert!(
+                serde_json::from_value::<DataType>(serde_json::json!(invalid)).is_err(),
+                "{invalid} must be rejected"
+            );
+        }
+
+        for valid in [
+            "VARCHAR(1)",
+            "VARCHAR(2147483647)",
+            "CHAR(1)",
+            "CHAR(255)",
+            "CHAR(256)",
+            "CHAR(2147483647)",
+            "BINARY(1)",
+            "BINARY(2147483647)",
+            "VARBINARY(1)",
+            "VARBINARY(2147483647)",
+            "TIME(9)",
+            "TIMESTAMP(9)",
+            "TIMESTAMP_LTZ(9)",
+        ] {
+            assert!(
+                serde_json::from_value::<DataType>(serde_json::json!(valid)).is_ok(),
+                "{valid} must stay valid"
+            );
+        }
+    }
+
+    /// Java allows `CHAR` up to `Integer.MAX_VALUE`, so a schema persisted by
+    /// Java must keep loading.
+    #[test]
+    fn test_stored_schema_with_java_char_length_loads() {
+        let schema: crate::spec::TableSchema = serde_json::from_value(serde_json::json!({
+            "version": 3,
+            "id": 0,
+            "fields": [{"id": 0, "name": "c", "type": "CHAR(256)"}],
+            "highestFieldId": 0,
+            "partitionKeys": [],
+            "primaryKeys": [],
+            "options": {}
+        }))
+        .unwrap();
+
+        assert_eq!(
+            schema.fields()[0].data_type(),
+            &DataType::Char(CharType::new(256).unwrap())
+        );
     }
 }
