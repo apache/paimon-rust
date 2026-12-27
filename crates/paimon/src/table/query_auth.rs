@@ -108,6 +108,31 @@ impl QueryAuthGrant {
         &self.rules
     }
 
+    /// Include hidden row-filter inputs and masks used by the projection or predicates.
+    pub(super) fn extend_read_field_ids(
+        &self,
+        table: &super::Table,
+        predicates: &[crate::spec::Predicate],
+        ids: &mut std::collections::HashSet<i32>,
+    ) {
+        let fields = self.fields(table);
+        let mut columns = self.rules.filter_columns();
+        let predicate_names = leaf_names(predicates);
+        for mask in &self.rules.masks {
+            let field = &fields[mask.column];
+            if ids.contains(&field.id()) || predicate_names.contains(field.name()) {
+                columns.insert(mask.column);
+                columns.extend(mask_inputs(mask));
+            }
+        }
+        ids.extend(
+            columns
+                .into_iter()
+                .filter_map(|i| fields.get(i))
+                .map(|f| f.id()),
+        );
+    }
+
     pub(crate) fn select(&self) -> Option<&[String]> {
         self.select.as_deref()
     }

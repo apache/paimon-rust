@@ -2419,27 +2419,7 @@ impl<'a> PaimonTableScan<'a> {
         }
         // Keep files for every column used by the rules.
         if let Some(ids) = scan.projected_read_field_ids.as_mut() {
-            let ids = Arc::make_mut(ids);
-            let mut columns = rules.filter_columns();
-            let mut visible = super::query_auth::leaf_names(&self.data_predicates);
-            visible.extend(
-                fields
-                    .iter()
-                    .filter(|field| ids.contains(&field.id()))
-                    .map(|field| field.name().to_string()),
-            );
-            for mask in &rules.masks {
-                if visible.contains(fields[mask.column].name()) {
-                    columns.insert(mask.column);
-                    columns.extend(super::query_auth::mask_inputs(mask));
-                }
-            }
-            ids.extend(
-                columns
-                    .into_iter()
-                    .filter_map(|i| fields.get(i))
-                    .map(|f| f.id()),
-            );
+            grant.extend_read_field_ids(&self.table, &self.data_predicates, Arc::make_mut(ids));
         }
         scan
     }

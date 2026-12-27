@@ -46,11 +46,20 @@ pub async fn validate_split_schema(
             continue;
         }
         let ids = requested.get_or_init(|| {
-            super::read_builder::projected_read_field_ids_with_predicates(
+            let mut ids = super::read_builder::projected_read_field_ids_with_predicates(
                 Some(read.read_type()),
                 read.data_predicates(),
                 schema.fields(),
-            )
+            )?;
+            // A restricted read requires the same grant on every split.
+            if let Some(grant) = splits
+                .iter()
+                .filter_map(crate::DataSplit::query_auth_grant)
+                .find(|grant| !grant.is_unrestricted())
+            {
+                grant.extend_read_field_ids(table, read.data_predicates(), &mut ids);
+            }
+            Some(ids)
         });
         let newer = table.schema_manager().schema(file.schema_id).await?;
         let written = super::data_evolution_reader::resolve_field_ids(file, newer.fields())?;
@@ -79,6 +88,83 @@ pub async fn validate_split_schema(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stale_reader_checks_hidden_rule_columns_in_partial_files() {
+    use super::query_auth::{QueryAuthGrant, Rules};
+    use super::table_read::tests::{file, split};
+    use crate::spec::{
+        BigIntType, DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema,
+    };
+    use std::sync::Arc;
+
+    let schema = |id, score| {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("score", score)
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .build()
+            .unwrap();
+        TableSchema::new(id, &schema)
+    };
+    let table = Table::new(
+        crate::io::FileIOBuilder::new("memory").build().unwrap(),
+        crate::catalog::Identifier::new("db", "t"),
+        "memory:/stale".into(),
+        schema(0, DataType::Int(IntType::new())),
+        None,
+    );
+    let newer = schema(1, DataType::BigInt(BigIntType::new()));
+    table
+        .file_io()
+        .new_output(&table.schema_manager().schema_path(1))
+        .unwrap()
+        .write(serde_json::to_vec(&newer).unwrap().into())
+        .await
+        .unwrap();
+    let fields = table.schema().fields();
+    let read = super::TableRead::new(&table, vec![fields[0].clone()], vec![]);
+    let filter = PredicateBuilder::new(fields)
+        .equal("score", Datum::Int(1))
+        .unwrap();
+    let mask = Rules::parse(
+        &crate::api::AuthTableQueryResponse {
+            filter: None,
+            column_masking: Some(std::collections::HashMap::from([(
+                "id".into(),
+                r#"{"name":"FIELD_REF","fieldRef":{"index":1,"name":"score","type":"INT"}}"#.into(),
+            )])),
+        },
+        fields,
+    )
+    .unwrap();
+    for rules in [
+        Rules {
+            filters: vec![filter.into()],
+            masks: vec![],
+        },
+        mask,
+    ] {
+        let grant = Arc::new(QueryAuthGrant::new(1, None, rules));
+        let partial = |column: &str| {
+            let mut data = file(column, 0, None);
+            data.schema_id = 1;
+            data.write_cols = Some(vec![column.into()]);
+            split(vec![data], false).planned(Some(grant.clone()))
+        };
+        validate_split_schema(&read, &[partial("id")])
+            .await
+            .unwrap();
+        let err = validate_split_schema(&read, &[partial("id"), partial("score")])
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("older schema for widened column score"));
+    }
 }
 
 mod split_output;
