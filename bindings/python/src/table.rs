@@ -466,6 +466,23 @@ impl PyTable {
         Ok(self.with_table(table))
     }
 
+    /// Keep the resolved schema when editing scan options.
+    fn copy_without_time_travel(
+        &self,
+        py: Python<'_>,
+        options: HashMap<String, Option<String>>,
+    ) -> PyResult<Self> {
+        let inner = self.native()?;
+        let table = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::copy_without_time_travel(
+                    inner, options,
+                ))
+            })
+            .map_err(copy_error)?;
+        Ok(self.with_table(table))
+    }
+
     /// The declared type, defaulting to TableType.TABLE for a file-store table.
     fn table_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let kind = self

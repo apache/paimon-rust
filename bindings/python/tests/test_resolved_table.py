@@ -76,6 +76,55 @@ def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, 
     assert _read(latest)[0] == 2
 
 
+@pytest.fixture
+def evolved_table(resolved_source):
+    root, _ = resolved_source
+    catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+    catalog.alter_table("db.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["name"], newName="renamed"),
+    ]))
+    return catalog.get_table("db.t")
+
+
+def test_copy_without_time_travel_keeps_fields_and_applies_removals(evolved_table):
+    table = evolved_table.copy({"read.batch-size": "123"})
+    pinned = table.copy_without_time_travel({"scan.snapshot-id": "1"})
+    assert _read(pinned) == (1, [{"id": 1, "renamed": "a"}])
+    selected = table.copy({"scan.snapshot-id": "1"})
+    assert _read(selected) == (1, [{"id": 1, "name": "a"}])
+    resumed = selected.copy_without_time_travel({"scan.snapshot-id": None, "read.batch-size": None})
+    assert json.loads(resumed.schema_json())["fields"] == json.loads(selected.schema_json())["fields"]
+    assert "read.batch-size" not in resumed.schema().options()
+    assert "scan.snapshot-id" not in resumed.schema().options()
+    assert _read(pickle.loads(pickle.dumps(resumed)))[0] == 2
+    assert _read(selected)[0] == 1
+    assert table.schema().options()["read.batch-size"] == "123"
+
+
+@pytest.mark.parametrize("changes", [
+    {"scan.mode": "from-snapshot"},
+    {"scan.tag-name": None, "scan.snapshot-id": "1"},
+])
+def test_copy_without_time_travel_preserves_historical_snapshot(evolved_table, changes):
+    evolved_table.create_tag("first", 1)
+    historical = evolved_table.copy({"scan.tag-name": "first"})
+    pinned = historical.copy_without_time_travel(changes)
+    expected = (1, [{"id": 1, "name": "a"}])
+    assert _read(pinned) == expected
+    assert _read(pickle.loads(pickle.dumps(pinned))) == expected
+
+
+@pytest.mark.parametrize("changes", [
+    {"scan.snapshot-id": "2"},
+    {"scan.snapshot-id": "1", "scan.tag-name": "other"},
+])
+def test_copy_without_time_travel_invalidates_changed_selection(evolved_table, changes):
+    historical = evolved_table.copy({"scan.snapshot-id": "1"})
+    changed = historical.copy_without_time_travel(changes)
+    with pytest.raises(ValueError, match="options changed after time travel"):
+        changed.new_read_builder().new_scan()
+
+
 def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
     root, schema = resolved_source
     # An external catalog has resolved a rename; on-disk data still uses `name`.

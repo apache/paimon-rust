@@ -609,6 +609,20 @@ pub async fn copy_with_resolved_schema(
 /// Apply Java's dynamic options, including removals, and resolve the selected schema.
 pub async fn copy_with_dynamic_options(
     table: &Table,
+    changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<Table> {
+    let view = copy_without_time_travel(table, changes).await?;
+    if view.object_table.is_some() {
+        return Ok(view);
+    }
+    // Java Table.copy keeps unresolved selectors for scan planning.
+    view.resolve_time_travel(false).await
+}
+
+/// Like Java FileStoreTable.copyWithoutTimeTravel, apply dynamic options to
+/// the branch schema without resolving a new snapshot or replacing its fields.
+pub async fn copy_without_time_travel(
+    table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
@@ -646,12 +660,23 @@ pub async fn copy_with_dynamic_options(
     if base.is_format_table() {
         base.ensure_format_table_partition_options_unchanged(options)?;
     }
-    if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
-    {
-        view.travel_snapshot = None;
+    if let Some(snapshot) = base.travel_snapshot() {
+        // A scan mode change leaves the point-in-time selection intact. A reader
+        // can also replace a tag or timestamp with the ID it already resolved.
+        let selector_changed = crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .any(|&key| base.schema().options().get(key) != options.get(key));
+        if selector_changed
+            && !matches!(
+                view.schema.core_options().try_time_travel_selector(),
+                Ok(Some(crate::spec::TimeTravelSelector::SnapshotId { value, .. }))
+                    if value.parse::<i64>() == Ok(snapshot.id())
+            )
+        {
+            view.travel_snapshot = None;
+        }
     }
-    // Java Table.copy keeps unresolved selectors for scan planning.
-    view.resolve_time_travel(false).await
+    Ok(view)
 }
 
 /// Change options on a resolved schema without opening a catalog or resolving a branch.
