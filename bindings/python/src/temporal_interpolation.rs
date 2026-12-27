@@ -79,11 +79,14 @@ impl Times {
                 .downcast_ref::<Int64Array>()
                 .unwrap()
                 .value(i) as i128;
-            return Ok(if a == b {
-                0.
-            } else {
-                (targets.value(i) as i128 - a) as f64 / (b - a) as f64
-            });
+            let span = b - a;
+            if span == 0 {
+                return Ok(0.);
+            }
+            // For wider spans, round the ratio only after division.
+            if span.abs() <= 1 << f64::MANTISSA_DIGITS {
+                return Ok((targets.value(i) as i128 - a) as f64 / span as f64);
+            }
         }
         self.ratio(i)?
             .to_f64()
@@ -116,45 +119,47 @@ impl Times {
         let a = cast(left, &ty).map_err(invalid)?;
         let b = cast(right, &ty).map_err(invalid)?;
         let mut result = Float64Array::builder(a.len());
-        for i in 0..a.len() {
-            let k = i / stride;
-            if a.is_null(i)
-                || b.is_null(i)
-                || self.targets.is_null(k)
-                || self.before.is_null(k)
-                || self.after.is_null(k)
-            {
-                result.append_null();
+        for k in 0..self.targets.len() {
+            if self.targets.is_null(k) || self.before.is_null(k) || self.after.is_null(k) {
+                result.append_nulls(stride);
                 continue;
             }
-            let value = if integer {
-                let x = a
-                    .as_any()
-                    .downcast_ref::<Decimal128Array>()
-                    .unwrap()
-                    .value(i);
-                let y = b
-                    .as_any()
-                    .downcast_ref::<Decimal128Array>()
-                    .unwrap()
-                    .value(i);
+            let row = k * stride..(k + 1) * stride;
+            if integer {
+                let x = a.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                let y = b.as_any().downcast_ref::<Decimal128Array>().unwrap();
                 let ratio = self.ratio(k)?;
-                let weighted = (BigRational::one() - &ratio) * BigRational::from_integer(x.into())
-                    + ratio * BigRational::from_integer(y.into());
-                weighted
-                    .to_f64()
-                    .ok_or_else(|| invalid("Invalid interpolation result"))?
-            } else {
-                let x = a.as_any().downcast_ref::<Float64Array>().unwrap().value(i);
-                let y = b.as_any().downcast_ref::<Float64Array>().unwrap().value(i);
-                let weight = self.weight(k)?;
-                if weight == 0. || x == y {
-                    x
-                } else {
-                    x * (1. - weight) + y * weight
+                let complement = BigRational::one() - &ratio;
+                for i in row {
+                    if x.is_null(i) || y.is_null(i) {
+                        result.append_null();
+                        continue;
+                    }
+                    let weighted = &complement * BigRational::from_integer(x.value(i).into())
+                        + &ratio * BigRational::from_integer(y.value(i).into());
+                    result.append_value(
+                        weighted
+                            .to_f64()
+                            .ok_or_else(|| invalid("Invalid interpolation result"))?,
+                    );
                 }
-            };
-            result.append_value(value);
+            } else {
+                let x = a.as_any().downcast_ref::<Float64Array>().unwrap();
+                let y = b.as_any().downcast_ref::<Float64Array>().unwrap();
+                let weight = self.weight(k)?;
+                for i in row {
+                    if x.is_null(i) || y.is_null(i) {
+                        result.append_null();
+                        continue;
+                    }
+                    let (x, y) = (x.value(i), y.value(i));
+                    result.append_value(if weight == 0. || x == y {
+                        x
+                    } else {
+                        x * (1. - weight) + y * weight
+                    });
+                }
+            }
         }
         let result = Arc::new(result.finish()) as ArrayRef;
         if integer {

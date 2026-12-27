@@ -22,12 +22,10 @@ from fractions import Fraction
 
 import pyarrow as pa
 import pytest
-from pypaimon_rust import temporal_match
+from pypaimon_rust import temporal_interpolate, temporal_match
 
 
 def test_interpolate_gathered_columns():
-    from pypaimon_rust import temporal_interpolate
-
     times = [pa.array([t, t, t]) for t in (2 ** 60, 2 ** 60 + 2, 2 ** 60 + 1)]
     x = pa.array([-(2 ** 63), None, 10])
     y = pa.array([2 ** 63 - 1, 2, 20])
@@ -40,6 +38,28 @@ def test_interpolate_gathered_columns():
     assert result.to_pylist() == [[1.5, 2.5], None, [2.0, None]]
     with pytest.raises(ValueError):
         temporal_interpolate(*times, x, y.slice(0, 1))
+
+
+def test_interpolate_wide_span_floats():
+    span = 2 ** 53 + 1
+    before = pa.array([0, 0])
+    after = pa.array([span, -span])
+    targets = pa.array([2 ** 52, -(2 ** 52)])
+    left = pa.array([-(2.0 ** 54)] * 2)
+    right = pa.array([2.0 ** 54] * 2)
+    assert temporal_interpolate(before, after, targets, left, right).to_pylist() == [-1.0, -1.0]
+
+
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.float64()])
+def test_interpolate_list_rows(dtype):
+    before = pa.array([0, 0, 0])
+    after = pa.array([4, 4, 4])
+    targets = pa.array([1, None, 3])
+    ty = pa.list_(dtype, 2)
+    left = pa.array([[0, 4], [0, 4], [None, 4]], type=ty)
+    right = pa.array([[4, 12], [4, 12], [4, 12]], type=ty)
+    result = temporal_interpolate(before, after, targets, left, right)
+    assert result.to_pylist() == [[1.0, 6.0], [None, None], [None, 10.0]]
 
 
 def call(times, targets, mode="nearest", starts=None, ends=None, dtype=pa.int64(), **kwargs):
