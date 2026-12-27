@@ -1754,6 +1754,9 @@ impl TableWrite {
                     }
                     let mut message = CommitMessage::new(partition_bytes, bucket, files.data_files);
                     message.new_changelog_files = files.changelog_files;
+                    if files.further_files {
+                        message.mark_further_files();
+                    }
                     messages.push(message);
                 }
                 Ok(_) => {}
@@ -1763,6 +1766,14 @@ impl TableWrite {
             }
         }
         if let Some(error) = error {
+            self.fail_prepare(&messages).await;
+            return Err(error);
+        }
+        let further_files =
+            crate::table::TableCommit::new(self.table.clone(), self.commit_user.clone())
+                .check_further_files(&messages)
+                .await;
+        if let Err(error) = further_files {
             self.fail_prepare(&messages).await;
             return Err(error);
         }

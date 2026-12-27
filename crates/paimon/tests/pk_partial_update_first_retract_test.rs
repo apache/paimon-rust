@@ -31,7 +31,7 @@ use futures::TryStreamExt;
 use paimon::spec::{
     BigIntType, DataType, DecimalType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME,
 };
-use paimon::table::{CompactResult, Table};
+use paimon::table::{CommitMessage, CompactResult, Table};
 use RowKind::{Delete, Insert, UpdateAfter, UpdateBefore};
 
 async fn table(required: bool) -> Table {
@@ -874,39 +874,58 @@ async fn older_add_and_newer_retraction_do_not_revive_a_removed_row() {
     assert_eq!(reads[0], reads[1]);
 }
 
+/// Removing DELETE and INSERT pairs of key 1 from sequence `first` on.
+fn pairs(first: i32, count: i32) -> Vec<Row> {
+    (0..count)
+        .flat_map(|pair| {
+            let s = first + 2 * pair;
+            [(Delete, 0, Some(s)), (Insert, 1, Some(s + 1))]
+        })
+        .collect()
+}
+
+/// Write each batch with one writer and return its prepared messages.
+async fn prepare_batches(
+    table: &Table,
+    batches: Vec<Vec<Row>>,
+) -> paimon::Result<Vec<CommitMessage>> {
+    let mut writer = table.new_write_builder().new_write()?;
+    for rows in &batches {
+        writer.write_arrow_batch(&batch(rows, false)).await?;
+    }
+    writer.prepare_commit().await
+}
+
+async fn write_batches(table: Table, batches: Vec<Vec<Row>>) -> paimon::Result<()> {
+    let messages = prepare_batches(&table, batches).await?;
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(messages)
+        .await
+}
+
+async fn file_count(table: Table) -> usize {
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    plan.splits()
+        .iter()
+        .map(|split| split.data_files().len())
+        .sum::<usize>()
+}
+
+/// Options that flush after every batch.
+fn flush_every_batch() -> Vec<(&'static str, &'static str)> {
+    let mut options = REMOVE_ON_SEQ.to_vec();
+    options.push(("write.parquet-buffer-size", "1 B"));
+    options
+}
+
 /// The further files of all flushes of one commit count together, so many
 /// flushes of one writer cannot publish more overlapping files than
 /// compaction can merge.
 #[tokio::test]
 async fn many_flushes_of_one_writer_stay_compactable() {
-    let mut options = REMOVE_ON_SEQ.to_vec();
-    // Flush after every batch.
-    options.push(("write.parquet-buffer-size", "1 B"));
-    let pairs = |first: i32, count: i32| -> Vec<Row> {
-        (0..count)
-            .flat_map(|pair| {
-                let s = first + 2 * pair;
-                [(Delete, 0, Some(s)), (Insert, 1, Some(s + 1))]
-            })
-            .collect()
-    };
-    let write_batches = |table: Table, batches: Vec<Vec<Row>>| async move {
-        let builder = table.new_write_builder();
-        let mut writer = builder.new_write()?;
-        for rows in &batches {
-            writer.write_arrow_batch(&batch(rows, false)).await?;
-        }
-        let messages = writer.prepare_commit().await?;
-        builder.new_commit().commit(messages).await
-    };
-    let file_count = |table: Table| async move {
-        let plan = table.new_read_builder().new_scan().plan().await.unwrap();
-        plan.splits()
-            .iter()
-            .map(|split| split.data_files().len())
-            .sum::<usize>()
-    };
-
+    let options = flush_every_batch();
     // 16 flushes of eight pairs each fail before the commit.
     let table = table_with(false, &options).await;
     write(&table, &[(Insert, 10, Some(1))], false).await;
@@ -939,4 +958,108 @@ async fn many_flushes_of_one_writer_stay_compactable() {
     assert_eq!(amounts(&table).await, vec![Some(1)]);
     try_compact(&table).await.unwrap();
     assert_eq!(amounts(&table).await, vec![Some(1)]);
+}
+
+/// A commit with further files fails before publication when their bucket
+/// would hold more sorted runs than compaction merges. The writer counts the
+/// latest snapshot when it prepares, and the commit counts it again.
+#[tokio::test]
+async fn further_files_keep_their_bucket_compactable() {
+    let options = flush_every_batch();
+    let plain = |first: i32, count: i32| -> Vec<Vec<Row>> {
+        (first..first + count)
+            .map(|s| vec![(Insert, 1, Some(s))])
+            .collect()
+    };
+    // `count` plain flushes from sequence `first` on, then 15 flushes of one
+    // pair each, which write two files each.
+    let batches = |first: i32, count: i32| -> Vec<Vec<Row>> {
+        let mut batches = plain(first, count);
+        batches.extend((0..15).map(|index| pairs(first + count + 2 * index, 1)));
+        batches
+    };
+    let disk_files = |table: Table| async move {
+        table
+            .file_io()
+            .list_status_recursive(table.location())
+            .await
+            .unwrap()
+            .len()
+    };
+
+    // 1 + 226 + 2 * 15 = 257 runs fail, and no file is left behind.
+    let table = table_with(false, &options).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    let stored = disk_files(table.clone()).await;
+    let error = write_batches(table.clone(), batches(2, 226))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("257 overlapping sorted runs"),
+        "{error}"
+    );
+    assert_eq!(amounts(&table).await, vec![Some(10)]);
+    assert_eq!(disk_files(table.clone()).await, stored);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(10)]);
+
+    // 255 and 256 runs fit and compact.
+    for count in [224, 225] {
+        let table = table_with(false, &options).await;
+        write(&table, &[(Insert, 10, Some(1))], false).await;
+        write_batches(table.clone(), batches(2, count))
+            .await
+            .unwrap();
+        assert_eq!(file_count(table.clone()).await, 1 + count as usize + 30);
+        assert_eq!(amounts(&table).await, vec![Some(1)]);
+        try_compact(&table).await.unwrap();
+        assert_eq!(amounts(&table).await, vec![Some(1)]);
+    }
+
+    // A compacted file is one run.
+    let table = table_with(false, &options).await;
+    write_batches(table.clone(), plain(1, 200)).await.unwrap();
+    try_compact(&table).await.unwrap();
+    write_batches(table.clone(), batches(201, 225))
+        .await
+        .unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+
+    // The commit counts the files it would publish to, not those its writer
+    // saw: 1 + 26 + 200 + 2 * 15 = 257 after another commit.
+    for retry in [false, true] {
+        let table = table_with(false, &options).await;
+        write(&table, &[(Insert, 10, Some(1))], false).await;
+        let messages = prepare_batches(&table, batches(100, 200)).await.unwrap();
+        let prepared = disk_files(table.clone()).await;
+        write_batches(table.clone(), plain(2, 26)).await.unwrap();
+        let other = disk_files(table.clone()).await - prepared;
+        let commit = table.new_write_builder().new_commit();
+        let error = commit.commit(messages.clone()).await.unwrap_err();
+        assert!(
+            error.to_string().contains("257 overlapping sorted runs"),
+            "{error}"
+        );
+        assert_eq!(amounts(&table).await, vec![Some(36)]);
+        if retry {
+            // After compaction the same messages fit.
+            try_compact(&table).await.unwrap();
+            commit.commit(messages).await.unwrap();
+            assert_eq!(amounts(&table).await, vec![Some(1)]);
+            try_compact(&table).await.unwrap();
+            assert_eq!(amounts(&table).await, vec![Some(1)]);
+        } else {
+            commit.abort(&messages).await.unwrap();
+            let written = prepared - disk_files(table.clone()).await + other;
+            assert_eq!(written, 230);
+        }
+    }
+
+    // Plain flushes keep their old behavior: 257 runs commit.
+    let table = table_with(false, &options).await;
+    write(&table, &[(Insert, 10, Some(1))], false).await;
+    write_batches(table.clone(), plain(2, 256)).await.unwrap();
+    assert_eq!(file_count(table.clone()).await, 257);
 }

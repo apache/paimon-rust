@@ -169,6 +169,14 @@ fn validate_bucket_ownership(messages: &[CommitMessage]) -> Result<()> {
     Ok(())
 }
 
+fn further_file_buckets(messages: &[CommitMessage]) -> Vec<(Vec<u8>, i32)> {
+    messages
+        .iter()
+        .filter(|message| message.has_further_files())
+        .map(|message| (message.partition.clone(), message.bucket))
+        .collect()
+}
+
 fn validate_fixed_bucket_commit_mode(messages: &[CommitMessage], overwrite: bool) -> Result<()> {
     if messages.iter().any(|message| {
         message.total_buckets.is_some() && message.is_fixed_bucket_overwrite() != overwrite
@@ -612,6 +620,7 @@ impl TableCommit {
                 changelog_entries,
                 new_index_entries,
                 check_from_snapshot,
+                further_file_buckets: further_file_buckets(&commit_messages),
             },
             None,
             commit_identifier,
@@ -659,6 +668,7 @@ impl TableCommit {
                 changelog_entries,
                 new_index_entries,
                 check_from_snapshot,
+                further_file_buckets: further_file_buckets(&commit_messages),
             },
             Some(expected_snapshot_id),
             commit_identifier,
@@ -768,6 +778,7 @@ impl TableCommit {
                 new_entries,
                 new_index_entries,
                 check_from_snapshot,
+                further_file_buckets: further_file_buckets(&commit_messages),
                 cached_snapshot: None,
                 cached_entries: Vec::new(),
                 full_scan_count: 0,
@@ -999,6 +1010,7 @@ impl TableCommit {
                 new_entries: vec![],
                 new_index_entries: vec![],
                 check_from_snapshot: None,
+                further_file_buckets: vec![],
                 cached_snapshot: None,
                 cached_entries: Vec::new(),
                 full_scan_count: 0,
@@ -1075,6 +1087,7 @@ impl TableCommit {
                 new_entries: vec![],
                 new_index_entries: vec![],
                 check_from_snapshot: None,
+                further_file_buckets: vec![],
                 cached_snapshot: None,
                 cached_entries: Vec::new(),
                 full_scan_count: 0,
@@ -1299,6 +1312,7 @@ impl TableCommit {
                             changelog_entries: vec![],
                             new_index_entries: vec![],
                             check_from_snapshot: latest_snapshot.as_ref().map(Snapshot::id),
+                            further_file_buckets: vec![],
                         };
                         // The original writer may publish this checkpoint
                         // during the rewrite, before our first CAS attempt.
@@ -2324,6 +2338,7 @@ impl TableCommit {
                 changelog_entries,
                 new_index_entries,
                 check_from_snapshot,
+                further_file_buckets,
             } => {
                 validate_file_entries(entries.iter())?;
 
@@ -2407,6 +2422,13 @@ impl TableCommit {
                         .await?;
                     None
                 };
+                self.check_merge_fan_in(
+                    latest_snapshot,
+                    base_data_files.as_deref(),
+                    entries,
+                    further_file_buckets,
+                )
+                .await?;
 
                 let indexes = self
                     .resolve_indexes(
@@ -2439,16 +2461,23 @@ impl TableCommit {
                     .await?;
                 validate_file_entries(entries.iter())?;
 
-                let (partition_filter, new_index_entries, check_from_snapshot) = match plan {
+                let (
+                    partition_filter,
+                    new_index_entries,
+                    check_from_snapshot,
+                    further_file_buckets,
+                ) = match plan {
                     CommitEntriesPlan::Overwrite {
                         partition_filter,
                         new_index_entries,
                         check_from_snapshot,
+                        further_file_buckets,
                         ..
                     } => (
                         partition_filter.clone(),
                         new_index_entries.clone(),
                         *check_from_snapshot,
+                        further_file_buckets.clone(),
                     ),
                     CommitEntriesPlan::Direct { .. } | CommitEntriesPlan::Compact { .. } => {
                         unreachable!()
@@ -2463,6 +2492,13 @@ impl TableCommit {
                         check_from_snapshot,
                     )
                     .await?;
+                self.check_merge_fan_in(
+                    latest_snapshot,
+                    base_data_files.as_deref(),
+                    &entries,
+                    &further_file_buckets,
+                )
+                .await?;
 
                 let indexes = self
                     .resolve_indexes(
@@ -2888,6 +2924,78 @@ impl TableCommit {
         )
         .await?;
         Ok(Some(base_data_files))
+    }
+
+    /// Java's wire format loses the marker of further files, so the writer
+    /// also counts them against the latest snapshot when it prepares.
+    pub(crate) async fn check_further_files(&self, messages: &[CommitMessage]) -> Result<()> {
+        let buckets = further_file_buckets(messages);
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        let latest = self.snapshot_manager.get_latest_snapshot().await?;
+        let entries = self.messages_to_entries(messages);
+        self.check_merge_fan_in(&latest, None, &entries, &buckets)
+            .await
+    }
+
+    /// A partial-update writer keeps a key group exact across its flushes by
+    /// writing its further rows to further files, which overlap the other
+    /// files of their bucket. Compaction refuses to merge more than
+    /// `MAX_MERGE_INPUT_STREAMS` sorted runs, so a commit with such files fails
+    /// before publication when a bucket would then hold more. It counts the
+    /// latest snapshot on every attempt. Commits without such files keep
+    /// their old behavior.
+    async fn check_merge_fan_in(
+        &self,
+        latest_snapshot: &Option<Snapshot>,
+        base: Option<&[ManifestEntry]>,
+        entries: &[ManifestEntry],
+        buckets: &[(Vec<u8>, i32)],
+    ) -> Result<()> {
+        if buckets.is_empty() {
+            return Ok(());
+        }
+        let scanned;
+        let base = match base {
+            Some(base) => base,
+            None => {
+                scanned = self
+                    .scan_changed_partition_entries(latest_snapshot, entries)
+                    .await?;
+                &scanned
+            }
+        };
+        let mut files = HashMap::<_, Vec<DataFileMeta>>::new();
+        for entry in merge_active_entries(base.iter().chain(entries).cloned().collect()) {
+            let key = (entry.partition().to_vec(), entry.bucket());
+            if buckets.contains(&key) {
+                files.entry(key).or_default().push(entry.file().clone());
+            }
+        }
+        let comparator = super::merge_tree_split_generator::KeyComparator::from_table_schema(
+            self.table.schema(),
+        );
+        for ((_, bucket), files) in files {
+            let runs = match &comparator {
+                Some(comparator) => {
+                    super::merge_tree_split_generator::pack_sorted_runs(files, comparator).len()
+                }
+                None => files.len(),
+            };
+            if runs > super::table_read::MAX_MERGE_INPUT_STREAMS {
+                return Err(crate::Error::Unsupported {
+                    message: format!(
+                        "Bucket {bucket} would hold {runs} overlapping sorted runs, more than \
+                         compaction merges ({}), because this commit writes further files for \
+                         partial-update retractions or removing DELETEs. Compact the bucket \
+                         first, or write these changes in fewer flushes",
+                        super::table_read::MAX_MERGE_INPUT_STREAMS
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Java PrimaryKeyConflictDetection: each positive level is a sorted run
@@ -4131,6 +4239,7 @@ enum CommitEntriesPlan {
         changelog_entries: Vec<ManifestEntry>,
         new_index_entries: Vec<IndexManifestEntry>,
         check_from_snapshot: Option<i64>,
+        further_file_buckets: Vec<(Vec<u8>, i32)>,
     },
     /// Overwrite with optional partition filter.
     Overwrite {
@@ -4138,6 +4247,7 @@ enum CommitEntriesPlan {
         new_entries: Vec<ManifestEntry>,
         new_index_entries: Vec<IndexManifestEntry>,
         check_from_snapshot: Option<i64>,
+        further_file_buckets: Vec<(Vec<u8>, i32)>,
         cached_snapshot: Option<Box<Snapshot>>,
         cached_entries: Vec<ManifestEntry>,
         full_scan_count: usize,
@@ -4911,6 +5021,7 @@ mod tests {
             new_entries,
             new_index_entries: vec![],
             check_from_snapshot: None,
+            further_file_buckets: vec![],
             cached_snapshot: None,
             cached_entries: Vec::new(),
             full_scan_count: 0,
