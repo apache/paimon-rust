@@ -61,6 +61,7 @@ const TABLES: &[(&str, Builder)] = &[
         metadata::build(table, "physical_files_size")
     }),
     ("referenced_files_size", referenced_files_size::build),
+    ("row_ranges", |table| metadata::build(table, "row_ranges")),
     ("schemas", |table| metadata::build(table, "schemas")),
     ("snapshots", |table| metadata::build(table, "snapshots")),
     ("table_indexes", |table| {
@@ -84,6 +85,7 @@ const SYSTEM_TABLE_NAMES: &[&str] = &[
     "partitions",
     "physical_files_size",
     "referenced_files_size",
+    "row_ranges",
     "schemas",
     "snapshots",
     "table_indexes",
