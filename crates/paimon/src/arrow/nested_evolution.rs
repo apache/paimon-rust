@@ -96,12 +96,12 @@ pub(crate) fn evolve_field(
     source_field: &DataField,
     target: &DataField,
 ) -> crate::Result<ArrayRef> {
-    if let (DataType::Map(map_type), DataType::Row(row_type), Some(keys)) = (
-        source_field.data_type(),
-        target.data_type(),
-        map_selected_keys(target)?,
-    ) {
-        return selected_map_to_row(source, map_type, row_type, &keys);
+    if let (DataType::Map(map_type), DataType::Row(row_type)) =
+        (source_field.data_type(), target.data_type())
+    {
+        if let Some(keys) = map_selected_keys(target)? {
+            return selected_map_to_row(source, map_type, row_type, &keys);
+        }
     }
     if matches!(source_field.data_type(), DataType::Variant(_)) {
         if let DataType::Row(row) = target.data_type() {
