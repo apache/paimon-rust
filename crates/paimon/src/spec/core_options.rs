@@ -766,10 +766,14 @@ impl<'a> CoreOptions<'a> {
             Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
                 Ok(IncrementalScanMode::Changelog)
             }
-            Some(mode) => Err(crate::Error::Unsupported {
+            Some(mode) if mode.eq_ignore_ascii_case("diff") => Err(crate::Error::Unsupported {
                 message: format!(
                     "Unsupported incremental-between-scan-mode '{mode}' for batch event scans"
                 ),
+            }),
+            Some(mode) => Err(crate::Error::DataInvalid {
+                message: format!("Invalid incremental-between-scan-mode '{mode}'"),
+                source: None,
             }),
         }
     }
@@ -808,16 +812,23 @@ impl<'a> CoreOptions<'a> {
         let Some(raw) = self.options.get(INCREMENTAL_BETWEEN_OPTION) else {
             return Ok(None);
         };
-        raw.trim_end_matches(',')
+        let window = raw
+            .trim_end_matches(',')
             .split_once(',')
             .filter(|(_, end)| !end.contains(','))
-            .map(Some)
             .ok_or_else(|| crate::Error::DataInvalid {
                 message: format!(
                     "incremental-between requires two snapshot IDs or tags, got '{raw}'"
                 ),
                 source: None,
-            })
+            })?;
+        if window.0.trim().is_empty() || window.1.trim().is_empty() {
+            return Err(crate::Error::DataInvalid {
+                message: "Tag name shouldn't be blank.".into(),
+                source: None,
+            });
+        }
+        Ok(Some(window))
     }
 
     /// The numeric timestamp window supported by PyPaimon. Snapshot resolution
@@ -4380,8 +4391,23 @@ mod tests {
     }
 
     #[test]
+    fn reject_unknown_incremental_modes_as_invalid_options() {
+        let mut options =
+            HashMap::from([("incremental-between-scan-mode".into(), "invalid".into())]);
+        assert!(matches!(
+            CoreOptions::new(&options).incremental_event_mode(),
+            Err(crate::Error::DataInvalid { .. })
+        ));
+        options.insert("incremental-between-scan-mode".into(), "diff".into());
+        assert!(matches!(
+            CoreOptions::new(&options).incremental_event_mode(),
+            Err(crate::Error::Unsupported { .. })
+        ));
+    }
+
+    #[test]
     fn incremental_options_require_a_single_well_formed_window() {
-        for value in ["1", "1,2,3", "start,"] {
+        for value in ["1", "1,2,3", "start,", ",2", " ,end", "start, "] {
             let options = HashMap::from([("incremental-between".into(), value.into())]);
             assert!(CoreOptions::new(&options).validate_scan_options().is_err());
         }
