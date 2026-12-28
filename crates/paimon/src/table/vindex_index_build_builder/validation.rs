@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use crate::spec::{DataField, FileKind, IndexManifestEntry};
+use crate::spec::{DataField, IndexManifestEntry};
 pub(super) use crate::table::global_index_build_common::vector::{
     find_index_field, validate_vector_field,
 };
+use crate::table::global_index_build_common::vector::{find_metric_conflict, vector_field_id};
 use crate::table::Table;
 use crate::vindex::pkvector::metric::VectorSearchMetric;
 use crate::{Error, Result};
@@ -31,55 +32,17 @@ pub(super) async fn validate_incremental_metric<'a>(
     entries: impl Iterator<Item = &'a IndexManifestEntry>,
 ) -> Result<()> {
     let metric = VectorSearchMetric::parse(&options.native_options["metric"])?;
-    let check = |entry: &IndexManifestEntry, existing: VectorSearchMetric| {
-        if existing != metric {
-            return Err(Error::ConfigInvalid {
-                message: format!(
-                    "Cannot change the metric of an existing {} index on {}",
-                    entry.index_file.index_type,
-                    field.name()
-                ),
-            });
-        }
-        Ok(())
-    };
-    let mut shards = Vec::new();
-    for entry in entries {
-        let file = &entry.index_file;
-        if entry.kind == FileKind::Add
-            && file
-                .global_index_meta
-                .as_ref()
-                .is_some_and(|m| m.index_field_id == field.id())
-            && crate::vindex::is_vindex_index_type(&file.index_type)
-        {
-            if let Some(meta) = crate::vector_index::RangeMeta::read(file) {
-                check(entry, meta.scoring_metric()?)?;
-            } else {
-                shards.push(entry);
-            }
-        }
-    }
-    if shards.is_empty() {
-        return Ok(());
-    }
-
-    let options = table.schema().core_options();
-    let concurrency = options
-        .global_index_thread_num()?
-        .min(options.global_index_vindex_read_thread_num()?);
-    for batch in shards.chunks(concurrency) {
-        let metrics = crate::table::vector_search_common::read_shard_metrics(
-            table.file_io(),
-            table.location().trim_end_matches('/'),
-            batch,
-        )
-        .await?;
-        for (entry, existing) in batch.iter().zip(metrics) {
-            if let Some(existing) = existing {
-                check(entry, VectorSearchMetric::from_vindex(existing))?;
-            }
-        }
+    let shards = entries
+        .filter(|entry| vector_field_id(entry) == Some(field.id()))
+        .collect::<Vec<_>>();
+    if let Some(entry) = find_metric_conflict(table, &shards, Some(metric)).await? {
+        return Err(Error::ConfigInvalid {
+            message: format!(
+                "Cannot change the metric of an existing {} index on {}",
+                entry.index_file.index_type,
+                field.name()
+            ),
+        });
     }
     Ok(())
 }

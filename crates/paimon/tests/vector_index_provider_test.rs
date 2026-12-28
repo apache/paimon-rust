@@ -300,8 +300,8 @@ async fn recover_legacy_range_shards_without_manifest_metrics() {
     let legacy = |mut messages: Vec<CommitMessage>| {
         for file in messages.iter_mut().flat_map(|m| &mut m.new_index_files) {
             file.global_index_meta.as_mut().unwrap().index_meta = Some(b"{}".to_vec());
+            file.index_type = "Ivf-Flat".into();
         }
-        messages[0].new_index_files[0].index_type = "Ivf-Flat".into();
         round_trip(&messages)
     };
     let mut shards = legacy(build("inner_product").build().await.unwrap());
@@ -319,6 +319,14 @@ async fn recover_legacy_range_shards_without_manifest_metrics() {
         2
     );
     assert_eq!(commit.filter_and_commit(checkpoints).await.unwrap(), 0);
+    let error = metric_builder(&table, "ivf-sq", "l2")
+        .plan()
+        .await
+        .expect_err("legacy shards use inner product");
+    assert!(
+        error.to_string().contains("Cannot change the metric"),
+        "{error}"
+    );
     assert!(build("inner_product")
         .plan()
         .await

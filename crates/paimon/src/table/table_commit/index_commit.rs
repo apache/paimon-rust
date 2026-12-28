@@ -23,9 +23,11 @@
 use super::*;
 use crate::spec::{GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
-use crate::table::global_index_build_common::vector::is_vector_field;
+use crate::table::global_index_build_common::vector::{
+    find_metric_conflict, is_vector_field, vector_field_id,
+};
 use crate::table::global_index_types::{
-    builtin_vector_index_type, global_index_identity_type, sorted_run_key, sorted_run_type,
+    global_index_identity_type, sorted_run_key, sorted_run_type,
 };
 use std::borrow::Cow;
 
@@ -125,7 +127,7 @@ impl TableCommit {
                     .iter()
                     .any(|f| f.id() == id && is_vector_field(f))
                 {
-                    columns.entry(id).or_default().push((entry, true));
+                    columns.entry(id).or_default().push(entry);
                 }
             }
         }
@@ -134,29 +136,24 @@ impl TableCommit {
         }
         for entry in retained {
             if let Some(files) = vector_field_id(entry).and_then(|id| columns.get_mut(&id)) {
-                files.push((entry, false));
+                files.push(entry);
             }
         }
         for (id, files) in columns {
             if files.len() < 2 {
                 continue;
             }
-            let mut metric = None;
-            for (entry, added) in files {
-                let current = vector_metric(&self.table, &entry.index_file).await?;
-                if metric.is_some_and(|prior| prior != current) {
-                    let message =
-                        format!("Cannot merge vector indexes with different metrics on field {id}");
-                    return Err(if added {
-                        crate::Error::DataInvalid {
-                            message,
-                            source: None,
-                        }
-                    } else {
-                        crate::Error::CommitConflict { message }
-                    });
-                }
-                metric = Some(current);
+            if let Some(entry) = find_metric_conflict(&self.table, &files, None).await? {
+                let message =
+                    format!("Cannot merge vector indexes with different metrics on field {id}");
+                return Err(if updates.contains(entry) {
+                    crate::Error::DataInvalid {
+                        message,
+                        source: None,
+                    }
+                } else {
+                    crate::Error::CommitConflict { message }
+                });
             }
         }
         Ok(())
@@ -626,41 +623,6 @@ impl IndexDomain {
         }
         Ok(sorted_runs)
     }
-}
-
-fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
-    let file = &entry.index_file;
-    if entry.kind != FileKind::Add || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
-    {
-        return None;
-    }
-    builtin_vector_index_type(&file.index_type)?;
-    Some(file.global_index_meta.as_ref()?.index_field_id)
-}
-
-async fn vector_metric(
-    table: &Table,
-    file: &IndexFileMeta,
-) -> Result<crate::vindex::pkvector::metric::VectorSearchMetric> {
-    use crate::vindex::pkvector::metric::VectorSearchMetric;
-    if let Some(router) = Descriptor::parse(file)? {
-        return Ok(VectorSearchMetric::from_vindex(router.router_metric()?));
-    }
-    if let Some(meta) = crate::vector_index::RangeMeta::read(file) {
-        return meta.scoring_metric();
-    }
-    // Legacy range shards keep the metric in the native header.
-    let location = crate::table::index_file_path::IndexFileLocation::Global {
-        table_path: table.location().trim_end_matches('/'),
-    };
-    let path = location.resolve(&file.file_name, file.external_path.as_deref());
-    let header = crate::table::vector_search_common::read_vector_index_header(
-        table.file_io(),
-        &path,
-        file.file_size.max(0) as u64,
-    )
-    .await?;
-    Ok(VectorSearchMetric::from_vindex(header.metric))
 }
 
 fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {

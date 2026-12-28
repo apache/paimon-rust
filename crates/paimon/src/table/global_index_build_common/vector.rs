@@ -18,12 +18,16 @@
 //! Shared shard planning for contiguous vector global indexes.
 
 use crate::spec::{
-    bucket_dir_name, BinaryRow, CoreOptions, DataField, DataFileMeta, FileKind, ManifestEntry,
-    PartitionComputer,
+    bucket_dir_name, BinaryRow, CoreOptions, DataField, DataFileMeta, FileKind, IndexManifestEntry,
+    ManifestEntry, PartitionComputer,
 };
+use crate::table::centroid_index::Descriptor;
+use crate::table::global_index_types::builtin_vector_index_type;
 use crate::table::source::exclude_row_ranges;
+use crate::table::vector_search_common::read_index_vector_metric;
 use crate::table::{merge_row_ranges, RowRange, Table};
 use crate::vindex::multi_vector;
+use crate::vindex::pkvector::metric::VectorSearchMetric;
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -50,6 +54,57 @@ pub(crate) fn find_index_field<'a>(table: &'a Table, column: &str) -> Result<&'a
             full_name: table.identifier().full_name(),
             column: column.to_string(),
         })
+}
+
+pub(crate) fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
+    let file = &entry.index_file;
+    if entry.kind != FileKind::Add || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
+    {
+        return None;
+    }
+    builtin_vector_index_type(&file.index_type)?;
+    Some(file.global_index_meta.as_ref()?.index_field_id)
+}
+
+async fn vector_metric(
+    table: &Table,
+    entry: &IndexManifestEntry,
+) -> Result<Option<VectorSearchMetric>> {
+    if let Some(meta) = crate::vector_index::RangeMeta::read(&entry.index_file) {
+        return meta.scoring_metric().map(Some);
+    }
+    // Older range shards and centroid routers store the metric outside RangeMeta.
+    let path = table.location().trim_end_matches('/');
+    Ok(read_index_vector_metric(table.file_io(), path, entry)
+        .await?
+        .map(VectorSearchMetric::from_vindex))
+}
+
+// Builds supply the configured metric. Commits compare new shards first, then retained ones.
+pub(crate) async fn find_metric_conflict<'a>(
+    table: &Table,
+    entries: &[&'a IndexManifestEntry],
+    mut expected: Option<VectorSearchMetric>,
+) -> Result<Option<&'a IndexManifestEntry>> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let options = table.schema().core_options();
+    let concurrency = options
+        .global_index_thread_num()?
+        .min(options.global_index_vindex_read_thread_num()?);
+    for batch in entries.chunks(concurrency) {
+        let metrics =
+            futures::future::try_join_all(batch.iter().map(|entry| vector_metric(table, entry)))
+                .await?;
+        for (entry, metric) in batch.iter().zip(metrics) {
+            let Some(metric) = metric else { continue };
+            if *expected.get_or_insert(metric) != metric {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn is_vector_field(field: &DataField) -> bool {

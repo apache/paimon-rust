@@ -81,7 +81,8 @@ pub(super) async fn read_index_vector_metric(
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<MetricType>> {
     if entry.index_file.global_index_meta.is_none()
-        || !is_vindex_index_type(&entry.index_file.index_type)
+        || super::global_index_types::builtin_vector_index_type(&entry.index_file.index_type)
+            .is_none()
     {
         return Ok(None);
     }
