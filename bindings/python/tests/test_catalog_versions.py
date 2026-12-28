@@ -475,21 +475,24 @@ def test_function_pages_preserve_identifiers_details_and_cursors(transport):
 def test_function_metadata_round_trip(transport):
     server, catalog = transport
     name = Identifier("db", "fn")
-    field = {"id": 4, "name": "values", "type": {"type": "ARRAY", "element": "INT NOT NULL"}}
+    nested = {"type": "ROW NOT NULL", "fields": [{"id": 7, "name": "n", "type": "INT NOT NULL"}]}
+    field = {"id": 4, "name": "values", "type": {"type": "ARRAY", "element": nested}, "description": "items"}
     function = native.Function(
-        name, input_params=[native.DataField.from_json(json.dumps(field))], return_params=[],
+        name, input_params=[native.DataField(4, "values", field["type"], "items")], return_params=[],
         definitions={"flink": FunctionDefinition.File(
             [native.FunctionFileResource("jar", "file:///udf.jar")], "JAVA", "pkg.F", "eval"),
             "spark": FunctionDefinition.Lambda("x -> x", "java")}, comment="test", options={"k": "v"})
     server.body = {}
-    catalog.create_function(name, function)
+    catalog.create_function(function)
     body = server.requests[0][2]
     assert body["inputParams"] == [field] and body["returnParams"] == []
     assert body["definitions"]["flink"]["fileResources"] == [{"resourceType": "jar", "uri": "file:///udf.jar"}]
     server.body = body
     stored = catalog.get_function(name)
     assert stored == function
-    assert json.loads(stored.input_params[0].to_json()) == field
+    assert stored.input_params[0].data_type() == field["type"]
+    assert stored.input_params[0].description() == "items"
+    assert native.DataField(1, "a", "INT", default_value="5").default_value() == "5"
     assert stored.definitions["spark"].language == "java"
     server.body = {"functionDetails": [body], "nextPageToken": "more"}
     assert catalog.list_function_details_paged("db") == ([stored], "more")

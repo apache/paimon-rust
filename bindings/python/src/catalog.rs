@@ -875,20 +875,13 @@ impl PaimonCatalog {
         execute(py, self.catalog.get_function(&id)).map(PyFunction)
     }
 
-    #[pyo3(signature = (identifier, function, ignore_if_exists=false))]
+    #[pyo3(signature = (function, ignore_if_exists=false))]
     fn create_function(
         &self,
         py: Python<'_>,
-        identifier: PyIdentifier,
         function: &PyFunction,
         ignore_if_exists: bool,
     ) -> PyResult<()> {
-        let id = identifier.0;
-        if &id != function.0.identifier() {
-            return Err(PyValueError::new_err(
-                "Function identifier must match the function metadata",
-            ));
-        }
         execute(
             py,
             self.catalog.create_function(&function.0, ignore_if_exists),

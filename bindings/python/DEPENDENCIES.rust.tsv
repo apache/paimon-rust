@@ -472,6 +472,7 @@ pyo3-ffi@0.29.3		X										X
 pyo3-macros@0.29.3		X										X							
 pyo3-macros-backend@0.29.3		X										X							
 pypaimon_rust@0.7.0		X																	
+pythonize@0.29.0												X							
 quad-rand@0.2.3												X							
 quick-xml@0.41.0												X							
 quick-xml@0.42.0												X							

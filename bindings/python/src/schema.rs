@@ -91,14 +91,30 @@ impl PyDataField {
 
 #[pymethods]
 impl PyDataField {
-    /// Use the schema representation to preserve nested field IDs and nullability.
-    #[staticmethod]
-    fn from_json(field: &str) -> PyResult<Self> {
-        crate::catalog::decode(field).map(Self::new)
+    #[new]
+    #[pyo3(signature = (id, name, data_type, description=None, default_value=None))]
+    fn py_new(
+        id: i32,
+        name: String,
+        data_type: &Bound<'_, PyAny>,
+        description: Option<String>,
+        default_value: Option<String>,
+    ) -> PyResult<Self> {
+        let typ = pythonize::depythonize(data_type)?;
+        Ok(Self::new(
+            DataField::new(id, name, typ)
+                .with_description(description)
+                .with_default_value(default_value),
+        ))
     }
 
-    fn to_json(&self) -> PyResult<String> {
-        crate::catalog::encode(&self.inner)
+    /// Structured schema type, including nested field IDs and nullability.
+    fn data_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, self.inner.data_type())?)
+    }
+
+    fn default_value(&self) -> Option<&str> {
+        self.inner.default_value()
     }
 
     fn id(&self) -> i32 {
