@@ -310,6 +310,98 @@ pub fn temporal_match(
     Ok(batch.to_pyarrow(py)?.unbind())
 }
 
+/// Collect the distinct endpoints of an as-of or interpolation batch once.
+/// Source positions address the time axis, while take indices address the
+/// fetched payload. Missing matches are null in both coordinate systems.
+#[pyclass(module = "pypaimon_rust", frozen)]
+pub struct TemporalGather {
+    ids: Int64Array,
+    positions: Vec<Int64Array>,
+    indices: Vec<Int64Array>,
+    len: usize,
+}
+
+fn int64_array(source: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
+    let data = array(source)?;
+    if data.data_type() != &DataType::Int64 {
+        return Err(PyValueError::new_err("Expected int64 row ids or positions"));
+    }
+    Ok(Int64Array::from(data))
+}
+
+#[pymethods]
+impl TemporalGather {
+    #[new]
+    fn new(ids: &Bound<'_, PyAny>, matches: Vec<Bound<'_, PyAny>>) -> PyResult<Self> {
+        let ids = int64_array(ids)?;
+        let mut distinct = Vec::new();
+        let mut offsets = std::collections::HashMap::new();
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        for matched in matches {
+            let matched = int64_array(&matched)?;
+            let mut source = Vec::with_capacity(matched.len());
+            let mut take = Vec::with_capacity(matched.len());
+            for &pos in matched.values() {
+                if pos < 0 {
+                    source.push(None);
+                    take.push(None);
+                    continue;
+                }
+                let &id = ids
+                    .values()
+                    .get(pos as usize)
+                    .ok_or_else(|| PyValueError::new_err("Temporal position outside source"))?;
+                let offset = offsets.entry(id).or_insert_with(|| {
+                    distinct.push(id);
+                    (distinct.len() - 1) as i64
+                });
+                source.push(Some(pos));
+                take.push(Some(*offset));
+            }
+            positions.push(Int64Array::from(source));
+            indices.push(Int64Array::from(take));
+        }
+        Ok(Self {
+            ids: Int64Array::from(distinct),
+            positions,
+            indices,
+            len: ids.len(),
+        })
+    }
+
+    fn row_ids(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(self.ids.to_data().to_pyarrow(py)?.unbind())
+    }
+
+    #[pyo3(signature = (values, endpoint=0, *, source=false))]
+    fn take(
+        &self,
+        py: Python<'_>,
+        values: &Bound<'_, PyAny>,
+        endpoint: usize,
+        source: bool,
+    ) -> PyResult<Py<PyAny>> {
+        let values = arrow::array::make_array(ArrayData::from_pyarrow_bound(values)?);
+        let (indices, len) = if source {
+            (&self.positions, self.len)
+        } else {
+            (&self.indices, self.ids.len())
+        };
+        if values.len() != len {
+            return Err(PyValueError::new_err(
+                "Temporal input has unexpected length",
+            ));
+        }
+        let indices = indices
+            .get(endpoint)
+            .ok_or_else(|| PyValueError::new_err("Invalid temporal endpoint"))?;
+        let array = arrow::compute::take(values.as_ref(), indices, None)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(array.to_data().to_pyarrow(py)?.unbind())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
