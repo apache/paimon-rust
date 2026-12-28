@@ -1777,6 +1777,11 @@ impl PySplit {
         self.inner.row_count()
     }
 
+    /// Logical row count when Core can determine it without reading the split.
+    fn merged_row_count(&self) -> Option<i64> {
+        self.inner.merged_row_count()
+    }
+
     /// Whether the split must be read as physical change events.
     fn is_streaming(&self) -> bool {
         self.inner.is_streaming()
