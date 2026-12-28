@@ -42,7 +42,6 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     routing = pickle.loads(pickle.dumps(RowIdPlan(plan)))
     assert routing.snapshot_id() == plan.snapshot_id()
     assert len(routing) == 2
-    assert routing.first_row_ids() == [0, 2]
     assert routing.bucket_count() == 1
     assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
     groups = routing.groups()

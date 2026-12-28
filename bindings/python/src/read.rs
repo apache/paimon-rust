@@ -1681,10 +1681,6 @@ impl PyRowIdPlan {
         self.inner.groups().len()
     }
 
-    fn first_row_ids(&self) -> Vec<i64> {
-        self.inner.groups().iter().map(|group| group.0).collect()
-    }
-
     fn bucket_count(&self) -> usize {
         self.inner.bucket_count()
     }
