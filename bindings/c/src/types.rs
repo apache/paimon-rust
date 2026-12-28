@@ -331,6 +331,9 @@ impl TableReadState {
     }
 }
 
+/// Opaque plan whose work units are complete before/after bucket pairs.
+pub struct paimon_diff_plan(pub(crate) paimon::IncrementalPlan);
+
 #[repr(C)]
 pub struct paimon_plan {
     pub inner: *mut c_void,

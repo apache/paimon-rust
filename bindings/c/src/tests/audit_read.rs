@@ -56,7 +56,7 @@ fn audit_table(sequence: bool) -> Table {
     table
 }
 
-unsafe fn batches(reader: *mut paimon_record_batch_reader) -> Vec<RecordBatch> {
+pub(super) unsafe fn batches(reader: *mut paimon_record_batch_reader) -> Vec<RecordBatch> {
     let mut output = Vec::new();
     loop {
         let next = paimon_record_batch_reader_next(reader);

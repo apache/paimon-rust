@@ -585,6 +585,79 @@ and ranges. Combine predicates with `paimon_predicate_and`,
     A predicate that has not been consumed must be released with
     `paimon_predicate_free`.
 
+## Primary-key Diff reads
+
+Use `paimon_table_plan_diff(table, start, end)` to compare two retained
+snapshot states for the interval `(start, end]`. Equal endpoints give an
+empty plan. Reversed or unavailable endpoints return an error. The
+[core Diff restrictions](incremental-reading.md#diff-restrictions) apply,
+including primary keys, the deduplicate merge engine and no bucket rescaling.
+
+A `paimon_diff_plan` owns complete before/after pairs. Each pair covers one
+partition and bucket. `paimon_diff_plan_num_pairs` counts these work units.
+Create a read on the same table using `paimon_read_builder_new_read`. Both
+read functions take `(read, plan, offset, length)`, where the range selects
+whole pairs and stops at the end of the plan.
+
+| Function | Result |
+| --- | --- |
+| `paimon_table_read_to_diff_arrow` | After images of inserts and updates. Deleted keys are omitted. |
+| `paimon_table_read_to_diff_audit_log_arrow` | Inserts (`+I`), update pairs (`-U`, `+U`) and deletes (`-D`). |
+
+Diff compares full rows before projection. Audit output prepends `rowkind`
+and the optional configured `_SEQUENCE_NUMBER`. An empty user projection
+keeps just these system columns. Apply output filters and limits after the
+comparison. Filtering the input states separately can change the kind of
+a change. Index score projection is unsupported.
+
+### Distributing a pair
+
+Call `paimon_diff_plan_export_pair(plan, index)` for each zero-based index.
+The result owns two arrays of Java `SplitSerializer` v1 frames. Send **both
+arrays together** to one worker, preserving each frame's length and order.
+Free each exported array with `paimon_bytes_array_free` after copying it.
+The arrays outlive the plan.
+
+A Java planner can also scan each endpoint with `scan.snapshot-id`, group
+the full DataSplits by partition and bucket, and call
+`SplitSerializer.serialize(split)` on each. Use the union of the bucket
+keys from both endpoints. Preserve shared files, the deletion vectors of
+each snapshot and every split in a bucket. Do not prune either side by
+limit, row range or value predicate. The planner must ensure that the two
+snapshots belong to the same table and use compatible bucket layouts.
+
+Java 2.1.0 `IncrementalSplit` can omit shared files and carries only one
+snapshot ID. Passing it directly to the importer fails. For example, a
+changed key can have its old value in a shared file. Omitting that file
+would make the update look like an insert. Java 2.1.0 audit Diff also
+returns the changed after image and retained deletes, while Rust audit
+Diff emits both update images and uses the old row for a delete.
+
+A worker can import one pair without looking up snapshots or replanning:
+
+```c
+paimon_result_record_batch_reader read_diff_pair(
+    const paimon_table_read *read, const paimon_bytes *before, uintptr_t n_before,
+    const paimon_bytes *after, uintptr_t n_after) {
+    paimon_result_diff_plan imported =
+        paimon_diff_plan_from_pair(before, n_before, after, n_after);
+    if (imported.error != NULL) {
+        return (paimon_result_record_batch_reader){.error = imported.error};
+    }
+    paimon_result_record_batch_reader result =
+        paimon_table_read_to_diff_audit_log_arrow(read, imported.plan, 0, 1);
+    paimon_diff_plan_free(imported.plan);
+    return result;
+}
+```
+
+Counts are numbers of frames. Use `NULL, 0` for a bucket absent from one
+endpoint. Both sides empty is invalid. The importer borrows the buffers
+only during the call and validates the snapshot IDs and bucket identity
+present in the pair. It cannot detect omitted files. Release each plan
+with `paimon_diff_plan_free`. The reader owns its inputs and can outlive
+the read and plan. Use the usual Arrow batch, reader and error free functions.
+
 ## Scored full-text search
 
 Use `paimon_table_new_full_text_search_builder` with a positive snapshot ID.
