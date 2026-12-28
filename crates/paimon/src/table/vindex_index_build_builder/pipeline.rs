@@ -1109,7 +1109,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
 
         let serialize_upload_start = timing_enabled.then(Instant::now);
         let meta = self
-            .finish_index_file(writer, shard, index_field_id, row_count)
+            .finish_index_file(writer, shard, index_field_id, row_count, options)
             .await?;
         let serialize_upload =
             serialize_upload_start.map_or(Duration::ZERO, |start| start.elapsed());

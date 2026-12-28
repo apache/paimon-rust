@@ -344,15 +344,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         let built = self
             .build_index_file(shard, index_column, dimension, index_field.id(), &options)
             .await?;
-        Ok(built.map(|mut built| {
-            if self.table.schema().core_options().data_evolution_enabled() {
-                let meta = built.meta.global_index_meta.as_mut().expect("vector shard");
-                meta.index_meta = Some(
-                    serde_json::json!({"metric": options.native_options["metric"]})
-                        .to_string()
-                        .into_bytes(),
-                );
-            }
+        Ok(built.map(|built| {
             let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
             message.new_index_files = vec![built.meta];
             (message, built.timing)

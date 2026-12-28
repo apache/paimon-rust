@@ -809,6 +809,7 @@ async fn vector_build_with_deletion_vectors_preserves_physical_coverage() {
             assert_eq!(files[0].row_count, 4);
             let meta = files[0].global_index_meta.as_ref().unwrap();
             assert_eq!((meta.row_range_start, meta.row_range_end), (0, 3));
+            assert_eq!(meta.index_meta.as_deref().unwrap(), br#"{"metric":"l2"}"#);
             writer.new_commit().commit(messages).await.unwrap();
             let result = table
                 .new_vector_search_builder()

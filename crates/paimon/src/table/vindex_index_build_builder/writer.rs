@@ -167,7 +167,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
 
         let serialize_upload_start = timing_enabled.then(Instant::now);
         let meta = self
-            .finish_index_file(writer, shard, index_field_id, row_count)
+            .finish_index_file(writer, shard, index_field_id, row_count, options)
             .await?;
         let serialize_upload =
             serialize_upload_start.map_or(Duration::ZERO, |start| start.elapsed());
@@ -223,6 +223,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         shard: &VindexIndexShard,
         index_field_id: i32,
         row_count: i64,
+        options: &VindexVectorIndexOptions,
     ) -> Result<IndexFileMeta> {
         let file_name = new_global_index_file_name(&format!("vector-{}", self.index_type));
         let meta = GlobalIndexMeta {
@@ -254,7 +255,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             serialize_writer(writer, output).await?;
             Ok(Some(IndexPayload {
                 row_count,
-                index_meta: b"{}".to_vec(),
+                index_meta: if self.table.schema().core_options().data_evolution_enabled() {
+                    serde_json::json!({"metric": options.native_options["metric"]})
+                        .to_string()
+                        .into_bytes()
+                } else {
+                    b"{}".to_vec()
+                },
             }))
         })
         .await
