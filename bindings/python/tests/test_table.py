@@ -667,6 +667,9 @@ def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     assert blue.get_schema(3).comment() == "blue schema"
     assert blue.list_schema_ids() == [0]
     version.with_name("schema-4").write_text("{")
+    assert main.earliest_creation_time(branch="blue") == blue.earliest_creation_time()
+    assert blue.list_schemas(limit=0) == []
+    assert [json.loads(s.to_json())["id"] for s in main.list_schemas(branch="blue", limit=1)] == [0]
     with pytest.raises(ValueError, match="parse schema"):
         blue.get_schema(4)
     with pytest.raises(ValueError):

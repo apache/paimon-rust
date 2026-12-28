@@ -169,7 +169,7 @@ impl SchemaManager {
 
     /// Java FileSystemSchemaManager uses the file modification time, not the
     /// timestamp in the schema JSON. Branches may start above schema zero.
-    pub(super) async fn earliest_creation_time(&self) -> crate::Result<i64> {
+    pub async fn earliest_creation_time(&self) -> crate::Result<i64> {
         let mut path = self.schema_path(0);
         if !self.file_io.exists_file(&path).await? {
             let ids = self.list_all_ids().await?;
@@ -215,7 +215,16 @@ impl SchemaManager {
     ///
     /// Mirrors Java [SchemaManager.listAll()](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java).
     pub async fn list_all(&self) -> crate::Result<Vec<Arc<TableSchema>>> {
-        let ids = self.list_all_ids().await?;
+        self.list_all_with_limit(usize::MAX).await
+    }
+
+    /// Read at most the first `limit` persisted schemas in version order.
+    pub async fn list_all_with_limit(&self, limit: usize) -> crate::Result<Vec<Arc<TableSchema>>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut ids = self.list_all_ids().await?;
+        ids.truncate(limit);
         // Catalog-resolved schemas can have synthetic timestamps. Enumerated
         // schema files are authoritative for the persisted schema history.
         let stored = Self::new(self.file_io.clone(), self.table_path.clone());

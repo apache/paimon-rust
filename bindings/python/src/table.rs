@@ -674,14 +674,28 @@ impl PyTable {
         execute(py, manager.list_all_ids())
     }
 
-    /// Enumerate the persisted schemas in ascending version order.
+    /// Creation time in milliseconds of the earliest retained schema file.
     #[pyo3(signature = (*, branch=None))]
-    fn list_schemas(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PyTableSchema>> {
+    fn earliest_creation_time(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<i64> {
         let manager = self.schema_manager(branch)?;
-        Ok(execute(py, manager.list_all())?
-            .into_iter()
-            .map(|schema| PyTableSchema::new(Arc::unwrap_or_clone(schema)))
-            .collect())
+        execute(py, manager.earliest_creation_time())
+    }
+
+    /// Enumerate persisted schemas in ascending version order, limiting I/O before reads.
+    #[pyo3(signature = (*, branch=None, limit=None))]
+    fn list_schemas(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<PyTableSchema>> {
+        let manager = self.schema_manager(branch)?;
+        Ok(
+            execute(py, manager.list_all_with_limit(limit.unwrap_or(usize::MAX)))?
+                .into_iter()
+                .map(|schema| PyTableSchema::new(Arc::unwrap_or_clone(schema)))
+                .collect(),
+        )
     }
 
     /// Create a [`PyReadBuilder`]. With `options`, resolves scan options (incl.
