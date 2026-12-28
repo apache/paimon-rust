@@ -349,6 +349,16 @@ impl PaimonCatalog {
         page_token: Option<&str>,
         database_name_pattern: Option<&str>,
     ) -> PyResult<StringPage> {
+        if self.as_rest().is_none() {
+            if database_name_pattern.is_some() {
+                return Err(PyNotImplementedError::new_err(
+                    "Filesystem catalogs do not support listing filters",
+                ));
+            }
+            let mut names = self.list_databases(py)?;
+            names.sort();
+            return Ok((names, None));
+        }
         let result = execute(
             py,
             self.rest_catalog()?.list_databases_paged(
@@ -414,6 +424,16 @@ impl PaimonCatalog {
         table_name_pattern: Option<&str>,
         table_type: Option<&str>,
     ) -> PyResult<StringPage> {
+        if self.as_rest().is_none() {
+            if table_name_pattern.is_some() || table_type.is_some() {
+                return Err(PyNotImplementedError::new_err(
+                    "Filesystem catalogs do not support listing filters",
+                ));
+            }
+            let mut names = self.list_tables(py, database_name)?;
+            names.sort();
+            return Ok((names, None));
+        }
         let result = execute(
             py,
             self.rest()?.list_tables_paged(

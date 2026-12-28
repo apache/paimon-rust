@@ -783,3 +783,17 @@ def test_persistent_view_lifecycle(transport):
     server.body = {}
     catalog.drop_view("db.v")
     assert server.requests[-1][0] == "DELETE"
+
+
+def test_filesystem_pages_ignore_cursor_and_reject_filters(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    for name in ("b", "a"):
+        catalog.create_database(name)
+    assert catalog.list_databases_paged(1, "cursor") == (["a", "b"], None)
+    assert catalog.list_tables_paged("a", 1, "cursor") == ([], None)
+    with pytest.raises(NotImplementedError):
+        catalog.list_databases_paged(database_name_pattern="a*")
+    with pytest.raises(NotImplementedError):
+        catalog.list_tables_paged("a", table_name_pattern="t*")
+    with pytest.raises(NotImplementedError):
+        catalog.list_tables_paged("a", table_type="TABLE")
