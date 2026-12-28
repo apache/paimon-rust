@@ -1197,7 +1197,6 @@ mod tests {
                 row_ranges: vec![RowRange::new(0, 1)],
                 scalar_index_files: vec![],
                 index_type: Some(FULL_TEXT_INDEX_TYPE.into()),
-                metric: None,
             }],
         )
         .unwrap();

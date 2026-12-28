@@ -814,10 +814,6 @@ impl VectorMetricCheck {
     }
 
     fn check(&self, file: &str, metric: RawVectorMetric) -> crate::Result<()> {
-        self.check_metric(Some(file), metric)
-    }
-
-    fn check_metric(&self, file: Option<&str>, metric: RawVectorMetric) -> crate::Result<()> {
         if self.requested.is_some_and(|requested| requested != metric) {
             return Err(crate::Error::ConfigInvalid {
                 message: format!(
@@ -834,10 +830,8 @@ impl VectorMetricCheck {
             });
         }
         state.persisted = Some(metric);
-        if let Some(file) = file {
-            if !state.validated_files.contains(file) {
-                state.validated_files.insert(file.to_owned());
-            }
+        if !state.validated_files.contains(file) {
+            state.validated_files.insert(file.to_owned());
         }
         Ok(())
     }
@@ -1385,15 +1379,6 @@ async fn evaluate_batch_vector_search_with_executor(
             .map(|_| RawVectorMetric::Cosine)
             .or(requested_metric),
     };
-    for source in sources.into_iter().flatten() {
-        if let crate::table::SearchScanSplit::Raw {
-            metric: Some(metric),
-            ..
-        } = source
-        {
-            metric_check.check_metric(None, RawVectorMetric::parse(metric)?)?;
-        }
-    }
     let mut permit_wait = Duration::ZERO;
     let mut file_reader_open = Duration::ZERO;
     let mut index_search = Duration::ZERO;
@@ -2443,7 +2428,18 @@ fn vector_candidates(
     index_entries: &[IndexManifestEntry],
     field_id: i32,
 ) -> Vec<&IndexManifestEntry> {
-    super::de_vector_scan::vector_entries(index_entries, field_id).collect()
+    index_entries
+        .iter()
+        .filter(|entry| {
+            let file = &entry.index_file;
+            entry.kind == FileKind::Add
+                && is_vindex_index_type(&file.index_type)
+                && file
+                    .global_index_meta
+                    .as_ref()
+                    .is_some_and(|m| m.index_field_id == field_id)
+        })
+        .collect()
 }
 
 struct IndexSearchConfig {
@@ -2580,6 +2576,12 @@ async fn resolve_raw_vector_metric_resolved(
             }
         }
     }
+    // A raw-only worker needs the pinned snapshot's metric, never its search work.
+    if check.lock_state()?.persisted.is_none() {
+        if let Some(table) = evaluation.table {
+            check_snapshot_metric(table, field_id, check).await?;
+        }
+    }
     let mut state = check.lock_state()?;
     let configuration = &configurations.first_key_value().unwrap().1.options;
     let metric = if let Some(metric) = state.persisted.or(check.requested) {
@@ -2592,6 +2594,36 @@ async fn resolve_raw_vector_metric_resolved(
     };
     state.resolved = Some(metric);
     Ok(metric)
+}
+
+async fn check_snapshot_metric(
+    table: &super::SnapshotRead,
+    field_id: i32,
+    check: &VectorMetricCheck,
+) -> crate::Result<()> {
+    let Some(name) = table.snapshot().and_then(|s| s.index_manifest()) else {
+        return Ok(());
+    };
+    let path = table.snapshot_manager().manifest_path(name);
+    let entries = crate::spec::IndexManifest::read(table.file_io(), &path).await?;
+    for entry in vector_candidates(&entries, field_id) {
+        let file = &entry.index_file;
+        let metric = if let Some(meta) = crate::vector_index::RangeMeta::read(file) {
+            RawVectorMetric::parse(meta.scoring_metric()?.as_str())?
+        } else if let Some(metric) = super::vector_search_common::read_index_vector_metric(
+            table.file_io(),
+            table.location().trim_end_matches('/'),
+            entry,
+        )
+        .await?
+        {
+            RawVectorMetric::from_vindex(metric)
+        } else {
+            continue;
+        };
+        return check.check(VectorMetricCheck::file_key(file), metric);
+    }
+    Ok(())
 }
 
 fn resolved_vector_metric_override(

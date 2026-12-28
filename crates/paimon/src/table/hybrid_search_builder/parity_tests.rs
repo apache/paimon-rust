@@ -545,7 +545,6 @@ async fn explicit_raw_source_range_with_partition_filter_keeps_global_row_ids() 
             row_ranges: vec![RowRange::new(4, 7)],
             scalar_index_files: vec![],
             index_type: Some("ivf-flat".into()),
-            metric: None,
         }],
     )
     .unwrap();

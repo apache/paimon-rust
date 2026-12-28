@@ -1205,7 +1205,6 @@ async fn explicit_raw_sources_and_empty_sources_never_discover_other_work() {
         row_ranges: vec![crate::table::RowRange::new(1, 1)],
         scalar_index_files: vec![],
         index_type: Some("ivf-flat".into()),
-        metric: None,
     };
     let plan = crate::table::VectorScanPlan::new(Some(snapshot.clone()), vec![source]).unwrap();
     // The reader's default FAST mode must not reinterpret an explicit raw source
@@ -1303,7 +1302,6 @@ fn transported_vector_plan_rejects_missing_snapshot_and_invalid_ranges() {
         row_ranges: vec![crate::table::RowRange::new(0, 0)],
         scalar_index_files: vec![],
         index_type: None,
-        metric: None,
     };
     assert!(crate::table::VectorScanPlan::new(None, vec![raw.clone()]).is_err());
     let wire =
@@ -1343,7 +1341,6 @@ async fn transported_vector_sources_apply_snapshot_deletion_vectors() {
             row_ranges: vec![crate::table::RowRange::new(0, 2)],
             scalar_index_files: vec![],
             index_type: Some("ivf-flat".into()),
-            metric: None,
         }],
     )
     .unwrap();
@@ -1515,7 +1512,6 @@ async fn transported_vector_sources_keep_pk_positions_separate_from_global_ids()
                 row_ranges: vec![crate::table::RowRange::new(0, 0)],
                 scalar_index_files: vec![],
                 index_type: None,
-                metric: None,
             },
         ],
     );

@@ -2083,7 +2083,6 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
         row_ranges: vec![RowRange::new(3, 3)],
         scalar_index_files: vec![],
         index_type: Some("ivf-flat".into()),
-        metric: None,
     });
     let explicit = crate::table::VectorScanPlan::new(plan.snapshot().cloned(), sources).unwrap();
     let explicit: crate::table::VectorScanPlan =

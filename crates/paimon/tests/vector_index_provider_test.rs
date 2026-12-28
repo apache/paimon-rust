@@ -313,6 +313,14 @@ async fn full_search_uses_persisted_metric_outside_indexed_range() {
         .collect();
     let worker = VectorScanPlan::new(plan.snapshot().cloned(), raw).unwrap();
     let wire = serde_json::to_vec(&worker).unwrap();
+    // The worker must use the plan snapshot even after the index is dropped.
+    table
+        .new_global_index_drop_builder()
+        .with_index_column("embedding")
+        .with_index_type(kind)
+        .execute()
+        .await
+        .unwrap();
     let result = search()
         .new_read()
         .unwrap()

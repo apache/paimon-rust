@@ -457,7 +457,6 @@ async fn metadata_precedes_configuration_even_with_partial_raw_coverage() {
         splits.push(SearchScanSplit::Raw {
             row_ranges: vec![crate::table::RowRange::new(0, 2)],
             index_type: Some("ivf-flat".into()),
-            metric: None,
             scalar_index_files: vec![],
         });
         let result = builder

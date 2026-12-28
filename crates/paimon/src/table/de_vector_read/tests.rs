@@ -2664,7 +2664,6 @@ async fn explicit_overlapping_raw_source_recovers_an_ann_miss() {
         row_ranges: vec![RowRange::new(0, 0)],
         scalar_index_files: vec![],
         index_type: Some("ivf-flat".into()),
-        metric: None,
     });
     let plan = crate::table::VectorScanPlan::new(plan.snapshot().cloned(), sources).unwrap();
     let wire = serde_json::to_value(&plan).unwrap();

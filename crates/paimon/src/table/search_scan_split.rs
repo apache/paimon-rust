@@ -46,9 +46,6 @@ pub enum SearchScanSplit {
         row_ranges: Vec<RowRange>,
         scalar_index_files: Vec<IndexFileMeta>,
         index_type: Option<String>,
-        /// Persisted column metric for workers without an index split.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        metric: Option<String>,
     },
     PrimaryKey {
         data_split: DataSplit,
@@ -65,7 +62,6 @@ pub(super) async fn global_search_splits(
     filter: Option<&Predicate>,
     options: &HashMap<String, String>,
     full_text: bool,
-    metric_source: Option<&IndexManifestEntry>,
 ) -> crate::Result<(Vec<SearchScanSplit>, Vec<RowRange>)> {
     let field_id = find_field_id_by_name(table.schema().fields(), column).ok_or_else(|| {
         crate::Error::ConfigInvalid {
@@ -255,24 +251,10 @@ pub(super) async fn global_search_splits(
                 .index_type
             }
         };
-        let metric = match metric_source {
-            Some(entry) => match crate::vector_index::RangeMeta::read(&entry.index_file) {
-                Some(meta) => Some(meta.scoring_metric()?.as_str().to_owned()),
-                None => super::vector_search_common::read_index_vector_metric(
-                    table.file_io(),
-                    table.location().trim_end_matches('/'),
-                    entry,
-                )
-                .await?
-                .map(|m| m.as_str().to_owned()),
-            },
-            None => None,
-        };
         result.push(SearchScanSplit::Raw {
             scalar_index_files: intersecting_scalar(&raw_ranges, false),
             row_ranges: raw_ranges,
             index_type,
-            metric,
         });
     }
     Ok((result, scalar_prefilter_ranges))
@@ -544,7 +526,6 @@ mod tests {
             row_ranges: vec![RowRange::new(1, 1)],
             scalar_index_files: vec![index_file(index_type, 1, 0, 2)],
             index_type: None,
-            metric: None,
         }
     }
 

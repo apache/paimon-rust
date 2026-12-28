@@ -405,10 +405,7 @@ impl VectorScan {
         }
         match &self.scan {
             VectorScanKind::DataEvolution(scan) => {
-                let plan = scan.plan_snapshot().await?;
-                // Partition pruning can remove every index on the search column.
-                let metric_source = plan.metric_source(&self.context.column)?;
-                let plan = plan.prune_indexes().await?;
+                let plan = scan.plan().await?;
                 let snapshot = plan.table.snapshot().cloned();
                 let (splits, scalar_prefilter_ranges) = if plan.skip_search {
                     (vec![], vec![])
@@ -422,7 +419,6 @@ impl VectorScan {
                         self.context.filter.as_ref().filter(|_| !self.range_search),
                         &self.options,
                         false,
-                        metric_source.as_ref(),
                     )
                     .await?
                 };
