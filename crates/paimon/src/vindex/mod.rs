@@ -51,11 +51,15 @@ impl VectorIndexMeta {
         else {
             return Ok(None);
         };
-        let meta: Self =
-            serde_json::from_slice(bytes).map_err(|error| crate::Error::DataInvalid {
-                message: format!("Invalid vector index metadata for '{}'", file.file_name),
-                source: Some(Box::new(error)),
-            })?;
+        let invalid = |source| crate::Error::DataInvalid {
+            message: format!("Invalid vector index metadata for '{}'", file.file_name),
+            source,
+        };
+        // Serde also accepts positional arrays for structs. Java expects a JSON object.
+        if !bytes.trim_ascii_start().starts_with(b"{") {
+            return Err(invalid(None));
+        }
+        let meta: Self = serde_json::from_slice(bytes).map_err(|e| invalid(Some(Box::new(e))))?;
         match meta.metric {
             None => Ok(None),
             Some(m) if m.eq_ignore_ascii_case("ip") => Ok(Some(VectorSearchMetric::InnerProduct)),

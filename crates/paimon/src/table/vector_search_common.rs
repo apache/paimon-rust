@@ -1047,11 +1047,13 @@ mod tests {
             .await
             .unwrap();
         // A valid file header must not hide malformed range metadata.
-        let malformed = entry(Some(br#"{"metric":"l2""#.to_vec()));
-        let error = read_persisted_vector_metric(&file_io, table_path, &malformed)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("Invalid vector index metadata"));
+        for malformed in [r#"{"metric":"l2""#, "[]", r#" ["l2"]"#] {
+            let entry = entry(Some(malformed.as_bytes().to_vec()));
+            let error = read_persisted_vector_metric(&file_io, table_path, &entry)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Invalid vector index metadata"));
+        }
         for (index_meta, expected) in [
             (None, VectorSearchMetric::L2),
             (Some(b"{}".to_vec()), VectorSearchMetric::L2),
@@ -1060,7 +1062,7 @@ mod tests {
                 VectorSearchMetric::L2,
             ),
             (
-                Some(br#"{"metric":"IP"}"#.to_vec()),
+                Some(br#"  {"metric":"IP"}"#.to_vec()),
                 VectorSearchMetric::InnerProduct,
             ),
             (

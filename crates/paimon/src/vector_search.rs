@@ -123,8 +123,7 @@ impl VectorSearch {
         self.shared_include_row_ids = Some(include_row_ids);
     }
 
-    /// The active row filter, including filters shared by a batch of queries.
-    pub fn effective_include_row_ids(&self) -> Option<&roaring::RoaringTreemap> {
+    pub(crate) fn effective_include_row_ids(&self) -> Option<&roaring::RoaringTreemap> {
         self.shared_include_row_ids
             .as_deref()
             .or(self.include_row_ids.as_ref())
