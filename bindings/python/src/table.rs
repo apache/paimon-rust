@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
 use paimon::io::FileIO;
-use paimon::spec::{BlobDescriptor, TableSchema, TableType};
+use paimon::spec::{TableSchema, TableType};
 use paimon::table::internal::{cached_table_token, TableView};
 use paimon::table::RestTableMetadata;
 use paimon_datafusion::runtime::runtime;
@@ -30,7 +30,7 @@ use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
 use crate::blob::PyBlobInputStream;
-use crate::blob_batch::{into_bytes, PyBlobBatchReader};
+use crate::blob_batch::PyBlobBatchReader;
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
@@ -525,10 +525,7 @@ impl PyTable {
 
     /// Open a seekable stream over a serialized BLOB range using this table's FileIO.
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
-        PyBlobInputStream::new(
-            self.native()?.file_io().clone(),
-            BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
-        )
+        self.file_io()?.open_blob(descriptor)
     }
 
     /// Fetch BLOB payloads in descriptor order, preserving duplicates.
@@ -539,15 +536,7 @@ impl PyTable {
         descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
         parallelism: Option<usize>,
     ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
-        let mut reader = paimon::table::BlobReader::from_file_io(self.native()?.file_io().clone());
-        if let Some(parallelism) = parallelism {
-            reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
-        }
-        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
-        let bodies = py
-            .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
-            .map_err(to_py_err)?;
-        Ok(into_bytes(py, bodies))
+        self.file_io()?.read_blobs(py, descriptors, parallelism)
     }
 
     /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
@@ -560,7 +549,7 @@ impl PyTable {
         parallelism: Option<usize>,
     ) -> PyResult<PyBlobBatchReader> {
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
-        let io = self.native()?.file_io().clone();
+        let io = self.file_io()?.0;
         py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
     }
 

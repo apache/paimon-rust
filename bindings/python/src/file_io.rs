@@ -91,6 +91,33 @@ pub(crate) struct PyFileIO(pub(crate) FileIO);
 
 #[pymethods]
 impl PyFileIO {
+    /// Open a seekable stream over a serialized BLOB range using this FileIO.
+    pub(crate) fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
+        PyBlobInputStream::new(
+            self.0.clone(),
+            BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
+        )
+    }
+
+    /// Fetch BLOB payloads in descriptor order, preserving duplicates.
+    #[pyo3(signature = (descriptors, *, parallelism=None))]
+    pub(crate) fn read_blobs<'py>(
+        &self,
+        py: Python<'py>,
+        descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
+        parallelism: Option<usize>,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
+        let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
+        if let Some(parallelism) = parallelism {
+            reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
+        }
+        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
+        let bodies = py
+            .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
+            .map_err(to_py_err)?;
+        Ok(crate::blob_batch::into_bytes(py, bodies))
+    }
+
     fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
         py.detach(|| runtime().block_on(self.0.get_file_or_dir_status(path)))
             .map(PyFileStatus)

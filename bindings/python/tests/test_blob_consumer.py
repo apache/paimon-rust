@@ -254,6 +254,10 @@ def test_read_blobs_from_projected_descriptors(tmp_path):
     by_id = {r['id']: r['payload'] for r in rows}
     assert by_id[2] is None
     assert _collect(table.stream_blobs([by_id[3], by_id[1]])) == [b'', b'payload']
+    io = table.file_io()
+    with io.open_blob(by_id[1]) as stream:
+        assert stream.read() == b'payload'
+    assert io.read_blobs([by_id[3], by_id[1], by_id[1]], parallelism=2) == [b'', b'payload', b'payload']
     assert table.read_blobs([]) == []
     assert table.read_blobs((by_id[3], by_id[1], by_id[1])) == [b'', b'payload', b'payload']
     with pytest.raises(TypeError):
