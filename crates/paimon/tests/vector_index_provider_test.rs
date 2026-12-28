@@ -306,16 +306,19 @@ async fn recover_legacy_range_shards_without_manifest_metrics() {
     let mut shards = legacy(build("inner_product").build().await.unwrap());
     let mut other = legacy(build("l2").build().await.unwrap());
     let commit = TableCommit::new(table.clone(), "legacy".into());
+    let tail = shards.split_off(1);
+
+    // A conflict in checkpoint 2 must not prevent checkpoint 1 from committing.
+    let mixed = vec![tail[0].clone(), other.remove(2)];
     let error = commit
-        .commit(vec![shards[0].clone(), other.remove(1)])
+        .filter_and_commit(vec![(1, shards.clone()), (2, mixed)])
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("different metrics"), "{error}");
-    let tail = shards.split_off(2);
     let checkpoints = vec![(1, shards), (2, tail)];
+    assert!(error.to_string().contains("different metrics"), "{error}");
     assert_eq!(
         commit.filter_and_commit(checkpoints.clone()).await.unwrap(),
-        2
+        1
     );
     assert_eq!(commit.filter_and_commit(checkpoints).await.unwrap(), 0);
     let added = metric_builder(&table, "ivf-sq", "l2")

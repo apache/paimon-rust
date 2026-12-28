@@ -108,7 +108,7 @@ pub(super) struct ResolvedIndexes {
 
 impl TableCommit {
     // Compare only columns receiving new vector shards, after retiring replaced files.
-    pub(super) async fn validate_vector_metrics(
+    async fn validate_vector_metrics(
         &self,
         updates: &[IndexManifestEntry],
         retained: &[IndexManifestEntry],

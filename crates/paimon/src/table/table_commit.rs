@@ -452,12 +452,10 @@ impl TableCommit {
 
     async fn check_recovery_files(&self, messages: &[CommitMessage]) -> Result<()> {
         reject_compact_increment(messages)?;
-        let indexes = self.messages_to_index_entries(messages);
-        self.validate_vector_metrics(&indexes, &[]).await?;
         self.check_recovery_entries(
             &self.messages_to_entries(messages),
             &self.messages_to_changelog_entries(messages),
-            &indexes,
+            &self.messages_to_index_entries(messages),
         )
         .await
     }
