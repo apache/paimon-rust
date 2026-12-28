@@ -1181,7 +1181,7 @@ impl<'a> PaimonTableRead<'a> {
         plan: &IncrementalPlan,
     ) -> crate::Result<ArrowRecordBatchStream> {
         if plan.mode() == IncrementalScanMode::Diff {
-            return self.diff_stream(plan, DiffOutput::AfterImage);
+            return self.diff_stream(diff_pairs(plan)?, DiffOutput::AfterImage);
         }
 
         let mut data_splits = Vec::new();
@@ -1232,7 +1232,7 @@ impl<'a> PaimonTableRead<'a> {
         plan: &IncrementalPlan,
     ) -> crate::Result<ArrowRecordBatchStream> {
         match plan.mode() {
-            IncrementalScanMode::Diff => self.diff_stream(plan, DiffOutput::AuditLog),
+            IncrementalScanMode::Diff => self.diff_stream(diff_pairs(plan)?, DiffOutput::AuditLog),
             IncrementalScanMode::Delta => {
                 self.audit_raw_stream(plan, !self.table.schema().primary_keys().is_empty())
             }
@@ -1252,7 +1252,7 @@ impl<'a> PaimonTableRead<'a> {
         let grant =
             self.ensure_authorized_by_splits(&self.table.schema.core_options(), data_splits)?;
         if data_splits.iter().any(|s| s.diff_before.is_some()) {
-            return self.read_tag_diff(data_splits, true);
+            return self.read_diff_splits(data_splits, true);
         }
         let data_splits = self.matching_splits(data_splits)?;
         if let Some(grant) = grant {
@@ -1445,7 +1445,7 @@ impl<'a> PaimonTableRead<'a> {
         }))
     }
 
-    fn read_tag_diff(
+    fn read_diff_splits(
         &self,
         splits: &[DataSplit],
         row_kind: bool,
@@ -1465,13 +1465,10 @@ impl<'a> PaimonTableRead<'a> {
                     message: "Cannot mix snapshot splits and incremental diff pairs".into(),
                     source: None,
                 })?;
-            pairs.push(IncrementalSplit::DiffPair {
-                before: before.to_vec(),
-                after: vec![end],
-            });
+            super::incremental_scan::validate_diff_pair(&before, std::slice::from_ref(&end))?;
+            pairs.push((before.to_vec(), vec![end]));
         }
-        let plan = IncrementalPlan::try_new(IncrementalScanMode::Diff, pairs)?;
-        let mut stream = self.to_incremental_arrow(&plan)?;
+        let mut stream = self.diff_stream(pairs, DiffOutput::AfterImage)?;
         if let Some(limit) = self.limit {
             stream = limit_rows(stream, limit);
         }
@@ -1486,10 +1483,9 @@ impl<'a> PaimonTableRead<'a> {
 
     fn diff_stream(
         &self,
-        plan: &IncrementalPlan,
+        pairs: Vec<(Vec<DataSplit>, Vec<DataSplit>)>,
         output: DiffOutput,
     ) -> crate::Result<ArrowRecordBatchStream> {
-        let pairs = diff_pairs(plan)?;
         let parallel = CoreOptions::new(self.table.schema().options()).diff_parallelism();
         let table = self.table.clone();
         let fields = self.read_type.clone();
@@ -1711,7 +1707,7 @@ impl<'a> PaimonTableRead<'a> {
         let core_options = self.table.schema.core_options();
         let grant = self.ensure_authorized_by_splits(&core_options, data_splits)?;
         if data_splits.iter().any(|s| s.diff_before.is_some()) {
-            return self.read_tag_diff(data_splits, false);
+            return self.read_diff_splits(data_splits, false);
         }
         let data_splits = self.matching_splits(data_splits)?;
         match grant {

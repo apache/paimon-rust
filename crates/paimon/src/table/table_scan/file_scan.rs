@@ -141,7 +141,10 @@ impl PaimonTableScan<'_> {
                     snapshot_id: None,
                 });
             };
-            if let Some(end) = incremental.auto_tag_end() {
+            if let Some((_, end)) = incremental
+                .diff_snapshots()
+                .filter(|_| options.incremental_to_auto_tag().is_some())
+            {
                 let files = self
                     .read_file_entries(
                         ManifestListSource::Snapshot(end, None),

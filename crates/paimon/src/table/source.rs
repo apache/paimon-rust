@@ -1090,8 +1090,6 @@ impl DataSplit {
         DataSplitBuilder::new()
     }
 
-    /// A bare DataSplit frame has no authorization marker and must refuse.
-    /// SplitSerializer can instead transport the Java QueryAuthSplit wrapper.
     pub(super) fn diff_bucket(before: Vec<Self>, after: Vec<Self>) -> Option<Self> {
         // Deleted keys have no after-image.
         let mut split = after.first()?.clone();
@@ -1116,6 +1114,8 @@ impl DataSplit {
         Some(split)
     }
 
+    /// A bare DataSplit frame has no authorization marker and must refuse.
+    /// SplitSerializer can instead transport the Java QueryAuthSplit wrapper.
     fn ensure_serializable_without_grant(&self) -> crate::Result<()> {
         if self.diff_before.is_some() {
             return Err(crate::Error::Unsupported {

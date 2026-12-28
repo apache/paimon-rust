@@ -24,11 +24,14 @@ import pytest
 from pypaimon_rust import PaimonCatalog
 
 
-@pytest.mark.parametrize("primary", [True, False])
-def test_auto_tag_diff_uses_preceding_period(tmp_path, primary):
+@pytest.mark.parametrize("kind", ["pk", "evolution", "append"])
+def test_auto_tag_diff_uses_preceding_period(tmp_path, kind):
+    primary = kind == "pk"
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("db")
     options = {"bucket": "1"} if primary else {"data-evolution.enabled": "true", "row-tracking.enabled": "true"}
+    if kind == "append":
+        options = {"bucket": "-1"}
     schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="STRING")],
                   primaryKeys=["id"] if primary else [], partitionKeys=[], options=options)
     catalog.create_table("db.t", json.dumps(schema))
@@ -46,6 +49,11 @@ def test_auto_tag_diff_uses_preceding_period(tmp_path, primary):
     table.create_tag("other", 3)
     table.create_tag("2026-02-04", 2)
 
+    table.create_tag("2026-02-05", 1)
+    # Both endpoints can outlive the snapshot files.
+    for snapshot in [1, 2]:
+        (tmp_path / "db.db" / "t" / "snapshot" / f"snapshot-{snapshot}").unlink()
+
     def scan(tag):
         return table.copy({"incremental-to-auto-tag": tag}).new_read_builder()
 
@@ -56,3 +64,14 @@ def test_auto_tag_diff_uses_preceding_period(tmp_path, primary):
     splits = pickle.loads(pickle.dumps(plan.splits()))
     rows = scan("2026-02-04").new_read().read(splits)
     assert pa.Table.from_batches(rows)["v"].to_pylist() == ["changed"]
+
+    reverse = scan("2026-02-05")
+    if kind == "evolution":
+        with pytest.raises(ValueError, match="row ID reassignment"):
+            reverse.new_scan().plan()
+        return
+    splits = pickle.loads(pickle.dumps(reverse.new_scan().plan().splits()))
+    if primary:
+        assert pa.Table.from_batches(reverse.new_read().read(splits))["v"].to_pylist() == ["initial"]
+    else:
+        assert not splits
