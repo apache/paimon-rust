@@ -42,6 +42,7 @@ mod oss_cpp;
 mod output_projection;
 mod predicate;
 mod read;
+mod rows;
 mod schema;
 mod search_plan;
 mod search_task;
