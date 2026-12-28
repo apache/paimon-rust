@@ -1145,7 +1145,7 @@ def test_filesystem_partition_spec_uses_schema_order(tmp_path):
     assert token is None
     table = catalog.get_table("db.t")
     entries = table.new_read_builder().new_scan().list_partition_entries()
-    assert [entry.spec for entry in entries] == [part["spec"] for part in json.loads(rows)]
+    assert [entry.spec for entry in entries] == [part["spec"] for part in rows]
     assert [list(entry.spec) for entry in entries] == [["z", "a"], ["z", "a"]]
 
 
@@ -1182,9 +1182,9 @@ def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch
     rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
     # Java's filesystem catalog returns every partition in a single page.
     assert token is None
-    assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    assert sorted(p["spec"]["dt"] for p in rows) == ["blue", "main"]
     rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
-    part, = json.loads(rows)
+    part, = rows
     assert part["spec"] == {"dt": "blue"}
     assert part["recordCount"] == part["fileCount"] == 1
     assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
