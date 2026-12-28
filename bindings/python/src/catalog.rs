@@ -345,14 +345,22 @@ impl PaimonCatalog {
     fn list_databases_paged(
         &self,
         py: Python<'_>,
-        max_results: Option<u32>,
+        max_results: Option<&Bound<'_, PyAny>>,
         page_token: Option<&str>,
         database_name_pattern: Option<&str>,
     ) -> PyResult<StringPage> {
+        if self.as_rest().is_none() {
+            if database_name_pattern.is_some() {
+                return Err(PyNotImplementedError::new_err(
+                    "Filesystem catalogs do not support listing filters",
+                ));
+            }
+            return Ok((self.list_databases(py)?, None));
+        }
         let result = execute(
             py,
             self.rest_catalog()?.list_databases_paged(
-                max_results,
+                max_results.map(|limit| limit.extract()).transpose()?,
                 page_token,
                 database_name_pattern,
             ),
@@ -409,16 +417,24 @@ impl PaimonCatalog {
         &self,
         py: Python<'_>,
         database_name: &str,
-        max_results: Option<u32>,
+        max_results: Option<&Bound<'_, PyAny>>,
         page_token: Option<&str>,
         table_name_pattern: Option<&str>,
         table_type: Option<&str>,
     ) -> PyResult<StringPage> {
+        if self.as_rest().is_none() {
+            if table_name_pattern.is_some() || table_type.is_some() {
+                return Err(PyNotImplementedError::new_err(
+                    "Filesystem catalogs do not support listing filters",
+                ));
+            }
+            return Ok((self.list_tables(py, database_name)?, None));
+        }
         let result = execute(
             py,
             self.rest()?.list_tables_paged(
                 database_name,
-                max_results,
+                max_results.map(|limit| limit.extract()).transpose()?,
                 page_token,
                 table_name_pattern,
                 table_type,

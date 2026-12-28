@@ -454,10 +454,12 @@ impl Catalog for FileSystemCatalog {
 
     async fn list_databases(&self) -> Result<Vec<String>> {
         let dirs = self.list_directories(&self.warehouse).await?;
-        Ok(dirs
+        let mut databases: Vec<_> = dirs
             .into_iter()
             .filter_map(|name| name.strip_suffix(DB_SUFFIX).map(|s| s.to_string()))
-            .collect())
+            .collect();
+        databases.sort_unstable();
+        Ok(databases)
     }
 
     async fn create_database(
@@ -570,6 +572,7 @@ impl Catalog for FileSystemCatalog {
                 tables.push(table_name);
             }
         }
+        tables.sort_unstable();
         Ok(tables)
     }
 
