@@ -294,7 +294,7 @@ impl FileIO {
             let oss = self.oss_client(root, validity).await?;
             oss.prepare_blob(&source, &target, descriptor, &fingerprint)
                 .await?;
-            let url = oss.sign(&target, &oss.options.endpoint, validity).await?;
+            let url = oss.sign(&target, validity).await?;
             if oss.covers(validity) {
                 return Ok(url);
             }
@@ -344,8 +344,8 @@ impl Oss {
         Ok(parts)
     }
 
-    async fn sign(&self, target: &Object, endpoint: &str, validity: Duration) -> Result<String> {
-        let url = target.url(endpoint)?;
+    async fn sign(&self, target: &Object, validity: Duration) -> Result<String> {
+        let url = target.url(&self.options.endpoint)?;
         let request = self
             .signed(
                 target,
@@ -648,7 +648,6 @@ impl FileIO {
     /// Sign a private copy of the descriptor range, optionally preceded by a header.
     /// A nonempty header is uploaded as the first OSS part and must meet its minimum
     /// part size if more bytes follow. The payload is copied entirely on OSS.
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_temporary_presigned_blob(
         &self,
         root: &str,
@@ -657,7 +656,6 @@ impl FileIO {
         header: &[u8],
         content_type: &str,
         staging_prefix: Option<&str>,
-        internal: bool,
     ) -> Result<PresignedBlob> {
         let source = Object::source(root, descriptor)?;
         let content_type = header_value(content_type)?;
@@ -709,12 +707,7 @@ impl FileIO {
             {
                 return Err(failure("Temporary blob size or type mismatch"));
             }
-            let endpoint = format!(
-                "oss-{}{}.aliyuncs.com",
-                oss.options.region,
-                if internal { "-internal" } else { "" }
-            );
-            let url = oss.sign(&target, &endpoint, validity).await?;
+            let url = oss.sign(&target, validity).await?;
             if !oss.covers(validity) {
                 return Err(invalid(
                     "REST credential lifetime cannot cover the blob URL",
@@ -853,7 +846,7 @@ mod tests {
         }
     }
 
-    async fn io() -> (FileIO, Shared) {
+    async fn io(endpoint: &str) -> (FileIO, Shared) {
         let store = Shared::default();
         let app = Router::new().fallback(serve).with_state(store.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -861,7 +854,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut io = FileIO::from_path(ROOT)
             .unwrap()
-            .with_prop(OSS_ENDPOINT, "https://oss-cn-shanghai.aliyuncs.com")
+            .with_prop(OSS_ENDPOINT, endpoint)
             .with_prop(OSS_ACCESS_KEY_ID, "example")
             .with_prop(OSS_ACCESS_KEY_SECRET, "test")
             .with_prop(OSS_SECURITY_TOKEN, "session")
@@ -880,7 +873,7 @@ mod tests {
 
     #[tokio::test]
     async fn java_blob_layout_and_reuse() {
-        let (io, store) = io().await;
+        let (io, store) = io("https://oss-cn-shanghai.aliyuncs.com").await;
         for _ in 0..2 {
             let url = io
                 .create_blob_presigned_url(ROOT, &blob(), VALIDITY)
@@ -911,7 +904,7 @@ mod tests {
 
     #[tokio::test]
     async fn validates_root_lifetime_and_source_before_upload_and_aborts_failure() {
-        let (io, store) = io().await;
+        let (io, store) = io("https://oss-cn-shanghai.aliyuncs.com").await;
         for root in ["oss://other/data", "oss://bucket/dat"] {
             assert!(io
                 .create_blob_presigned_url(root, &blob(), VALIDITY)
@@ -944,7 +937,7 @@ mod tests {
 
     #[tokio::test]
     async fn temporary_blob_with_header_and_versioned_cleanup() {
-        let (io, store) = io().await;
+        let (io, store) = io("https://oss-cn-shanghai-internal.aliyuncs.com").await;
         let prefix = vec![1; 128 * 1024];
         let object = io
             .create_temporary_presigned_blob(
@@ -954,7 +947,6 @@ mod tests {
                 &prefix,
                 "application/example",
                 Some("oss://staging/clips"),
-                true,
             )
             .await
             .unwrap();
@@ -982,7 +974,7 @@ mod tests {
 
     #[tokio::test]
     async fn temporary_blobs_are_isolated_and_support_empty_ranges() {
-        let (io, store) = io().await;
+        let (io, store) = io("https://oss-cn-shanghai.aliyuncs.com").await;
         let mut objects = Vec::new();
         for descriptor in [
             blob(),
@@ -990,15 +982,7 @@ mod tests {
             BlobDescriptor::new(blob().uri().to_owned(), 12, 0),
         ] {
             let object = io
-                .create_temporary_presigned_blob(
-                    ROOT,
-                    &descriptor,
-                    VALIDITY,
-                    &[],
-                    BLOB,
-                    None,
-                    false,
-                )
+                .create_temporary_presigned_blob(ROOT, &descriptor, VALIDITY, &[], BLOB, None)
                 .await
                 .unwrap();
             assert!(object

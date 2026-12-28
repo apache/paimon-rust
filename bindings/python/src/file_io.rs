@@ -179,7 +179,7 @@ impl PyFileIO {
 
     /// Copy the descriptor range into a private object. Close the result to remove it.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (table_root, descriptor, validity, *, header=b"".as_slice(), content_type="application/octet-stream", staging_prefix=None, internal=false))]
+    #[pyo3(signature = (table_root, descriptor, validity, *, header=b"".as_slice(), content_type="application/octet-stream", staging_prefix=None))]
     fn create_temporary_presigned_blob(
         &self,
         py: Python<'_>,
@@ -189,7 +189,6 @@ impl PyFileIO {
         header: &[u8],
         content_type: &str,
         staging_prefix: Option<&str>,
-        internal: bool,
     ) -> PyResult<PyPresignedBlob> {
         let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
         let blob = execute(
@@ -201,7 +200,6 @@ impl PyFileIO {
                 header,
                 content_type,
                 staging_prefix,
-                internal,
             ),
         )?;
         Ok(PyPresignedBlob {
