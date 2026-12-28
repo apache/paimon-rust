@@ -3805,7 +3805,7 @@ SELECT * FROM full_text_search('table_name', 'column_name', 'query_text', limit)
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The text column to search |
-| `query_text` | STRING | Search query (Tantivy query syntax) |
+| `query_text` | STRING | Plain text or a full-text JSON query such as `{"match":{"query":"paimon"}}` |
 | `limit` | INT | Maximum number of results (top-k) |
 
 Example:
@@ -3816,7 +3816,40 @@ SELECT * FROM full_text_search('paimon.my_db.docs', 'content', 'paimon search', 
 
 The function searches across all Tantivy full-text index files for the target column, merges results by relevance score, and returns the top-k matching rows. If no matching index is found, an empty result is returned.
 
-Build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)), or with Java Paimon; both write the same format.
+For Data Evolution tables, build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)) or with Java Paimon.
+
+### Primary-key full-text search
+
+On primary-key tables, compaction builds the full-text index. The following
+example uses deletion vectors, which require `local-cache.enabled=true` on the
+catalog for compaction.
+
+```sql
+CREATE TABLE paimon.my_db.pk_docs (
+    id INT NOT NULL, content STRING, PRIMARY KEY (id)
+) WITH (
+    'bucket' = '1',
+    'deletion-vectors.enabled' = 'true',
+    'pk-full-text.index.columns' = 'content'
+);
+INSERT INTO paimon.my_db.pk_docs VALUES (1, 'paimon search'), (2, 'apache paimon');
+CALL sys.compact(table => 'my_db.pk_docs');
+
+SELECT id, _score
+FROM full_text_search('paimon.my_db.pk_docs', 'content', 'paimon', 10)
+ORDER BY _score DESC, id;
+```
+
+Primary-key searches support only `fast` mode (the default). They search
+indexed, compacted rows and apply deletion vectors from the same snapshot.
+Compact again to include new writes and updates. Searches on the configured
+column append a non-null `FLOAT` column named `_score`. Higher scores rank
+first. The names `_score` and `__paimon_search_score` are reserved for these
+searches.
+
+An empty query string raises an error. A valid query with no matches returns
+zero rows. An outer `WHERE` filters the top-k hits, so fewer than k rows can
+remain. An outer `LIMIT` further restricts the result.
 
 ### Rust full-text builder
 
@@ -3863,7 +3896,9 @@ and preserves the original index corpus for BM25 scoring.
 The existing `with_text_column()` / `with_query_text()` API continues to
 accept plain text for the SQL table function. Set prefilters through the Rust
 core builder's `with_filter()` or use an eligible [SQL MATCH filter](#boolean-term-filters).
-Primary-key materialized reads use `execute_read()`.
+For primary-key tables, use `execute_read()` to retrieve all columns or
+`result.new_read_builder().with_projection(&["id"]).read().await?` to read
+selected columns and the score in relevance order.
 
 
 ## Time Travel

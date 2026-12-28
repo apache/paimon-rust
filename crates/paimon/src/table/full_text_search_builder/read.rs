@@ -69,7 +69,10 @@ impl FullTextRead {
                 }
             }
         }
-        let query = if config.query_is_dsl || context.primary_key_field_id.is_some() {
+        // Keep empty PK queries subject to FullTextSearch::new's validation.
+        let query = if config.query_is_dsl
+            || (context.primary_key_field_id.is_some() && query.is_empty())
+        {
             query.to_string()
         } else {
             normalize_query_text(query, &context.column)?
