@@ -49,7 +49,7 @@ pub struct BlobReader {
 /// A signed object GET and its descriptor-relative range metadata.
 /// Treat the URL as a secret. Range is not an object authorization boundary.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct PresignedBlob {
+pub struct PresignedBlobRequest {
     pub url: String,
     pub method: String,
     pub headers: HashMap<String, String>,
@@ -140,7 +140,7 @@ impl BlobReader {
         bytes: &[u8],
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
-    ) -> Result<PresignedBlob> {
+    ) -> Result<PresignedBlobRequest> {
         crate::io::validate_presign_read(&range, expires)?;
         let stream = self.open_blob(bytes)?;
         stream.presign(range, expires).await.map_err(|err| {
@@ -192,6 +192,20 @@ impl std::fmt::Debug for BlobStream {
 }
 
 impl BlobStream {
+    /// Open an entire file using the status obtained at open time, with no
+    /// descriptor encoding or additional metadata request on first read.
+    pub fn from_file(file_io: FileIO, status: crate::io::FileStatus) -> Self {
+        Self {
+            file_io,
+            uri: status.path,
+            offset: 0,
+            length: Some(status.size),
+            position: 0,
+            reader: None,
+            limiter: BlobReadLimiter::new(),
+        }
+    }
+
     /// Current position relative to the descriptor start.
     pub fn position(&self) -> u64 {
         self.position
@@ -201,7 +215,7 @@ impl BlobStream {
         &self,
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
-    ) -> Result<PresignedBlob> {
+    ) -> Result<PresignedBlobRequest> {
         let check_length = |length: u64| {
             if range.end > length {
                 return Err(Error::DataInvalid {
@@ -235,7 +249,7 @@ impl BlobStream {
             }
         };
         let request = target.sign(start..end, expires).await?;
-        Ok(PresignedBlob {
+        Ok(PresignedBlobRequest {
             url: request.uri().to_string(),
             method: request.method().to_string(),
             headers: presigned_headers(request.header())?,

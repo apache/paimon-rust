@@ -517,6 +517,12 @@ impl PyTable {
         }
     }
 
+    /// Share this table's storage, caches and credential provider.
+    fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
+        let io = paimon::table::internal::data_file_io(self.native()?);
+        Ok(crate::file_io::PyFileIO(io.clone()))
+    }
+
     /// Open a seekable stream over a serialized BLOB range using this table's FileIO.
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(

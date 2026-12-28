@@ -72,11 +72,15 @@ impl TableView {
     }
 }
 
-pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
-    let io = table
+pub fn data_file_io(table: &Table) -> &crate::io::FileIO {
+    table
         .object_table()
-        .map_or_else(|| table.file_io(), |object| object.file_io());
-    io.provider_as::<crate::catalog::RESTTokenFileIO>()?
+        .map_or_else(|| table.file_io(), |object| object.file_io())
+}
+
+pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
+    data_file_io(table)
+        .provider_as::<crate::catalog::RESTTokenFileIO>()?
         .cached_token()
 }
 

@@ -114,6 +114,11 @@ pub(crate) struct UserAgentTransport {
 }
 
 impl UserAgentTransport {
+    #[cfg(feature = "storage-oss")]
+    pub(super) fn user_agent(&self) -> &HeaderValue {
+        &self.user_agent
+    }
+
     pub(crate) fn new(user_agent: &str) -> Self {
         let user_agent = HeaderValue::from_bytes(user_agent.as_bytes()).unwrap_or_else(|_| {
             log::warn!("Invalid object storage User-Agent {user_agent:?}, using the default");

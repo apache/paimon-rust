@@ -87,9 +87,13 @@ impl PyBlobInputStream {
         let stream = BlobReader::from_file_io(file_io)
             .open_descriptor(&descriptor)
             .map_err(to_py_err)?;
-        Ok(Self {
+        Ok(Self::from_stream(stream))
+    }
+
+    pub(crate) fn from_stream(stream: BlobStream) -> Self {
+        Self {
             stream: Some(stream),
-        })
+        }
     }
 
     fn closed_error() -> PyErr {

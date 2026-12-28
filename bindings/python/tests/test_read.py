@@ -2529,3 +2529,252 @@ def test_format_table_type_and_uuid(tmp_path):
     table = catalog.get_table(("d", "fmt"))
     assert table.table_type() is TableType.FORMAT_TABLE
     assert table.uuid() == "d.fmt"
+
+
+def test_table_file_io(tmp_path):
+    _make_two_snapshot_table(str(tmp_path))
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("tdb.t")
+    root = table.location() + "/snapshot"
+    io = table.file_io()
+    assert not io.exists(root + "/missing")
+    assert not io.delete(root + "/missing")
+    assert not io.delete(root + "/missing", recursive=True)
+    with pytest.raises(FileNotFoundError):
+        io.get_file_status(root + "/missing")
+    with pytest.raises(FileNotFoundError):
+        io.new_input_stream(root + "/missing")
+    with pytest.raises(IsADirectoryError):
+        io.new_input_stream(root)
+    status = io.get_file_status(root + "/snapshot-1")
+    assert not status.is_dir and status.size > 0
+    assert status.base_name == "snapshot-1"
+    assert status.path in {entry.path for entry in io.list_status(root)}
+    with io.new_input_stream(status.path) as stream:
+        assert stream.read(1) == b"{"
+        assert stream.seek(0, 2) == status.size
+
+    path = table.location() + "/scratch"
+    assert io.mkdirs(path)
+    assert io.get_file_status(path).is_dir
+    with io.new_output_stream(path + "/a") as stream:
+        assert stream.write(b"ab") == 2
+        stream.flush()
+        assert stream.tell() == 2
+        with catalog.file_io().new_input_stream(path + "/a") as reader:
+            assert reader.read() == b"ab"
+        stream.write(b"c")
+    assert catalog.file_io().exists(path + "/a")
+    io.copy_file(path + "/a", path + "/b")
+    with pytest.raises(FileExistsError):
+        io.copy_file(path + "/a", path + "/b")
+    assert not io.rename(path + "/b", path + "/a")
+    assert io.rename(path + "/b", path + "/c")
+    with io.new_input_stream(path + "/c") as stream:
+        assert stream.read() == b"abc"
+    assert io.delete(path + "/a")
+    assert not io.delete(path + "/a")
+    assert io.delete(path, recursive=True)
+    assert not io.exists(path + "/c")
+
+
+def test_file_io_rejects_relative_local_paths(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    source = tmp_path / "data"
+    source.write_bytes(b"keep")
+    for path in ["sample", "./sample", "file:sample", "x" + str(source)]:
+        with pytest.raises(ValueError, match="absolute"):
+            io.exists(path)
+    # The first character must never be dropped to turn a relative path into
+    # the absolute path of an existing file.
+    relative = "x" + str(source)
+    with pytest.raises(ValueError, match="absolute"):
+        io.delete(relative, recursive=True)
+    with pytest.raises(ValueError, match="absolute"):
+        io.rename(str(source), relative)
+    with pytest.raises(ValueError, match="absolute"):
+        io.copy_file(relative, str(tmp_path / "other"))
+    assert source.read_bytes() == b"keep"
+
+
+def test_file_io_preserves_literal_siblings(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    plain, spaced = tmp_path / "data", tmp_path / "data "
+    plain.write_bytes(b"keep")
+    spaced.write_bytes(b"other")
+    (tmp_path / "link").symlink_to(plain)
+    for root in [str(tmp_path), f"file://{tmp_path}"]:
+        entries = {s.base_name: s for s in io.list_status(root)}
+        assert entries["data"].size == 4 and entries["data "].size == 5
+        assert entries["link"].size == io.get_file_status(entries["link"].path).size == 4
+    for path in [str(spaced), f"file://{spaced}"]:
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_input_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_output_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.rename(path, str(tmp_path / "renamed"))
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(str(plain), path, overwrite=True)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(path, str(tmp_path / "copy"))
+    assert plain.read_bytes() == b"keep"
+    assert spaced.read_bytes() == b"other"
+
+
+def test_file_io_output_accepts_buffers(tmp_path):
+    from io import BufferedWriter, TextIOWrapper
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    path = tmp_path / "buffer"
+    with io.new_output_stream(str(path)) as stream:
+        buf = bytearray(b"abc")
+        assert stream.write(buf) == 3
+        buf[0] = ord("x")
+        assert stream.write(memoryview(buf)[1:]) == 2
+        assert stream.tell() == 5
+        with pytest.raises(TypeError):
+            stream.write(3)
+        with BufferedWriter(stream) as buffered:
+            buffered.write(b"end")
+            buffered.flush()
+    assert path.read_bytes() == b"abcbcend"
+    with TextIOWrapper(io.new_output_stream(str(path)), encoding="utf-8") as text:
+        text.write("你好")
+    assert path.read_text(encoding="utf-8") == "你好"
+
+
+def test_file_io_directory_prefix_round_trip():
+    io = PaimonCatalog({"warehouse": "memory:/warehouse/"}).file_io()
+    directory = "memory:/warehouse/folder "
+    child = directory + "/data"
+    assert io.mkdirs(directory)
+    assert io.exists(directory)
+    assert io.get_file_status(directory).is_dir
+    with io.new_output_stream(child) as stream:
+        stream.write(b"hello")
+    assert [s.path for s in io.list_status(directory)] == [child]
+    assert not io.delete(directory)
+    assert io.exists(child)
+    assert io.delete(directory, recursive=True)
+    assert not io.exists(directory)
+
+
+def test_file_io_recursive_delete_preserves_sibling(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    sibling = tmp_path / "data"
+    sibling.write_bytes(b"keep")
+    directory = tmp_path / "data "
+    assert io.mkdirs(str(directory))
+    assert io.exists(str(directory))
+    assert io.get_file_status(str(directory)).is_dir
+    (directory / "item").write_bytes(b"delete")
+    assert not io.delete(str(directory))
+    assert (directory / "item").exists()
+    assert io.delete(str(directory), recursive=True)
+    assert not directory.exists()
+    assert not io.delete(str(directory), recursive=True)
+    assert sibling.read_bytes() == b"keep"
+
+
+def test_file_io_directory_rename(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "item", tmp_path / "folder"
+    dst.mkdir()
+    assert not io.rename(str(src), str(dst))
+    src.write_bytes(b"first")
+    assert io.rename(str(src), str(dst))
+    src.write_bytes(b"second")
+    assert not io.rename(str(src), str(dst))
+    assert (dst / "item").read_bytes() == b"first"
+    assert src.read_bytes() == b"second"
+
+
+def test_file_io_copy_preserves_target_for_invalid_source(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "dir", tmp_path / "data"
+    src.mkdir()
+    dst.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="directory"):
+        io.copy_file(str(src), str(dst), overwrite=True)
+    assert dst.read_bytes() == b"keep"
+    empty = tmp_path / "empty"
+    empty.touch()
+    io.copy_file(str(empty), str(dst), overwrite=True)
+    assert dst.read_bytes() == b""
+
+
+def test_file_io_long_copy_name(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "data", tmp_path / ("x" * 220)
+    src.write_bytes(b"content")
+    io.copy_file(str(src), str(dst))
+    assert dst.read_bytes() == b"content"
+    assert set(tmp_path.iterdir()) == {src, dst}
+
+
+def test_file_io_atomic_without_rename():
+    root = "memory:/warehouse"
+    io = PaimonCatalog({"warehouse": root}).file_io()
+    assert io.mkdirs(root + "/folder")
+    assert not io.try_to_write_atomic(root + "/folder", "hidden")
+    assert io.get_file_status(root + "/folder").is_dir
+    assert io.try_to_write_atomic(root + "/meta", "first")
+    assert not io.try_to_write_atomic(root + "/meta", "second")
+    io.copy_file(root + "/meta", root + "/copy")
+    with io.new_input_stream(root + "/copy") as stream:
+        assert stream.read() == b"first"
+    payload = b"x" * (8 * 1024 * 1024) + b"end"
+    with io.new_output_stream(root + "/large") as stream:
+        stream.write(payload)
+    with pytest.raises(FileExistsError):
+        io.copy_file(root + "/large", root + "/folder")
+    assert io.get_file_status(root + "/folder").is_dir
+    io.copy_file(root + "/large", root + "/large-copy")
+    with io.new_input_stream(root + "/large-copy") as stream:
+        assert stream.read() == payload
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy_file", "write"])
+def test_file_io_concurrent_no_overwrite(tmp_path, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    target = str(tmp_path / "published")
+    sources = [tmp_path / f"source-{i}" for i in range(8)]
+    for src in sources:
+        src.write_bytes(src.name.encode())
+    ready = Barrier(len(sources))
+
+    def publish(src):
+        ready.wait(timeout=10)
+        if operation == "write":
+            return io.try_to_write_atomic(target, src.name)
+        if operation == "rename":
+            return io.rename(str(src), target)
+        try:
+            io.copy_file(str(src), target)
+            return True
+        except FileExistsError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        results = list(pool.map(publish, sources))
+    assert sum(results) == 1
+    winner = sources[results.index(True)]
+    assert (tmp_path / "published").read_bytes() == winner.name.encode()
+    for src in sources:
+        assert src.exists() == (operation != "rename" or src != winner)
+    if operation == "copy_file":
+        other = next(src for src in sources if src != winner)
+        io.copy_file(str(other), target, overwrite=True)
+        assert (tmp_path / "published").read_bytes() == other.name.encode()

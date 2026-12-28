@@ -298,6 +298,12 @@ impl Error {
         }
     }
 
+    /// Distinguish a missing path from other storage failures without a second request.
+    pub fn is_file_not_found(&self) -> bool {
+        matches!(self, Self::IoUnexpected {source, ..}
+            if source.kind() == opendal::ErrorKind::NotFound)
+    }
+
     /// Whether a shared BLOB index failure wraps an I/O error.
     #[doc(hidden)]
     pub fn is_io_unexpected(&self) -> bool {

@@ -269,6 +269,29 @@ def _file_descriptor(path, offset=0, length=1):
             + uri + struct.pack('<qq', offset, length))
 
 
+def test_file_io_presigning_rejects_cross_table_ranges(tmp_path):
+    from datetime import timedelta
+
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    uri = b"oss://bucket/other/data.bin"
+    descriptor = (struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+                  + uri + struct.pack('<qq', 0, 4))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_blob_presigned_url("oss://bucket/data", descriptor, timedelta(seconds=60))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_blob_presigned_url(
+            "oss://bucket/data", descriptor, timedelta(seconds=60), endpoint="download.example.com")
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_temporary_presigned_blob("oss://bucket/data", descriptor, timedelta(seconds=60))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_temporary_presigned_blob(
+            "oss://bucket/data", descriptor, timedelta(seconds=60),
+            header=b"header", content_type="application/example",
+            staging_prefix="oss://staging/tmp", endpoint="https://download.example.com",
+        )
+
+
 def test_open_blob_binary_io(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / "lines.bin"
