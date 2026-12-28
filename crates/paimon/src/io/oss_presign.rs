@@ -329,7 +329,6 @@ impl FileIO {
         validity: Duration,
         endpoint: Option<&str>,
     ) -> Result<String> {
-        self.check_writable()?;
         let source = Object::source(root, descriptor)?;
         let fingerprint = format!("{:x}", Sha256::digest(descriptor.serialize()));
         let target = source.sibling(&format!("_bloburl_{fingerprint}"));

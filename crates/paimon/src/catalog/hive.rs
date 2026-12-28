@@ -32,8 +32,8 @@ use crate::{CatalogOptions, Error, Options, Result};
 
 const DEFAULT_TABLE_BATCH_SIZE: usize = 300;
 
-/// Read-only Hive Metastore catalog. HMS resolves names and locations;
-/// Paimon schema and snapshot files remain authoritative.
+/// Hive Metastore catalog for reading Paimon tables. Catalog DDL is unsupported.
+/// Returned tables retain the storage credentials' permissions.
 pub struct HiveCatalog {
     client: Client,
     warehouse: String,
@@ -132,7 +132,7 @@ impl HiveCatalog {
         if let Some(cache) = &self.cache {
             builder = builder.with_local_cache(cache.clone());
         }
-        let io = builder.build()?.into_read_only();
+        let io = builder.build()?;
         let mut manager = SchemaManager::new(io.clone(), path.clone());
         if parsed.branch_or_default() != super::DEFAULT_MAIN_BRANCH {
             manager = manager.with_branch(parsed.branch_or_default());
@@ -149,6 +149,7 @@ impl HiveCatalog {
             schema.as_ref().clone(),
             parsed.branch_or_default(),
         )
+        .map(Table::with_single_branch_scan)
     }
 }
 

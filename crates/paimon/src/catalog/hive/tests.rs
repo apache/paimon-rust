@@ -65,7 +65,7 @@ async fn factory_and_read_only_ddl() -> Result<()> {
 }
 
 #[tokio::test]
-async fn registered_table_reads_paimon_files_without_allowing_mutations() -> Result<()> {
+async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let mut opts = options(dir.path().to_str().unwrap());
     let fs = FileSystemCatalog::new(opts.clone())?;
@@ -118,12 +118,6 @@ async fn registered_table_reads_paimon_files_without_allowing_mutations() -> Res
             Err(Error::Unsupported { .. })
         ));
     }
-    let path = view.schema_manager().schema_path(0);
-    assert!(view.file_io().delete_file(&path).await.is_err());
-    assert!(view.file_io().new_output(&path).is_err());
-    assert!(view.consumer_manager().reset("test", 1).await.is_err());
-    assert!(view.file_io().exists(&path).await?);
-
     let branch = Identifier::new("db", "t$branch_dev");
     hms.sd.location = Some(table.location().into());
     hms.parameters
@@ -137,7 +131,10 @@ async fn registered_table_reads_paimon_files_without_allowing_mutations() -> Res
     let dev = hive.open_table(&branch, hms.clone()).await?;
     assert_eq!(dev.branch(), "dev");
     assert_eq!(dev.schema().options()["test.branch"], "dev");
-    assert!(view.drop_branch("dev").await.is_err());
+    assert!(matches!(
+        hive.drop_branch(&id, "dev").await,
+        Err(Error::Unsupported { .. })
+    ));
     assert_eq!(fs.list_branches(&id).await?, ["dev"]);
 
     opts.set("location-in-properties", "true");
