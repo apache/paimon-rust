@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::partition_utils::is_java_whitespace_only;
 use crate::spec::TableType;
 
 mod index_options;
@@ -1715,11 +1716,15 @@ impl<'a> CoreOptions<'a> {
     /// mirroring Java `TableSchema#originalBucketKeys`, so callers fall back to
     /// the primary keys instead of treating `""` as a column name.
     pub fn bucket_key(&self) -> Option<Vec<String>> {
-        let keys: Vec<String> = self
-            .options
-            .get(BUCKET_KEY_OPTION)?
+        let value = self.options.get(BUCKET_KEY_OPTION)?;
+        // Java TableSchema.originalBucketKeys checks StringUtils.isNullOrWhitespaceOnly
+        // (Character.isWhitespace) before splitting, then applies String.trim().
+        if is_java_whitespace_only(value) {
+            return None;
+        }
+        let keys: Vec<String> = value
             .split(',')
-            .map(str::trim)
+            .map(java_trim)
             .filter(|key| !key.is_empty())
             .map(str::to_string)
             .collect();
