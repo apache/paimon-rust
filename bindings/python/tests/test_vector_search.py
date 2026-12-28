@@ -342,8 +342,9 @@ def test_range_build_ignores_inherited_centroid_fields(table):
         return source.new_global_index_build_builder().with_index_column("embedding").with_index_type("ivf-flat")
 
     assert builder(table.copy(fields)).with_options(options).plan().shards()
-    with pytest.raises(ValueError, match="require centroid"):
-        builder(table).with_options({**options, **fields}).plan()
+    for value in (fields["extra_fields"], "{}"):
+        with pytest.raises(ValueError, match="require centroid"):
+            builder(table).with_options({**options, "extra_fields": value}).plan()
 
 
 def test_distributed_centroid_build_replaces_range_indexes(table):
