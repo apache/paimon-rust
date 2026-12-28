@@ -48,6 +48,7 @@ use crate::error::{ConfigInvalidSnafu, Result};
 /// Supported catalog types.
 const METASTORE_FILESYSTEM: &str = "filesystem";
 const METASTORE_REST: &str = "rest";
+const METASTORE_HIVE: &str = "hive";
 
 /// Factory for creating Paimon catalogs.
 ///
@@ -93,14 +94,14 @@ impl CatalogFactory {
             METASTORE_FILESYSTEM => Self::create_blocking(options, FileSystemCatalog::new).await,
             METASTORE_REST => Self::create_rest_catalog(options).await,
             #[cfg(feature = "hive")]
-            "hive" => Self::create_blocking(options, super::HiveCatalog::new).await,
+            METASTORE_HIVE => Self::create_blocking(options, super::HiveCatalog::new).await,
             #[cfg(not(feature = "hive"))]
-            "hive" => ConfigInvalidSnafu {
+            METASTORE_HIVE => ConfigInvalidSnafu {
                 message: "Hive catalog requires the 'hive' feature",
             }.fail(),
             _ => ConfigInvalidSnafu {
                 message: format!(
-                    "Unknown metastore type: '{metastore}'. Available types: {METASTORE_FILESYSTEM}, {METASTORE_REST}, hive"
+                    "Unknown metastore type: '{metastore}'. Available types: {METASTORE_FILESYSTEM}, {METASTORE_REST}, {METASTORE_HIVE}"
                 ),
             }
             .fail(),
