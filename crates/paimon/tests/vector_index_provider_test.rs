@@ -451,7 +451,17 @@ async fn raw_only_search_rejects_conflicting_legacy_metrics_in_either_order() {
             .unwrap();
         let plan = query.new_scan().unwrap().plan().await.unwrap();
         let worker = raw_only_plan(&plan);
-        for source in [plan, worker] {
+        let mut plans = vec![worker.clone()];
+        for split in plan.splits() {
+            if matches!(split, SearchScanSplit::Index { .. }) {
+                let mut splits = worker.splits().to_vec();
+                splits.push(split.clone());
+                plans.push(VectorScanPlan::new(plan.snapshot().cloned(), splits).unwrap());
+            }
+        }
+        assert_eq!(plans.len(), 3);
+        plans.push(plan);
+        for source in plans {
             let result = query.new_read().unwrap().read(source).await;
             let error = result.err().unwrap();
             assert!(

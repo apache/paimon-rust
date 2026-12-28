@@ -235,8 +235,7 @@ impl DeVectorRead {
             next_row_id,
             timing,
             skip_search,
-            source_splits,
-            scalar_prefilter_ranges,
+            source_plan,
         } = plan;
         let table = Arc::new(table);
         let make_results = |results: Vec<ScoredRowIds>| {
@@ -290,8 +289,7 @@ impl DeVectorRead {
                 &index_entries,
                 &vector_searches,
                 executor,
-                source_splits.as_deref(),
-                &scalar_prefilter_ranges,
+                source_plan.as_ref(),
                 self.max_sim,
             )
             .await?
@@ -1013,7 +1011,6 @@ async fn evaluate_batch_vector_search(
         vector_searches,
         None,
         None,
-        &[],
         false,
     )
     .await
@@ -1024,10 +1021,12 @@ async fn evaluate_batch_vector_search_with_executor(
     index_entries: &[IndexManifestEntry],
     vector_searches: &[VectorSearch],
     executor: Option<&dyn SearchTaskExecutor>,
-    sources: Option<&[crate::table::SearchScanSplit]>,
-    scalar_prefilter_ranges: &[RowRange],
+    source_plan: Option<&super::VectorScanPlan>,
     max_sim: bool,
 ) -> crate::Result<Vec<ScoredRowIds>> {
+    let sources = source_plan.map(super::VectorScanPlan::splits);
+    let scalar_prefilter_ranges =
+        source_plan.map_or(&[][..], super::VectorScanPlan::scalar_prefilter_ranges);
     let row_range = evaluation.row_range;
     let timing_enabled = vector_search_timing_enabled();
     let total_start = timing_enabled.then(Instant::now);
@@ -1754,6 +1753,14 @@ async fn evaluate_batch_vector_search_with_executor(
             let metric = if list_scoring.is_some() {
                 RawVectorMetric::Cosine
             } else {
+                // A worker's assigned indexes may omit shards with a conflicting metric.
+                if evaluation.filter.is_some()
+                    || source_plan.is_some_and(|plan| {
+                        plan.complete_index_column.as_deref() != Some(field_name.as_str())
+                    })
+                {
+                    check_snapshot_metric(table, field_id, &metric_check).await?;
+                }
                 resolve_raw_vector_metric_resolved(
                     evaluation,
                     raw_config,
@@ -2553,12 +2560,6 @@ async fn resolve_raw_vector_metric_resolved(
             }
         }
     }
-    // A raw-only worker needs the pinned snapshot's metric, never its search work.
-    if check.lock_state()?.persisted.is_none() {
-        if let Some(table) = evaluation.table {
-            check_snapshot_metric(table, field_id, check).await?;
-        }
-    }
     let mut state = check.lock_state()?;
     let metric = if let Some(metric) = state.persisted.or(check.requested) {
         metric
@@ -2582,7 +2583,16 @@ async fn check_snapshot_metric(
     let concurrency = options
         .global_index_thread_num()?
         .min(options.global_index_vindex_read_thread_num()?);
-    for batch in vector_candidates(&entries, field_id).chunks(concurrency) {
+    let mut candidates = vector_candidates(&entries, field_id);
+    {
+        let state = check.lock_state()?;
+        candidates.retain(|entry| {
+            !state
+                .validated_files
+                .contains(VectorMetricCheck::file_key(&entry.index_file))
+        });
+    }
+    for batch in candidates.chunks(concurrency) {
         let reads = batch
             .iter()
             .map(|entry| read_persisted_vector_metric(table.file_io(), table.location(), entry));
