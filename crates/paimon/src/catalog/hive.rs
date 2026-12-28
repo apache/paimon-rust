@@ -30,6 +30,8 @@ use crate::spec::{CoreOptions, Schema, SchemaChange};
 use crate::table::{SchemaManager, Table};
 use crate::{CatalogOptions, Error, Options, Result};
 
+const DEFAULT_TABLE_BATCH_SIZE: usize = 300;
+
 /// Read-only Hive Metastore catalog. HMS resolves names and locations;
 /// Paimon schema and snapshot files remain authoritative.
 pub struct HiveCatalog {
@@ -170,9 +172,7 @@ impl Catalog for HiveCatalog {
             .await
             .map_err(|e| database_error(name, e))?;
         let mut props: HashMap<_, _> = db.parameters.into_iter().collect();
-        if let Some(location) =
-            self.location(props.get("paimon_location").cloned(), db.location_uri)
-        {
+        if let Some(location) = db.location_uri {
             props.insert(DB_LOCATION_PROP.into(), location);
         }
         if let Some(owner) = db.owner_name {
@@ -192,7 +192,7 @@ impl Catalog for HiveCatalog {
             .await
             .map_err(|e| database_error(database, e))?;
         let mut tables = Vec::new();
-        for chunk in names.chunks(300) {
+        for chunk in names.chunks(DEFAULT_TABLE_BATCH_SIZE) {
             let batch = self
                 .client
                 .get_table_objects_by_name(database, chunk)
