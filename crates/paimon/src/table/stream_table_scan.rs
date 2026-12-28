@@ -25,8 +25,9 @@ use std::collections::HashMap;
 
 /// Continuous table scan. `checkpoint` is the next snapshot to consume.
 ///
-/// Without a checkpoint or consumer progress, the first plan resolves its
-/// start from `scan.mode`; every plan still validates the scan options. A
+/// Without a checkpoint, the first plan resumes from consumer progress unless
+/// `consumer.ignore-progress` is true. If progress is absent or ignored, it
+/// starts from `scan.mode`. Every plan still validates the scan options. A
 /// full state holds the merged live rows of its snapshot as inserts. Follow-up
 /// plans keep the physical events of APPEND deltas when no changelog producer
 /// is configured, or of changelogs otherwise. Empty follow-up plans and
@@ -188,7 +189,8 @@ impl StreamTableScan {
         })
     }
 
-    /// Set the consumer whose acknowledged checkpoint will be restored.
+    /// Set the consumer for checkpoint acknowledgements and, unless
+    /// `consumer.ignore-progress` is true, startup progress.
     pub fn with_consumer_id(&mut self, consumer_id: impl Into<String>) -> Result<&mut Self> {
         let consumer_id = consumer_id.into();
         super::ConsumerManager::validate_consumer_id(&consumer_id)?;
@@ -220,7 +222,8 @@ impl StreamTableScan {
         self.watermark
     }
 
-    /// Restore the next snapshot to consume. `None` resets to the configured starting position, including consumer progress.
+    /// Restore the next snapshot to consume. `None` restarts from consumer
+    /// progress or, if it is absent or ignored, from `scan.mode`.
     pub fn restore(&mut self, next_snapshot_id: Option<i64>) -> Result<()> {
         if next_snapshot_id.is_some_and(|id| id < 1) {
             return Err(Error::DataInvalid {
@@ -239,18 +242,26 @@ impl StreamTableScan {
         let scan = self.scan.authorize_snapshot_read().await?;
         if self.next_snapshot_id.is_none() && !self.consumer_restored {
             if let Some(consumer_id) = &self.consumer_id {
-                let next = self
+                if !self
                     .scan
                     .paimon_table()
-                    .consumer_manager()
-                    .get(consumer_id)
-                    .await?;
-                if let Some(next) = next {
-                    log::info!(
-                        "Stream scan of {} resumes consumer '{consumer_id}' at snapshot {next}",
-                        self.scan.paimon_table().identifier().full_name()
-                    );
-                    self.restore(Some(next))?;
+                    .schema()
+                    .core_options()
+                    .consumer_ignore_progress()?
+                {
+                    let next = self
+                        .scan
+                        .paimon_table()
+                        .consumer_manager()
+                        .get(consumer_id)
+                        .await?;
+                    if let Some(next) = next {
+                        log::info!(
+                            "Stream scan of {} resumes consumer '{consumer_id}' at snapshot {next}",
+                            self.scan.paimon_table().identifier().full_name()
+                        );
+                        self.restore(Some(next))?;
+                    }
                 }
             }
             self.consumer_restored = true;
@@ -428,6 +439,7 @@ impl StreamTableScan {
     }
 
     /// Acknowledge a checkpoint after the caller has processed its plan.
+    /// The configured consumer records it even when `consumer.ignore-progress` is true.
     pub async fn notify_checkpoint_complete(&self, next_snapshot: Option<i64>) -> Result<()> {
         if let (Some(consumer_id), Some(next)) = (&self.consumer_id, next_snapshot) {
             self.scan
