@@ -28,7 +28,7 @@ use futures::TryStreamExt;
 use paimon::catalog::Identifier;
 use paimon::io::{FileIOBuilder, FileIOProvider};
 use paimon::spec::{DataType, IntType, Schema, TableSchema};
-use paimon::table::{BranchManager, Table};
+use paimon::table::{BranchManager, DataSplit, ReadBuilder, Table};
 
 async fn tagged_table() -> (tempfile::TempDir, Table) {
     let dir = tempfile::tempdir().unwrap();
@@ -62,10 +62,14 @@ async fn tagged_table() -> (tempfile::TempDir, Table) {
 async fn rows(table: &Table) -> Vec<(i32, i32)> {
     let builder = table.new_read_builder();
     let plan = builder.new_scan().plan().await.unwrap();
+    read_rows(&builder, plan.splits()).await
+}
+
+async fn read_rows(builder: &ReadBuilder<'_>, splits: &[DataSplit]) -> Vec<(i32, i32)> {
     let batches: Vec<arrow_array::RecordBatch> = builder
         .new_read()
         .unwrap()
-        .to_arrow(plan.splits())
+        .to_arrow(splits)
         .unwrap()
         .try_collect()
         .await
@@ -400,4 +404,150 @@ async fn snapshot_storage_errors_are_propagated_without_fallback() {
             assert_eq!(rows(&table).await, vec![(1, 10), (2, 20), (3, 30)]);
         }
     }
+}
+
+async fn partitioned_branches() -> (tempfile::TempDir, Table) {
+    let dir = tempfile::tempdir().unwrap();
+    let io = FileIOBuilder::new("file").build().unwrap();
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .partition_keys(["id"])
+        .build()
+        .unwrap();
+    let table = Table::new(
+        io.clone(),
+        Identifier::new("default", "partitioned"),
+        dir.path().join("table").to_str().unwrap().into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    persist_table_schema(&io, table.location(), table.schema()).await;
+    write_batch(&table, &make_batch(vec![1, 2, 2], vec![10, 20, 20])).await;
+    let snapshot = table.snapshot_manager().get_snapshot(1).await.unwrap();
+    table.tag_manager().create("base", &snapshot).await.unwrap();
+    BranchManager::new(io, table.location().to_string())
+        .create_branch_from_tag("dev", "base")
+        .await
+        .unwrap();
+    let builder = table.new_write_builder().with_overwrite();
+    let mut write = builder.new_write().unwrap();
+    write
+        .write_arrow_batch(&make_batch(vec![1, 3], vec![11, 30]))
+        .await
+        .unwrap();
+    builder
+        .new_commit()
+        .overwrite(write.prepare_commit().await.unwrap(), Some(HashMap::new()))
+        .await
+        .unwrap();
+    (dir, table)
+}
+
+#[tokio::test]
+async fn batch_scan_prefers_whole_partitions() {
+    let (_dir, table) = partitioned_branches().await;
+    assert_eq!(rows(&table).await, [(1, 11), (3, 30)]);
+    for (key, value) in [("scan.fallback-branch", 11), ("scan.primary-branch", 10)] {
+        let view = table.copy_with_options(HashMap::from([(key.into(), "dev".into())]));
+        assert_eq!(rows(&view).await, [(1, value), (2, 20), (2, 20), (3, 30)]);
+        let entries = view
+            .new_read_builder()
+            .new_scan()
+            .list_partition_entries()
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.iter().map(|e| e.record_count).sum::<i64>(), 4);
+    }
+}
+
+#[tokio::test]
+async fn fallback_does_not_replace_filtered_partitions() {
+    use paimon::spec::{Datum, PredicateBuilder};
+    let (_dir, table) = partitioned_branches().await;
+    let view = table.copy_with_options(HashMap::from([(
+        "scan.fallback-branch".into(),
+        "dev".into(),
+    )]));
+    let mut builder = view.new_read_builder();
+    builder.with_filter(
+        PredicateBuilder::new(view.schema().fields())
+            .equal("value", Datum::Int(10))
+            .unwrap(),
+    );
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert!(read_rows(&builder, plan.splits()).await.is_empty());
+}
+
+#[tokio::test]
+async fn fallback_respects_partition_filter_and_worker_round_trip() {
+    use paimon::spec::{Datum, PredicateBuilder};
+    let (_dir, table) = partitioned_branches().await;
+    let view = table.copy_with_options(HashMap::from([(
+        "scan.fallback-branch".into(),
+        "dev".into(),
+    )]));
+    let mut builder = view.new_read_builder();
+    builder.with_filter(
+        PredicateBuilder::new(view.schema().fields())
+            .equal("id", Datum::Int(2))
+            .unwrap(),
+    );
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    let split = &plan.splits()[0];
+    assert!(split.serialize_split_v1().is_err());
+    let restored: DataSplit = serde_json::from_slice(&serde_json::to_vec(split).unwrap()).unwrap();
+    assert_eq!(&restored, split);
+    assert_eq!(read_rows(&builder, &[restored]).await, [(2, 20), (2, 20)]);
+}
+
+#[tokio::test]
+async fn branch_selection_and_limit() {
+    let (_dir, table) = partitioned_branches().await;
+    let missing = table.copy_with_options(HashMap::from([(
+        "scan.primary-branch".into(),
+        "absent".into(),
+    )]));
+    assert_eq!(rows(&missing).await, [(1, 11), (3, 30)]);
+    let invalid = missing.copy_with_options(HashMap::from([(
+        "scan.fallback-branch".into(),
+        "dev".into(),
+    )]));
+    assert!(invalid.new_read_builder().new_scan().plan().await.is_err());
+    let view = table.copy_with_options(HashMap::from([(
+        "scan.fallback-branch".into(),
+        "dev".into(),
+    )]));
+    let mut builder = view.new_read_builder();
+    builder.with_limit(3);
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(read_rows(&builder, plan.splits()).await.len(), 3);
+}
+
+#[tokio::test]
+async fn branch_reads_keep_the_selected_snapshot() {
+    let (_dir, table) = partitioned_branches().await;
+    let view = table.copy_with_options(HashMap::from([
+        ("scan.fallback-branch".into(), "dev".into()),
+        ("scan.snapshot-id".into(), "1".into()),
+    ]));
+    assert_eq!(rows(&view).await, [(1, 10), (2, 20), (2, 20)]);
+}
+
+#[tokio::test]
+async fn persisted_fallback_uses_the_other_branch_schema() {
+    let (_dir, table) = partitioned_branches().await;
+    let schema = table
+        .schema()
+        .apply_changes(vec![paimon::spec::SchemaChange::set_option(
+            "scan.fallback-branch".into(),
+            "dev".into(),
+        )])
+        .unwrap();
+    persist_table_schema(table.file_io(), table.location(), &schema).await;
+    let latest = table.copy_with_latest_schema().await.unwrap();
+    assert_ne!(latest.schema().id(), table.schema().id());
+    assert_eq!(rows(&latest).await, [(1, 11), (2, 20), (2, 20), (3, 30)]);
 }

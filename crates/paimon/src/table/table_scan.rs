@@ -74,6 +74,7 @@ pub use audit::AuditLogScan;
 #[path = "table_scan/restore_splits.rs"]
 mod restore_splits;
 
+mod branch;
 mod file_scan;
 mod partition_listing;
 pub use file_scan::FileScanPlan;
@@ -1752,6 +1753,17 @@ impl<'a> TableScan<'a> {
     }
 
     pub async fn plan(&self) -> crate::Result<Plan> {
+        if let TableScanKind::Paimon(scan) = &self.0 {
+            if scan.reads_branches() {
+                if let Some(branches) = Box::pin(scan.batch_branches()).await? {
+                    return Box::pin(branches.plan()).await;
+                }
+            }
+        }
+        self.plan_current_branch().await
+    }
+
+    pub(super) async fn plan_current_branch(&self) -> crate::Result<Plan> {
         // Boxed: engines poll this under deep operator stacks.
         match &self.0 {
             TableScanKind::Paimon(scan) => Box::pin(scan.plan()).await,
