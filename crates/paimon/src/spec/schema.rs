@@ -1943,7 +1943,7 @@ impl Schema {
     }
 
     /// Apply the same normalization to wire schemas as to builder-created schemas.
-    pub(crate) fn into_validated(self) -> crate::Result<Self> {
+    pub fn into_validated(self) -> crate::Result<Self> {
         Self::new(
             self.fields,
             self.partition_keys,

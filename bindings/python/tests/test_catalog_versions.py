@@ -419,7 +419,7 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
         assert {"owner": "alice", "createdAt": "42", "createdBy": "bob", "updatedAt": "43",
                 "updatedBy": "eve", "path": str(tmp_path)}.items() <= schema["options"].items()
         if kind == "table":
-            stored = json.loads(resolved.get_schema(7).to_json())["options"]
+            stored = json.loads(resolved.schema_manager().schema(7).to_json())["options"]
             assert stored["owner"] == "old"
             assert "createdAt" not in stored and "path" not in stored
         if kind in ("iceberg-table", "lance-table"):

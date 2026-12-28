@@ -19,8 +19,12 @@
 //!
 //! Reference: [org.apache.paimon.schema.SchemaManager](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/schema/SchemaManager.java)
 
+use crate::error::{Error, Result};
 use crate::io::FileIO;
-use crate::spec::TableSchema;
+use crate::spec::{
+    CoreOptions, SchemaChange, TableSchema, TableType, INDEX_FILE_IN_DATA_FILE_DIR_OPTION,
+    PRIMARY_KEY_NULLABLE_OPTION, TABLE_TYPE_OPTION,
+};
 use futures::future::try_join_all;
 use opendal::raw::get_basename;
 use std::collections::HashMap;
@@ -92,6 +96,127 @@ impl Drop for LoadTicket<'_> {
     }
 }
 
+fn option_change(change: &SchemaChange) -> Option<(&str, Option<&str>)> {
+    match change {
+        SchemaChange::SetOption { key, value } => Some((key, Some(value))),
+        SchemaChange::RemoveOption { key } => Some((key, None)),
+        _ => None,
+    }
+}
+
+// Primary/partition keys are stored in dedicated fields. Replaying those or
+// the default table type must not add an option or publish a new schema.
+fn unchanged_option(schema: &TableSchema, key: &str, value: &str) -> bool {
+    let old = schema.options().get(key).map(String::as_str);
+    if key == TABLE_TYPE_OPTION {
+        return value.eq_ignore_ascii_case(old.unwrap_or(TableType::default().as_str()));
+    }
+    if let Some(old) = old {
+        return value == old;
+    }
+    let keys = match key {
+        "primary-key" => schema.primary_keys(),
+        "partition" => schema.partition_keys(),
+        _ => return false,
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .eq(keys.iter().map(String::as_str))
+}
+
+/// Mirror SchemaManagerUtils.checkAlterTableOption and checkResetTableOption.
+/// Type and physical file locations can already be in use without a snapshot.
+pub(crate) fn check_alter_option(
+    options: &HashMap<String, String>,
+    key: &str,
+    value: Option<&str>,
+    has_snapshots: bool,
+) -> Result<()> {
+    let old = options.get(key).map(String::as_str);
+    let unsupported = |message: String| Err(Error::Unsupported { message });
+    // Java's template strategy changes how external paths are interpreted.
+    // Switching to or from it is forbidden even before the first snapshot.
+    if key == "data-file.external-paths.strategy" {
+        let template = |strategy: Option<&str>| {
+            strategy.is_some_and(|s| s.eq_ignore_ascii_case("entropy-inject-template"))
+        };
+        if template(old) != template(value) {
+            return unsupported(
+                "Switching to or from entropy-inject-template is not supported.".into(),
+            );
+        }
+    }
+    if key == TABLE_TYPE_OPTION
+        || (matches!(
+            key,
+            INDEX_FILE_IN_DATA_FILE_DIR_OPTION | "data-file.path-directory"
+        ) && (value.is_some() || old.is_some()))
+    {
+        return unsupported(format!("Change '{key}' is not supported yet."));
+    }
+    if !has_snapshots {
+        return Ok(());
+    }
+    let enabled = |s: Option<&str>| s.is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    match key {
+        "bucket-key"
+        | "bucket-function.type"
+        | "bucket-function.provider"
+        | "merge-engine"
+        | "sequence.snapshot-ordering"
+        | "aggregation.remove-record-on-delete"
+        | "partial-update.remove-record-on-sequence-group"
+        | "rowkind.field"
+        | "primary-key"
+        | PRIMARY_KEY_NULLABLE_OPTION
+        | "partition"
+        | "dynamic-bucket.initial-buckets"
+        | "force-lookup"
+        | "row-tracking.enabled"
+        | "data-evolution.enabled"
+        | "blob-field"
+        | "video-frame-field"
+        | "blob-descriptor-field"
+        | "blob-view-field"
+        | "pk-clustering-override" => unsupported(format!("Change '{key}' is not supported yet.")),
+        "bucket" if value.is_none() => unsupported("Cannot reset bucket.".into()),
+        "bucket" if CoreOptions::new(options).bucket() == -1 => {
+            unsupported("Cannot change bucket when it is -1.".into())
+        }
+        "bucket" if value.and_then(|v| v.parse::<i32>().ok()) == Some(-1) => {
+            unsupported("Cannot change bucket to -1.".into())
+        }
+        "deletion-vectors.enabled"
+            if enabled(old) != enabled(value)
+                && !enabled(
+                    options
+                        .get("deletion-vectors.modifiable")
+                        .map(String::as_str),
+                ) =>
+        {
+            unsupported(format!(
+                "Cannot change deletion vectors mode from {} to {}.",
+                enabled(old),
+                enabled(value)
+            ))
+        }
+        "data-evolution.nested-field.enabled" if enabled(old) && !enabled(value) => {
+            unsupported(format!("Cannot disable table option '{key}'."))
+        }
+        "ignore-delete" | "ignore-update-before" | "partial-update.remove-record-on-delete"
+            if enabled(old) && !enabled(value) =>
+        {
+            unsupported(format!("Cannot change {key} from true to false."))
+        }
+        "clustering.columns" if options.contains_key("pk-clustering-override") => unsupported(
+            "Cannot change clustering.columns when pk-clustering-override enabled.".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
 impl SchemaManager {
     pub fn new(file_io: FileIO, table_path: String) -> Self {
         Self {
@@ -147,8 +272,62 @@ impl SchemaManager {
         Ok(())
     }
 
+    pub(crate) async fn publish_schema(&self, schema: &TableSchema) -> Result<bool> {
+        let content = serde_json::to_vec(schema).map_err(|e| Error::DataInvalid {
+            message: format!("Failed to serialize schema: {e}"),
+            source: Some(Box::new(e)),
+        })?;
+        self.file_io
+            .write_atomic_if_not_exists(&self.schema_path(schema.id()), content.into())
+            .await
+    }
+
+    /// Apply changes to the latest persisted schema, retrying concurrent publications.
+    pub async fn commit_changes(&self, changes: Vec<SchemaChange>) -> Result<Arc<TableSchema>> {
+        // Match FileSystemSchemaManager.commitChanges. A concurrent change
+        // wins the version, so re-apply against its result before publishing.
+        loop {
+            let current = self.latest().await?.ok_or_else(|| Error::TableNotExist {
+                full_name: crate::catalog::Identifier::from_path(&self.table_path).full_name(),
+            })?;
+            // SchemaManagerUtils compares every SET with the pre-alter schema,
+            // even after a SET or RESET of the same key in this batch.
+            let mut has_option_changes = false;
+            let mut batch = Vec::with_capacity(changes.len());
+            for change in &changes {
+                if let Some((key, value)) = option_change(change) {
+                    if value.is_some_and(|v| unchanged_option(&current, key, v)) {
+                        continue;
+                    }
+                    has_option_changes = true;
+                }
+                batch.push(change.clone());
+            }
+            if batch.is_empty() {
+                return Ok(current);
+            }
+            if has_option_changes {
+                let snapshots =
+                    super::SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+                let has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
+                for (key, value) in batch.iter().filter_map(option_change) {
+                    check_alter_option(current.options(), key, value, has_snapshots)?;
+                }
+            }
+            let next = current.apply_changes(batch)?;
+            if current.highest_field_id() == next.highest_field_id()
+                && current.to_schema() == next.to_schema()
+            {
+                return Ok(current);
+            }
+            if self.publish_schema(&next).await? {
+                return Ok(Arc::new(next));
+            }
+        }
+    }
+
     /// Path to the schema directory (e.g. `{table_path}/schema`).
-    fn schema_directory(&self) -> String {
+    pub(crate) fn schema_directory(&self) -> String {
         format!("{}/{}", self.table_path.trim_end_matches('/'), SCHEMA_DIR)
     }
 
