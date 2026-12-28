@@ -35,9 +35,15 @@ async fn factory_and_read_only_ddl() -> Result<()> {
     let mut opts = options(dir.path().to_str().unwrap());
     let catalog = CatalogFactory::create(opts.clone()).await?;
     assert!(catalog.as_any().unwrap().is::<HiveCatalog>());
+    let id = Identifier::new("db", "t");
     assert!(matches!(
-        catalog.drop_table(&Identifier::new("db", "t"), true).await,
+        catalog.drop_table(&id, true).await,
         Err(Error::Unsupported { .. })
+    ));
+    let partitions = vec![HashMap::from([("pt".into(), "1".into())])];
+    assert!(matches!(
+        catalog.drop_partitions(&id, partitions).await,
+        Err(Error::Unsupported { message }) if message == "Hive catalog is read-only"
     ));
     for (key, value) in [
         ("uri", "thrift://localhost:0"),

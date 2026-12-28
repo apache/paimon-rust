@@ -250,6 +250,10 @@ impl Catalog for HiveCatalog {
         read_only()
     }
 
+    async fn drop_partitions(&self, _: &Identifier, _: Vec<HashMap<String, String>>) -> Result<()> {
+        read_only()
+    }
+
     async fn rename_table(&self, _: &Identifier, _: &Identifier, _: bool) -> Result<()> {
         read_only()
     }
