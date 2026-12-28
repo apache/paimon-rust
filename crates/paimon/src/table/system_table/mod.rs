@@ -36,6 +36,7 @@ mod manifests;
 mod options;
 mod partitions;
 mod physical_files_size;
+mod row_ranges;
 mod row_string_cast;
 mod schemas;
 mod snapshots;
@@ -55,6 +56,7 @@ const NAMES: &[&str] = &[
     "options",
     "partitions",
     "physical_files_size",
+    "row_ranges",
     "schemas",
     "snapshots",
     "table_indexes",
@@ -96,6 +98,11 @@ impl SystemRead {
                     "System table '{name}' requires a catalog or is unknown"
                 ))
             })?;
+        if name == "row_ranges" && !options.data_evolution_enabled() {
+            return Err(invalid(
+                "System table 'row_ranges' requires a Data Evolution table.",
+            ));
+        }
         let (fields, full_schema) = if matches!(name, "audit_log" | "binlog") {
             logs::schema(&table, name == "binlog")?
         } else {
@@ -242,6 +249,7 @@ impl SystemRead {
             }
             "partitions" => partitions::read(&self.table, needed.as_deref()).await?,
             "physical_files_size" => physical_files_size::read(&self.table).await?,
+            "row_ranges" => row_ranges::read(&self.table).await?,
             "schemas" => {
                 schemas::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -334,6 +342,7 @@ fn schema_for_name(name: &str) -> SchemaRef {
         "options" => options::options_schema(),
         "partitions" => partitions::partitions_schema(),
         "physical_files_size" => physical_files_size::schema(),
+        "row_ranges" => row_ranges::schema(),
         "schemas" => schemas::schemas_schema(),
         "snapshots" => snapshots::snapshots_schema(),
         "table_indexes" => table_indexes::table_indexes_schema(),

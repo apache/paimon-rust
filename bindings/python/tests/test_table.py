@@ -1429,3 +1429,37 @@ def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     (directory / "changelog-2").write_text("{")
     with pytest.raises(ValueError, match="Invalid changelog"):
         logs.list_all()
+
+
+def test_row_ranges_use_selected_snapshot_without_opening_data(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.ranges")
+    ctx.sql("""CREATE TABLE paimon.ranges.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("ranges.t")
+    assert table.new_system_read("row_ranges").read().num_rows == 0
+    ctx.sql("INSERT INTO paimon.ranges.t (id, v) VALUES (1, 10), (2, 20)")
+    snapshot = table.latest_snapshot()
+    ctx.sql("INSERT INTO paimon.ranges.t (id, v) VALUES (3, 30)")
+    builder = table.new_batch_write_builder()
+    messages = builder.new_update().with_update_type(["v"]).update_by_arrow_with_row_id(
+        pa.table({"_ROW_ID": [0, 1], "v": pa.array([11, 22], pa.int32())}))
+    builder.new_commit().commit(messages)
+    bucket = Path(table.location()) / "bucket-0"
+    bucket.rename(bucket.with_name("hidden"))
+    read = table.new_system_read("row_ranges")
+    assert read.with_projection(["start_row_id", "end_row_id", "file_count", "snapshot_id"]).read().to_pydict() == {
+        "start_row_id": [0, 2], "end_row_id": [1, 2], "file_count": [2, 1], "snapshot_id": [3, 3]
+    }
+    sql = ctx.sql('SELECT file_count FROM paimon.ranges."t$row_ranges" WHERE start_row_id = 0')
+    assert pa.Table.from_batches(sql).to_pydict() == {"file_count": [2]}
+    before, = table.new_system_read("row_ranges").with_snapshot(snapshot).read().to_pylist()
+    assert before["partition"] == "{}"
+    assert before["file_count"] == 1 and before["file_size_in_bytes"] > 0
+    assert before["snapshot_id"] == 1
+
+
+def test_row_ranges_require_data_evolution(branch_tables):
+    with pytest.raises(ValueError, match="requires a Data Evolution table"):
+        branch_tables[0].new_system_read("row_ranges")
