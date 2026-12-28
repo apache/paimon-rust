@@ -376,10 +376,15 @@ async fn mixed_case_vector_types_in_manifest_and_transported_plan() {
     let legacy = wire.replace(r#""ivf-flat""#, r#""IVF-FLAT""#);
     assert_ne!(legacy, wire);
     let worker: VectorScanPlan = serde_json::from_str(&legacy).unwrap();
-    let result = query.new_read().unwrap().read(worker).await.unwrap();
-    let hits = result.row_ids().unwrap();
-    assert_eq!(hits.row_ids, vec![0, 1]);
-    assert_eq!(hits.scores, vec![0.5, 0.02]);
+    assert!(
+        matches!(worker.splits(), [SearchScanSplit::Index { index_files, .. }] if index_files[0].index_type == "ivf-flat")
+    );
+    for source in [plan, worker] {
+        let result = query.new_read().unwrap().read(source).await.unwrap();
+        let hits = result.row_ids().unwrap();
+        assert_eq!(hits.row_ids, vec![0, 1]);
+        assert_eq!(hits.scores, vec![0.5, 0.02]);
+    }
 }
 
 #[tokio::test]

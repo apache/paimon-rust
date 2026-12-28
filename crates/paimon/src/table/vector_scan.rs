@@ -63,7 +63,25 @@ pub struct VectorScanPlan {
 impl VectorScanPlan {
     /// Construct a plan from authoritative source work. No table, snapshot
     /// manager or index manifest is consulted. `None` denotes an empty table.
-    pub fn new(snapshot: Option<Snapshot>, splits: Vec<SearchScanSplit>) -> crate::Result<Self> {
+    pub fn new(
+        snapshot: Option<Snapshot>,
+        mut splits: Vec<SearchScanSplit>,
+    ) -> crate::Result<Self> {
+        // Planner output is already canonical. External splits may use legacy casing.
+        for split in &mut splits {
+            match split {
+                SearchScanSplit::Index { index_files, .. } => {
+                    for file in index_files {
+                        canonicalize_vector_index_type(&mut file.index_type);
+                    }
+                }
+                SearchScanSplit::Raw {
+                    index_type: Some(kind),
+                    ..
+                } => canonicalize_vector_index_type(kind),
+                _ => {}
+            }
+        }
         let mut plan = Self::from_splits(snapshot, splits)?;
         plan.explicit_splits = true;
         Ok(plan)
@@ -71,7 +89,7 @@ impl VectorScanPlan {
 
     fn from_splits(
         snapshot: Option<Snapshot>,
-        mut splits: Vec<SearchScanSplit>,
+        splits: Vec<SearchScanSplit>,
     ) -> crate::Result<Self> {
         if snapshot.is_none() && !splits.is_empty() {
             return Err(crate::Error::DataInvalid {
@@ -94,20 +112,6 @@ impl VectorScanPlan {
             });
         }
         if !primary_key {
-            for split in &mut splits {
-                match split {
-                    SearchScanSplit::Index { index_files, .. } => {
-                        for file in index_files {
-                            canonicalize_vector_index_type(&mut file.index_type);
-                        }
-                    }
-                    SearchScanSplit::Raw {
-                        index_type: Some(kind),
-                        ..
-                    } => canonicalize_vector_index_type(kind),
-                    _ => {}
-                }
-            }
             super::search_scan_split::global_entries_from_splits(&splits, false)?;
         }
         if let Some(snapshot) = &snapshot {
@@ -196,7 +200,7 @@ impl<'de> serde::Deserialize<'de> for VectorScanPlan {
                 "A vector plan cannot be both planner-generated and an explicit split list",
             ));
         }
-        let mut plan = Self::from_splits(snapshot, splits).map_err(serde::de::Error::custom)?;
+        let mut plan = Self::new(snapshot, splits).map_err(serde::de::Error::custom)?;
         plan.explicit_splits = explicit_splits;
         plan.planned_for_range = planned_for_range;
         plan.scalar_prefilter_ranges = super::merge_row_ranges(scalar_prefilter_ranges);
