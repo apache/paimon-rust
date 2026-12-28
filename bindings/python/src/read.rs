@@ -1760,6 +1760,15 @@ pub struct PyTableQueryAuthResult {
     column_masking: Option<std::collections::HashMap<String, String>>,
 }
 
+impl From<paimon::api::AuthTableQueryResponse> for PyTableQueryAuthResult {
+    fn from(response: paimon::api::AuthTableQueryResponse) -> Self {
+        Self {
+            filter: response.filter,
+            column_masking: response.column_masking,
+        }
+    }
+}
+
 #[pymethods]
 impl PySplit {
     fn snapshot_id(&self) -> i64 {
@@ -1805,10 +1814,8 @@ impl PySplit {
     fn auth_result(&self) -> PyResult<Option<PyTableQueryAuthResult>> {
         Ok(paimon::table::internal::split_authorization(&self.inner)
             .map_err(to_py_err)?
-            .map(|response| PyTableQueryAuthResult {
-                filter: response.filter.clone(),
-                column_masking: response.column_masking.clone(),
-            }))
+            .cloned()
+            .map(Into::into))
     }
 
     /// Physical data files in split order, with external paths resolved.

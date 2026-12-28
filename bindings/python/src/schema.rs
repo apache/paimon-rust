@@ -77,9 +77,10 @@ impl PyTableSchema {
     }
 }
 
-#[pyclass(name = "DataField", module = "pypaimon_rust")]
+#[pyclass(name = "DataField", module = "pypaimon_rust", from_py_object)]
+#[derive(Clone)]
 pub struct PyDataField {
-    inner: DataField,
+    pub(crate) inner: DataField,
 }
 
 impl PyDataField {
@@ -90,6 +91,16 @@ impl PyDataField {
 
 #[pymethods]
 impl PyDataField {
+    /// Use the schema representation to preserve nested field IDs and nullability.
+    #[staticmethod]
+    fn from_json(field: &str) -> PyResult<Self> {
+        crate::catalog::decode(field).map(Self::new)
+    }
+
+    fn to_json(&self) -> PyResult<String> {
+        crate::catalog::encode(&self.inner)
+    }
+
     fn id(&self) -> i32 {
         self.inner.id()
     }
