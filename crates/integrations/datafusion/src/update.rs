@@ -26,7 +26,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{Column, TableReference};
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -401,6 +401,11 @@ async fn execute_cow_update_inner(
     );
     let mut batches = ctx.sql(&query_sql).await?.execute_stream().await?;
 
+    // A value that does not fit the column is an error, not NULL.
+    let cast_options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
     let mut update_value_batches: Vec<RecordBatch> = Vec::new();
     let mut total_count: u64 = 0;
 
@@ -417,7 +422,11 @@ async fn execute_cow_update_inner(
             let idx = batch.schema().index_of(&prefixed).map_err(|e| {
                 DataFusionError::Internal(format!("Column {prefixed} not found: {e}"))
             })?;
-            upd_columns.push(cast(batch.column(idx).as_ref(), field.data_type())?);
+            upd_columns.push(cast_with_options(
+                batch.column(idx).as_ref(),
+                field.data_type(),
+                &cast_options,
+            )?);
         }
         let upd_batch = RecordBatch::try_new(Arc::clone(&update_schema), upd_columns)?;
 
