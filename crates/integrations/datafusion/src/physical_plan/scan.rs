@@ -25,6 +25,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::quote_identifier;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::parquet::can_expr_be_pushed_down_with_schemas;
@@ -58,7 +59,8 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
 use paimon::spec::{
-    CoreOptions, DataField, Datum, MergeEngine, Predicate, PredicateBuilder, PredicateOperator,
+    CoreOptions, DataField, DataType, Datum, MergeEngine, Predicate, PredicateBuilder,
+    PredicateOperator,
 };
 use paimon::table::{ArrowRecordBatchStream, ScanStats, Table, TableRead};
 use paimon::DataSplit;
@@ -1470,6 +1472,35 @@ impl ExecutionPlan for PaimonTableScan {
     }
 }
 
+/// Show only narrowed ROWs. A complete subtree is represented by its own
+/// path, and quoting individual components distinguishes "a.b" from a.b.
+fn nested_projection_paths(
+    source: &[DataField],
+    read: &[DataField],
+    prefix: &str,
+    paths: &mut Vec<String>,
+) {
+    for field in read {
+        if let DataType::Row(selected) = field.data_type() {
+            let Some(DataType::Row(full)) = source
+                .iter()
+                .find(|f| f.id() == field.id())
+                .map(DataField::data_type)
+            else {
+                continue;
+            };
+            if full != selected {
+                let prefix = format!("{prefix}{}.", quote_identifier(field.name()));
+                nested_projection_paths(full.fields(), selected.fields(), &prefix, paths);
+                continue;
+            }
+        }
+        if !prefix.is_empty() {
+            paths.push(format!("{prefix}{}", quote_identifier(field.name())));
+        }
+    }
+}
+
 impl DisplayAs for PaimonTableScan {
     fn fmt_as(
         &self,
@@ -1565,6 +1596,16 @@ impl PaimonTableScan {
                 .collect::<Vec<_>>();
             if !selected.is_empty() {
                 write!(f, ", PushedMapKeys=[{}]", selected.join(", "))?;
+            }
+            let mut paths = Vec::new();
+            nested_projection_paths(
+                self.table.schema().fields(),
+                &self.read_type,
+                "",
+                &mut paths,
+            );
+            if !paths.is_empty() {
+                write!(f, ", PushedNestedProjection=[{}]", paths.join(", "))?;
             }
         }
         if let Some(ref pushed_variants) = self.pushed_variants {

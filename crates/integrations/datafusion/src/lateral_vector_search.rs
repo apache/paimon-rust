@@ -122,6 +122,7 @@ pub(crate) fn optimizer_rules() -> Vec<Arc<dyn OptimizerRule + Send + Sync>> {
         crate::partition_count_pushdown::PushDownPartitionCount,
     ));
     rules.push(Arc::new(crate::table::PushDownMapSelectedKeys));
+    rules.push(Arc::new(crate::table::PushDownNestedProjection));
     rules
 }
 

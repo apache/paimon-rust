@@ -52,8 +52,10 @@ use crate::physical_plan::PaimonTableScan;
 use crate::runtime::await_with_runtime;
 
 mod map_selected_keys;
+mod nested_projection;
 mod object;
 pub(crate) use map_selected_keys::PushDownMapSelectedKeys;
+pub(crate) use nested_projection::PushDownNestedProjection;
 pub(crate) use object::ObjectTableProvider;
 
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
@@ -139,7 +141,7 @@ pub struct PaimonTableProvider {
     table: Table,
     pub(crate) snapshot: Option<paimon::table::ReadSnapshot>,
     schema: ArrowSchemaRef,
-    // Scan-local replacement for the table fields when selecting MAP keys.
+    // Scan-local read type for selected MAP keys and projected ROW children.
     selected_read_fields: Option<Vec<DataField>>,
     schema_force_view_types: bool,
     table_definition: Option<String>,
