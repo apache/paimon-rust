@@ -51,8 +51,11 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         worker_plan = Plan(snapshot_id, worker_splits)
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1)
-        for batch in shard.arrow_reader():
-            seen.extend(batch.column('id').to_pylist())
+        reader = shard.arrow_reader()
+        if stream:
+            reader.project({'key': 'id', 'value': 'value'})
+        for batch in reader:
+            seen.extend(batch.column('key' if stream else 'id').to_pylist())
             values = [value + 100 for value in batch.column('value').to_pylist()]
             shard.update_by_arrow_batch(pa.record_batch(
                 [pa.array(values, type=pa.int32())], names=['value']))

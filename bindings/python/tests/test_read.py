@@ -692,6 +692,61 @@ def test_plan_without_filter_succeeds():
         assert len(plan.splits()) >= 1
 
 
+def test_output_projection_is_applied_after_filtering():
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_table_with_data(warehouse)
+        builder = table.new_read_builder().with_filter(
+            {"method": "equal", "field": "name", "literals": ["a"]})
+        splits = builder.new_scan().plan().splits()
+        schema = pa.schema([("a", pa.int32()), ("again", pa.int32())])
+        read = builder.new_read()
+        source = read.read_arrow(splits)
+        reader = source.project(columns={"a": "id", "again": "id"})
+        assert reader is source and reader.schema is None
+        batch = next(reader)
+        assert batch.schema == reader.schema == schema
+        assert batch.to_pylist() == [{"a": 1, "again": 1}]
+        assert next(read.read_arrow(splits).project([])).num_rows == 1
+        repeated = next(read.read_arrow(splits).project(["name", "name"]))
+        assert repeated.schema.names == ["name", "name"]
+        assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
+        other = read.read_arrow(splits)
+        for invalid in ([("x", ["id"])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
+            with pytest.raises(TypeError):
+                other.project(invalid)
+        with pytest.raises(ValueError, match="path"):
+            other.project({"alias": ()})
+        other.project({"alias": "name"}).close()
+        assert other.read_next_batch() is None
+        assert read.read(splits)[0].schema.names == ["id", "name"]
+
+
+def test_output_projection_nested_row_and_map(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    catalog.create_table("d.t", json.dumps({"fields": [
+        {"id": 0, "name": "r", "type": {"type": "ROW", "fields": [
+            {"id": 1, "name": "m", "type": {"type": "MAP", "key": "STRING NOT NULL", "value": "INT"}}
+        ]}}
+    ], "partitionKeys": [], "primaryKeys": [], "options": {}}))
+    table = catalog.get_table("d.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    try:
+        dtype = pa.struct([("m", pa.map_(pa.string(), pa.int32()))])
+        values = pa.array([{"m": [("k", 3), ("k", 5)]}, None, {"m": []}], dtype)
+        writer.write_arrow(pa.record_batch({"r": values}))
+        write.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    batch = next(reader)
+    assert batch.schema == pa.schema([("v", pa.int32())])
+    assert batch.column(0).to_pylist() == [3, None, None]
+
+
 def test_filtered_plan_preserves_snapshot_and_projection():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_string_table(warehouse)

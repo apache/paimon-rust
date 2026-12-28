@@ -413,7 +413,18 @@ class BlobBatchReader:
 class RecordBatchReader:
     @property
     def schema(self) -> Optional[pyarrow.Schema]:
-        """Result schema of a SQL stream; None for a table read."""
+        """SQL output schema, or None until the first batch for table and shard reads."""
+        ...
+    def project(
+        self,
+        columns: List[str] | Dict[str, str | Tuple[str, ...]],
+    ) -> "RecordBatchReader":
+        """Project the remaining batches in place and return this reader.
+
+        A list of column names preserves order and duplicates. A dict maps
+        output names to column names or tuples of nested ROW fields and
+        string MAP keys.
+        """
         ...
     def __iter__(self) -> "RecordBatchReader": ...
     def __next__(self) -> pyarrow.RecordBatch: ...
