@@ -1243,3 +1243,31 @@ async fn test_update_bucket_key_moves_row_to_new_bucket() {
         ]
     );
 }
+
+/// A NULL partition value in the source matches no target row, but the row still
+/// has to reach the NOT MATCHED clause.
+#[tokio::test]
+async fn test_merge_source_with_null_partition_value() {
+    let (_tmp, sql_context) = setup_partitioned().await;
+    exec(
+        &sql_context,
+        "MERGE INTO paimon.test_db.target t \
+         USING (VALUES (1, 100, CAST(1 AS INT)), (5, 50, CAST(NULL AS INT))) AS s(a, b, pt) \
+         ON t.pt = s.pt AND t.a = s.a \
+         WHEN MATCHED THEN UPDATE SET b = s.b \
+         WHEN NOT MATCHED THEN INSERT (a, b, pt) VALUES (s.a, s.b, s.pt)",
+    )
+    .await;
+
+    let batches = sql_context
+        .sql("SELECT a, b, COALESCE(pt, CAST(-1 AS INT)) FROM paimon.test_db.target")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_three_ints(&batches),
+        vec![(5, 50, -1), (1, 100, 1), (2, 20, 1), (3, 30, 2), (4, 40, 2)]
+    );
+}
