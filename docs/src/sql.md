@@ -649,9 +649,13 @@ case-sensitive. For example, `r."a.b"` selects one field and `r.a.b`
 selects a field inside `a`. A NULL parent yields NULL for its children.
 
 Selecting `user_info.address` keeps that entire subtree. Selecting
-`user_info` or filtering on it keeps the entire column. Other ROW columns
-and shared-shredding MAP keys can still be pruned independently. Only
-static ROW paths are eligible. The rule does not traverse MAP values or
+`user_info` or using it in a scan or residual filter keeps the entire
+column. The optimizer also traces filtered values through projections,
+joins, windows, aggregates and `UNNEST`. For example, a `HAVING` filter on
+`MAX(user_info.age)` keeps `user_info` complete. Other ROW columns and
+shared-shredding MAP keys can still be pruned independently.
+
+Only static ROW paths are eligible. The rule does not traverse MAP values or
 ARRAY elements, or push down nested predicates or statistics. Scans with
 query authorization or aggregation merges keep the original ROW inputs.
 ROW columns used as primary keys, sequence fields or sequence-group

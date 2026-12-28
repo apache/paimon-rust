@@ -21,11 +21,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::DataType as ArrowType;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter};
-use datafusion::common::{Column, Result};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, JoinType, Result};
 use datafusion::datasource::{provider_as_source, source_as_provider};
 use datafusion::functions::core::getfield::GetFieldFunc;
-use datafusion::logical_expr::{Expr, LogicalPlan, Projection, TableScanBuilder};
+use datafusion::logical_expr::{Distinct, Expr, LogicalPlan, Projection, TableScanBuilder};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use paimon::spec::{
     is_variant_metadata_description, project_read_type, DataField, DataType, MergeEngine,
@@ -61,69 +61,114 @@ impl OptimizerRule for PushDownNestedProjection {
             Ok(TreeNodeRecursion::Continue)
         })?;
         if found == TreeNodeRecursion::Stop {
-            plan.rewrite_with_subqueries(&mut NestedProjectionRewriter::default())
+            rewrite_plan(plan, &HashSet::new())
         } else {
             Ok(Transformed::no(plan))
         }
     }
 }
 
-/// Leaf expression pushdown can put a predicate's get_field in a projection
-/// below the filter. Follow filtered output positions through aliases and
-/// projections so those inputs keep their complete types.
-#[derive(Default)]
-struct NestedProjectionRewriter {
-    filtered: Vec<HashSet<usize>>,
+// Leaf expression pushdown can put a predicate's get_field in a projection
+// below the filter. Trace only the filtered output positions to each input.
+// Subqueries have their own output schema and start a separate traversal.
+fn rewrite_plan(plan: LogicalPlan, filtered: &HashSet<usize>) -> Result<Transformed<LogicalPlan>> {
+    plan.map_subqueries(|subquery| rewrite_plan(subquery, &HashSet::new()))?
+        .transform_data(|plan| rewrite_node(plan, filtered))
 }
 
-impl TreeNodeRewriter for NestedProjectionRewriter {
-    type Node = LogicalPlan;
+fn input_columns<'a>(
+    input: &LogicalPlan,
+    exprs: impl IntoIterator<Item = &'a Expr>,
+) -> HashSet<usize> {
+    exprs
+        .into_iter()
+        .flat_map(Expr::column_refs)
+        .filter_map(|c| input.schema().maybe_index_of_column(c))
+        .collect()
+}
 
-    fn f_down(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let filtered = self.filtered.last();
-        let inputs = match &plan {
-            LogicalPlan::Projection(p) => filtered
-                .into_iter()
-                .flatten()
-                .filter_map(|&i| p.expr.get(i))
-                .flat_map(Expr::column_refs)
-                .filter_map(|c| p.input.schema().maybe_index_of_column(c))
-                .collect(),
-            LogicalPlan::Filter(f) => {
-                let mut inputs = filtered.cloned().unwrap_or_default();
-                inputs.extend(
-                    f.predicate
-                        .column_refs()
-                        .into_iter()
-                        .filter_map(|c| f.input.schema().maybe_index_of_column(c)),
-                );
-                inputs
-            }
-            LogicalPlan::SubqueryAlias(_)
-            | LogicalPlan::Limit(_)
-            | LogicalPlan::Sort(_)
-            | LogicalPlan::Repartition(_)
-            | LogicalPlan::Union(_) => filtered.cloned().unwrap_or_default(),
-            _ => HashSet::new(),
-        };
-        self.filtered.push(inputs);
-        Ok(Transformed::no(plan))
-    }
-
-    fn f_up(&mut self, plan: LogicalPlan) -> Result<Transformed<LogicalPlan>> {
-        let filtered = self.filtered.pop().unwrap_or_default();
-        if let LogicalPlan::Projection(p) = &plan {
-            if let Some(rewritten) = rewrite_projection(p, filtered)? {
-                return Ok(Transformed::yes(rewritten));
-            }
+fn rewrite_node(plan: LogicalPlan, filtered: &HashSet<usize>) -> Result<Transformed<LogicalPlan>> {
+    let inputs = match &plan {
+        LogicalPlan::Projection(p) => {
+            input_columns(&p.input, filtered.iter().filter_map(|&i| p.expr.get(i)))
         }
-        Ok(Transformed::no(plan))
-    }
+        LogicalPlan::Filter(f) => {
+            let mut inputs = input_columns(&f.input, [&f.predicate]);
+            inputs.extend(filtered);
+            inputs
+        }
+        LogicalPlan::Window(w) => {
+            // Pass-through columns precede the computed window expressions.
+            let offset = w.input.schema().fields().len();
+            let exprs = w
+                .window_expr
+                .iter()
+                .enumerate()
+                .filter_map(|(i, expr)| filtered.contains(&(offset + i)).then_some(expr));
+            let mut inputs = input_columns(&w.input, exprs);
+            inputs.extend(filtered.iter().copied().filter(|&i| i < offset));
+            inputs
+        }
+        LogicalPlan::Aggregate(a) if !filtered.is_empty() => {
+            // DataFusion accounts for grouping sets and the hidden grouping ID.
+            let outputs = plan.columnized_output_exprs()?;
+            input_columns(
+                &a.input,
+                filtered.iter().filter_map(|&i| outputs.get(i).map(|e| e.0)),
+            )
+        }
+        LogicalPlan::Unnest(u) => filtered
+            .iter()
+            .filter_map(|&i| u.dependency_indices.get(i).copied())
+            .collect(),
+        LogicalPlan::Join(j) => {
+            // Join predicates also depend on keys absent from the output (e.g. IN).
+            let mut left =
+                input_columns(&j.left, j.on.iter().map(|(l, _)| l).chain(j.filter.iter()));
+            let mut right =
+                input_columns(&j.right, j.on.iter().map(|(_, r)| r).chain(j.filter.iter()));
+            // Semi, anti and mark joins expose only one side. A synthetic mark
+            // after that side has no input position of its own.
+            let left_width = j.left.schema().fields().len();
+            let right_width = j.right.schema().fields().len();
+            let (left_width, right_width) = match j.join_type {
+                JoinType::LeftSemi | JoinType::LeftAnti | JoinType::LeftMark => (left_width, 0),
+                JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => (0, right_width),
+                _ => (left_width, right_width),
+            };
+            for &i in filtered {
+                if i < left_width {
+                    left.insert(i);
+                } else if i < left_width + right_width {
+                    right.insert(i - left_width);
+                }
+            }
+            let mut sides = [left, right].into_iter();
+            return plan
+                .map_children(|child| rewrite_plan(child, &sides.next().unwrap_or_default()));
+        }
+        LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Union(_) => return plan.map_children(|child| rewrite_plan(child, filtered)),
+        _ => HashSet::new(),
+    };
+    plan.map_children(|child| rewrite_plan(child, &inputs))?
+        .transform_data(|plan| {
+            if let LogicalPlan::Projection(p) = &plan {
+                if let Some(rewritten) = rewrite_projection(p, &inputs)? {
+                    return Ok(Transformed::yes(rewritten));
+                }
+            }
+            Ok(Transformed::no(plan))
+        })
 }
 
 fn rewrite_projection(
     projection: &Projection,
-    filtered: HashSet<usize>,
+    filtered: &HashSet<usize>,
 ) -> Result<Option<LogicalPlan>> {
     // Only cross nodes that preserve the columns of a single source.
     let mut input = projection.input.as_ref();
@@ -183,7 +228,7 @@ fn rewrite_projection(
 fn projected_read_fields<'a>(
     provider: &PaimonTableProvider,
     projection: &'a Projection,
-    filtered: HashSet<usize>,
+    filtered: &HashSet<usize>,
     mut required: HashSet<&'a Column>,
 ) -> Result<Option<Vec<DataField>>> {
     let schema = provider.table.schema();
@@ -225,7 +270,7 @@ fn projected_read_fields<'a>(
     for column in required {
         candidates.remove(column.name.as_str());
     }
-    for index in filtered {
+    for &index in filtered {
         candidates.remove(projection.input.schema().field(index).name().as_str());
     }
     // The KV reader adds absent ordering columns, but it cannot recover

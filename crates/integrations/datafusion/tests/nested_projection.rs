@@ -289,6 +289,69 @@ async fn filters_keep_only_the_rows_they_depend_on_complete() {
 }
 
 #[tokio::test]
+async fn filters_follow_row_fields_across_operators() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    for sql in [
+        "CREATE TABLE paimon.test_db.t (id BIGINT, r STRUCT<x BIGINT, y BIGINT>, s STRUCT<x BIGINT, y BIGINT>)",
+        "INSERT INTO paimon.test_db.t
+         SELECT 1, named_struct('x', 1, 'y', 2), named_struct('x', 3, 'y', 4)",
+    ] {
+        common::exec(&ctx, sql).await;
+    }
+    let input = "(SELECT id, r.x AS a, s.x AS b FROM paimon.test_db.t LIMIT 2)";
+    for enabled in [true, false] {
+        common::exec(
+            &ctx,
+            &format!("SET datafusion.optimizer.enable_leaf_expression_pushdown = {enabled}"),
+        )
+        .await;
+        for sql in [
+            format!(
+                "SELECT * FROM (SELECT a, b, row_number() OVER (ORDER BY id) AS rn
+                     FROM {input} v) w WHERE a = 1"
+            ),
+            format!(
+                "SELECT * FROM (SELECT a, b, row_number() OVER (ORDER BY a) AS rn
+                     FROM {input} v) w WHERE rn = 1"
+            ),
+            format!("SELECT max(a), max(b) FROM {input} v HAVING max(a) = 1"),
+            format!(
+                "SELECT id, max(b), max(a) FROM {input} v GROUP BY GROUPING SETS ((id), ())
+                 HAVING max(a) = 1 AND id IS NOT NULL"
+            ),
+            format!(
+                "SELECT * FROM (SELECT unnest(named_struct('x', a, 'y', id)), b
+                 FROM {input} v) u(x, y, b) WHERE x = 1"
+            ),
+            format!(
+                "SELECT * FROM (SELECT unnest(named_struct('x', b, 'y', id)), a
+                 FROM {input} v LIMIT 1) u(x, y, a) WHERE a = 1"
+            ),
+            format!("SELECT v.b FROM {input} v JOIN paimon.test_db.t t ON v.a = t.id"),
+            format!("SELECT v.b FROM {input} v CROSS JOIN paimon.test_db.t t WHERE v.a >= t.id"),
+            format!("SELECT v.b FROM {input} v WHERE v.id IN (SELECT a FROM {input} w)"),
+            // A filter above a join must target the correct side, even with identical aliases.
+            format!(
+                "SELECT * FROM (SELECT l.b, r.a FROM {input} l LEFT JOIN {input} r
+                     ON l.id = r.id LIMIT 1) q WHERE a = 1"
+            ),
+        ] {
+            let (plan, rows) = query(&ctx, &sql).await;
+            assert_eq!(rows.num_rows(), 1, "{sql}\n{plan}");
+            assert_eq!(
+                plan.matches("PushedNestedProjection").count(),
+                1,
+                "{sql}\n{plan}"
+            );
+            assert!(
+                plan.contains("PushedNestedProjection=[s.x]"),
+                "leaf pushdown={enabled}, {sql}\n{plan}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn quoted_path_components_are_exact() {
     let (_tmp, ctx) = common::setup_sql_context().await;
     for sql in [
@@ -588,6 +651,88 @@ async fn add_nullable_y(catalog: &paimon::FileSystemCatalog) {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
+    use arrow_array::{BooleanArray, Int32Array, StructArray};
+    use arrow_schema::DataType as ArrowType;
+    use paimon::spec::{BigIntType, DataField, DataType, IntType, RowType, Schema};
+
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = common::create_sql_context(catalog.clone()).await;
+    // SQL DDL makes every nested field nullable. Write r OPTIONAL, b REQUIRED, x OPTIONAL.
+    let x = DataField::new(3, "x".into(), DataType::BigInt(BigIntType::new()));
+    let b = DataField::new(
+        2,
+        "b".into(),
+        DataType::Row(RowType::with_nullable(false, vec![x])),
+    );
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("r", DataType::Row(RowType::new(vec![b])))
+        .option("file.format", "parquet")
+        .build()
+        .unwrap();
+    let id = Identifier::new("default", "t");
+    catalog
+        .create_database("default", true, Default::default())
+        .await
+        .unwrap();
+    catalog.create_table(&id, schema, false).await.unwrap();
+    let table = catalog.get_table(&id).await.unwrap();
+    let schema = paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    let ArrowType::Struct(r_fields) = schema.field(1).data_type() else {
+        unreachable!()
+    };
+    let ArrowType::Struct(b_fields) = r_fields[0].data_type() else {
+        unreachable!()
+    };
+    let x = Int64Array::from(vec![Some(7), None, None]);
+    let b = StructArray::new(b_fields.clone(), vec![Arc::new(x)], None);
+    let r = StructArray::new(
+        r_fields.clone(),
+        vec![Arc::new(b)],
+        Some(vec![true, false, true].into()),
+    );
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int32Array::from(vec![1, 2, 3])), Arc::new(r)],
+    )
+    .unwrap();
+    let builder = table.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    write.write_arrow_batch(&batch).await.unwrap();
+    builder
+        .new_commit()
+        .commit(write.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    add_nullable_y(&catalog).await;
+
+    // Projecting b now matches the old file, bypassing the normal ROW evolution path.
+    let (plan, rows) = query(
+        &ctx,
+        "SELECT r.b, r.b IS NULL FROM paimon.default.t ORDER BY id",
+    )
+    .await;
+    assert!(plan.contains("PushedNestedProjection=[r.b]"), "{plan}");
+    assert!(rows.column(0).is_null(1));
+    assert_eq!(
+        rows.column(1).as_ref(),
+        &BooleanArray::from(vec![false, true, false])
+    );
+
+    let (plan, rows) = query(
+        &ctx,
+        "SELECT id, rn FROM (
+             SELECT id, b, row_number() OVER (ORDER BY id) AS rn
+             FROM (SELECT id, r.b AS b FROM paimon.default.t LIMIT 3) v
+         ) w WHERE b IS NULL",
+    )
+    .await;
+    assert!(!plan.contains("PushedNestedProjection"), "{plan}");
+    assert_eq!(rows.column(0).as_ref(), &Int32Array::from(vec![2]));
 }
 
 #[tokio::test]
