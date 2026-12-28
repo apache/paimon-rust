@@ -39,8 +39,9 @@ use crate::table::search_task::{
 };
 use crate::table::vector_read::Read;
 use crate::table::vector_search_common::{
-    indexed_search_limit, log_vindex_range_io_stats, normalize_metric, read_shard_metrics,
-    resolve_materialize_read_type, resolve_vector_search_options, vindex_concurrency_limits,
+    indexed_search_limit, log_vindex_range_io_stats, normalize_metric,
+    read_persisted_vector_metric, read_shard_metrics, resolve_materialize_read_type,
+    resolve_vector_search_options, resolved_refine_factor, vindex_concurrency_limits,
     VectorSearchOptions,
 };
 use crate::table::{
@@ -54,11 +55,10 @@ use crate::vindex::executor::{
     acquire_process_global_search_permit, drain_indexed_jobs,
     ensure_global_index_executor_capacity, execute_global_index_with_guard,
 };
-use crate::vindex::is_vindex_index_type;
 use crate::vindex::pkvector::metric::{cosine_norm, cosine_similarity, CosineDot, CosineOutput};
 use crate::vindex::range_reader::{RangeReadLimiter, VindexFileReader};
 use crate::vindex::reader::VindexVectorGlobalIndexReader;
-use crate::vindex::vector_search_timing_enabled;
+use crate::vindex::{is_vindex_index_type, vector_search_timing_enabled};
 use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch};
 use arrow_select::interleave::interleave_record_batch;
 use futures::{stream, TryStreamExt};
@@ -357,11 +357,15 @@ async fn execute_vector_file_probes(
 ) -> crate::Result<(Vec<ScoredRowIds>, IndexSearchTiming)> {
     let timing_enabled = vector_search_timing_enabled();
     let concurrency = CoreOptions::new(evaluation.table_options).global_index_thread_num()?;
-    let file = &work.entry.index_file;
-    let global_meta = file.global_index_meta.as_ref().ok_or_else(|| {
-        crate::table::search_task::invalid("Vector task is missing index metadata")
-    })?;
-    if !is_vindex_index_type(&file.index_type) {
+    let global_meta = work
+        .entry
+        .index_file
+        .global_index_meta
+        .as_ref()
+        .ok_or_else(|| {
+            crate::table::search_task::invalid("Vector task is missing index metadata")
+        })?;
+    if !is_vindex_index_type(&work.entry.index_file.index_type) {
         return Err(crate::table::search_task::invalid(
             "Unsupported vector task index",
         ));
@@ -383,8 +387,15 @@ async fn execute_vector_file_probes(
                 })
         })
         .transpose()?;
-    let metric_file = VectorMetricCheck::file_key(file).to_owned();
-    let descriptor = super::centroid_index::Descriptor::parse(file)?;
+    let table_path = evaluation.table_path.trim_end_matches('/');
+    let path = IndexFileLocation::Global { table_path }.resolve(
+        &work.entry.index_file.file_name,
+        work.entry.index_file.external_path.as_deref(),
+    );
+    let file_name = work.entry.index_file.file_name.clone();
+    let metric_file = VectorMetricCheck::file_key(&work.entry.index_file).to_owned();
+    let file_size = work.entry.index_file.file_size as u64;
+    let descriptor = super::centroid_index::Descriptor::parse(&work.entry.index_file)?;
     let batch_range = descriptor
         .and_then(|descriptor| descriptor.batch)
         .map(|batch| batch.row_range(global_meta))
@@ -394,7 +405,7 @@ async fn execute_vector_file_probes(
         .map_or(global_meta.row_range_start, RowRange::from);
     let max_centroid_label = batch_range.map(|range| range.to().abs_diff(range.from()));
     let mut vector_searches = work.queries;
-    if work.resolved.index_type.as_deref() != Some(file.index_type.as_str()) {
+    if work.resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
         return Err(crate::table::search_task::invalid(
             "Captured vector configuration does not match payload type",
         ));
@@ -454,12 +465,7 @@ async fn execute_vector_file_probes(
     let permit_start = timing_enabled.then(Instant::now);
     let permit = acquire_process_global_search_permit(concurrency).await?;
     let permit_wait = permit_start.map_or(Duration::ZERO, |start| start.elapsed());
-    let table_path = evaluation.table_path.trim_end_matches('/');
-    let path = IndexFileLocation::Global { table_path }
-        .resolve(&file.file_name, file.external_path.as_deref());
     let input = evaluation.file_io.new_input(&path)?;
-    let file_name = file.file_name.clone();
-    let file_size = file.file_size as u64;
     let query_count = vector_searches.len();
     let mut file_reader_open = Duration::ZERO;
     let mut full_file_read = None;
@@ -1089,13 +1095,26 @@ async fn evaluate_batch_vector_search_with_executor(
             crate::table::SearchScanSplit::Raw { index_type, .. } => index_type.as_deref(),
             _ => None,
         });
-    let mut configurations = search_configurations(
-        evaluation.table_options,
-        &search_options,
-        field_name,
-        &vector_search_entries,
-        raw_index_type,
-    )?;
+    let resolve = |kind| -> crate::Result<_> {
+        let options = resolve_vector_search_options(
+            evaluation.table_options,
+            &search_options,
+            field_name,
+            kind,
+            false,
+        )?;
+        Ok(IndexSearchConfig { options, limit: 0 })
+    };
+    let mut configurations = BTreeMap::new();
+    for entry in &vector_search_entries {
+        let kind = Some(entry.index_file.index_type.as_str());
+        if let std::collections::btree_map::Entry::Vacant(slot) = configurations.entry(kind) {
+            slot.insert(resolve(kind)?);
+        }
+    }
+    if configurations.is_empty() {
+        configurations.insert(raw_index_type, resolve(raw_index_type)?);
+    }
     if let Some(range) = row_range {
         let overlaps = |entry: &&IndexManifestEntry| {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
@@ -1266,8 +1285,15 @@ async fn evaluate_batch_vector_search_with_executor(
         .as_ref()
         .filter(|_| !regular_ranges.is_empty())
     {
-        let mut matches = if range_search {
-            None
+        // A Top-K post-filter can miss valid range hits. Resolve the full
+        // predicate at the pinned snapshot before searching these shards.
+        let matches = if range_search {
+            let table = evaluation
+                .table
+                .ok_or_else(|| crate::Error::ConfigInvalid {
+                    message: "Vector range filtering requires table context".into(),
+                })?;
+            Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges)).await?)
         } else {
             scalar_matched_row_ids(
                 evaluation,
@@ -1281,14 +1307,6 @@ async fn evaluate_batch_vector_search_with_executor(
             )
             .await?
         };
-        if matches.is_none() && range_search {
-            let table = evaluation
-                .table
-                .ok_or_else(|| crate::Error::ConfigInvalid {
-                    message: "Vector prefiltering requires table context".into(),
-                })?;
-            matches = Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges)).await?);
-        }
         match matches {
             Some(row_ids) => {
                 let row_ids = Arc::new(row_ids);
@@ -1326,19 +1344,22 @@ async fn evaluate_batch_vector_search_with_executor(
                 });
             }
         }
-        if let Some(kind) = kind.filter(|_| !range_search && vector_entry_count > 0) {
-            group.refine_factor = super::vector_search_common::resolved_refine_factor(
+        let mut factor = match kind {
+            Some(kind) if !range_search && vector_entry_count > 0 => resolved_refine_factor(
                 &config.query_options,
                 &config.resolved.options,
                 field_name,
                 kind,
-            )?;
+            )?,
+            _ => 0,
+        };
+        if factor == 0 && list_scoring.is_some() {
+            factor = if max_sim { 4 } else { 1 };
         }
-        if group.refine_factor == 0 && list_scoring.is_some() {
-            group.refine_factor = if max_sim { 4 } else { 1 };
-        }
-        refine_factor = refine_factor.max(group.refine_factor);
+        group.limit = indexed_search_limit(max_limit, factor)?;
+        refine_factor = refine_factor.max(factor);
     }
+    let raw_config = &configurations.first_key_value().unwrap().1.options;
     let index_search_limit = indexed_search_limit(max_limit, refine_factor)?;
 
     let mut vector_search_plans = localize_vector_plans(&regular_entries, &indexed_searches)?;
@@ -1437,16 +1458,15 @@ async fn evaluate_batch_vector_search_with_executor(
                     None
                 };
                 let group = &configurations[&Some(entry.index_file.index_type.as_str())];
-                let group_limit = indexed_search_limit(max_limit, group.refine_factor)?;
                 let (searches, filter, index_limit) = if centroid_filter.is_some() {
                     (
                         before_scalar_filter.as_ref().unwrap().as_ref(),
                         None,
-                        group_limit,
+                        group.limit,
                     )
                 } else {
                     let limit = search_limit_with_deleted_rows(
-                        group_limit,
+                        group.limit,
                         meta.row_range_start,
                         meta.row_range_end,
                         if prefilter_deleted { None } else { deleted },
@@ -1658,7 +1678,7 @@ async fn evaluate_batch_vector_search_with_executor(
             merged,
             index_search_limit,
             executor,
-            &configurations,
+            raw_config,
         )
         .await?;
         refine = refine_start.map_or(Duration::ZERO, |start| start.elapsed());
@@ -1737,7 +1757,7 @@ async fn evaluate_batch_vector_search_with_executor(
             } else {
                 resolve_raw_vector_metric_resolved(
                     evaluation,
-                    &configurations,
+                    raw_config,
                     index_entries,
                     field_id,
                     field_name,
@@ -2070,7 +2090,7 @@ async fn maybe_rerank_indexed_batch_results(
     results: Vec<ScoredRowIds>,
     index_search_limit: usize,
     executor: Option<&dyn SearchTaskExecutor>,
-    configurations: &SearchConfigurations<'_>,
+    configuration: &VectorSearchOptions,
 ) -> crate::Result<Vec<ScoredRowIds>> {
     let timing_enabled = vector_search_timing_enabled();
     let total_start = timing_enabled.then(Instant::now);
@@ -2108,7 +2128,7 @@ async fn maybe_rerank_indexed_batch_results(
     let field_name = &vector_searches[0].field_name;
     let metric = resolve_raw_vector_metric_resolved(
         evaluation,
-        configurations,
+        configuration,
         index_entries,
         field_id,
         field_name,
@@ -2426,41 +2446,7 @@ fn vector_candidates(
 
 struct IndexSearchConfig {
     options: VectorSearchOptions,
-    refine_factor: usize,
-}
-
-type SearchConfigurations<'a> = BTreeMap<Option<&'a str>, IndexSearchConfig>;
-
-fn search_configurations<'a>(
-    table_options: &HashMap<String, String>,
-    query_options: &HashMap<String, String>,
-    column: &str,
-    entries: &[&'a IndexManifestEntry],
-    raw_type: Option<&'a str>,
-) -> crate::Result<SearchConfigurations<'a>> {
-    let resolve = |kind| -> crate::Result<_> {
-        Ok(IndexSearchConfig {
-            options: resolve_vector_search_options(
-                table_options,
-                query_options,
-                column,
-                kind,
-                false,
-            )?,
-            refine_factor: 0,
-        })
-    };
-    let mut configs = BTreeMap::new();
-    for entry in entries {
-        let kind = Some(entry.index_file.index_type.as_str());
-        if let std::collections::btree_map::Entry::Vacant(slot) = configs.entry(kind) {
-            slot.insert(resolve(kind)?);
-        }
-    }
-    if configs.is_empty() {
-        configs.insert(raw_type, resolve(raw_type)?);
-    }
-    Ok(configs)
+    limit: usize,
 }
 
 #[cfg(test)]
@@ -2476,14 +2462,17 @@ async fn resolve_raw_vector_metric(
     source_index_type: Option<&str>,
 ) -> crate::Result<RawVectorMetric> {
     let entries = vector_candidates(index_entries, field_id);
-    let configurations = search_configurations(
+    let index_type = entries
+        .iter()
+        .map(|entry| entry.index_file.index_type.as_str())
+        .min();
+    let configuration = resolve_vector_search_options(
         table_options,
         search_options,
         field_name,
-        &entries,
-        source_index_type,
+        index_type.or(source_index_type),
+        false,
     )?;
-    let configuration = &configurations.first_key_value().unwrap().1.options;
     let check = VectorMetricCheck {
         state: Default::default(),
         requested: resolved_vector_metric_override(
@@ -2504,7 +2493,7 @@ async fn resolve_raw_vector_metric(
     };
     resolve_raw_vector_metric_resolved(
         evaluation,
-        &configurations,
+        &configuration,
         index_entries,
         field_id,
         field_name,
@@ -2515,7 +2504,7 @@ async fn resolve_raw_vector_metric(
 
 async fn resolve_raw_vector_metric_resolved(
     evaluation: VectorSearchEvaluation<'_>,
-    configurations: &SearchConfigurations<'_>,
+    configuration: &VectorSearchOptions,
     index_entries: &[IndexManifestEntry],
     field_id: i32,
     field_name: &str,
@@ -2565,7 +2554,6 @@ async fn resolve_raw_vector_metric_resolved(
         }
     }
     let mut state = check.lock_state()?;
-    let configuration = &configurations.first_key_value().unwrap().1.options;
     let metric = if let Some(metric) = state.persisted.or(check.requested) {
         metric
     } else if configuration.resolved.index_type.is_some() {
@@ -2590,20 +2578,14 @@ async fn check_snapshot_metric(
     let entries = crate::spec::IndexManifest::read(table.file_io(), &path).await?;
     for entry in vector_candidates(&entries, field_id) {
         let file = &entry.index_file;
-        let metric = if let Some(meta) = crate::vector_index::RangeMeta::read(file) {
-            RawVectorMetric::parse(meta.scoring_metric()?.as_str())?
-        } else if let Some(metric) = super::vector_search_common::read_index_vector_metric(
-            table.file_io(),
-            table.location().trim_end_matches('/'),
-            entry,
-        )
-        .await?
+        if let Some(metric) =
+            read_persisted_vector_metric(table.file_io(), table.location(), entry).await?
         {
-            RawVectorMetric::from_vindex(metric)
-        } else {
-            continue;
-        };
-        return check.check(VectorMetricCheck::file_key(file), metric);
+            return check.check(
+                VectorMetricCheck::file_key(file),
+                RawVectorMetric::parse(metric.as_str())?,
+            );
+        }
     }
     Ok(())
 }

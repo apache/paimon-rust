@@ -23,6 +23,7 @@ use crate::table::index_file_path::IndexFileLocation;
 use crate::table::pk_vector_position_read::{PKEY_VECTOR_POSITION_COLUMN, SEARCH_SCORE_COLUMN};
 use crate::table::read_builder::resolve_projected_fields;
 use crate::table::Table;
+use crate::vindex::pkvector::metric::VectorSearchMetric;
 use crate::vindex::range_reader::RangeIoStats;
 use crate::vindex::{is_vindex_index_type, VindexVectorIndexOptions};
 use arrow_array::{Int64Array, RecordBatch};
@@ -72,6 +73,22 @@ pub(super) async fn read_shard_metrics(
             .map(|entry| read_index_vector_metric(io, table_path, entry)),
     )
     .await
+}
+
+pub(super) async fn read_persisted_vector_metric(
+    file_io: &FileIO,
+    table_path: &str,
+    entry: &IndexManifestEntry,
+) -> crate::Result<Option<VectorSearchMetric>> {
+    if let Some(meta) = crate::vector_index::RangeMeta::read(&entry.index_file) {
+        return meta.scoring_metric().map(Some);
+    }
+    // Older range shards and centroid routers store the metric outside RangeMeta.
+    Ok(
+        read_index_vector_metric(file_io, table_path.trim_end_matches('/'), entry)
+            .await?
+            .map(VectorSearchMetric::from_vindex),
+    )
 }
 
 /// Read the scoring metric from the centroid descriptor or the native file header.

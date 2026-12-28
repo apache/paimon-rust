@@ -27,8 +27,7 @@ use crate::table::global_index_build_common::vector::is_vector_field;
 use crate::table::global_index_types::{
     builtin_vector_index_type, global_index_identity_type, sorted_run_key, sorted_run_type,
 };
-use crate::table::vector_search_common::read_index_vector_metric;
-use crate::vindex::pkvector::metric::VectorSearchMetric;
+use crate::table::vector_search_common::read_persisted_vector_metric;
 use std::borrow::Cow;
 
 mod sorted;
@@ -635,20 +634,6 @@ fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
     Some(file.global_index_meta.as_ref()?.index_field_id)
 }
 
-async fn vector_metric(
-    table: &Table,
-    entry: &IndexManifestEntry,
-) -> Result<Option<VectorSearchMetric>> {
-    if let Some(meta) = crate::vector_index::RangeMeta::read(&entry.index_file) {
-        return meta.scoring_metric().map(Some);
-    }
-    // Older range shards and centroid routers store the metric outside RangeMeta.
-    let path = table.location().trim_end_matches('/');
-    Ok(read_index_vector_metric(table.file_io(), path, entry)
-        .await?
-        .map(VectorSearchMetric::from_vindex))
-}
-
 // Compare new shards first, then retained ones.
 async fn find_metric_conflict<'a>(
     table: &Table,
@@ -661,8 +646,10 @@ async fn find_metric_conflict<'a>(
         .min(options.global_index_vindex_read_thread_num()?);
     for batch in entries.chunks(concurrency) {
         let metrics =
-            futures::future::try_join_all(batch.iter().map(|entry| vector_metric(table, entry)))
-                .await?;
+            futures::future::try_join_all(batch.iter().map(|entry| {
+                read_persisted_vector_metric(table.file_io(), table.location(), entry)
+            }))
+            .await?;
         for (entry, metric) in batch.iter().zip(metrics) {
             let Some(metric) = metric else { continue };
             if *expected.get_or_insert(metric) != metric {
