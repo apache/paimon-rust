@@ -187,6 +187,9 @@ struct FlushCheck {
     last_reset: Option<usize>,
     /// Whether an aggregate result does not hold its exact value.
     inexact: bool,
+    /// The index of the first add when retractions before it found no value
+    /// to retract from, see the flush check in `merge_rows`.
+    retracted_before: Option<usize>,
     /// Whether the merged row would revive a removed row differently from
     /// its adds, with the index of the last add.
     revives_differently: Option<usize>,
@@ -200,6 +203,8 @@ enum FlushMerge {
     RemovedAt(usize, usize),
     /// A retraction after the add at this index holds a higher sequence.
     RevivesDifferently(usize),
+    /// The rows before this add retract what earlier files hold.
+    RetractsBefore(usize),
     /// One row cannot hold the exact result.
     Inexact,
 }
@@ -954,6 +959,10 @@ impl PartialUpdateMergeFunction {
                 segments.push(FlushSegment::single());
                 split(&rows[removed + 1..], segments)?;
             }
+            FlushMerge::RetractsBefore(first_add) => {
+                segments.extend(rows[..first_add].iter().map(|_| FlushSegment::single()));
+                split(&rows[first_add..], segments)?;
+            }
             // The retractions after the last add merge without it.
             FlushMerge::RevivesDifferently(last_add) if last_add + 1 < rows.len() => {
                 split(&rows[..=last_add], segments)?;
@@ -990,6 +999,10 @@ impl PartialUpdateMergeFunction {
                 last_reset: Some(last),
                 ..
             } => Ok(FlushMerge::RemovedAt(first, last.max(first))),
+            FlushCheck {
+                retracted_before: Some(first_add),
+                ..
+            } => Ok(FlushMerge::RetractsBefore(first_add)),
             FlushCheck { inexact: true, .. } => Ok(FlushMerge::Inexact),
             FlushCheck {
                 revives_differently: Some(last_add),
@@ -1148,6 +1161,13 @@ impl PartialUpdateMergeFunction {
         // sequence, see the flush check below.
         let mut add_at_max = vec![false; self.sequence_groups.len()];
         let mut last_add = None;
+        let mut first_add = None;
+        // Whether the row was seeded empty from a retraction, and an
+        // aggregate such as product or last_non_null_value then retracted
+        // with no value to retract from. A merge of the earlier files would
+        // have retracted it from their value.
+        let mut seeded_empty = false;
+        let mut retraction_lost = false;
 
         'rows: for row_idx in ordered_row_indices {
             let row = &rows[row_idx];
@@ -1171,6 +1191,7 @@ impl PartialUpdateMergeFunction {
                             source_output_col_indices,
                             output_schema,
                         )?;
+                        seeded_empty = true;
                     } else {
                         // Java initializes the row from the first retract before
                         // checking ignore-delete. Keep that payload for later
@@ -1239,6 +1260,7 @@ impl PartialUpdateMergeFunction {
                                     source_output_col_indices,
                                 )?;
                                 group_sequence_rows.fill(Some((row.batch_idx, row.row_idx)));
+                                seeded_empty = false;
                                 if let Some(flush) = flush.as_deref_mut() {
                                     flush.first_reset.get_or_insert(row_idx);
                                     flush.last_reset = Some(row_idx);
@@ -1273,6 +1295,7 @@ impl PartialUpdateMergeFunction {
                                     .column_for_output(index, source_output_col_indices);
                                 aggregator.retract(source, row.row_idx)?;
                                 replayable_retractions &= aggregator.replays_retraction();
+                                retraction_lost |= seeded_empty && !aggregator.replays_retraction();
                             } else if advance {
                                 selected_by_col[index] = None;
                             }
@@ -1318,6 +1341,8 @@ impl PartialUpdateMergeFunction {
             }
             saw_add = true;
             last_add = Some(row_idx);
+            first_add.get_or_insert(row_idx);
+            seeded_empty = false;
             initialized = true;
             if !self.sequence_group_enabled {
                 current_delete_row = false;
@@ -1483,12 +1508,20 @@ impl PartialUpdateMergeFunction {
                             && group_sequence_rows[index].is_some()
                             && !add_at_max[index]
                     });
-            let inexact = aggregators.as_ref().is_some_and(|aggregators| {
-                aggregators
-                    .iter()
-                    .flatten()
-                    .any(|aggregator| !aggregator.result_is_exact(only_retractions))
-            });
+            // One merged row cannot replay retractions that found no value,
+            // so the flush keeps them as they are. Without an add, a DELETE
+            // would also lose the sum's retractions.
+            if retraction_lost && first_add.is_some() {
+                flush.retracted_before = first_add;
+                return Ok(PickedMerge::Result(MergeResult::Omit));
+            }
+            let inexact = retraction_lost
+                || aggregators.as_ref().is_some_and(|aggregators| {
+                    aggregators
+                        .iter()
+                        .flatten()
+                        .any(|aggregator| !aggregator.result_is_exact(only_retractions))
+                });
             if inexact {
                 flush.inexact = true;
                 return Ok(PickedMerge::Result(MergeResult::Omit));

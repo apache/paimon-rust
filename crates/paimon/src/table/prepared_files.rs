@@ -21,8 +21,6 @@ use crate::spec::DataFileMeta;
 pub(crate) struct PreparedFiles {
     pub data_files: Vec<DataFileMeta>,
     pub changelog_files: Vec<DataFileMeta>,
-    /// Some data files hold the further rows of partial-update key groups.
-    pub further_files: bool,
 }
 
 impl PreparedFiles {
@@ -30,7 +28,6 @@ impl PreparedFiles {
         Self {
             data_files,
             changelog_files: Vec::new(),
-            further_files: false,
         }
     }
 }

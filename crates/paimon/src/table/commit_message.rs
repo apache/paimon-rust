@@ -112,9 +112,6 @@ pub struct CommitMessage {
     pub compact_new_index_files: Vec<IndexFileMeta>,
     pub compact_deleted_index_files: Vec<IndexFileMeta>,
     fixed_bucket_overwrite: bool,
-    /// The writer split partial-update key groups across files, see
-    /// `TableCommit::check_merge_fan_in`. Java's wire format does not encode it.
-    further_files: bool,
 }
 
 impl CommitMessage {
@@ -136,7 +133,6 @@ impl CommitMessage {
             compact_new_index_files: Vec::new(),
             compact_deleted_index_files: Vec::new(),
             fixed_bucket_overwrite: false,
-            further_files: false,
         }
     }
 
@@ -148,14 +144,6 @@ impl CommitMessage {
 
     pub(crate) fn is_fixed_bucket_overwrite(&self) -> bool {
         self.fixed_bucket_overwrite
-    }
-
-    pub(crate) fn mark_further_files(&mut self) {
-        self.further_files = true;
-    }
-
-    pub(crate) fn has_further_files(&self) -> bool {
-        self.further_files
     }
 
     /// Write the unframed Java v14 `CommitMessageSerializer.serialize` body.
@@ -313,7 +301,6 @@ impl CommitMessage {
             compact_new_index_files,
             compact_deleted_index_files,
             fixed_bucket_overwrite: false,
-            further_files: false,
         })
     }
 

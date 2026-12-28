@@ -960,54 +960,63 @@ async fn many_flushes_of_one_writer_stay_compactable() {
     assert_eq!(amounts(&table).await, vec![Some(1)]);
 }
 
-/// A commit with further files fails before publication when their bucket
-/// would hold more sorted runs than compaction merges. The writer counts the
-/// latest snapshot when it prepares, and the commit counts it again.
-#[tokio::test]
-async fn further_files_keep_their_bucket_compactable() {
-    let options = flush_every_batch();
-    let plain = |first: i32, count: i32| -> Vec<Vec<Row>> {
-        (first..first + count)
-            .map(|s| vec![(Insert, 1, Some(s))])
-            .collect()
-    };
-    // `count` plain flushes from sequence `first` on, then 15 flushes of one
-    // pair each, which write two files each.
-    let batches = |first: i32, count: i32| -> Vec<Vec<Row>> {
-        let mut batches = plain(first, count);
-        batches.extend((0..15).map(|index| pairs(first + count + 2 * index, 1)));
-        batches
-    };
-    let disk_files = |table: Table| async move {
-        table
-            .file_io()
-            .list_status_recursive(table.location())
-            .await
-            .unwrap()
-            .len()
-    };
+fn plain(first: i32, count: i32) -> Vec<Vec<Row>> {
+    (first..first + count)
+        .map(|s| vec![(Insert, 1, Some(s))])
+        .collect()
+}
 
-    // 1 + 226 + 2 * 15 = 257 runs fail, and no file is left behind.
+/// `count` plain flushes from sequence `first` on, then 15 flushes of one
+/// pair each, which write two files each.
+fn plain_then_pairs(first: i32, count: i32) -> Vec<Vec<Row>> {
+    let mut batches = plain(first, count);
+    batches.extend((0..15).map(|index| pairs(first + count + 2 * index, 1)));
+    batches
+}
+
+async fn disk_files(table: &Table) -> usize {
+    table
+        .file_io()
+        .list_status_recursive(table.location())
+        .await
+        .unwrap()
+        .len()
+}
+
+/// A publication that adds files to a partial-update bucket fails before
+/// it changes the snapshot when the bucket would then hold more sorted runs
+/// than compaction merges.
+#[tokio::test]
+async fn further_files_past_256_runs_fail_before_publication() {
+    let options = flush_every_batch();
+    // 1 + 226 + 2 * 15 = 257 runs fail, and abort leaves no file behind.
     let table = table_with(false, &options).await;
     write(&table, &[(Insert, 10, Some(1))], false).await;
-    let stored = disk_files(table.clone()).await;
-    let error = write_batches(table.clone(), batches(2, 226))
+    let stored = disk_files(&table).await;
+    let messages = prepare_batches(&table, plain_then_pairs(2, 226))
         .await
-        .unwrap_err();
+        .unwrap();
+    let commit = table.new_write_builder().new_commit();
+    let error = commit.commit(messages.clone()).await.unwrap_err();
     assert!(
         error.to_string().contains("257 overlapping sorted runs"),
         "{error}"
     );
     assert_eq!(amounts(&table).await, vec![Some(10)]);
-    assert_eq!(disk_files(table.clone()).await, stored);
+    commit.abort(&messages).await.unwrap();
+    assert_eq!(disk_files(&table).await, stored);
     try_compact(&table).await.unwrap();
     assert_eq!(amounts(&table).await, vec![Some(10)]);
+}
 
+#[tokio::test]
+async fn further_files_up_to_256_runs_compact() {
+    let options = flush_every_batch();
     // 255 and 256 runs fit and compact.
     for count in [224, 225] {
         let table = table_with(false, &options).await;
         write(&table, &[(Insert, 10, Some(1))], false).await;
-        write_batches(table.clone(), batches(2, count))
+        write_batches(table.clone(), plain_then_pairs(2, count))
             .await
             .unwrap();
         assert_eq!(file_count(table.clone()).await, 1 + count as usize + 30);
@@ -1015,27 +1024,37 @@ async fn further_files_keep_their_bucket_compactable() {
         try_compact(&table).await.unwrap();
         assert_eq!(amounts(&table).await, vec![Some(1)]);
     }
+}
 
+#[tokio::test]
+async fn a_compacted_file_is_one_run() {
+    let options = flush_every_batch();
     // A compacted file is one run.
     let table = table_with(false, &options).await;
     write_batches(table.clone(), plain(1, 200)).await.unwrap();
     try_compact(&table).await.unwrap();
-    write_batches(table.clone(), batches(201, 225))
+    write_batches(table.clone(), plain_then_pairs(201, 225))
         .await
         .unwrap();
     assert_eq!(amounts(&table).await, vec![Some(1)]);
     try_compact(&table).await.unwrap();
     assert_eq!(amounts(&table).await, vec![Some(1)]);
+}
 
+#[tokio::test]
+async fn the_commit_counts_the_latest_snapshot() {
+    let options = flush_every_batch();
     // The commit counts the files it would publish to, not those its writer
     // saw: 1 + 26 + 200 + 2 * 15 = 257 after another commit.
     for retry in [false, true] {
         let table = table_with(false, &options).await;
         write(&table, &[(Insert, 10, Some(1))], false).await;
-        let messages = prepare_batches(&table, batches(100, 200)).await.unwrap();
-        let prepared = disk_files(table.clone()).await;
+        let messages = prepare_batches(&table, plain_then_pairs(100, 200))
+            .await
+            .unwrap();
+        let prepared = disk_files(&table).await;
         write_batches(table.clone(), plain(2, 26)).await.unwrap();
-        let other = disk_files(table.clone()).await - prepared;
+        let other = disk_files(&table).await - prepared;
         let commit = table.new_write_builder().new_commit();
         let error = commit.commit(messages.clone()).await.unwrap_err();
         assert!(
@@ -1052,14 +1071,248 @@ async fn further_files_keep_their_bucket_compactable() {
             assert_eq!(amounts(&table).await, vec![Some(1)]);
         } else {
             commit.abort(&messages).await.unwrap();
-            let written = prepared - disk_files(table.clone()).await + other;
+            let written = prepared - disk_files(&table).await + other;
             assert_eq!(written, 230);
         }
     }
+}
 
-    // Plain flushes keep their old behavior: 257 runs commit.
+#[tokio::test]
+async fn an_ordinary_commit_after_further_files_is_counted() {
+    let options = flush_every_batch();
+    // An ordinary commit after one with further files is counted too.
+    let table = table_with(false, &options).await;
+    write_batches(table.clone(), plain(1, 254)).await.unwrap();
+    write_batches(table.clone(), vec![pairs(255, 1)])
+        .await
+        .unwrap();
+    assert_eq!(file_count(table.clone()).await, 256);
+    let error = write_batches(table.clone(), plain(257, 1))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("257 overlapping sorted runs"),
+        "{error}"
+    );
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+}
+
+#[tokio::test]
+async fn messages_through_java_format_are_counted() {
+    let options = flush_every_batch();
+    // So are messages that went through Java's format.
+    let table = table_with(false, &options).await;
+    write_batches(table.clone(), plain(1, 254)).await.unwrap();
+    let messages = prepare_batches(&table, vec![pairs(300, 1)]).await.unwrap();
+    write_batches(table.clone(), plain(255, 1)).await.unwrap();
+    let restored = messages
+        .iter()
+        .map(|message| CommitMessage::deserialize(14, &message.serialize().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    let commit = table.new_write_builder().new_commit();
+    let error = commit.commit(restored).await.unwrap_err();
+    assert!(
+        error.to_string().contains("257 overlapping sorted runs"),
+        "{error}"
+    );
+    assert_eq!(file_count(table.clone()).await, 255);
+    commit.abort(&messages).await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_flushes_stop_at_256_runs() {
+    let options = flush_every_batch();
+    // Plain flushes alone stop at 256 runs too.
     let table = table_with(false, &options).await;
     write(&table, &[(Insert, 10, Some(1))], false).await;
-    write_batches(table.clone(), plain(2, 256)).await.unwrap();
-    assert_eq!(file_count(table.clone()).await, 257);
+    write_batches(table.clone(), plain(2, 255)).await.unwrap();
+    assert!(write_batches(table.clone(), plain(257, 1)).await.is_err());
+    assert_eq!(file_count(table.clone()).await, 256);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(265)]);
+}
+
+#[tokio::test]
+async fn an_overwrite_counts_only_the_files_it_keeps() {
+    let options = flush_every_batch();
+    // An overwrite counts only the files it keeps.
+    let table = table_with(false, &options).await;
+    write_batches(table.clone(), plain(1, 255)).await.unwrap();
+    let builder = table.new_write_builder().with_overwrite();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .write_arrow_batch(&batch(&pairs(300, 1), false))
+        .await
+        .unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    builder
+        .new_commit()
+        .overwrite(messages, None)
+        .await
+        .unwrap();
+    assert_eq!(file_count(table.clone()).await, 2);
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(1)]);
+}
+
+/// Retractions of a sum next to an aggregate that one row cannot replay,
+/// such as product or last_non_null_value, keep their sign
+/// (apache/paimon-rust#1549).
+type Mixed = (RowKind, i64, i64, i32);
+
+fn mixed_batch(rows: &[Mixed]) -> RecordBatch {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", ArrowType::Int32, false),
+        Field::new("amount", ArrowType::Int64, true),
+        Field::new("other", ArrowType::Int64, true),
+        Field::new("seq", ArrowType::Int32, true),
+        Field::new(VALUE_KIND_FIELD_NAME, ArrowType::Int8, false),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1; rows.len()])) as ArrayRef,
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.1).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int32Array::from(
+                rows.iter().map(|row| row.3).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int8Array::from(
+                rows.iter().map(|row| row.0.to_value()).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap()
+}
+
+/// A table whose sequence group holds a sum and `other`.
+async fn mixed_table(other: &str, remove: bool) -> Table {
+    let mut schema = Schema::builder()
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("write-only", "true")
+        .option("merge-engine", "partial-update")
+        .option("fields.seq.sequence-group", "amount,other")
+        .option("fields.amount.aggregate-function", "sum")
+        .option("fields.other.aggregate-function", other)
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column("amount", DataType::BigInt(BigIntType::new()))
+        .column("other", DataType::BigInt(BigIntType::new()))
+        .column("seq", DataType::Int(IntType::new()));
+    if remove {
+        schema = schema.option("partial-update.remove-record-on-sequence-group", "seq");
+    }
+    let schema = schema.build().unwrap();
+    let path = format!("memory:/pu-mixed-{}", uuid::Uuid::new_v4());
+    let (file_io, table) = memory_table(&path, TableSchema::new(0, &schema));
+    setup_dirs(&file_io, &path).await;
+    persist_table_schema(&file_io, &path, table.schema()).await;
+    table
+}
+
+async fn commit_mixed(table: &Table, commits: &[Vec<Mixed>]) {
+    for rows in commits {
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        writer.write_arrow_batch(&mixed_batch(rows)).await.unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        builder.new_commit().commit(messages).await.unwrap();
+    }
+}
+
+async fn amounts_and_others(table: &Table) -> Vec<(Option<i64>, Option<i64>)> {
+    let builder = table.new_read_builder();
+    let plan = builder.new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = builder
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let column = |batch: &RecordBatch, name: &str| {
+        let values = batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .clone();
+        (0..values.len())
+            .map(|row| (!values.is_null(row)).then(|| values.value(row)))
+            .collect::<Vec<_>>()
+    };
+    batches
+        .iter()
+        .flat_map(|batch| {
+            column(batch, "amount")
+                .into_iter()
+                .zip(column(batch, "other"))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn retractions_next_to_other_aggregates() {
+    for other in ["product", "last_non_null_value"] {
+        for remove in [false, true] {
+            for together in [false, true] {
+                let table = mixed_table(other, remove).await;
+                let commits: Vec<Vec<Mixed>> = if together {
+                    vec![
+                        vec![(Insert, 90, 1, 1)],
+                        vec![(UpdateBefore, 20, 1, 2), (UpdateBefore, 10, 1, 3)],
+                        vec![(UpdateAfter, 5, 1, 4)],
+                    ]
+                } else {
+                    vec![
+                        vec![(Insert, 90, 1, 1)],
+                        vec![(UpdateBefore, 20, 1, 2)],
+                        vec![(UpdateBefore, 10, 1, 3)],
+                        vec![(UpdateAfter, 5, 1, 4)],
+                    ]
+                };
+                commit_mixed(&table, &commits).await;
+                let case = format!("{other} remove={remove} together={together}");
+                assert_eq!(amounts(&table).await, vec![Some(65)], "{case}");
+                try_compact(&table).await.unwrap();
+                assert_eq!(amounts(&table).await, vec![Some(65)], "{case}");
+            }
+        }
+    }
+}
+
+/// A DELETE splits the flush, and the part after it starts with an
+/// UPDATE_BEFORE, which must retract the product of the rows before it.
+#[tokio::test]
+async fn a_split_part_keeps_its_leading_retraction() {
+    let rows: Vec<Mixed> = vec![
+        (Insert, -1, 1, 1),
+        (Delete, 23, 2, 3),
+        (UpdateBefore, 12, 2, 5),
+        (Insert, -10, 3, 7),
+        (UpdateAfter, 28, 2, 9),
+        (Insert, 7, 1, 11),
+    ];
+    for other in ["product", "last_non_null_value"] {
+        for remove in [false, true] {
+            let case = format!("{other} remove={remove}");
+            let expected = mixed_table(other, remove).await;
+            let per_row: Vec<Vec<Mixed>> = rows.iter().map(|row| vec![*row]).collect();
+            commit_mixed(&expected, &per_row).await;
+            let expected = amounts_and_others(&expected).await;
+            let table = mixed_table(other, remove).await;
+            commit_mixed(&table, std::slice::from_ref(&rows)).await;
+            assert_eq!(amounts_and_others(&table).await, expected, "{case}");
+            try_compact(&table).await.unwrap();
+            assert_eq!(amounts_and_others(&table).await, expected, "{case}");
+        }
+    }
 }

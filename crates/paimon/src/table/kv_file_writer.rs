@@ -1044,11 +1044,10 @@ impl KeyValueFileWriter {
     pub(crate) async fn prepare_commit(&mut self) -> Result<PreparedFiles> {
         self.flush().await?;
         self.managed_blob_writer.prepare_commit().await?;
-        let further_files = std::mem::take(&mut self.later_runs) > 0;
+        self.later_runs = 0;
         Ok(PreparedFiles {
             data_files: std::mem::take(&mut self.written_files),
             changelog_files: std::mem::take(&mut self.written_changelog_files),
-            further_files,
         })
     }
 }
