@@ -1876,6 +1876,16 @@ async fn test_managed_format_scan_uses_registered_partition_paths_once() {
     let table = ctx.catalog.get_table(&identifier).await.unwrap();
     let plan = table.new_read_builder().new_scan().plan().await.unwrap();
 
+    let entries = table
+        .new_read_builder()
+        .new_scan()
+        .list_partition_entries()
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].partition, *plan.splits()[0].partition());
+    assert_eq!(entries[0].total_buckets, 0);
+
     // `dt=2026-07-21` holds a file but is not registered; the repeated registration is read once.
     assert_eq!(plan.splits().len(), 1);
     assert!(plan.splits()[0].bucket_path().ends_with("/dt=2026-07-22"));

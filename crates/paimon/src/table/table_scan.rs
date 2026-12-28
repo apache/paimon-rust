@@ -75,6 +75,7 @@ pub use audit::AuditLogScan;
 mod restore_splits;
 
 mod file_scan;
+mod partition_listing;
 pub use file_scan::FileScanPlan;
 
 /// Path segment for manifest directory under table.
@@ -9351,6 +9352,11 @@ mod tests {
             scan = scan.with_file_filters(skip, only_real).unwrap();
             let plan = scan.plan_files().await.unwrap();
             assert_eq!(plan.files().len(), expected);
+            let entries = scan.list_partition_entries().await.unwrap();
+            assert_eq!(
+                entries.iter().map(|entry| entry.file_count).sum::<i64>(),
+                expected as i64
+            );
             assert!(plan
                 .files()
                 .iter()

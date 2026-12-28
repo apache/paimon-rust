@@ -21,8 +21,7 @@
 
 use std::collections::HashMap;
 
-use crate::catalog::{list_partition_entries, FileSystemPartitionEntry};
-use crate::spec::{CoreOptions, PartitionComputer};
+use crate::spec::{CoreOptions, PartitionComputer, PartitionEntry};
 use crate::table::Table;
 
 /// Per-partition aggregated statistics.
@@ -70,7 +69,11 @@ impl Table {
         )?;
 
         partition_stats_from_entries(
-            list_partition_entries(&super::SnapshotRead::new(self.clone())).await?,
+            self.new_read_builder()
+                .new_scan()
+                .with_all_levels()
+                .list_partition_entries()
+                .await?,
             &computer,
         )
     }
@@ -92,7 +95,7 @@ impl Table {
 }
 
 fn partition_stats_from_entries(
-    entries: Vec<FileSystemPartitionEntry>,
+    entries: Vec<PartitionEntry>,
     computer: &PartitionComputer,
 ) -> crate::Result<Vec<PartitionStat>> {
     entries

@@ -215,15 +215,6 @@ impl PyReadBuilder {
         Ok(())
     }
 
-    fn snapshot_builder(&self) -> PyResult<paimon::table::ReadBuilder<'_>> {
-        self.ensure_snapshot_only()?;
-        let mut builder = self.table.new_read_builder();
-        if let Some(head) = &self.snapshot {
-            builder.with_snapshot(head.clone());
-        }
-        Ok(builder)
-    }
-
     pub(crate) fn merge_source(&self) -> PyResult<paimon::table::MergeSource> {
         self.ensure_snapshot_only()?;
         Ok(paimon::table::MergeSource::Table {
@@ -331,16 +322,13 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// List partition metadata at the selected snapshot, in schema order.
-    fn list_partitions_from_file_system(&self, py: Python<'_>) -> PyResult<String> {
-        let builder = self.snapshot_builder()?;
-        let rows = crate::catalog::execute(py, builder.ordered_file_system_partitions())?;
-        crate::catalog::encode(&rows)
-    }
-
     /// Validate and plan exact scalar lookups against the same captured head.
     fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
-        let builder = self.snapshot_builder()?;
+        self.ensure_snapshot_only()?;
+        let mut builder = self.table.new_read_builder();
+        if let Some(head) = &self.snapshot {
+            builder.with_snapshot(head.clone());
+        }
         Ok(PyIndexedLookup {
             inner: crate::catalog::execute(py, builder.new_indexed_lookup(key))?,
             partitions: SplitPartitions::new(self.table.schema()).map_err(to_py_err)?,
@@ -612,8 +600,27 @@ fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<Inc
 }
 
 impl PyTableScan {
-    fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+    fn file_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+        if self.incremental_scan.is_some() {
+            return Err(PyValueError::new_err(
+                "file metadata uses table snapshot or incremental-between-timestamp options",
+            ));
+        }
+        self.base_scan()
+    }
+
+    fn base_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
         let mut scan = self.read_builder()?.new_scan();
+        if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
+            scan = scan
+                .with_file_filters(skip_level0, only_read_real_buckets)
+                .map_err(to_py_err)?;
+        }
+        Ok(scan)
+    }
+
+    fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+        let mut scan = self.base_scan()?;
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -636,11 +643,6 @@ impl PyTableScan {
         }
         if let Some((index, count)) = self.shard {
             scan = scan.with_shard(index, count).map_err(to_py_err)?;
-        }
-        if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
-            scan = scan
-                .with_file_filters(skip_level0, only_read_real_buckets)
-                .map_err(to_py_err)?;
         }
         Ok(scan)
     }
@@ -1012,24 +1014,32 @@ impl PyTableScan {
 
     /// Return filtered file metadata before split packing or row selection.
     fn plan_files(&self, py: Python<'_>) -> PyResult<PyFileScanPlan> {
-        if self.incremental_scan.is_some() {
-            return Err(PyValueError::new_err(
-                "plan_files uses table snapshot or incremental-between-timestamp options",
-            ));
-        }
         py.detach(|| {
-            runtime().block_on(async {
-                let mut scan = self.read_builder()?.new_scan();
-                if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
-                    scan = scan
-                        .with_file_filters(skip_level0, only_read_real_buckets)
-                        .map_err(to_py_err)?;
-                }
-                scan.plan_files()
-                    .await
-                    .map(|inner| PyFileScanPlan { inner })
-                    .map_err(to_py_err)
-            })
+            runtime()
+                .block_on(self.file_scan()?.plan_files())
+                .map(|inner| PyFileScanPlan { inner })
+                .map_err(to_py_err)
+        })
+    }
+
+    /// Return one entry per selected partition before projection and LIMIT.
+    fn list_partition_entries(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<crate::partition::PyPartitionEntry>> {
+        py.detach(|| {
+            let entries = runtime()
+                .block_on(self.file_scan()?.list_partition_entries())
+                .map_err(to_py_err)?;
+            let partitions =
+                Arc::new(SplitPartitions::new(self.table.schema()).map_err(to_py_err)?);
+            Ok(entries
+                .into_iter()
+                .map(|inner| crate::partition::PyPartitionEntry {
+                    inner,
+                    partitions: Arc::clone(&partitions),
+                })
+                .collect())
         })
     }
 

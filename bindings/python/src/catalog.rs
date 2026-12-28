@@ -57,7 +57,7 @@ fn decode<T: DeserializeOwned>(value: &str) -> PyResult<T> {
     serde_json::from_str(value).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
-pub(crate) fn encode(value: &impl Serialize) -> PyResult<String> {
+fn encode(value: &impl Serialize) -> PyResult<String> {
     serde_json::to_string(value).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
