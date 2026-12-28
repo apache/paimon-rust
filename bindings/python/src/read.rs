@@ -1559,6 +1559,8 @@ pub struct PyRowIdPlan {
     inner: paimon::table::RowIdPlan,
 }
 
+type RowIdPlanPickle = (Py<PyAny>, (Option<i64>, Vec<PySplit>));
+
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
     crate::arrow_input::array_from_pyarrow(value)?
         .as_any()
@@ -1673,6 +1675,34 @@ impl PyRowIdPlan {
 
     fn snapshot_id(&self) -> Option<i64> {
         self.inner.snapshot_id()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.groups().len()
+    }
+
+    fn first_row_ids(&self) -> Vec<i64> {
+        self.inner.groups().iter().map(|group| group.0).collect()
+    }
+
+    fn bucket_count(&self) -> usize {
+        self.inner.bucket_count()
+    }
+
+    // Transport the source splits once. Rebuild routing from the captured
+    // metadata, without a catalog lookup or a second copy of every group.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<RowIdPlanPickle> {
+        let plan = slf.borrow().plan();
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (plan.snapshot_id(), plan.splits()),
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (snapshot_id, splits))]
+    fn _restore(snapshot_id: Option<i64>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::new(&PyPlan::new(snapshot_id, splits)?)
     }
 
     fn groups(&self) -> Vec<(i64, i64, PySplit)> {

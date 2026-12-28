@@ -39,7 +39,13 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
-    groups = RowIdPlan(plan).groups()
+    routing = pickle.loads(pickle.dumps(RowIdPlan(plan)))
+    assert routing.snapshot_id() == plan.snapshot_id()
+    assert len(routing) == 2
+    assert routing.first_row_ids() == [0, 2]
+    assert routing.bucket_count() == 1
+    assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
+    groups = routing.groups()
     assert len(groups) == 2
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')
     builder = (table.new_stream_write_builder().with_commit_user('planned-shards')

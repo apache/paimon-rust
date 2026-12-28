@@ -134,6 +134,15 @@ impl RowIdPlan {
         &self.groups
     }
 
+    /// The first group in each partition/bucket is its routing representative.
+    pub fn bucket_count(&self) -> usize {
+        self.groups
+            .iter()
+            .zip(&self.bucket_first_row_ids)
+            .filter(|((start, _, _), owner)| start == *owner)
+            .count()
+    }
+
     pub fn plan(&self) -> &Plan {
         &self.plan
     }
