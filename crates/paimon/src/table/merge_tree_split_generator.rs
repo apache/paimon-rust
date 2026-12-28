@@ -42,7 +42,7 @@ pub(crate) struct KeyComparator {
 
 /// A decoded key: one `Option<Datum>` per trimmed primary-key field
 /// (`None` = SQL NULL).
-type DecodedKey = Vec<Option<Datum>>;
+pub(crate) type DecodedKey = Vec<Option<Datum>>;
 
 impl KeyComparator {
     pub(crate) fn new(key_types: Vec<DataType>) -> Self {
@@ -72,16 +72,12 @@ impl KeyComparator {
         Some(Self::new(key_types))
     }
 
-    pub(crate) fn compare(&self, left: &[u8], right: &[u8]) -> Option<Ordering> {
-        Some(compare_decoded(&self.decode(left)?, &self.decode(right)?))
-    }
-
     /// Decode a serialized min/max key. Returns `None` when the key is empty,
     /// malformed, or contains NaN, letting callers degrade to the safe "treat
     /// everything as overlapping" path instead of failing the scan. NaN must
     /// not compare equal to finite values: for composite keys that would let
     /// later fields separate ranges which actually overlap.
-    fn decode(&self, key: &[u8]) -> Option<DecodedKey> {
+    pub(crate) fn decode(&self, key: &[u8]) -> Option<DecodedKey> {
         if key.is_empty() {
             return None;
         }
@@ -109,7 +105,7 @@ impl KeyComparator {
 /// during decoding so unordered values never reach this comparator.
 /// Binary keys use unsigned lexicographic order, matching the generated Java
 /// key comparator and the on-disk row order.
-fn compare_decoded(a: &DecodedKey, b: &DecodedKey) -> Ordering {
+pub(crate) fn compare_decoded(a: &DecodedKey, b: &DecodedKey) -> Ordering {
     for (fa, fb) in a.iter().zip(b.iter()) {
         let ord = match (fa, fb) {
             (None, None) => Ordering::Equal,
