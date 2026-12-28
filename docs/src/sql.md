@@ -2506,10 +2506,8 @@ CALL sys.drop_global_index(
 );
 ```
 
-`index_type` accepts every type the create procedures build: `btree`, `bitmap`,
-`multivalue`, `fm`, `rtree`, `full-text`, and the vindex types
-`ivf-flat`, `ivf-pq`, `ivf-sq`, `ivf-rq`, and `diskann`. It defaults to `btree`, is
-case-insensitive and surrounding whitespace is ignored.
+`index_type` defaults to `btree`. The request is trimmed and lowercased.
+Drop matches index metadata without loading the plugin. No match leaves the table unchanged.
 
 To drop a composite BTree definition, pass the same ordered `index_column`
 list used to build it, such as `'category,item_number'`. Scalar indexes and

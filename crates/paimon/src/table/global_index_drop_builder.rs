@@ -16,9 +16,7 @@
 // under the License.
 
 use super::global_index_build_common::IndexColumns;
-use super::global_index_types::{
-    normalize_global_index_type, BTREE_GLOBAL_INDEX_TYPE, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP,
-};
+use super::global_index_types::{normalize_global_index_type, BTREE_GLOBAL_INDEX_TYPE};
 use crate::spec::{
     eval_row, field_idx_to_partition_idx, BinaryRow, FileKind, IndexFileMeta, IndexManifest,
     Predicate,
@@ -46,9 +44,9 @@ impl<'a> GlobalIndexDropBuilder<'a> {
         }
     }
 
-    /// Whether this index identity can be selected by this dropper.
+    /// Drop matches manifest metadata without loading the index factory.
     pub fn supports_index_type(index_type: &str) -> bool {
-        normalize_global_index_type(index_type.trim()).is_some()
+        !index_type.trim().is_empty()
     }
 
     pub fn with_index_column(&mut self, column: &str) -> &mut Self {
@@ -126,14 +124,13 @@ impl<'a> GlobalIndexDropBuilder<'a> {
 
         self.table.ensure_not_branch_reference_for_write()?;
 
-        let index_type = normalize_global_index_type(self.index_type.trim()).ok_or_else(|| {
-            Error::Unsupported {
-                message: format!(
-                    "unsupported global index type '{}'; supported: {}",
-                    self.index_type, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP
-                ),
-            }
-        })?;
+        if !Self::supports_index_type(&self.index_type) {
+            return Err(Error::DataInvalid {
+                message: "Global index type is required".into(),
+                source: None,
+            });
+        }
+        let index_type = self.index_type.trim().to_ascii_lowercase();
         let index_column = self
             .index_column
             .as_ref()
@@ -144,7 +141,7 @@ impl<'a> GlobalIndexDropBuilder<'a> {
         let index_fields = super::global_index_build_common::resolve_index_fields(
             self.table,
             index_column,
-            index_type,
+            &index_type,
         )?;
         let extra_field_ids = index_fields
             .iter()
@@ -188,7 +185,8 @@ impl<'a> GlobalIndexDropBuilder<'a> {
             if entry.kind != FileKind::Add {
                 continue;
             }
-            if normalize_global_index_type(&entry.index_file.index_type) != Some(index_type) {
+            let stored = entry.index_file.index_type.as_str();
+            if normalize_global_index_type(stored).unwrap_or(stored) != index_type {
                 continue;
             }
             let Some(global_meta) = entry.index_file.global_index_meta.as_ref() else {
@@ -597,7 +595,10 @@ mod tests {
             .is_err());
         assert!(GlobalIndexDropBuilder::supports_index_type(" bTrEe "));
         assert!(GlobalIndexDropBuilder::supports_index_type("FULL-TEXT"));
-        assert!(!GlobalIndexDropBuilder::supports_index_type("hash"));
+        assert!(GlobalIndexDropBuilder::supports_index_type(
+            "external-index"
+        ));
+        assert!(!GlobalIndexDropBuilder::supports_index_type(" "));
     }
 
     async fn table_files(table: &Table) -> BTreeMap<String, Vec<u8>> {
@@ -1121,7 +1122,9 @@ mod tests {
             vec![data_file("data-0.parquet")],
         );
         message.new_index_files = vec![
-            global_index_file("ivf-flat", "ivf-flat-id.index", 0, 0, 9),
+            global_index_file("Ivf-Flat", "ivf-flat-id.index", 0, 0, 9),
+            global_index_file("external-index", "target.index", 0, 0, 9),
+            global_index_file("External-Index", "external.index", 0, 0, 9),
             global_index_file("ivf-pq", "ivf-pq-id.index", 0, 0, 9),
             global_index_file("diskann", "diskann-id.index", 0, 0, 9),
             global_index_file(BTREE_GLOBAL_INDEX_TYPE, "btree-id.index", 0, 0, 9),
@@ -1131,7 +1134,13 @@ mod tests {
             .await
             .unwrap();
 
-        // Uppercase request must canonicalize and drop ONLY ivf-flat.
+        // Only built-ins accept legacy mixed-case manifest identifiers.
+        let mut drop = table.new_global_index_drop_builder();
+        drop.with_index_column("id")
+            .with_index_type(" External-Index ");
+        assert_eq!(drop.with_dry_run(true).execute().await.unwrap(), 1);
+        assert_eq!(drop.with_dry_run(false).execute().await.unwrap(), 1);
+        assert_eq!(drop.execute().await.unwrap(), 0);
         let dropped = table
             .new_global_index_drop_builder()
             .with_index_column("id")
@@ -1152,27 +1161,23 @@ mod tests {
             vec![
                 "btree-id.index".to_string(),
                 "diskann-id.index".to_string(),
+                "external.index".to_string(),
                 "ivf-pq-id.index".to_string(),
             ]
         );
     }
 
     #[tokio::test]
-    async fn test_drop_unsupported_type_errors() {
-        let table = test_table("memory:/test_drop_unsupported");
+    async fn test_drop_requires_nonempty_type() {
+        let table = test_table("memory:/test_drop_empty_type");
         setup_dirs(&table).await;
-
         let err = table
             .new_global_index_drop_builder()
             .with_index_column("id")
-            .with_index_type("hash")
+            .with_index_type(" ")
             .execute()
             .await
-            .expect_err("unsupported type must error");
-        assert!(matches!(
-            err,
-            Error::Unsupported { message }
-                if message.contains("unsupported global index type") && message.contains("ivf-pq")
-        ));
+            .unwrap_err();
+        assert!(err.to_string().contains("Global index type is required"));
     }
 }
