@@ -19,7 +19,7 @@ use super::*;
 use crate::spec::TableSchema;
 use crate::table::data_evolution_fields::project_by_paths;
 use crate::table::data_evolution_writer::{rewrite_read_table, RowIdFileIndex};
-use crate::table::{DataSplit, Plan, TableUpdateByRowId};
+use crate::table::{DataSplit, Plan, RowIdPlan, TableUpdateByRowId};
 use futures::TryStreamExt;
 use indexmap::IndexMap;
 
@@ -33,9 +33,9 @@ struct RewriteInputs {
 /// An unpublished, distributed rewrite of prepared row-ID updates.
 pub struct RowIdRewritePlan {
     /// Messages outside the stale ranges, rebased after the logical conflict check.
-    pub remaining: Vec<CommitMessage>,
+    pub remaining_messages: Vec<CommitMessage>,
     /// Staged files may participate in several column groups. Count them once.
-    pub file_count: usize,
+    pub rewritten_file_count: usize,
     pub groups: Vec<RowIdRewriteGroup>,
 }
 
@@ -122,19 +122,17 @@ impl TableCommit {
         Ok(Some(keep))
     }
 
-    /// Plan work for a distributed executor without applying the local rewrite byte
-    /// limit. The caller supplies a complete plan_all for the touched partitions.
-    /// Never advance a message baseline through a logical update or missing range.
+    /// Plan distributed recovery against a captured snapshot without publishing.
+    /// Only local rewrites are subject to the driver's byte limit.
     pub async fn plan_row_id_rewrite(
         &self,
         messages: &[CommitMessage],
-        current: &Plan,
+        snapshot: &Snapshot,
     ) -> Result<Option<RowIdRewritePlan>> {
-        let (Some(source), Some(head)) =
-            (self.check_from_snapshot(messages)?, current.snapshot_id())
-        else {
+        let Some(source) = self.check_from_snapshot(messages)? else {
             return Ok(None);
         };
+        let head = snapshot.id();
         if !self.data_evolution_enabled
             || self.deletion_vectors_enabled
             || self.table.schema().core_options().query_auth_enabled()
@@ -142,31 +140,18 @@ impl TableCommit {
             || messages
                 .iter()
                 .any(|m| !m.deleted_files.is_empty() || !m.new_changelog_files.is_empty())
-            || current
-                .splits()
-                .iter()
-                .any(|s| s.is_streaming() || s.row_ranges().is_some() || s.snapshot_id() != head)
         {
             return Ok(None);
         }
-        let snapshot = self.snapshot_manager.get_snapshot(head).await?;
-        let mut base = Vec::new();
-        for split in current.splits() {
-            let partition = split.partition().to_serialized_bytes();
-            base.extend(split.data_files().iter().map(|file| {
-                ManifestEntry::new(
-                    FileKind::Add,
-                    partition.clone(),
-                    split.bucket(),
-                    split.total_buckets(),
-                    file.clone(),
-                    2,
-                )
-            }));
-        }
         let entries = self.messages_to_entries(messages);
+        let partitions =
+            self.build_entries_partition_filter(&entries.iter().collect::<Vec<_>>())?;
+        let base = TableScan::new(&self.table, partitions, vec![], None, None, None)
+            .with_scan_all_files()
+            .plan_manifest_entries(snapshot)
+            .await?;
         let Some(inputs) = self
-            .collect_rewrite_inputs(&snapshot, &base, &entries)
+            .collect_rewrite_inputs(snapshot, &base, &entries)
             .await?
         else {
             return Ok(None);
@@ -187,27 +172,31 @@ impl TableCommit {
                 || !m.new_index_files.is_empty()
                 || !m.deleted_index_files.is_empty()
         });
+        let current = RowIdPlan::from_plan(Plan::from_splits(Some(head), inputs.splits))?;
         let mut groups = Vec::new();
         for (files, columns) in inputs.groups {
             let mut staged = Vec::new();
-            let mut buckets = HashSet::new();
+            let mut ranges = Vec::new();
             for i in files {
                 let entry = &entries[i];
-                buckets.insert((entry.partition().to_vec(), entry.bucket()));
+                if let Some((start, end)) = entry.file().row_id_range() {
+                    ranges.push(RowRange::new(start, end));
+                }
                 staged.push(self.rewrite_split(
-                    &snapshot,
+                    snapshot,
                     entry.partition(),
                     entry.bucket(),
                     vec![entry.file().clone()],
                 )?);
             }
-            // Route through complete current groups, including dedicated and
-            // concurrent column files. Only staged input is projected.
+            // A bucket can contain unrelated anchors. Keep every version and
+            // dedicated file of each intersecting group, including its unchanged rows.
+            let ranges = RowRangeIndex::create(ranges);
             let targets = current
-                .splits()
+                .groups()
                 .iter()
-                .filter(|s| buckets.contains(&(s.partition().to_serialized_bytes(), s.bucket())))
-                .cloned()
+                .filter(|(start, end, _)| ranges.intersects(*start, *end))
+                .map(|(_, _, split)| split.clone())
                 .collect();
             groups.push(RowIdRewriteGroup {
                 columns,
@@ -216,8 +205,8 @@ impl TableCommit {
             });
         }
         Ok(Some(RowIdRewritePlan {
-            remaining,
-            file_count: entries.len() - inputs.keep.len(),
+            remaining_messages: remaining,
+            rewritten_file_count: entries.len() - inputs.keep.len(),
             groups,
         }))
     }
@@ -319,7 +308,7 @@ impl TableCommit {
         let mut by_bucket = HashMap::<_, Vec<_>>::new();
         for entry in base {
             let key = (entry.partition(), entry.bucket());
-            if ranges.contains_key(&key) && is_data_evolution_normal_file(entry.file()) {
+            if ranges.contains_key(&key) {
                 by_bucket.entry(key).or_default().push(entry.file());
             }
         }
@@ -332,11 +321,11 @@ impl TableCommit {
             let Some(inputs) = by_bucket.remove(&(partition, bucket)) else {
                 return Ok(None);
             };
-            for file in inputs {
+            for &file in &inputs {
                 let Some((start, end)) = file.row_id_range() else {
                     continue;
                 };
-                if !wanted.intersects(start, end) {
+                if !is_data_evolution_normal_file(file) || !wanted.intersects(start, end) {
                     continue;
                 }
                 covered.push(RowRange::new(start, end));
@@ -351,6 +340,19 @@ impl TableCommit {
                 // An overwrite, reassignment or gap removed some of the rows.
                 return Ok(None);
             }
+            // A dedicated file can cover the unchanged part of a compacted anchor.
+            // Select it using the whole current range, never the smaller staged one.
+            files.extend(
+                inputs
+                    .into_iter()
+                    .filter(|file| {
+                        !is_data_evolution_normal_file(file)
+                            && file
+                                .row_id_range()
+                                .is_some_and(|(start, end)| covered.intersects(start, end))
+                    })
+                    .cloned(),
+            );
             splits.push(self.rewrite_split(snapshot, partition, bucket, files)?);
         }
         Ok(Some((splits, size)))

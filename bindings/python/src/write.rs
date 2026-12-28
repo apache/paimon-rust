@@ -1862,10 +1862,17 @@ impl PyBatchTableCommit {
     }
 }
 
+#[pyclass(name = "RowIdRewriteGroup", module = "pypaimon_rust", frozen, get_all)]
+pub struct PyRowIdRewriteGroup {
+    columns: Vec<String>,
+    staged: Py<crate::read::PyPlan>,
+    current: Py<crate::read::PyPlan>,
+}
+
 #[pyclass(name = "RowIdRewritePlan", module = "pypaimon_rust", frozen, get_all)]
 pub struct PyRowIdRewritePlan {
-    remaining: Py<pyo3::types::PyList>,
-    file_count: usize,
+    remaining_messages: Py<pyo3::types::PyList>,
+    rewritten_file_count: usize,
     groups: Py<pyo3::types::PyList>,
 }
 
@@ -1918,7 +1925,7 @@ impl PyBatchTableCommit {
         &self,
         py: Python<'_>,
         messages: &Bound<'_, PyAny>,
-        current: &crate::read::PyPlan,
+        snapshot: &crate::snapshot::PySnapshot,
     ) -> PyResult<Option<PyRowIdRewritePlan>> {
         let messages = self
             .context
@@ -1928,26 +1935,30 @@ impl PyBatchTableCommit {
                 runtime().block_on(
                     self.context
                         .inner
-                        .plan_row_id_rewrite(&messages, &current.inner),
+                        .plan_row_id_rewrite(&messages, &snapshot.inner),
                 )
             })
             .map_err(to_py_err)?;
         let Some(plan) = plan else { return Ok(None) };
         let remaining = wrap_messages(
-            plan.remaining,
+            plan.remaining_messages,
             self.context.table.location(),
             &self.context.commit_user,
         );
-        let groups = plan.groups.into_iter().map(|group| {
-            (
-                group.columns,
-                crate::read::PyPlan::from(group.staged),
-                crate::read::PyPlan::from(group.current),
-            )
-        });
+        let groups = plan
+            .groups
+            .into_iter()
+            .map(|group| {
+                Ok(PyRowIdRewriteGroup {
+                    columns: group.columns,
+                    staged: Py::new(py, crate::read::PyPlan::from(group.staged))?,
+                    current: Py::new(py, crate::read::PyPlan::from(group.current))?,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         Ok(Some(PyRowIdRewritePlan {
-            remaining: pyo3::types::PyList::new(py, remaining)?.unbind(),
-            file_count: plan.file_count,
+            remaining_messages: pyo3::types::PyList::new(py, remaining)?.unbind(),
+            rewritten_file_count: plan.rewritten_file_count,
             groups: pyo3::types::PyList::new(py, groups)?.unbind(),
         }))
     }
