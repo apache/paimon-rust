@@ -493,6 +493,64 @@ paimon_error *attach_host_pool(paimon_read_builder *builder, void *ref) {
   Callbacks must be thread-safe and must never unwind across the ABI, call
   back into a consumer or wait for it to free memory.
 
+## Reading a System Table
+
+Open a system table on an existing table handle using its suffix, such as
+`snapshots`, `files` or `file_indexes`. The following function returns a reader
+for the commit kind and row count of snapshot 1. The filter uses a column
+that is absent from the output.
+
+```c
+paimon_result_record_batch_reader snapshot_summary(const paimon_table *table) {
+    paimon_result_system_read opened =
+        paimon_table_new_system_read(table, "snapshots", NULL);
+    if (opened.error) {
+        return (paimon_result_record_batch_reader){.error = opened.error};
+    }
+
+    const char *columns[] = {"commit_kind", "total_record_count", NULL};
+    const char *filter =
+        "{\"kind\":\"LEAF\",\"function\":\"EQUAL\",\"literals\":[1],"
+        "\"transform\":{\"name\":\"FIELD_REF\",\"fieldRef\":{"
+        "\"name\":\"snapshot_id\",\"type\":\"BIGINT\",\"index\":0}}}";
+    paimon_error *error =
+        paimon_system_read_with_projection(opened.read, columns);
+    if (!error) {
+        error = paimon_system_read_with_filter_json(opened.read, filter);
+    }
+    if (!error) {
+        error = paimon_system_read_with_limit(opened.read, 1);
+    }
+    paimon_result_record_batch_reader result = {.error = error};
+    if (!error) {
+        result = paimon_system_read_to_arrow(opened.read);
+    }
+    paimon_system_read_free(opened.read);
+    return result;
+}
+```
+
+- **Snapshot selection.** Pass a pointer to a positive `int64_t` snapshot ID
+  as the third argument to pin data for tables such as `files`. A missing
+  snapshot returns an error. Pass `NULL` to keep the table's scan settings.
+  The table supplies the read schema. History tables such as `snapshots`
+  still list their history, so use a predicate to select a history row.
+- **Projection and filtering.** Column names are exact. A list containing
+  only the terminating `NULL` selects zero columns and preserves row counts.
+  A null list pointer restores all columns. The filter uses Paimon's REST
+  predicate JSON format. Core resolves field names against the full system
+  schema and filters before projection and limit. Each setter replaces its
+  previous value.
+- **Schema and ownership.** `paimon_system_read_export_arrow_schema` writes
+  the projected schema into an initialized, empty `ArrowSchema`. Release it
+  through its release callback. A system read owns its table view, and a
+  returned reader can outlive both handles. Consume and free it as described
+  in [Reading Arrow Record Batches](#reading-arrow-record-batches).
+- **Execution.** Each call executes the whole relation and materializes one
+  batch in memory, including for empty results. Calling it on multiple workers
+  repeats the query. For distributed current-state audit reads over assigned
+  splits, use the audit API below.
+
 ## Current-state Audit Reads
 
 Use `paimon_read_builder_plan_audit` to plan a current-state audit scan from an
