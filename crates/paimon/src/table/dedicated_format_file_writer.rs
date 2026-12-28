@@ -275,8 +275,11 @@ impl AppendDedicatedFormatFileWriter {
     ) -> Result<Self> {
         if consumer.is_some() || uri_reader_factory.is_some() {
             for blob in &mut self.blob_writers {
-                blob.writer
-                    .set_blob_writer_options(consumer.clone(), uri_reader_factory.clone())?;
+                blob.writer.set_blob_writer_options(
+                    consumer.clone(),
+                    uri_reader_factory.clone(),
+                    None,
+                )?;
             }
         }
         Ok(self)

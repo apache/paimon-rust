@@ -280,6 +280,46 @@ def test_table_writer_accepts_video_descriptors_and_reads_lazy_frames(tmp_path, 
         assert frame.length == 5
 
 
+@pytest.mark.parametrize('target', ['1 mb', '1 b'])
+def test_row_id_update_keeps_unchanged_video_frames_distinct_from_null(tmp_path, target):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.videos')
+    context.sql(f"""CREATE TABLE paimon.videos.t (id INT, frame BLOB) WITH (
+        'data-evolution.enabled' = 'true', 'row-tracking.enabled' = 'true',
+        'video-frame-field' = 'frame', 'blob.target-file-size' = '{target}')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('videos.t')
+
+    def frames(name, indices):
+        source = tmp_path / name
+        source.write_bytes(b'video')
+        return pa.array([None if i is None else VideoFrameDescriptor(
+            source.as_uri(), 0, 5, i).serialize() for i in indices], type=pa.large_binary())
+
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.record_batch({
+            'id': pa.array([0, 1, 2, 3], type=pa.int32()),
+            'frame': frames('base.mp4', [7, 8, 9, 10]),
+        }))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+
+    before = set(tmp_path.rglob('*.video'))
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['frame'])
+    changes = pa.table({'_ROW_ID': [1, 3], 'frame': frames('new.mp4', [21, None])})
+    builder.new_commit().commit(update.update_by_arrow_with_row_id(changes))
+    assert len(set(tmp_path.rglob('*.video')) - before) == (2 if target == '1 b' else 1)
+    assert not list(tmp_path.rglob('*.blob'))
+    rows = pa.Table.from_batches(context.sql(
+        'SELECT frame FROM paimon.videos.t ORDER BY id'))['frame'].to_pylist()
+    assert [VideoFrameDescriptor.deserialize(x).frame_index if x else None
+            for x in rows] == [7, 21, 9, None]
+
+
 def test_table_write_failure_discards_all_partial_files(tmp_path):
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
