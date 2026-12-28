@@ -573,25 +573,27 @@ mod tests {
     #[cfg(feature = "storage-oss")]
     #[tokio::test]
     async fn signing_requires_a_matching_root_and_sufficient_lifetime() {
-        let (options, api, requests, server) = token_api().await;
+        let (mut options, api, requests, server) = token_api().await;
+        options.set(OSS_ENDPOINT, "https://oss.example.com");
+        let root = "oss://bucket/table";
         let cache = file_io_cache(&options);
         let io = RESTTokenFileIO::new(
             Identifier::new("database", "table"),
-            "/table".into(),
+            root.into(),
             options,
             api,
             None,
             cache,
         );
-        assert!(io.signing_file_io("/other", 1).await.is_err());
+        assert!(io.signing_file_io("oss://bucket/other", 1).await.is_err());
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         let hour = TOKEN_EXPIRATION_SAFE_TIME_MILLIS;
         // The first token only covers half an hour. Never hand it to a one-hour signer.
-        assert!(io.signing_file_io("/table", hour).await.is_err());
-        io.signing_file_io("/table", hour).await.unwrap();
-        io.signing_file_io("/table", hour).await.unwrap();
+        assert!(io.signing_file_io(root, hour).await.is_err());
+        io.signing_file_io(root, hour).await.unwrap();
+        io.signing_file_io(root, hour).await.unwrap();
         assert_eq!(requests.load(Ordering::SeqCst), 2);
-        assert!(io.signing_file_io("/table", 3 * hour).await.is_err());
+        assert!(io.signing_file_io(root, 3 * hour).await.is_err());
         assert_eq!(requests.load(Ordering::SeqCst), 3);
         server.abort();
     }
