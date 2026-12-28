@@ -233,23 +233,22 @@ impl DataFileWriter {
 
     /// Write a RecordBatch. Rolls when either target size or row count is reached.
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
-        self.write_with_rolling(batch, true).await.map(|_| ())
+        if self.write_deferred(batch).await? {
+            self.roll_file();
+        }
+        Ok(())
     }
 
-    /// Video writers defer a pending roll until the payload changes.
-    pub(super) async fn write_with_rolling(
-        &mut self,
-        batch: &RecordBatch,
-        roll: bool,
-    ) -> Result<bool> {
-        let result = self.write_batch(batch, roll).await;
+    /// Let the group writer choose when to roll after reaching a file limit.
+    pub(super) async fn write_deferred(&mut self, batch: &RecordBatch) -> Result<bool> {
+        let result = self.write_batch(batch).await;
         if (self.index_options.is_some() || self.row_sidecar_enabled) && result.is_err() {
             self.abort().await;
         }
         result
     }
 
-    async fn write_batch(&mut self, batch: &RecordBatch, roll: bool) -> Result<bool> {
+    async fn write_batch(&mut self, batch: &RecordBatch) -> Result<bool> {
         if batch.num_rows() == 0 {
             return Ok(false);
         }
@@ -272,9 +271,6 @@ impl DataFileWriter {
         // the limit. The next batch opens a new file.
         let reached_target = self.current_row_count >= self.target_file_row_num
             || self.current_writer.as_ref().unwrap().num_bytes() as i64 >= self.target_file_size;
-        if roll && reached_target {
-            self.roll_file();
-        }
 
         if let Some(writer) = self.current_writer.as_mut() {
             // Dictionary encoding may be much smaller than the retained input.

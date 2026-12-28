@@ -378,9 +378,7 @@ impl AppendDedicatedFormatFileWriter {
                     message: format!("Failed to project normal columns: {e}"),
                     source: None,
                 })?;
-            self.pending_roll |= normal
-                .write_with_rolling(&normal_batch, self.video_columns.is_empty())
-                .await?;
+            self.pending_roll |= normal.write_deferred(&normal_batch).await?;
         }
 
         // Write each blob column directly — BlobFormatWriter resolves descriptors inline
@@ -399,10 +397,7 @@ impl AppendDedicatedFormatFileWriter {
                     source: None,
                 })?;
             if blob_writer.video {
-                blob_writer.pending_roll |= blob_writer
-                    .writer
-                    .write_with_rolling(&blob_batch, false)
-                    .await?;
+                blob_writer.pending_roll |= blob_writer.writer.write_deferred(&blob_batch).await?;
                 continue;
             }
             // Serialized descriptor size says nothing about the payload size.
