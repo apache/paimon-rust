@@ -39,6 +39,7 @@ mod merge_execution;
 mod merge_into;
 mod merge_types;
 mod oss_cpp;
+mod output_projection;
 mod predicate;
 mod read;
 mod schema;

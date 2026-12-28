@@ -43,6 +43,7 @@ use pyo3::{PyTraverseError, PyVisit};
 use tokio::sync::Notify;
 
 use crate::error::to_py_err;
+use crate::output_projection::OutputProjection;
 use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
@@ -168,6 +169,7 @@ pub struct PyReadBuilder {
     case_sensitive: bool,
     blob_parallelism: Option<usize>,
     include_row_kind: bool,
+    output: Option<OutputProjection>,
 }
 
 impl PyReadBuilder {
@@ -194,6 +196,7 @@ impl PyReadBuilder {
             case_sensitive: true,
             blob_parallelism: None,
             include_row_kind: false,
+            output: None,
         }
     }
 
@@ -205,6 +208,7 @@ impl PyReadBuilder {
             || self.row_ranges.is_some()
             || self.limit.is_some()
             || self.include_row_kind
+            || self.output.is_some()
             || self.blob_parallelism.is_some()
             || !self.case_sensitive
         {
@@ -340,6 +344,17 @@ impl PyReadBuilder {
         slf.projection = Some(columns);
         slf.read_type = None;
         slf
+    }
+
+    /// Project the authorized Arrow output. Each path identifies one output
+    /// column, in order, including rowkind when requested.
+    fn with_output_projection<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        paths: Vec<Vec<String>>,
+        schema: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        slf.output = Some(OutputProjection::new(paths, schema)?);
+        Ok(slf)
     }
 
     /// Set the complete Paimon ROW read type, including nested field metadata.
@@ -546,6 +561,7 @@ impl PyReadBuilder {
             case_sensitive: self.case_sensitive,
             blob_parallelism: self.blob_parallelism,
             include_row_kind: self.include_row_kind,
+            output: self.output.clone(),
         }
     }
 }
@@ -1196,6 +1212,7 @@ pub struct PyTableRead {
     case_sensitive: bool,
     blob_parallelism: Option<usize>,
     include_row_kind: bool,
+    output: Option<OutputProjection>,
 }
 
 const DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM: usize = 64;
@@ -1300,10 +1317,15 @@ impl PyTableRead {
             let splits = runtime()
                 .block_on(read.authorize_splits(&splits))
                 .map_err(to_py_err)?;
-            if self.include_row_kind {
-                read.to_arrow_with_row_kind(&splits).map_err(to_py_err)
+            let stream = if self.include_row_kind {
+                read.to_arrow_with_row_kind(&splits)
             } else {
-                read.to_arrow(&splits).map_err(to_py_err)
+                read.to_arrow(&splits)
+            }
+            .map_err(to_py_err)?;
+            match self.output.clone() {
+                None => Ok(stream),
+                Some(output) => Ok(output.apply(stream)),
             }
         })
     }

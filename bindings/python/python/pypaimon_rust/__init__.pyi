@@ -439,6 +439,9 @@ class ReadBuilder:
         None selects an empty batch. For historical fields, use Table.copy with scan.snapshot-id.
         """
         ...
+    def with_output_projection(self, paths: List[List[str]], schema: pyarrow.Schema) -> "ReadBuilder":
+        """Project ROW fields and string MAP keys after filtering and masking, in output schema order."""
+        ...
     def with_read_type(self, read_type_json: str) -> "ReadBuilder":
         """Set the complete structured reader type as Paimon ROW schema JSON.
         Preserve source field IDs for nested ROW pruning. Field descriptions
@@ -1770,7 +1773,9 @@ class FullTextRead:
     def read_plan(self, plan: FullTextScanPlan) -> GlobalIndexResult: ...
 
 class ShardTableUpdator:
-    def arrow_reader(self) -> RecordBatchReader:
+    def arrow_reader(
+        self, *, output_projection: Optional[Tuple[List[List[str]], pyarrow.Schema]] = None
+    ) -> RecordBatchReader:
         """Read one captured shard once; values supplied later follow this reader's order."""
         ...
     def update_by_arrow_batch(self, data: pyarrow.RecordBatch) -> None: ...
