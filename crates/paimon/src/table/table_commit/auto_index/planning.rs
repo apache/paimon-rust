@@ -20,7 +20,7 @@
 //! from current data, atomically retiring their old payloads.
 
 use super::*;
-use crate::spec::GlobalIndexColumnUpdateAction;
+use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexColumnUpdateAction};
 use crate::table::global_index_build_common::{
     resolve_index_fields, GlobalIndexBuildView, IndexColumns,
 };
@@ -249,8 +249,40 @@ async fn plan_impl(
     let mut replaced = HashSet::new();
     let mut index_schema = GlobalIndexSchema::new(table);
     let mut vector_candidates = Vec::new();
+    let mut previous_types = HashMap::new();
     for entry in selected.iter().copied() {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+        let kind = global_index_identity_type(&entry.index_file.index_type);
+        if kind != definition.index_type {
+            // Retire a previous automatic definition, never a separate manual index.
+            let Some(bytes) = meta.source_meta.as_deref() else {
+                continue;
+            };
+            if !DataEvolutionIndexSourceMeta::is_data_evolution_meta(Some(bytes)) {
+                continue;
+            }
+            let id = DataEvolutionIndexSourceMeta::deserialize(bytes)?.source_schema_id();
+            if id < 0 || id == table.schema().id() {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(slot) = previous_types.entry(id) {
+                let previous = match table.schema_manager().schema_if_exists(id).await? {
+                    Some(schema) => crate::table::global_index_options::declarations(&schema)?
+                        .into_iter()
+                        .find(|d| {
+                            crate::table::find_field_id_by_name(schema.fields(), &d.column)
+                                == Some(field_id)
+                        })
+                        .map(|d| d.index_type),
+                    None => None,
+                };
+                slot.insert(previous);
+            }
+            if previous_types[&id].as_deref() == Some(kind) {
+                replaced.insert(index_file_key(entry));
+            }
+            continue;
+        }
         if stale.contains(entry.index_file.file_name.as_str())
             || !index_schema.compatible(&entry.index_file).await
         {
@@ -269,10 +301,6 @@ async fn plan_impl(
                 replaced.insert(index_file_key(entry));
                 continue;
             }
-        }
-        if vector_options.is_some() && entry.index_file.index_type != definition.index_type {
-            replaced.insert(index_file_key(entry));
-            continue;
         }
         if meta.row_range_start < 0 || meta.row_range_end < meta.row_range_start {
             return Err(crate::Error::DataInvalid {

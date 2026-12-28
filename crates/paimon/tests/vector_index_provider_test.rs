@@ -673,3 +673,51 @@ async fn centroid_bitmap_does_not_bypass_overlapping_range_filter() {
         );
     }
 }
+
+#[tokio::test]
+async fn automatic_maintenance_preserves_manual_vector_index() {
+    use paimon::spec::IndexManifest;
+
+    let path = "memory:/auto-and-manual";
+    let schema = vector_schema()
+        .option("write-only", "false")
+        .option("global-index.ivf-flat.index-columns", "embedding")
+        .option("ivf-flat.dimension", "1")
+        .option("ivf-flat.nlist", "1")
+        .option("ivf-flat.metric", "l2")
+        .build()
+        .unwrap();
+    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    append_metric_batch(&table).await;
+    metric_builder(&table, "ivf-sq", "l2")
+        .execute()
+        .await
+        .unwrap();
+    let manager = table.snapshot_manager();
+    let indexes = || async {
+        let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+        IndexManifest::read(
+            table.file_io(),
+            &manager.manifest_path(snapshot.index_manifest().unwrap()),
+        )
+        .await
+        .unwrap()
+    };
+    let before = indexes().await;
+    let manual = before
+        .iter()
+        .find(|e| e.index_file.index_type == "ivf-sq")
+        .unwrap();
+    append_metric_batch(&table).await;
+    let after = indexes().await;
+    assert!(after.contains(manual));
+    assert_eq!(
+        after
+            .iter()
+            .filter(|e| e.index_file.index_type == "ivf-flat")
+            .count(),
+        2
+    );
+}
