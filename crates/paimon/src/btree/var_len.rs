@@ -106,13 +106,17 @@ pub fn decode_var_int_from_slice(bytes: &[u8], offset: usize) -> crate::Result<(
     let mut i = 0;
     for shift in (0..32).step_by(7) {
         let b = *bytes
-            .get(offset.checked_add(i).ok_or_else(|| crate::Error::DataInvalid {
-                message: format!(
-                    "Var-int at offset {offset} runs past the end of a {}-byte slice",
-                    bytes.len()
-                ),
-                source: None,
-            })?)
+            .get(
+                offset
+                    .checked_add(i)
+                    .ok_or_else(|| crate::Error::DataInvalid {
+                        message: format!(
+                            "Var-int at offset {offset} runs past the end of a {}-byte slice",
+                            bytes.len()
+                        ),
+                        source: None,
+                    })?,
+            )
             .ok_or_else(|| crate::Error::DataInvalid {
                 message: format!(
                     "Var-int at offset {offset} runs past the end of a {}-byte slice",

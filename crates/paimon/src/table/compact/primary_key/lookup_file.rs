@@ -575,13 +575,13 @@ impl LookupFileCache {
         let reader = GeneratedFileRead::new(self.local.clone(), path.into(), size);
         let cmp = |a: &[u8], b: &[u8]| Ok(a.cmp(b));
         let (_, mut candidates) = index.block.seek_and_iter(key, &cmp).map_err(invalid)?;
-        let Some((_, bytes)) = candidates.next() else {
+        let Some((_, bytes)) = candidates.next().transpose()? else {
             return Ok(None);
         };
         let handle = BlockHandle::decode(bytes).map_err(invalid)?;
         let block = self.data_block(&reader, path, footer_start, handle).await?;
         let (found, mut entries) = block.block.seek_and_iter(key, &cmp).map_err(invalid)?;
-        let Some((_, bytes)) = entries.next().filter(|_| found) else {
+        let Some((_, bytes)) = entries.next().filter(|_| found).transpose()? else {
             return Ok(None);
         };
         let pointer = Pointer::decode(bytes)?;

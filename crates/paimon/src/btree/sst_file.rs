@@ -315,8 +315,8 @@ mod tests {
         let mut iter = index_block.iter();
         let mut block_count = 0;
         let mut result: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        while let Some(result) = iter.next() {
-            let (_key, handle_bytes) = result.unwrap();
+        while let Some(entry) = iter.next() {
+            let (_key, handle_bytes) = entry.unwrap();
             let handle = BlockHandle::decode(handle_bytes).unwrap();
             let block = read_block_from_bytes(
                 &data[handle.offset as usize

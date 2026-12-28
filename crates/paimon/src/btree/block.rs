@@ -521,6 +521,21 @@ enum SeekInfo {
     Unaligned { offsets: Vec<i32> },
 }
 
+fn invalid_block_data(message: impl Into<String>) -> crate::Error {
+    crate::Error::DataInvalid {
+        message: message.into(),
+        source: None,
+    }
+}
+
+fn checked_entry_length(len: i32, offset: usize, what: &str) -> crate::Result<usize> {
+    usize::try_from(len).map_err(|_| {
+        invalid_block_data(format!(
+            "Negative {what} length {len} at block offset {offset}"
+        ))
+    })
+}
+
 impl BlockReader {
     /// Create a BlockReader from raw (decompressed) block bytes (borrows and copies).
     #[allow(dead_code)]
@@ -609,16 +624,41 @@ impl BlockReader {
         }
     }
 
+    fn checked_entry_end(
+        &self,
+        start: usize,
+        len: usize,
+        offset: usize,
+        what: &str,
+    ) -> crate::Result<usize> {
+        start
+            .checked_add(len)
+            .filter(|&end| end <= self.data.len())
+            .ok_or_else(|| {
+                invalid_block_data(format!(
+                    "Block {what} at offset {offset} extends past the end of a {}-byte block",
+                    self.data.len()
+                ))
+            })
+    }
+
     /// Read only the key at the given byte offset, skipping value parsing.
     /// Returns (key_slice, next_entry_offset).
     fn read_key_at(&self, offset: usize) -> crate::Result<(&[u8], usize)> {
         let (key_len, consumed) = decode_var_int_from_slice(&self.data, offset)?;
-        let key_start = offset + consumed;
-        let key = &self.data[key_start..key_start + key_len as usize];
+        let key_len = checked_entry_length(key_len, offset, "key")?;
+        let key_start = offset
+            .checked_add(consumed)
+            .ok_or_else(|| invalid_block_data("Block entry offset overflow"))?;
+        let key_end = self.checked_entry_end(key_start, key_len, offset, "key")?;
+        let key = &self.data[key_start..key_end];
 
-        let val_offset = key_start + key_len as usize;
-        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, val_offset)?;
-        let next_offset = val_offset + consumed2 + val_len as usize;
+        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, key_end)?;
+        let val_len = checked_entry_length(val_len, key_end, "value")?;
+        let val_start = key_end
+            .checked_add(consumed2)
+            .ok_or_else(|| invalid_block_data("Block entry offset overflow"))?;
+        let next_offset = self.checked_entry_end(val_start, val_len, key_end, "value")?;
 
         Ok((key, next_offset))
     }
@@ -627,15 +667,22 @@ impl BlockReader {
     /// Returns slices into the block's data buffer (zero-copy).
     pub(crate) fn read_entry_at(&self, offset: usize) -> crate::Result<(&[u8], &[u8], usize)> {
         let (key_len, consumed) = decode_var_int_from_slice(&self.data, offset)?;
-        let key_start = offset + consumed;
-        let key = &self.data[key_start..key_start + key_len as usize];
+        let key_len = checked_entry_length(key_len, offset, "key")?;
+        let key_start = offset
+            .checked_add(consumed)
+            .ok_or_else(|| invalid_block_data("Block entry offset overflow"))?;
+        let key_end = self.checked_entry_end(key_start, key_len, offset, "key")?;
+        let key = &self.data[key_start..key_end];
 
-        let val_offset = key_start + key_len as usize;
-        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, val_offset)?;
-        let val_start = val_offset + consumed2;
-        let value = &self.data[val_start..val_start + val_len as usize];
+        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, key_end)?;
+        let val_len = checked_entry_length(val_len, key_end, "value")?;
+        let val_start = key_end
+            .checked_add(consumed2)
+            .ok_or_else(|| invalid_block_data("Block entry offset overflow"))?;
+        let next_offset = self.checked_entry_end(val_start, val_len, key_end, "value")?;
+        let value = &self.data[val_start..next_offset];
 
-        Ok((key, value, val_start + val_len as usize))
+        Ok((key, value, next_offset))
     }
 
     /// Create a sequential iterator over all entries.
@@ -666,9 +713,7 @@ impl BlockReader {
             let byte_offset = self.seek_to_position(mid as usize);
             let (key, _next_offset) = self
                 .read_key_at(byte_offset)
-                .map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                })?;
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
             match cmp(key, target_key)? {
                 Ordering::Equal => {
@@ -726,15 +771,14 @@ impl<'a> BlockIter<'a> {
         if !self.has_next() {
             return None;
         }
-        Some(
-            self.reader
-                .read_entry_at(self.offset)
-                .map(|(key, value, next_offset)| {
-                    self.offset = next_offset;
-                    self.index += 1;
-                    (key, value)
-                }),
-        )
+        match self.reader.read_entry_at(self.offset) {
+            Ok((key, value, next_offset)) => {
+                self.offset = next_offset;
+                self.index += 1;
+                Some(Ok((key, value)))
+            }
+            Err(error) => Some(Err(error)),
+        }
     }
 }
 
@@ -935,5 +979,23 @@ mod tests {
         // Just verify it's deterministic
         let crc2 = compute_crc32(data, BlockCompressionType::None);
         assert_eq!(crc, crc2);
+    }
+
+    #[test]
+    fn malformed_entry_lengths_return_errors() {
+        let reader = |data: Vec<u8>| BlockReader {
+            data,
+            record_count: 1,
+            seek_info: SeekInfo::Unaligned { offsets: vec![0] },
+        };
+
+        // Key length runs past the end of the block.
+        assert!(reader(vec![0x05, b'k']).read_entry_at(0).is_err());
+        // Key length decodes to -1 as an i32.
+        assert!(reader(vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F])
+            .read_entry_at(0)
+            .is_err());
+        // Truncated var-int.
+        assert!(reader(vec![0x80]).read_entry_at(0).is_err());
     }
 }
