@@ -285,7 +285,7 @@ def test_file_io_presigning_rejects_cross_table_ranges(tmp_path):
         io.create_temporary_presigned_blob(
             "oss://bucket/data", descriptor, timedelta(seconds=60),
             header=b"header", content_type="application/example",
-            staging_prefix="oss://staging/tmp",
+            staging_prefix="oss://staging/tmp", endpoint="https://download.example.com",
         )
 
 

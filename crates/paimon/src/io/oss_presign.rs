@@ -70,13 +70,18 @@ pub(super) struct SigningOptions {
     client: OnceLock<reqwest::Result<Client>>,
 }
 
+fn endpoint_host(endpoint: &str) -> &str {
+    endpoint
+        .strip_prefix("https://")
+        .unwrap_or(endpoint)
+        .trim_end_matches('/')
+}
+
 impl SigningOptions {
     pub(super) fn new(props: &HashMap<String, String>) -> Self {
         let get = |k: &str| props.get(k).cloned().unwrap_or_default();
         let endpoint = get(OSS_ENDPOINT);
-        let host = endpoint
-            .trim_start_matches("https://")
-            .trim_end_matches('/');
+        let host = endpoint_host(&endpoint);
         let region = props
             .get("fs.oss.region")
             .map(String::as_str)
@@ -88,7 +93,7 @@ impl SigningOptions {
         Self {
             #[cfg(test)]
             test_server: None,
-            endpoint: host.to_owned(),
+            endpoint,
             region,
             credential: Credential {
                 access_key_id: get(OSS_ACCESS_KEY_ID),
@@ -203,6 +208,14 @@ impl Object {
     }
 
     fn url(&self, endpoint: &str) -> Result<Url> {
+        let endpoint = endpoint_host(endpoint);
+        if endpoint.is_empty()
+            || !endpoint
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        {
+            return Err(invalid("OSS presigning requires an HTTPS endpoint"));
+        }
         let mut url = Url::parse(&format!("https://{}.{endpoint}", self.bucket))
             .map_err(|_| invalid("Invalid OSS endpoint"))?;
         // Paimon paths contain literal '%' (including escaped partition values).
@@ -237,14 +250,6 @@ impl FileIO {
         let options = io.oss_signing.ok_or_else(|| Error::IoUnsupported {
             message: "Independent presigned URLs require OSS storage".into(),
         })?;
-        if !options
-            .endpoint
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            || options.endpoint.is_empty()
-        {
-            return Err(invalid("OSS presigning requires an HTTPS endpoint"));
-        }
         if options.region.is_empty()
             || options.region == "accelerate"
             || !options
@@ -294,7 +299,9 @@ impl FileIO {
             let oss = self.oss_client(root, validity).await?;
             oss.prepare_blob(&source, &target, descriptor, &fingerprint)
                 .await?;
-            let url = oss.sign(&target, validity).await?;
+            let url = oss
+                .sign(&target, target.url(&oss.options.endpoint)?, validity)
+                .await?;
             if oss.covers(validity) {
                 return Ok(url);
             }
@@ -344,8 +351,7 @@ impl Oss {
         Ok(parts)
     }
 
-    async fn sign(&self, target: &Object, validity: Duration) -> Result<String> {
-        let url = target.url(&self.options.endpoint)?;
+    async fn sign(&self, target: &Object, url: Url, validity: Duration) -> Result<String> {
         let request = self
             .signed(
                 target,
@@ -648,6 +654,9 @@ impl FileIO {
     /// Sign a private copy of the descriptor range, optionally preceded by a header.
     /// A nonempty header is uploaded as the first OSS part and must meet its minimum
     /// part size if more bytes follow. The payload is copied entirely on OSS.
+    /// The optional endpoint affects only the signed GET. All storage operations
+    /// use the endpoint configured on this FileIO.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_temporary_presigned_blob(
         &self,
         root: &str,
@@ -656,6 +665,7 @@ impl FileIO {
         header: &[u8],
         content_type: &str,
         staging_prefix: Option<&str>,
+        endpoint: Option<&str>,
     ) -> Result<PresignedBlob> {
         let source = Object::source(root, descriptor)?;
         let content_type = header_value(content_type)?;
@@ -671,6 +681,7 @@ impl FileIO {
             source.sibling(&name)
         };
         let oss = self.oss_client(root, validity).await?;
+        let download_url = target.url(endpoint.unwrap_or(&oss.options.endpoint))?;
         let head = oss.check_source(&source, descriptor).await?;
         let etag = head
             .get(header::ETAG)
@@ -707,7 +718,7 @@ impl FileIO {
             {
                 return Err(failure("Temporary blob size or type mismatch"));
             }
-            let url = oss.sign(&target, validity).await?;
+            let url = oss.sign(&target, download_url, validity).await?;
             if !oss.covers(validity) {
                 return Err(invalid(
                     "REST credential lifetime cannot cover the blob URL",
@@ -947,6 +958,7 @@ mod tests {
                 &prefix,
                 "application/example",
                 Some("oss://staging/clips"),
+                None,
             )
             .await
             .unwrap();
@@ -973,6 +985,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn temporary_endpoint_is_scoped_to_the_signed_get() {
+        let (io, store) = io("https://oss-cn-shanghai-internal.aliyuncs.com").await;
+        let invalid = io
+            .create_temporary_presigned_blob(
+                ROOT,
+                &blob(),
+                VALIDITY,
+                &[],
+                BLOB,
+                None,
+                Some("http://download.example.com"),
+            )
+            .await;
+        assert!(invalid.is_err());
+        assert!(store.lock().unwrap().objects.is_empty());
+
+        for (endpoint, expected) in [
+            (
+                Some("https://oss-cn-shanghai.aliyuncs.com"),
+                "staging.oss-cn-shanghai.aliyuncs.com",
+            ),
+            (Some("download.example.com"), "staging.download.example.com"),
+            (None, "staging.oss-cn-shanghai-internal.aliyuncs.com"),
+        ] {
+            let object = io
+                .create_temporary_presigned_blob(
+                    ROOT,
+                    &blob(),
+                    VALIDITY,
+                    &[],
+                    BLOB,
+                    Some("oss://staging/clips"),
+                    endpoint,
+                )
+                .await
+                .unwrap();
+            let url = Url::parse(&object.url).unwrap();
+            assert_eq!(url.host_str(), Some(expected));
+            assert!(url.path().starts_with("/clips/_tmp_bloburl_"));
+            object.close().await.unwrap();
+        }
+        assert!(store.lock().unwrap().objects.is_empty());
+    }
+
+    #[tokio::test]
     async fn temporary_blobs_are_isolated_and_support_empty_ranges() {
         let (io, store) = io("https://oss-cn-shanghai.aliyuncs.com").await;
         let mut objects = Vec::new();
@@ -982,7 +1039,7 @@ mod tests {
             BlobDescriptor::new(blob().uri().to_owned(), 12, 0),
         ] {
             let object = io
-                .create_temporary_presigned_blob(ROOT, &descriptor, VALIDITY, &[], BLOB, None)
+                .create_temporary_presigned_blob(ROOT, &descriptor, VALIDITY, &[], BLOB, None, None)
                 .await
                 .unwrap();
             assert!(object
