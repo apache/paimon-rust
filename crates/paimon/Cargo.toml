@@ -47,6 +47,7 @@ storage-all = [
 # Unstable bridge used by the repository's language bindings. It is not part
 # of the public table API or the default crate surface.
 internal-api = []
+hive = ["dep:hive_metastore"]
 vortex = ["dep:vortex"]
 
 storage-memory = ["opendal/services-memory"]
@@ -77,6 +78,7 @@ storage-jindo = ["storage-oss"]
 storage-oss-cpp = ["storage-oss"]
 
 [dependencies]
+hive_metastore = { version = "0.4.0", optional = true }
 lexical-write-float = "1.0.6"
 rand = "0.8.5"
 url = "2.5.2"

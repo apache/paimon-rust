@@ -46,6 +46,8 @@ pub mod vindex;
 pub use catalog::Catalog;
 pub use catalog::CatalogFactory;
 pub use catalog::FileSystemCatalog;
+#[cfg(feature = "hive")]
+pub use catalog::HiveCatalog;
 
 pub use table::{
     BlobReader, BlobStream, CommitMessage, DataEvolutionDeleteWriter, DataEvolutionWriter,

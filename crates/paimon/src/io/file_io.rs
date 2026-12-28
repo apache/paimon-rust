@@ -129,6 +129,7 @@ enum FileIOBackend {
 pub struct FileIO {
     #[cfg(feature = "storage-oss")]
     pub(super) oss_signing: Option<Arc<super::oss_presign::SigningOptions>>,
+    read_only: bool,
     backend: FileIOBackend,
     cache_namespace: Arc<str>,
     cache: Option<Arc<LocalCache>>,
@@ -394,6 +395,25 @@ impl PresignTarget {
 }
 
 impl FileIO {
+    #[cfg(feature = "hive")]
+    pub(crate) fn into_read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(super) fn check_writable(&self) -> Result<()> {
+        if self.is_read_only() {
+            return Err(Error::Unsupported {
+                message: "FileIO is read-only".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Attach an externally managed block cache.
     ///
     /// `block_size` controls the aligned ranges presented to the cache.
@@ -521,6 +541,9 @@ impl FileIO {
     /// entry names. Custom operators and providers must handle their own I/O.
     #[cfg(all(feature = "storage-fs", unix))]
     pub(crate) fn local_directory(&self, path: &str) -> Option<PathBuf> {
+        if self.is_read_only() {
+            return None;
+        }
         let FileIOBackend::Storage(storage) = &self.backend else {
             return None;
         };
@@ -685,6 +708,7 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L87>
     pub fn new_output(&self, path: &str) -> Result<OutputFile> {
+        self.check_writable()?;
         Ok(OutputFile {
             source: self.file_source(path)?,
             path: path.to_string(),
@@ -991,6 +1015,7 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L139>
     pub async fn delete_file(&self, path: &str) -> Result<()> {
+        self.check_writable()?;
         let (op, relative_path, cache_path) = self.create_with_cache_path(path).await?;
 
         op.delete(relative_path.as_ref()).await.map_err(|error| {
@@ -1012,6 +1037,7 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L139>
     pub async fn delete_dir(&self, path: &str) -> Result<()> {
+        self.check_writable()?;
         let (op, relative_path, cache_path) =
             self.create_with_cache_path(&directory_path(path)).await?;
         // Without a trailing `/`, OpenDAL trims the path's surrounding whitespace,
@@ -1043,6 +1069,7 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L150>
     pub async fn mkdirs(&self, path: &str) -> Result<()> {
+        self.check_writable()?;
         let (op, relative_path) = self.create(&directory_path(path)).await?;
         // Opendal create_dir expects the path to end with `/` to indicate a directory.
         let dir_path = normalize_root(relative_path.as_ref());
@@ -1097,6 +1124,7 @@ impl FileIO {
     /// Publish a complete copy, returning false if another writer won the destination.
     #[cfg(feature = "internal-api")]
     pub async fn copy_file_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
+        self.check_writable()?;
         let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
         if op.exists(&relative).await? {
             return Ok(false);
@@ -1150,6 +1178,7 @@ impl FileIO {
     /// Publish without replacing another writer's completed file.
     #[cfg(feature = "internal-api")]
     pub async fn try_to_write_atomic(&self, dst: &str, bytes: Bytes) -> Result<bool> {
+        self.check_writable()?;
         let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
         // Memory stores directory markers separately from file keys. Do not
         // shadow an existing directory. OSS uses its conditional PUT directly.
@@ -1186,6 +1215,7 @@ impl FileIO {
         path: &str,
         bytes: Bytes,
     ) -> Result<bool> {
+        self.check_writable()?;
         if let FileIOBackend::Provider { provider, .. } = &self.backend {
             if let Some(published) = provider
                 .write_atomic_if_not_exists(path, bytes.clone())
@@ -1393,6 +1423,7 @@ impl FileIO {
     }
 
     async fn rename_impl(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
+        self.check_writable()?;
         let (op_src, relative_path_src, cache_path_src) = self.create_with_cache_path(src).await?;
         let (op_dst, relative_path_dst, cache_path_dst) = self.create_with_cache_path(dst).await?;
         if (no_replace || matches!(self.backend, FileIOBackend::Provider { .. }))
@@ -1805,6 +1836,7 @@ impl FileIOBuilder {
         Ok(FileIO {
             #[cfg(feature = "storage-oss")]
             oss_signing,
+            read_only: false,
             backend,
             cache_namespace,
             cache,

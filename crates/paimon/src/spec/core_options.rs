@@ -617,6 +617,21 @@ impl<'a> CoreOptions<'a> {
             .contains_key(BLOB_OUTPUT_MAX_BUFFERED_BYTES_OPTION)
     }
 
+    pub(crate) fn ensure_single_branch_scan(&self) -> crate::Result<()> {
+        for key in ["scan.primary-branch", "scan.fallback-branch"] {
+            if self
+                .options
+                .get(key)
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                return Err(crate::Error::Unsupported {
+                    message: format!("Single-branch scans do not support {key}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Check batch selectors against the startup mode, as in Java SchemaValidation.
     /// The scanner resolves the snapshot or window after authorization.
     pub fn validate_scan_options(&self) -> crate::Result<()> {

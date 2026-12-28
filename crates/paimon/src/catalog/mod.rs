@@ -25,6 +25,8 @@ mod database;
 mod factory;
 mod filesystem;
 mod function;
+#[cfg(feature = "hive")]
+mod hive;
 mod rest;
 mod view;
 
@@ -37,6 +39,8 @@ pub use database::*;
 pub use factory::*;
 pub use filesystem::*;
 pub use function::*;
+#[cfg(feature = "hive")]
+pub use hive::HiveCatalog;
 pub use rest::*;
 use serde::{Deserialize, Serialize};
 pub use view::*;
