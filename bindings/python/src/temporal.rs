@@ -318,7 +318,6 @@ pub struct TemporalGather {
     ids: Int64Array,
     positions: Vec<Int64Array>,
     indices: Vec<Int64Array>,
-    len: usize,
 }
 
 fn int64_array(source: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
@@ -366,7 +365,6 @@ impl TemporalGather {
             ids: Int64Array::from(distinct),
             positions,
             indices,
-            len: ids.len(),
         })
     }
 
@@ -374,32 +372,22 @@ impl TemporalGather {
         Ok(self.ids.to_data().to_pyarrow(py)?.unbind())
     }
 
-    #[pyo3(signature = (values, endpoint=0, *, source=false))]
-    fn take(
-        &self,
-        py: Python<'_>,
-        values: &Bound<'_, PyAny>,
-        endpoint: usize,
-        source: bool,
-    ) -> PyResult<Py<PyAny>> {
-        let values = arrow::array::make_array(ArrayData::from_pyarrow_bound(values)?);
-        let (indices, len) = if source {
-            (&self.positions, self.len)
-        } else {
-            (&self.indices, self.ids.len())
-        };
-        if values.len() != len {
-            return Err(PyValueError::new_err(
-                "Temporal input has unexpected length",
-            ));
-        }
-        let indices = indices
-            .get(endpoint)
-            .ok_or_else(|| PyValueError::new_err("Invalid temporal endpoint"))?;
-        let array = arrow::compute::take(values.as_ref(), indices, None)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Ok(array.to_data().to_pyarrow(py)?.unbind())
+    #[pyo3(signature = (endpoint=0))]
+    fn take_indices(&self, py: Python<'_>, endpoint: usize) -> PyResult<Py<PyAny>> {
+        endpoint_array(py, &self.indices, endpoint)
     }
+
+    #[pyo3(signature = (endpoint=0))]
+    fn source_positions(&self, py: Python<'_>, endpoint: usize) -> PyResult<Py<PyAny>> {
+        endpoint_array(py, &self.positions, endpoint)
+    }
+}
+
+fn endpoint_array(py: Python<'_>, arrays: &[Int64Array], endpoint: usize) -> PyResult<Py<PyAny>> {
+    let indices = arrays
+        .get(endpoint)
+        .ok_or_else(|| PyValueError::new_err("Invalid temporal endpoint"))?;
+    Ok(indices.to_data().to_pyarrow(py)?.unbind())
 }
 
 #[cfg(test)]

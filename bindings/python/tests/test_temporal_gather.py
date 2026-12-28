@@ -24,10 +24,12 @@ from pypaimon_rust import TemporalGather
 def test_gather():
     gather = TemporalGather(pa.array([7, 4, 7]), [pa.array([2, -1, 0]), pa.array([1, 2, -1])])
     assert gather.row_ids().to_pylist() == [7, 4]
-    assert gather.take(pa.array(["a", "b"])).to_pylist() == ["a", None, "a"]
-    assert gather.take(pa.array(["a", "b"]), 1).to_pylist() == ["b", "a", None]
-    assert gather.take(pa.array([10, 20, 30]), source=True).to_pylist() == [30, None, 10]
+    assert gather.take_indices().to_pylist() == [0, None, 0]
+    assert gather.take_indices(1).to_pylist() == [1, 0, None]
+    assert gather.source_positions().to_pylist() == [2, None, 0]
     with pytest.raises(ValueError):
         TemporalGather(pa.array([7]), [pa.array([1])])
-    with pytest.raises(ValueError):
-        gather.take(pa.array([4]))
+    with pytest.raises(ValueError, match="endpoint"):
+        gather.take_indices(2)
+    with pytest.raises(ValueError, match="endpoint"):
+        gather.source_positions(2)
