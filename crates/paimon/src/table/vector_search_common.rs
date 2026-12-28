@@ -66,10 +66,12 @@ pub(super) async fn read_persisted_vector_metric(
     table_path: &str,
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<VectorSearchMetric>> {
-    if let Some(metric) = VectorIndexMeta::read_metric(&entry.index_file)? {
-        return Ok(Some(metric));
+    // Centroid descriptors are binary, only range shards carry JSON.
+    if !super::centroid_index::Descriptor::is_wrapped(&entry.index_file) {
+        if let Some(metric) = VectorIndexMeta::read_metric(&entry.index_file)? {
+            return Ok(Some(metric));
+        }
     }
-    // Legacy range shards and centroid routers store the metric elsewhere.
     Ok(
         read_index_vector_metric(file_io, table_path.trim_end_matches('/'), entry)
             .await?
@@ -1011,24 +1013,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_centroid_router_has_no_scoring_metric() {
+    async fn centroid_router_metric_uses_binary_descriptor() {
         use crate::table::centroid_index::{Descriptor, Role};
 
         let file_io = FileIOBuilder::new("memory").build().unwrap();
-        let descriptor = Descriptor {
-            role: Role::Router(0),
-            batch: None,
-            payload: Some(b"cosine"),
-        };
-        let mut entry = entry(Some(descriptor.encode().unwrap()));
-        entry.index_file.file_size = 0;
-        entry.index_file.row_count = 0;
-        assert_eq!(
-            read_index_vector_metric(&file_io, "memory:/metric-empty-centroid", &entry)
-                .await
-                .unwrap(),
-            None
-        );
+        for (count, expected) in [(0, None), (1, Some(VectorSearchMetric::Cosine))] {
+            let descriptor = Descriptor {
+                role: Role::Router(count),
+                batch: None,
+                payload: Some(b"cosine"),
+            };
+            let mut entry = entry(Some(descriptor.encode().unwrap()));
+            entry.index_file.file_size = 0;
+            entry.index_file.row_count = count as i64;
+            assert_eq!(
+                read_persisted_vector_metric(&file_io, "memory:/metric-centroid", &entry)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -1042,6 +1046,12 @@ mod tests {
             .write(payload.into())
             .await
             .unwrap();
+        // A valid file header must not hide malformed range metadata.
+        let malformed = entry(Some(br#"{"metric":"l2""#.to_vec()));
+        let error = read_persisted_vector_metric(&file_io, table_path, &malformed)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Invalid vector index metadata"));
         for (index_meta, expected) in [
             (None, VectorSearchMetric::L2),
             (Some(b"{}".to_vec()), VectorSearchMetric::L2),

@@ -43,13 +43,20 @@ pub(crate) struct VectorIndexMeta {
 }
 
 impl VectorIndexMeta {
-    fn read(file: &IndexFileMeta) -> Option<Self> {
-        let bytes = file.global_index_meta.as_ref()?.index_meta.as_deref()?;
-        serde_json::from_slice(bytes).ok()
-    }
-
     pub(crate) fn read_metric(file: &IndexFileMeta) -> crate::Result<Option<VectorSearchMetric>> {
-        match Self::read(file).and_then(|meta| meta.metric) {
+        let Some(bytes) = file
+            .global_index_meta
+            .as_ref()
+            .and_then(|meta| meta.index_meta.as_deref())
+        else {
+            return Ok(None);
+        };
+        let meta: Self =
+            serde_json::from_slice(bytes).map_err(|error| crate::Error::DataInvalid {
+                message: format!("Invalid vector index metadata for '{}'", file.file_name),
+                source: Some(Box::new(error)),
+            })?;
+        match meta.metric {
             None => Ok(None),
             Some(m) if m.eq_ignore_ascii_case("ip") => Ok(Some(VectorSearchMetric::InnerProduct)),
             Some(m) => VectorSearchMetric::parse(&m).map(Some),
