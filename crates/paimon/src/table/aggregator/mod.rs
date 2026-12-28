@@ -88,8 +88,10 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
         self.agg(array.as_ref(), row_idx)
     }
 
-    /// Replace the accumulator cell with a DELETE row's payload. Java resets
-    /// the row here and resets the field aggregators on the next row of the key.
+    /// Replace the accumulator cell with a DELETE row's payload.
+    /// For a whole-row sequence-group DELETE, partial update resets field
+    /// state before installing the payload. Aggregation resets it before
+    /// processing the next non-DELETE row for the key.
     fn replace_with_delete(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
         self.reset();
         self.agg(array, row_idx)
@@ -116,11 +118,6 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
 
     /// Materialize the current accumulator as a 1-row Arrow array.
     fn result(&self) -> crate::Result<ArrayRef>;
-
-    /// Whether replaying the result as an INSERT restores the first-value flag.
-    fn first_value_replayable(&self, _has_sequence: bool) -> bool {
-        true
-    }
 }
 
 /// Construct an aggregator by `name` for a column of type `data_type`.
@@ -260,9 +257,6 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn result(&self) -> crate::Result<ArrayRef> {
         self.0.result()
-    }
-    fn first_value_replayable(&self, has_sequence: bool) -> bool {
-        self.0.first_value_replayable(has_sequence)
     }
 }
 

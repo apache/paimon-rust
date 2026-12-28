@@ -439,7 +439,6 @@ impl MergeFunction for FirstRowMergeFunction {
 #[derive(Debug)]
 pub(crate) struct PartialUpdateMergeFunction {
     audit_read: bool,
-    pub(super) check_first_values: bool,
     ignore_delete: bool,
     reduce_singletons: bool,
     remove_record_on_delete: bool,
@@ -490,8 +489,6 @@ struct RuntimeSequenceGroup {
 impl PartialUpdateMergeFunction {
     /// Java replaces the current row with the DELETE value. Later inserts may
     /// leave some columns null, so their merge must start from that value.
-    /// It also resets the field aggregators, so later records aggregate from
-    /// scratch.
     fn replace_with_source(
         selected_by_col: &mut [Option<(usize, usize)>],
         aggregators: Option<&mut [Option<Box<dyn FieldAggregator>>]>,
@@ -504,7 +501,6 @@ impl PartialUpdateMergeFunction {
         if let Some(aggregators) = aggregators {
             for (index, aggregator) in aggregators.iter_mut().enumerate() {
                 if let Some(aggregator) = aggregator {
-                    aggregator.reset();
                     aggregator.replace_with_delete(
                         batch_buffer[batch_idx].column_for_output(index, source_output_col_indices),
                         row_idx,
@@ -555,7 +551,6 @@ impl PartialUpdateMergeFunction {
     ) -> crate::Result<Self> {
         PartialUpdateConfig::new(table_options).validate_write_mode(true, table_name)?;
         Ok(Self {
-            check_first_values: false,
             ignore_delete: CoreOptions::new(table_options).ignore_delete(),
             reduce_singletons: reduces_singletons(table_options),
             audit_read: false,
@@ -670,7 +665,6 @@ impl PartialUpdateMergeFunction {
             .collect::<crate::Result<Vec<_>>>()?;
 
         Ok(Self {
-            check_first_values: false,
             ignore_delete: CoreOptions::new(table_options).ignore_delete(),
             reduce_singletons: reduces_singletons(table_options),
             audit_read: false,
@@ -859,6 +853,13 @@ impl PartialUpdateMergeFunction {
                             {
                                 current_delete_row = true;
                                 meet_delete = true;
+                                // Start fresh for a reinsert, but keep the DELETE payload
+                                // as the initial row for subsequent sparse updates.
+                                if let Some(aggregators) = aggregators.as_mut() {
+                                    for aggregator in aggregators.iter_mut().flatten() {
+                                        aggregator.reset();
+                                    }
+                                }
                                 Self::replace_with_source(
                                     &mut selected_by_col,
                                     aggregators.as_mut().map(|guard| guard.as_mut_slice()),
@@ -1109,32 +1110,6 @@ impl PartialUpdateMergeFunction {
                 source: Some(Box::new(e)),
             }
         })?;
-
-        if self.check_first_values && !deleted && rows.iter().any(|r| matches!(r.value_kind, 1 | 3))
-        {
-            if let Some(slots) = aggregators.as_ref() {
-                for group in &self.sequence_groups {
-                    let has_sequence = group
-                        .sequence_indices
-                        .iter()
-                        .any(|&i| batch.column(i).is_valid(0));
-                    // Replaying the INSERT skips an empty group entirely,
-                    // including any cells inherited from the DELETE payload.
-                    if group.protected_indices.iter().any(|&i| {
-                        (!has_sequence && batch.column(i).is_valid(0))
-                            || slots[i]
-                                .as_ref()
-                                .is_some_and(|agg| !agg.first_value_replayable(has_sequence))
-                    }) {
-                        return Err(Error::Unsupported {
-                            message:
-                                "Compaction cannot preserve aggregate state for this retract group"
-                                    .into(),
-                        });
-                    }
-                }
-            }
-        }
 
         if deleted {
             debug_assert!(result_kind.is_retract());

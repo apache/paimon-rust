@@ -21,7 +21,6 @@ use crate::spec::DataFileMeta;
 pub(crate) struct PreparedFiles {
     pub data_files: Vec<DataFileMeta>,
     pub changelog_files: Vec<DataFileMeta>,
-    pub check_from_snapshot: Option<i64>,
 }
 
 impl PreparedFiles {
@@ -29,7 +28,6 @@ impl PreparedFiles {
         Self {
             data_files,
             changelog_files: Vec::new(),
-            check_from_snapshot: None,
         }
     }
 }

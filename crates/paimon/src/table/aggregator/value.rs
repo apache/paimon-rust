@@ -131,8 +131,7 @@ impl PickValueAgg {
                     self.winner = Some((array.slice(row_idx, 1), 0));
                 }
             }
-            // Java first_non_null_value: the input precedes the accumulator,
-            // so a non-null input is the first one.
+            // The input precedes the accumulator, so a non-null input comes first.
             PickPolicy::FirstNonNull => {
                 if !is_null {
                     self.initialized = true;
@@ -214,19 +213,6 @@ macro_rules! pick_agg {
             fn result(&self) -> crate::Result<ArrayRef> {
                 Ok(self.0.result())
             }
-            fn first_value_replayable(&self, has_sequence: bool) -> bool {
-                // DELETE installs a payload without initializing either first
-                // value. An INSERT with a sequence initializes first_value even
-                // for NULL, but first_non_null_value only for a non-null cell.
-                match self.0.policy {
-                    PickPolicy::First => self.0.initialized == has_sequence,
-                    PickPolicy::FirstNonNull => {
-                        self.0.initialized
-                            == (has_sequence && self.0.winner_is_null() == Some(false))
-                    }
-                    _ => true,
-                }
-            }
         }
     };
 }
@@ -251,8 +237,6 @@ mod delete_tests {
 
     #[test]
     fn delete_replaces_cell_without_resetting_first_non_null_state() {
-        // The aggregation merge keeps this state; partial update resets the
-        // aggregators itself when a DELETE removes the row.
         let mut agg = FirstNonNullValueAgg::new(
             "value",
             &DataType::VarChar(crate::spec::VarCharType::new(10).unwrap()),
