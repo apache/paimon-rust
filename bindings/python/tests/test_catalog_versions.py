@@ -791,6 +791,12 @@ def test_filesystem_pages_ignore_cursor_and_reject_filters(tmp_path):
         catalog.create_database(name)
     assert catalog.list_databases_paged(1, "cursor") == (["a", "b"], None)
     assert catalog.list_tables_paged("a", 1, "cursor") == ([], None)
+    assert catalog.list_databases_paged(-1) == (catalog.list_databases(), None)
+    for name in ("z", ".hidden", "a"):
+        catalog.create_table(("a", name), json.dumps(dict(
+            fields=[dict(id=0, name="k", type="INT")], primaryKeys=[], partitionKeys=[], options={})))
+    assert catalog.list_tables("a") == [".hidden", "a", "z"]
+    assert catalog.list_tables_paged("a", -1) == (catalog.list_tables("a"), None)
     with pytest.raises(NotImplementedError):
         catalog.list_databases_paged(database_name_pattern="a*")
     with pytest.raises(NotImplementedError):
