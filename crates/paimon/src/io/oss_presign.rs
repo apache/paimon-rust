@@ -39,9 +39,8 @@ use crate::spec::BlobDescriptor;
 use crate::{Error, Result};
 
 const FINGERPRINT: &str = "x-oss-meta-paimon-blob-descriptor-sha256";
-const MARKER: &str = "x-oss-meta-paimon-video-upload-id";
+const MARKER: &str = "x-oss-meta-paimon-blob-upload-id";
 const BLOB: &str = "application/octet-stream";
-const VIDEO: &str = "video/mp4";
 const VERSION: &str = "x-oss-version-id";
 
 fn invalid(message: &str) -> Error {
@@ -449,23 +448,8 @@ impl Oss {
             return Ok(());
         }
         self.check_source(source, d).await?;
-        if d.length() == 0 {
-            self.request(target, Method::PUT, &[], metadata.clone(), &[])
-                .await?;
-        } else {
-            self.materialize(
-                target,
-                metadata.clone(),
-                CopyRange {
-                    source,
-                    offset: d.offset() as u64,
-                    length: d.length() as u64,
-                    prefix: &[],
-                    etag: None,
-                },
-            )
+        self.materialize(target, metadata.clone(), source, d, &[], None)
             .await?;
-        }
         if !self.head(target).await?.as_ref().is_some_and(matches) {
             return Err(failure(
                 "Materialized OSS metadata does not match blob descriptor",
@@ -475,19 +459,20 @@ impl Oss {
     }
 }
 
+fn version(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get(VERSION)?
+        .to_str()
+        .ok()
+        .map(str::to_owned)
+}
+
 fn size(headers: &HeaderMap) -> Result<u64> {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse().ok())
         .ok_or_else(|| failure("Missing OSS object length"))
-}
-
-struct CopyRange<'a> {
-    source: &'a Object,
-    offset: u64,
-    length: u64,
-    prefix: &'a [u8],
-    etag: Option<HeaderValue>,
 }
 
 #[derive(Deserialize)]
@@ -529,9 +514,25 @@ impl Oss {
     async fn materialize(
         &self,
         target: &Object,
-        metadata: HeaderMap,
-        range: CopyRange<'_>,
+        mut metadata: HeaderMap,
+        source: &Object,
+        descriptor: &BlobDescriptor,
+        prefix: &[u8],
+        etag: Option<&HeaderValue>,
     ) -> Result<Option<String>> {
+        let offset = descriptor.offset() as u64;
+        let length = descriptor.length() as u64;
+        let mut complete = HeaderMap::new();
+        if etag.is_some() {
+            complete.insert("x-oss-forbid-overwrite", HeaderValue::from_static("true"));
+        }
+        if length == 0 {
+            metadata.extend(complete);
+            let response = self
+                .request(target, Method::PUT, &[], metadata, prefix)
+                .await?;
+            return Ok(version(&response));
+        }
         let initiated: Initiated = xml(self
             .request(target, Method::POST, &[("uploads", "")], metadata, &[])
             .await?)
@@ -539,14 +540,14 @@ impl Oss {
         let upload = [("uploadId", initiated.id.as_str())];
         let result = async {
             let mut parts = Vec::new();
-            if !range.prefix.is_empty() {
+            if !prefix.is_empty() {
                 let response = self
                     .request(
                         target,
                         Method::PUT,
                         &[upload[0], ("partNumber", "1")],
                         HeaderMap::new(),
-                        range.prefix,
+                        prefix,
                     )
                     .await?;
                 let etag = response
@@ -560,20 +561,18 @@ impl Oss {
                 });
             }
             let mut headers = HeaderMap::new();
-            let source_path = range.source.url(&self.options.endpoint)?;
+            let source_path = source.url(&self.options.endpoint)?;
             headers.insert(
                 "x-oss-copy-source",
-                header_value(&format!("/{}{}", range.source.bucket, source_path.path()))?,
+                header_value(&format!("/{}{}", source.bucket, source_path.path()))?,
             );
-            let mut complete = HeaderMap::new();
-            if let Some(etag) = range.etag {
-                headers.insert("x-oss-copy-source-if-match", etag);
-                complete.insert("x-oss-forbid-overwrite", HeaderValue::from_static("true"));
+            if let Some(etag) = etag {
+                headers.insert("x-oss-copy-source-if-match", etag.clone());
             }
             let available = 10000 - parts.len() as u64;
-            let part_size = (100 * 1024 * 1024).max(range.length.div_ceil(available));
-            let end = range.offset + range.length;
-            let mut start = range.offset;
+            let part_size = (100 * 1024 * 1024).max(length.div_ceil(available));
+            let end = offset + length;
+            let mut start = offset;
             while start < end {
                 let next = (start + part_size).min(end);
                 let part_number = parts.len() + 1;
@@ -602,11 +601,7 @@ impl Oss {
             let response = self
                 .request(target, Method::POST, &upload, complete, body.as_bytes())
                 .await?;
-            let version = response
-                .headers()
-                .get(VERSION)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
+            let version = version(&response);
             // Completion can return HTTP 200 with an XML error instead of the final ETag.
             xml::<Copied>(response).await?;
             Ok(version)
@@ -621,18 +616,8 @@ impl Oss {
     }
 }
 
-/// A validated clip plan. Only the MP4 header is uploaded by the worker.
-pub struct VideoClip<'a> {
-    pub descriptor: &'a BlobDescriptor,
-    pub header: &'a [u8],
-    pub offset: u64,
-    pub length: u64,
-    pub staging_prefix: Option<&'a str>,
-    pub internal: bool,
-}
-
-/// An independent temporary video object. Cleanup uses fresh table credentials.
-pub struct PresignedVideo {
+/// A private, temporary object. Call [`Self::close`] to remove it with fresh table credentials.
+pub struct PresignedBlob {
     pub url: String,
     io: FileIO,
     root: String,
@@ -640,7 +625,7 @@ pub struct PresignedVideo {
     version: Option<String>,
 }
 
-impl PresignedVideo {
+impl PresignedBlob {
     pub async fn close(&self) -> Result<()> {
         let oss = self
             .io
@@ -660,26 +645,24 @@ impl Oss {
 }
 
 impl FileIO {
-    /// Stage a private MP4 and return a URL for a single consumer.
-    pub async fn create_video_presigned_url(
+    /// Sign a private copy of the descriptor range, optionally preceded by a header.
+    /// A nonempty header is uploaded as the first OSS part and must meet its minimum
+    /// part size if more bytes follow. The payload is copied entirely on OSS.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_temporary_presigned_blob(
         &self,
         root: &str,
-        clip: VideoClip<'_>,
+        descriptor: &BlobDescriptor,
         validity: Duration,
-    ) -> Result<PresignedVideo> {
-        let d = clip.descriptor;
-        let source = Object::source(root, d)?;
-        if clip.offset < d.offset() as u64
-            || clip.length == 0
-            || clip
-                .offset
-                .checked_add(clip.length)
-                .is_none_or(|end| end > d.offset() as u64 + d.length() as u64)
-        {
-            return Err(invalid("Copy plan is outside the video payload"));
-        }
-        let name = format!("_videourl_{}.mp4", Uuid::new_v4().simple());
-        let target = if let Some(prefix) = clip.staging_prefix {
+        header: &[u8],
+        content_type: &str,
+        staging_prefix: Option<&str>,
+        internal: bool,
+    ) -> Result<PresignedBlob> {
+        let source = Object::source(root, descriptor)?;
+        let content_type = header_value(content_type)?;
+        let name = format!("_tmp_bloburl_{}", Uuid::new_v4().simple());
+        let target = if let Some(prefix) = staging_prefix {
             let mut object = Object::parse(prefix)?;
             if object.key.trim_matches('/').is_empty() {
                 return Err(invalid("Expected a staging prefix directory"));
@@ -690,23 +673,19 @@ impl FileIO {
             source.sibling(&name)
         };
         let oss = self.oss_client(root, validity).await?;
-        let head = oss.check_source(&source, d).await?;
+        let head = oss.check_source(&source, descriptor).await?;
         let etag = head
             .get(header::ETAG)
-            .ok_or_else(|| failure("Missing video source ETag"))?;
+            .ok_or_else(|| failure("Missing blob source ETag"))?;
         let marker = header_value(&Uuid::new_v4().simple().to_string())?;
         let mut metadata = oss.encryption.clone();
-        metadata.insert(header::CONTENT_TYPE, HeaderValue::from_static(VIDEO));
+        metadata.insert(header::CONTENT_TYPE, content_type.clone());
         metadata.insert("x-oss-object-acl", HeaderValue::from_static("private"));
         metadata.insert(MARKER, marker.clone());
-        let range = CopyRange {
-            source: &source,
-            offset: clip.offset,
-            length: clip.length,
-            prefix: clip.header,
-            etag: Some(etag.clone()),
-        };
-        let version = match oss.materialize(&target, metadata, range).await {
+        let version = match oss
+            .materialize(&target, metadata, &source, descriptor, header, Some(etag))
+            .await
+        {
             Ok(version) => version,
             Err(error) => {
                 // Ambiguous completion: never delete another writer's object.
@@ -724,28 +703,28 @@ impl FileIO {
             let head = oss
                 .head(&target)
                 .await?
-                .ok_or_else(|| failure("Missing temporary video"))?;
-            if size(&head)? != clip.header.len() as u64 + clip.length
-                || head.get(header::CONTENT_TYPE).is_none_or(|v| v != VIDEO)
+                .ok_or_else(|| failure("Missing temporary blob"))?;
+            if size(&head)? != header.len() as u64 + descriptor.length() as u64
+                || head.get(header::CONTENT_TYPE) != Some(&content_type)
             {
-                return Err(failure("Temporary video size or type mismatch"));
+                return Err(failure("Temporary blob size or type mismatch"));
             }
             let endpoint = format!(
                 "oss-{}{}.aliyuncs.com",
                 oss.options.region,
-                if clip.internal { "-internal" } else { "" }
+                if internal { "-internal" } else { "" }
             );
             let url = oss.sign(&target, &endpoint, validity).await?;
             if !oss.covers(validity) {
                 return Err(invalid(
-                    "REST credential lifetime cannot cover the video URL",
+                    "REST credential lifetime cannot cover the blob URL",
                 ));
             }
             Ok(url)
         }
         .await;
         match result {
-            Ok(url) => Ok(PresignedVideo {
+            Ok(url) => Ok(PresignedBlob {
                 url,
                 io: self.clone(),
                 root: root.to_owned(),
@@ -773,6 +752,7 @@ mod tests {
     struct Store {
         objects: HashMap<String, HeaderMap>,
         copies: Vec<HeaderMap>,
+        prefix: Vec<u8>,
         aborted: bool,
         deleted: Option<String>,
         fail_copy: bool,
@@ -810,17 +790,23 @@ mod tests {
             }
             Method::POST if query.starts_with("uploads") => {
                 let mut meta = headers;
-                let length = if meta[header::CONTENT_TYPE] == VIDEO {
-                    "7"
-                } else {
-                    "4"
-                };
-                meta.insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+                meta.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
                 store.objects.insert(path, meta);
                 "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>".into_response()
             }
             Method::PUT if headers.contains_key("x-oss-copy-source") => {
                 assert!(query.contains("uploadId=id"));
+                let (start, end) = headers["x-oss-copy-source-range"]
+                    .to_str()
+                    .unwrap()
+                    .strip_prefix("bytes=")
+                    .unwrap()
+                    .split_once('-')
+                    .unwrap();
+                let meta = store.objects.get_mut(&path).unwrap();
+                let length = size(meta).unwrap() + end.parse::<u64>().unwrap() + 1
+                    - start.parse::<u64>().unwrap();
+                meta.insert(header::CONTENT_LENGTH, length.into());
                 store.copies.push(headers);
                 if store.fail_copy {
                     return StatusCode::FORBIDDEN.into_response();
@@ -828,19 +814,28 @@ mod tests {
                 "<CopyPartResult><ETag>part</ETag></CopyPartResult>".into_response()
             }
             Method::PUT if query.contains("partNumber") => {
-                assert_eq!(body.as_ref(), b"mp4");
+                assert!(query.contains("partNumber=1"));
+                store
+                    .objects
+                    .get_mut(&path)
+                    .unwrap()
+                    .insert(header::CONTENT_LENGTH, body.len().into());
+                store.prefix = body.to_vec();
                 ([(header::ETAG, "header")], "").into_response()
             }
             Method::PUT => {
-                assert!(body.is_empty());
+                let mut headers = headers;
+                headers.insert(header::CONTENT_LENGTH, body.len().into());
                 store.objects.insert(path, headers);
-                StatusCode::OK.into_response()
+                ([(VERSION, "version1")], "").into_response()
             }
             Method::POST => {
                 let parts = std::str::from_utf8(&body).unwrap();
                 assert!(parts.contains("<ETag>part</ETag>"));
-                if path.ends_with("mp4") {
+                if parts.contains("<ETag>header</ETag>") {
                     assert!(parts.contains("<PartNumber>2</PartNumber>"));
+                }
+                if store.objects[&path].contains_key(MARKER) {
                     assert_eq!(headers["x-oss-forbid-overwrite"], "true");
                 }
                 ([(VERSION,"version1")], "<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>").into_response()
@@ -948,40 +943,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_video_copy_and_versioned_cleanup() {
+    async fn temporary_blob_with_header_and_versioned_cleanup() {
         let (io, store) = io().await;
-        let d = blob();
-        let clip = VideoClip {
-            descriptor: &d,
-            header: b"mp4",
-            offset: 2,
-            length: 4,
-            staging_prefix: Some("oss://staging/clips"),
-            internal: true,
-        };
-        let video = io
-            .create_video_presigned_url(ROOT, clip, VALIDITY)
+        let prefix = vec![1; 128 * 1024];
+        let object = io
+            .create_temporary_presigned_blob(
+                ROOT,
+                &blob(),
+                VALIDITY,
+                &prefix,
+                "application/example",
+                Some("oss://staging/clips"),
+                true,
+            )
             .await
             .unwrap();
-        assert!(video
-            .url
-            .starts_with("https://staging.oss-cn-shanghai-internal.aliyuncs.com/clips/_videourl_"));
+        assert!(object.url.starts_with(
+            "https://staging.oss-cn-shanghai-internal.aliyuncs.com/clips/_tmp_bloburl_"
+        ));
         {
             let state = store.lock().unwrap();
+            assert_eq!(state.prefix, prefix);
             assert_eq!(state.copies[0]["x-oss-copy-source-if-match"], "source");
+            assert_eq!(state.copies[0]["x-oss-copy-source-range"], "bytes=2-5");
             assert_eq!(
                 state.copies[0]["x-oss-copy-source"],
                 "/bucket/data/file.bin"
             );
-            assert_eq!(
-                state.objects.values().next().unwrap()["x-oss-object-acl"],
-                "private"
-            );
+            let metadata = state.objects.values().next().unwrap();
+            assert_eq!(metadata["x-oss-object-acl"], "private");
+            assert_eq!(metadata[header::CONTENT_TYPE], "application/example");
         }
-        video.close().await.unwrap();
-        assert_eq!(
-            store.lock().unwrap().deleted.as_deref(),
-            Some("versionId=version1")
-        );
+        object.close().await.unwrap();
+        let state = store.lock().unwrap();
+        assert_eq!(state.deleted.as_deref(), Some("versionId=version1"));
+        assert!(state.objects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn temporary_blobs_are_isolated_and_support_empty_ranges() {
+        let (io, store) = io().await;
+        let mut objects = Vec::new();
+        for descriptor in [
+            blob(),
+            blob(),
+            BlobDescriptor::new(blob().uri().to_owned(), 12, 0),
+        ] {
+            let object = io
+                .create_temporary_presigned_blob(
+                    ROOT,
+                    &descriptor,
+                    VALIDITY,
+                    &[],
+                    BLOB,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(object
+                .url
+                .starts_with("https://bucket.oss-cn-shanghai.aliyuncs.com/data/_tmp_bloburl_"));
+            objects.push(object);
+        }
+        assert_eq!(store.lock().unwrap().copies.len(), 2);
+        assert!(store.lock().unwrap().prefix.is_empty());
+        while let Some(object) = objects.pop() {
+            object.close().await.unwrap();
+            assert_eq!(store.lock().unwrap().objects.len(), objects.len());
+        }
     }
 }

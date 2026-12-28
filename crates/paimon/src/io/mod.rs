@@ -75,7 +75,7 @@ mod oss_presign;
 #[cfg(feature = "storage-oss")]
 pub(crate) mod storage_oss;
 #[cfg(feature = "storage-oss")]
-pub use oss_presign::{PresignedVideo, VideoClip};
+pub use oss_presign::PresignedBlob;
 #[cfg(feature = "storage-oss")]
 use storage_oss::*;
 

@@ -18,7 +18,7 @@
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
-    Any, BinaryIO, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Protocol, Sequence, Tuple,
+    Any, BinaryIO, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple,
     TypeAlias, Union,
 )
 
@@ -659,25 +659,18 @@ class FileStatus:
     @property
     def type(self) -> Any: ...
 
-class _VideoCopyPlan(Protocol):
-    @property
-    def header(self) -> bytes: ...
-    @property
-    def offset(self) -> int: ...
-    @property
-    def length(self) -> int: ...
-
-class PresignedVideo:
+class PresignedBlob:
     @property
     def url(self) -> str: ...
     def close(self) -> None: ...
 
 class FileIO:
     def create_blob_presigned_url(self, table_root: str, descriptor: bytes, validity: timedelta) -> str: ...
-    def create_video_presigned_url(
-        self, table_root: str, descriptor: bytes, plan: _VideoCopyPlan, validity: timedelta, *,
+    def create_temporary_presigned_blob(
+        self, table_root: str, descriptor: bytes, validity: timedelta, *,
+        header: bytes = b"", content_type: str = "application/octet-stream",
         staging_prefix: Optional[str] = None, internal: bool = False,
-    ) -> PresignedVideo: ...
+    ) -> PresignedBlob: ...
     def new_input_stream(self, path: str) -> BinaryIO: ...
     def new_output_stream(self, path: str) -> BinaryIO: ...
     def get_file_status(self, path: str) -> FileStatus: ...

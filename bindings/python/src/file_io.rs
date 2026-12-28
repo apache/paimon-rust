@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
-use paimon::io::{FileIO, FileStatus, FileWrite, PresignedVideo, VideoClip};
+use paimon::io::{FileIO, FileStatus, FileWrite, PresignedBlob};
 use paimon::spec::BlobDescriptor;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyValueError};
@@ -161,6 +161,7 @@ impl PyFileIO {
         }
         execute(py, self.0.copy_file(src, dst))
     }
+
     fn create_blob_presigned_url(
         &self,
         py: Python<'_>,
@@ -176,58 +177,53 @@ impl PyFileIO {
         )
     }
 
+    /// Copy the descriptor range into a private object. Close the result to remove it.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (table_root, descriptor, plan, validity, *, staging_prefix=None, internal=false))]
-    fn create_video_presigned_url(
+    #[pyo3(signature = (table_root, descriptor, validity, *, header=b"".as_slice(), content_type="application/octet-stream", staging_prefix=None, internal=false))]
+    fn create_temporary_presigned_blob(
         &self,
         py: Python<'_>,
         table_root: &str,
         descriptor: &[u8],
-        plan: CopyPlan<'_>,
         validity: Duration,
+        header: &[u8],
+        content_type: &str,
         staging_prefix: Option<&str>,
         internal: bool,
-    ) -> PyResult<PyPresignedVideo> {
+    ) -> PyResult<PyPresignedBlob> {
         let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
-        let clip = VideoClip {
-            descriptor: &descriptor,
-            header: plan.header.as_bytes(),
-            offset: plan.offset,
-            length: plan.length,
-            staging_prefix,
-            internal,
-        };
-        let video = execute(
+        let blob = execute(
             py,
-            self.0
-                .create_video_presigned_url(table_root, clip, validity),
+            self.0.create_temporary_presigned_blob(
+                table_root,
+                &descriptor,
+                validity,
+                header,
+                content_type,
+                staging_prefix,
+                internal,
+            ),
         )?;
-        Ok(PyPresignedVideo {
-            url: video.url.clone(),
-            video: Some(video),
+        Ok(PyPresignedBlob {
+            url: blob.url.clone(),
+            blob: Some(blob),
         })
     }
 }
 
-#[derive(FromPyObject)]
-struct CopyPlan<'py> {
-    header: Bound<'py, pyo3::types::PyBytes>,
-    offset: u64,
-    length: u64,
-}
-
-#[pyclass(name = "PresignedVideo", module = "pypaimon_rust")]
-pub(crate) struct PyPresignedVideo {
+#[pyclass(name = "PresignedBlob", module = "pypaimon_rust")]
+pub(crate) struct PyPresignedBlob {
     #[pyo3(get)]
     url: String,
-    video: Option<PresignedVideo>,
+    blob: Option<PresignedBlob>,
 }
 
 #[pymethods]
-impl PyPresignedVideo {
+impl PyPresignedBlob {
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(video) = self.video.take() {
-            execute(py, video.close())?;
+        if let Some(blob) = &self.blob {
+            execute(py, blob.close())?;
+            self.blob = None;
         }
         Ok(())
     }
