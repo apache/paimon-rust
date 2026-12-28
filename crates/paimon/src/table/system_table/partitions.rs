@@ -27,8 +27,9 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use jiff::tz::TimeZone;
 
-use crate::catalog::{list_partition_entries, FileSystemPartitionEntry};
-use crate::spec::{BinaryRow, DataField, Datum, FileKind, IndexManifest, IndexManifestEntry};
+use crate::spec::{
+    BinaryRow, DataField, Datum, FileKind, IndexManifest, IndexManifestEntry, PartitionEntry,
+};
 use crate::Result;
 
 use super::row_string_cast::{format_field_in_zone, format_row_field_as_java_object_string};
@@ -77,7 +78,12 @@ pub(super) async fn read(
         let snapshot = table.resolve_read_snapshot().await?;
         source = source.with_snapshot(snapshot.as_ref());
     }
-    let entries = list_partition_entries(&source).await?;
+    let entries = source
+        .new_read_builder()
+        .new_scan()
+        .with_all_levels()
+        .list_partition_entries()
+        .await?;
     let needs_deletions = projection.is_none_or(|columns| columns.contains(&DELETED_RECORD_COUNT));
     let deletions = if needs_deletions && options.deletion_vectors_enabled() {
         deleted_record_counts(&source).await?
@@ -254,7 +260,7 @@ fn parse_time_spec(text: &str) -> Result<i32> {
 }
 
 fn partition_batch(
-    entries: Vec<FileSystemPartitionEntry>,
+    entries: Vec<PartitionEntry>,
     fields: &[DataField],
     default_name: &str,
     legacy: bool,
@@ -449,7 +455,7 @@ mod tests {
                 );
                 let counts = HashMap::from([(row.to_serialized_bytes(), Some(1))]);
                 let batch = partition_batch(
-                    vec![FileSystemPartitionEntry {
+                    vec![PartitionEntry {
                         partition: row.clone(),
                         ..Default::default()
                     }],

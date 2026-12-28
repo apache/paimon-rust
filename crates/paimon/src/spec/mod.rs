@@ -120,7 +120,7 @@ pub use stats::BinaryTableStats;
 mod types;
 pub use types::*;
 mod partition;
-pub use partition::Partition;
+pub use partition::{Partition, PartitionEntry};
 mod partition_utils;
 pub(crate) use partition_utils::{
     bucket_path, bucket_path_under, data_file_path, escape_path_name,

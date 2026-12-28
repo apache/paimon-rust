@@ -507,14 +507,22 @@ impl SplitPartitions {
         )?)))
     }
 
-    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
-        if let Some(computer) = &self.0 {
-            split.partition_spec = Some(computer.generate_part_values(split.partition())?.into());
-        } else if split.partition().arity() != 0 {
-            return Err(crate::Error::DataInvalid {
+    /// Partition names and formatted values in schema order.
+    pub fn values(&self, row: &crate::spec::BinaryRow) -> crate::Result<Vec<(String, String)>> {
+        match &self.0 {
+            Some(computer) => computer.generate_part_values(row),
+            None if row.arity() == 0 => Ok(Vec::new()),
+            None => Err(crate::Error::DataInvalid {
                 message: "Partitioned split requires a partitioned schema".into(),
                 source: None,
-            });
+            }),
+        }
+    }
+
+    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
+        let values = self.values(split.partition())?;
+        if !values.is_empty() {
+            split.partition_spec = Some(values.into());
         }
         Ok(())
     }

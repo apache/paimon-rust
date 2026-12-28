@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table, TableSchema
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, PartitionEntry, Table, TableSchema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -1143,7 +1143,38 @@ def test_filesystem_partition_spec_uses_schema_order(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     rows, token = catalog.list_partitions_paged("db.t", max_results=1)
     assert token is None
-    assert [list(part["spec"]) for part in json.loads(rows)] == [["z", "a"], ["z", "a"]]
+    table = catalog.get_table("db.t")
+    entries = table.new_read_builder().new_scan().list_partition_entries()
+    assert [entry.spec for entry in entries] == [part["spec"] for part in json.loads(rows)]
+    assert [list(entry.spec) for entry in entries] == [["z", "a"], ["z", "a"]]
+
+
+def test_partition_entries_follow_scan_snapshot(branch_tables):
+    main, _, empty = branch_tables
+    view = main.copy({"scan.snapshot-id": "1"})
+    part, = view.new_read_builder().new_scan().list_partition_entries()
+    assert isinstance(part, PartitionEntry)
+    assert part.spec == {"dt": "blue"}
+    assert part.record_count == part.file_count == 1
+    assert part.file_size_in_bytes > 0 and part.last_file_creation_time > 0
+    file, = view.new_read_builder().new_scan().plan_files().files()
+    assert part.partition == file.partition
+    assert part.total_buckets == file.total_buckets
+    builder = main.new_read_builder().with_snapshot(main.snapshots_by_id([1])[0])
+    pinned, = builder.new_scan().list_partition_entries()
+    assert pinned.spec == part.spec
+    assert builder.with_snapshot(None).new_scan().list_partition_entries() == []
+    assert empty.new_read_builder().new_scan().list_partition_entries() == []
+
+
+def test_partition_entries_follow_filters_before_limit(branch_tables):
+    main, _, _ = branch_tables
+    builder = main.new_read_builder().with_limit(1)
+    assert len(builder.new_scan().list_partition_entries()) == 2
+    predicate = {"method": "equal", "field": "dt", "literals": ["main"]}
+    entry, = builder.with_partition_filter(predicate).new_scan().list_partition_entries()
+    assert entry.spec == {"dt": "main"}
+    assert builder.with_snapshot(main.snapshots_by_id([1])[0]).new_scan().list_partition_entries() == []
 
 
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):

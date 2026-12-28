@@ -172,6 +172,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<commit_callback::PyBinaryTableStats>()?;
     m.add_class::<snapshot::PySnapshot>()?;
     m.add_class::<tag::PyTag>()?;
+    m.add_class::<partition::PyPartitionEntry>()?;
     m.add_class::<partition::PyPartitionStat>()?;
     Ok(())
 }
