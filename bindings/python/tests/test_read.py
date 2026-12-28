@@ -466,6 +466,21 @@ def test_index_captured_row_id_selections():
         with pytest.raises(IndexError):
             overlap.row_ids_at([0])
         assert RowIdReadIndex([]).position_count() == 0
+
+
+def test_row_id_take_indices():
+    take = RowIdReadIndex.take_indices
+    found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
+    requested = pa.array([4, 2**63 - 1, 9, 4])
+    assert found.take(take(found, requested)).equals(requested)
+    empty = pa.array([], type=pa.int64())
+    assert take(empty, empty).equals(empty)
+    with pytest.raises(RuntimeError, match="disappeared"):
+        take(found, pa.array([0]))
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        take(pa.array([4, 4]), pa.array([4]))
+    with pytest.raises(RuntimeError, match="Null"):
+        take(found, pa.array([4, None]))
         assert len(overlap.select(pa.array([3]))) == 2
 
 
