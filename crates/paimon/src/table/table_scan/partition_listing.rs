@@ -165,7 +165,14 @@ impl TableScan<'_> {
     /// Uses the scan's snapshot selection, partition filters and file policies.
     pub async fn list_partition_entries(&self) -> Result<Vec<PartitionEntry>> {
         let filters = match &self.0 {
-            TableScanKind::Paimon(scan) => scan.partition_file_filters(),
+            TableScanKind::Paimon(scan) => {
+                if scan.reads_branches() {
+                    if let Some(branches) = Box::pin(scan.batch_branches()).await? {
+                        return Ok(branches.entries());
+                    }
+                }
+                scan.partition_file_filters()
+            }
             TableScanKind::Format(scan) => return scan.list_partition_entries().await,
             TableScanKind::Object { .. } => {
                 return Err(unsupported_object_scan("partition listing"))
@@ -179,7 +186,7 @@ impl TableScan<'_> {
 }
 
 impl PaimonTableScan<'_> {
-    fn partition_file_filters(&self) -> FileScanOptions {
+    pub(super) fn partition_file_filters(&self) -> FileScanOptions {
         self.file_scan_options.unwrap_or_else(|| FileScanOptions {
             skip_level0: self.skip_level_zero(),
             only_read_real_buckets: self.only_real_buckets()
@@ -187,7 +194,10 @@ impl PaimonTableScan<'_> {
         })
     }
 
-    async fn partition_entries(&self, filters: FileScanOptions) -> Result<Vec<PartitionEntry>> {
+    pub(super) async fn partition_entries(
+        &self,
+        filters: FileScanOptions,
+    ) -> Result<Vec<PartitionEntry>> {
         let options = self.table.schema().core_options();
         if (!self.full_scan && options.incremental_or_creation_time_option().is_some())
             || self.selected_bucket()?.is_some()

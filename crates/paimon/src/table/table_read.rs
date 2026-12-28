@@ -831,6 +831,75 @@ impl<'a> PaimonTableRead<'a> {
         ordered: bool,
         include_row_kind: bool,
     ) -> crate::Result<ArrowRecordBatchStream> {
+        if splits.iter().any(|split| split.read_branch.is_some()) {
+            return self.execute_branches(splits, parallelism, ordered, include_row_kind);
+        }
+        self.execute_single_branch(splits, parallelism, ordered, include_row_kind)
+    }
+
+    fn execute_branches(
+        &self,
+        splits: &[DataSplit],
+        parallelism: usize,
+        ordered: bool,
+        include_row_kind: bool,
+    ) -> crate::Result<ArrowRecordBatchStream> {
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
+        let table = self.table.clone();
+        let splits = splits.to_vec();
+        let reader = self.clone();
+        let parquet_read_budget = self.parquet_read_budget()?;
+        let mut limit = self.limit;
+        Ok(Box::pin(async_stream::try_stream! {
+            for group in splits.chunk_by(|a,b| a.read_branch == b.read_branch) {
+                if limit == Some(0) {break;}
+                let mut source = table.clone();
+                if let Some(branch) = &group[0].read_branch {
+                    if branch.0 != table.branch() {
+                        source = table.copy_with_branch(&branch.0).await?;
+                    }
+                    source.schema().core_options().ensure_read_authorized()?;
+                    if source.schema().id() != branch.1 {
+                        source.use_snapshot_schema(branch.1).await?;
+                    }
+                }
+                let read = PaimonTableRead {
+                    table: &source,
+                    read_type: reader.read_type.clone(),
+                    data_predicates: reader.data_predicates.clone(),
+                    partition_predicate: reader.partition_predicate.clone(),
+                    row_filter_factory: reader.row_filter_factory.clone(),
+                    parquet_read_budget: Some(parquet_read_budget.clone()),
+                    resources: None,
+                    data_file_read_timing: reader.data_file_read_timing.clone(),
+                    blob_parallelism: reader.blob_parallelism,
+                    shared_blob_limiter: reader.shared_blob_limiter.clone(),
+                    limit,
+                    update_read: reader.update_read,
+                    defer_external_blobs: reader.defer_external_blobs,
+                    budget_split_output: reader.budget_split_output,
+                };
+                let mut stream = read.execute_single_branch(group, parallelism, ordered, include_row_kind)?;
+                while let Some(batch) = stream.try_next().await? {
+                    if let Some(left) = &mut limit {
+                        *left = left.saturating_sub(batch.num_rows());
+                    }
+                    yield batch;
+                }
+            }
+        }))
+    }
+
+    fn execute_single_branch(
+        &self,
+        splits: &[DataSplit],
+        parallelism: usize,
+        ordered: bool,
+        include_row_kind: bool,
+    ) -> crate::Result<ArrowRecordBatchStream> {
         let schema = self.table.schema();
         let options = schema.core_options();
         // Validate the complete grant set before splitting the work. Per-worker

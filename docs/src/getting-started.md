@@ -669,6 +669,13 @@ while let Some(batch) = stream.next().await {
 }
 ```
 
+### Reading across branches
+
+For batch reads, set `scan.fallback-branch` to fill missing partitions from another branch.
+Set `scan.primary-branch` instead to prefer that branch. A partition comes entirely from
+one branch, even when a data filter removes all its rows. Both branches must have matching
+fields and field IDs.
+
 ### Vector distance range search
 
 Use `with_distance_range` on a single-vector column of a Data Evolution (DE)

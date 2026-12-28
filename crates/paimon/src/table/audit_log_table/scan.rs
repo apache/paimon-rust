@@ -149,8 +149,14 @@ impl<'a> AuditLogScan<'a> {
         // Full-file scans normally ignore scan.bucket for maintenance. Audit
         // reads still need the user's bucket selection while retaining L0.
         let mut plan = match bucket {
-            Some(bucket) => self.scan.clone().with_bucket(bucket)?.plan().await?,
-            None => self.scan.plan().await?,
+            Some(bucket) => {
+                self.scan
+                    .clone()
+                    .with_bucket(bucket)?
+                    .plan_current_branch()
+                    .await?
+            }
+            None => self.scan.plan_current_branch().await?,
         };
         // Incremental splits already describe physical events. Regrouping by
         // key would collapse versions and lose the streaming marker.

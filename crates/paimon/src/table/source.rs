@@ -566,6 +566,9 @@ struct ColumnUpdateSelection {
 /// Reference: [org.apache.paimon.table.source.DataSplit](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataSplit {
+    /// Branch-local schema namespace for a split from the other branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) read_branch: Option<Arc<(String, i64)>>,
     // A PK auto-tag diff is indivisible within a bucket. Only the native
     // transport can carry both states, never silently serialize just the end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1117,6 +1120,11 @@ impl DataSplit {
     /// A bare DataSplit frame has no authorization marker and must refuse.
     /// SplitSerializer can instead transport the Java QueryAuthSplit wrapper.
     fn ensure_serializable_without_grant(&self) -> crate::Result<()> {
+        if self.read_branch.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Branch splits require native serialization".into(),
+            });
+        }
         if self.diff_before.is_some() {
             return Err(crate::Error::Unsupported {
                 message: "Incremental diff pairs require native serialization".into(),
@@ -1924,6 +1932,7 @@ impl DataSplitBuilder {
             }
         }
         Ok(DataSplit {
+            read_branch: None,
             diff_before: None,
             query_auth_grant: None,
             query_auth_required: false,
