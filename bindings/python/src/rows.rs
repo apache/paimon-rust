@@ -102,6 +102,40 @@ fn values<'py>(py: Python<'py>, column: &dyn arrow::array::Array) -> PyResult<Bo
         .call_method0("to_pylist")
 }
 
+// Convert a bounded slice at a time. chain.from_iterable drives the
+// chunk iterator lazily without crossing the Rust boundary for every row.
+#[pyclass]
+struct RowChunks {
+    batch: RecordBatch,
+    offset: usize,
+}
+
+#[pymethods]
+impl RowChunks {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__<'py>(&mut self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let len = (self.batch.num_rows() - self.offset).min(512);
+        if len == 0 {
+            return Ok(None);
+        }
+        let batch = self.batch.slice(self.offset, len);
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| values(py, column.as_ref()))
+            .collect::<PyResult<Vec<_>>>()?;
+        let rows = py
+            .import("builtins")?
+            .getattr("zip")?
+            .call1(PyTuple::new(py, columns)?)?;
+        self.offset += len;
+        Ok(Some(rows))
+    }
+}
+
 #[pyfunction]
 pub(crate) fn iter_rows<'py>(
     py: Python<'py>,
@@ -114,12 +148,8 @@ pub(crate) fn iter_rows<'py>(
             .getattr("repeat")?
             .call1((PyTuple::empty(py), batch.num_rows()));
     }
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| values(py, column.as_ref()))
-        .collect::<PyResult<Vec<_>>>()?;
-    py.import("builtins")?
-        .getattr("zip")?
-        .call1(PyTuple::new(py, columns)?)
+    let chunks = Py::new(py, RowChunks { batch, offset: 0 })?;
+    py.import("itertools")?
+        .getattr("chain")?
+        .call_method1("from_iterable", (chunks,))
 }

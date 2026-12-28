@@ -25,3 +25,17 @@ def test_iter_rows():
     batch = pa.record_batch([array, pa.array([None, b"abc", b""]), pa.array([0, 1, None])], names=["x", "x", "v"])
     assert list(iter_rows(batch.slice(1))) == [([[{"key": "k", "value": 2}]], b"abc", 1), (None, b"", None)]
     assert list(iter_rows(batch.select([]))) == [(), (), ()]
+
+
+def test_rows_convert_lazily_across_chunks():
+    import tracemalloc
+
+    batch = pa.record_batch({"value": [b"x" * 8192] * 2048, "key": range(2048)})
+    tracemalloc.start()
+    try:
+        rows = iter_rows(batch.slice(1))
+        assert next(rows) == (b"x" * 8192, 1)
+        assert tracemalloc.get_traced_memory()[1] < 8 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
+    assert [key for _, key in rows] == list(range(2, 2048))
