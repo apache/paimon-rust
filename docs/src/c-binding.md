@@ -581,10 +581,56 @@ to consume and free it. Attached resource contexts are retained by the stream.
 Apply system-column predicates in the caller; builder predicates address the
 base table's fields.
 
-These APIs read the merged current state, retaining winning delete rows. They
-do not return every historical event and do not execute incremental Delta,
-Changelog or Diff plans. Incremental planning and transport require separate
-interfaces.
+These APIs read the merged current state, retaining winning delete rows.
+Use the streaming entry point below for physical change events.
+
+## Streaming Audit Reads
+
+A worker can execute a bounded set of streaming DataSplits assigned by a
+planner. The planner chooses the snapshot interval `(start, end]`, checks
+retained history and sends the resolved mode with the splits. The worker
+reads only the selected splits and stops at end of input. It never plans the
+interval again or subscribes to later snapshots.
+
+Pass `"delta"` for data files from append snapshots or `"changelog"` for
+persisted changelog files. A DataSplit carries a streaming flag but does not
+identify its source manifest, so the caller must supply the matching mode.
+The reader rejects non-streaming splits and other modes, including `"auto"`
+and `"diff"`. Diff needs paired before and after inputs that a single
+serialized DataSplit cannot represent.
+
+For example, import one assigned DataSplit and use a read created with
+`paimon_read_builder_new_read` on the corresponding base table:
+
+```c
+paimon_result_record_batch_reader read_audit_split(
+    const paimon_table_read *read, const uint8_t *data, uintptr_t len,
+    const char *mode) {
+    paimon_result_plan imported = paimon_plan_from_split_bytes(data, len);
+    if (imported.error != NULL) {
+        return (paimon_result_record_batch_reader){.error = imported.error};
+    }
+    paimon_result_record_batch_reader result =
+        paimon_table_read_to_streaming_audit_log_arrow(
+            read, imported.plan, 0, 1, mode);
+    paimon_plan_free(imported.plan);
+    return result;
+}
+```
+
+For a plan with multiple splits, `offset` and `length` select whole splits
+and stop at the end of the plan. An empty selection returns an empty stream.
+The returned reader can outlive the input handles. Free errors with
+`paimon_error_free`, batches with `paimon_arrow_batch_free` and the reader
+with `paimon_record_batch_reader_free`, including on early cancellation.
+
+Append-only Delta emits `+I`. Primary-key Delta and Changelog expose the
+stored row kinds, so repeated keys and retracts survive the read. A Delta
+file may already have combined updates during writing. Use Changelog when
+you need the events retained by the changelog producer. The output follows
+the same projection rules as current-state audit reads, including system-only
+projections. Index score projection is unsupported. Apply residual predicates
+and the final limit in the caller.
 
 ## Projection and Predicates
 
