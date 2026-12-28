@@ -133,7 +133,15 @@ impl PostponeBucketPlanner {
     /// and `data_size`. Partition names may equal either statistics name.
     /// Only the supplied columns contribute to Java BinaryRow sizing.
     pub fn input_statistics(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let stats = self.collect_input(batch)?;
+        self.input_statistics_batches(std::slice::from_ref(batch))
+    }
+
+    /// Accumulate a chunked input into one row per partition before encoding it.
+    pub fn input_statistics_batches(&self, batches: &[RecordBatch]) -> Result<RecordBatch> {
+        let mut stats = PartitionStatistics::new();
+        for batch in batches {
+            self.collect_input(batch, &mut stats)?;
+        }
         let mut entries = stats.into_iter().collect::<Vec<_>>();
         entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let partitions = entries
@@ -314,10 +322,9 @@ impl PostponeBucketPlanner {
         Ok(())
     }
 
-    fn collect_input(&self, batch: &RecordBatch) -> Result<PartitionStatistics> {
+    fn collect_input(&self, batch: &RecordBatch, stats: &mut PartitionStatistics) -> Result<()> {
         let fields = self.input_fields(batch)?;
         let partitions = self.input_partitions(batch, &fields)?;
-        let mut stats = PartitionStatistics::new();
         for (row, partition) in partitions.into_iter().enumerate() {
             if self.known.total_buckets(&partition).is_some() {
                 continue;
@@ -327,9 +334,9 @@ impl PostponeBucketPlanner {
             } else {
                 0
             };
-            add_statistics(&mut stats, partition, 1, size)?;
+            add_statistics(stats, partition, 1, size)?;
         }
-        Ok(stats)
+        Ok(())
     }
 
     fn apply_statistics(&mut self, statistics: PartitionStatistics) {
@@ -411,7 +418,8 @@ impl BufferedPostponeBucketPlanner {
             .map_err(|error| data_invalid(error.to_string()))?;
         let fields = self.planner.input_fields(&logical)?;
         let partitions = self.planner.input_partitions(&logical, &fields)?;
-        let stats = self.planner.collect_input(&logical)?;
+        let mut stats = PartitionStatistics::new();
+        self.planner.collect_input(&logical, &mut stats)?;
         for (partition, (rows, size)) in stats {
             add_statistics(&mut self.input, partition, rows, size)?;
         }
@@ -766,6 +774,8 @@ mod tests {
             ],
         );
         let stats = planner.input_statistics(&batch).unwrap();
+        let chunks = [batch.slice(0, 1), batch.slice(1, 0), batch.slice(1, 3)];
+        assert_eq!(planner.input_statistics_batches(&chunks).unwrap(), stats);
         let pts = stats
             .column(0)
             .as_any()

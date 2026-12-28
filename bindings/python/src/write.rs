@@ -684,6 +684,16 @@ fn arrow_table_batches(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     Ok(batches)
 }
 
+/// Import every chunk without coalescing the payload columns. Empty tables
+/// still carry a schema for routing validation.
+pub(crate) fn routing_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+    if input.hasattr("to_batches")? {
+        arrow_table_batches(input)
+    } else {
+        Ok(vec![crate::arrow_input::write_batch_from_pyarrow(input)?])
+    }
+}
+
 /// Preserve each batch's supplied fields; core owns matching, deduplication
 /// and the distinction between missing columns and explicit NULL values.
 fn arrow_upsert_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
