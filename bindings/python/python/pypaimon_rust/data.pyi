@@ -21,6 +21,18 @@ import pyarrow
 
 from .uri_reader import UriReaderFactory
 
+class LeRobotVideoSpan:
+    @property
+    def episode_index(self) -> int: ...
+    @property
+    def frame_index(self) -> int: ...
+    @property
+    def frame_count(self) -> int: ...
+    @property
+    def first_frames(self) -> list[bytes]: ...
+
+def lerobot_video_spans(batch: pyarrow.RecordBatch, columns: Sequence[str]) -> list[LeRobotVideoSpan]: ...
+
 class VideoFrameDescriptor:
     """Java/PyPaimon-compatible reference to one frame of a complete encoded video."""
     def __init__(self, uri: str, offset: int, length: int, frame_index: int,
