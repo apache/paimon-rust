@@ -1436,8 +1436,19 @@ def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
     metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
-    assert metas and main.read_manifest(metas[0].file_name)
-    assert main.read_snapshot_entries(snapshot)
+    for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
+        original = read(arg)
+        stripped = read(arg, drop_stats=True)
+        assert original and len(original) == len(stripped)
+        assert any(entry.file.value_stats.null_counts for entry in original)
+        for entry, projected in zip(original, stripped):
+            before, after = entry.file, projected.file
+            assert after.file_name == before.file_name
+            assert after.key_stats.min_values == before.key_stats.min_values
+            assert after.key_stats.max_values == before.key_stats.max_values
+            assert after.value_stats.null_counts == []
+            assert after.value_stats_cols == []
+        assert read(arg)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
         main.read_manifest("../other")
