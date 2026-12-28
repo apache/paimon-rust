@@ -141,6 +141,22 @@ impl PaimonTableScan<'_> {
                     snapshot_id: None,
                 });
             };
+            if let Some((_, end)) = incremental
+                .diff_snapshots()
+                .filter(|_| options.incremental_to_auto_tag().is_some())
+            {
+                let files = self
+                    .read_file_entries(
+                        ManifestListSource::Snapshot(end, None),
+                        skip_level0,
+                        only_read_real_buckets,
+                    )
+                    .await?;
+                return Ok(FileScanPlan {
+                    files,
+                    snapshot_id: Some(end.id()),
+                });
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok(FileScanPlan {
                     files: Vec::new(),

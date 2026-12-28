@@ -648,11 +648,6 @@ impl<'a> CoreOptions<'a> {
                         }
                     }
                 }
-                INCREMENTAL_TO_AUTO_TAG_OPTION => {
-                    return Err(crate::Error::Unsupported {
-                        message: format!("Scan option '{key}' is not supported"),
-                    })
-                }
                 SCAN_FILE_CREATION_TIME | SCAN_CREATION_TIME => {
                     self.parse_i64_option(key)?;
                 }
@@ -676,6 +671,7 @@ impl<'a> CoreOptions<'a> {
             }
             "latest" | "latest-full" | "full" | "latest-delta" => &[],
             "incremental" => &[
+                INCREMENTAL_TO_AUTO_TAG_OPTION,
                 INCREMENTAL_BETWEEN_OPTION,
                 INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
             ],
@@ -752,10 +748,19 @@ impl<'a> CoreOptions<'a> {
         })
     }
 
+    pub(crate) fn incremental_to_auto_tag(&self) -> Option<&str> {
+        self.options
+            .get(INCREMENTAL_TO_AUTO_TAG_OPTION)
+            .map(String::as_str)
+    }
+
     pub(crate) fn incremental_event_mode(
         &self,
     ) -> crate::Result<crate::table::IncrementalScanMode> {
         use crate::table::IncrementalScanMode;
+        if self.incremental_to_auto_tag().is_some() {
+            return Ok(IncrementalScanMode::Diff);
+        }
         match self.options.get(INCREMENTAL_BETWEEN_SCAN_MODE_OPTION) {
             None => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
@@ -4419,10 +4424,7 @@ mod tests {
         options.insert("incremental-between-timestamp".into(), "1,2".into());
         assert!(CoreOptions::new(&options).validate_scan_options().is_err());
         let mut options = HashMap::from([("incremental-to-auto-tag".into(), "daily".into())]);
-        assert!(matches!(
-            CoreOptions::new(&options).validate_scan_options(),
-            Err(crate::Error::Unsupported { .. })
-        ));
+        CoreOptions::new(&options).validate_scan_options().unwrap();
         for key in ["incremental-between", "incremental-between-timestamp"] {
             options.insert(key.into(), "1,2".into());
             assert!(matches!(CoreOptions::new(&options).validate_scan_options(),

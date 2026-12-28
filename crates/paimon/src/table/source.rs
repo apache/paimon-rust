@@ -566,6 +566,10 @@ struct ColumnUpdateSelection {
 /// Reference: [org.apache.paimon.table.source.DataSplit](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataSplit {
+    // A PK auto-tag diff is indivisible within a bucket. Only the native
+    // transport can carry both states, never silently serialize just the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) diff_before: Option<Arc<Vec<DataSplit>>>,
     snapshot_id: i64,
     partition: Arc<BinaryRow>,
     /// Optional named values captured by bindings for transport to workers.
@@ -969,6 +973,9 @@ impl DataSplit {
     }
 
     fn merged_row_count_impl(&self, for_limit: bool) -> Option<i64> {
+        if self.diff_before.is_some() {
+            return None;
+        }
         if self.object_location.is_some() {
             return None;
         }
@@ -1083,9 +1090,38 @@ impl DataSplit {
         DataSplitBuilder::new()
     }
 
+    pub(super) fn diff_bucket(before: Vec<Self>, after: Vec<Self>) -> Option<Self> {
+        // Deleted keys have no after-image.
+        let mut split = after.first()?.clone();
+        split.data_files = after
+            .iter()
+            .flat_map(|s| s.data_files().iter().cloned())
+            .collect();
+        if after.iter().any(|s| s.data_deletion_files.is_some()) {
+            split.data_deletion_files = Some(
+                after
+                    .iter()
+                    .flat_map(|s| {
+                        (0..s.data_files.len()).map(move |i| {
+                            s.data_deletion_files.as_ref().and_then(|dv| dv[i].clone())
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        split.raw_convertible = false;
+        split.diff_before = Some(before.into());
+        Some(split)
+    }
+
     /// A bare DataSplit frame has no authorization marker and must refuse.
     /// SplitSerializer can instead transport the Java QueryAuthSplit wrapper.
     fn ensure_serializable_without_grant(&self) -> crate::Result<()> {
+        if self.diff_before.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "Incremental diff pairs require native serialization".into(),
+            });
+        }
         if self.object_location.is_some() {
             return Err(crate::Error::Unsupported {
                 message: "Object table splits require native serialization".into(),
@@ -1888,6 +1924,7 @@ impl DataSplitBuilder {
             }
         }
         Ok(DataSplit {
+            diff_before: None,
             query_auth_grant: None,
             query_auth_required: false,
             query_auth_response: None,
