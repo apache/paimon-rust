@@ -2346,6 +2346,9 @@ impl<'a> PaimonTableScan<'a> {
             if incremental.is_de_diff() {
                 return Ok((incremental.plan_de_diff(stats).await?, None));
             }
+            if incremental.auto_tag_end().is_some() {
+                return Ok((incremental.plan_auto_tag().await?, None));
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }

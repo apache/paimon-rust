@@ -444,7 +444,26 @@ impl<'a> IncrementalScan<'a> {
             );
         }
         let mode = options.incremental_event_mode()?;
-        let range = if let Some((start, end)) = options.incremental_between()? {
+        let range = if let Some(end) = options.incremental_to_auto_tag() {
+            let Some((before, after)) = table
+                .tag_manager()
+                .auto_tag_window(table.schema().options(), end)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let after = head
+                .filter(|s| s.id() < after.id())
+                .cloned()
+                .unwrap_or(after);
+            if before.id() >= after.id() {
+                return Ok(None);
+            }
+            Some(Window::Diff(Box::new(DiffEndpoints {
+                before: Some(before),
+                after,
+            })))
+        } else if let Some((start, end)) = options.incremental_between()? {
             snapshot_or_tag_range(table, head, start, end, mode).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
             let latest = match head {
@@ -661,6 +680,31 @@ impl<'a> IncrementalScan<'a> {
         self.plan_combined().await
     }
 
+    pub(super) fn auto_tag_end(&self) -> Option<&Snapshot> {
+        self.table
+            .schema()
+            .core_options()
+            .incremental_to_auto_tag()?;
+        self.diff_endpoints.as_ref().map(|pair| &pair.after)
+    }
+
+    pub(super) async fn plan_auto_tag(&self) -> crate::Result<Plan> {
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
+        let plan = self.plan_diff(IncrementalScanMode::Diff).await?;
+        let mut splits = Vec::new();
+        for pair in plan.splits {
+            if let IncrementalSplit::DiffPair { before, after } = pair {
+                if let Some(split) = DataSplit::diff_bucket(before, after) {
+                    splits.push(split);
+                }
+            }
+        }
+        Ok(Plan::new(splits).with_snapshot_id(self.end_inclusive))
+    }
+
     pub(super) fn is_de_diff(&self) -> bool {
         self.mode == IncrementalScanMode::Diff
             && self.table.schema().core_options().data_evolution_enabled()
@@ -816,14 +860,20 @@ impl<'a> IncrementalScan<'a> {
                     .to_string(),
             });
         }
-        let before = self
-            .snapshot_manager
-            .get_snapshot(self.start_exclusive)
-            .await?;
-        let after = self
-            .snapshot_manager
-            .get_snapshot(self.end_inclusive)
-            .await?;
+        let (before, after) = match self.diff_endpoints.as_deref() {
+            Some(DiffEndpoints {
+                before: Some(before),
+                after,
+            }) => (before.clone(), after.clone()),
+            _ => (
+                self.snapshot_manager
+                    .get_snapshot(self.start_exclusive)
+                    .await?,
+                self.snapshot_manager
+                    .get_snapshot(self.end_inclusive)
+                    .await?,
+            ),
+        };
         let (before_plan, after_plan) = self.scan.plan_snapshot_diff(&before, &after).await?;
 
         use std::collections::BTreeMap;

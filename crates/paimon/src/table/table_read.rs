@@ -1251,6 +1251,9 @@ impl<'a> PaimonTableRead<'a> {
     ) -> crate::Result<ArrowRecordBatchStream> {
         let grant =
             self.ensure_authorized_by_splits(&self.table.schema.core_options(), data_splits)?;
+        if data_splits.iter().any(|s| s.diff_before.is_some()) {
+            return self.read_tag_diff(data_splits, true);
+        }
         let data_splits = self.matching_splits(data_splits)?;
         if let Some(grant) = grant {
             let mut read = self.clone();
@@ -1440,6 +1443,45 @@ impl<'a> PaimonTableRead<'a> {
                 })?;
             }
         }))
+    }
+
+    fn read_tag_diff(
+        &self,
+        splits: &[DataSplit],
+        row_kind: bool,
+    ) -> crate::Result<ArrowRecordBatchStream> {
+        // A diff reads the complete before and after state.
+        self.table
+            .schema()
+            .core_options()
+            .ensure_read_authorized()?;
+        let mut pairs = Vec::with_capacity(splits.len());
+        for split in splits {
+            let mut end = split.clone();
+            let before = end
+                .diff_before
+                .take()
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: "Cannot mix snapshot splits and incremental diff pairs".into(),
+                    source: None,
+                })?;
+            pairs.push(IncrementalSplit::DiffPair {
+                before: before.to_vec(),
+                after: vec![end],
+            });
+        }
+        let plan = IncrementalPlan::try_new(IncrementalScanMode::Diff, pairs)?;
+        let mut stream = self.to_incremental_arrow(&plan)?;
+        if let Some(limit) = self.limit {
+            stream = limit_rows(stream, limit);
+        }
+        if row_kind {
+            return prepend_insert_row_kind_stream(
+                stream,
+                audit_schema_for_read_type(&self.read_type, false)?,
+            );
+        }
+        Ok(stream)
     }
 
     fn diff_stream(
@@ -1668,6 +1710,9 @@ impl<'a> PaimonTableRead<'a> {
     pub fn to_arrow(&self, data_splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
         let core_options = self.table.schema.core_options();
         let grant = self.ensure_authorized_by_splits(&core_options, data_splits)?;
+        if data_splits.iter().any(|s| s.diff_before.is_some()) {
+            return self.read_tag_diff(data_splits, false);
+        }
         let data_splits = self.matching_splits(data_splits)?;
         match grant {
             Some(grant) => self.read_restricted(&data_splits, &grant, false),
