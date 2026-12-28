@@ -41,23 +41,50 @@ const HEAD_LEN: usize = 24;
 const POINTER_LEN: usize = 45;
 
 struct Payload {
-    path: String,
     offset: u64,
     batch: Arc<RecordBatch>,
+    charge: usize,
 }
 
 struct ParsedIndex {
-    path: String,
-    size: u64,
     footer_start: u64,
     block: BlockReader,
 }
 
 /// A decoded data block of a Lookup File.
 struct DataBlock {
-    path: String,
     offset: u64,
     block: BlockReader,
+}
+
+/// What the lookups of one Lookup File keep decoded.
+struct CachedFile {
+    path: String,
+    size: u64,
+    index: Arc<ParsedIndex>,
+    // The data block of the file's previous lookup. Compaction looks keys up
+    // in order, so consecutive keys of a file usually land in the same block.
+    block: Option<Arc<DataBlock>>,
+    // The decoded IPC batch of the file's previous hit.
+    payload: Option<Payload>,
+}
+
+impl CachedFile {
+    fn charge(&self) -> usize {
+        self.index
+            .block
+            .retained_bytes()
+            .saturating_add(self.block.as_ref().map_or(0, |b| b.block.retained_bytes()))
+            .saturating_add(self.payload.as_ref().map_or(0, |p| p.charge))
+    }
+}
+
+#[derive(Default)]
+struct CachedFiles {
+    /// Least recently used first.
+    entries: VecDeque<CachedFile>,
+    /// The sum of the entries' charges.
+    charged: usize,
 }
 
 pub(in crate::table::compact) struct LookupFileCache {
@@ -67,13 +94,12 @@ pub(in crate::table::compact) struct LookupFileCache {
     // One executor cache owns this working budget. Serialize both builds and
     // warm index/IPC reads so different files cannot multiply that budget.
     working: tokio::sync::Mutex<()>,
-    // One parsed index, charged to the same working budget as the IPC payload.
-    index: Mutex<Option<Arc<ParsedIndex>>>,
-    // The data block of the previous lookup. Compaction looks keys up in
-    // order, so consecutive keys usually land in the same block.
-    data_block: Mutex<Option<Arc<DataBlock>>>,
-    // One decoded IPC batch across all files, never one cache per file/key.
-    payload: Mutex<Option<Payload>>,
+    // Parsed indexes, data blocks and IPC batches of recently used files. A
+    // compaction looks each key up in files of several levels in turn, so one
+    // slot for all files keeps decoding them again. Together they stay within
+    // the working budget, except that the current file is kept even when its
+    // parts alone exceed it, as with one slot.
+    files: Mutex<CachedFiles>,
     // Recently used deletion vectors, least recent first. A compaction checks
     // hits from files of several levels in turn, so one slot keeps re-reading.
     // Holds a single vector when the caller's pool may run out.
@@ -171,9 +197,7 @@ impl LookupFileCache {
             limit,
             compression,
             working: tokio::sync::Mutex::new(()),
-            index: Mutex::new(None),
-            data_block: Mutex::new(None),
-            payload: Mutex::new(None),
+            files: Mutex::new(CachedFiles::default()),
             vectors: Mutex::new(CachedVectors::default()),
         })
     }
@@ -220,9 +244,7 @@ impl LookupFileCache {
                 Ok(row) => return Ok(row),
                 Err(error) if attempt == 1 => return Err(error),
                 Err(_) => {
-                    *self.payload.lock().unwrap() = None;
-                    *self.index.lock().unwrap() = None;
-                    *self.data_block.lock().unwrap() = None;
+                    *self.files.lock().unwrap() = CachedFiles::default();
                     // A new immutable generation replaces the head only after
                     // close. Do not invalidate a shared backend's global epoch.
                 }
@@ -322,8 +344,12 @@ impl LookupFileCache {
         input: ArrowRecordBatchStream,
         keys: &[usize],
     ) -> Result<Bytes> {
-        *self.index.lock().unwrap() = None;
-        *self.payload.lock().unwrap() = None;
+        {
+            // Other files stay cached during a build, as the data block did,
+            // but no more than the working budget of them.
+            let mut cached = self.files.lock().unwrap();
+            self.evict_files(&mut cached, 0, 0);
+        }
         let generation = uuid::Uuid::new_v4();
         let path = format!("{}/{generation}", head.strip_suffix("/head").unwrap());
         let mut file = GeneratedFile::new(self.local.clone(), path);
@@ -503,7 +529,40 @@ impl LookupFileCache {
         read_block_from_bytes(&bytes, handle.size).map_err(invalid)
     }
 
-    /// Reuses the data block of the previous lookup when the key falls in it.
+    /// Drops the cached data blocks or IPC batches of every file.
+    #[cfg(test)]
+    fn drop_decoded(&self, blocks: bool, payloads: bool) {
+        let mut guard = self.files.lock().unwrap();
+        let cached = &mut *guard;
+        for file in &mut cached.entries {
+            if let Some(block) = file.block.take_if(|_| blocks) {
+                cached.charged -= block.block.retained_bytes();
+            }
+            if let Some(payload) = file.payload.take_if(|_| payloads) {
+                cached.charged -= payload.charge;
+            }
+        }
+    }
+
+    /// Drops the least recently used files until `incoming` more bytes fit,
+    /// keeping the most recent `keep` files.
+    fn evict_files(&self, cached: &mut CachedFiles, incoming: usize, keep: usize) {
+        while cached.charged.saturating_add(incoming) > self.limit && cached.entries.len() > keep {
+            let file = cached.entries.pop_front().unwrap();
+            cached.charged -= file.charge();
+        }
+    }
+
+    /// The cached file read by the current lookup, which `parsed_index` made
+    /// the most recent one.
+    fn current_file<'a>(
+        entries: &'a mut VecDeque<CachedFile>,
+        path: &str,
+    ) -> Option<&'a mut CachedFile> {
+        entries.back_mut().filter(|file| file.path == path)
+    }
+
+    /// Reuses the file's data block of its previous lookup when the key falls in it.
     async fn data_block(
         &self,
         reader: &GeneratedFileRead,
@@ -512,40 +571,56 @@ impl LookupFileCache {
         handle: BlockHandle,
     ) -> Result<Arc<DataBlock>> {
         {
-            let mut cached = self.data_block.lock().unwrap();
-            if let Some(block) = cached
-                .as_ref()
-                .filter(|block| block.path == path && block.offset == handle.offset)
-            {
-                return Ok(block.clone());
+            let mut guard = self.files.lock().unwrap();
+            let cached = &mut *guard;
+            if let Some(file) = Self::current_file(&mut cached.entries, path) {
+                if let Some(block) = file
+                    .block
+                    .as_ref()
+                    .filter(|block| block.offset == handle.offset)
+                {
+                    return Ok(block.clone());
+                }
+                // Drop the previous block before decoding its replacement.
+                if let Some(block) = file.block.take() {
+                    cached.charged -= block.block.retained_bytes();
+                }
             }
-            // Drop the previous block before decoding its replacement.
-            *cached = None;
         }
         let block = self.block(reader, size, handle).await?;
-        if block.retained_bytes() > self.limit {
+        let charge = block.retained_bytes();
+        if charge > self.limit {
             return Err(exhausted("Lookup data block exceeds the memory budget"));
         }
         let block = Arc::new(DataBlock {
-            path: path.into(),
             offset: handle.offset,
             block,
         });
-        *self.data_block.lock().unwrap() = Some(block.clone());
+        let mut guard = self.files.lock().unwrap();
+        let cached = &mut *guard;
+        self.evict_files(cached, charge, 1);
+        if let Some(file) = Self::current_file(&mut cached.entries, path) {
+            file.block = Some(block.clone());
+            cached.charged += charge;
+        }
         Ok(block)
     }
 
     async fn parsed_index(&self, path: &str, size: u64) -> Result<Arc<ParsedIndex>> {
         {
-            let mut cached = self.index.lock().unwrap();
-            if let Some(index) = cached
-                .as_ref()
-                .filter(|index| index.path == path && index.size == size)
+            let mut cached = self.files.lock().unwrap();
+            let entries = &mut cached.entries;
+            // Search from the most recent end, where consecutive keys usually hit.
+            if let Some(index) = entries
+                .iter()
+                .rposition(|file| file.path == path && file.size == size)
             {
-                return Ok(index.clone());
+                if index + 1 != entries.len() {
+                    let file = entries.remove(index).unwrap();
+                    entries.push_back(file);
+                }
+                return Ok(entries.back().unwrap().index.clone());
             }
-            // Drop the previous file before allocating its replacement.
-            *cached = None;
         }
         let footer_start = size
             .checked_sub(BTreeFileFooter::ENCODED_LENGTH as u64)
@@ -556,16 +631,25 @@ impl LookupFileCache {
         let block = self
             .block(&reader, footer_start, footer.index_block_handle)
             .await?;
-        if block.retained_bytes() > self.limit {
+        let charge = block.retained_bytes();
+        if charge > self.limit {
             return Err(exhausted("Lookup parsed index exceeds the memory budget"));
         }
         let index = Arc::new(ParsedIndex {
-            path: path.into(),
-            size,
             footer_start,
             block,
         });
-        *self.index.lock().unwrap() = Some(index.clone());
+        let mut guard = self.files.lock().unwrap();
+        let cached = &mut *guard;
+        self.evict_files(cached, charge, 0);
+        cached.entries.push_back(CachedFile {
+            path: path.into(),
+            size,
+            index: index.clone(),
+            block: None,
+            payload: None,
+        });
+        cached.charged += charge;
         Ok(index)
     }
 
@@ -588,13 +672,27 @@ impl LookupFileCache {
         if pointer.length > self.limit as u64 || pointer.raw_length > self.limit as u64 {
             return Err(exhausted("Lookup IPC block exceeds the memory budget"));
         }
-        let cached = self
-            .payload
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|p| p.path == path && p.offset == pointer.offset)
-            .map(|p| p.batch.clone());
+        let cached = {
+            let mut guard = self.files.lock().unwrap();
+            let cached = &mut *guard;
+            match Self::current_file(&mut cached.entries, path) {
+                Some(file) => {
+                    let hit = file
+                        .payload
+                        .as_ref()
+                        .filter(|payload| payload.offset == pointer.offset)
+                        .map(|payload| payload.batch.clone());
+                    if hit.is_none() {
+                        // Drop the previous batch before decoding its replacement.
+                        if let Some(payload) = file.payload.take() {
+                            cached.charged -= payload.charge;
+                        }
+                    }
+                    hit
+                }
+                None => None,
+            }
+        };
         let batch = match cached {
             Some(batch) => batch,
             None => {
@@ -633,11 +731,17 @@ impl LookupFileCache {
                 if decoded_size > self.limit {
                     return Err(exhausted("Decoded Lookup IPC exceeds the memory budget"));
                 }
-                *self.payload.lock().unwrap() = Some(Payload {
-                    path: path.into(),
-                    offset: pointer.offset,
-                    batch: batch.clone(),
-                });
+                let mut guard = self.files.lock().unwrap();
+                let cached = &mut *guard;
+                self.evict_files(cached, decoded_size, 1);
+                if let Some(file) = Self::current_file(&mut cached.entries, path) {
+                    file.payload = Some(Payload {
+                        offset: pointer.offset,
+                        batch: batch.clone(),
+                        charge: decoded_size,
+                    });
+                    cached.charged += decoded_size;
+                }
                 batch
             }
         };
@@ -968,6 +1072,62 @@ mod tests {
         }
     }
 
+    /// Lookups that switch between files, as a compaction does across levels,
+    /// keep each file's index, data block and IPC batch decoded.
+    #[tokio::test]
+    async fn lookups_alternating_between_files_keep_both_decoded() {
+        let (local, blocks) = external();
+        let cache = LookupFileCache::new(local, &HashMap::new()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let input = source(calls.clone());
+        for file in ["left", "right"] {
+            cache.lookup(file, &key(1), &[2], &input).await.unwrap();
+        }
+        blocks.gets.store(0, Ordering::SeqCst);
+        let mut lookups = 0;
+        for value in [1, 2, 3, 4] {
+            for file in ["left", "right"] {
+                let expected = (value <= 3).then(|| batch().slice((value - 1) as usize, 1));
+                assert_eq!(
+                    cache.lookup(file, &key(value), &[2], &input).await.unwrap(),
+                    expected
+                );
+                lookups += 1;
+            }
+        }
+        // Only the head is read for each lookup.
+        assert_eq!(blocks.gets.load(Ordering::SeqCst), lookups);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Files beyond the working budget are dropped least recently used first,
+    /// and the charge stays the sum of what is kept.
+    #[tokio::test]
+    async fn cached_files_stay_within_the_budget() {
+        let (local, _) = external();
+        let options = HashMap::from([(
+            "lookup.cache-max-memory-size".to_string(),
+            "512kb".to_string(),
+        )]);
+        let cache = LookupFileCache::new(local, &options).unwrap();
+        let input = source(Arc::new(AtomicUsize::new(0)));
+        let files: Vec<String> = (0..1000).map(|file| format!("file-{file}")).collect();
+        for round in 0..2 {
+            for file in &files {
+                let value = round + 2;
+                assert_eq!(
+                    cache.lookup(file, &key(value), &[2], &input).await.unwrap(),
+                    Some(batch().slice((value - 1) as usize, 1))
+                );
+                let cached = cache.files.lock().unwrap();
+                let sum: usize = cached.entries.iter().map(CachedFile::charge).sum();
+                assert_eq!(cached.charged, sum);
+                assert!(cached.charged <= cache.limit);
+            }
+        }
+        assert!(cache.files.lock().unwrap().entries.len() < files.len());
+    }
+
     #[tokio::test]
     async fn parsed_index_is_reused_and_missing_data_still_rebuilds_its_generation() {
         let (local, blocks) = external();
@@ -998,7 +1158,7 @@ mod tests {
                     .retain(|(path, _), _| path.ends_with("/head"));
                 // The decoded block of these keys is still resident; drop it so
                 // the next lookup reads the missing data.
-                *cache.data_block.lock().unwrap() = None;
+                cache.drop_decoded(true, false);
                 assert_eq!(
                     cache.lookup("index", &key(1), &[2], &input).await.unwrap(),
                     Some(batch().slice(0, 1))
@@ -1202,7 +1362,7 @@ mod tests {
                     .generated_put(&path, 0, Bytes::from(bytes))
                     .await
                     .unwrap();
-                *cache.payload.lock().unwrap() = None;
+                cache.drop_decoded(false, true);
             } else {
                 for block in 0..16 {
                     local
