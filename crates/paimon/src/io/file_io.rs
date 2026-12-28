@@ -1067,35 +1067,115 @@ impl FileIO {
     ///
     /// Overwrites dst if it already exists.
     pub async fn copy_file(&self, src: &str, dst: &str) -> Result<()> {
-        let input = self.new_input(src)?;
-        let bytes = input.read().await?;
-        let output = self.new_output(dst)?;
-        output.write(bytes).await?;
-        Ok(())
+        let (op, _) = self.create(dst).await?;
+        if matches!(op.info().scheme(), "fs" | "azdls" | "hdfs-native") {
+            // Position writers can truncate an alias of the source before
+            // all ranges have been read. Publish a completed sibling instead.
+            return self.copy_via_staging(src, dst, false).await.map(|_| ());
+        }
+        self.copy_file_streaming(src, dst).await
+    }
+
+    async fn copy_via_staging(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
+        // A staged tag must not be discoverable as another tag. Avoid
+        // appending to a destination component that may already be NAME_MAX.
+        let parent = dst
+            .rfind(['/', std::path::MAIN_SEPARATOR])
+            .map_or("", |i| &dst[..=i]);
+        let staging = format!("{parent}.tmp-{}", uuid::Uuid::new_v4());
+        let result = async {
+            self.copy_file_streaming(src, &staging).await?;
+            self.rename_impl(&staging, dst, no_replace).await
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            let _ = self.delete_file(&staging).await;
+        }
+        result
     }
 
     /// Publish a complete copy, returning false if another writer won the destination.
     #[cfg(feature = "internal-api")]
     pub async fn copy_file_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
-        // Avoid downloading a large source on a known conflict. The conditional
-        // publication below still decides races after this check.
         let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
         if op.exists(&relative).await? {
             return Ok(false);
         }
-        let bytes = self.new_input(src)?.read().await?;
+        let info = op.info();
+        let capability = info.capability();
+        if info.scheme() == "fs" || capability.rename_with_if_not_exists {
+            return self.copy_via_staging(src, dst, true).await;
+        }
+        let (input, size) = self.copy_input(src).await?;
+        // Memory already owns the complete object and publishes it as one
+        // value. Single-chunk copies also use the provider's atomic write.
+        if info.scheme() == "memory" || size <= FILE_WRITE_CHUNK_SIZE as u64 {
+            return self
+                .try_to_write_atomic(dst, input.read_with_size(size).await?)
+                .await;
+        }
+        if !capability.write_with_if_not_exists || !matches!(info.scheme(), "s3" | "oss" | "gcs") {
+            return Err(Error::IoUnsupported {
+                message: format!(
+                    "Storage '{}' cannot conditionally copy to '{dst}'",
+                    info.scheme()
+                ),
+            });
+        }
+        // Keep the precondition on the final multipart publication too.
+        let mut writer = op
+            .writer_with(&relative)
+            .if_not_exists(true)
+            .chunk(FILE_WRITE_CHUNK_SIZE)
+            .await?;
+        let result = async {
+            Self::copy_contents(src, input.reader_with_size(size).await?, size, &mut writer)
+                .await?;
+            FileWrite::close(&mut writer).await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = writer.abort().await;
+            if matches!(&error, Error::IoUnexpected { source, .. } if matches!(source.kind(),
+                opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch))
+            {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        self.invalidate_published_file(dst, cache_path).await?;
+        Ok(true)
+    }
+
+    /// Publish without replacing another writer's completed file.
+    #[cfg(feature = "internal-api")]
+    pub async fn try_to_write_atomic(&self, dst: &str, bytes: Bytes) -> Result<bool> {
+        let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
+        // Memory stores directory markers separately from file keys. Do not
+        // shadow an existing directory. OSS uses its conditional PUT directly.
+        if relative.ends_with('/')
+            || (op.info().scheme() == "memory" && op.exists(&normalize_root(&relative)).await?)
+        {
+            return Ok(false);
+        }
         let published = self.write_atomic_if_not_exists(dst, bytes).await?;
         if published {
-            self.file_format_metadata_cache
-                .invalidate_row_sidecar_size(cache_path.as_deref().unwrap_or(dst));
-            if let (Some(cache), Some(path)) = (
-                self.cache.as_ref().filter(|c| c.is_cacheable(dst)),
-                cache_path,
-            ) {
-                cache.invalidate_path(&path).await?;
-            }
+            self.invalidate_published_file(dst, cache_path).await?;
         }
         Ok(published)
+    }
+
+    #[cfg(feature = "internal-api")]
+    async fn invalidate_published_file(&self, dst: &str, cache_path: Option<String>) -> Result<()> {
+        self.file_format_metadata_cache
+            .invalidate_row_sidecar_size(cache_path.as_deref().unwrap_or(dst));
+        if let (Some(cache), Some(path)) = (
+            self.cache.as_ref().filter(|c| c.is_cacheable(dst)),
+            cache_path,
+        ) {
+            cache.invalidate_path(&path).await?;
+        }
+        Ok(())
     }
 
     /// Publish a complete immutable file only if the target does not exist.
@@ -1233,15 +1313,37 @@ impl FileIO {
     /// Format Table publication uses this when a backend does not support
     /// rename, as is common for object stores and the in-memory test backend.
     pub async fn copy_file_streaming(&self, src: &str, dst: &str) -> Result<()> {
-        const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+        let (input, size) = self.copy_input(src).await?;
+        if src == dst {
+            return Ok(());
+        }
+        let reader = input.reader_with_size(size).await?;
+        let mut writer = self.new_output(dst)?.writer().await?;
+        Self::copy_contents(src, reader, size, writer.as_mut()).await?;
+        writer.close().await
+    }
+
+    async fn copy_input(&self, src: &str) -> Result<(InputFile, u64)> {
         let input = self.new_input(src)?;
-        let size = input.metadata().await?.size;
-        let reader = input.reader().await?;
-        let output = self.new_output(dst)?;
-        let mut writer = output.writer().await?;
+        let status = input.metadata().await?;
+        if status.is_dir {
+            return Err(Error::DataInvalid {
+                message: format!("Cannot copy directory '{src}' as a file"),
+                source: None,
+            });
+        }
+        Ok((input, status.size))
+    }
+
+    async fn copy_contents(
+        src: &str,
+        reader: impl FileRead,
+        size: u64,
+        writer: &mut dyn FileWrite,
+    ) -> Result<()> {
         let mut position = 0;
         while position < size {
-            let end = (position + CHUNK_SIZE).min(size);
+            let end = (position + FILE_WRITE_CHUNK_SIZE as u64).min(size);
             let bytes = reader.read(position..end).await?;
             if bytes.len() as u64 != end - position {
                 return Err(Error::DataInvalid {
@@ -1256,7 +1358,6 @@ impl FileIO {
             writer.write(bytes).await?;
             position = end;
         }
-        writer.close().await?;
         Ok(())
     }
 
@@ -1267,9 +1368,27 @@ impl FileIO {
         self.rename_impl(src, dst, false).await.map(|_| ())
     }
 
-    /// Return false only on a definite conflict. Never emulate this with exists + rename.
+    /// Move into a local directory as in LocalFileIO, without replacing a file.
     #[cfg(feature = "internal-api")]
     pub async fn rename_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
+        if self.create(dst).await?.0.info().scheme() == "fs" {
+            let target;
+            let dst = match self.get_file_or_dir_status(dst).await {
+                Ok(status) if status.is_dir => {
+                    let base = src
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default();
+                    target = format!("{}/{base}", dst.trim_end_matches('/'));
+                    &target
+                }
+                Ok(_) => return Ok(false),
+                Err(e) if e.is_file_not_found() => dst,
+                Err(e) => return Err(e),
+            };
+            return self.rename_impl(src, dst, true).await;
+        }
         self.rename_impl(src, dst, true).await
     }
 
@@ -1284,8 +1403,7 @@ impl FileIO {
             });
         }
         #[cfg(feature = "storage-fs")]
-        let local = matches!(&self.backend, FileIOBackend::Storage(storage)
-            if matches!(storage.as_ref(), Storage::LocalFs { .. }));
+        let local = op_src.info().scheme() == "fs";
         #[cfg(not(feature = "storage-fs"))]
         let local = false;
         if no_replace && !local && !op_src.info().capability().rename_with_if_not_exists {
@@ -1322,6 +1440,9 @@ impl FileIO {
         // fenced rather than publish data read while its outcome is uncertain.
         let renamed = match result {
             Ok(()) => true,
+            Err(error) if no_replace && local && error.kind() == opendal::ErrorKind::NotFound => {
+                false
+            }
             Err(error)
                 if no_replace
                     && matches!(

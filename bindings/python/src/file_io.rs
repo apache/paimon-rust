@@ -150,6 +150,14 @@ impl PyFileIO {
         execute(py, self.0.delete_if_exists(path, recursive))
     }
 
+    fn try_to_write_atomic(&self, py: Python<'_>, path: &str, content: &str) -> PyResult<bool> {
+        execute(
+            py,
+            self.0
+                .try_to_write_atomic(path, Bytes::copy_from_slice(content.as_bytes())),
+        )
+    }
+
     fn rename(&self, py: Python<'_>, src: &str, dst: &str) -> PyResult<bool> {
         execute(py, self.0.rename_if_not_exists(src, dst))
     }

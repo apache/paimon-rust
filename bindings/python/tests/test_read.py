@@ -2685,7 +2685,65 @@ def test_file_io_recursive_delete_preserves_sibling(tmp_path):
     assert sibling.read_bytes() == b"keep"
 
 
-@pytest.mark.parametrize("operation", ["rename", "copy_file"])
+def test_file_io_directory_rename(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "item", tmp_path / "folder"
+    dst.mkdir()
+    assert not io.rename(str(src), str(dst))
+    src.write_bytes(b"first")
+    assert io.rename(str(src), str(dst))
+    src.write_bytes(b"second")
+    assert not io.rename(str(src), str(dst))
+    assert (dst / "item").read_bytes() == b"first"
+    assert src.read_bytes() == b"second"
+
+
+def test_file_io_copy_preserves_target_for_invalid_source(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "dir", tmp_path / "data"
+    src.mkdir()
+    dst.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="directory"):
+        io.copy_file(str(src), str(dst), overwrite=True)
+    assert dst.read_bytes() == b"keep"
+    empty = tmp_path / "empty"
+    empty.touch()
+    io.copy_file(str(empty), str(dst), overwrite=True)
+    assert dst.read_bytes() == b""
+
+
+def test_file_io_long_copy_name(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "data", tmp_path / ("x" * 220)
+    src.write_bytes(b"content")
+    io.copy_file(str(src), str(dst))
+    assert dst.read_bytes() == b"content"
+    assert set(tmp_path.iterdir()) == {src, dst}
+
+
+def test_file_io_atomic_without_rename():
+    root = "memory:/warehouse"
+    io = PaimonCatalog({"warehouse": root}).file_io()
+    assert io.mkdirs(root + "/folder")
+    assert not io.try_to_write_atomic(root + "/folder", "hidden")
+    assert io.get_file_status(root + "/folder").is_dir
+    assert io.try_to_write_atomic(root + "/meta", "first")
+    assert not io.try_to_write_atomic(root + "/meta", "second")
+    io.copy_file(root + "/meta", root + "/copy")
+    with io.new_input_stream(root + "/copy") as stream:
+        assert stream.read() == b"first"
+    payload = b"x" * (8 * 1024 * 1024) + b"end"
+    with io.new_output_stream(root + "/large") as stream:
+        stream.write(payload)
+    with pytest.raises(FileExistsError):
+        io.copy_file(root + "/large", root + "/folder")
+    assert io.get_file_status(root + "/folder").is_dir
+    io.copy_file(root + "/large", root + "/large-copy")
+    with io.new_input_stream(root + "/large-copy") as stream:
+        assert stream.read() == payload
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy_file", "write"])
 def test_file_io_concurrent_no_overwrite(tmp_path, operation):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -2699,6 +2757,8 @@ def test_file_io_concurrent_no_overwrite(tmp_path, operation):
 
     def publish(src):
         ready.wait(timeout=10)
+        if operation == "write":
+            return io.try_to_write_atomic(target, src.name)
         if operation == "rename":
             return io.rename(str(src), target)
         try:
@@ -2713,7 +2773,7 @@ def test_file_io_concurrent_no_overwrite(tmp_path, operation):
     winner = sources[results.index(True)]
     assert (tmp_path / "published").read_bytes() == winner.name.encode()
     for src in sources:
-        assert src.exists() == (operation == "copy_file" or src != winner)
+        assert src.exists() == (operation != "rename" or src != winner)
     if operation == "copy_file":
         other = next(src for src in sources if src != winner)
         io.copy_file(str(other), target, overwrite=True)
