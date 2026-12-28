@@ -2531,12 +2531,43 @@ def test_format_table_type_and_uuid(tmp_path):
     assert table.uuid() == "d.fmt"
 
 
-def test_bound_table_file_status(tmp_path):
+def test_table_file_io(tmp_path):
     _make_two_snapshot_table(str(tmp_path))
-    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("tdb.t")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("tdb.t")
     root = table.location() + "/snapshot"
-    assert table._storage_token(0) is None
-    assert table.file_status(root + "/missing") is None
-    status = table.file_status(root + "/snapshot-1")
-    assert status[1] is False and status[2] > 0
-    assert status[:3] in [entry[:3] for entry in table.list_status(root)]
+    io = table.file_io()
+    assert not io.exists(root + "/missing")
+    with pytest.raises(FileNotFoundError):
+        io.get_file_status(root + "/missing")
+    with pytest.raises(FileNotFoundError):
+        io.new_input_stream(root + "/missing")
+    with pytest.raises(IsADirectoryError):
+        io.new_input_stream(root)
+    status = io.get_file_status(root + "/snapshot-1")
+    assert not status.is_dir and status.size > 0
+    assert status.base_name == "snapshot-1"
+    assert status.path in {entry.path for entry in io.list_status(root)}
+    with io.new_input_stream(status.path) as stream:
+        assert stream.read(1) == b"{"
+        assert stream.seek(0, 2) == status.size
+
+    path = table.location() + "/scratch"
+    assert io.mkdirs(path)
+    assert io.get_file_status(path).is_dir
+    with io.new_output_stream(path + "/a") as stream:
+        assert stream.write(b"ab") == 2
+        stream.flush()
+        assert stream.tell() == 2
+        stream.write(b"c")
+    assert catalog.file_io().exists(path + "/a")
+    io.copy_file(path + "/a", path + "/b")
+    with pytest.raises(FileExistsError):
+        io.copy_file(path + "/a", path + "/b")
+    assert not io.rename(path + "/b", path + "/a")
+    assert io.rename(path + "/b", path + "/c")
+    with io.new_input_stream(path + "/c") as stream:
+        assert stream.read() == b"abc"
+    assert io.delete(path + "/a")
+    assert io.delete(path, recursive=True)
+    assert not io.exists(path + "/c")

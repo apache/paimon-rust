@@ -55,6 +55,9 @@ storage-oss = [
     "dep:opendal-http-transport-reqwest",
     "dep:opendal-layer-retry",
     "dep:opendal-service-oss",
+    "dep:reqsign-aliyun-oss",
+    "dep:reqsign-core",
+    "dep:quick-xml",
 ]
 storage-s3 = [
     "dep:opendal-http-transport-reqwest",
@@ -78,6 +81,9 @@ rand = "0.8.5"
 url = "2.5.2"
 # Already in the tree via `url`; direct dep for `RESTUtil::decode_string`.
 percent-encoding = "2.3"
+quick-xml = { version = "0.41", features = ["serialize"], optional = true }
+reqsign-aliyun-oss = { version = "3.1.5", optional = true }
+reqsign-core = { version = "3.3.1", optional = true }
 async-trait = "0.1.81"
 bytes = "1.7.1"
 httpdate = "1.0"

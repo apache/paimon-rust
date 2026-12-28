@@ -299,6 +299,13 @@ impl PaimonCatalog {
         Ok(PyTable::from_catalog(table, slf))
     }
 
+    /// Warehouse storage shared by the filesystem catalog.
+    fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
+        Ok(crate::file_io::PyFileIO(
+            self.filesystem()?.file_io().clone(),
+        ))
+    }
+
     /// Effective options after applying REST defaults and overrides.
     fn rest_options(&self) -> PyResult<Properties> {
         Ok(self.rest_catalog()?.options().to_map().clone())

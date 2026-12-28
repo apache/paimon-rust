@@ -269,6 +269,22 @@ def _file_descriptor(path, offset=0, length=1):
             + uri + struct.pack('<qq', offset, length))
 
 
+def test_file_io_presigning_rejects_cross_table_ranges(tmp_path):
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    uri = b"oss://bucket/other/data.bin"
+    descriptor = (struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+                  + uri + struct.pack('<qq', 0, 4))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_blob_presigned_url("oss://bucket/data", descriptor, timedelta(seconds=60))
+    plan = SimpleNamespace(header=b"mp4", offset=0, length=4)
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_video_presigned_url("oss://bucket/data", descriptor, plan, timedelta(seconds=60))
+
+
 def test_open_blob_binary_io(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / "lines.bin"

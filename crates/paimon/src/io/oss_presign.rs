@@ -1,0 +1,987 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Materialize independent, directly downloadable OSS objects. A signed range request
+//! (BlobReader::presign_blob) still requires headers and exposes a different contract.
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use reqsign_aliyun_oss::{Credential, RequestSigner, SigningVersion};
+use reqsign_core::{Context, SignRequest};
+use reqwest::{Client, Response};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use url::Url;
+use uuid::Uuid;
+
+use super::storage_oss::{
+    OSS_ACCESS_KEY_ID, OSS_ACCESS_KEY_SECRET, OSS_ENDPOINT, OSS_SECURITY_TOKEN,
+};
+use super::FileIO;
+use crate::catalog::RESTTokenFileIO;
+use crate::spec::BlobDescriptor;
+use crate::{Error, Result};
+
+const FINGERPRINT: &str = "x-oss-meta-paimon-blob-descriptor-sha256";
+const MARKER: &str = "x-oss-meta-paimon-video-upload-id";
+const BLOB: &str = "application/octet-stream";
+const VIDEO: &str = "video/mp4";
+const VERSION: &str = "x-oss-version-id";
+
+fn invalid(message: &str) -> Error {
+    Error::ConfigInvalid {
+        message: message.into(),
+    }
+}
+
+fn failure(message: &str) -> Error {
+    Error::DataInvalid {
+        message: message.into(),
+        source: None,
+    }
+}
+
+fn header_value(value: &str) -> Result<HeaderValue> {
+    HeaderValue::from_str(value).map_err(|_| invalid("Invalid OSS header value"))
+}
+
+pub(super) struct SigningOptions {
+    #[cfg(test)]
+    test_server: Option<String>,
+    endpoint: String,
+    region: String,
+    credential: Credential,
+    encryption: Result<HeaderMap>,
+    client: OnceLock<reqwest::Result<Client>>,
+}
+
+impl SigningOptions {
+    pub(super) fn new(props: &HashMap<String, String>) -> Self {
+        let get = |k: &str| props.get(k).cloned().unwrap_or_default();
+        let endpoint = get(OSS_ENDPOINT);
+        let host = endpoint
+            .trim_start_matches("https://")
+            .trim_end_matches('/');
+        let region = props
+            .get("fs.oss.region")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| host.strip_prefix("oss-")?.strip_suffix(".aliyuncs.com"))
+            .unwrap_or_default()
+            .trim_end_matches("-internal")
+            .to_owned();
+        Self {
+            #[cfg(test)]
+            test_server: None,
+            endpoint: host.to_owned(),
+            region,
+            credential: Credential {
+                access_key_id: get(OSS_ACCESS_KEY_ID),
+                access_key_secret: get(OSS_ACCESS_KEY_SECRET),
+                security_token: props
+                    .get(OSS_SECURITY_TOKEN)
+                    .filter(|s| !s.is_empty())
+                    .cloned(),
+                expires_in: None,
+            },
+            encryption: encryption_headers(props),
+            client: OnceLock::new(),
+        }
+    }
+}
+
+fn encryption_headers(props: &HashMap<String, String>) -> Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    let method = props.get("fs.oss.server-side-encryption");
+    let key = props.get("fs.oss.server-side-encryption-key-id");
+    let data = props.get("fs.oss.server-side-data-encryption");
+    let algorithm = if method.is_none() && key.is_none() && data.is_none() {
+        let Some(algorithm) = props.get("fs.oss.server-side-encryption-algorithm") else {
+            return Ok(headers);
+        };
+        algorithm.clone()
+    } else {
+        let algorithm = method.map_or("KMS", |s| s.trim()).to_ascii_uppercase();
+        if !matches!(algorithm.as_str(), "AES256" | "KMS" | "SM4")
+            || (algorithm != "KMS" && (key.is_some() || data.is_some()))
+        {
+            return Err(invalid("Invalid OSS server-side encryption settings"));
+        }
+        algorithm
+    };
+    headers.insert("x-oss-server-side-encryption", header_value(&algorithm)?);
+    if let Some(key) = key {
+        if key.trim().is_empty() || key.trim().contains(char::is_whitespace) {
+            return Err(invalid("Invalid OSS KMS key id"));
+        }
+        headers.insert(
+            "x-oss-server-side-encryption-key-id",
+            header_value(key.trim())?,
+        );
+    }
+    if let Some(data) = data {
+        if !data.trim().eq_ignore_ascii_case("SM4") {
+            return Err(invalid("Expected SM4 data encryption"));
+        }
+        headers.insert(
+            "x-oss-server-side-data-encryption",
+            HeaderValue::from_static("SM4"),
+        );
+    }
+    Ok(headers)
+}
+
+#[derive(Clone)]
+struct Object {
+    bucket: String,
+    key: String,
+}
+
+impl Object {
+    fn parse(path: &str) -> Result<Self> {
+        let (bucket, key) = path
+            .strip_prefix("oss://")
+            .and_then(|v| v.split_once('/'))
+            .ok_or_else(|| invalid("Expected oss://bucket/path"))?;
+        if !(3..=63).contains(&bucket.len())
+            || bucket.starts_with('-')
+            || bucket.ends_with('-')
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || key.contains(['?', '#', '\\'])
+            || key.split('/').any(|p| matches!(p, "." | ".."))
+        {
+            return Err(invalid("Invalid OSS path"));
+        }
+        Ok(Self {
+            bucket: bucket.into(),
+            key: key.trim_start_matches('/').into(),
+        })
+    }
+
+    fn source(root: &str, descriptor: &BlobDescriptor) -> Result<Self> {
+        let root = Self::parse(&format!("{}/", root.trim_end_matches('/')))?;
+        let source = Self::parse(descriptor.uri())?;
+        let prefix = root.key.trim_end_matches('/');
+        if source.bucket != root.bucket
+            || source.key.is_empty()
+            || source.key.ends_with('/')
+            || (!prefix.is_empty() && !source.key.starts_with(&format!("{prefix}/")))
+        {
+            return Err(invalid("Blob descriptor URI must be under table root"));
+        }
+        if descriptor.offset() < 0 || descriptor.length() < 0 {
+            return Err(invalid(
+                "Blob descriptor must specify a non-negative byte range",
+            ));
+        }
+        Ok(source)
+    }
+
+    fn sibling(&self, name: &str) -> Self {
+        let parent = self.key.rfind('/').map_or(0, |p| p + 1);
+        Self {
+            bucket: self.bucket.clone(),
+            key: format!("{}{name}", &self.key[..parent]),
+        }
+    }
+
+    fn url(&self, endpoint: &str) -> Result<Url> {
+        let mut url = Url::parse(&format!("https://{}.{endpoint}", self.bucket))
+            .map_err(|_| invalid("Invalid OSS endpoint"))?;
+        // Paimon paths contain literal '%' (including escaped partition values).
+        url.path_segments_mut()
+            .map_err(|_| invalid("Invalid OSS endpoint"))?
+            .clear()
+            .extend(self.key.split('/'));
+        Ok(url)
+    }
+}
+
+struct Oss {
+    options: Arc<SigningOptions>,
+    client: Client,
+    encryption: HeaderMap,
+    expiry: i64,
+}
+
+impl FileIO {
+    async fn oss_client(&self, root: &str, validity: Duration) -> Result<Oss> {
+        if validity.is_zero() || validity.subsec_nanos() != 0 || validity.as_secs() > 604800 {
+            return Err(invalid(
+                "OSS validity must be positive whole seconds up to 604800",
+            ));
+        }
+        let (io, expiry) = if let Some(rest) = self.provider_as::<RESTTokenFileIO>() {
+            rest.signing_file_io(root, validity.as_millis() as i64)
+                .await?
+        } else {
+            (self.clone(), i64::MAX)
+        };
+        let options = io.oss_signing.ok_or_else(|| Error::IoUnsupported {
+            message: "Independent presigned URLs require OSS storage".into(),
+        })?;
+        if !options
+            .endpoint
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            || options.endpoint.is_empty()
+        {
+            return Err(invalid("OSS presigning requires an HTTPS endpoint"));
+        }
+        if options.region.is_empty()
+            || options.region == "accelerate"
+            || !options
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(invalid("Set fs.oss.region for OSS V4 signing"));
+        }
+        if options.credential.security_token.is_some() && validity.as_secs() > 43200 {
+            return Err(invalid("OSS STS validity must not exceed 43200 seconds"));
+        }
+        let encryption = options
+            .encryption
+            .as_ref()
+            .map_err(|e| invalid(&e.to_string()))?
+            .clone();
+        let client = options
+            .client
+            .get_or_init(|| {
+                Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+            })
+            .as_ref()
+            .map_err(|_| failure("Could not create OSS client"))?
+            .clone();
+        Ok(Oss {
+            options,
+            client,
+            encryption,
+            expiry,
+        })
+    }
+
+    /// Equivalent to Java FileIO.createBlobPresignedUrl. The URL needs no Range header.
+    pub async fn create_blob_presigned_url(
+        &self,
+        root: &str,
+        descriptor: &BlobDescriptor,
+        validity: Duration,
+    ) -> Result<String> {
+        let source = Object::source(root, descriptor)?;
+        let fingerprint = format!("{:x}", Sha256::digest(descriptor.serialize()));
+        let target = source.sibling(&format!("_bloburl_{fingerprint}"));
+        for _ in 0..2 {
+            let oss = self.oss_client(root, validity).await?;
+            oss.prepare_blob(&source, &target, descriptor, &fingerprint)
+                .await?;
+            let url = oss.sign(&target, &oss.options.endpoint, validity).await?;
+            if oss.covers(validity) {
+                return Ok(url);
+            }
+            // A long multipart copy can consume the lifetime. Reuse the materialized
+            // object with a fresh operator, just like Java RESTTokenFileIO.
+        }
+        Err(invalid(
+            "REST credential expired while creating the presigned URL",
+        ))
+    }
+}
+
+impl Oss {
+    fn covers(&self, validity: Duration) -> bool {
+        self.expiry
+            .saturating_sub(chrono::Utc::now().timestamp_millis())
+            >= validity.as_millis() as i64
+    }
+
+    async fn signed(
+        &self,
+        object: &Object,
+        method: Method,
+        url: Url,
+        headers: HeaderMap,
+        validity: Option<Duration>,
+    ) -> Result<http::request::Parts> {
+        let mut parts = http::Request::builder()
+            .method(method)
+            .uri(url.as_str())
+            .body(())
+            .map_err(|_| invalid("Invalid OSS request"))?
+            .into_parts()
+            .0;
+        parts.headers = headers;
+        RequestSigner::new(&object.bucket)
+            .with_region(&self.options.region)
+            .with_signing_version(SigningVersion::V4)
+            .sign_request(
+                &Context::new(),
+                &mut parts,
+                Some(&self.options.credential),
+                validity,
+            )
+            .await
+            .map_err(|_| failure("OSS V4 signing failed"))?;
+        Ok(parts)
+    }
+
+    async fn sign(&self, target: &Object, endpoint: &str, validity: Duration) -> Result<String> {
+        let url = target.url(endpoint)?;
+        let request = self
+            .signed(
+                target,
+                Method::GET,
+                url.clone(),
+                HeaderMap::new(),
+                Some(validity),
+            )
+            .await?;
+        if request.uri.scheme_str() != Some("https")
+            || request.uri.host() != url.host_str()
+            || request.uri.path() != url.path()
+            || request.uri.query().is_none()
+        {
+            return Err(failure("Invalid OSS presigned URL target"));
+        }
+        Ok(request.uri.to_string())
+    }
+
+    async fn request(
+        &self,
+        target: &Object,
+        method: Method,
+        query: &[(&str, &str)],
+        headers: HeaderMap,
+        body: &[u8],
+    ) -> Result<Response> {
+        let mut url = target.url(&self.options.endpoint)?;
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
+        }
+        let parts = self.signed(target, method, url, headers, None).await?;
+        let allow_missing = matches!(parts.method, Method::HEAD | Method::DELETE);
+        let url = parts.uri.to_string();
+        #[cfg(test)]
+        let url = match &self.options.test_server {
+            Some(server) => format!("{}{}", server, parts.uri.path_and_query().unwrap()),
+            None => url,
+        };
+        let response = self
+            .client
+            .request(parts.method, url)
+            .headers(parts.headers)
+            .body(body.to_vec())
+            .send()
+            .await
+            .map_err(|_| failure("OSS storage request failed"))?;
+        if !response.status().is_success()
+            && !(response.status() == StatusCode::NOT_FOUND && allow_missing)
+        {
+            return Err(failure(&format!(
+                "OSS storage request failed ({})",
+                response.status()
+            )));
+        }
+        Ok(response)
+    }
+
+    async fn head(&self, object: &Object) -> Result<Option<HeaderMap>> {
+        let response = self
+            .request(object, Method::HEAD, &[], HeaderMap::new(), &[])
+            .await?;
+        Ok((response.status() != StatusCode::NOT_FOUND).then(|| response.headers().clone()))
+    }
+
+    async fn check_source(&self, source: &Object, d: &BlobDescriptor) -> Result<HeaderMap> {
+        let headers = self
+            .head(source)
+            .await?
+            .ok_or_else(|| failure("OSS source does not exist"))?;
+        let end = (d.offset() as u64) + (d.length() as u64);
+        if size(&headers)? < end {
+            return Err(invalid("Blob range is outside the source object"));
+        }
+        Ok(headers)
+    }
+
+    async fn prepare_blob(
+        &self,
+        source: &Object,
+        target: &Object,
+        d: &BlobDescriptor,
+        fingerprint: &str,
+    ) -> Result<()> {
+        let mut metadata = self.encryption.clone();
+        metadata.insert(header::CONTENT_TYPE, HeaderValue::from_static(BLOB));
+        metadata.insert(FINGERPRINT, header_value(fingerprint)?);
+        let matches = |h: &HeaderMap| {
+            size(h).ok() == Some(d.length() as u64)
+                && metadata.iter().all(|(k, v)| {
+                    h.get(k).is_some_and(|actual| match k.as_str() {
+                        "x-oss-server-side-encryption" | "x-oss-server-side-data-encryption" => {
+                            actual.as_bytes().eq_ignore_ascii_case(v.as_bytes())
+                        }
+                        _ => actual == v,
+                    })
+                })
+        };
+        if self.head(target).await?.as_ref().is_some_and(matches) {
+            return Ok(());
+        }
+        self.check_source(source, d).await?;
+        if d.length() == 0 {
+            self.request(target, Method::PUT, &[], metadata.clone(), &[])
+                .await?;
+        } else {
+            self.materialize(
+                target,
+                metadata.clone(),
+                CopyRange {
+                    source,
+                    offset: d.offset() as u64,
+                    length: d.length() as u64,
+                    prefix: &[],
+                    etag: None,
+                },
+            )
+            .await?;
+        }
+        if !self.head(target).await?.as_ref().is_some_and(matches) {
+            return Err(failure(
+                "Materialized OSS metadata does not match blob descriptor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn size(headers: &HeaderMap) -> Result<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .ok_or_else(|| failure("Missing OSS object length"))
+}
+
+struct CopyRange<'a> {
+    source: &'a Object,
+    offset: u64,
+    length: u64,
+    prefix: &'a [u8],
+    etag: Option<HeaderValue>,
+}
+
+#[derive(Deserialize)]
+struct Initiated {
+    #[serde(rename = "UploadId")]
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Copied {
+    #[serde(rename = "ETag")]
+    etag: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct Part {
+    part_number: usize,
+    #[serde(rename = "ETag")]
+    etag: String,
+}
+
+#[derive(Serialize)]
+struct CompleteMultipartUpload {
+    #[serde(rename = "Part")]
+    parts: Vec<Part>,
+}
+
+async fn xml<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| failure("OSS response read failed"))?;
+    quick_xml::de::from_reader(bytes.as_ref())
+        .map_err(|_| failure("Invalid OSS multipart response"))
+}
+
+impl Oss {
+    async fn materialize(
+        &self,
+        target: &Object,
+        metadata: HeaderMap,
+        range: CopyRange<'_>,
+    ) -> Result<Option<String>> {
+        let initiated: Initiated = xml(self
+            .request(target, Method::POST, &[("uploads", "")], metadata, &[])
+            .await?)
+        .await?;
+        let upload = [("uploadId", initiated.id.as_str())];
+        let result = async {
+            let mut parts = Vec::new();
+            if !range.prefix.is_empty() {
+                let response = self
+                    .request(
+                        target,
+                        Method::PUT,
+                        &[upload[0], ("partNumber", "1")],
+                        HeaderMap::new(),
+                        range.prefix,
+                    )
+                    .await?;
+                let etag = response
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|e| e.to_str().ok())
+                    .ok_or_else(|| failure("OSS did not return a part ETag"))?;
+                parts.push(Part {
+                    part_number: 1,
+                    etag: etag.to_owned(),
+                });
+            }
+            let mut headers = HeaderMap::new();
+            let source_path = range.source.url(&self.options.endpoint)?;
+            headers.insert(
+                "x-oss-copy-source",
+                header_value(&format!("/{}{}", range.source.bucket, source_path.path()))?,
+            );
+            let mut complete = HeaderMap::new();
+            if let Some(etag) = range.etag {
+                headers.insert("x-oss-copy-source-if-match", etag);
+                complete.insert("x-oss-forbid-overwrite", HeaderValue::from_static("true"));
+            }
+            let available = 10000 - parts.len() as u64;
+            let part_size = (100 * 1024 * 1024).max(range.length.div_ceil(available));
+            let end = range.offset + range.length;
+            let mut start = range.offset;
+            while start < end {
+                let next = (start + part_size).min(end);
+                let part_number = parts.len() + 1;
+                headers.insert(
+                    "x-oss-copy-source-range",
+                    header_value(&format!("bytes={start}-{}", next - 1))?,
+                );
+                let copied: Copied = xml(self
+                    .request(
+                        target,
+                        Method::PUT,
+                        &[upload[0], ("partNumber", &part_number.to_string())],
+                        headers.clone(),
+                        &[],
+                    )
+                    .await?)
+                .await?;
+                parts.push(Part {
+                    part_number,
+                    etag: copied.etag,
+                });
+                start = next;
+            }
+            let body = quick_xml::se::to_string(&CompleteMultipartUpload { parts })
+                .map_err(|_| failure("Could not encode OSS part list"))?;
+            let response = self
+                .request(target, Method::POST, &upload, complete, body.as_bytes())
+                .await?;
+            let version = response
+                .headers()
+                .get(VERSION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            // Completion can return HTTP 200 with an XML error instead of the final ETag.
+            xml::<Copied>(response).await?;
+            Ok(version)
+        }
+        .await;
+        if result.is_err() {
+            let _ = self
+                .request(target, Method::DELETE, &upload, HeaderMap::new(), &[])
+                .await;
+        }
+        result
+    }
+}
+
+/// A validated clip plan. Only the MP4 header is uploaded by the worker.
+pub struct VideoClip<'a> {
+    pub descriptor: &'a BlobDescriptor,
+    pub header: &'a [u8],
+    pub offset: u64,
+    pub length: u64,
+    pub staging_prefix: Option<&'a str>,
+    pub internal: bool,
+}
+
+/// An independent temporary video object. Cleanup uses fresh table credentials.
+pub struct PresignedVideo {
+    pub url: String,
+    io: FileIO,
+    root: String,
+    target: Object,
+    version: Option<String>,
+}
+
+impl PresignedVideo {
+    pub async fn close(&self) -> Result<()> {
+        let oss = self
+            .io
+            .oss_client(&self.root, Duration::from_secs(1))
+            .await?;
+        oss.remove(&self.target, self.version.as_deref()).await
+    }
+}
+
+impl Oss {
+    async fn remove(&self, target: &Object, version: Option<&str>) -> Result<()> {
+        let query: Vec<_> = version.map(|id| ("versionId", id)).into_iter().collect();
+        self.request(target, Method::DELETE, &query, HeaderMap::new(), &[])
+            .await?;
+        Ok(())
+    }
+}
+
+impl FileIO {
+    /// Stage a private MP4 and return a URL for a single consumer.
+    pub async fn create_video_presigned_url(
+        &self,
+        root: &str,
+        clip: VideoClip<'_>,
+        validity: Duration,
+    ) -> Result<PresignedVideo> {
+        let d = clip.descriptor;
+        let source = Object::source(root, d)?;
+        if clip.offset < d.offset() as u64
+            || clip.length == 0
+            || clip
+                .offset
+                .checked_add(clip.length)
+                .is_none_or(|end| end > d.offset() as u64 + d.length() as u64)
+        {
+            return Err(invalid("Copy plan is outside the video payload"));
+        }
+        let name = format!("_videourl_{}.mp4", Uuid::new_v4().simple());
+        let target = if let Some(prefix) = clip.staging_prefix {
+            let mut object = Object::parse(prefix)?;
+            if object.key.trim_matches('/').is_empty() {
+                return Err(invalid("Expected a staging prefix directory"));
+            }
+            object.key = format!("{}/{name}", object.key.trim_end_matches('/'));
+            object
+        } else {
+            source.sibling(&name)
+        };
+        let oss = self.oss_client(root, validity).await?;
+        let head = oss.check_source(&source, d).await?;
+        let etag = head
+            .get(header::ETAG)
+            .ok_or_else(|| failure("Missing video source ETag"))?;
+        let marker = header_value(&Uuid::new_v4().simple().to_string())?;
+        let mut metadata = oss.encryption.clone();
+        metadata.insert(header::CONTENT_TYPE, HeaderValue::from_static(VIDEO));
+        metadata.insert("x-oss-object-acl", HeaderValue::from_static("private"));
+        metadata.insert(MARKER, marker.clone());
+        let range = CopyRange {
+            source: &source,
+            offset: clip.offset,
+            length: clip.length,
+            prefix: clip.header,
+            etag: Some(etag.clone()),
+        };
+        let version = match oss.materialize(&target, metadata, range).await {
+            Ok(version) => version,
+            Err(error) => {
+                // Ambiguous completion: never delete another writer's object.
+                if let Ok(Some(h)) = oss.head(&target).await {
+                    if h.get(MARKER) == Some(&marker) {
+                        let _ = oss
+                            .remove(&target, h.get(VERSION).and_then(|v| v.to_str().ok()))
+                            .await;
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let result = async {
+            let head = oss
+                .head(&target)
+                .await?
+                .ok_or_else(|| failure("Missing temporary video"))?;
+            if size(&head)? != clip.header.len() as u64 + clip.length
+                || head.get(header::CONTENT_TYPE).is_none_or(|v| v != VIDEO)
+            {
+                return Err(failure("Temporary video size or type mismatch"));
+            }
+            let endpoint = format!(
+                "oss-{}{}.aliyuncs.com",
+                oss.options.region,
+                if clip.internal { "-internal" } else { "" }
+            );
+            let url = oss.sign(&target, &endpoint, validity).await?;
+            if !oss.covers(validity) {
+                return Err(invalid(
+                    "REST credential lifetime cannot cover the video URL",
+                ));
+            }
+            Ok(url)
+        }
+        .await;
+        match result {
+            Ok(url) => Ok(PresignedVideo {
+                url,
+                io: self.clone(),
+                root: root.to_owned(),
+                target,
+                version,
+            }),
+            Err(error) => {
+                let _ = oss.remove(&target, version.as_deref()).await;
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::Body, extract::State, response::IntoResponse, Router};
+    use std::sync::Mutex;
+
+    const ROOT: &str = "oss://bucket/data";
+    const VALIDITY: Duration = Duration::from_secs(120);
+
+    #[derive(Default)]
+    struct Store {
+        objects: HashMap<String, HeaderMap>,
+        copies: Vec<HeaderMap>,
+        aborted: bool,
+        deleted: Option<String>,
+        fail_copy: bool,
+    }
+
+    type Shared = Arc<Mutex<Store>>;
+
+    async fn serve(
+        State(state): State<Shared>,
+        method: Method,
+        uri: http::Uri,
+        headers: HeaderMap,
+        body: bytes::Bytes,
+    ) -> axum::response::Response {
+        assert!(headers[header::AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with("OSS4-HMAC-SHA256 "));
+        let path = uri.path().to_owned();
+        let query = uri.query().unwrap_or_default();
+        let mut store = state.lock().unwrap();
+        match method {
+            Method::HEAD => {
+                if path.ends_with("file.bin") {
+                    return (
+                        [(header::CONTENT_LENGTH, "12"), (header::ETAG, "source")],
+                        Body::empty(),
+                    )
+                        .into_response();
+                }
+                match store.objects.get(&path) {
+                    Some(h) => (h.clone(), Body::empty()).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+            Method::POST if query.starts_with("uploads") => {
+                let mut meta = headers;
+                let length = if meta[header::CONTENT_TYPE] == VIDEO {
+                    "7"
+                } else {
+                    "4"
+                };
+                meta.insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+                store.objects.insert(path, meta);
+                "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>".into_response()
+            }
+            Method::PUT if headers.contains_key("x-oss-copy-source") => {
+                assert!(query.contains("uploadId=id"));
+                store.copies.push(headers);
+                if store.fail_copy {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                "<CopyPartResult><ETag>part</ETag></CopyPartResult>".into_response()
+            }
+            Method::PUT if query.contains("partNumber") => {
+                assert_eq!(body.as_ref(), b"mp4");
+                ([(header::ETAG, "header")], "").into_response()
+            }
+            Method::PUT => {
+                assert!(body.is_empty());
+                store.objects.insert(path, headers);
+                StatusCode::OK.into_response()
+            }
+            Method::POST => {
+                let parts = std::str::from_utf8(&body).unwrap();
+                assert!(parts.contains("<ETag>part</ETag>"));
+                if path.ends_with("mp4") {
+                    assert!(parts.contains("<PartNumber>2</PartNumber>"));
+                    assert_eq!(headers["x-oss-forbid-overwrite"], "true");
+                }
+                ([(VERSION,"version1")], "<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>").into_response()
+            }
+            Method::DELETE => {
+                if query.contains("uploadId") {
+                    store.aborted = true;
+                } else {
+                    store.deleted = Some(query.to_owned());
+                }
+                store.objects.remove(&path);
+                StatusCode::NO_CONTENT.into_response()
+            }
+            _ => panic!("a ranged payload must never be downloaded"),
+        }
+    }
+
+    async fn io() -> (FileIO, Shared) {
+        let store = Shared::default();
+        let app = Router::new().fallback(serve).with_state(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut io = FileIO::from_path(ROOT)
+            .unwrap()
+            .with_prop(OSS_ENDPOINT, "https://oss-cn-shanghai.aliyuncs.com")
+            .with_prop(OSS_ACCESS_KEY_ID, "example")
+            .with_prop(OSS_ACCESS_KEY_SECRET, "test")
+            .with_prop(OSS_SECURITY_TOKEN, "session")
+            .with_prop("fs.oss.server-side-encryption", "KMS")
+            .build()
+            .unwrap();
+        Arc::get_mut(io.oss_signing.as_mut().unwrap())
+            .unwrap()
+            .test_server = Some(server);
+        (io, store)
+    }
+
+    fn blob() -> BlobDescriptor {
+        BlobDescriptor::new(format!("{ROOT}/file.bin"), 2, 4)
+    }
+
+    #[tokio::test]
+    async fn java_blob_layout_and_reuse() {
+        let (io, store) = io().await;
+        for _ in 0..2 {
+            let url = io
+                .create_blob_presigned_url(ROOT, &blob(), VALIDITY)
+                .await
+                .unwrap();
+            let url = Url::parse(&url).unwrap();
+            assert_eq!(url.host_str(), Some("bucket.oss-cn-shanghai.aliyuncs.com"));
+            let fingerprint = format!("{:x}", Sha256::digest(blob().serialize()));
+            assert_eq!(url.path(), format!("/data/_bloburl_{fingerprint}"));
+            let query = url.query_pairs().collect::<HashMap<_, _>>();
+            assert_eq!(query["x-oss-expires"], "120");
+            assert!(query.contains_key("x-oss-signature"));
+            let state = store.lock().unwrap();
+            assert_eq!(state.objects[url.path()][FINGERPRINT], fingerprint);
+            assert_eq!(
+                state.objects[url.path()]["x-oss-server-side-encryption"],
+                "KMS"
+            );
+            assert_eq!(state.copies.len(), 1);
+            assert_eq!(state.copies[0]["x-oss-copy-source-range"], "bytes=2-5");
+        }
+        let empty = BlobDescriptor::new(blob().uri().to_owned(), 12, 0);
+        io.create_blob_presigned_url(ROOT, &empty, VALIDITY)
+            .await
+            .unwrap();
+        assert_eq!(store.lock().unwrap().copies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn validates_root_lifetime_and_source_before_upload_and_aborts_failure() {
+        let (io, store) = io().await;
+        for root in ["oss://other/data", "oss://bucket/dat"] {
+            assert!(io
+                .create_blob_presigned_url(root, &blob(), VALIDITY)
+                .await
+                .is_err());
+        }
+        for ttl in [
+            Duration::ZERO,
+            Duration::from_millis(10),
+            Duration::from_secs(43201),
+        ] {
+            assert!(io
+                .create_blob_presigned_url(ROOT, &blob(), ttl)
+                .await
+                .is_err());
+        }
+        let outside = BlobDescriptor::new(blob().uri().to_owned(), 10, 4);
+        assert!(io
+            .create_blob_presigned_url(ROOT, &outside, VALIDITY)
+            .await
+            .is_err());
+        assert!(store.lock().unwrap().objects.is_empty());
+        store.lock().unwrap().fail_copy = true;
+        assert!(io
+            .create_blob_presigned_url(ROOT, &blob(), VALIDITY)
+            .await
+            .is_err());
+        assert!(store.lock().unwrap().aborted);
+    }
+
+    #[tokio::test]
+    async fn private_video_copy_and_versioned_cleanup() {
+        let (io, store) = io().await;
+        let d = blob();
+        let clip = VideoClip {
+            descriptor: &d,
+            header: b"mp4",
+            offset: 2,
+            length: 4,
+            staging_prefix: Some("oss://staging/clips"),
+            internal: true,
+        };
+        let video = io
+            .create_video_presigned_url(ROOT, clip, VALIDITY)
+            .await
+            .unwrap();
+        assert!(video
+            .url
+            .starts_with("https://staging.oss-cn-shanghai-internal.aliyuncs.com/clips/_videourl_"));
+        {
+            let state = store.lock().unwrap();
+            assert_eq!(state.copies[0]["x-oss-copy-source-if-match"], "source");
+            assert_eq!(
+                state.copies[0]["x-oss-copy-source"],
+                "/bucket/data/file.bin"
+            );
+            assert_eq!(
+                state.objects.values().next().unwrap()["x-oss-object-acl"],
+                "private"
+            );
+        }
+        video.close().await.unwrap();
+        assert_eq!(
+            store.lock().unwrap().deleted.as_deref(),
+            Some("versionId=version1")
+        );
+    }
+}

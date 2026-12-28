@@ -56,19 +56,6 @@ pub struct PyTable {
 }
 
 type Properties = HashMap<String, String>;
-type StorageEntry = (String, bool, u64, Option<i64>);
-
-fn storage_entry(status: paimon::io::FileStatus) -> StorageEntry {
-    (
-        status.path,
-        status.is_dir,
-        status.size,
-        status
-            .last_modified
-            .and_then(|time| time.timestamp_nanos_opt()),
-    )
-}
-
 type TablePickle = (Py<PyAny>, (Py<PyBytes>, Option<Py<PaimonCatalog>>));
 
 enum Origin {
@@ -530,36 +517,10 @@ impl PyTable {
         }
     }
 
-    /// Share the bound storage provider with Python filesystem integrations.
-    fn _storage_token(
-        &self,
-        py: Python<'_>,
-        minimum_validity_ms: i64,
-    ) -> PyResult<Option<(Properties, i64)>> {
-        let token = execute(
-            py,
-            paimon::table::internal::table_token(self.native()?, minimum_validity_ms),
-        )?;
-        Ok(token.map(|t| (t.token, t.expire_at_millis)))
-    }
-
-    fn file_status(&self, py: Python<'_>, path: &str) -> PyResult<Option<StorageEntry>> {
-        let io = self.native()?.file_io();
-        let input = io.new_input(path).map_err(to_py_err)?;
-        py.detach(|| {
-            runtime().block_on(async {
-                match input.metadata().await {
-                    Ok(status) => Ok(Some(storage_entry(status))),
-                    Err(_) if !io.exists(path).await.map_err(to_py_err)? => Ok(None),
-                    Err(error) => Err(to_py_err(error)),
-                }
-            })
-        })
-    }
-
-    fn list_status(&self, py: Python<'_>, path: &str) -> PyResult<Vec<StorageEntry>> {
-        let entries = execute(py, self.native()?.file_io().list_status(path))?;
-        Ok(entries.into_iter().map(storage_entry).collect())
+    /// Share this table's storage, caches and credential provider.
+    fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
+        let io = paimon::table::internal::data_file_io(self.native()?);
+        Ok(crate::file_io::PyFileIO(io.clone()))
     }
 
     /// Open a seekable stream over a serialized BLOB range using this table's FileIO.

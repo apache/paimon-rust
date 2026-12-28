@@ -71,7 +71,11 @@ mod storage_memory;
 use storage_memory::*;
 
 #[cfg(feature = "storage-oss")]
+mod oss_presign;
+#[cfg(feature = "storage-oss")]
 pub(crate) mod storage_oss;
+#[cfg(feature = "storage-oss")]
+pub use oss_presign::{PresignedVideo, VideoClip};
 #[cfg(feature = "storage-oss")]
 use storage_oss::*;
 

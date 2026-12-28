@@ -30,6 +30,7 @@ mod consumer;
 mod context;
 mod error;
 mod evolution;
+mod file_io;
 mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
@@ -91,6 +92,9 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
     )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<file_io::PyFileIO>()?;
+    m.add_class::<file_io::PyFileStatus>()?;
+    m.add_class::<file_io::PyPresignedVideo>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
     m.add_class::<manifest::PyManifestFile>()?;

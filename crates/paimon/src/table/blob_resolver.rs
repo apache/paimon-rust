@@ -192,6 +192,20 @@ impl std::fmt::Debug for BlobStream {
 }
 
 impl BlobStream {
+    /// Open an entire file using the status obtained at open time, with no
+    /// descriptor encoding or additional metadata request on first read.
+    pub fn from_file(file_io: FileIO, status: crate::io::FileStatus) -> Self {
+        Self {
+            file_io,
+            uri: status.path,
+            offset: 0,
+            length: Some(status.size),
+            position: 0,
+            reader: None,
+            limiter: BlobReadLimiter::new(),
+        }
+    }
+
     /// Current position relative to the descriptor start.
     pub fn position(&self) -> u64 {
         self.position

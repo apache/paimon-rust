@@ -72,24 +72,15 @@ impl TableView {
     }
 }
 
-pub async fn table_token(
-    table: &Table,
-    minimum_validity_ms: i64,
-) -> crate::Result<Option<crate::catalog::RESTToken>> {
-    let io = table
+pub fn data_file_io(table: &Table) -> &crate::io::FileIO {
+    table
         .object_table()
-        .map_or_else(|| table.file_io(), |object| object.file_io());
-    match io.provider_as::<crate::catalog::RESTTokenFileIO>() {
-        Some(provider) => provider.current_token(minimum_validity_ms).await.map(Some),
-        None => Ok(None),
-    }
+        .map_or_else(|| table.file_io(), |object| object.file_io())
 }
 
 pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
-    let io = table
-        .object_table()
-        .map_or_else(|| table.file_io(), |object| object.file_io());
-    io.provider_as::<crate::catalog::RESTTokenFileIO>()?
+    data_file_io(table)
+        .provider_as::<crate::catalog::RESTTokenFileIO>()?
         .cached_token()
 }
 

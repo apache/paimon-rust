@@ -1,0 +1,299 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bytes::Bytes;
+use paimon::io::{FileIO, FileStatus, FileWrite, PresignedVideo, VideoClip};
+use paimon::spec::BlobDescriptor;
+use paimon_datafusion::runtime::runtime;
+use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyValueError};
+use pyo3::prelude::*;
+
+use crate::blob::PyBlobInputStream;
+use crate::catalog::execute;
+use crate::error::to_py_err;
+
+#[pyclass(name = "FileStatus", module = "pypaimon_rust", frozen)]
+pub(crate) struct PyFileStatus(FileStatus);
+
+#[pymethods]
+impl PyFileStatus {
+    #[getter]
+    fn path(&self) -> &str {
+        &self.0.path
+    }
+
+    #[getter]
+    fn original_path(&self) -> &str {
+        self.path()
+    }
+
+    #[getter]
+    fn base_name(&self) -> &str {
+        self.path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+    }
+
+    #[getter]
+    fn is_dir(&self) -> bool {
+        self.0.is_dir
+    }
+
+    #[getter]
+    fn r#type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py.import("pyarrow.fs")?
+            .getattr("FileType")?
+            .getattr(if self.is_dir() { "Directory" } else { "File" })
+    }
+
+    #[getter]
+    fn size(&self) -> Option<u64> {
+        (!self.is_dir()).then_some(self.0.size)
+    }
+
+    #[getter]
+    fn mtime_ns(&self) -> Option<i64> {
+        self.0
+            .last_modified
+            .and_then(|time| time.timestamp_nanos_opt())
+    }
+
+    #[getter]
+    fn mtime(&self) -> Option<f64> {
+        self.mtime_ns().map(|ns| ns as f64 / 1e9)
+    }
+}
+
+/// A clone of the bound FileIO shares its operator, caches and REST provider.
+#[pyclass(name = "FileIO", module = "pypaimon_rust", frozen)]
+pub(crate) struct PyFileIO(pub(crate) FileIO);
+
+#[pymethods]
+impl PyFileIO {
+    fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
+        py.detach(|| runtime().block_on(self.0.get_status(path)))
+            .map(PyFileStatus)
+            .map_err(|e| {
+                if e.is_file_not_found() {
+                    PyFileNotFoundError::new_err(path.to_owned())
+                } else {
+                    to_py_err(e)
+                }
+            })
+    }
+
+    fn list_status(&self, py: Python<'_>, path: &str) -> PyResult<Vec<PyFileStatus>> {
+        Ok(execute(py, self.0.list_status(path))?
+            .into_iter()
+            .map(PyFileStatus)
+            .collect())
+    }
+
+    fn exists(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
+        execute(py, self.0.exists(path))
+    }
+
+    fn new_input_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyBlobInputStream> {
+        let status = self.get_file_status(py, path)?.0;
+        if status.is_dir {
+            return Err(pyo3::exceptions::PyIsADirectoryError::new_err(status.path));
+        }
+        Ok(PyBlobInputStream::from_stream(
+            paimon::table::BlobStream::from_file(self.0.clone(), status),
+        ))
+    }
+
+    fn new_output_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyOutputStream> {
+        let output = self.0.new_output(path).map_err(to_py_err)?;
+        let writer = execute(py, output.writer())?;
+        Ok(PyOutputStream {
+            writer: Mutex::new(Some(writer)),
+            position: 0,
+        })
+    }
+
+    fn mkdirs(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
+        execute(py, self.0.mkdirs(path))?;
+        Ok(true)
+    }
+
+    #[pyo3(signature = (path, recursive=false))]
+    fn delete(&self, py: Python<'_>, path: &str, recursive: bool) -> PyResult<bool> {
+        if recursive {
+            execute(py, self.0.delete_dir(path))?;
+        } else {
+            execute(py, self.0.delete_file(path))?;
+        }
+        Ok(true)
+    }
+
+    fn rename(&self, py: Python<'_>, src: &str, dst: &str) -> PyResult<bool> {
+        if self.exists(py, dst)? {
+            return Ok(false);
+        }
+        execute(py, self.0.rename(src, dst))?;
+        Ok(true)
+    }
+
+    #[pyo3(signature = (src, dst, overwrite=false))]
+    fn copy_file(&self, py: Python<'_>, src: &str, dst: &str, overwrite: bool) -> PyResult<()> {
+        if !overwrite && self.exists(py, dst)? {
+            return Err(PyFileExistsError::new_err(dst.to_owned()));
+        }
+        execute(py, self.0.copy_file(src, dst))
+    }
+    fn create_blob_presigned_url(
+        &self,
+        py: Python<'_>,
+        table_root: &str,
+        descriptor: &[u8],
+        validity: Duration,
+    ) -> PyResult<String> {
+        let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
+        execute(
+            py,
+            self.0
+                .create_blob_presigned_url(table_root, &descriptor, validity),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (table_root, descriptor, plan, validity, *, staging_prefix=None, internal=false))]
+    fn create_video_presigned_url(
+        &self,
+        py: Python<'_>,
+        table_root: &str,
+        descriptor: &[u8],
+        plan: CopyPlan<'_>,
+        validity: Duration,
+        staging_prefix: Option<&str>,
+        internal: bool,
+    ) -> PyResult<PyPresignedVideo> {
+        let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
+        let clip = VideoClip {
+            descriptor: &descriptor,
+            header: plan.header.as_bytes(),
+            offset: plan.offset,
+            length: plan.length,
+            staging_prefix,
+            internal,
+        };
+        let video = execute(
+            py,
+            self.0
+                .create_video_presigned_url(table_root, clip, validity),
+        )?;
+        Ok(PyPresignedVideo {
+            url: video.url.clone(),
+            video: Some(video),
+        })
+    }
+}
+
+#[derive(FromPyObject)]
+struct CopyPlan<'py> {
+    header: Bound<'py, pyo3::types::PyBytes>,
+    offset: u64,
+    length: u64,
+}
+
+#[pyclass(name = "PresignedVideo", module = "pypaimon_rust")]
+pub(crate) struct PyPresignedVideo {
+    #[pyo3(get)]
+    url: String,
+    video: Option<PresignedVideo>,
+}
+
+#[pymethods]
+impl PyPresignedVideo {
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if let Some(video) = self.video.take() {
+            execute(py, video.close())?;
+        }
+        Ok(())
+    }
+}
+
+#[pyclass(module = "pypaimon_rust", name = "OutputStream")]
+struct PyOutputStream {
+    writer: Mutex<Option<Box<dyn FileWrite>>>,
+    position: u64,
+}
+
+impl PyOutputStream {
+    fn writer(&mut self) -> PyResult<&mut Box<dyn FileWrite>> {
+        self.writer
+            .get_mut()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("I/O operation on closed file."))
+    }
+}
+
+#[pymethods]
+impl PyOutputStream {
+    #[getter]
+    fn closed(&mut self) -> bool {
+        self.writer.get_mut().unwrap().is_none()
+    }
+
+    fn writable(&mut self) -> bool {
+        !self.closed()
+    }
+
+    fn tell(&mut self) -> PyResult<u64> {
+        self.writer()?;
+        Ok(self.position)
+    }
+
+    fn write(&mut self, py: Python<'_>, data: &[u8]) -> PyResult<usize> {
+        execute(py, self.writer()?.write(Bytes::copy_from_slice(data)))?;
+        self.position += data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self, py: Python<'_>) -> PyResult<()> {
+        execute(py, self.writer()?.flush())
+    }
+
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if let Some(mut writer) = self.writer.get_mut().unwrap().take() {
+            execute(py, writer.close())?;
+        }
+        Ok(())
+    }
+
+    fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
+        slf.writer()?;
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _ty: &Bound<'_, PyAny>,
+        _value: &Bound<'_, PyAny>,
+        _tb: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.close(py)
+    }
+}

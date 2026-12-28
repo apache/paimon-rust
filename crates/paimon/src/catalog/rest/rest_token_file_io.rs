@@ -105,23 +105,32 @@ impl RESTTokenFileIO {
     }
 
     async fn current_file_io(&self) -> Result<FileIO> {
-        self.file_io_for(0).await
+        Ok(self.file_io_for(0).await?.0)
     }
 
-    #[cfg(feature = "internal-api")]
-    pub(crate) async fn current_token(&self, minimum_validity_ms: i64) -> Result<RESTToken> {
-        self.file_io_for(minimum_validity_ms).await?;
-        Ok(self
-            .state
-            .read()
-            .await
-            .as_ref()
-            .expect("initialized by file_io_for")
-            .token
-            .clone())
+    #[cfg(feature = "storage-oss")]
+    pub(crate) async fn signing_file_io(
+        &self,
+        root: &str,
+        validity_ms: i64,
+    ) -> Result<(FileIO, i64)> {
+        if self.path != root {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Table root does not match RESTTokenFileIO bound table root".into(),
+            });
+        }
+        let (io, expiry) = self.file_io_for(validity_ms).await?;
+        if expiry.saturating_sub(chrono::Utc::now().timestamp_millis()) < validity_ms {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Requested URL validity exceeds the remaining REST credential lifetime"
+                    .into(),
+            });
+        }
+        Ok((io, expiry))
     }
 
-    async fn file_io_for(&self, minimum_validity_ms: i64) -> Result<FileIO> {
+    // Keep the expiry paired with the operator selected under the same lock.
+    async fn file_io_for(&self, minimum_validity_ms: i64) -> Result<(FileIO, i64)> {
         if let Some(file_io) = self.valid_file_io(minimum_validity_ms).await {
             return Ok(file_io);
         }
@@ -140,11 +149,12 @@ impl RESTTokenFileIO {
             _ => self.refresh_token().await?,
         };
         let file_io = self.build_static_file_io(&token)?;
+        let expiry = token.expire_at_millis;
         *self.state.write().await = Some(TokenState {
             token,
             file_io: file_io.clone(),
         });
-        Ok(file_io)
+        Ok((file_io, expiry))
     }
 
     #[cfg(feature = "internal-api")]
@@ -154,13 +164,13 @@ impl RESTTokenFileIO {
         (!Self::expires_within(token, 0)).then(|| token.clone())
     }
 
-    async fn valid_file_io(&self, minimum_validity_ms: i64) -> Option<FileIO> {
+    async fn valid_file_io(&self, minimum_validity_ms: i64) -> Option<(FileIO, i64)> {
         self.state
             .read()
             .await
             .as_ref()
             .filter(|state| !Self::expires_within(&state.token, minimum_validity_ms))
-            .map(|state| state.file_io.clone())
+            .map(|state| (state.file_io.clone(), state.token.expire_at_millis))
     }
 
     fn build_static_file_io(&self, token: &RESTToken) -> Result<FileIO> {
@@ -557,6 +567,32 @@ mod tests {
         assert_eq!(before.cache_key().unwrap(), after.cache_key().unwrap());
         let after_index = io.global_index_cache.context().for_file(&after, 4);
         assert_eq!(before_index.key, after_index.key);
+        server.abort();
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn signing_requires_a_matching_root_and_sufficient_lifetime() {
+        let (options, api, requests, server) = token_api().await;
+        let cache = file_io_cache(&options);
+        let io = RESTTokenFileIO::new(
+            Identifier::new("database", "table"),
+            "/table".into(),
+            options,
+            api,
+            None,
+            cache,
+        );
+        assert!(io.signing_file_io("/other", 1).await.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        let hour = TOKEN_EXPIRATION_SAFE_TIME_MILLIS;
+        // The first token only covers half an hour. Never hand it to a one-hour signer.
+        assert!(io.signing_file_io("/table", hour).await.is_err());
+        io.signing_file_io("/table", hour).await.unwrap();
+        io.signing_file_io("/table", hour).await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(io.signing_file_io("/table", 3 * hour).await.is_err());
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
         server.abort();
     }
 

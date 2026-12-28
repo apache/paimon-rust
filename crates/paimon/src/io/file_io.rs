@@ -127,6 +127,8 @@ enum FileIOBackend {
 
 #[derive(Clone)]
 pub struct FileIO {
+    #[cfg(feature = "storage-oss")]
+    pub(super) oss_signing: Option<Arc<super::oss_presign::SigningOptions>>,
     backend: FileIOBackend,
     cache_namespace: Arc<str>,
     cache: Option<Arc<LocalCache>>,
@@ -419,7 +421,7 @@ impl FileIO {
         self.with_internal_provider(provider, true)
     }
 
-    #[cfg(feature = "internal-api")]
+    #[cfg(any(feature = "internal-api", feature = "storage-oss"))]
     pub(crate) fn provider_as<T: 'static>(&self) -> Option<&T> {
         match &self.backend {
             FileIOBackend::Provider { provider, .. } => {
@@ -434,6 +436,10 @@ impl FileIO {
         provider: Arc<dyn FileIOProvider>,
         requires_parent_dir: bool,
     ) -> Self {
+        #[cfg(feature = "storage-oss")]
+        {
+            self.oss_signing = None;
+        }
         self.backend = FileIOBackend::Provider {
             provider,
             requires_parent_dir,
@@ -1424,6 +1430,14 @@ impl FileIOBuilder {
             .take()
             .map(Ok)
             .unwrap_or_else(|| GlobalIndexCacheContext::from_props(&self.props))?;
+        #[cfg(feature = "storage-oss")]
+        let oss_signing = (self.provider.is_none()
+            && self.operator.is_none()
+            && self
+                .scheme_str
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("oss")))
+        .then(|| Arc::new(super::oss_presign::SigningOptions::new(&self.props)));
         let backend = if let Some(provider) = self.provider.take() {
             if self.operator.is_some() {
                 return Err(Error::ConfigInvalid {
@@ -1438,6 +1452,8 @@ impl FileIOBuilder {
             FileIOBackend::Storage(Arc::new(Storage::build(self)?))
         };
         Ok(FileIO {
+            #[cfg(feature = "storage-oss")]
+            oss_signing,
             backend,
             cache_namespace,
             cache,
