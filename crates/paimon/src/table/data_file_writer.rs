@@ -233,6 +233,14 @@ impl DataFileWriter {
 
     /// Write a RecordBatch. Rolls when either target size or row count is reached.
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.write_deferred(batch).await? {
+            self.roll_file();
+        }
+        Ok(())
+    }
+
+    /// Let the group writer choose when to roll after reaching a file limit.
+    pub(super) async fn write_deferred(&mut self, batch: &RecordBatch) -> Result<bool> {
         let result = self.write_batch(batch).await;
         if (self.index_options.is_some() || self.row_sidecar_enabled) && result.is_err() {
             self.abort().await;
@@ -240,9 +248,9 @@ impl DataFileWriter {
         result
     }
 
-    async fn write_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+    async fn write_batch(&mut self, batch: &RecordBatch) -> Result<bool> {
         if batch.num_rows() == 0 {
-            return Ok(());
+            return Ok(false);
         }
 
         super::inline_blob::validate_inline_blob_columns(batch, &self.format_options)?;
@@ -261,11 +269,8 @@ impl DataFileWriter {
 
         // Like Java's bundled write, a batch stays intact even if it crosses
         // the limit. The next batch opens a new file.
-        if self.current_row_count >= self.target_file_row_num
-            || self.current_writer.as_ref().unwrap().num_bytes() as i64 >= self.target_file_size
-        {
-            self.roll_file();
-        }
+        let reached_target = self.current_row_count >= self.target_file_row_num
+            || self.current_writer.as_ref().unwrap().num_bytes() as i64 >= self.target_file_size;
 
         if let Some(writer) = self.current_writer.as_mut() {
             // Dictionary encoding may be much smaller than the retained input.
@@ -277,11 +282,7 @@ impl DataFileWriter {
             }
         }
 
-        Ok(())
-    }
-
-    pub(super) fn has_open_file(&self) -> bool {
-        self.current_writer.is_some()
+        Ok(reached_target)
     }
 
     async fn open_new_file(&mut self, schema: arrow_schema::SchemaRef) -> Result<()> {
