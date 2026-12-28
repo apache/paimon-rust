@@ -18,13 +18,15 @@
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.data import VideoFrameDescriptor, video_spans
+from pypaimon_rust.data import VideoFrameDescriptor, lerobot_video_spans
 
 
-def test_video_spans():
+def test_lerobot_video_spans():
     frames = [VideoFrameDescriptor("file:///video", 0, 42, i).serialize() for i in range(3)]
     data = pa.record_batch({"episode_index": [2, 2, 2], "frame_index": pa.array([3, 1, 0], pa.int32()),
                             "view": [frames[2], frames[1], frames[0]]})
-    assert video_spans(data, ["view"]) == [(2, 0, 2, [frames[0]]), (2, 3, 1, [frames[2]])]
+    first, second = lerobot_video_spans(data, ["view"])
+    assert (first.episode_index, first.frame_index, first.frame_count, first.first_frames) == (2, 0, 2, [frames[0]])
+    assert (second.episode_index, second.frame_index, second.frame_count, second.first_frames) == (2, 3, 1, [frames[2]])
     with pytest.raises(ValueError, match="discontinuous"):
-        video_spans(data.set_column(2, "view", pa.array(frames)), ["view"])
+        lerobot_video_spans(data.set_column(2, "view", pa.array(frames)), ["view"])

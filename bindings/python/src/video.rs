@@ -309,16 +309,22 @@ impl PyVideoFormatWriter {
     }
 }
 
-type VideoSpan = (i64, i64, usize, Vec<Py<PyBytes>>);
+#[pyclass(module = "pypaimon_rust.data", frozen, get_all)]
+struct LeRobotVideoSpan {
+    episode_index: i64,
+    frame_index: i64,
+    frame_count: usize,
+    first_frames: Vec<Vec<u8>>,
+}
 
 /// Collapse consecutive logical frames into a single physical range per
 /// view. No payloads are opened, and only the range heads cross into Python.
 #[pyfunction]
-fn video_spans(
+fn lerobot_video_spans(
     py: Python<'_>,
     batch: &Bound<'_, PyAny>,
     columns: Vec<String>,
-) -> PyResult<Vec<VideoSpan>> {
+) -> PyResult<Vec<LeRobotVideoSpan>> {
     use arrow::array::{Array, AsArray, Int64Array};
     use arrow::datatypes::DataType;
     use arrow::pyarrow::FromPyArrow;
@@ -384,32 +390,22 @@ fn video_spans(
                 }
                 heads.push(head.serialize());
             }
-            spans.push((episode.value(first), frame.value(first), end - start, heads));
+            spans.push(LeRobotVideoSpan {
+                episode_index: episode.value(first),
+                frame_index: frame.value(first),
+                frame_count: end - start,
+                first_frames: heads,
+            });
             start = end;
         }
         Ok(spans)
-    })
-    .map(|spans| {
-        spans
-            .into_iter()
-            .map(|(ep, first, len, heads)| {
-                (
-                    ep,
-                    first,
-                    len,
-                    heads
-                        .into_iter()
-                        .map(|head| PyBytes::new(py, &head).unbind())
-                        .collect(),
-                )
-            })
-            .collect()
     })
 }
 
 pub(crate) fn register_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let data = module.getattr("data")?.cast_into::<PyModule>()?;
-    data.add_function(wrap_pyfunction!(video_spans, &data)?)?;
+    data.add_class::<LeRobotVideoSpan>()?;
+    data.add_function(wrap_pyfunction!(lerobot_video_spans, &data)?)?;
     data.add_class::<PyVideoFrameDescriptor>()?;
     data.add_class::<PyVideoFormatWriter>()
 }
