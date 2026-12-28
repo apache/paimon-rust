@@ -2595,9 +2595,6 @@ impl<'a> PaimonTableScan<'a> {
         // Unconditional: unrelated to query-auth.
         core_options.ensure_type_paimon_served(&self.table.identifier().full_name())?;
         core_options.validate_scan_options()?;
-        if self.table.single_branch_scan {
-            core_options.ensure_single_branch_scan()?;
-        }
         core_options.validate_data_file_path_directory()?;
         // Timestamp windows bypass point-snapshot resolution but must still
         // reject a schema whose captured selection was invalidated by a copy.

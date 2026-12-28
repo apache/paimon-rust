@@ -337,7 +337,6 @@ pub struct Table {
     snapshot_hint: Arc<std::sync::atomic::AtomicI64>,
     branch: String,
     branch_reference: bool,
-    single_branch_scan: bool,
     /// Minted only by [`RESTEnv::build_table`]; a [`Table::new`] handle cannot
     /// replay a grant.
     query_auth_session: Option<u64>,
@@ -381,19 +380,12 @@ impl Table {
             query_auth_session: None,
             rest_env,
             object_table: None,
-            single_branch_scan: false,
             filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
         }
-    }
-
-    #[cfg(feature = "hive")]
-    pub(crate) fn with_single_branch_scan(mut self) -> Self {
-        self.single_branch_scan = true;
-        self
     }
 
     pub(crate) fn with_filesystem_catalog(mut self, catalog: &FileSystemCatalog) -> Self {
@@ -458,7 +450,6 @@ impl Table {
             query_auth_session: None,
             rest_env: None,
             object_table: None,
-            single_branch_scan: false,
             filesystem_catalog: None,
             external_rest_uuid: None,
             time_traveled: false,
@@ -896,7 +887,6 @@ impl Table {
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
             object_table: self.object_table.clone(),
-            single_branch_scan: self.single_branch_scan,
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: self.time_traveled,
@@ -1338,7 +1328,6 @@ impl Table {
             query_auth_session: self.query_auth_session,
             rest_env: self.rest_env.clone(),
             object_table: self.object_table.clone(),
-            single_branch_scan: self.single_branch_scan,
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             time_traveled: false,

@@ -51,14 +51,6 @@ async fn factory_and_read_only_ddl() -> Result<()> {
             Err(Error::ConfigInvalid { .. })
         ));
     }
-    for key in ["scan.primary-branch", "scan.fallback-branch"] {
-        let mut invalid = opts.clone();
-        invalid.set(key, "dev");
-        assert!(matches!(
-            HiveCatalog::new(invalid),
-            Err(Error::Unsupported { .. })
-        ));
-    }
     opts.remove("uri");
     assert!(HiveCatalog::new(opts).is_err());
     Ok(())
@@ -111,13 +103,6 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].column(0), batch.column(0));
 
-    for key in ["scan.primary-branch", "scan.fallback-branch"] {
-        let configured = view.copy_with_options(HashMap::from([(key.into(), "dev".into())]));
-        assert!(matches!(
-            configured.new_read_builder().new_scan().plan().await,
-            Err(Error::Unsupported { .. })
-        ));
-    }
     let branch = Identifier::new("db", "t$branch_dev");
     hms.sd.location = Some(table.location().into());
     hms.parameters
@@ -143,21 +128,8 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
         .insert("paimon_location".into(), table.location().into());
     hms.sd.location = Some("unused".into());
     let hive = HiveCatalog::new(opts)?;
-    let cached = hive.open_table(&id, hms.clone()).await?;
+    let cached = hive.open_table(&id, hms).await?;
     assert_eq!(cached.location(), table.location());
     assert!(cached.file_io().has_local_cache());
-    fs.alter_table(
-        &id,
-        vec![SchemaChange::set_option(
-            "scan.fallback-branch".into(),
-            "dev".into(),
-        )],
-        false,
-    )
-    .await?;
-    assert!(matches!(
-        hive.open_table(&id, hms).await,
-        Err(Error::Unsupported { .. })
-    ));
     Ok(())
 }

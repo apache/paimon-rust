@@ -26,7 +26,7 @@ use hive_metastore::{model::Table as HiveTable, Client};
 use super::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
 use crate::io::cache::{create_local_cache, LocalCache};
 use crate::io::FileIO;
-use crate::spec::{CoreOptions, Schema, SchemaChange};
+use crate::spec::{Schema, SchemaChange};
 use crate::table::{SchemaManager, Table};
 use crate::{CatalogOptions, Error, Options, Result};
 
@@ -72,7 +72,6 @@ fn is_paimon(table: &HiveTable) -> bool {
 impl HiveCatalog {
     /// Configure a warehouse and one or more comma-separated Thrift URIs.
     pub fn new(options: Options) -> Result<Self> {
-        CoreOptions::new(options.to_map()).ensure_single_branch_scan()?;
         let required = |key: &str| {
             options
                 .get(key)
@@ -138,7 +137,6 @@ impl HiveCatalog {
             manager = manager.with_branch(parsed.branch_or_default());
         }
         let schema = manager.latest().await?.ok_or_else(missing)?;
-        schema.core_options().ensure_single_branch_scan()?;
         schema
             .core_options()
             .ensure_type_paimon_served(&id.full_name())?;
@@ -149,7 +147,6 @@ impl HiveCatalog {
             schema.as_ref().clone(),
             parsed.branch_or_default(),
         )
-        .map(Table::with_single_branch_scan)
     }
 }
 
