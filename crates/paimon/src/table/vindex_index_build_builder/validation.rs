@@ -16,25 +16,12 @@
 // under the License.
 
 use crate::spec::{DataField, FileKind, IndexManifestEntry};
-use crate::table::global_index_build_common::vector::{
-    find_index_field as find_vector_index_field,
-    validate_vector_field as validate_common_vector_field,
+pub(super) use crate::table::global_index_build_common::vector::{
+    find_index_field, validate_vector_field,
 };
 use crate::table::Table;
 use crate::vindex::pkvector::metric::VectorSearchMetric;
 use crate::{Error, Result};
-
-pub(super) fn find_index_field<'a>(table: &'a Table, column: &str) -> Result<&'a DataField> {
-    find_vector_index_field(table, column)
-}
-
-pub(super) fn validate_vector_field(field: &DataField) -> Result<()> {
-    if crate::vindex::multi_vector::embedding_type(field.data_type()).is_some() {
-        Ok(())
-    } else {
-        validate_common_vector_field(field, "vindex")
-    }
-}
 
 // A mixed-metric index would fail on the first search after commit.
 pub(super) async fn validate_incremental_metric<'a>(

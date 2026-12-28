@@ -18,11 +18,12 @@
 //! Shared shard planning for contiguous vector global indexes.
 
 use crate::spec::{
-    bucket_dir_name, BinaryRow, CoreOptions, DataField, DataFileMeta, DataType, FileKind,
-    ManifestEntry, PartitionComputer,
+    bucket_dir_name, BinaryRow, CoreOptions, DataField, DataFileMeta, FileKind, ManifestEntry,
+    PartitionComputer,
 };
 use crate::table::source::exclude_row_ranges;
 use crate::table::{merge_row_ranges, RowRange, Table};
+use crate::vindex::multi_vector;
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -52,24 +53,17 @@ pub(crate) fn find_index_field<'a>(table: &'a Table, column: &str) -> Result<&'a
 }
 
 pub(crate) fn is_vector_field(field: &DataField) -> bool {
-    let is_array_float = matches!(
-        field.data_type(),
-        DataType::Array(array) if matches!(array.element_type(), DataType::Float(_))
-    );
-    let is_vector_float = matches!(
-        field.data_type(),
-        DataType::Vector(vector) if matches!(vector.element_type(), DataType::Float(_))
-    );
-    is_array_float || is_vector_float
+    let ty = field.data_type();
+    multi_vector::is_embedding(ty) || multi_vector::embedding_type(ty).is_some()
 }
 
-pub(crate) fn validate_vector_field(field: &DataField, index_name: &str) -> Result<()> {
+pub(crate) fn validate_vector_field(field: &DataField) -> Result<()> {
     if !is_vector_field(field) {
         return Err(Error::DataInvalid {
             message: format!(
-                "{index_name} index requires ARRAY<FLOAT> or VECTOR<FLOAT> column, got {:?} for column '{}'",
-                field.data_type(),
-                field.name()
+                "'{}' must be a FLOAT vector column or an array of FLOAT vectors, got {:?}",
+                field.name(),
+                field.data_type()
             ),
             source: None,
         });

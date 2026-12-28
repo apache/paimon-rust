@@ -272,13 +272,29 @@ fn test_planner_rejects_missing_first_row_id() {
 }
 
 #[test]
-fn test_validate_vector_field_accepts_array_float() {
-    let field = DataField::new(
-        0,
-        "embedding".to_string(),
-        DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
-    );
-    assert!(validate_vector_field(&field).is_ok());
+fn test_validate_vector_field() {
+    use crate::spec::VectorType;
+    let array = |ty| DataType::Array(ArrayType::new(ty));
+    let vector = |ty| DataType::Vector(VectorType::new(2, ty).unwrap());
+    let float = DataType::Float(FloatType::new());
+    let int = DataType::Int(IntType::new());
+    for (ty, supported) in [
+        (array(float.clone()), true),
+        (vector(float.clone()), true),
+        (array(array(float.clone())), true),
+        (array(vector(float.clone())), true),
+        (array(array(array(float))), false),
+        (int.clone(), false),
+        (array(int.clone()), false),
+        (array(vector(int)), false),
+    ] {
+        let field = DataField::new(0, "embedding".into(), ty);
+        assert_eq!(
+            validate_vector_field(&field).is_ok(),
+            supported,
+            "{field:?}"
+        );
+    }
 }
 
 fn vector_batch(rows: Vec<Option<Vec<Option<f32>>>>, row_ids: Vec<Option<i64>>) -> RecordBatch {

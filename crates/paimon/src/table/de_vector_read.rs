@@ -19,10 +19,11 @@
 
 use crate::io::FileIO;
 use crate::spec::{
-    row_id_data_field, CoreOptions, DataField, DataType, FileKind, GlobalIndexSearchMode,
-    IndexFileMeta, IndexManifestEntry, Predicate, ROW_ID_FIELD_NAME,
+    row_id_data_field, CoreOptions, DataField, FileKind, GlobalIndexSearchMode, IndexFileMeta,
+    IndexManifestEntry, Predicate, ROW_ID_FIELD_NAME,
 };
 use crate::table::de_vector_scan::DeVectorScanPlan;
+use crate::table::global_index_build_common::vector::validate_vector_field;
 use crate::table::global_index_scanner::{
     deleted_row_ranges_for_data_evolution_dvs, scalar_search_field_id,
     search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
@@ -162,26 +163,7 @@ impl DeVectorRead {
                 message: format!("vector search column '{vector_column}' does not exist"),
                 source: None,
             })?;
-        // Require a FLOAT-element vector column: `ARRAY<FLOAT>` or `VECTOR<FLOAT>`,
-        // matching the element type the vector index/search operates on. An
-        // `ARRAY<INT>` (or any non-float element) is not a searchable vector column.
-        let is_float_vector = match field.data_type() {
-            DataType::Vector(t) => matches!(t.element_type(), DataType::Float(_)),
-            DataType::Array(t) => matches!(t.element_type(), DataType::Float(_)),
-            _ => false,
-        };
-        if !is_float_vector
-            && crate::vindex::multi_vector::embedding_type(field.data_type()).is_none()
-        {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "vector search column '{vector_column}' must be a FLOAT vector column \
-                     (ARRAY<FLOAT> or VECTOR<FLOAT>), got {:?}",
-                    field.data_type()
-                ),
-                source: None,
-            });
-        }
+        validate_vector_field(field)?;
 
         resolve_materialize_read_type(table, projection)
     }

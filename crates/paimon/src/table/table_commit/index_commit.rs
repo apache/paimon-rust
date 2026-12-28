@@ -23,6 +23,7 @@
 use super::*;
 use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
+use crate::table::global_index_build_common::vector::is_vector_field;
 use crate::table::global_index_types::{
     builtin_global_index_type, builtin_vector_index_type, global_index_identity_type,
     sorted_run_key, sorted_run_type,
@@ -587,10 +588,7 @@ pub(super) fn is_vector_column(table: &Table, id: i32) -> bool {
         .fields()
         .iter()
         .find(|field| field.id() == id)
-        .is_some_and(|field| {
-            crate::table::global_index_build_common::vector::is_vector_field(field)
-                || crate::vindex::multi_vector::embedding_type(field.data_type()).is_some()
-        })
+        .is_some_and(is_vector_field)
 }
 
 pub(super) async fn vector_metric(

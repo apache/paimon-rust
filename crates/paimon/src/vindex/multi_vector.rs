@@ -28,12 +28,15 @@ pub(crate) fn embedding_type(data_type: &DataType) -> Option<&DataType> {
         return None;
     };
     let inner = array.element_type();
-    let is_embedding = match inner {
+    is_embedding(inner).then_some(inner)
+}
+
+pub(crate) fn is_embedding(data_type: &DataType) -> bool {
+    match data_type {
         DataType::Vector(vector) => matches!(vector.element_type(), DataType::Float(_)),
         DataType::Array(array) => matches!(array.element_type(), DataType::Float(_)),
         _ => false,
-    };
-    is_embedding.then_some(inner)
+    }
 }
 
 pub(crate) fn validate_queries(queries: &[&[f32]], width: Option<usize>) -> Result<()> {
