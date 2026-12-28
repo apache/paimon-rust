@@ -1103,11 +1103,11 @@ class BatchTableUpdate:
     ) -> List[CommitMessage]:
         """Prepare partition metadata deletes or matching row deletion vectors in core."""
         ...
-    def upsert_by_arrow_with_key(
-        self, table: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch]], upsert_keys: List[str]
+    def upsert_by_key(
+        self, data: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch], Sequence[Dict[str, Any]]],
+        upsert_keys: List[str]
     ) -> List[CommitMessage]:
-        """Prepare one key upsert. Batches may have different non-key fields;
-        appended rows in each partition must share a field set."""
+        """Match named rows or Arrow batches by key. Commit the returned messages once."""
         ...
 
 class TableUpdateByRowId:
@@ -1181,11 +1181,11 @@ class StreamTableUpdate:
     def delete_by_predicate(
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
     ) -> List[CommitMessage]: ...
-    def upsert_by_arrow_with_key(
-        self, table: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch]],
-        upsert_keys: List[str], commit_identifier: int
+    def upsert_by_key(
+        self, data: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch], Sequence[Dict[str, Any]]],
+        upsert_keys: List[str]
     ) -> List[CommitMessage]:
-        """Prepare one stream upsert; commit with the same identifier."""
+        """Match named rows or Arrow batches by key. Commit the returned messages once."""
         ...
 
 class StreamTableWrite:

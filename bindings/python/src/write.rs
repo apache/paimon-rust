@@ -923,14 +923,21 @@ impl UpdateContext {
         })
     }
 
-    fn upsert_by_arrow_with_key(
+    fn upsert_by_key(
         &self,
         py: Python<'_>,
-        input: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
         keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let batches = arrow_upsert_batches(input)?;
+        let batches = if !data.hasattr("to_batches")?
+            && !data.is_empty()?
+            && data.get_item(0)?.is_instance_of::<PyDict>()
+        {
+            crate::upsert::batches(self.table.schema(), &data.extract::<Vec<_>>()?, &keys)?
+        } else {
+            arrow_upsert_batches(data)?
+        };
         let messages = py
             .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
             .map_err(to_callback_error)?;
@@ -1399,17 +1406,13 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
-    fn upsert_by_arrow_with_key(
+    fn upsert_by_key(
         &self,
         py: Python<'_>,
-        table: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
-        commit_identifier: i64,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        // The stream committer applies the identifier to the returned messages.
-        let _ = commit_identifier;
-        self.context
-            .upsert_by_arrow_with_key(py, table, upsert_keys)
+        self.context.upsert_by_key(py, data, upsert_keys)
     }
 
     fn delete_by_row_id(
@@ -1552,14 +1555,13 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
-    fn upsert_by_arrow_with_key(
+    fn upsert_by_key(
         &self,
         py: Python<'_>,
-        table: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context
-            .upsert_by_arrow_with_key(py, table, upsert_keys)
+        self.context.upsert_by_key(py, data, upsert_keys)
     }
 
     fn delete_by_row_id(
@@ -2306,7 +2308,7 @@ for builder, identifier in [(batch, None), (stream, 7)]:
     assert update.with_plan(Plan(None, [])) is update
     options = {} if identifier is None else {'commit_identifier': identifier}
     operations = [
-        lambda: update.upsert_by_arrow_with_key(ExplodingInput(), ['id'], **options),
+        lambda: update.upsert_by_key(ExplodingInput(), ['id']),
         lambda: update.merge_into(ExplodingInput(), on=[], when_matched=[], when_not_matched=[], **options),
     ]
     for operation in operations:
@@ -3320,14 +3322,14 @@ invalid = source.slice(0, 1)
             .unwrap();
             let source = locals.get_item("source").unwrap().unwrap();
             let messages = context
-                .upsert_by_arrow_with_key(py, &source, vec!["id".into()])
+                .upsert_by_key(py, &source, vec!["id".into()])
                 .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].inner.new_files.len(), 1);
             assert_eq!(messages[0].inner.new_files[0].row_count, 1);
             let invalid = locals.get_item("invalid").unwrap().unwrap();
             let error = context
-                .upsert_by_arrow_with_key(py, &invalid, vec!["id".into()])
+                .upsert_by_key(py, &invalid, vec!["id".into()])
                 .err()
                 .expect("a surviving NULL must still fail the declared target schema")
                 .to_string();

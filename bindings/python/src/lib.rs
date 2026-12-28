@@ -52,6 +52,7 @@ mod system_table;
 mod table;
 mod udf;
 mod update_assignment;
+mod upsert;
 mod variant;
 mod vector_search;
 mod video;
