@@ -80,13 +80,7 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
         Arc::new(Int32Array::from(vec![7, 7])) as arrow_array::ArrayRef,
     )])
     .unwrap();
-    let writer = table.new_write_builder();
-    let mut write = writer.new_write()?;
-    write.write_arrow_batch(&batch).await?;
-    writer
-        .new_commit()
-        .commit(write.prepare_commit().await?)
-        .await?;
+    write_batch(&table, &batch).await?;
     fs.create_branch(&id, "dev", None).await?;
 
     let hive = HiveCatalog::new(opts.clone())?;
@@ -99,15 +93,7 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     hms.sd.output_format = "org.apache.paimon.hive.mapred.PaimonOutputFormat".into();
     let view = hive.open_table(&id, hms.clone()).await?;
     assert_eq!(view.location(), table.location());
-    let read = view.new_read_builder();
-    let plan = read.new_scan().plan().await?;
-    let batches: Vec<_> = read
-        .new_read()?
-        .to_arrow(plan.splits())?
-        .try_collect()
-        .await?;
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].column(0), batch.column(0));
+    assert_batch(&view, &batch).await?;
 
     let branch = Identifier::new("db", "t$branch_dev");
     hms.sd.location = Some(table.location().into());
@@ -137,5 +123,78 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     let cached = hive.open_table(&id, hms).await?;
     assert_eq!(cached.location(), table.location());
     assert!(cached.file_io().has_local_cache());
+    Ok(())
+}
+
+#[tokio::test]
+async fn blob_views_require_explicit_reference_reads() -> Result<()> {
+    use crate::spec::{BlobType, BlobViewStruct};
+    use arrow_array::LargeBinaryArray;
+
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path().to_str().unwrap());
+    let fs = FileSystemCatalog::new(opts.clone())?;
+    let hive = HiveCatalog::new(opts)?;
+    let id = Identifier::new("db", "views");
+    fs.create_database("db", false, HashMap::new()).await?;
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("picture", DataType::Blob(BlobType::new()))
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("blob-view-field", "picture")
+        .build()?;
+    fs.create_table(&id, schema, false).await?;
+    let mut hms = HiveTable::builder("db", "views").build();
+    hms.sd.input_format = "org.apache.paimon.hive.mapred.PaimonInputFormat".into();
+    hms.sd.output_format = "org.apache.paimon.hive.mapred.PaimonOutputFormat".into();
+    assert!(matches!(
+        hive.open_table(&id, hms.clone()).await,
+        Err(Error::Unsupported { message }) if message.contains("blob-view.resolve.enabled=false")
+    ));
+
+    fs.alter_table(
+        &id,
+        vec![SchemaChange::set_option(
+            "blob-view.resolve.enabled".into(),
+            "false".into(),
+        )],
+        false,
+    )
+    .await?;
+    let table = fs.get_table(&id).await?;
+    let reference = BlobViewStruct::new(Identifier::new("db", "src"), 1, 0).serialize()?;
+    let pictures = LargeBinaryArray::from(vec![Some(reference.as_slice())]);
+    let batch = RecordBatch::try_new(
+        crate::arrow::build_target_arrow_schema(table.schema().fields())?,
+        vec![Arc::new(Int32Array::from(vec![1])), Arc::new(pictures)],
+    )
+    .unwrap();
+    write_batch(&table, &batch).await?;
+    let view = hive.open_table(&id, hms).await?;
+    assert_batch(&view, &batch).await
+}
+
+async fn write_batch(table: &Table, batch: &RecordBatch) -> Result<()> {
+    let writer = table.new_write_builder();
+    let mut write = writer.new_write()?;
+    write.write_arrow_batch(batch).await?;
+    writer
+        .new_commit()
+        .commit(write.prepare_commit().await?)
+        .await?;
+    Ok(())
+}
+
+async fn assert_batch(view: &Table, batch: &RecordBatch) -> Result<()> {
+    let read = view.new_read_builder();
+    let plan = read.new_scan().plan().await?;
+    let batches: Vec<_> = read
+        .new_read()?
+        .to_arrow(plan.splits())?
+        .try_collect()
+        .await?;
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].columns(), batch.columns());
     Ok(())
 }

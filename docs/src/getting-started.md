@@ -383,6 +383,7 @@ let catalog = CatalogFactory::create(options).await?;
 Enable the `hive` feature to read Paimon tables registered in a Hive Metastore over plain Thrift.
 Use `location-in-properties=true` when Hive stores the path in `paimon_location`.
 Use `table$branch_dev` to read the `dev` branch. Primary/fallback scans are unsupported.
+Hive cannot resolve BLOB views. Set `blob-view.resolve.enabled=false` on the table to read references.
 Hive catalog DDL is unsupported. Use read-only storage credentials to prevent writes through returned tables.
 
 ```rust

@@ -137,9 +137,13 @@ impl HiveCatalog {
             manager = manager.with_branch(parsed.branch_or_default());
         }
         let schema = manager.latest().await?.ok_or_else(missing)?;
-        schema
-            .core_options()
-            .ensure_type_paimon_served(&id.full_name())?;
+        let options = schema.core_options();
+        options.ensure_type_paimon_served(&id.full_name())?;
+        if options.blob_view_resolve_enabled() && !options.blob_view_fields().is_empty() {
+            return Err(Error::Unsupported {
+                message: "Hive catalog cannot resolve BLOB views. Set blob-view.resolve.enabled=false to read references.".into(),
+            });
+        }
         Table::from_resolved_schema(
             io,
             Identifier::new(id.database(), parsed.table()),
