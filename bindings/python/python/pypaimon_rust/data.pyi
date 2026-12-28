@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import BinaryIO, Optional, Sequence
+from typing import BinaryIO, Iterator, Optional, Sequence
 
 import pyarrow
 
@@ -63,6 +63,8 @@ class VideoFormatWriter:
     def abort(self) -> None:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
+
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple]: ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
     """Build an Arrow schema with the nullability declared in Paimon field JSON."""
