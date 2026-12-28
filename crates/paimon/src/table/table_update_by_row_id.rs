@@ -38,6 +38,7 @@ pub struct RowIdPlan {
     plan: Plan,
     groups: Vec<(i64, i64, DataSplit)>,
     bucket_first_row_ids: Vec<i64>,
+    bucket_count: usize,
 }
 
 impl RowIdPlan {
@@ -123,6 +124,7 @@ impl RowIdPlan {
             plan,
             groups,
             bucket_first_row_ids,
+            bucket_count: buckets.len(),
         })
     }
 
@@ -132,6 +134,11 @@ impl RowIdPlan {
 
     pub fn groups(&self) -> &[(i64, i64, DataSplit)] {
         &self.groups
+    }
+
+    /// The first group in each partition/bucket is its routing representative.
+    pub fn bucket_count(&self) -> usize {
+        self.bucket_count
     }
 
     pub fn plan(&self) -> &Plan {
