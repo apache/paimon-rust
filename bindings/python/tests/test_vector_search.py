@@ -334,6 +334,18 @@ def test_vector_build_echoed_schema_retains_source_semantics(table, kind):
     assert sorted(_single(configured).execute().row_ids().values()) == pytest.approx([0, 1, 1])
 
 
+def test_range_build_ignores_inherited_centroid_fields(table):
+    fields = {"extra_fields": '{"id":"bitmap"}'}
+    options = {"ivf-flat.dimension": "2", "ivf-flat.nlist": "1", "ivf-flat.sharding": "range"}
+
+    def builder(source):
+        return source.new_global_index_build_builder().with_index_column("embedding").with_index_type("ivf-flat")
+
+    assert builder(table.copy(fields)).with_options(options).plan().shards()
+    with pytest.raises(ValueError, match="require centroid"):
+        builder(table).with_options({**options, **fields}).plan()
+
+
 def test_distributed_centroid_build_replaces_range_indexes(table):
     import pickle
     options = {'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.metric': 'cosine'}

@@ -158,7 +158,11 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         )?;
         effective.extend(defaults);
         effective.extend(user);
-        if !append_centroid {
+        // A table's centroid defaults do not apply to a range build. Like
+        // CreateGlobalIndexProcedure, reject explicit extra_fields on range.
+        if !append_centroid
+            && (centroid.is_some() || procedure.contains_key(centroid_scalar::EXTRA_FIELDS))
+        {
             let fields = centroid_scalar::parse_fields(self.table, column, &effective)?;
             if let Some(scalars) = centroid_scalar::ScalarBuild::from_fields(fields, &effective)? {
                 let centroid = centroid.as_mut().ok_or_else(|| {
