@@ -21,8 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, Int64Array};
-use arrow::datatypes::SchemaRef;
-use arrow::pyarrow::ToPyArrow;
+use arrow::datatypes::{Schema, SchemaRef};
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
@@ -43,7 +43,6 @@ use pyo3::{PyTraverseError, PyVisit};
 use tokio::sync::Notify;
 
 use crate::error::to_py_err;
-use crate::output_projection::OutputProjection;
 use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
@@ -169,7 +168,6 @@ pub struct PyReadBuilder {
     case_sensitive: bool,
     blob_parallelism: Option<usize>,
     include_row_kind: bool,
-    output: Option<OutputProjection>,
 }
 
 impl PyReadBuilder {
@@ -196,7 +194,6 @@ impl PyReadBuilder {
             case_sensitive: true,
             blob_parallelism: None,
             include_row_kind: false,
-            output: None,
         }
     }
 
@@ -208,7 +205,6 @@ impl PyReadBuilder {
             || self.row_ranges.is_some()
             || self.limit.is_some()
             || self.include_row_kind
-            || self.output.is_some()
             || self.blob_parallelism.is_some()
             || !self.case_sensitive
         {
@@ -344,17 +340,6 @@ impl PyReadBuilder {
         slf.projection = Some(columns);
         slf.read_type = None;
         slf
-    }
-
-    /// Project the authorized Arrow output. Each path identifies one output
-    /// column, in order, including rowkind when requested.
-    fn with_output_projection<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        paths: Vec<Vec<String>>,
-        schema: &Bound<'_, PyAny>,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.output = Some(OutputProjection::new(paths, schema)?);
-        Ok(slf)
     }
 
     /// Set the complete Paimon ROW read type, including nested field metadata.
@@ -561,7 +546,6 @@ impl PyReadBuilder {
             case_sensitive: self.case_sensitive,
             blob_parallelism: self.blob_parallelism,
             include_row_kind: self.include_row_kind,
-            output: self.output.clone(),
         }
     }
 }
@@ -1212,7 +1196,6 @@ pub struct PyTableRead {
     case_sensitive: bool,
     blob_parallelism: Option<usize>,
     include_row_kind: bool,
-    output: Option<OutputProjection>,
 }
 
 const DEFAULT_DESCRIPTOR_SPLIT_PARALLELISM: usize = 64;
@@ -1317,15 +1300,10 @@ impl PyTableRead {
             let splits = runtime()
                 .block_on(read.authorize_splits(&splits))
                 .map_err(to_py_err)?;
-            let stream = if self.include_row_kind {
-                read.to_arrow_with_row_kind(&splits)
+            if self.include_row_kind {
+                read.to_arrow_with_row_kind(&splits).map_err(to_py_err)
             } else {
-                read.to_arrow(&splits)
-            }
-            .map_err(to_py_err)?;
-            match self.output.clone() {
-                None => Ok(stream),
-                Some(output) => Ok(output.apply(stream)),
+                read.to_arrow(&splits).map_err(to_py_err)
             }
         })
     }
@@ -1446,7 +1424,38 @@ impl PyRecordBatchReader {
 
 #[pymethods]
 impl PyRecordBatchReader {
-    /// Result schema, known before the first batch for SQL streams.
+    /// Project the remaining batches in place, retaining the reader's cancellation state.
+    fn project<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        paths: Vec<Vec<String>>,
+        schema: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let schema = Arc::new(Schema::from_pyarrow_bound(schema)?);
+        if paths.len() != schema.fields().len() || paths.iter().any(Vec::is_empty) {
+            return Err(PyValueError::new_err(
+                "Expected one non-empty path per output field",
+            ));
+        }
+        let stream = slf
+            .stream
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?;
+        let source = stream
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
+        let output = schema.clone();
+        *stream = Some(Box::pin(source.and_then(move |batch| {
+            futures::future::ready(
+                crate::output_projection::project_batch(&batch, &paths, &output).map_err(|err| {
+                    PyValueError::new_err(format!("Cannot project read output: {err}"))
+                }),
+            )
+        })));
+        slf.schema = Some(schema);
+        Ok(slf)
+    }
+
+    /// Result schema, known before the first batch for SQL streams and projections.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.schema

@@ -15,71 +15,37 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::sync::Arc;
-
 use arrow::array::{
     Array, ArrayRef, MapArray, RecordBatch, RecordBatchOptions, StringArray, StructArray,
     UInt32Array,
 };
 use arrow::compute::{is_null, nullif, take};
-use arrow::datatypes::{Schema, SchemaRef};
+use arrow::datatypes::SchemaRef;
 use arrow::error::ArrowError;
-use arrow::pyarrow::FromPyArrow;
-use futures::TryStreamExt;
-use paimon::table::ArrowRecordBatchStream;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
 
-/// The physical read type belongs to Core. Keep aliases, repeated columns
-/// and the caller's Arrow field metadata at the stream boundary.
-#[derive(Clone)]
-pub(crate) struct OutputProjection {
-    paths: Vec<Vec<String>>,
-    schema: SchemaRef,
-}
-
-impl OutputProjection {
-    pub(crate) fn new(paths: Vec<Vec<String>>, schema: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let schema = Arc::new(Schema::from_pyarrow_bound(schema)?);
-        if paths.len() != schema.fields().len() || paths.iter().any(Vec::is_empty) {
-            return Err(PyValueError::new_err(
-                "Expected one non-empty path per output field",
-            ));
+/// Project the authorized stream while preserving aliases and Arrow metadata.
+pub(crate) fn project_batch(
+    batch: &RecordBatch,
+    paths: &[Vec<String>],
+    schema: &SchemaRef,
+) -> Result<RecordBatch, ArrowError> {
+    let mut columns = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut array = batch
+            .column_by_name(&path[0])
+            .ok_or_else(|| ArrowError::SchemaError(format!("Unknown column {}", path[0])))?
+            .clone();
+        for name in &path[1..] {
+            array = child(&array, name)?;
         }
-        Ok(Self { paths, schema })
+        columns.push(array);
     }
-
-    pub(crate) fn apply(self, stream: ArrowRecordBatchStream) -> ArrowRecordBatchStream {
-        Box::pin(stream.and_then(move |batch| futures::future::ready(self.project(batch))))
-    }
-
-    fn project(&self, batch: RecordBatch) -> paimon::Result<RecordBatch> {
-        self.project_batch(batch)
-            .map_err(|error| paimon::Error::DataInvalid {
-                message: format!("Cannot project read output: {error}"),
-                source: None,
-            })
-    }
-
-    fn project_batch(&self, batch: RecordBatch) -> Result<RecordBatch, ArrowError> {
-        let mut columns = Vec::with_capacity(self.paths.len());
-        for path in &self.paths {
-            let mut array = batch
-                .column_by_name(&path[0])
-                .ok_or_else(|| ArrowError::SchemaError(format!("Unknown column {}", path[0])))?
-                .clone();
-            for name in &path[1..] {
-                array = child(&array, name)?;
-            }
-            columns.push(array);
-        }
-        // List child names (e.g. element vs item) are not part of the
-        // projected value type. The output schema owns their spelling.
-        let options = RecordBatchOptions::new()
-            .with_match_field_names(false)
-            .with_row_count(Some(batch.num_rows()));
-        RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
-    }
+    // List child names (e.g. element vs item) are not part of the
+    // projected value type. The output schema owns their spelling.
+    let options = RecordBatchOptions::new()
+        .with_match_field_names(false)
+        .with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), columns, &options)
 }
 
 fn child(parent: &ArrayRef, name: &str) -> Result<ArrayRef, ArrowError> {

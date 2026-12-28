@@ -50,19 +50,11 @@ impl PyShardTableUpdator {
 
 #[pymethods]
 impl PyShardTableUpdator {
-    #[pyo3(signature = (*, output_projection=None))]
-    fn arrow_reader(
-        &mut self,
-        output_projection: Option<(Vec<Vec<String>>, Bound<'_, PyAny>)>,
-    ) -> PyResult<PyRecordBatchReader> {
-        let projection = output_projection
-            .map(|(paths, schema)| crate::output_projection::OutputProjection::new(paths, &schema))
-            .transpose()?;
-        let stream = self.inner.arrow_reader().map_err(to_py_err)?;
-        Ok(PyRecordBatchReader::from_stream(match projection {
-            Some(output) => output.apply(stream),
-            None => stream,
-        }))
+    fn arrow_reader(&mut self) -> PyResult<PyRecordBatchReader> {
+        self.inner
+            .arrow_reader()
+            .map(PyRecordBatchReader::from_stream)
+            .map_err(to_py_err)
     }
 
     fn update_by_arrow_batch(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<()> {

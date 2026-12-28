@@ -406,7 +406,10 @@ class BlobBatchReader:
 class RecordBatchReader:
     @property
     def schema(self) -> Optional[pyarrow.Schema]:
-        """Result schema of a SQL stream; None for a table read."""
+        """Output schema of a SQL or projected stream; None for an unprojected table read."""
+        ...
+    def project(self, paths: List[List[str]], schema: pyarrow.Schema) -> "RecordBatchReader":
+        """Project remaining batches in place by ROW fields or string MAP keys. Return this reader."""
         ...
     def __iter__(self) -> "RecordBatchReader": ...
     def __next__(self) -> pyarrow.RecordBatch: ...
@@ -438,9 +441,6 @@ class ReadBuilder:
         """Bound this read by the supplied head, retaining the input table's schema.
         None selects an empty batch. For historical fields, use Table.copy with scan.snapshot-id.
         """
-        ...
-    def with_output_projection(self, paths: List[List[str]], schema: pyarrow.Schema) -> "ReadBuilder":
-        """Project ROW fields and string MAP keys after filtering and masking, in output schema order."""
         ...
     def with_read_type(self, read_type_json: str) -> "ReadBuilder":
         """Set the complete structured reader type as Paimon ROW schema JSON.
@@ -1773,9 +1773,7 @@ class FullTextRead:
     def read_plan(self, plan: FullTextScanPlan) -> GlobalIndexResult: ...
 
 class ShardTableUpdator:
-    def arrow_reader(
-        self, *, output_projection: Optional[Tuple[List[List[str]], pyarrow.Schema]] = None
-    ) -> RecordBatchReader:
+    def arrow_reader(self) -> RecordBatchReader:
         """Read one captured shard once; values supplied later follow this reader's order."""
         ...
     def update_by_arrow_batch(self, data: pyarrow.RecordBatch) -> None: ...

@@ -677,13 +677,20 @@ def test_output_projection_is_applied_after_filtering():
             {"method": "equal", "field": "name", "literals": ["a"]})
         splits = builder.new_scan().plan().splits()
         schema = pa.schema([("a", pa.int32()), ("again", pa.int32())])
-        reader = builder.with_output_projection([["id"], ["id"]], schema).new_read()
-        batch = list(reader.read_arrow(splits))[0]
+        read = builder.new_read()
+        source = read.read_arrow(splits)
+        reader = source.project([["id"], ["id"]], schema)
+        assert reader is source and reader.schema == schema
+        batch = next(reader)
         assert batch.schema == schema
         assert batch.to_pylist() == [{"a": 1, "again": 1}]
-        assert builder.with_output_projection([], pa.schema([])).new_read().read(splits)[0].num_rows == 1
+        assert next(read.read_arrow(splits).project([], pa.schema([]))).num_rows == 1
+        other = read.read_arrow(splits)
         with pytest.raises(ValueError, match="path"):
-            builder.with_output_projection([["id"]], schema)
+            other.project([["id"]], schema)
+        other.project([["name"]], pa.schema([("alias", pa.string())])).close()
+        assert other.read_next_batch() is None
+        assert read.read(splits)[0].schema.names == ["id", "name"]
 
 
 def test_output_projection_nested_row_and_map(tmp_path):
@@ -706,8 +713,8 @@ def test_output_projection_nested_row_and_map(tmp_path):
         writer.close()
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
-    reader = builder.with_output_projection([["r", "m", "k"]], pa.schema([("v", pa.int32())])).new_read()
-    assert reader.read(splits)[0].column(0).to_pylist() == [3, None, None]
+    reader = builder.new_read().read_arrow(splits).project([["r", "m", "k"]], pa.schema([("v", pa.int32())]))
+    assert next(reader).column(0).to_pylist() == [3, None, None]
 
 
 def test_filtered_plan_preserves_snapshot_and_projection():
