@@ -213,6 +213,22 @@ def test_sequence_row_id_deletes_do_not_require_pyarrow(tmp_path, stream, monkey
         'SELECT id FROM paimon.sequence_deletes.t')).column('id').to_pylist() == [30]
 
 
+def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.nullkeys')
+    context.sql("""CREATE TABLE paimon.nullkeys.t (id INT, score INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    context.sql("INSERT INTO paimon.nullkeys.t (id, score) VALUES (1, 10), (NULL, 20)")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('nullkeys.t')
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['score'])
+    data = pa.table({'id': pa.nulls(1), 'score': pa.array([30], type=pa.int32())})
+    builder.new_commit().commit(update.upsert_by_arrow_with_key(data, ['id']))
+    rows = pa.Table.from_batches(context.sql('SELECT id, score FROM paimon.nullkeys.t ORDER BY score'))
+    assert rows.to_pylist() == [{'id': 1, 'score': 10}, {'id': None, 'score': 30}]
+
+
 def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_path):
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
