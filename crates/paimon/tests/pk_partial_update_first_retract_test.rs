@@ -73,6 +73,10 @@ async fn write(table: &Table, rows: &[(RowKind, i64, Option<i32>)], required: bo
 }
 
 fn batch(rows: &[(RowKind, i64, Option<i32>)], required: bool) -> RecordBatch {
+    keyed_batch(1, rows, required)
+}
+
+fn keyed_batch(id: i32, rows: &[(RowKind, i64, Option<i32>)], required: bool) -> RecordBatch {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", ArrowType::Int32, false),
         Field::new("amount", ArrowType::Int64, !required),
@@ -82,7 +86,7 @@ fn batch(rows: &[(RowKind, i64, Option<i32>)], required: bool) -> RecordBatch {
     RecordBatch::try_new(
         schema,
         vec![
-            Arc::new(Int32Array::from(vec![1; rows.len()])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![id; rows.len()])) as ArrayRef,
             Arc::new(Int64Array::from(
                 rows.iter().map(|row| row.1).collect::<Vec<_>>(),
             )),
@@ -920,44 +924,64 @@ fn flush_every_batch() -> Vec<(&'static str, &'static str)> {
     options
 }
 
-/// The further files of all flushes of one commit count together, so many
-/// flushes of one writer cannot publish more overlapping files than
-/// compaction can merge.
+/// The flushes of one writer may each write further files. The commit counts
+/// them with the other files of their bucket, so keys in different flushes
+/// do not limit each other.
 #[tokio::test]
 async fn many_flushes_of_one_writer_stay_compactable() {
     let options = flush_every_batch();
-    // 16 flushes of eight pairs each fail before the commit.
+    // Each of 16 flushes writes one key as a DELETE and an INSERT, two files.
     let table = table_with(false, &options).await;
-    write(&table, &[(Insert, 10, Some(1))], false).await;
-    let batches = (0..16).map(|index| pairs(2 + 16 * index, 8)).collect();
-    let error = write_batches(table.clone(), batches).await.unwrap_err();
-    assert!(error.to_string().contains("further files"), "{error}");
-    assert_eq!(amounts(&table).await, vec![Some(10)]);
-    assert_eq!(file_count(table.clone()).await, 1);
-
-    // 15 flushes of one pair each fit: one file per flush and one further
-    // file each.
-    let table = table_with(false, &options).await;
-    write(&table, &[(Insert, 10, Some(1))], false).await;
-    let batches = (0..15).map(|index| pairs(2 + 2 * index, 1)).collect();
-    write_batches(table.clone(), batches).await.unwrap();
-    assert_eq!(amounts(&table).await, vec![Some(1)]);
-    assert_eq!(file_count(table.clone()).await, 31);
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    for id in 1..=16 {
+        let rows = [(Delete, 0, Some(1)), (Insert, 1, Some(2))];
+        let batch = keyed_batch(id, &rows, false);
+        writer.write_arrow_batch(&batch).await.unwrap();
+    }
+    let messages = writer.prepare_commit().await.unwrap();
+    let commit = table.new_write_builder().new_commit();
+    commit.commit(messages).await.unwrap();
+    assert_eq!(file_count(table.clone()).await, 32);
+    assert_eq!(amounts(&table).await, vec![Some(1); 16]);
     try_compact(&table).await.unwrap();
-    assert_eq!(amounts(&table).await, vec![Some(1)]);
+    assert_eq!(amounts(&table).await, vec![Some(1); 16]);
 
-    // A 16th fails, and the count starts again for the next commit.
+    // The same for one key: 1 + 2 * 16 overlapping files.
     let table = table_with(false, &options).await;
     write(&table, &[(Insert, 10, Some(1))], false).await;
     let batches = (0..16).map(|index| pairs(2 + 2 * index, 1)).collect();
-    assert!(write_batches(table.clone(), batches).await.is_err());
-    let batches = (0..15).map(|index| pairs(2 + 2 * index, 1)).collect();
     write_batches(table.clone(), batches).await.unwrap();
-    let batches = (0..15).map(|index| pairs(40 + 2 * index, 1)).collect();
-    write_batches(table.clone(), batches).await.unwrap();
+    assert_eq!(file_count(table.clone()).await, 33);
     assert_eq!(amounts(&table).await, vec![Some(1)]);
     try_compact(&table).await.unwrap();
     assert_eq!(amounts(&table).await, vec![Some(1)]);
+}
+
+/// One flush writes at most 15 further files for one key.
+#[tokio::test]
+async fn one_flush_writes_at_most_15_further_files_per_key() {
+    // Retractions of product that no row can replay are written one by one.
+    let retractions = |count: i32| -> Vec<Mixed> {
+        (0..count)
+            .map(|index| (UpdateBefore, 1, 1, 2 + index))
+            .collect()
+    };
+    let table = mixed_table("product", false).await;
+    commit_mixed(&table, &[vec![(Insert, 90, 1, 1)]]).await;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer
+        .write_arrow_batch(&mixed_batch(&retractions(17)))
+        .await
+        .unwrap();
+    let error = writer.prepare_commit().await.unwrap_err();
+    assert!(error.to_string().contains("15 further files"), "{error}");
+    assert_eq!(amounts(&table).await, vec![Some(90)]);
+
+    commit_mixed(&table, &[retractions(16)]).await;
+    assert_eq!(amounts(&table).await, vec![Some(74)]);
+    try_compact(&table).await.unwrap();
+    assert_eq!(amounts(&table).await, vec![Some(74)]);
 }
 
 fn plain(first: i32, count: i32) -> Vec<Vec<Row>> {
