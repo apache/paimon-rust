@@ -24,7 +24,7 @@ use super::VindexIndexBuildBuilder;
 use crate::spec::{GlobalIndexMeta, IndexFileMeta, ROW_ID_FIELD_NAME};
 use crate::table::data_file_reader::DataFileReadTiming;
 use crate::table::table_read::configured_parquet_read_budget;
-use crate::vindex::{VindexVectorIndexOptions, DISKANN_IDENTIFIER};
+use crate::vindex::{VectorIndexMeta, VindexVectorIndexOptions, DISKANN_IDENTIFIER};
 use crate::{Error, Result};
 use futures::TryStreamExt;
 use paimon_vindex_core::index::VectorIndexWriter;
@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::table::index_build::{
+    error,
     vector::{serialize_writer, TrainedVectors, VectorSpill},
     IndexFileWriter, IndexPayload,
 };
@@ -253,15 +254,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         .await?
         .write(self.table, |output| async move {
             serialize_writer(writer, output).await?;
+            let de = self.table.schema().core_options().data_evolution_enabled();
+            let meta = VectorIndexMeta {
+                metric: de.then(|| options.native_options["metric"].clone()),
+            };
             Ok(Some(IndexPayload {
                 row_count,
-                index_meta: if self.table.schema().core_options().data_evolution_enabled() {
-                    serde_json::json!({"metric": options.native_options["metric"]})
-                        .to_string()
-                        .into_bytes()
-                } else {
-                    b"{}".to_vec()
-                },
+                index_meta: serde_json::to_vec(&meta).map_err(error)?,
             }))
         })
         .await

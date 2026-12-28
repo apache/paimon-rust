@@ -25,7 +25,7 @@ use crate::table::read_builder::resolve_projected_fields;
 use crate::table::Table;
 use crate::vindex::pkvector::metric::VectorSearchMetric;
 use crate::vindex::range_reader::RangeIoStats;
-use crate::vindex::{is_vindex_index_type, VindexVectorIndexOptions};
+use crate::vindex::{is_vindex_index_type, VectorIndexMeta, VindexVectorIndexOptions};
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_select::interleave::interleave_record_batch;
 use bytes::{Buf, Bytes};
@@ -66,10 +66,10 @@ pub(super) async fn read_persisted_vector_metric(
     table_path: &str,
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<VectorSearchMetric>> {
-    if let Some(meta) = crate::vector_index::RangeMeta::read(&entry.index_file) {
-        return meta.scoring_metric().map(Some);
+    if let Some(metric) = VectorIndexMeta::read_metric(&entry.index_file)? {
+        return Ok(Some(metric));
     }
-    // Older range shards and centroid routers store the metric outside RangeMeta.
+    // Legacy range shards and centroid routers store the metric elsewhere.
     Ok(
         read_index_vector_metric(file_io, table_path.trim_end_matches('/'), entry)
             .await?
@@ -1042,12 +1042,29 @@ mod tests {
             .write(payload.into())
             .await
             .unwrap();
-        for index_meta in [
-            None,
-            Some(b"{}".to_vec()),
-            Some(br#"{"metric":"cosine","dimension":"3"}"#.to_vec()),
+        for (index_meta, expected) in [
+            (None, VectorSearchMetric::L2),
+            (Some(b"{}".to_vec()), VectorSearchMetric::L2),
+            (
+                Some(br#"{"localNlist":"2"}"#.to_vec()),
+                VectorSearchMetric::L2,
+            ),
+            (
+                Some(br#"{"metric":"IP"}"#.to_vec()),
+                VectorSearchMetric::InnerProduct,
+            ),
+            (
+                Some(br#"{"metric":"cosine","dimension":"3"}"#.to_vec()),
+                VectorSearchMetric::Cosine,
+            ),
         ] {
             let entry = entry(index_meta);
+            assert_eq!(
+                read_persisted_vector_metric(&file_io, table_path, &entry)
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
             assert_eq!(
                 read_index_vector_metric(&file_io, table_path, &entry)
                     .await

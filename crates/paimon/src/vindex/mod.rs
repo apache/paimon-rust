@@ -22,7 +22,8 @@ pub mod reader;
 
 pub mod pkvector;
 
-use crate::spec::{DataField, DataType};
+use self::pkvector::metric::VectorSearchMetric;
+use crate::spec::{DataField, DataType, IndexFileMeta};
 use paimon_vindex_core::index::VectorIndexConfig;
 use std::collections::HashMap;
 #[cfg(test)]
@@ -34,6 +35,27 @@ pub const IVF_PQ_IDENTIFIER: &str = "ivf-pq";
 pub const IVF_SQ_IDENTIFIER: &str = "ivf-sq";
 pub const IVF_RQ_IDENTIFIER: &str = "ivf-rq";
 pub const DISKANN_IDENTIFIER: &str = "diskann";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct VectorIndexMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) metric: Option<String>,
+}
+
+impl VectorIndexMeta {
+    fn read(file: &IndexFileMeta) -> Option<Self> {
+        let bytes = file.global_index_meta.as_ref()?.index_meta.as_deref()?;
+        serde_json::from_slice(bytes).ok()
+    }
+
+    pub(crate) fn read_metric(file: &IndexFileMeta) -> crate::Result<Option<VectorSearchMetric>> {
+        match Self::read(file).and_then(|meta| meta.metric) {
+            None => Ok(None),
+            Some(m) if m.eq_ignore_ascii_case("ip") => Ok(Some(VectorSearchMetric::InnerProduct)),
+            Some(m) => VectorSearchMetric::parse(&m).map(Some),
+        }
+    }
+}
 
 const DEFAULT_DIMENSION: &str = "128";
 const DEFAULT_METRIC: &str = "inner_product";
