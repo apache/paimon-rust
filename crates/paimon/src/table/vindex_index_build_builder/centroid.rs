@@ -172,7 +172,10 @@ impl VindexIndexBuildBuilder<'_> {
         let mut replacements = vec![];
         for entry in view.index_entries() {
             if entry.kind != FileKind::Add
-                || entry.index_file.index_type != self.index_type
+                || !entry
+                    .index_file
+                    .index_type
+                    .eq_ignore_ascii_case(&self.index_type)
                 || entry
                     .index_file
                     .global_index_meta

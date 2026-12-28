@@ -1682,6 +1682,17 @@ async fn evaluate_batch_vector_search_with_executor(
         refine = refine_start.map_or(Duration::ZERO, |start| start.elapsed());
     }
 
+    // Independently assigned splits must produce scores that can be merged across workers.
+    if let Some(table) = evaluation.table {
+        if evaluation.filter.is_some()
+            || source_plan.is_some_and(|plan| {
+                plan.complete_index_column.as_deref() != Some(field_name.as_str())
+            })
+        {
+            check_snapshot_metric(table, field_id, &metric_check).await?;
+        }
+    }
+
     if sources.is_some()
         || search_mode != GlobalIndexSearchMode::Fast
         || scalar_search_mode.is_some_and(|mode| mode != GlobalIndexSearchMode::Fast)
@@ -1753,14 +1764,6 @@ async fn evaluate_batch_vector_search_with_executor(
             let metric = if list_scoring.is_some() {
                 RawVectorMetric::Cosine
             } else {
-                // A worker's assigned indexes may omit shards with a conflicting metric.
-                if evaluation.filter.is_some()
-                    || source_plan.is_some_and(|plan| {
-                        plan.complete_index_column.as_deref() != Some(field_name.as_str())
-                    })
-                {
-                    check_snapshot_metric(table, field_id, &metric_check).await?;
-                }
                 resolve_raw_vector_metric_resolved(
                     evaluation,
                     raw_config,
@@ -2583,7 +2586,7 @@ async fn check_snapshot_metric(
     let concurrency = options
         .global_index_thread_num()?
         .min(options.global_index_vindex_read_thread_num()?);
-    let mut candidates = vector_candidates(&entries, field_id);
+    let (mut candidates, _) = centroid::plan(&vector_candidates(&entries, field_id))?;
     {
         let state = check.lock_state()?;
         candidates.retain(|entry| {

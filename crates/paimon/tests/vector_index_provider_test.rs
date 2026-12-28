@@ -384,6 +384,62 @@ async fn mixed_case_vector_types_in_manifest_and_transported_plan() {
         assert_eq!(hits.row_ids, vec![0, 1]);
         assert_eq!(hits.scores, vec![0.5, 0.02]);
     }
+    build_centroid(&table, "l2").await;
+}
+
+async fn build_centroid(table: &Table, metric: &str) {
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(HashMap::from([
+            ("ivf-flat.sharding".into(), "centroid".into()),
+            ("ivf-flat.centroid.nlist".into(), "1".into()),
+            ("ivf-flat.nlist".into(), "1".into()),
+            ("ivf-flat.dimension".into(), "1".into()),
+            ("ivf-flat.metric".into(), metric.into()),
+        ]))
+        .execute()
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn empty_centroid_router_does_not_set_worker_metric() {
+    use paimon::spec::IndexManifest;
+
+    let table = metric_table("memory:/empty-router", 1).await;
+    build_centroid(&table, "inner_product").await;
+    append_metric_batch(&table).await;
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let path = manager.manifest_path(snapshot.index_manifest().unwrap());
+    let mut entries = IndexManifest::read(table.file_io(), &path).await.unwrap();
+    // A trained router can remain without any populated shards.
+    entries.retain(|e| e.index_file.file_name.contains("training-model"));
+    assert_eq!(entries.len(), 1);
+    IndexManifest::write(table.file_io(), &path, &entries)
+        .await
+        .unwrap();
+
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2)
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "full".into(),
+        )]));
+    let plan = query.new_scan().unwrap().plan().await.unwrap();
+    let worker = serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    let local = query.new_read().unwrap().read(plan).await.unwrap();
+    let remote = query.new_read().unwrap().read(worker).await.unwrap();
+    let expected = local.row_ids().unwrap();
+    let actual = remote.row_ids().unwrap();
+    assert_eq!(expected.row_ids.len(), 2);
+    assert_eq!(actual.row_ids, expected.row_ids);
+    assert_eq!(actual.scores, expected.scores);
 }
 
 fn raw_only_plan(plan: &VectorScanPlan) -> VectorScanPlan {
@@ -397,7 +453,7 @@ fn raw_only_plan(plan: &VectorScanPlan) -> VectorScanPlan {
 }
 
 #[tokio::test]
-async fn raw_only_search_rejects_conflicting_legacy_metrics_in_either_order() {
+async fn workers_reject_conflicting_legacy_metrics_in_either_order() {
     use paimon::spec::IndexManifest;
 
     let table = metric_table("memory:/mixed-legacy-tail", 2).await;
@@ -454,12 +510,15 @@ async fn raw_only_search_rejects_conflicting_legacy_metrics_in_either_order() {
         let mut plans = vec![worker.clone()];
         for split in plan.splits() {
             if matches!(split, SearchScanSplit::Index { .. }) {
+                plans.push(
+                    VectorScanPlan::new(plan.snapshot().cloned(), vec![split.clone()]).unwrap(),
+                );
                 let mut splits = worker.splits().to_vec();
                 splits.push(split.clone());
                 plans.push(VectorScanPlan::new(plan.snapshot().cloned(), splits).unwrap());
             }
         }
-        assert_eq!(plans.len(), 3);
+        assert_eq!(plans.len(), 5);
         plans.push(plan);
         for source in plans {
             let result = query.new_read().unwrap().read(source).await;

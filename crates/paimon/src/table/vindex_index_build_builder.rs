@@ -230,7 +230,10 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             && core_options.global_index_column_update_action()?
                 == GlobalIndexColumnUpdateAction::Ignore
             && view.index_entries().iter().any(|entry| {
-                entry.index_file.index_type == self.index_type
+                entry
+                    .index_file
+                    .index_type
+                    .eq_ignore_ascii_case(&self.index_type)
                     && super::centroid_index::Descriptor::is_router(&entry.index_file)
             })
         {
