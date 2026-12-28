@@ -242,6 +242,12 @@ pub(super) struct DeVectorScanTiming {
 impl Scan for DeVectorScan {
     type Plan = DeVectorScanPlan;
     async fn plan(&self) -> crate::Result<DeVectorScanPlan> {
+        self.plan_snapshot().await?.prune_indexes().await
+    }
+}
+
+impl DeVectorScan {
+    pub(super) async fn plan_snapshot(&self) -> crate::Result<DeVectorScanPlan> {
         let timing_enabled = vector_search_timing_enabled();
         let total_start = timing_enabled.then(Instant::now);
         // The builder target is authoritative for current auth/type policy.
@@ -324,32 +330,68 @@ impl Scan for DeVectorScan {
             }
             None => Vec::new(),
         };
-        if let Some(filter) = &self.filter {
-            let (partition, _) = split_partition_and_data_predicates(
-                filter.clone(),
-                plan.table.schema().fields(),
-                plan.table.schema().partition_keys(),
-            );
-            if let Some(partition) = partition {
-                let fields = plan.table.schema().partition_fields();
-                let partition = PartitionFilter::from_predicate(partition, &fields);
-                let mut entries = Vec::with_capacity(plan.index_entries.len());
-                for entry in plan.index_entries {
-                    if partition.matches_entry(&entry.partition)? {
-                        entries.push(entry);
-                    }
-                }
-                plan.index_entries = entries;
-            }
-            plan.index_entries = super::global_index_schema::GlobalIndexSchema::new(&plan.table)
-                .filter_entries(plan.index_entries, std::slice::from_ref(filter))
-                .await;
-        }
         if let Some(timing) = &mut plan.timing {
             timing.manifest = manifest_start.map_or(Duration::ZERO, |start| start.elapsed());
         }
         plan.skip_search = false;
         Ok(plan)
+    }
+}
+
+pub(super) fn vector_entries(
+    entries: &[IndexManifestEntry],
+    field_id: i32,
+) -> impl Iterator<Item = &IndexManifestEntry> {
+    entries.iter().filter(move |e| {
+        e.kind == crate::spec::FileKind::Add
+            && crate::vindex::is_vindex_index_type(&e.index_file.index_type)
+            && e.index_file
+                .global_index_meta
+                .as_ref()
+                .is_some_and(|m| m.index_field_id == field_id)
+    })
+}
+
+impl DeVectorScanPlan {
+    pub(super) fn metric_source(&self, column: &str) -> crate::Result<Option<IndexManifestEntry>> {
+        use super::centroid_index::{Descriptor, Role};
+        let Some(field) = super::find_field_id_by_name(self.table.schema().fields(), column) else {
+            return Ok(None);
+        };
+        for entry in vector_entries(&self.index_entries, field) {
+            if let Some(desc) = Descriptor::parse(&entry.index_file)? {
+                if !matches!(desc.role, Role::Router(n) if n > 0) {
+                    continue;
+                }
+            }
+            return Ok(Some(entry.clone()));
+        }
+        Ok(None)
+    }
+
+    pub(super) async fn prune_indexes(mut self) -> crate::Result<Self> {
+        if let Some(filter) = &self.filter {
+            let (partition, _) = split_partition_and_data_predicates(
+                filter.clone(),
+                self.table.schema().fields(),
+                self.table.schema().partition_keys(),
+            );
+            if let Some(partition) = partition {
+                let fields = self.table.schema().partition_fields();
+                let partition = PartitionFilter::from_predicate(partition, &fields);
+                let mut entries = Vec::with_capacity(self.index_entries.len());
+                for entry in self.index_entries {
+                    if partition.matches_entry(&entry.partition)? {
+                        entries.push(entry);
+                    }
+                }
+                self.index_entries = entries;
+            }
+            self.index_entries = super::global_index_schema::GlobalIndexSchema::new(&self.table)
+                .filter_entries(self.index_entries, std::slice::from_ref(filter))
+                .await;
+        }
+        Ok(self)
     }
 }
 

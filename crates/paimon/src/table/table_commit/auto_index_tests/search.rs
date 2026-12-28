@@ -571,7 +571,7 @@ async fn auto_maintenance_rebuilds_missing_or_truncated_vector_shards() {
                 .unwrap()
                 .index_meta
                 .as_deref(),
-            Some(b"{}".as_slice())
+            Some(br#"{"metric":"l2"}"#.as_slice())
         );
         let result = table
             .new_vector_search_builder()

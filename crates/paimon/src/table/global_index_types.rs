@@ -17,8 +17,8 @@
 
 use crate::spec::{FileKind, IndexManifestEntry};
 use crate::vindex::{
-    is_vindex_index_type, DISKANN_IDENTIFIER, IVF_FLAT_IDENTIFIER, IVF_PQ_IDENTIFIER,
-    IVF_RQ_IDENTIFIER, IVF_SQ_IDENTIFIER,
+    DISKANN_IDENTIFIER, IVF_FLAT_IDENTIFIER, IVF_PQ_IDENTIFIER, IVF_RQ_IDENTIFIER,
+    IVF_SQ_IDENTIFIER,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -88,10 +88,11 @@ pub(super) fn sparse_sorted_runs<'a>(
         .collect()
 }
 
-/// Use the same identity as the scanner for rotated BTree and Bitmap files.
-/// Other index layouts keep their own identifiers.
+/// Canonicalize rotated sorted runs and built-in vector shards.
 pub(super) fn global_index_identity_type(index_type: &str) -> &str {
-    sorted_run_type(index_type).unwrap_or(index_type)
+    sorted_run_type(index_type)
+        .or_else(|| builtin_vector_index_type(index_type))
+        .unwrap_or(index_type)
 }
 
 pub(crate) fn normalize_sorted_global_index_type(index_type: &str) -> Option<&'static str> {
@@ -116,46 +117,35 @@ pub(crate) fn normalize_queryable_global_index_type(index_type: &str) -> Option<
         })
 }
 
-/// Human-readable list of the global index types the Rust drop path accepts.
-/// Used verbatim in the unsupported-type error of both the builder and the
-/// DataFusion procedure so the two messages stay in sync.
+/// Built-in global index types.
 pub const SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP: &str =
     "btree, bitmap, multivalue, fm, rtree, full-text, ivf-flat, ivf-pq, ivf-sq, ivf-rq, diskann";
 
-/// Canonicalize any supported global index type to a stable `&'static str`, or
-/// `None` if unsupported. Case-insensitive and shared by build and drop.
-/// Order: scalar -> full-text -> vindex.
-///
-/// Each vindex type keeps its own identity so dropping one vindex
-/// type never matches another on the same column. Callers should compare the
-/// canonical form of BOTH the request and each stored entry's `index_type`.
+/// Resolve a built-in global index type case-insensitively.
 pub fn normalize_global_index_type(index_type: &str) -> Option<&'static str> {
-    if let Some(queryable) = normalize_queryable_global_index_type(index_type) {
-        return Some(queryable);
-    }
-    if index_type.eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE) {
-        return Some(FULL_TEXT_GLOBAL_INDEX_TYPE);
-    }
-    // is_vindex_index_type matches case-sensitively, so
-    // lowercase first (normalize_sorted_global_index_type is already case-insensitive).
-    let lowered = index_type.to_ascii_lowercase();
-    if is_vindex_index_type(&lowered) {
-        return canonical_vindex_identifier(&lowered);
-    }
-    None
+    builtin_global_index_type(index_type)
 }
 
-// Map a lowercased vindex identifier to its &'static constant (never return the
-// borrowed `lowered` — wrong lifetime and not canonical).
-fn canonical_vindex_identifier(lowered: &str) -> Option<&'static str> {
-    match lowered {
-        IVF_FLAT_IDENTIFIER => Some(IVF_FLAT_IDENTIFIER),
-        IVF_PQ_IDENTIFIER => Some(IVF_PQ_IDENTIFIER),
-        IVF_SQ_IDENTIFIER => Some(IVF_SQ_IDENTIFIER),
-        IVF_RQ_IDENTIFIER => Some(IVF_RQ_IDENTIFIER),
-        DISKANN_IDENTIFIER => Some(DISKANN_IDENTIFIER),
-        _ => None,
-    }
+pub(crate) fn builtin_global_index_type(index_type: &str) -> Option<&'static str> {
+    normalize_queryable_global_index_type(index_type)
+        .or_else(|| {
+            index_type
+                .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+                .then_some(FULL_TEXT_GLOBAL_INDEX_TYPE)
+        })
+        .or_else(|| builtin_vector_index_type(index_type))
+}
+
+pub(super) fn builtin_vector_index_type(index_type: &str) -> Option<&'static str> {
+    [
+        IVF_FLAT_IDENTIFIER,
+        IVF_PQ_IDENTIFIER,
+        IVF_SQ_IDENTIFIER,
+        IVF_RQ_IDENTIFIER,
+        DISKANN_IDENTIFIER,
+    ]
+    .into_iter()
+    .find(|kind| index_type.eq_ignore_ascii_case(kind))
 }
 
 #[cfg(test)]

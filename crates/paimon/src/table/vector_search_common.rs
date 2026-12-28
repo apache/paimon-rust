@@ -18,9 +18,7 @@
 //! Shared vector-search option validation, index I/O helpers, and result ordering.
 
 use crate::io::{FileIO, InputFile};
-use crate::spec::{
-    CoreOptions, DataField, FileKind, IndexManifestEntry, Predicate, ROW_ID_FIELD_NAME,
-};
+use crate::spec::{CoreOptions, DataField, IndexManifestEntry, Predicate, ROW_ID_FIELD_NAME};
 use crate::table::index_file_path::IndexFileLocation;
 use crate::table::pk_vector_position_read::{PKEY_VECTOR_POSITION_COLUMN, SEARCH_SCORE_COLUMN};
 use crate::table::read_builder::resolve_projected_fields;
@@ -60,6 +58,20 @@ impl IndexVectorSemantics {
             && self.metric.as_str() == options.native_options["metric"]
             && self.dimension == options.dimension()
     }
+}
+
+/// Resolve a bounded batch using each shard's own format and persisted settings.
+pub(super) async fn read_shard_metrics(
+    io: &FileIO,
+    table_path: &str,
+    batch: &[&IndexManifestEntry],
+) -> crate::Result<Vec<Option<MetricType>>> {
+    futures::future::try_join_all(
+        batch
+            .iter()
+            .map(|entry| read_index_vector_metric(io, table_path, entry)),
+    )
+    .await
 }
 
 /// Read the scoring metric from the centroid descriptor or the native file header.
@@ -392,47 +404,6 @@ pub(super) fn add_filter(current: &mut Option<Predicate>, filter: Predicate) {
         Some(previous) => Predicate::and(vec![previous, filter]),
         None => filter,
     });
-}
-
-/// A search column selects one persisted vector format, as in Java's scan.
-/// Different columns, removed entries and scalar indexes do not participate.
-pub(super) fn validate_global_vector_index_types(
-    entries: &[IndexManifestEntry],
-    field_id: i32,
-    column: &str,
-) -> crate::Result<()> {
-    let mut index_type = None;
-    for entry in entries {
-        let file = &entry.index_file;
-        if entry.kind != FileKind::Add
-            || !is_vindex_index_type(&file.index_type)
-            || file
-                .global_index_meta
-                .as_ref()
-                .is_none_or(|meta| meta.index_field_id != field_id)
-        {
-            continue;
-        }
-        // A router can cover an all-null range even when a model was reused.
-        // Populated ranges also have shard entries carrying the same type.
-        if super::centroid_index::Descriptor::is_router(file) {
-            continue;
-        }
-        if let Some(previous) = index_type {
-            if previous != file.index_type.as_str() {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Vector column '{column}' has multiple index types: {previous} and {}",
-                        file.index_type
-                    ),
-                    source: None,
-                });
-            }
-        } else {
-            index_type = Some(file.index_type.as_str());
-        }
-    }
-    Ok(())
 }
 
 /// Resolve query and table sources separately, preserving query-over-table
@@ -1013,7 +984,7 @@ mod tests {
     fn entry(index_meta: Option<Vec<u8>>) -> IndexManifestEntry {
         IndexManifestEntry {
             version: 1,
-            kind: FileKind::Add,
+            kind: crate::spec::FileKind::Add,
             partition: Vec::new(),
             bucket: 0,
             index_file: IndexFileMeta {

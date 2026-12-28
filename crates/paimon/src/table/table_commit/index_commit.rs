@@ -21,10 +21,11 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
-use crate::spec::{GlobalIndexMeta, IndexFileMeta};
+use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
 use crate::table::global_index_types::{
-    global_index_identity_type, sorted_run_key, sorted_run_type,
+    builtin_global_index_type, builtin_vector_index_type, global_index_identity_type,
+    sorted_run_key, sorted_run_type,
 };
 use std::borrow::Cow;
 
@@ -105,6 +106,15 @@ pub(super) struct ResolvedIndexes {
 }
 
 impl TableCommit {
+    pub(super) async fn validate_vector_metrics(&self, messages: &[CommitMessage]) -> Result<()> {
+        if self.direct_index_domain() == IndexDomain::GlobalRowIds
+            && self.table.schema().core_options().data_evolution_enabled()
+        {
+            validate_vector_metrics(&self.table, messages).await?;
+        }
+        Ok(())
+    }
+
     pub(super) fn direct_index_domain(&self) -> IndexDomain {
         if self.row_tracking_enabled && self.table.schema().primary_keys().is_empty() {
             IndexDomain::GlobalRowIds
@@ -182,13 +192,6 @@ impl TableCommit {
             } => (entries, true, partition_filter, check_from_snapshot),
             IndexChanges::Compact { .. } => unreachable!("compaction handled above"),
         };
-        self.check_global_index_sources(
-            latest_snapshot,
-            data_entries,
-            explicit,
-            check_from_snapshot,
-        )
-        .await?;
         let mut updates = Cow::Borrowed(explicit);
         if let IndexChanges::Direct { row_id_updates, .. } = changes {
             let invalidated = self
@@ -215,7 +218,16 @@ impl TableCommit {
         }
         let domain = self.direct_index_domain();
         let sorted_runs = domain.validate_added_global_index_overlap(&updates)?;
-        let mut merged = Self::merge_index_entries(retained, &updates, domain)?;
+        let retained = Self::retire_index_entries(retained, &updates, domain)?;
+        self.check_global_index_sources(
+            latest_snapshot,
+            data_entries,
+            explicit,
+            &retained,
+            check_from_snapshot,
+        )
+        .await?;
+        let mut merged = Self::add_index_entries(retained, &updates, domain)?;
         if domain == IndexDomain::GlobalRowIds {
             self.check_sorted_index_coverage(
                 sorted_runs,
@@ -267,6 +279,15 @@ impl TableCommit {
     /// Apply a validated index delta. PK ordinals belong to a source level;
     /// global row IDs share a table-wide coordinate space.
     pub(super) fn merge_index_entries(
+        all: Vec<IndexManifestEntry>,
+        new_index_entries: &[IndexManifestEntry],
+        domain: IndexDomain,
+    ) -> Result<Vec<IndexManifestEntry>> {
+        let retained = Self::retire_index_entries(all, new_index_entries, domain)?;
+        Self::add_index_entries(retained, new_index_entries, domain)
+    }
+
+    fn retire_index_entries(
         mut all: Vec<IndexManifestEntry>,
         new_index_entries: &[IndexManifestEntry],
         domain: IndexDomain,
@@ -277,6 +298,7 @@ impl TableCommit {
             .collect::<Vec<_>>();
         let mut retired_centroids = Vec::new();
         let mut retired_runs = HashSet::new();
+
         for deletion in deletions {
             let global_index = !matches!(
                 deletion.index_file.index_type.as_str(),
@@ -353,6 +375,14 @@ impl TableCommit {
             }
         }
 
+        Ok(all)
+    }
+
+    fn add_index_entries(
+        mut all: Vec<IndexManifestEntry>,
+        new_index_entries: &[IndexManifestEntry],
+        domain: IndexDomain,
+    ) -> Result<Vec<IndexManifestEntry>> {
         let additions = new_index_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Add)
@@ -549,6 +579,90 @@ impl IndexDomain {
         }
         Ok(sorted_runs)
     }
+}
+
+pub(super) fn is_vector_column(table: &Table, id: i32) -> bool {
+    table
+        .schema()
+        .fields()
+        .iter()
+        .find(|field| field.id() == id)
+        .is_some_and(|field| {
+            crate::table::global_index_build_common::vector::is_vector_field(field)
+                || crate::vindex::multi_vector::embedding_type(field.data_type()).is_some()
+        })
+}
+
+pub(super) async fn vector_metric(
+    table: &Table,
+    file: &IndexFileMeta,
+) -> Result<Option<crate::vindex::pkvector::metric::VectorSearchMetric>> {
+    use crate::vindex::pkvector::metric::VectorSearchMetric;
+    if Descriptor::is_router(file) {
+        return Ok(Some(VectorSearchMetric::from_vindex(
+            Descriptor::parse(file)?.unwrap().router_metric()?,
+        )));
+    }
+    // Older Rust v14 range shards stored an empty JSON object. The native
+    // header still distinguishes independently planned builds on the same snapshot.
+    if builtin_vector_index_type(&file.index_type).is_some()
+        && file.global_index_meta.as_ref().is_some_and(|meta| {
+            meta.index_meta.as_deref() == Some(b"{}")
+                && DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
+        })
+    {
+        let location = crate::table::index_file_path::IndexFileLocation::Global {
+            table_path: table.location().trim_end_matches('/'),
+        };
+        let path = location.resolve(&file.file_name, file.external_path.as_deref());
+        let header = crate::table::vector_search_common::read_vector_index_header(
+            table.file_io(),
+            &path,
+            file.file_size.max(0) as u64,
+        )
+        .await?;
+        return Ok(Some(VectorSearchMetric::from_vindex(header.metric)));
+    }
+    crate::vector_index::RangeMeta::read(file)
+        .map(|m| m.scoring_metric())
+        .transpose()
+}
+
+// Independently planned builds cannot see each other's scoring metric.
+async fn validate_vector_metrics(table: &Table, messages: &[CommitMessage]) -> Result<()> {
+    let mut metrics = HashMap::new();
+    for message in messages {
+        for file in &message.new_index_files {
+            let Some(meta) = &file.global_index_meta else {
+                continue;
+            };
+            let kind = builtin_global_index_type(&file.index_type).unwrap_or(&file.index_type);
+            if !crate::vindex::is_vindex_index_type(kind)
+                || !is_vector_column(table, meta.index_field_id)
+                || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
+            {
+                continue;
+            }
+            let id = meta.index_field_id;
+            let current = vector_metric(table, file).await?;
+            let Some((prior, metric)) = metrics.insert(id, (file, current)) else {
+                continue;
+            };
+            let previous = &prior.index_type;
+            let reason = match (metric, current) {
+                (Some(a), Some(b)) if a != b => "different metrics",
+                (Some(_), Some(_)) => continue,
+                _ => "unknown metrics",
+            };
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Cannot combine {previous} and {kind} with {reason} on field {id}"
+                ),
+                source: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {

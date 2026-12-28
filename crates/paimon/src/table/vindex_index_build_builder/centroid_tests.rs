@@ -1514,7 +1514,8 @@ async fn centroid_partition_replacement_requires_valid_matching_partitions() {
     let mut builder = table.new_global_index_build_builder();
     builder
         .with_index_column("embedding")
-        .with_index_type("ivf-flat");
+        .with_index_type("ivf-flat")
+        .with_options(HashMap::from([("ivf-flat.metric".into(), "l2".into())]));
     assert_eq!(builder.execute().await.unwrap(), 3);
     let initial = active_entries(&table).await;
     let untouched = initial
@@ -2082,6 +2083,7 @@ async fn centroid_bitmaps_prefilter_or_before_ranking_and_drop_with_the_vector_c
         row_ranges: vec![RowRange::new(3, 3)],
         scalar_index_files: vec![],
         index_type: Some("ivf-flat".into()),
+        metric: None,
     });
     let explicit = crate::table::VectorScanPlan::new(plan.snapshot().cloned(), sources).unwrap();
     let explicit: crate::table::VectorScanPlan =

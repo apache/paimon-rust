@@ -538,6 +538,7 @@ mod source_plan_tests {
                     row_ranges: vec![RowRange::new(2, 4)],
                     scalar_index_files: vec![index_file()],
                     index_type: Some("lucene-vector".into()),
+                    metric: None,
                 },
                 SearchScanSplit::PrimaryKey {
                     data_split: data_split.clone(),
@@ -637,7 +638,7 @@ for cls, raw_cls, indexed in (
     (sdk.FullTextScanPlan, sdk.RawFullTextSearchSplit, sdk.IndexFullTextSearchSplit('body', 0, 9, [meta])),
 ):
     ranges = [(2, 4)]
-    raw = raw_cls(ranges)
+    raw = raw_cls(ranges, metric="l2") if cls is sdk.VectorScanPlan else raw_cls(ranges)
     sources = [indexed, raw]
     plan = cls(sources, snapshot)
     sources.clear()
@@ -652,6 +653,8 @@ for cls, raw_cls, indexed in (
     assert restored.snapshot()._to_json() == snapshot._to_json()
     assert restored.splits()[0].row_range_start() == 0
     assert restored.splits()[1].row_ranges() == [(2, 4)]
+    if cls is sdk.VectorScanPlan:
+        assert restored.splits()[1].metric() == "l2"
     assert not hasattr(plan, 'metadata')
     empty = cls([])
     assert empty.snapshot() is None and empty.splits() == []

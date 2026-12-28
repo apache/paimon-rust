@@ -25,9 +25,7 @@ use roaring::RoaringTreemap;
 use crate::spec::{CoreOptions, Predicate, Snapshot};
 use crate::table::de_vector_scan::{DeVectorScan, PreparedVectorSearchFilter};
 use crate::table::pk_vector_scan::{PkVectorScan, PkVectorScanPlan};
-use crate::table::vector_search_common::{
-    targets_primary_key_column, validate_global_vector_index_types,
-};
+use crate::table::vector_search_common::targets_primary_key_column;
 use crate::table::SearchScanSplit;
 use crate::table::{find_field_id_by_name, BucketVectorSearchSplit, RowRange, Table};
 use std::collections::{HashMap, HashSet};
@@ -407,16 +405,10 @@ impl VectorScan {
         }
         match &self.scan {
             VectorScanKind::DataEvolution(scan) => {
-                let plan = scan.plan().await?;
-                if let Some(field_id) =
-                    find_field_id_by_name(plan.table.schema().fields(), &self.context.column)
-                {
-                    validate_global_vector_index_types(
-                        &plan.index_entries,
-                        field_id,
-                        &self.context.column,
-                    )?;
-                }
+                let plan = scan.plan_snapshot().await?;
+                // Partition pruning can remove every index on the search column.
+                let metric_source = plan.metric_source(&self.context.column)?;
+                let plan = plan.prune_indexes().await?;
                 let snapshot = plan.table.snapshot().cloned();
                 let (splits, scalar_prefilter_ranges) = if plan.skip_search {
                     (vec![], vec![])
@@ -430,6 +422,7 @@ impl VectorScan {
                         self.context.filter.as_ref().filter(|_| !self.range_search),
                         &self.options,
                         false,
+                        metric_source.as_ref(),
                     )
                     .await?
                 };

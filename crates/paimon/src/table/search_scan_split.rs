@@ -29,7 +29,6 @@ use super::{find_field_id_by_name, merge_row_ranges, DataSplit, RowRange};
 use crate::spec::{
     CoreOptions, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry, Predicate,
 };
-use crate::vindex::is_vindex_index_type;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -47,6 +46,9 @@ pub enum SearchScanSplit {
         row_ranges: Vec<RowRange>,
         scalar_index_files: Vec<IndexFileMeta>,
         index_type: Option<String>,
+        /// Persisted column metric for workers without an index split.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metric: Option<String>,
     },
     PrimaryKey {
         data_split: DataSplit,
@@ -63,6 +65,7 @@ pub(super) async fn global_search_splits(
     filter: Option<&Predicate>,
     options: &HashMap<String, String>,
     full_text: bool,
+    metric_source: Option<&IndexManifestEntry>,
 ) -> crate::Result<(Vec<SearchScanSplit>, Vec<RowRange>)> {
     let field_id = find_field_id_by_name(table.schema().fields(), column).ok_or_else(|| {
         crate::Error::ConfigInvalid {
@@ -84,7 +87,7 @@ pub(super) async fn global_search_splits(
             && if full_text {
                 file.index_type == "full-text"
             } else {
-                is_vindex_index_type(&file.index_type)
+                crate::vindex::is_vindex_index_type(&file.index_type)
             }
     };
     let selected = entries
@@ -125,11 +128,15 @@ pub(super) async fn global_search_splits(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut grouped = BTreeMap::<(i64, i64), Vec<IndexFileMeta>>::new();
+    let mut grouped = BTreeMap::<(i64, i64, &str), Vec<IndexFileMeta>>::new();
     for entry in selected {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         grouped
-            .entry((meta.row_range_start, meta.row_range_end))
+            .entry((
+                meta.row_range_start,
+                meta.row_range_end,
+                entry.index_file.index_type.as_str(),
+            ))
             .or_default()
             .push(entry.index_file.clone());
     }
@@ -151,7 +158,7 @@ pub(super) async fn global_search_splits(
     };
     let mut result = grouped
         .iter()
-        .map(|(&(from, to), files)| {
+        .map(|(&(from, to, _), files)| {
             let row_range = RowRange::new(from, to);
             SearchScanSplit::Index {
                 column: column.into(),
@@ -206,7 +213,7 @@ pub(super) async fn global_search_splits(
                 let indexed = merge_row_ranges(
                     grouped
                         .keys()
-                        .map(|&(from, to)| RowRange::new(from, to))
+                        .map(|&(from, to, _)| RowRange::new(from, to))
                         .collect(),
                 );
                 scalar_ranges = intersect_sorted_ranges(&scalar_ranges, &indexed);
@@ -226,13 +233,13 @@ pub(super) async fn global_search_splits(
     }
     let raw_ranges = merge_row_ranges(raw_ranges);
     if !raw_ranges.is_empty() {
-        let mut populated_type = None;
-        for file in grouped.values().flatten() {
-            if full_text || !Descriptor::is_router(file) {
-                populated_type = Some(file.index_type.clone());
-                break;
-            }
-        }
+        let populated_type = grouped
+            .values()
+            .flatten()
+            .filter(|file| full_text || !Descriptor::is_router(file))
+            .map(|file| &file.index_type)
+            .min()
+            .cloned();
         let index_type = match populated_type {
             Some(kind) => Some(kind),
             None if full_text => None,
@@ -248,10 +255,24 @@ pub(super) async fn global_search_splits(
                 .index_type
             }
         };
+        let metric = match metric_source {
+            Some(entry) => match crate::vector_index::RangeMeta::read(&entry.index_file) {
+                Some(meta) => Some(meta.scoring_metric()?.as_str().to_owned()),
+                None => super::vector_search_common::read_index_vector_metric(
+                    table.file_io(),
+                    table.location().trim_end_matches('/'),
+                    entry,
+                )
+                .await?
+                .map(|m| m.as_str().to_owned()),
+            },
+            None => None,
+        };
         result.push(SearchScanSplit::Raw {
             scalar_index_files: intersecting_scalar(&raw_ranges, false),
             row_ranges: raw_ranges,
             index_type,
+            metric,
         });
     }
     Ok((result, scalar_prefilter_ranges))
@@ -357,7 +378,7 @@ pub(super) fn global_entries_from_splits(
                             (if full_text_ranking {
                                 ranked.index_type != FULL_TEXT_GLOBAL_INDEX_TYPE
                             } else {
-                                !is_vindex_index_type(&ranked.index_type)
+                                !crate::vindex::is_vindex_index_type(&ranked.index_type)
                             }) || ranked
                                 .global_index_meta
                                 .as_ref()
@@ -523,6 +544,7 @@ mod tests {
             row_ranges: vec![RowRange::new(1, 1)],
             scalar_index_files: vec![index_file(index_type, 1, 0, 2)],
             index_type: None,
+            metric: None,
         }
     }
 

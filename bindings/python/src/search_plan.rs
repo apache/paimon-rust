@@ -301,18 +301,20 @@ pub struct PyRawVectorSearchSplit {
 
 split_methods!(PyRawVectorSearchSplit, SearchScanSplit::Raw { .. }, {
     #[new]
-    #[pyo3(signature = (row_ranges, scalar_index_files=Vec::new(), index_type=None))]
+    #[pyo3(signature = (row_ranges, scalar_index_files=Vec::new(), index_type=None, metric=None))]
     fn new(
         py: Python<'_>,
         row_ranges: Vec<(i64, i64)>,
         scalar_index_files: Vec<Py<PyIndexFileMeta>>,
         index_type: Option<String>,
+        metric: Option<String>,
     ) -> PyResult<Self> {
         Ok(Self {
             inner: SearchScanSplit::Raw {
                 row_ranges: ranges(row_ranges)?,
                 scalar_index_files: index_files(py, scalar_index_files),
                 index_type,
+                metric,
             },
         })
     }
@@ -336,6 +338,12 @@ split_methods!(PyRawVectorSearchSplit, SearchScanSplit::Raw { .. }, {
             unreachable!()
         };
         index_type.clone()
+    }
+    fn metric(&self) -> Option<String> {
+        let SearchScanSplit::Raw { metric, .. } = &self.inner else {
+            unreachable!()
+        };
+        metric.clone()
     }
 });
 
@@ -479,6 +487,7 @@ split_methods!(PyRawFullTextSearchSplit, SearchScanSplit::Raw { .. }, {
                 row_ranges: ranges(row_ranges)?,
                 scalar_index_files: vec![],
                 index_type: None,
+                metric: None,
             },
         })
     }

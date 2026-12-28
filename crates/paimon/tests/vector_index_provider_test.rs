@@ -1,0 +1,407 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+//   Unless required by applicable law or agreed to in writing,
+//   software distributed under the License is distributed on an
+//   "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+//   KIND, either express or implied.  See the License for the
+//   specific language governing permissions and limitations
+//   under the License.
+
+mod common;
+
+use arrow_array::{types::Float32Type, ListArray, RecordBatch};
+use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs, write_batch};
+use paimon::spec::{ArrayType, DataType, FloatType, Schema, TableSchema};
+use paimon::table::{CommitMessage, Table, TableCommit};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn vector_schema() -> paimon::spec::SchemaBuilder {
+    Schema::builder()
+        .column(
+            "embedding",
+            DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
+        )
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("global-index.enabled", "true")
+        .option("global-index.row-count-per-shard", "2")
+}
+
+async fn metric_table(path: &str, batches: usize) -> Table {
+    let schema = vector_schema().build().unwrap();
+    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    for _ in 0..batches {
+        append_metric_batch(&table).await;
+    }
+    table
+}
+
+async fn append_metric_batch(table: &Table) {
+    let array =
+        ListArray::from_iter_primitive::<Float32Type, _, _>([2., 8.].map(|v| Some(vec![Some(v)])));
+    let batch =
+        RecordBatch::try_from_iter([("embedding", Arc::new(array) as arrow_array::ArrayRef)])
+            .unwrap();
+    write_batch(table, &batch).await;
+}
+
+fn metric_builder<'a>(
+    table: &'a Table,
+    kind: &str,
+    metric: &str,
+) -> paimon::table::GlobalIndexBuildBuilder<'a> {
+    let mut builder = table.new_global_index_build_builder();
+    let mut opts = HashMap::from([(format!("{kind}.metric"), metric.into())]);
+    if kind.starts_with("ivf-") {
+        opts.insert(format!("{kind}.dimension"), "1".into());
+        opts.insert(format!("{kind}.nlist"), "1".into());
+    }
+    builder
+        .with_index_type(kind)
+        .with_index_column("embedding")
+        .with_options(opts);
+    builder
+}
+
+#[tokio::test]
+async fn reject_conflicting_metrics_across_index_types() {
+    let (first, second) = ("ivf-flat", "ivf-sq");
+    let path = format!("memory:/metrics-{first}-{second}");
+    let table = metric_table(&path, 1).await;
+    let build = |kind: &str, metric: &str| metric_builder(&table, kind, metric);
+    let snapshots = table.snapshot_manager();
+    let initial = snapshots.get_latest_snapshot_id().await.unwrap();
+    let mut messages = build(first, "inner_product").build().await.unwrap();
+    messages.extend(build(second, "l2").build().await.unwrap());
+    let commit = TableCommit::new(table.clone(), "mixed".into());
+    let transported = round_trip(&messages);
+    for batch in [messages.clone(), transported] {
+        let error = commit.commit(batch).await.unwrap_err();
+        assert!(error.to_string().contains("different metrics"), "{error}");
+    }
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), initial);
+    commit.abort(&messages).await.unwrap();
+
+    // Both builds planned against the same empty index manifest.
+    let first_build = build(first, "inner_product").build().await.unwrap();
+    let stale = build(second, "l2").build().await.unwrap();
+    commit.commit(first_build).await.unwrap();
+    let after_first = snapshots.get_latest_snapshot_id().await.unwrap();
+    let later = TableCommit::new(table.clone(), "later".into());
+    let error = later.commit(round_trip(&stale)).await.unwrap_err();
+    assert!(
+        matches!(error, paimon::Error::CommitConflict { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        snapshots.get_latest_snapshot_id().await.unwrap(),
+        after_first
+    );
+    later.abort(&stale).await.unwrap();
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2);
+    assert_eq!(
+        query.execute().await.unwrap().row_ids().unwrap().row_ids,
+        vec![1, 0]
+    );
+
+    table
+        .new_global_index_drop_builder()
+        .with_index_type(first)
+        .with_index_column("embedding")
+        .execute()
+        .await
+        .unwrap();
+    let mut compatible = build(first, "inner_product").build().await.unwrap();
+    compatible.extend(build(second, "inner_product").build().await.unwrap());
+    TableCommit::new(table.clone(), "compatible".into())
+        .commit(round_trip(&compatible))
+        .await
+        .unwrap();
+    table
+        .new_global_index_drop_builder()
+        .with_index_column("embedding")
+        .with_index_type(second)
+        .execute()
+        .await
+        .unwrap();
+    let before = snapshots.get_latest_snapshot_id().await.unwrap();
+    let error = build(second, "l2").execute().await.unwrap_err();
+    assert!(
+        error.to_string().contains("Cannot change the metric"),
+        "{error}"
+    );
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), before);
+    assert_eq!(
+        query.execute().await.unwrap().row_ids().unwrap().row_ids,
+        vec![1, 0]
+    );
+    build(second, "inner_product").execute().await.unwrap();
+    assert_eq!(
+        query.execute().await.unwrap().row_ids().unwrap().row_ids,
+        vec![1, 0]
+    );
+}
+
+fn round_trip(messages: &[CommitMessage]) -> Vec<CommitMessage> {
+    messages
+        .iter()
+        .map(|message| {
+            CommitMessage::deserialize(
+                paimon::table::COMMIT_MESSAGE_SERIALIZER_VERSION,
+                &message.serialize().unwrap(),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reject_mixed_metrics_between_shards_of_one_type() {
+    let kind = "ivf-flat";
+    let path = format!("memory:/shard-metrics-{kind}");
+    let table = metric_table(&path, 2).await;
+    let build = |metric: &str| metric_builder(&table, kind, metric);
+    let plan = build("inner_product").plan().await.unwrap();
+    let builder = build("l2");
+    let other = builder.plan().await.unwrap();
+    let first = builder.build_shard(&plan.shards()[0]).await.unwrap();
+    let second = builder.build_shard(&plan.shards()[1]).await.unwrap();
+    let wrong = builder.build_shard(&other.shards()[1]).await.unwrap();
+    let snapshots = table.snapshot_manager();
+    let before = snapshots.get_latest_snapshot_id().await.unwrap();
+    let commit = |user: &str| TableCommit::new(table.clone(), user.into());
+    let mixed = [first.clone(), wrong.clone()].concat();
+    let error = commit("combined")
+        .commit(round_trip(&mixed))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("different metrics"), "{error}");
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), before);
+    let mut legacy = mixed;
+    for file in legacy.iter_mut().flat_map(|m| &mut m.new_index_files) {
+        file.global_index_meta.as_mut().unwrap().index_meta = None;
+    }
+    let error = commit("legacy")
+        .commit(round_trip(&legacy))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("unknown metrics"), "{error}");
+    commit("first").commit(round_trip(&first)).await.unwrap();
+    let after = snapshots.get_latest_snapshot_id().await.unwrap();
+    let error = commit("stale")
+        .commit(round_trip(&wrong))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, paimon::Error::CommitConflict { .. }),
+        "{error}"
+    );
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), after);
+    let error = builder
+        .plan()
+        .await
+        .expect_err("incompatible incremental build");
+    assert!(
+        error.to_string().contains("Cannot change the metric"),
+        "{error}"
+    );
+    commit("second").commit(round_trip(&second)).await.unwrap();
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(4);
+    assert_eq!(
+        query.execute().await.unwrap().row_ids().unwrap().row_ids,
+        vec![1, 3, 0, 2]
+    );
+}
+
+#[tokio::test]
+async fn recover_legacy_range_shards_without_manifest_metrics() {
+    let table = metric_table("memory:/legacy-shards", 3).await;
+    let build = |metric| metric_builder(&table, "ivf-flat", metric);
+    let legacy = |mut messages: Vec<CommitMessage>| {
+        for file in messages.iter_mut().flat_map(|m| &mut m.new_index_files) {
+            file.global_index_meta.as_mut().unwrap().index_meta = Some(b"{}".to_vec());
+        }
+        messages[0].new_index_files[0].index_type = "Ivf-Flat".into();
+        round_trip(&messages)
+    };
+    let mut shards = legacy(build("inner_product").build().await.unwrap());
+    let mut other = legacy(build("l2").build().await.unwrap());
+    let commit = TableCommit::new(table.clone(), "legacy".into());
+    let error = commit
+        .commit(vec![shards[0].clone(), other.remove(1)])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("different metrics"), "{error}");
+    let tail = shards.split_off(2);
+    let checkpoints = vec![(1, shards), (2, tail)];
+    assert_eq!(
+        commit.filter_and_commit(checkpoints.clone()).await.unwrap(),
+        2
+    );
+    assert_eq!(commit.filter_and_commit(checkpoints).await.unwrap(), 0);
+    assert!(build("inner_product")
+        .plan()
+        .await
+        .unwrap()
+        .shards()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn full_search_uses_persisted_metric_outside_indexed_range() {
+    use paimon::table::{SearchScanSplit, VectorScanPlan};
+
+    let kind = "ivf-flat";
+    let table = metric_table(&format!("memory:/tail-{kind}"), 1).await;
+    metric_builder(&table, kind, "l2").execute().await.unwrap();
+    append_metric_batch(&table).await;
+    let search = || {
+        let mut builder = table.new_vector_search_builder();
+        builder
+            .with_vector_column("embedding")
+            .with_query_vector(vec![1.])
+            .with_limit(2)
+            .with_options(HashMap::from([(
+                "vector-index.search-mode".into(),
+                "full".into(),
+            )]));
+        builder
+    };
+    let ids = search()
+        .with_include_row_ids([2, 3].into_iter().collect())
+        .execute()
+        .await
+        .unwrap();
+    let range = search()
+        .with_row_range(paimon::table::RowRange::new(2, 3))
+        .execute()
+        .await
+        .unwrap();
+    let expected = ids.row_ids().unwrap();
+    let actual = range.row_ids().unwrap();
+    assert_eq!(expected.row_ids, vec![2, 3]);
+    assert_eq!(expected.scores, vec![0.5, 0.02]);
+    assert_eq!(actual.row_ids, expected.row_ids, "{kind}");
+    assert_eq!(actual.scores, expected.scores, "{kind}");
+
+    // A worker can receive just the unindexed tail.
+    let plan = search().new_scan().unwrap().plan().await.unwrap();
+    let raw = plan
+        .splits()
+        .iter()
+        .filter(|split| matches!(split, SearchScanSplit::Raw { .. }))
+        .cloned()
+        .collect();
+    let worker = VectorScanPlan::new(plan.snapshot().cloned(), raw).unwrap();
+    let wire = serde_json::to_vec(&worker).unwrap();
+    let result = search()
+        .new_read()
+        .unwrap()
+        .read(serde_json::from_slice(&wire).unwrap())
+        .await
+        .unwrap();
+    let hits = result.row_ids().unwrap();
+    assert_eq!(hits.row_ids, expected.row_ids, "{kind}");
+    assert_eq!(hits.scores, expected.scores, "{kind}");
+
+    let error = search()
+        .with_options(HashMap::from([("metric".into(), "inner_product".into())]))
+        .new_read()
+        .unwrap()
+        .read(worker)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("does not match index metric"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn centroid_bitmap_does_not_bypass_overlapping_range_filter() {
+    use paimon::spec::{Datum, IntType, PredicateBuilder};
+    let path = "memory:/overlapping_filter";
+    let schema = vector_schema()
+        .column("status", DataType::Int(IntType::new()))
+        .build()
+        .unwrap();
+    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    let vectors =
+        ListArray::from_iter_primitive::<Float32Type, _, _>([2., 8.].map(|v| Some(vec![Some(v)])));
+    let batch = RecordBatch::try_from_iter([
+        ("embedding", Arc::new(vectors) as arrow_array::ArrayRef),
+        (
+            "status",
+            Arc::new(arrow_array::Int32Array::from(vec![1, 0])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    table
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(HashMap::from([
+            ("ivf-flat.sharding".into(), "centroid".into()),
+            ("ivf-flat.centroid.nlist".into(), "1".into()),
+            ("ivf-flat.nlist".into(), "1".into()),
+            ("ivf-flat.dimension".into(), "1".into()),
+            ("ivf-flat.metric".into(), "inner_product".into()),
+            ("extra_fields".into(), r#"{"status":"bitmap"}"#.into()),
+        ]))
+        .execute()
+        .await
+        .unwrap();
+    metric_builder(&table, "ivf-sq", "inner_product")
+        .execute()
+        .await
+        .unwrap();
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(1)
+        .with_filter(
+            PredicateBuilder::new(table.schema().fields())
+                .equal("status", Datum::Int(1))
+                .unwrap(),
+        );
+    // Row 1 scores higher but fails the filter, with or without a standalone bitmap.
+    for with_bitmap in [false, true] {
+        if with_bitmap {
+            table
+                .new_global_index_build_builder()
+                .with_index_column("status")
+                .with_index_type("bitmap")
+                .execute()
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            query.execute().await.unwrap().row_ids().unwrap().row_ids,
+            vec![0]
+        );
+    }
+}
