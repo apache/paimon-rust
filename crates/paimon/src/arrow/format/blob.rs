@@ -45,6 +45,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod writer;
+pub(super) use writer::BlobUpdateRows;
 pub(crate) use writer::{BlobFormatWriter, BlobWriterFactory};
 
 pub(crate) struct BlobFormatReader {
