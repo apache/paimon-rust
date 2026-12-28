@@ -20,17 +20,93 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::compute::{is_null, nullif, take};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::error::ArrowError;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use std::sync::Arc;
 
-/// Project the authorized stream while preserving aliases and Arrow metadata.
+/// Like a PyArrow scanner, accept names or a mapping of aliases. Ordered
+/// pairs also represent repeated output names, which a dictionary cannot.
+pub(crate) fn projection_columns(
+    columns: &Bound<'_, PyAny>,
+) -> PyResult<Vec<(String, Vec<String>)>> {
+    #[derive(FromPyObject)]
+    enum Column {
+        Path(String, Vec<String>),
+        Alias(String, String),
+        #[pyo3(transparent)]
+        Name(String),
+    }
+
+    let items: Vec<Column> = match columns.cast::<PyDict>() {
+        Ok(mapping) => mapping.items().extract()?,
+        Err(_) => columns.extract()?,
+    };
+    items
+        .into_iter()
+        .map(|column| match column {
+            Column::Name(name) => Ok((name.clone(), vec![name])),
+            Column::Alias(alias, name) => Ok((alias, vec![name])),
+            Column::Path(_, path) if path.is_empty() => {
+                Err(PyValueError::new_err("Expected a non-empty column path"))
+            }
+            Column::Path(alias, path) => Ok((alias, path)),
+        })
+        .collect()
+}
+
+/// Derive fields from the authorized input, including nullability introduced
+/// by a parent ROW or a missing MAP key. Renaming retains the leaf metadata.
+pub(crate) fn project_schema(
+    schema: &Schema,
+    columns: &[(String, Vec<String>)],
+) -> Result<SchemaRef, ArrowError> {
+    let mut fields = Vec::with_capacity(columns.len());
+    for (alias, path) in columns {
+        let mut field = schema.field_with_name(&path[0])?;
+        let mut nullable = field.is_nullable();
+        for name in &path[1..] {
+            field = match field.data_type() {
+                DataType::Struct(children) => children
+                    .find(name)
+                    .map(|(_, f)| f.as_ref())
+                    .ok_or_else(|| ArrowError::SchemaError(format!("Unknown ROW field {name}")))?,
+                DataType::Map(entries, _) => {
+                    let DataType::Struct(pair) = entries.data_type() else {
+                        return Err(ArrowError::SchemaError("Expected MAP entries".into()));
+                    };
+                    nullable = true;
+                    pair[1].as_ref()
+                }
+                ty => {
+                    return Err(ArrowError::SchemaError(format!(
+                        "Cannot select {name} from {ty}"
+                    )))
+                }
+            };
+            nullable |= field.is_nullable();
+        }
+        fields.push(field.clone().with_name(alias).with_nullable(nullable));
+    }
+    Ok(Arc::new(Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
+}
+
 pub(crate) fn project_batch(
     batch: &RecordBatch,
-    paths: &[Vec<String>],
-    schema: &SchemaRef,
+    columns: &[(String, Vec<String>)],
+    output: &mut Option<SchemaRef>,
 ) -> Result<RecordBatch, ArrowError> {
-    let mut columns = Vec::with_capacity(paths.len());
-    for path in paths {
+    let schema = match output {
+        Some(schema) => schema,
+        None => output.insert(project_schema(&batch.schema(), columns)?),
+    };
+    let mut arrays = Vec::with_capacity(columns.len());
+    for (_, path) in columns {
         let mut array = batch
             .column_by_name(&path[0])
             .ok_or_else(|| ArrowError::SchemaError(format!("Unknown column {}", path[0])))?
@@ -38,14 +114,10 @@ pub(crate) fn project_batch(
         for name in &path[1..] {
             array = child(&array, name)?;
         }
-        columns.push(array);
+        arrays.push(array);
     }
-    // List child names (e.g. element vs item) are not part of the
-    // projected value type. The output schema owns their spelling.
-    let options = RecordBatchOptions::new()
-        .with_match_field_names(false)
-        .with_row_count(Some(batch.num_rows()));
-    RecordBatch::try_new_with_options(schema.clone(), columns, &options)
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
 }
 
 fn child(parent: &ArrayRef, name: &str) -> Result<ArrayRef, ArrowError> {

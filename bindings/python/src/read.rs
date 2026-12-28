@@ -18,11 +18,11 @@
 use crate::global_index_result::PyGlobalIndexResult;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::{Array, Int64Array};
-use arrow::datatypes::{Schema, SchemaRef};
-use arrow::pyarrow::{FromPyArrow, ToPyArrow};
+use arrow::datatypes::SchemaRef;
+use arrow::pyarrow::ToPyArrow;
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
@@ -43,6 +43,7 @@ use pyo3::{PyTraverseError, PyVisit};
 use tokio::sync::Notify;
 
 use crate::error::to_py_err;
+use crate::output_projection::{project_batch, project_schema, projection_columns};
 use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
@@ -1357,7 +1358,7 @@ impl PyTableRead {
 
 #[pyclass(name = "RecordBatchReader", module = "pypaimon_rust")]
 pub struct PyRecordBatchReader {
-    schema: Option<SchemaRef>,
+    schema: OnceLock<SchemaRef>,
     stream: Mutex<Option<BoxStream<'static, PyResult<RecordBatch>>>>,
     closed: AtomicBool,
     close_notify: Notify,
@@ -1373,7 +1374,7 @@ impl PyRecordBatchReader {
         stream: BoxStream<'static, PyResult<RecordBatch>>,
     ) -> Self {
         Self {
-            schema,
+            schema: schema.map(OnceLock::from).unwrap_or_default(),
             stream: Mutex::new(Some(stream)),
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
@@ -1408,7 +1409,10 @@ impl PyRecordBatchReader {
     fn next_batch(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let batch = py.detach(|| self.next_record_batch())?;
         batch
-            .map(|batch| Ok(batch.to_pyarrow(py)?.unbind()))
+            .map(|batch| {
+                self.schema.get_or_init(|| batch.schema());
+                Ok(batch.to_pyarrow(py)?.unbind())
+            })
             .transpose()
     }
 
@@ -1424,18 +1428,21 @@ impl PyRecordBatchReader {
 
 #[pymethods]
 impl PyRecordBatchReader {
-    /// Project the remaining batches in place, retaining the reader's cancellation state.
+    /// Project the remaining batches in place and return this reader.
+    /// Pass names like ["id", "id"], aliases like {"city": ("profile", "city")},
+    /// or ordered (alias, path) pairs to preserve duplicate output names.
     fn project<'py>(
         mut slf: PyRefMut<'py, Self>,
-        paths: Vec<Vec<String>>,
-        schema: &Bound<'_, PyAny>,
+        columns: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let schema = Arc::new(Schema::from_pyarrow_bound(schema)?);
-        if paths.len() != schema.fields().len() || paths.iter().any(Vec::is_empty) {
-            return Err(PyValueError::new_err(
-                "Expected one non-empty path per output field",
-            ));
-        }
+        let columns = projection_columns(columns)?;
+        let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
+        let schema = slf
+            .schema
+            .get()
+            .map(|input| project_schema(input, &columns))
+            .transpose()
+            .map_err(error)?;
         let stream = slf
             .stream
             .get_mut()
@@ -1443,23 +1450,19 @@ impl PyRecordBatchReader {
         let source = stream
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
-        let output = schema.clone();
+        let mut output = schema.clone();
         *stream = Some(Box::pin(source.and_then(move |batch| {
-            futures::future::ready(
-                crate::output_projection::project_batch(&batch, &paths, &output).map_err(|err| {
-                    PyValueError::new_err(format!("Cannot project read output: {err}"))
-                }),
-            )
+            futures::future::ready(project_batch(&batch, &columns, &mut output).map_err(error))
         })));
-        slf.schema = Some(schema);
+        slf.schema = schema.map(OnceLock::from).unwrap_or_default();
         Ok(slf)
     }
 
-    /// Result schema, known before the first batch for SQL streams and projections.
+    /// SQL exposes the schema up front. Other readers learn it from their first batch.
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.schema
-            .as_ref()
+            .get()
             .map(|schema| Ok(schema.to_pyarrow(py)?.unbind()))
             .transpose()
     }

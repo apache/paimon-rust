@@ -403,13 +403,24 @@ class BlobBatchReader:
         """Cancel pending reads and discard queued batches."""
         ...
 
+_ColumnPath: TypeAlias = str | Sequence[str]
+_ProjectionColumn: TypeAlias = str | Tuple[str, _ColumnPath]
+
 class RecordBatchReader:
     @property
     def schema(self) -> Optional[pyarrow.Schema]:
-        """Output schema of a SQL or projected stream; None for an unprojected table read."""
+        """SQL output schema, or None until the first batch for table and shard reads."""
         ...
-    def project(self, paths: List[List[str]], schema: pyarrow.Schema) -> "RecordBatchReader":
-        """Project remaining batches in place by ROW fields or string MAP keys. Return this reader."""
+    def project(
+        self,
+        columns: Sequence[_ProjectionColumn] | Dict[str, _ColumnPath],
+    ) -> "RecordBatchReader":
+        """Project the remaining batches in place and return this reader.
+
+        Pass column names, an alias-to-path dict or ordered (alias, path) pairs
+        for duplicate output names. A path is a column name or a sequence of
+        names selecting nested ROW fields and string MAP keys.
+        """
         ...
     def __iter__(self) -> "RecordBatchReader": ...
     def __next__(self) -> pyarrow.RecordBatch: ...

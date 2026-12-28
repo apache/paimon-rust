@@ -679,16 +679,22 @@ def test_output_projection_is_applied_after_filtering():
         schema = pa.schema([("a", pa.int32()), ("again", pa.int32())])
         read = builder.new_read()
         source = read.read_arrow(splits)
-        reader = source.project([["id"], ["id"]], schema)
-        assert reader is source and reader.schema == schema
+        reader = source.project(columns={"a": "id", "again": "id"})
+        assert reader is source and reader.schema is None
         batch = next(reader)
-        assert batch.schema == schema
+        assert batch.schema == reader.schema == schema
         assert batch.to_pylist() == [{"a": 1, "again": 1}]
-        assert next(read.read_arrow(splits).project([], pa.schema([]))).num_rows == 1
+        assert next(read.read_arrow(splits).project([])).num_rows == 1
+        repeated = next(read.read_arrow(splits).project(["name", "name"]))
+        assert repeated.schema.names == ["name", "name"]
+        assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
+        same_alias = next(read.read_arrow(splits).project([("x", ["id"]), ("x", ["name"])]))
+        assert same_alias.schema.names == ["x", "x"]
+        assert same_alias.schema.types == [pa.int32(), pa.string()]
         other = read.read_arrow(splits)
         with pytest.raises(ValueError, match="path"):
-            other.project([["id"]], schema)
-        other.project([["name"]], pa.schema([("alias", pa.string())])).close()
+            other.project({"alias": []})
+        other.project({"alias": "name"}).close()
         assert other.read_next_batch() is None
         assert read.read(splits)[0].schema.names == ["id", "name"]
 
@@ -713,8 +719,10 @@ def test_output_projection_nested_row_and_map(tmp_path):
         writer.close()
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
-    reader = builder.new_read().read_arrow(splits).project([["r", "m", "k"]], pa.schema([("v", pa.int32())]))
-    assert next(reader).column(0).to_pylist() == [3, None, None]
+    reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    batch = next(reader)
+    assert batch.schema == pa.schema([("v", pa.int32())])
+    assert batch.column(0).to_pylist() == [3, None, None]
 
 
 def test_filtered_plan_preserves_snapshot_and_projection():
