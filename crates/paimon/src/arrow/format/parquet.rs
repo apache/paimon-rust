@@ -6240,6 +6240,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_string_stats_require_bounds_from_every_non_null_row_group() {
+        use crate::spec::MetadataStatsMode;
+
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec!["K4-west", "a-long-string-east"]))
+                as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .set_statistics_truncate_length(Some(8))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            AsyncArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).await.unwrap();
+        writer.close().await.unwrap();
+        let metadata = load_metadata_with_page_index(&bytes, false);
+        let groups = metadata.row_groups();
+        let varchar = DataType::VarChar(VarCharType::string_type());
+        let stats = |groups| {
+            super::extract_column_value_stats(groups, 0, &varchar, MetadataStatsMode::Full)
+        };
+        let west = Datum::String("K4-west".into());
+        assert_eq!(
+            stats(&groups[..1]),
+            Some((Some(west.clone()), Some(west), Some(0)))
+        );
+        // The second group lacks exact bounds. Keeping only the first group's
+        // bounds would incorrectly exclude the matching row under all three filters.
+        assert_eq!(stats(groups), Some((None, None, Some(0))));
+    }
+
+    #[tokio::test]
     async fn test_row_group_selection_in_uses_min_max_without_page_index() {
         let bytes = write_multi_row_group_parquet(10, 20, EnabledStatistics::Chunk, false).await;
         let metadata = load_metadata_with_page_index(&bytes, false);
