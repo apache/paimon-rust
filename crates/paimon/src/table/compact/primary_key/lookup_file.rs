@@ -28,6 +28,7 @@ use crate::io::FileRead;
 use crate::table::ArrowRecordBatchStream;
 use crate::{Error, Result};
 use arrow_array::{RecordBatch, UInt64Array};
+use arrow_data::ArrayData;
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
 use arrow_row::{RowConverter, SortField};
 use bytes::Bytes;
@@ -57,6 +58,56 @@ struct DataBlock {
     block: BlockReader,
 }
 
+/// The strong and weak counts in front of an `Arc`'s value.
+const ARC_COUNTS: usize = 2 * std::mem::size_of::<usize>();
+
+impl ParsedIndex {
+    fn charge(&self) -> usize {
+        self.block
+            .retained_bytes()
+            .saturating_add(std::mem::size_of::<Self>() + ARC_COUNTS)
+    }
+}
+
+impl DataBlock {
+    fn charge(&self) -> usize {
+        self.block
+            .retained_bytes()
+            .saturating_add(std::mem::size_of::<Self>() + ARC_COUNTS)
+    }
+}
+
+/// What a decoded IPC batch keeps allocated. The columns are slices of one
+/// IPC body, so each allocation is counted once, at its capacity, and then
+/// the array and field objects of each column.
+fn batch_charge(batch: &RecordBatch) -> usize {
+    /// Records the allocations under `data` and returns their capacities as
+    /// Arrow counts them, once per reference.
+    fn allocations(data: &ArrayData, seen: &mut HashMap<usize, usize>) -> usize {
+        let nulls = data.nulls().map(|nulls| nulls.buffer());
+        let mut referenced = 0usize;
+        for buffer in data.buffers().iter().chain(nulls) {
+            seen.insert(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+            referenced = referenced.saturating_add(buffer.capacity());
+        }
+        for child in data.child_data() {
+            referenced = referenced.saturating_add(allocations(child, seen));
+        }
+        referenced
+    }
+    let mut seen = HashMap::new();
+    let mut objects = std::mem::size_of::<RecordBatch>() + ARC_COUNTS;
+    for (column, field) in batch.columns().iter().zip(batch.schema_ref().fields()) {
+        let referenced = allocations(&column.to_data(), &mut seen);
+        // What Arrow reports beyond the referenced buffers is its array objects.
+        objects = objects
+            .saturating_add(column.get_array_memory_size().saturating_sub(referenced))
+            .saturating_add(std::mem::size_of::<arrow_schema::Field>() + field.name().len());
+    }
+    seen.values()
+        .fold(objects, |total, capacity| total.saturating_add(*capacity))
+}
+
 /// What the lookups of one Lookup File keep decoded.
 struct CachedFile {
     path: String,
@@ -70,12 +121,18 @@ struct CachedFile {
 }
 
 impl CachedFile {
+    /// The entry itself, its path and two deque slots: the deque keeps at
+    /// most twice as many slots as entries.
+    fn base_charge(path: &str) -> usize {
+        path.len()
+            .saturating_add(2 * std::mem::size_of::<CachedFile>())
+    }
+
     fn charge(&self) -> usize {
-        self.index
-            .block
-            .retained_bytes()
-            .saturating_add(self.block.as_ref().map_or(0, |b| b.block.retained_bytes()))
-            .saturating_add(self.payload.as_ref().map_or(0, |p| p.charge))
+        Self::base_charge(&self.path)
+            .saturating_add(self.index.charge())
+            .saturating_add(self.block.as_ref().map_or(0, |block| block.charge()))
+            .saturating_add(self.payload.as_ref().map_or(0, |payload| payload.charge))
     }
 }
 
@@ -536,7 +593,7 @@ impl LookupFileCache {
         let cached = &mut *guard;
         for file in &mut cached.entries {
             if let Some(block) = file.block.take_if(|_| blocks) {
-                cached.charged -= block.block.retained_bytes();
+                cached.charged -= block.charge();
             }
             if let Some(payload) = file.payload.take_if(|_| payloads) {
                 cached.charged -= payload.charge;
@@ -550,6 +607,10 @@ impl LookupFileCache {
         while cached.charged.saturating_add(incoming) > self.limit && cached.entries.len() > keep {
             let file = cached.entries.pop_front().unwrap();
             cached.charged -= file.charge();
+        }
+        let slots = 2 * cached.entries.len();
+        if cached.entries.capacity() > slots {
+            cached.entries.shrink_to(slots);
         }
     }
 
@@ -583,19 +644,19 @@ impl LookupFileCache {
                 }
                 // Drop the previous block before decoding its replacement.
                 if let Some(block) = file.block.take() {
-                    cached.charged -= block.block.retained_bytes();
+                    cached.charged -= block.charge();
                 }
             }
         }
         let block = self.block(reader, size, handle).await?;
-        let charge = block.retained_bytes();
-        if charge > self.limit {
+        if block.retained_bytes() > self.limit {
             return Err(exhausted("Lookup data block exceeds the memory budget"));
         }
         let block = Arc::new(DataBlock {
             offset: handle.offset,
             block,
         });
+        let charge = block.charge();
         let mut guard = self.files.lock().unwrap();
         let cached = &mut *guard;
         self.evict_files(cached, charge, 1);
@@ -631,24 +692,30 @@ impl LookupFileCache {
         let block = self
             .block(&reader, footer_start, footer.index_block_handle)
             .await?;
-        let charge = block.retained_bytes();
-        if charge > self.limit {
+        if block.retained_bytes() > self.limit {
             return Err(exhausted("Lookup parsed index exceeds the memory budget"));
         }
         let index = Arc::new(ParsedIndex {
             footer_start,
             block,
         });
-        let mut guard = self.files.lock().unwrap();
-        let cached = &mut *guard;
-        self.evict_files(cached, charge, 0);
-        cached.entries.push_back(CachedFile {
+        let file = CachedFile {
             path: path.into(),
             size,
             index: index.clone(),
             block: None,
             payload: None,
-        });
+        };
+        let charge = file.charge();
+        let mut guard = self.files.lock().unwrap();
+        let cached = &mut *guard;
+        self.evict_files(cached, charge, 0);
+        if cached.entries.len() == cached.entries.capacity() {
+            // Grow exactly, so the deque keeps at most twice as many slots
+            // as entries.
+            cached.entries.reserve_exact(cached.entries.len().max(1));
+        }
+        cached.entries.push_back(file);
         cached.charged += charge;
         Ok(index)
     }
@@ -731,16 +798,17 @@ impl LookupFileCache {
                 if decoded_size > self.limit {
                     return Err(exhausted("Decoded Lookup IPC exceeds the memory budget"));
                 }
+                let charge = batch_charge(&batch);
                 let mut guard = self.files.lock().unwrap();
                 let cached = &mut *guard;
-                self.evict_files(cached, decoded_size, 1);
+                self.evict_files(cached, charge, 1);
                 if let Some(file) = Self::current_file(&mut cached.entries, path) {
                     file.payload = Some(Payload {
                         offset: pointer.offset,
                         batch: batch.clone(),
-                        charge: decoded_size,
+                        charge,
                     });
-                    cached.charged += decoded_size;
+                    cached.charged += charge;
                 }
                 batch
             }
@@ -1126,6 +1194,62 @@ mod tests {
             }
         }
         assert!(cache.files.lock().unwrap().entries.len() < files.len());
+    }
+
+    /// Many small files with many columns: what the cached parts really hold,
+    /// measured apart from their charges, stays within the budget.
+    #[tokio::test]
+    async fn cached_wide_batches_stay_within_the_budget() {
+        let (local, _) = external();
+        let options = HashMap::from([(
+            "lookup.cache-max-memory-size".to_string(),
+            "512kb".to_string(),
+        )]);
+        let cache = LookupFileCache::new(local, &options).unwrap();
+        let input = || -> Result<ArrowRecordBatchStream> {
+            let mut columns: Vec<(String, ArrayRef)> = vec![
+                (
+                    "_SEQUENCE_NUMBER".into(),
+                    Arc::new(Int64Array::from(vec![1])),
+                ),
+                ("_VALUE_KIND".into(), Arc::new(Int8Array::from(vec![0]))),
+                ("id".into(), Arc::new(Int32Array::from(vec![1]))),
+            ];
+            for column in 0..60 {
+                columns.push((
+                    format!("c{column}"),
+                    Arc::new(Int8Array::from(vec![column as i8])),
+                ));
+            }
+            let batch = RecordBatch::try_from_iter(columns).unwrap();
+            Ok(stream::once(async { Ok(batch) }).boxed())
+        };
+        for file in 0..500 {
+            let row = cache
+                .lookup(&format!("wide-{file}"), &key(1), &[2], &input)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.num_columns(), 63);
+        }
+        let cached = cache.files.lock().unwrap();
+        // Count every buffer allocation once, however many columns share it.
+        let mut buffers = HashMap::new();
+        let mut retained = 0;
+        for file in &cached.entries {
+            retained += file.index.block.retained_bytes();
+            retained += file.block.as_ref().map_or(0, |b| b.block.retained_bytes());
+            for column in file.payload.iter().flat_map(|p| p.batch.columns()) {
+                let data = column.to_data();
+                let nulls = data.nulls().map(|nulls| nulls.buffer());
+                for buffer in data.buffers().iter().chain(nulls) {
+                    buffers.insert(buffer.data_ptr(), buffer.capacity());
+                }
+            }
+        }
+        retained += buffers.values().sum::<usize>();
+        assert!(cached.entries.len() > 1);
+        assert!(retained <= cache.limit, "{retained} > {}", cache.limit);
     }
 
     #[tokio::test]
