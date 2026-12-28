@@ -24,6 +24,8 @@ use paimon::spec::BlobDescriptor;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::PyMemoryView;
 
 use crate::blob::PyBlobInputStream;
 use crate::catalog::execute;
@@ -90,7 +92,7 @@ pub(crate) struct PyFileIO(pub(crate) FileIO);
 #[pymethods]
 impl PyFileIO {
     fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
-        py.detach(|| runtime().block_on(self.0.get_status(path)))
+        py.detach(|| runtime().block_on(self.0.get_file_or_dir_status(path)))
             .map(PyFileStatus)
             .map_err(|e| {
                 if e.is_file_not_found() {
@@ -102,17 +104,24 @@ impl PyFileIO {
     }
 
     fn list_status(&self, py: Python<'_>, path: &str) -> PyResult<Vec<PyFileStatus>> {
-        Ok(execute(py, self.0.list_status(path))?
+        Ok(execute(py, self.0.list_status_verbatim(path))?
             .into_iter()
             .map(PyFileStatus)
             .collect())
     }
 
     fn exists(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
-        execute(py, self.0.exists(path))
+        match self.get_file_status(py, path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_instance_of::<PyFileNotFoundError>(py) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn new_input_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyBlobInputStream> {
+        if path.ends_with(char::is_whitespace) {
+            return Err(PyValueError::new_err("File path ends with whitespace"));
+        }
         let status = self.get_file_status(py, path)?.0;
         if status.is_dir {
             return Err(pyo3::exceptions::PyIsADirectoryError::new_err(status.path));
@@ -138,19 +147,7 @@ impl PyFileIO {
 
     #[pyo3(signature = (path, recursive=false))]
     fn delete(&self, py: Python<'_>, path: &str, recursive: bool) -> PyResult<bool> {
-        execute(py, async {
-            // OpenDAL treats deletion of a missing path as a successful no-op.
-            // Probe directories with the same trailing slash as delete_dir.
-            // A file stat would trim a directory name's trailing whitespace.
-            if recursive && self.0.exists_dir(path).await? {
-                self.0.delete_dir(path).await?;
-            } else if path.trim_end() == path && self.0.exists(path).await? {
-                self.0.delete_file(path).await?;
-            } else {
-                return Ok(false);
-            }
-            Ok(true)
-        })
+        execute(py, self.0.delete_if_exists(path, recursive))
     }
 
     fn rename(&self, py: Python<'_>, src: &str, dst: &str) -> PyResult<bool> {
@@ -265,15 +262,33 @@ impl PyOutputStream {
         !self.closed()
     }
 
+    fn readable(&self) -> bool {
+        false
+    }
+
+    fn seekable(&self) -> bool {
+        false
+    }
+
     fn tell(&mut self) -> PyResult<u64> {
         self.writer()?;
         Ok(self.position)
     }
 
-    fn write(&mut self, py: Python<'_>, data: &[u8]) -> PyResult<usize> {
-        execute(py, self.writer()?.write(Bytes::copy_from_slice(data)))?;
-        self.position += data.len() as u64;
-        Ok(data.len())
+    fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let writer = self.writer()?;
+        // Snapshot mutable buffers before detaching. BufferedWriter also
+        // supplies memoryviews, which PyO3's bytes extractor does not accept.
+        let data = match data.extract::<PyBackedBytes>() {
+            Ok(bytes) => bytes,
+            Err(_) => PyMemoryView::from(data)?
+                .call_method0("tobytes")?
+                .extract()?,
+        };
+        let len = data.len();
+        execute(py, writer.write(Bytes::from_owner(data)))?;
+        self.position += len as u64;
+        Ok(len)
     }
 
     fn flush(&mut self, py: Python<'_>) -> PyResult<()> {

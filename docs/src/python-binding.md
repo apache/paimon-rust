@@ -69,6 +69,10 @@ table = catalog.get_table("default.my_table")
 
 `table.file_io()` shares the table's storage, caches and REST token provider.
 For a filesystem catalog, `catalog.file_io()` accesses the warehouse.
+Use absolute local paths or `file:/` URIs. Directory listings preserve literal
+local names. File operations reject paths whose surrounding whitespace would
+be lost by the storage backend. Output streams accept bytes-like objects,
+including `bytearray` and `memoryview`.
 On local files, `flush()` makes buffered writes visible to readers. Close the
 stream to finish an object-store upload. Deleting a missing path returns `False`.
 
@@ -78,6 +82,10 @@ stream to finish an object-store upload. Deleting a missing path returns `False`
 rename or publication. For conditional copies on OSS, use a bucket that has
 never enabled versioning. OSS ignores the overwrite guard on buckets with
 enabled or suspended versioning.
+
+For `create_temporary_presigned_blob`, a nonempty header must be at least
+100 KiB when the selected range contains data. OSS treats the header as
+the first part of a multipart upload.
 
 ### Object tables
 

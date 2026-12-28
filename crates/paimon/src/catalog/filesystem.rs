@@ -45,6 +45,7 @@ const SCHEMA_DIR: &str = "schema";
 const SCHEMA_PREFIX: &str = "schema-";
 
 fn make_path(parent: &str, child: &str) -> String {
+    let parent = parent.strip_suffix('/').unwrap_or(parent);
     format!("{parent}/{child}")
 }
 
@@ -1212,6 +1213,16 @@ mod tests {
         ] {
             assert_invalid_warehouse(warehouse);
         }
+    }
+
+    #[test]
+    fn warehouse_separator_is_not_part_of_the_object_key() {
+        assert_eq!(make_path("oss://bucket/", "db.db"), "oss://bucket/db.db");
+        assert_eq!(
+            make_path("oss://bucket/wh/", "db.db"),
+            "oss://bucket/wh/db.db"
+        );
+        assert_eq!(make_path("file:///", "db.db"), "file:///db.db");
     }
 
     #[test]

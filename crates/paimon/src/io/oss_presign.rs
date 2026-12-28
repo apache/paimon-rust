@@ -70,6 +70,7 @@ pub(super) struct SigningOptions {
     endpoint: String,
     region: String,
     signer: Signer<Credential>,
+    user_agent: HeaderValue,
     encryption: Result<HeaderMap>,
     client: OnceLock<reqwest::Result<Client>>,
 }
@@ -112,19 +113,19 @@ impl SigningOptions {
                 .push(AssumeRoleWithOidcCredentialProvider::new())
                 .push(EcsRamRoleCredentialProvider::new());
         }
+        let transport =
+            super::user_agent::UserAgentTransport::new(&super::user_agent::oss_user_agent(props));
+        let user_agent = transport.user_agent().clone();
         let context = Context::new()
             .with_env(OsEnv)
             .with_file_read(TokioFileRead)
-            .with_http_send(opendal::HttpTransporter::new(
-                super::user_agent::UserAgentTransport::new(&super::user_agent::oss_user_agent(
-                    props,
-                )),
-            ));
+            .with_http_send(opendal::HttpTransporter::new(transport));
         Self {
             #[cfg(test)]
             test_server: None,
             endpoint,
             region,
+            user_agent,
             signer: Signer::new(context, providers, RequestSigner::new("")),
             encryption: encryption_headers(props),
             client: OnceLock::new(),
@@ -196,9 +197,10 @@ impl Object {
         {
             return Err(invalid("Invalid OSS path"));
         }
+        super::file_io::validate_object_path(path, key)?;
         Ok(Self {
             bucket: bucket.into(),
-            key: key.trim_start_matches('/').into(),
+            key: key.into(),
         })
     }
 
@@ -238,18 +240,17 @@ impl Object {
         {
             return Err(invalid("OSS presigning requires an HTTPS endpoint"));
         }
-        let mut url = Url::parse(&format!("https://{}.{endpoint}", self.bucket))
-            .map_err(|_| invalid("Invalid OSS endpoint"))?;
-        // Paimon paths contain literal '%' (including escaped partition values).
-        url.path_segments_mut()
-            .map_err(|_| invalid("Invalid OSS endpoint"))?
-            .clear()
-            .extend(self.key.split('/'));
-        Ok(url)
+        // Encode raw keys before URL parsing can strip tabs or newlines. Literal
+        // percent signs include Paimon's already escaped partition values.
+        let key = opendal::raw::percent_encode_path(&self.key);
+        Url::parse(&format!("https://{}.{endpoint}/{key}", self.bucket))
+            .map_err(|_| invalid("Invalid OSS endpoint"))
     }
 }
 
-struct Oss {
+struct Oss<'a> {
+    io: &'a FileIO,
+    root: &'a str,
     options: Arc<SigningOptions>,
     client: Client,
     encryption: HeaderMap,
@@ -258,7 +259,7 @@ struct Oss {
 }
 
 impl FileIO {
-    async fn oss_client(&self, root: &str, validity: Duration) -> Result<Oss> {
+    async fn oss_client<'a>(&'a self, root: &'a str, validity: Duration) -> Result<Oss<'a>> {
         if validity.is_zero() || validity.subsec_nanos() != 0 || validity.as_secs() > 604800 {
             return Err(invalid(
                 "OSS validity must be positive whole seconds up to 604800",
@@ -274,7 +275,10 @@ impl FileIO {
             message: "Independent presigned URLs require OSS storage".into(),
         })?;
         if options.region.is_empty()
-            || options.region == "accelerate"
+            || matches!(
+                options.region.as_str(),
+                "accelerate" | "accelerate-overseas"
+            )
             || !options
                 .region
                 .bytes()
@@ -291,13 +295,22 @@ impl FileIO {
             .client
             .get_or_init(|| {
                 Client::builder()
+                    .user_agent(options.user_agent.clone())
                     .redirect(reqwest::redirect::Policy::none())
+                    // Ranges refer to stored bytes. Transparent decoding also
+                    // removes Content-Length from encoded HEAD responses.
+                    .no_gzip()
+                    .no_deflate()
+                    .no_brotli()
+                    .no_zstd()
                     .build()
             })
             .as_ref()
             .map_err(|_| failure("Could not create OSS client"))?
             .clone();
         Ok(Oss {
+            io: self,
+            root,
             options,
             client,
             encryption,
@@ -319,29 +332,38 @@ impl FileIO {
         let source = Object::source(root, descriptor)?;
         let fingerprint = format!("{:x}", Sha256::digest(descriptor.serialize()));
         let target = source.sibling(&format!("_bloburl_{fingerprint}"));
-        for _ in 0..2 {
-            let oss = self.oss_client(root, validity).await?;
-            let download_url = target.url(endpoint.unwrap_or(&oss.options.endpoint))?;
-            oss.prepare_blob(&source, &target, descriptor, &fingerprint)
-                .await?;
-            let url = oss.sign(&target, download_url).await?;
-            if oss.covers() {
+        let oss = self.oss_client(root, validity).await?;
+        let download_url = target.url(endpoint.unwrap_or(&oss.options.endpoint))?;
+        oss.prepare_blob(&source, &target, descriptor, &fingerprint)
+            .await?;
+        oss.sign_materialized(&target, download_url).await
+    }
+}
+
+impl Oss<'_> {
+    // A long multipart copy can consume the remaining REST token lifetime.
+    // Refresh only the signer, preserving the materialized object and endpoint.
+    async fn sign_materialized(&self, target: &Object, download_url: Url) -> Result<String> {
+        if self.covers(self.validity) {
+            let url = self.sign(target, download_url.clone()).await?;
+            if self.covers(self.validity) {
                 return Ok(url);
             }
-            // A long multipart copy can consume the lifetime. Reuse the materialized
-            // object with a fresh operator, just like Java RESTTokenFileIO.
+        }
+        let fresh = self.io.oss_client(self.root, self.validity).await?;
+        let url = fresh.sign(target, download_url).await?;
+        if fresh.covers(self.validity) {
+            return Ok(url);
         }
         Err(invalid(
             "REST credential expired while creating the presigned URL",
         ))
     }
-}
 
-impl Oss {
-    fn covers(&self) -> bool {
+    fn covers(&self, duration: Duration) -> bool {
         self.expiry
             .saturating_sub(chrono::Utc::now().timestamp_millis())
-            >= self.validity.as_millis() as i64
+            >= duration.as_millis() as i64
     }
 
     async fn signed(
@@ -360,6 +382,11 @@ impl Oss {
             .into_parts()
             .0;
         parts.headers = headers;
+        // reqsign adds Host automatically only for query signatures. Without
+        // it a HEAD request would emit an invalid empty AdditionalHeaders.
+        parts
+            .headers
+            .insert(header::HOST, header_value(url.authority())?);
         self.options
             .signer
             .clone()
@@ -414,19 +441,32 @@ impl Oss {
         headers: HeaderMap,
         body: &[u8],
     ) -> Result<Response> {
-        let mut url = target.url(&self.options.endpoint)?;
+        // A multipart operation can outlive the REST token. Verification,
+        // abort and cleanup still need credentials even if signing a new
+        // full-lifetime download URL is no longer possible.
+        let fresh;
+        let storage = if self.covers(Duration::from_secs(1)) {
+            self
+        } else {
+            fresh = self
+                .io
+                .oss_client(self.root, Duration::from_secs(1))
+                .await?;
+            &fresh
+        };
+        let mut url = target.url(&storage.options.endpoint)?;
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
-        let parts = self.signed(target, method, url, headers, None).await?;
+        let parts = storage.signed(target, method, url, headers, None).await?;
         let allow_missing = matches!(parts.method, Method::HEAD | Method::DELETE);
         let url = parts.uri.to_string();
         #[cfg(test)]
-        let url = match &self.options.test_server {
+        let url = match &storage.options.test_server {
             Some(server) => format!("{}{}", server, parts.uri.path_and_query().unwrap()),
             None => url,
         };
-        let response = self
+        let response = storage
             .client
             .request(parts.method, url)
             .headers(parts.headers)
@@ -551,7 +591,7 @@ async fn xml<T: serde::de::DeserializeOwned>(response: Response) -> Result<T> {
         .map_err(|_| failure("Invalid OSS multipart response"))
 }
 
-impl Oss {
+impl Oss<'_> {
     async fn materialize(
         &self,
         target: &Object,
@@ -677,7 +717,7 @@ impl PresignedBlob {
     }
 }
 
-impl Oss {
+impl Oss<'_> {
     async fn remove(&self, target: &Object, version: Option<&str>) -> Result<()> {
         let query: Vec<_> = version.map(|id| ("versionId", id)).into_iter().collect();
         self.request(target, Method::DELETE, &query, HeaderMap::new(), &[])
@@ -704,6 +744,11 @@ impl FileIO {
         endpoint: Option<&str>,
     ) -> Result<PresignedBlob> {
         let source = Object::source(root, descriptor)?;
+        if descriptor.length() > 0 && !header.is_empty() && header.len() < 100 * 1024 {
+            return Err(invalid(
+                "OSS multipart header must be at least 100 KiB when a payload follows",
+            ));
+        }
         let content_type = header_value(content_type)?;
         let name = format!("_tmp_bloburl_{}", Uuid::new_v4().simple());
         let target = if let Some(prefix) = staging_prefix {
@@ -753,13 +798,7 @@ impl FileIO {
             {
                 return Err(failure("Temporary blob size or type mismatch"));
             }
-            let url = oss.sign(&target, download_url).await?;
-            if !oss.covers() {
-                return Err(invalid(
-                    "REST credential lifetime cannot cover the blob URL",
-                ));
-            }
-            Ok(url)
+            oss.sign_materialized(&target, download_url).await
         }
         .await;
         match result {
@@ -806,10 +845,17 @@ mod tests {
         headers: HeaderMap,
         body: bytes::Bytes,
     ) -> axum::response::Response {
-        assert!(headers[header::AUTHORIZATION]
+        let auth = headers[header::AUTHORIZATION].to_str().unwrap();
+        assert!(auth.starts_with("OSS4-HMAC-SHA256 "));
+        assert!(auth.contains("AdditionalHeaders=host,"));
+        assert!(headers[header::USER_AGENT]
             .to_str()
             .unwrap()
-            .starts_with("OSS4-HMAC-SHA256 "));
+            .ends_with(" test-tracking"));
+        assert!(headers[header::HOST]
+            .to_str()
+            .unwrap()
+            .ends_with(".aliyuncs.com"));
         let path = uri.path().to_owned();
         let query = uri.query().unwrap_or_default();
         let mut store = state.lock().unwrap();
@@ -817,7 +863,11 @@ mod tests {
             Method::HEAD => {
                 if path.ends_with("file.bin") {
                     return (
-                        [(header::CONTENT_LENGTH, "12"), (header::ETAG, "source")],
+                        [
+                            (header::CONTENT_LENGTH, "12"),
+                            (header::CONTENT_ENCODING, "gzip"),
+                            (header::ETAG, "source"),
+                        ],
                         Body::empty(),
                     )
                         .into_response();
@@ -916,6 +966,7 @@ mod tests {
         let mut builder = FileIO::from_path(ROOT)
             .unwrap()
             .with_prop(OSS_ENDPOINT, endpoint)
+            .with_prop("dlf.access-tracking.extended-info", "test-tracking")
             .with_prop("fs.oss.server-side-encryption", "KMS");
         if env.is_none() {
             builder = builder
@@ -942,6 +993,63 @@ mod tests {
 
     fn blob() -> BlobDescriptor {
         BlobDescriptor::new(format!("{ROOT}/file.bin"), 2, 4)
+    }
+
+    #[tokio::test]
+    async fn expired_copy_credentials_are_replaced_without_recopying() {
+        let (io, store) = io("oss-cn-shanghai-internal.aliyuncs.com").await;
+        let mut stale = io.oss_client(ROOT, VALIDITY).await.unwrap();
+        stale.expiry = chrono::Utc::now().timestamp_millis() + 1000;
+        let target = Object::parse("oss://staging/clips/_tmp_bloburl_test").unwrap();
+        let download = target.url("download.example.com").unwrap();
+        let url = stale.sign_materialized(&target, download).await.unwrap();
+        assert!(url.starts_with("https://staging.download.example.com/clips/_tmp_bloburl_test?"));
+        assert!(store.lock().unwrap().copies.is_empty());
+        stale.expiry = 0;
+        // The expired client must not be used for verification or cleanup.
+        stale.options = test_io("oss-cn-shanghai.aliyuncs.com", None)
+            .await
+            .0
+            .oss_signing
+            .unwrap();
+        stale.remove(&target, Some("version1")).await.unwrap();
+        assert_eq!(
+            store.lock().unwrap().deleted.as_deref(),
+            Some("versionId=version1")
+        );
+    }
+
+    #[tokio::test]
+    async fn acceleration_endpoints_require_an_explicit_region() {
+        for endpoint in [
+            "oss-accelerate.aliyuncs.com",
+            "oss-accelerate-overseas.aliyuncs.com",
+        ] {
+            let (io, _) = io(endpoint).await;
+            assert!(matches!(
+                io.oss_client(ROOT, VALIDITY).await,
+                Err(Error::ConfigInvalid { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn encoded_keys_round_trip_through_copy_and_download() {
+        let (io, store) = io("oss-cn-shanghai.aliyuncs.com").await;
+        let descriptor = BlobDescriptor::new(format!("{ROOT}/zone=UTC+8/%2F \t/file.bin"), 2, 4);
+        let url = io
+            .create_blob_presigned_url(ROOT, &descriptor, VALIDITY, None)
+            .await
+            .unwrap();
+        let url = Url::parse(&url).unwrap();
+        let parent = "/data/zone%3DUTC%2B8/%252F%20%09/";
+        assert!(url.path().starts_with(parent));
+        let store = store.lock().unwrap();
+        assert!(store.objects.contains_key(url.path()));
+        assert_eq!(
+            store.copies[0]["x-oss-copy-source"],
+            format!("/bucket{parent}file.bin")
+        );
     }
 
     #[tokio::test]
@@ -1076,6 +1184,11 @@ mod tests {
             .await
             .is_err());
         let outside = BlobDescriptor::new(blob().uri().to_owned(), 10, 4);
+        let ambiguous = BlobDescriptor::new(format!("{ROOT}//file.bin"), 2, 4);
+        assert!(io
+            .create_blob_presigned_url(ROOT, &ambiguous, VALIDITY, None)
+            .await
+            .is_err());
         assert!(io
             .create_blob_presigned_url(ROOT, &outside, VALIDITY, None)
             .await
@@ -1090,9 +1203,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn short_header_is_only_valid_for_an_empty_payload() {
+        let (io, store) = io("oss-cn-shanghai.aliyuncs.com").await;
+        let short = vec![0; 100 * 1024 - 1];
+        let result = io
+            .create_temporary_presigned_blob(ROOT, &blob(), VALIDITY, &short, BLOB, None, None)
+            .await;
+        assert!(matches!(result, Err(Error::ConfigInvalid { .. })));
+        assert!(store.lock().unwrap().copies.is_empty());
+        let empty = BlobDescriptor::new(blob().uri().to_owned(), 12, 0);
+        let object = io
+            .create_temporary_presigned_blob(ROOT, &empty, VALIDITY, &short, BLOB, None, None)
+            .await
+            .unwrap();
+        object.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn temporary_blob_with_header_and_versioned_cleanup() {
         let (io, store) = io("https://oss-cn-shanghai-internal.aliyuncs.com").await;
-        let prefix = vec![1; 128 * 1024];
+        let prefix = vec![1; 100 * 1024];
         let object = io
             .create_temporary_presigned_blob(
                 ROOT,

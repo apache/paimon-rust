@@ -719,6 +719,86 @@ impl FileIO {
         })
     }
 
+    /// Filesystem-style lookup for callers that do not distinguish object keys
+    /// from directory prefixes. Prefer the exact file when both exist.
+    #[cfg(any(test, feature = "internal-api"))]
+    pub async fn get_file_or_dir_status(&self, path: &str) -> Result<FileStatus> {
+        if !path.ends_with(char::is_whitespace) {
+            match self.get_status(path).await {
+                Err(e) if e.is_file_not_found() && !path.ends_with('/') => {}
+                result => return result,
+            }
+        }
+        let mut dir = self.get_status(&format!("{path}/")).await?;
+        dir.path = path.to_owned();
+        Ok(dir)
+    }
+
+    /// A missing path is a no-op. Resolve files and directories with the
+    /// same precedence as status, including when a key also has children.
+    #[cfg(any(test, feature = "internal-api"))]
+    pub async fn delete_if_exists(&self, path: &str, recursive: bool) -> Result<bool> {
+        let status = match self.get_file_or_dir_status(path).await {
+            Err(e) if e.is_file_not_found() => return Ok(false),
+            result => result?,
+        };
+        if !status.is_dir {
+            self.delete_file(path).await?;
+        } else if recursive {
+            self.delete_dir(path).await?;
+        } else {
+            // Removing a directory marker alone would leave a nonempty
+            // prefix visible. Stop at the first child (including a subdir).
+            let dir = format!("{}/", path.trim_end_matches('/'));
+            let (op, relative) = self.create(&dir).await?;
+            let prefix = normalize_root(&relative);
+            let mut entries = op.lister_with(&prefix).limit(2).await?;
+            while let Some(entry) = entries.try_next().await? {
+                if entry.path().trim_start_matches('/') != prefix.trim_start_matches('/') {
+                    return Ok(false);
+                }
+            }
+            self.delete_file(&dir).await?;
+        }
+        Ok(true)
+    }
+
+    /// OpenDAL's filesystem lister trims whitespace from entry names. Use
+    /// native directory entries for the built-in local backend so that an
+    /// unrepresentable filename never appears as a different, usable path.
+    #[cfg(feature = "internal-api")]
+    pub async fn list_status_verbatim(&self, path: &str) -> Result<Vec<FileStatus>> {
+        #[cfg(all(feature = "storage-fs", unix))]
+        if let Some(dir) = self.local_directory(&directory_path(path)) {
+            let base = path.strip_suffix('/').unwrap_or(path).to_owned();
+            return tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                let mut entries = Vec::new();
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let meta = match std::fs::metadata(entry.path()) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        result => result?,
+                    };
+                    let name = entry.file_name().into_string().map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "Non-UTF-8 filename")
+                    })?;
+                    let suffix = if meta.is_dir() { "/" } else { "" };
+                    entries.push(FileStatus {
+                        size: meta.len(),
+                        is_dir: meta.is_dir(),
+                        path: format!("{base}/{name}{suffix}"),
+                        last_modified: meta.modified().ok().map(DateTime::from),
+                    });
+                }
+                Ok(entries)
+            })
+            .await
+            .map_err(|e| new_std_io_error(e.into()))?
+            .map_err(|e| new_std_io_error(e).into());
+        }
+        self.list_status(&directory_path(path)).await
+    }
+
     /// Return the size of an immutable ROW sidecar without repeating remote
     /// status requests for subsequent reads through the same cache context.
     pub(crate) async fn immutable_row_sidecar_size(&self, path: &str) -> Result<u64> {
@@ -896,7 +976,7 @@ impl FileIO {
 
     /// Check if a directory exists.
     pub async fn exists_dir(&self, path: &str) -> Result<bool> {
-        let (op, relative_path) = self.create(path).await?;
+        let (op, relative_path) = self.create(&directory_path(path)).await?;
         let dir_path = normalize_root(relative_path.as_ref());
 
         op.exists(&dir_path).await.map_err(|error| {
@@ -932,7 +1012,8 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L139>
     pub async fn delete_dir(&self, path: &str) -> Result<()> {
-        let (op, relative_path, cache_path) = self.create_with_cache_path(path).await?;
+        let (op, relative_path, cache_path) =
+            self.create_with_cache_path(&directory_path(path)).await?;
         // Without a trailing `/`, OpenDAL trims the path's surrounding whitespace,
         // and a recursive delete it emulates by listing removes every key with
         // this prefix.
@@ -962,7 +1043,7 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L150>
     pub async fn mkdirs(&self, path: &str) -> Result<()> {
-        let (op, relative_path) = self.create(path).await?;
+        let (op, relative_path) = self.create(&directory_path(path)).await?;
         // Opendal create_dir expects the path to end with `/` to indicate a directory.
         let dir_path = normalize_root(relative_path.as_ref());
         op.create_dir(&dir_path).await.map_err(|error| {
@@ -1359,20 +1440,36 @@ async fn resolve_provider_with_cache_namespace(
     Ok((op, relative_path, cache_namespace))
 }
 
-fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
+pub(super) fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
+    // Providers may represent a bucket root (s3://bucket) as "/".
+    if relative_path == "/" && !path.ends_with("//") {
+        return Ok(());
+    }
     // Filesystem paths retain their existing separator normalization. Object
     // keys must not silently resolve to another object through OpenDAL's path
     // normalization (e.g. `a//b` -> `a/b` or `key ` -> `key`).
     if path.contains("://")
         && !path.starts_with("file:/")
         && !relative_path.is_empty()
-        && normalize_path(relative_path) != relative_path
+        && (relative_path.starts_with('/')
+            || relative_path.contains("//")
+            || relative_path.trim() != relative_path)
     {
         return Err(Error::ConfigInvalid {
             message: "Object path would be changed by OpenDAL normalization".to_string(),
         });
     }
     Ok(())
+}
+
+// A trailing slash protects whitespace in a directory name before path
+// resolution. File operations must reject the same ambiguous spelling.
+fn directory_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.ends_with(char::is_whitespace) {
+        format!("{path}/").into()
+    } else {
+        path.into()
+    }
 }
 
 fn listing_base_path(path: &str, relative_path: &str) -> Result<String> {
@@ -3054,6 +3151,55 @@ mod file_action_test {
         assert!(file_io.exists_dir("memory:/markerless").await.unwrap());
 
         assert!(!file_io.exists_dir("memory:/missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn file_or_dir_status_recognizes_object_prefixes() {
+        let io = setup_memory_file_io();
+        assert!(io.new_output("memory:/dir/file ").is_err());
+        assert!(io.new_output("memory:/ dir/file").is_err());
+        io.mkdirs("memory:/empty").await.unwrap();
+        io.new_output("memory:/implicit/child")
+            .unwrap()
+            .write(Bytes::from("data"))
+            .await
+            .unwrap();
+        for path in ["memory:/empty", "memory:/implicit"] {
+            let status = io.get_file_or_dir_status(path).await.unwrap();
+            assert!(status.is_dir);
+            assert_eq!(status.path, path);
+        }
+        assert!(io.delete_if_exists("memory:/empty", false).await.unwrap());
+        assert!(!io.exists_dir("memory:/empty").await.unwrap());
+        assert!(!io
+            .delete_if_exists("memory:/implicit", false)
+            .await
+            .unwrap());
+        assert!(io.exists("memory:/implicit/child").await.unwrap());
+        io.new_output("memory:/implicit")
+            .unwrap()
+            .write(Bytes::from("file"))
+            .await
+            .unwrap();
+        assert!(
+            !io.get_file_or_dir_status("memory:/implicit")
+                .await
+                .unwrap()
+                .is_dir
+        );
+        assert!(io
+            .get_file_or_dir_status("memory:/missing")
+            .await
+            .unwrap_err()
+            .is_file_not_found());
+        assert!(io.delete_if_exists("memory:/implicit", true).await.unwrap());
+        assert!(!io.exists("memory:/implicit").await.unwrap());
+        assert!(io.exists("memory:/implicit/child").await.unwrap());
+        assert!(io
+            .delete_if_exists("memory:/implicit/", true)
+            .await
+            .unwrap());
+        assert!(!io.exists("memory:/implicit/child").await.unwrap());
     }
 
     #[tokio::test]

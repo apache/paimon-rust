@@ -2578,6 +2578,92 @@ def test_table_file_io(tmp_path):
     assert not io.exists(path + "/c")
 
 
+def test_file_io_rejects_relative_local_paths(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    source = tmp_path / "data"
+    source.write_bytes(b"keep")
+    for path in ["sample", "./sample", "file:sample", "x" + str(source)]:
+        with pytest.raises(ValueError, match="absolute"):
+            io.exists(path)
+    # The first character must never be dropped to turn a relative path into
+    # the absolute path of an existing file.
+    relative = "x" + str(source)
+    with pytest.raises(ValueError, match="absolute"):
+        io.delete(relative, recursive=True)
+    with pytest.raises(ValueError, match="absolute"):
+        io.rename(str(source), relative)
+    with pytest.raises(ValueError, match="absolute"):
+        io.copy_file(relative, str(tmp_path / "other"))
+    assert source.read_bytes() == b"keep"
+
+
+def test_file_io_preserves_literal_siblings(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    plain, spaced = tmp_path / "data", tmp_path / "data "
+    plain.write_bytes(b"keep")
+    spaced.write_bytes(b"other")
+    (tmp_path / "link").symlink_to(plain)
+    for root in [str(tmp_path), f"file://{tmp_path}"]:
+        entries = {s.base_name: s for s in io.list_status(root)}
+        assert entries["data"].size == 4 and entries["data "].size == 5
+        assert entries["link"].size == io.get_file_status(entries["link"].path).size == 4
+    for path in [str(spaced), f"file://{spaced}"]:
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_input_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_output_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.rename(path, str(tmp_path / "renamed"))
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(str(plain), path, overwrite=True)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(path, str(tmp_path / "copy"))
+    assert plain.read_bytes() == b"keep"
+    assert spaced.read_bytes() == b"other"
+
+
+def test_file_io_output_accepts_buffers(tmp_path):
+    from io import BufferedWriter, TextIOWrapper
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    path = tmp_path / "buffer"
+    with io.new_output_stream(str(path)) as stream:
+        buf = bytearray(b"abc")
+        assert stream.write(buf) == 3
+        buf[0] = ord("x")
+        assert stream.write(memoryview(buf)[1:]) == 2
+        assert stream.tell() == 5
+        with pytest.raises(TypeError):
+            stream.write(3)
+        with BufferedWriter(stream) as buffered:
+            buffered.write(b"end")
+            buffered.flush()
+    assert path.read_bytes() == b"abcbcend"
+    with TextIOWrapper(io.new_output_stream(str(path)), encoding="utf-8") as text:
+        text.write("你好")
+    assert path.read_text(encoding="utf-8") == "你好"
+
+
+def test_file_io_directory_prefix_round_trip():
+    io = PaimonCatalog({"warehouse": "memory:/warehouse/"}).file_io()
+    directory = "memory:/warehouse/folder "
+    child = directory + "/data"
+    assert io.mkdirs(directory)
+    assert io.exists(directory)
+    assert io.get_file_status(directory).is_dir
+    with io.new_output_stream(child) as stream:
+        stream.write(b"hello")
+    assert [s.path for s in io.list_status(directory)] == [child]
+    assert not io.delete(directory)
+    assert io.exists(child)
+    assert io.delete(directory, recursive=True)
+    assert not io.exists(directory)
+
+
 def test_file_io_recursive_delete_preserves_sibling(tmp_path):
     import sys
 
@@ -2587,8 +2673,12 @@ def test_file_io_recursive_delete_preserves_sibling(tmp_path):
     sibling = tmp_path / "data"
     sibling.write_bytes(b"keep")
     directory = tmp_path / "data "
-    directory.mkdir()
+    assert io.mkdirs(str(directory))
+    assert io.exists(str(directory))
+    assert io.get_file_status(str(directory)).is_dir
     (directory / "item").write_bytes(b"delete")
+    assert not io.delete(str(directory))
+    assert (directory / "item").exists()
     assert io.delete(str(directory), recursive=True)
     assert not directory.exists()
     assert not io.delete(str(directory), recursive=True)
