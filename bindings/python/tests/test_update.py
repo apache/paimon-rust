@@ -232,7 +232,8 @@ def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
     assert rows.to_pylist() == [{'id': 1, 'score': 10}, {'id': None, 'score': 30}]
 
 
-def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_path):
+@pytest.mark.parametrize("rows", [True, False])
+def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_path, rows):
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
     context.sql('CREATE SCHEMA paimon.shapes')
@@ -247,12 +248,24 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
 
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['name'])
-    messages = update.upsert_by_arrow_with_key([
+    class DeferredPayload:
+        def __arrow_array__(self, type=None):
+            raise AssertionError("Read a payload before validating keys across row shapes")
+
+    with pytest.raises(NotImplementedError, match="upsert key"):
+        update.upsert_by_key([{'id': 1, 'name': DeferredPayload()}, {'id': 1.5, 'score': 7}], ['id'])
+
+    def upsert(writer, batches, *identifier):
+        if rows:
+            return writer.upsert_by_key([row for b in batches for row in b.to_pylist()], ['id'], *identifier)
+        return writer.upsert_by_arrow_with_key(batches, ['id'], *identifier)
+
+    messages = upsert(update, [
         batch({'id': [1], 'score': [999]}),
         batch({'id': [3], 'score': [30]}),
         batch({'name': [None], 'id': [1]}),
         batch({'id': [2], 'name': ['new'], 'score': [999]}),
-    ], ['id'])
+    ])
     builder.new_commit().commit(messages)
     assert pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.shapes.t ORDER BY id, score')).to_pylist() == [
@@ -262,9 +275,9 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
         {'id': 3, 'name': None, 'score': 30},
     ]
     stream = table.new_stream_write_builder().with_commit_user('shape-stream')
-    messages = stream.new_update().with_update_type(['score']).upsert_by_arrow_with_key(
-        [batch({'id': [1], 'score': [100]}), batch({'id': [3], 'score': [300], 'name': ['ignored']})],
-        ['id'], 101)
+    messages = upsert(stream.new_update().with_update_type(['score']),
+                      [batch({'id': [1], 'score': [100]}), batch({'id': [3], 'score': [300], 'name': ['ignored']})],
+                      101)
     stream.new_commit().commit(101, messages)
     assert pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.shapes.t ORDER BY id, score')).to_pylist() == [

@@ -1097,6 +1097,9 @@ class BatchTableUpdate:
     ) -> List[CommitMessage]:
         """Prepare partition metadata deletes or matching row deletion vectors in core."""
         ...
+    def upsert_by_key(
+        self, rows: Sequence[Dict[str, Any]], upsert_keys: List[str]
+    ) -> List[CommitMessage]: ...
     def upsert_by_arrow_with_key(
         self, table: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch]], upsert_keys: List[str]
     ) -> List[CommitMessage]:
@@ -1174,6 +1177,9 @@ class StreamTableUpdate:
     ) -> List[CommitMessage]: ...
     def delete_by_predicate(
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
+    ) -> List[CommitMessage]: ...
+    def upsert_by_key(
+        self, rows: Sequence[Dict[str, Any]], upsert_keys: List[str], commit_identifier: int
     ) -> List[CommitMessage]: ...
     def upsert_by_arrow_with_key(
         self, table: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch]],

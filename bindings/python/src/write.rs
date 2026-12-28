@@ -930,7 +930,29 @@ impl UpdateContext {
         keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let batches = arrow_upsert_batches(input)?;
+        self.upsert(py, arrow_upsert_batches(input)?, keys)
+    }
+
+    fn upsert_by_key(
+        &self,
+        py: Python<'_>,
+        rows: Vec<Bound<'_, PyDict>>,
+        keys: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.ensure_unplanned()?;
+        self.upsert(
+            py,
+            crate::upsert::batches(self.table.schema(), &rows, &keys)?,
+            keys,
+        )
+    }
+
+    fn upsert(
+        &self,
+        py: Python<'_>,
+        batches: Vec<RecordBatch>,
+        keys: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
         let messages = py
             .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
             .map_err(to_callback_error)?;
@@ -1399,6 +1421,17 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
+    fn upsert_by_key(
+        &self,
+        py: Python<'_>,
+        rows: Vec<Bound<'_, PyDict>>,
+        upsert_keys: Vec<String>,
+        commit_identifier: i64,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let _ = commit_identifier;
+        self.context.upsert_by_key(py, rows, upsert_keys)
+    }
+
     fn upsert_by_arrow_with_key(
         &self,
         py: Python<'_>,
@@ -1550,6 +1583,15 @@ impl PyBatchTableUpdate {
             .with_update_type(update_cols)
             .map_err(to_py_err)?;
         Ok(slf)
+    }
+
+    fn upsert_by_key(
+        &self,
+        py: Python<'_>,
+        rows: Vec<Bound<'_, PyDict>>,
+        upsert_keys: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.context.upsert_by_key(py, rows, upsert_keys)
     }
 
     fn upsert_by_arrow_with_key(

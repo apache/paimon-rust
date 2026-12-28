@@ -1,0 +1,199 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use arrow::array::{Array, ArrayRef};
+use arrow::datatypes::{DataType, Schema, TimeUnit};
+use arrow::pyarrow::ToPyArrow;
+use arrow::record_batch::RecordBatch;
+use paimon::spec::TableSchema;
+use pyo3::exceptions::{PyNotImplementedError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyInt};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::error::to_py_err;
+
+// A row constructor may silently narrow a key before the matcher sees it.
+// Compare temporal precision directly so that timezone folds retain their instant.
+fn exact_key(
+    value: &Bound<'_, PyAny>,
+    array: &Bound<'_, PyAny>,
+    index: usize,
+    ty: &DataType,
+) -> PyResult<bool> {
+    if value.is_none() || (ty.is_integer() && value.is_instance_of::<PyInt>()) {
+        return Ok(true);
+    }
+    let (unit, zoned) = match ty {
+        DataType::Timestamp(unit, zone) => (unit, zone.is_some()),
+        DataType::Time32(unit) | DataType::Time64(unit) => (unit, false),
+        _ => return value.eq(array.get_item(index)?.call_method0("as_py")?),
+    };
+    let name = if matches!(ty, DataType::Timestamp(..)) {
+        "datetime"
+    } else {
+        "time"
+    };
+    if !value.is_instance(&value.py().import("datetime")?.getattr(name)?)? {
+        return Ok(false);
+    }
+    let offset = value.call_method0("utcoffset")?;
+    if offset.is_none() == zoned {
+        return Ok(false);
+    }
+    let mut nanos = value.getattr("microsecond")?.extract::<i64>()? * 1000;
+    if value.hasattr("nanosecond")? {
+        nanos += value.getattr("nanosecond")?.extract::<i64>()?;
+    }
+    if zoned {
+        nanos -= offset.getattr("microseconds")?.extract::<i64>()? * 1000;
+    }
+    Ok(nanos
+        % match unit {
+            TimeUnit::Second => 1_000_000_000,
+            TimeUnit::Millisecond => 1_000_000,
+            TimeUnit::Microsecond => 1000,
+            TimeUnit::Nanosecond => return Ok(true),
+        }
+        == 0)
+}
+
+fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> PyResult<ArrayRef> {
+    let py = rows[0].py();
+    let arrow = py.import("pyarrow")?;
+    let values = rows
+        .iter()
+        .map(|row| {
+            row.get_item(name)?.ok_or_else(|| {
+                PyValueError::new_err(format!("upsert_by_key requires row field(s) ['{name}']"))
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let unsafe_key = || {
+        PyNotImplementedError::new_err(format!(
+            "Cannot encode upsert key '{name}' without changing its value"
+        ))
+    };
+    let input = if !key && values[0].hasattr("__arrow_array__")? {
+        // The same lazy BLOB columns accepted by write_row, including nullable MAP keys.
+        let parts = values
+            .iter()
+            .map(|v| arrow.call_method1("array", (v,)))
+            .collect::<PyResult<Vec<_>>>()?;
+        arrow.call_method1("concat_arrays", (parts,))?
+    } else {
+        let input = arrow
+            .call_method1("array", (&values, ty.to_pyarrow(py)?))
+            .map_err(|e| {
+                if key
+                    && (e.is_instance_of::<PyValueError>(py)
+                        || e.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
+                        || e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py))
+                {
+                    unsafe_key()
+                } else {
+                    e
+                }
+            })?;
+        if key {
+            for (index, value) in values.iter().enumerate() {
+                if !exact_key(value, &input, index, ty)? {
+                    return Err(unsafe_key());
+                }
+            }
+        }
+        input
+    };
+    crate::arrow_input::array_from_pyarrow(&input)
+}
+
+/// Encode successive rows of the same shape together. Missing columns must
+/// remain absent until core resolves duplicate keys and picks the winners.
+pub(crate) fn batches(
+    schema: &TableSchema,
+    rows: &[Bound<'_, PyDict>],
+    keys: &[String],
+) -> PyResult<Vec<RecordBatch>> {
+    if rows.is_empty() {
+        return Err(PyValueError::new_err("rows must not be empty."));
+    }
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            paimon::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())
+                .map_err(to_py_err)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    // Validate every match/partition key before consuming any live BLOB.
+    let mut encoded = HashMap::new();
+    for name in keys.iter().chain(schema.partition_keys()) {
+        if !encoded.contains_key(name) {
+            let field = fields
+                .iter()
+                .find(|f| f.name() == name)
+                .ok_or_else(|| PyValueError::new_err(format!("Unknown upsert key '{name}'")))?;
+            encoded.insert(name, column(rows, name, field.data_type(), true)?);
+        }
+    }
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < rows.len() {
+        let shape = rows[start].keys();
+        let mut end = start + 1;
+        while end < rows.len() && rows[end].len() == shape.len() {
+            if !rows[end]
+                .call_method0("keys")?
+                .eq(rows[start].call_method0("keys")?)?
+            {
+                break;
+            }
+            end += 1;
+        }
+        let mut selected = Vec::with_capacity(shape.len());
+        let mut columns = Vec::with_capacity(shape.len());
+        for field in &fields {
+            let name = field.name();
+            if !rows[start].contains(name)? {
+                continue;
+            }
+            let array = match encoded.get(name) {
+                Some(key) => key.slice(start, end - start),
+                None => column(&rows[start..end], name, field.data_type(), false)?,
+            };
+            selected.push(
+                field
+                    .clone()
+                    .with_data_type(array.data_type().clone())
+                    .with_nullable(true),
+            );
+            columns.push(array);
+        }
+        if selected.len() != shape.len() {
+            return Err(PyValueError::new_err(
+                "upsert row fields must be in the table schema",
+            ));
+        }
+        batches.push(
+            RecordBatch::try_new(Arc::new(Schema::new(selected)), columns)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?,
+        );
+        start = end;
+    }
+    Ok(batches)
+}
