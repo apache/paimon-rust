@@ -33,7 +33,7 @@ pub(super) struct History {
     partition: Vec<u8>,
     files: Vec<DataFileMeta>,
     snapshot_id: Option<i64>,
-    refresh: bool,
+    overwrite: bool,
     prepared_next: Option<i64>,
     pub(super) reduced: bool,
 }
@@ -54,6 +54,11 @@ impl History {
         let Some(next) = self.prepared_next else {
             return Ok(true);
         };
+        // Another overwrite can replace the prepared files or be committed
+        // together with them.
+        if self.overwrite {
+            return Ok(false);
+        }
         let mut active =
             TableWrite::scan_partition_sequence_numbers(&self.table, None, &self.partition).await?;
         let current = active.buckets.remove(&bucket).unwrap_or_default();
@@ -69,13 +74,10 @@ impl History {
     }
 
     pub(super) fn prepare(&mut self, files: &[DataFileMeta], next: i64) -> Option<i64> {
-        if self.refresh {
-            if !files.is_empty() {
-                self.prepared_next = Some(next);
-                self.files.clear();
-            }
-        } else {
-            self.files.extend_from_slice(files);
+        // Prepared files are not history until they are committed.
+        if !files.is_empty() {
+            self.prepared_next = Some(next);
+            self.files.clear();
         }
         // Only reductions depend on the exact input snapshot. The committer
         // also checks that new sequences don't precede already published rows.
@@ -140,7 +142,7 @@ impl KeyValueFileWriter {
         partition: &[u8],
         files: Vec<DataFileMeta>,
         snapshot_id: Option<i64>,
-        refresh: bool,
+        overwrite: bool,
     ) -> Self {
         if self.preserve_first_value_resets {
             self.history = Some(Box::new(History {
@@ -148,7 +150,7 @@ impl KeyValueFileWriter {
                 partition: partition.to_vec(),
                 files,
                 snapshot_id,
-                refresh,
+                overwrite,
                 prepared_next: None,
                 reduced: false,
             }));

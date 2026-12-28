@@ -24,7 +24,9 @@ use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs};
 use futures::TryStreamExt;
 use paimon::spec::{DataType, IntType, RowKind, Schema, TableSchema, VALUE_KIND_FIELD_NAME};
-use paimon::table::{CommitMessage, Table, TableCommit, COMMIT_MESSAGE_SERIALIZER_VERSION};
+use paimon::table::{
+    CommitMessage, Table, TableCommit, TableWrite, COMMIT_MESSAGE_SERIALIZER_VERSION,
+};
 
 const FIELDS: [&str; 6] = [
     "id",
@@ -122,11 +124,7 @@ async fn write_with_kinds(table: &Table, events: &[Event], kinds: Int8Array) {
     commit.commit(messages).await.unwrap();
 }
 
-async fn prepare(
-    table: &Table,
-    events: &[Event],
-    kinds: Int8Array,
-) -> (TableCommit, Vec<CommitMessage>) {
+fn event_batch(events: &[Event], kinds: Int8Array) -> RecordBatch {
     let mut fields = FIELDS
         .iter()
         .map(|name| Field::new(*name, ArrowType::Int32, *name != "id"))
@@ -147,7 +145,15 @@ async fn prepare(
         })
         .collect::<Vec<_>>();
     columns.push(Arc::new(kinds));
-    let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+    RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+}
+
+async fn prepare(
+    table: &Table,
+    events: &[Event],
+    kinds: Int8Array,
+) -> (TableCommit, Vec<CommitMessage>) {
+    let batch = event_batch(events, kinds);
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
     writer.write_arrow_batch(&batch).await.unwrap();
@@ -724,6 +730,123 @@ async fn mixed_partitions_keep_sequence_check_with_unrelated_delete() {
         error.to_string().contains("Partial-update bucket changed"),
         "{error}"
     );
+}
+
+async fn dynamic_bucket_table() -> Table {
+    let mut options = stale_delete_options();
+    options.extend([("bucket", "-1"), ("write-only", "true")]);
+    table(&options).await
+}
+
+async fn prepare_checkpoint(writer: &mut TableWrite, events: &[Event]) -> Vec<CommitMessage> {
+    let batch = event_batch(events, event_kinds(events));
+    writer.write_arrow(&[batch], Some(7)).await.unwrap();
+    writer.prepare_commit().await.unwrap()
+}
+
+fn left_event(kind: RowKind, sequence: i32, value: Option<i32>) -> Event {
+    event(kind, (Some(sequence), value), (None, None), None)
+}
+
+// The DELETE at 2 is stale after sequence 500, but removes the row otherwise.
+fn conditional_delete() -> [Event; 4] {
+    [
+        left_event(RowKind::Insert, 1, Some(11)),
+        left_event(RowKind::Delete, 2, None),
+        left_event(RowKind::Insert, 3, Some(33)),
+        left_event(RowKind::Insert, 4, Some(44)),
+    ]
+}
+
+#[tokio::test]
+async fn restored_writer_does_not_reduce_against_an_unpublished_checkpoint() {
+    for (truncate, expected) in [
+        (true, left_event(RowKind::Insert, 4, Some(33))),
+        (false, left_event(RowKind::Insert, 500, Some(44))),
+    ] {
+        let table = dynamic_bucket_table().await;
+        let builder = table.new_write_builder().with_restore_snapshot(0).unwrap();
+        let mut writer = builder.new_write().unwrap();
+        let initial = left_event(RowKind::Insert, 500, Some(10));
+        let first = prepare_checkpoint(&mut writer, &[initial]).await;
+        let second = prepare_checkpoint(&mut writer, &conditional_delete()).await;
+
+        let commit = builder.new_commit();
+        commit.commit_with_identifier(first, 1).await.unwrap();
+        if truncate {
+            let other = table.new_write_builder().new_commit();
+            other.truncate_table().await.unwrap();
+        }
+        commit.commit_with_identifier(second, 2).await.unwrap();
+        assert_projections(&table, Some(expected.values), 0).await;
+    }
+}
+
+#[tokio::test]
+async fn restored_writer_reduces_against_its_published_checkpoint() {
+    let table = dynamic_bucket_table().await;
+    let builder = table.new_write_builder().with_restore_snapshot(0).unwrap();
+    let mut writer = builder.new_write().unwrap();
+    let commit = builder.new_commit();
+    let initial = left_event(RowKind::Insert, 1, Some(10));
+    let first = prepare_checkpoint(&mut writer, &[initial]).await;
+    commit.commit_with_identifier(first, 1).await.unwrap();
+    for id in 1..=2 {
+        let updates = [2, 3, 4, 5].map(|n| {
+            let sequence = (id - 1) * 4 + n;
+            left_event(RowKind::Insert, sequence, Some(sequence * 10))
+        });
+        let messages = prepare_checkpoint(&mut writer, &updates).await;
+        assert_eq!(messages[0].check_from_snapshot, Some(id.into()));
+        assert_eq!(messages[0].new_files.len(), 1);
+        let next = i64::from(id) + 1;
+        commit.commit_with_identifier(messages, next).await.unwrap();
+        let expected = left_event(RowKind::Insert, id * 4 + 1, Some(10));
+        assert_projections(&table, Some(expected.values), 0).await;
+    }
+
+    // Every version so far precedes this DELETE. It becomes the first one if
+    // the table is truncated, so the reduction must not be published then.
+    let mut stale = conditional_delete();
+    stale[3] = left_event(RowKind::Insert, 100, Some(44));
+    let messages = prepare_checkpoint(&mut writer, &stale).await;
+    assert_eq!(messages[0].check_from_snapshot, Some(3));
+    let other = table.new_write_builder().new_commit();
+    other.truncate_table().await.unwrap();
+    let error = commit
+        .commit_with_identifier(messages, 4)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Partial-update bucket changed"),
+        "{error}"
+    );
+    assert_projections(&table, None, 0).await;
+}
+
+#[tokio::test]
+async fn overwrite_writer_does_not_reduce_against_an_earlier_prepare() {
+    for (together, expected) in [
+        (true, left_event(RowKind::Insert, 500, Some(44))),
+        (false, left_event(RowKind::Insert, 4, Some(33))),
+    ] {
+        let table = dynamic_bucket_table().await;
+        let builder = table.new_write_builder().with_overwrite();
+        let mut writer = builder.new_write().unwrap();
+        let initial = left_event(RowKind::Insert, 500, Some(10));
+        let mut first = prepare_checkpoint(&mut writer, &[initial]).await;
+        let second = prepare_checkpoint(&mut writer, &conditional_delete()).await;
+
+        let commit = builder.new_commit();
+        if together {
+            first.extend(second);
+            commit.overwrite(first, None).await.unwrap();
+        } else {
+            commit.overwrite(first, None).await.unwrap();
+            commit.overwrite(second, None).await.unwrap();
+        }
+        assert_projections(&table, Some(expected.values), 0).await;
+    }
 }
 
 #[tokio::test]

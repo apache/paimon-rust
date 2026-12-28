@@ -576,7 +576,9 @@ idempotent after its read snapshot expires.
 
 For first-value fields with sequence-group removal, the writer may read the
 bucket's keys and sequence columns to determine which updates it can combine.
-It keeps order-sensitive inputs in separate runs. A commit fails if another
+It keeps order-sensitive inputs in separate runs. It also does so for repeated
+updates to a key while the writer's previous prepare is uncommitted, and for
+every later prepare of an overwrite writer. A commit fails if another
 writer changes the bucket used to combine updates or if the prepared rows
 would sort before already committed updates. Prepare the original updates
 again against the latest snapshot. Each commit attempt also

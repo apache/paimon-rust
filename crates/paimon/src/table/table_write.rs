@@ -2161,7 +2161,7 @@ impl TableWrite {
                 partition_bytes,
                 files,
                 snapshot_id,
-                !self.is_overwrite && self.sequence_snapshot.is_none(),
+                self.is_overwrite,
             )
             .with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone())
             .with_resources(self.resources.clone()),
