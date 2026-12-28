@@ -162,18 +162,20 @@ impl PyFileIO {
         execute(py, self.0.copy_file(src, dst))
     }
 
+    #[pyo3(signature = (table_root, descriptor, validity, *, endpoint=None))]
     fn create_blob_presigned_url(
         &self,
         py: Python<'_>,
         table_root: &str,
         descriptor: &[u8],
         validity: Duration,
+        endpoint: Option<&str>,
     ) -> PyResult<String> {
         let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
         execute(
             py,
             self.0
-                .create_blob_presigned_url(table_root, &descriptor, validity),
+                .create_blob_presigned_url(table_root, &descriptor, validity, endpoint),
         )
     }
 

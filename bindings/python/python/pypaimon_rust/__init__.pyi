@@ -665,7 +665,9 @@ class PresignedBlob:
     def close(self) -> None: ...
 
 class FileIO:
-    def create_blob_presigned_url(self, table_root: str, descriptor: bytes, validity: timedelta) -> str: ...
+    def create_blob_presigned_url(
+        self, table_root: str, descriptor: bytes, validity: timedelta, *, endpoint: Optional[str] = None,
+    ) -> str: ...
     def create_temporary_presigned_blob(
         self, table_root: str, descriptor: bytes, validity: timedelta, *,
         header: bytes = b"", content_type: str = "application/octet-stream",

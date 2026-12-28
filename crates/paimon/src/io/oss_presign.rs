@@ -286,22 +286,24 @@ impl FileIO {
     }
 
     /// Equivalent to Java FileIO.createBlobPresignedUrl. The URL needs no Range header.
+    /// An optional download endpoint changes only the signed GET, so calls with
+    /// different endpoints can reuse the same materialized range.
     pub async fn create_blob_presigned_url(
         &self,
         root: &str,
         descriptor: &BlobDescriptor,
         validity: Duration,
+        endpoint: Option<&str>,
     ) -> Result<String> {
         let source = Object::source(root, descriptor)?;
         let fingerprint = format!("{:x}", Sha256::digest(descriptor.serialize()));
         let target = source.sibling(&format!("_bloburl_{fingerprint}"));
         for _ in 0..2 {
             let oss = self.oss_client(root, validity).await?;
+            let download_url = target.url(endpoint.unwrap_or(&oss.options.endpoint))?;
             oss.prepare_blob(&source, &target, descriptor, &fingerprint)
                 .await?;
-            let url = oss
-                .sign(&target, target.url(&oss.options.endpoint)?, validity)
-                .await?;
+            let url = oss.sign(&target, download_url, validity).await?;
             if oss.covers(validity) {
                 return Ok(url);
             }
@@ -885,13 +887,21 @@ mod tests {
     #[tokio::test]
     async fn java_blob_layout_and_reuse() {
         let (io, store) = io("https://oss-cn-shanghai.aliyuncs.com").await;
-        for _ in 0..2 {
+        for (endpoint, expected) in [
+            (None, "bucket.oss-cn-shanghai.aliyuncs.com"),
+            (
+                Some("https://oss-cn-shanghai-internal.aliyuncs.com"),
+                "bucket.oss-cn-shanghai-internal.aliyuncs.com",
+            ),
+            (Some("download.example.com"), "bucket.download.example.com"),
+            (None, "bucket.oss-cn-shanghai.aliyuncs.com"),
+        ] {
             let url = io
-                .create_blob_presigned_url(ROOT, &blob(), VALIDITY)
+                .create_blob_presigned_url(ROOT, &blob(), VALIDITY, endpoint)
                 .await
                 .unwrap();
             let url = Url::parse(&url).unwrap();
-            assert_eq!(url.host_str(), Some("bucket.oss-cn-shanghai.aliyuncs.com"));
+            assert_eq!(url.host_str(), Some(expected));
             let fingerprint = format!("{:x}", Sha256::digest(blob().serialize()));
             assert_eq!(url.path(), format!("/data/_bloburl_{fingerprint}"));
             let query = url.query_pairs().collect::<HashMap<_, _>>();
@@ -907,7 +917,7 @@ mod tests {
             assert_eq!(state.copies[0]["x-oss-copy-source-range"], "bytes=2-5");
         }
         let empty = BlobDescriptor::new(blob().uri().to_owned(), 12, 0);
-        io.create_blob_presigned_url(ROOT, &empty, VALIDITY)
+        io.create_blob_presigned_url(ROOT, &empty, VALIDITY, None)
             .await
             .unwrap();
         assert_eq!(store.lock().unwrap().copies.len(), 1);
@@ -918,7 +928,7 @@ mod tests {
         let (io, store) = io("https://oss-cn-shanghai.aliyuncs.com").await;
         for root in ["oss://other/data", "oss://bucket/dat"] {
             assert!(io
-                .create_blob_presigned_url(root, &blob(), VALIDITY)
+                .create_blob_presigned_url(root, &blob(), VALIDITY, None)
                 .await
                 .is_err());
         }
@@ -928,19 +938,23 @@ mod tests {
             Duration::from_secs(43201),
         ] {
             assert!(io
-                .create_blob_presigned_url(ROOT, &blob(), ttl)
+                .create_blob_presigned_url(ROOT, &blob(), ttl, None)
                 .await
                 .is_err());
         }
+        assert!(io
+            .create_blob_presigned_url(ROOT, &blob(), VALIDITY, Some("http://download.example.com"))
+            .await
+            .is_err());
         let outside = BlobDescriptor::new(blob().uri().to_owned(), 10, 4);
         assert!(io
-            .create_blob_presigned_url(ROOT, &outside, VALIDITY)
+            .create_blob_presigned_url(ROOT, &outside, VALIDITY, None)
             .await
             .is_err());
         assert!(store.lock().unwrap().objects.is_empty());
         store.lock().unwrap().fail_copy = true;
         assert!(io
-            .create_blob_presigned_url(ROOT, &blob(), VALIDITY)
+            .create_blob_presigned_url(ROOT, &blob(), VALIDITY, None)
             .await
             .is_err());
         assert!(store.lock().unwrap().aborted);

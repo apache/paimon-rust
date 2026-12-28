@@ -280,6 +280,9 @@ def test_file_io_presigning_rejects_cross_table_ranges(tmp_path):
     with pytest.raises(ValueError, match="under table root"):
         io.create_blob_presigned_url("oss://bucket/data", descriptor, timedelta(seconds=60))
     with pytest.raises(ValueError, match="under table root"):
+        io.create_blob_presigned_url(
+            "oss://bucket/data", descriptor, timedelta(seconds=60), endpoint="download.example.com")
+    with pytest.raises(ValueError, match="under table root"):
         io.create_temporary_presigned_blob("oss://bucket/data", descriptor, timedelta(seconds=60))
     with pytest.raises(ValueError, match="under table root"):
         io.create_temporary_presigned_blob(
