@@ -227,7 +227,7 @@ def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['score'])
     data = pa.table({'id': pa.nulls(1), 'score': pa.array([30], type=pa.int32())})
-    builder.new_commit().commit(update.upsert_by_arrow_with_key(data, ['id']))
+    builder.new_commit().commit(update.upsert_by_key(data, ['id']))
     rows = pa.Table.from_batches(context.sql('SELECT id, score FROM paimon.nullkeys.t ORDER BY score'))
     assert rows.to_pylist() == [{'id': 1, 'score': 10}, {'id': None, 'score': 30}]
 
@@ -255,10 +255,23 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
     with pytest.raises(NotImplementedError, match="upsert key"):
         update.upsert_by_key([{'id': 1, 'name': DeferredPayload()}, {'id': 1.5, 'score': 7}], ['id'])
 
-    def upsert(writer, batches, *identifier):
+    class ArrayCell:
+        def __init__(self, values):
+            self.values = values
+
+        def __arrow_array__(self, type=None):
+            return pa.array(self.values, type=pa.int32())
+
+    # The combined length happens to equal the row count. Never move a value
+    # from the first row to the second one.
+    with pytest.raises((TypeError, ValueError)):
+        update.upsert_by_key([{'id': 1, 'score': ArrayCell([10, 11])},
+                              {'id': 2, 'score': ArrayCell([])}], ['id'])
+
+    def upsert(writer, batches):
         if rows:
-            return writer.upsert_by_key([row for b in batches for row in b.to_pylist()], ['id'], *identifier)
-        return writer.upsert_by_arrow_with_key(batches, ['id'], *identifier)
+            return writer.upsert_by_key([row for b in batches for row in b.to_pylist()], ['id'])
+        return writer.upsert_by_key(batches, ['id'])
 
     messages = upsert(update, [
         batch({'id': [1], 'score': [999]}),
@@ -276,8 +289,7 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
     ]
     stream = table.new_stream_write_builder().with_commit_user('shape-stream')
     messages = upsert(stream.new_update().with_update_type(['score']),
-                      [batch({'id': [1], 'score': [100]}), batch({'id': [3], 'score': [300], 'name': ['ignored']})],
-                      101)
+                      [batch({'id': [1], 'score': [100]}), batch({'id': [3], 'score': [300], 'name': ['ignored']})])
     stream.new_commit().commit(101, messages)
     assert pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.shapes.t ORDER BY id, score')).to_pylist() == [
@@ -317,8 +329,8 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     assert not hasattr(update, 'add_matched_batch')
     assert not hasattr(update, 'prepare_commit')
     assert not hasattr(update, 'close')
-    messages = update.upsert_by_arrow_with_key(
-        table=pa.Table.from_batches([first, second]), upsert_keys=['id'])
+    messages = update.upsert_by_key(
+        data=pa.Table.from_batches([first, second]), upsert_keys=['id'])
     assert messages and all(message.serialize() for message in messages)
     builder.new_commit().commit(messages)
 
@@ -341,17 +353,16 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
         update_cols=['name', 'score'])
     assert not hasattr(stream_update, 'close')
     assert not hasattr(stream_update, 'add_matched_batch')
-    messages = stream_update.upsert_by_arrow_with_key(
-        table=pa.Table.from_batches([next_rows]), upsert_keys=['id'],
-        commit_identifier=42)
+    messages = stream_update.upsert_by_key(
+        data=pa.Table.from_batches([next_rows]), upsert_keys=['id'])
     stream.new_commit().commit(42, messages)
     next_round = pa.record_batch([
         pa.array([4], type=pa.int32()),
         pa.array(['E']),
         pa.array([41], type=pa.int32()),
     ], names=['id', 'name', 'score'])
-    messages = stream_update.upsert_by_arrow_with_key(
-        pa.Table.from_batches([next_round]), ['id'], 43)
+    messages = stream_update.upsert_by_key(
+        pa.Table.from_batches([next_round]), ['id'])
     stream.new_commit().commit(43, messages)
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.table_upsert.t'))
@@ -364,7 +375,7 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
 
     builder = table.new_batch_write_builder()
     all_columns = builder.new_update()
-    messages = all_columns.upsert_by_arrow_with_key(pa.Table.from_pydict({
+    messages = all_columns.upsert_by_key(pa.Table.from_pydict({
         'id': [3], 'name': ['D'], 'score': [31],
     }, schema=pa.schema([
         ('id', pa.int32()), ('name', pa.string()), ('score', pa.int32()),
@@ -384,7 +395,7 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     all_columns.with_update_type([])
     with pytest.raises(ValueError, match='not in table schema'):
         all_columns.with_update_type(['missing'])
-    messages = all_columns.upsert_by_arrow_with_key(
+    messages = all_columns.upsert_by_key(
         pa.Table.from_batches([first]), ['id'])
     builder.new_commit().commit(messages)
     actual = pa.Table.from_batches(context.sql(

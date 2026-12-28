@@ -22,7 +22,7 @@ use arrow::record_batch::RecordBatch;
 use paimon::spec::TableSchema;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt};
+use pyo3::types::{PyDict, PyInt, PyList};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -73,6 +73,50 @@ fn exact_key(
         == 0)
 }
 
+// Arrow MAP forbids null keys. Carry BLOB maps as key/value pairs and keep
+// the source decimal scale intact until core serializes the selected keys.
+fn blob_map_column(
+    values: &[Bound<'_, PyAny>],
+    fields: &arrow::datatypes::Fields,
+) -> PyResult<ArrayRef> {
+    let py = values[0].py();
+    let mut key = fields[0].as_ref().clone().with_nullable(true);
+    let decimal = key.data_type().is_decimal();
+    if decimal {
+        key = key.with_data_type(DataType::Utf8);
+    }
+    let pairs = DataType::Struct(vec![Arc::new(key), fields[1].clone()].into());
+    let lists = PyList::empty(py);
+    for value in values {
+        if value.is_none() {
+            lists.append(py.None())?;
+            continue;
+        }
+        let items = match value.cast::<PyDict>() {
+            Ok(map) => map.items().into_any(),
+            Err(_) => value.clone(),
+        };
+        if !decimal {
+            lists.append(items)?;
+            continue;
+        }
+        let entries = PyList::empty(py);
+        for item in items.try_iter()? {
+            let (key, payload) = item?.extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()?;
+            let text = if key.is_none() {
+                None
+            } else {
+                Some(key.call_method1("__format__", ("f",))?)
+            };
+            entries.append((text, payload))?;
+        }
+        lists.append(entries)?;
+    }
+    let ty = DataType::new_list(pairs, true).to_pyarrow(py)?;
+    let array = py.import("pyarrow")?.call_method1("array", (lists, ty))?;
+    crate::arrow_input::array_from_pyarrow(&array)
+}
+
 fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> PyResult<ArrayRef> {
     let py = rows[0].py();
     let arrow = py.import("pyarrow")?;
@@ -84,41 +128,38 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
             })
         })
         .collect::<PyResult<Vec<_>>>()?;
+    if let DataType::Map(entry, _) = ty {
+        if let DataType::Struct(fields) = entry.data_type() {
+            if !key && fields[1].data_type() == &DataType::LargeBinary {
+                return blob_map_column(&values, fields);
+            }
+        }
+    }
     let unsafe_key = || {
         PyNotImplementedError::new_err(format!(
             "Cannot encode upsert key '{name}' without changing its value"
         ))
     };
-    let input = if !key && values[0].hasattr("__arrow_array__")? {
-        // The same lazy BLOB columns accepted by write_row, including nullable MAP keys.
-        let parts = values
-            .iter()
-            .map(|v| arrow.call_method1("array", (v,)))
-            .collect::<PyResult<Vec<_>>>()?;
-        arrow.call_method1("concat_arrays", (parts,))?
-    } else {
-        let input = arrow
-            .call_method1("array", (&values, ty.to_pyarrow(py)?))
-            .map_err(|e| {
-                if key
-                    && (e.is_instance_of::<PyValueError>(py)
-                        || e.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
-                        || e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py))
-                {
-                    unsafe_key()
-                } else {
-                    e
-                }
-            })?;
-        if key {
-            for (index, value) in values.iter().enumerate() {
-                if !exact_key(value, &input, index, ty)? {
-                    return Err(unsafe_key());
-                }
+    let input = arrow
+        .call_method1("array", (&values, ty.to_pyarrow(py)?))
+        .map_err(|e| {
+            if key
+                && (e.is_instance_of::<PyValueError>(py)
+                    || e.is_instance_of::<pyo3::exceptions::PyTypeError>(py)
+                    || e.is_instance_of::<pyo3::exceptions::PyOverflowError>(py))
+            {
+                unsafe_key()
+            } else {
+                e
+            }
+        })?;
+    if key {
+        for (index, value) in values.iter().enumerate() {
+            if !exact_key(value, &input, index, ty)? {
+                return Err(unsafe_key());
             }
         }
-        input
-    };
+    }
     crate::arrow_input::array_from_pyarrow(&input)
 }
 
@@ -129,9 +170,6 @@ pub(crate) fn batches(
     rows: &[Bound<'_, PyDict>],
     keys: &[String],
 ) -> PyResult<Vec<RecordBatch>> {
-    if rows.is_empty() {
-        return Err(PyValueError::new_err("rows must not be empty."));
-    }
     let fields = schema
         .fields()
         .iter()
