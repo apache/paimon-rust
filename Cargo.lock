@@ -5089,8 +5089,10 @@ dependencies = [
  "regex",
  "reqsign-aliyun-oss",
  "reqsign-core",
+ "reqsign-file-read-tokio",
  "reqwest 0.12.28",
  "roaring",
+ "rustix",
  "ryu",
  "security-framework",
  "security-framework-sys",
@@ -5115,6 +5117,7 @@ dependencies = [
  "url",
  "uuid",
  "vortex",
+ "windows-sys 0.61.2",
  "zstd 0.13.3",
 ]
 

@@ -993,6 +993,30 @@ impl FileIO {
         Ok(())
     }
 
+    /// Publish a complete copy, returning false if another writer won the destination.
+    #[cfg(feature = "internal-api")]
+    pub async fn copy_file_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
+        // Avoid downloading a large source on a known conflict. The conditional
+        // publication below still decides races after this check.
+        let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
+        if op.exists(&relative).await? {
+            return Ok(false);
+        }
+        let bytes = self.new_input(src)?.read().await?;
+        let published = self.write_atomic_if_not_exists(dst, bytes).await?;
+        if published {
+            self.file_format_metadata_cache
+                .invalidate_row_sidecar_size(cache_path.as_deref().unwrap_or(dst));
+            if let (Some(cache), Some(path)) = (
+                self.cache.as_ref().filter(|c| c.is_cacheable(dst)),
+                cache_path,
+            ) {
+                cache.invalidate_path(&path).await?;
+            }
+        }
+        Ok(published)
+    }
+
     /// Publish a complete immutable file only if the target does not exist.
     /// Returns `false` only for a definite publication conflict. Other failures
     /// may have an unknown outcome and must never trigger an unconditional write.
@@ -1159,14 +1183,36 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L159>
     pub async fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        self.rename_impl(src, dst, false).await.map(|_| ())
+    }
+
+    /// Return false only on a definite conflict. Never emulate this with exists + rename.
+    #[cfg(feature = "internal-api")]
+    pub async fn rename_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
+        self.rename_impl(src, dst, true).await
+    }
+
+    async fn rename_impl(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
         let (op_src, relative_path_src, cache_path_src) = self.create_with_cache_path(src).await?;
         let (op_dst, relative_path_dst, cache_path_dst) = self.create_with_cache_path(dst).await?;
-        if matches!(self.backend, FileIOBackend::Provider { .. })
+        if (no_replace || matches!(self.backend, FileIOBackend::Provider { .. }))
             && !Arc::ptr_eq(op_src.service(), op_dst.service())
         {
             return Err(Error::IoUnsupported {
-                message: "Rename through a FileIOProvider requires the same shared storage service"
-                    .to_string(),
+                message: "Rename requires the same shared storage service".to_string(),
+            });
+        }
+        #[cfg(feature = "storage-fs")]
+        let local = matches!(&self.backend, FileIOBackend::Storage(storage)
+            if matches!(storage.as_ref(), Storage::LocalFs { .. }));
+        #[cfg(not(feature = "storage-fs"))]
+        let local = false;
+        if no_replace && !local && !op_src.info().capability().rename_with_if_not_exists {
+            return Err(Error::IoUnsupported {
+                message: format!(
+                    "Storage '{}' cannot rename without replacing '{dst}'",
+                    op_src.info().scheme()
+                ),
             });
         }
         let shared_invalidation = if cache_path_src.is_some() || cache_path_dst.is_some() {
@@ -1178,22 +1224,43 @@ impl FileIO {
             None
         };
         let shared_cache_fenced = shared_invalidation.is_some();
-        let rename_result = op_src
-            .rename(relative_path_src.as_ref(), relative_path_dst.as_ref())
-            .await
-            .map_err(|error| {
-                Error::from_opendal_with_context(
-                    error,
-                    format!("Failed to rename '{src}' to '{dst}'"),
-                )
-            });
+        let result = match no_replace {
+            false => op_src.rename(&relative_path_src, &relative_path_dst).await,
+            #[cfg(feature = "storage-fs")]
+            true if local => {
+                rename_local_exclusive(&op_src, &relative_path_src, &relative_path_dst).await
+            }
+            true => {
+                op_src
+                    .rename_with(&relative_path_src, &relative_path_dst)
+                    .if_not_exists(true)
+                    .await
+            }
+        };
         // A failed rename may still complete remotely. Leave the shared cache
         // fenced rather than publish data read while its outcome is uncertain.
-        rename_result?;
+        let renamed = match result {
+            Ok(()) => true,
+            Err(error)
+                if no_replace
+                    && matches!(
+                        error.kind(),
+                        opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch
+                    ) =>
+            {
+                false
+            }
+            Err(error) => {
+                return Err(Error::from_opendal_with_context(
+                    error,
+                    format!("Failed to rename '{src}' to '{dst}'"),
+                ))
+            }
+        };
         if let Some(invalidation) = shared_invalidation {
             invalidation.finish().await;
         }
-        if !shared_cache_fenced {
+        if renamed && !shared_cache_fenced {
             if let Some(cache) = &self.cache {
                 if let Some(cache_path) = cache_path_src {
                     cache.invalidate_prefix(&cache_path).await?;
@@ -1204,8 +1271,74 @@ impl FileIO {
             }
         }
 
-        Ok(())
+        Ok(renamed)
     }
+}
+
+#[cfg(feature = "storage-fs")]
+async fn rename_local_exclusive(op: &Operator, src: &str, dst: &str) -> opendal::Result<()> {
+    use std::path::{Component, Path};
+    let resolve = |path: &str| {
+        let relative = normalize_path(path);
+        if !Path::new(&relative)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::ConfigInvalid,
+                "Invalid local rename path",
+            ));
+        }
+        Ok(Path::new(&op.info().root()).join(relative))
+    };
+    let (src, dst) = (resolve(src)?, resolve(dst)?);
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+            let wide = |path: &Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect::<Vec<_>>()
+            };
+            let (from, to) = (wide(&src), wide(&dst));
+            if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            // SAFETY: both paths are live NUL-terminated UTF-16 buffers.
+            // Zero flags prohibit replacing an existing destination.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        )))]
+        return Err(std::io::ErrorKind::Unsupported.into());
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        ))]
+        Ok(())
+    })
+    .await
+    .map_err(|error| new_std_io_error(error.into()))?
+    .map_err(new_std_io_error)
 }
 
 async fn resolve_provider(
@@ -2150,6 +2283,12 @@ impl OutputFile {
                 .await?,
         );
         Ok(self.with_cache_invalidation(writer, cache_path))
+    }
+
+    /// Open a stream that can drain partial chunks before close.
+    #[cfg(feature = "internal-api")]
+    pub async fn flushable_writer(&self) -> crate::Result<Box<dyn FileWrite>> {
+        self.blob_writer(true).await
     }
 
     /// Built-in local files can consume borrowed BLOB slices directly. A BLOB

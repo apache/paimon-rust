@@ -50,13 +50,14 @@ internal-api = []
 vortex = ["dep:vortex"]
 
 storage-memory = ["opendal/services-memory"]
-storage-fs = ["dep:opendal-service-fs"]
+storage-fs = ["dep:opendal-service-fs", "dep:rustix", "dep:windows-sys"]
 storage-oss = [
     "dep:opendal-http-transport-reqwest",
     "dep:opendal-layer-retry",
     "dep:opendal-service-oss",
     "dep:reqsign-aliyun-oss",
     "dep:reqsign-core",
+    "dep:reqsign-file-read-tokio",
     "dep:quick-xml",
 ]
 storage-s3 = [
@@ -84,6 +85,7 @@ percent-encoding = "2.3"
 quick-xml = { version = "0.41", features = ["serialize"], optional = true }
 reqsign-aliyun-oss = { version = "3.1.5", optional = true }
 reqsign-core = { version = "3.3.1", optional = true }
+reqsign-file-read-tokio = { version = "3.0.6", optional = true }
 async-trait = "0.1.81"
 bytes = "1.7.1"
 httpdate = "1.0"
@@ -186,6 +188,12 @@ log = "0.4"
 # Keep CI on the dependency set that passed before unicode-segmentation 1.13.3.
 # The 1.13.3 resolver update correlates with Linux Vortex tests hanging.
 unicode-segmentation = "=1.13.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1.1", features = ["fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
 
 [target.'cfg(not(any(target_os = "windows", target_vendor = "apple")))'.dependencies]
 openssl = "0.10"

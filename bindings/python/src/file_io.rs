@@ -124,7 +124,7 @@ impl PyFileIO {
 
     fn new_output_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyOutputStream> {
         let output = self.0.new_output(path).map_err(to_py_err)?;
-        let writer = execute(py, output.writer())?;
+        let writer = execute(py, output.flushable_writer())?;
         Ok(PyOutputStream {
             writer: Mutex::new(Some(writer)),
             position: 0,
@@ -138,28 +138,35 @@ impl PyFileIO {
 
     #[pyo3(signature = (path, recursive=false))]
     fn delete(&self, py: Python<'_>, path: &str, recursive: bool) -> PyResult<bool> {
-        if recursive {
-            execute(py, self.0.delete_dir(path))?;
-        } else {
-            execute(py, self.0.delete_file(path))?;
-        }
-        Ok(true)
+        execute(py, async {
+            // OpenDAL treats deletion of a missing path as a successful no-op.
+            // Probe directories with the same trailing slash as delete_dir.
+            // A file stat would trim a directory name's trailing whitespace.
+            if recursive && self.0.exists_dir(path).await? {
+                self.0.delete_dir(path).await?;
+            } else if path.trim_end() == path && self.0.exists(path).await? {
+                self.0.delete_file(path).await?;
+            } else {
+                return Ok(false);
+            }
+            Ok(true)
+        })
     }
 
     fn rename(&self, py: Python<'_>, src: &str, dst: &str) -> PyResult<bool> {
-        if self.exists(py, dst)? {
-            return Ok(false);
-        }
-        execute(py, self.0.rename(src, dst))?;
-        Ok(true)
+        execute(py, self.0.rename_if_not_exists(src, dst))
     }
 
     #[pyo3(signature = (src, dst, overwrite=false))]
+    /// Conditional OSS copies require a bucket that has never enabled versioning.
     fn copy_file(&self, py: Python<'_>, src: &str, dst: &str, overwrite: bool) -> PyResult<()> {
-        if !overwrite && self.exists(py, dst)? {
+        if overwrite {
+            return execute(py, self.0.copy_file(src, dst));
+        }
+        if !execute(py, self.0.copy_file_if_not_exists(src, dst))? {
             return Err(PyFileExistsError::new_err(dst.to_owned()));
         }
-        execute(py, self.0.copy_file(src, dst))
+        Ok(())
     }
 
     #[pyo3(signature = (table_root, descriptor, validity, *, endpoint=None))]

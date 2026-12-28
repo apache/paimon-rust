@@ -22,8 +22,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
-use reqsign_aliyun_oss::{Credential, RequestSigner, SigningVersion};
-use reqsign_core::{Context, SignRequest};
+use reqsign_aliyun_oss::{
+    AssumeRoleWithOidcCredentialProvider, Credential, EcsRamRoleCredentialProvider,
+    EnvCredentialProvider, RequestSigner, SigningVersion, StaticCredentialProvider,
+};
+use reqsign_core::{Context, OsEnv, ProvideCredentialChain, Signer};
+use reqsign_file_read_tokio::TokioFileRead;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,7 +69,7 @@ pub(super) struct SigningOptions {
     test_server: Option<String>,
     endpoint: String,
     region: String,
-    credential: Credential,
+    signer: Signer<Credential>,
     encryption: Result<HeaderMap>,
     client: OnceLock<reqwest::Result<Client>>,
 }
@@ -90,20 +94,38 @@ impl SigningOptions {
             .unwrap_or_default()
             .trim_end_matches("-internal")
             .to_owned();
+        // Match the OpenDAL OSS provider order. Cloning a reqsign Signer keeps
+        // its credential cache and refresh coordination across buckets.
+        let mut providers = ProvideCredentialChain::new();
+        if let (Some(id), Some(secret)) = (
+            props.get(OSS_ACCESS_KEY_ID),
+            props.get(OSS_ACCESS_KEY_SECRET),
+        ) {
+            let mut provider = StaticCredentialProvider::new(id, secret);
+            if let Some(token) = props.get(OSS_SECURITY_TOKEN).filter(|s| !s.is_empty()) {
+                provider = provider.with_security_token(token);
+            }
+            providers = providers.push(provider);
+        } else {
+            providers = providers
+                .push(EnvCredentialProvider::new())
+                .push(AssumeRoleWithOidcCredentialProvider::new())
+                .push(EcsRamRoleCredentialProvider::new());
+        }
+        let context = Context::new()
+            .with_env(OsEnv)
+            .with_file_read(TokioFileRead)
+            .with_http_send(opendal::HttpTransporter::new(
+                super::user_agent::UserAgentTransport::new(&super::user_agent::oss_user_agent(
+                    props,
+                )),
+            ));
         Self {
             #[cfg(test)]
             test_server: None,
             endpoint,
             region,
-            credential: Credential {
-                access_key_id: get(OSS_ACCESS_KEY_ID),
-                access_key_secret: get(OSS_ACCESS_KEY_SECRET),
-                security_token: props
-                    .get(OSS_SECURITY_TOKEN)
-                    .filter(|s| !s.is_empty())
-                    .cloned(),
-                expires_in: None,
-            },
+            signer: Signer::new(context, providers, RequestSigner::new("")),
             encryption: encryption_headers(props),
             client: OnceLock::new(),
         }
@@ -232,6 +254,7 @@ struct Oss {
     client: Client,
     encryption: HeaderMap,
     expiry: i64,
+    validity: Duration,
 }
 
 impl FileIO {
@@ -259,9 +282,6 @@ impl FileIO {
         {
             return Err(invalid("Set fs.oss.region for OSS V4 signing"));
         }
-        if options.credential.security_token.is_some() && validity.as_secs() > 43200 {
-            return Err(invalid("OSS STS validity must not exceed 43200 seconds"));
-        }
         let encryption = options
             .encryption
             .as_ref()
@@ -282,6 +302,7 @@ impl FileIO {
             client,
             encryption,
             expiry,
+            validity,
         })
     }
 
@@ -303,8 +324,8 @@ impl FileIO {
             let download_url = target.url(endpoint.unwrap_or(&oss.options.endpoint))?;
             oss.prepare_blob(&source, &target, descriptor, &fingerprint)
                 .await?;
-            let url = oss.sign(&target, download_url, validity).await?;
-            if oss.covers(validity) {
+            let url = oss.sign(&target, download_url).await?;
+            if oss.covers() {
                 return Ok(url);
             }
             // A long multipart copy can consume the lifetime. Reuse the materialized
@@ -317,10 +338,10 @@ impl FileIO {
 }
 
 impl Oss {
-    fn covers(&self, validity: Duration) -> bool {
+    fn covers(&self) -> bool {
         self.expiry
             .saturating_sub(chrono::Utc::now().timestamp_millis())
-            >= validity.as_millis() as i64
+            >= self.validity.as_millis() as i64
     }
 
     async fn signed(
@@ -339,28 +360,40 @@ impl Oss {
             .into_parts()
             .0;
         parts.headers = headers;
-        RequestSigner::new(&object.bucket)
-            .with_region(&self.options.region)
-            .with_signing_version(SigningVersion::V4)
-            .sign_request(
-                &Context::new(),
-                &mut parts,
-                Some(&self.options.credential),
-                validity,
+        self.options
+            .signer
+            .clone()
+            .with_request_signer(
+                RequestSigner::new(&object.bucket)
+                    .with_region(&self.options.region)
+                    .with_signing_version(SigningVersion::V4),
             )
+            .sign(&mut parts, validity)
             .await
             .map_err(|_| failure("OSS V4 signing failed"))?;
+        // The credential may come from a role. Check the resolved STS token
+        // on the first HEAD (before copying) and again on the final URL.
+        if self.validity.as_secs() > 43200
+            && (parts.headers.contains_key("x-oss-security-token")
+                || parts.uri.query().is_some_and(|query| {
+                    query
+                        .split('&')
+                        .any(|p| p.starts_with("x-oss-security-token="))
+                }))
+        {
+            return Err(invalid("OSS STS validity must not exceed 43200 seconds"));
+        }
         Ok(parts)
     }
 
-    async fn sign(&self, target: &Object, url: Url, validity: Duration) -> Result<String> {
+    async fn sign(&self, target: &Object, url: Url) -> Result<String> {
         let request = self
             .signed(
                 target,
                 Method::GET,
                 url.clone(),
                 HeaderMap::new(),
-                Some(validity),
+                Some(self.validity),
             )
             .await?;
         if request.uri.scheme_str() != Some("https")
@@ -533,6 +566,7 @@ impl Oss {
         let mut complete = HeaderMap::new();
         if etag.is_some() {
             complete.insert("x-oss-forbid-overwrite", HeaderValue::from_static("true"));
+            complete.insert("x-oss-object-acl", HeaderValue::from_static("private"));
         }
         if length == 0 {
             metadata.extend(complete);
@@ -691,7 +725,6 @@ impl FileIO {
         let marker = header_value(&Uuid::new_v4().simple().to_string())?;
         let mut metadata = oss.encryption.clone();
         metadata.insert(header::CONTENT_TYPE, content_type.clone());
-        metadata.insert("x-oss-object-acl", HeaderValue::from_static("private"));
         metadata.insert(MARKER, marker.clone());
         let version = match oss
             .materialize(&target, metadata, &source, descriptor, header, Some(etag))
@@ -720,8 +753,8 @@ impl FileIO {
             {
                 return Err(failure("Temporary blob size or type mismatch"));
             }
-            let url = oss.sign(&target, download_url, validity).await?;
-            if !oss.covers(validity) {
+            let url = oss.sign(&target, download_url).await?;
+            if !oss.covers() {
                 return Err(invalid(
                     "REST credential lifetime cannot cover the blob URL",
                 ));
@@ -796,6 +829,8 @@ mod tests {
             }
             Method::POST if query.starts_with("uploads") => {
                 let mut meta = headers;
+                // OSS sets the object ACL at completion.
+                meta.remove("x-oss-object-acl");
                 meta.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
                 store.objects.insert(path, meta);
                 "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>".into_response()
@@ -831,6 +866,9 @@ mod tests {
             }
             Method::PUT => {
                 let mut headers = headers;
+                if headers.contains_key(MARKER) {
+                    assert_eq!(headers["x-oss-object-acl"], "private");
+                }
                 headers.insert(header::CONTENT_LENGTH, body.len().into());
                 store.objects.insert(path, headers);
                 ([(VERSION, "version1")], "").into_response()
@@ -843,6 +881,12 @@ mod tests {
                 }
                 if store.objects[&path].contains_key(MARKER) {
                     assert_eq!(headers["x-oss-forbid-overwrite"], "true");
+                    assert_eq!(headers["x-oss-object-acl"], "private");
+                    store
+                        .objects
+                        .get_mut(&path)
+                        .unwrap()
+                        .insert("x-oss-object-acl", headers["x-oss-object-acl"].clone());
                 }
                 ([(VERSION,"version1")], "<CompleteMultipartUploadResult><ETag>complete</ETag></CompleteMultipartUploadResult>").into_response()
             }
@@ -860,28 +904,113 @@ mod tests {
     }
 
     async fn io(endpoint: &str) -> (FileIO, Shared) {
+        test_io(endpoint, None).await
+    }
+
+    async fn test_io(endpoint: &str, env: Option<HashMap<String, String>>) -> (FileIO, Shared) {
         let store = Shared::default();
         let app = Router::new().fallback(serve).with_state(store.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut io = FileIO::from_path(ROOT)
+        let mut builder = FileIO::from_path(ROOT)
             .unwrap()
             .with_prop(OSS_ENDPOINT, endpoint)
-            .with_prop(OSS_ACCESS_KEY_ID, "example")
-            .with_prop(OSS_ACCESS_KEY_SECRET, "test")
-            .with_prop(OSS_SECURITY_TOKEN, "session")
-            .with_prop("fs.oss.server-side-encryption", "KMS")
-            .build()
-            .unwrap();
-        Arc::get_mut(io.oss_signing.as_mut().unwrap())
-            .unwrap()
-            .test_server = Some(server);
+            .with_prop("fs.oss.server-side-encryption", "KMS");
+        if env.is_none() {
+            builder = builder
+                .with_prop(OSS_ACCESS_KEY_ID, "example")
+                .with_prop(OSS_ACCESS_KEY_SECRET, "test")
+                .with_prop(OSS_SECURITY_TOKEN, "session");
+        }
+        let mut io = builder.build().unwrap();
+        let options = Arc::get_mut(io.oss_signing.as_mut().unwrap()).unwrap();
+        if let Some(envs) = env {
+            let ctx = Context::new()
+                .with_env(reqsign_core::StaticEnv {
+                    envs,
+                    home_dir: None,
+                })
+                .with_http_send(opendal::HttpTransporter::new(
+                    opendal_http_transport_reqwest::ReqwestTransport::default(),
+                ));
+            options.signer = options.signer.clone().with_context(ctx);
+        }
+        options.test_server = Some(server);
         (io, store)
     }
 
     fn blob() -> BlobDescriptor {
         BlobDescriptor::new(format!("{ROOT}/file.bin"), 2, 4)
+    }
+
+    #[tokio::test]
+    async fn default_credentials_support_environment_and_enforce_sts_limit() {
+        let env = HashMap::from([
+            ("ALIBABA_CLOUD_ACCESS_KEY_ID".into(), "env-id".into()),
+            ("ALIBABA_CLOUD_ACCESS_KEY_SECRET".into(), "test".into()),
+            ("ALIBABA_CLOUD_SECURITY_TOKEN".into(), "session".into()),
+        ]);
+        let (io, store) = test_io("oss-cn-shanghai.aliyuncs.com", Some(env)).await;
+        assert!(io
+            .create_blob_presigned_url(ROOT, &blob(), Duration::from_secs(43201), None)
+            .await
+            .is_err());
+        assert!(store.lock().unwrap().objects.is_empty());
+        let url = io
+            .create_blob_presigned_url(ROOT, &blob(), VALIDITY, None)
+            .await
+            .unwrap();
+        assert!(url.contains("x-oss-credential=env-id%2F"));
+        assert!(url.contains("x-oss-security-token=session"));
+    }
+
+    #[tokio::test]
+    async fn role_credentials_refresh_for_the_requested_url_lifetime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/latest/api/token", axum::routing::put(|| async { "test" }))
+            .route("/latest/meta-data/ram/security-credentials/test-role",
+                axum::routing::get(|State(calls): State<Arc<AtomicUsize>>| async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let expiration = chrono::Utc::now() + chrono::Duration::minutes(if n == 0 { 10 } else { 60 });
+                    axum::Json(serde_json::json!({
+                        "Code":"Success", "AccessKeyId":format!("role-{n}"), "AccessKeySecret":"test",
+                        "SecurityToken":"session", "Expiration":expiration.to_rfc3339()
+                    }))
+                }))
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let env = HashMap::from([
+            ("ALIBABA_CLOUD_ECS_METADATA".into(), "test-role".into()),
+            (
+                "ALIBABA_CLOUD_ECS_METADATA_SERVICE_ENDPOINT".into(),
+                format!("http://{}", listener.local_addr().unwrap()),
+            ),
+        ]);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (io, _) = test_io("oss-cn-shanghai.aliyuncs.com", Some(env)).await;
+        let url = io
+            .create_blob_presigned_url(ROOT, &blob(), VALIDITY, None)
+            .await
+            .unwrap();
+        assert!(url.contains("x-oss-credential=role-0%2F"));
+        let object = io
+            .create_temporary_presigned_blob(
+                ROOT,
+                &blob(),
+                Duration::from_secs(1800),
+                &[],
+                BLOB,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(object.url.contains("x-oss-credential=role-1%2F"));
+        object.close().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

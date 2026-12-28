@@ -2538,6 +2538,8 @@ def test_table_file_io(tmp_path):
     root = table.location() + "/snapshot"
     io = table.file_io()
     assert not io.exists(root + "/missing")
+    assert not io.delete(root + "/missing")
+    assert not io.delete(root + "/missing", recursive=True)
     with pytest.raises(FileNotFoundError):
         io.get_file_status(root + "/missing")
     with pytest.raises(FileNotFoundError):
@@ -2559,6 +2561,8 @@ def test_table_file_io(tmp_path):
         assert stream.write(b"ab") == 2
         stream.flush()
         assert stream.tell() == 2
+        with catalog.file_io().new_input_stream(path + "/a") as reader:
+            assert reader.read() == b"ab"
         stream.write(b"c")
     assert catalog.file_io().exists(path + "/a")
     io.copy_file(path + "/a", path + "/b")
@@ -2569,5 +2573,58 @@ def test_table_file_io(tmp_path):
     with io.new_input_stream(path + "/c") as stream:
         assert stream.read() == b"abc"
     assert io.delete(path + "/a")
+    assert not io.delete(path + "/a")
     assert io.delete(path, recursive=True)
     assert not io.exists(path + "/c")
+
+
+def test_file_io_recursive_delete_preserves_sibling(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    sibling = tmp_path / "data"
+    sibling.write_bytes(b"keep")
+    directory = tmp_path / "data "
+    directory.mkdir()
+    (directory / "item").write_bytes(b"delete")
+    assert io.delete(str(directory), recursive=True)
+    assert not directory.exists()
+    assert not io.delete(str(directory), recursive=True)
+    assert sibling.read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy_file"])
+def test_file_io_concurrent_no_overwrite(tmp_path, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    target = str(tmp_path / "published")
+    sources = [tmp_path / f"source-{i}" for i in range(8)]
+    for src in sources:
+        src.write_bytes(src.name.encode())
+    ready = Barrier(len(sources))
+
+    def publish(src):
+        ready.wait(timeout=10)
+        if operation == "rename":
+            return io.rename(str(src), target)
+        try:
+            io.copy_file(str(src), target)
+            return True
+        except FileExistsError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        results = list(pool.map(publish, sources))
+    assert sum(results) == 1
+    winner = sources[results.index(True)]
+    assert (tmp_path / "published").read_bytes() == winner.name.encode()
+    for src in sources:
+        assert src.exists() == (operation == "copy_file" or src != winner)
+    if operation == "copy_file":
+        other = next(src for src in sources if src != winner)
+        io.copy_file(str(other), target, overwrite=True)
+        assert (tmp_path / "published").read_bytes() == other.name.encode()
