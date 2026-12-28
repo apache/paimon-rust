@@ -126,7 +126,7 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
         assert table.identifier() == main.identifier()
         assert table.uuid() == main.uuid()
         assert table.latest_snapshot().id() == 2
-        assert table.get_schema(0) is not None
+        assert table.schema_manager().schema(0) is not None
         assert table.latest_snapshot(branch="blue").id() == 1
     with pytest.raises(ValueError, match="No schema found"):
         Table.from_path(str(tmp_path / "missing"))
@@ -631,7 +631,7 @@ def test_table_from_path_reads_typed_options_from_python(branch_tables):
     schema["options"].update({"bucket": -1, "snapshot.ignore-empty-commit": False})
     path.write_text(json.dumps(schema))
     table = Table.from_path(main.location())
-    for stored in (table.schema(), table.get_schema(0)):
+    for stored in (table.schema(), table.schema_manager().schema(0)):
         assert stored.options()["bucket"] == "-1"
         assert stored.options()["snapshot.ignore-empty-commit"] == "false"
 
@@ -649,6 +649,22 @@ def test_branch_identity_and_read(branch_tables):
     assert empty.new_read_builder().new_scan().plan().snapshot_id() is None
 
 
+def test_schema_changes_use_branch_head_and_support_path_tables(branch_tables):
+    from pypaimon_rust import Table
+    main, blue, _ = branch_tables
+    changes = json.dumps([dict(action="setOption", key="custom.key", value="v")])
+    manager = Table.from_path(main.location()).schema_manager()
+    assert manager.commit_changes(changes).options()["custom.key"] == "v"
+    assert manager.list_all_ids() == [0, 1]
+    assert blue.schema_manager().list_all_ids() == [0]
+    manager.copy_with_branch("blue").commit_changes(changes)
+    assert blue.schema_manager().list_all_ids() == [0, 1]
+    assert manager.list_all_ids() == [0, 1]
+    historical = main.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.schema_manager().commit_changes(changes)
+
+
 def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
@@ -656,21 +672,24 @@ def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     schema.update(id=3, comment="blue schema")
     version = root / "branch" / "branch-blue" / "schema" / "schema-3"
     version.write_text(json.dumps(schema))
-    assert main.list_schema_ids() == [0]
-    assert main.get_schema(3) is None
-    assert main.list_schema_ids(branch="blue") == [0, 3]
-    assert main.latest_schema(branch="blue").comment() == "blue schema"
-    assert blue.get_schema(3, branch="main") is None
-    assert [json.loads(s.to_json())["id"] for s in blue.list_schemas()] == [0, 3]
-    assert blue.get_schema(3).comment() == "blue schema"
+    assert main.schema_manager().list_all_ids() == [0]
+    assert main.schema_manager().schema(3) is None
+    assert main.schema_manager().copy_with_branch("blue").list_all_ids() == [0, 3]
+    assert main.schema_manager().copy_with_branch("blue").latest().comment() == "blue schema"
+    assert blue.schema_manager().copy_with_branch("main").schema(3) is None
+    assert [json.loads(s.to_json())["id"] for s in blue.schema_manager().list_all()] == [0, 3]
+    assert blue.schema_manager().schema(3).comment() == "blue schema"
     version.unlink()
-    assert blue.get_schema(3).comment() == "blue schema"
-    assert blue.list_schema_ids() == [0]
+    assert blue.schema_manager().schema(3).comment() == "blue schema"
+    assert blue.schema_manager().list_all_ids() == [0]
     version.with_name("schema-4").write_text("{")
+    assert main.schema_manager().copy_with_branch("blue").earliest_creation_time() == blue.schema_manager().earliest_creation_time()
+    assert blue.schema_manager().list_all(limit=0) == []
+    assert [json.loads(s.to_json())["id"] for s in main.schema_manager().copy_with_branch("blue").list_all(limit=1)] == [0]
     with pytest.raises(ValueError, match="parse schema"):
-        blue.get_schema(4)
+        blue.schema_manager().schema(4)
     with pytest.raises(ValueError):
-        blue.list_schema_ids(branch="blue/")
+        blue.schema_manager().copy_with_branch("blue/").list_all_ids()
 
 
 def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
