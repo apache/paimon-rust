@@ -17,6 +17,7 @@
 
 //! Manifest and routing model formats shared with Paimon Java.
 
+use super::global_index_types::global_index_identity_type;
 use super::index_file_path::IndexFileLocation;
 use super::RowRange;
 use crate::io::{FileIO, FileRead};
@@ -224,7 +225,11 @@ impl<'a> Descriptor<'a> {
 }
 
 pub(super) fn stores_local_nlist(index_type: &str, metric: MetricType) -> bool {
-    metric == MetricType::L2 && matches!(index_type, "ivf-flat" | "ivf-pq")
+    metric == MetricType::L2
+        && matches!(
+            global_index_identity_type(index_type),
+            "ivf-flat" | "ivf-pq"
+        )
 }
 
 pub(super) struct Generation<'a> {
@@ -268,7 +273,7 @@ fn generation_key(entry: &IndexManifestEntry) -> GenerationKey<'_> {
     (
         super::source::partition_key(&entry.partition),
         entry.bucket,
-        &file.index_type,
+        global_index_identity_type(&file.index_type),
         meta.index_field_id,
         meta.row_range_start,
         meta.row_range_end,

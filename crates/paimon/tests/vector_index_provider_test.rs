@@ -405,6 +405,49 @@ async fn build_centroid(table: &Table, metric: &str) {
 }
 
 #[tokio::test]
+async fn add_index_alongside_mixed_case_centroid_generation() {
+    use paimon::spec::IndexManifest;
+
+    for (router, shard) in [
+        ("Ivf-Flat", "Ivf-Flat"),
+        ("Ivf-Flat", "ivf-flat"),
+        ("ivf-flat", "Ivf-Flat"),
+    ] {
+        let table = metric_table("memory:/legacy-centroid", 1).await;
+        build_centroid(&table, "l2").await;
+        let manager = table.snapshot_manager();
+        let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+        let path = manager.manifest_path(snapshot.index_manifest().unwrap());
+        let mut entries = IndexManifest::read(table.file_io(), &path).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in &mut entries {
+            let file = &mut entry.index_file;
+            file.index_type = if file.file_name.contains("training-model") {
+                router
+            } else {
+                shard
+            }
+            .into();
+        }
+        IndexManifest::write(table.file_io(), &path, &entries)
+            .await
+            .unwrap();
+
+        metric_builder(&table, "ivf-sq", "l2")
+            .execute()
+            .await
+            .unwrap();
+        let mut query = table.new_vector_search_builder();
+        query
+            .with_vector_column("embedding")
+            .with_query_vector(vec![1.])
+            .with_limit(2);
+        let result = query.execute().await.unwrap();
+        assert_eq!(result.row_ids().unwrap().row_ids, vec![0, 1]);
+    }
+}
+
+#[tokio::test]
 async fn empty_centroid_router_does_not_set_search_or_commit_metric() {
     use paimon::spec::IndexManifest;
 
