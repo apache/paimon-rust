@@ -183,6 +183,7 @@ async fn many_shards_share_plan_context_and_move_the_raw_buffer() {
         .unwrap();
     let snapshot_id = plan.snapshot_id().unwrap();
     let json = serde_json::to_value(&plan).unwrap();
+    assert!(json["context"].get("extra_columns").is_none());
     let expected = serde_json::json!({
         "context": json["context"],
         "shard": json["shards"][0],
@@ -459,7 +460,7 @@ async fn transported_shard_checks_index_type_worker_identity_and_query_auth() {
         .with_index_type("full-text")
         .with_index_column("name");
     let shard = &builder.plan().await.unwrap().shards()[0];
-    for kind in ["btree", "unknown"] {
+    for kind in ["hash", "unknown"] {
         let mut json = serde_json::to_value(shard).unwrap();
         json["context"]["index_type"] = kind.into();
         let changed = serde_json::from_value(json).unwrap();

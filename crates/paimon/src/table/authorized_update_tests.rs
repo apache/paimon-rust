@@ -504,13 +504,22 @@ async fn local_index_builds_authorize_once_before_reading_any_shard() {
 
 #[tokio::test]
 async fn full_text_plans_and_transported_shards_require_fresh_whole_table_grants() {
+    assert_build_grants("full-text", "p").await;
+}
+
+#[tokio::test]
+async fn scalar_plans_and_transported_shards_require_fresh_whole_table_grants() {
+    assert_build_grants("bitmap", "value").await;
+}
+
+async fn assert_build_grants(kind: &str, column: &str) {
     let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
     fixture.append("seed-one", &[(1, "a", 10)], false).await;
     fixture.append("seed-two", &[(2, "b", 20)], false).await;
     let table = &fixture.table;
     let state = &fixture.state;
     let mut builder = table.new_global_index_build_builder();
-    builder.with_index_type("full-text").with_index_column("p");
+    builder.with_index_type(kind).with_index_column(column);
     let files = || table.file_io().list_status_recursive(table.location());
     let before = files().await.unwrap().len();
     assert!(builder.plan().await.is_err());
@@ -558,8 +567,95 @@ async fn full_text_plans_and_transported_shards_require_fresh_whole_table_grants
         let messages = builder.build_shard(shard).await.unwrap();
         assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].new_index_files[0].index_type, "full-text");
+        assert_eq!(messages[0].new_index_files[0].index_type, kind);
     }
+}
+
+#[tokio::test]
+async fn transported_scalar_shards_verify_the_clipped_range_and_column_sidecars() {
+    use crate::spec::BlobType;
+    use arrow_array::LargeBinaryArray;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("payload", DataType::Blob(BlobType::new()))
+        .option("query-auth.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .build()
+        .unwrap();
+    let fixture = RestTable::from_schema(schema).await;
+    let table = &fixture.table;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "payload",
+            Arc::new(LargeBinaryArray::from(vec![Some(b"data".as_slice()); 4])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut messages = fixture.prepare_batch("seed", batch).await;
+    // Put the sidecar first in the manifest. Scalar shards order the normal file first.
+    let files = &mut messages[0].new_files;
+    for file in files.iter_mut() {
+        file.first_row_id = Some(0);
+    }
+    files.sort_by_key(|file| !file.file_name.ends_with(".blob"));
+    table
+        .new_write_builder()
+        .with_commit_user("seed")
+        .unwrap()
+        .try_new_commit()
+        .unwrap()
+        .commit(messages)
+        .await
+        .unwrap();
+    fixture.state.deny_query.store(false, Ordering::SeqCst);
+    let plan = table
+        .new_global_index_build_builder()
+        .with_index_column("id")
+        .with_options(std::collections::HashMap::from([(
+            "fields.id.index-options".into(),
+            r#"{"sorted-index.records-per-file":2}"#.into(),
+        )]))
+        .plan()
+        .await
+        .unwrap();
+    let shards = plan.shards();
+    assert_eq!(shards.len(), 2);
+    assert_eq!(shards[1].row_range(), RowRange::new(2, 3));
+    let json = serde_json::to_value(&shards[1]).unwrap();
+    let files = json["shard"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files[1]["_FILE_NAME"].as_str().unwrap().ends_with(".blob"));
+
+    let worker = table.new_global_index_build_builder();
+    let outputs = || table.file_io().list_status_recursive(table.location());
+    let before = outputs().await.unwrap().len();
+    let mut reordered = json.clone();
+    reordered["shard"]["files"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let mut missing = json.clone();
+    missing["shard"]["files"].as_array_mut().unwrap().pop();
+    let mut extended = json.clone();
+    extended["shard"]["row_range_end"] = 4.into();
+    for invalid in [reordered, missing, extended] {
+        let shard = serde_json::from_value(invalid).unwrap();
+        let error = worker.build_shard(&shard).await.unwrap_err();
+        assert!(
+            error.to_string().contains("does not match its snapshot"),
+            "{error}"
+        );
+    }
+    assert_eq!(outputs().await.unwrap().len(), before);
+    let valid = serde_json::from_value(json).unwrap();
+    let built = worker.build_shard(&valid).await.unwrap();
+    assert_eq!(built[0].new_index_files[0].row_count, 2);
 }
 
 #[tokio::test]

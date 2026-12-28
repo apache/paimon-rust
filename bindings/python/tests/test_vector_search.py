@@ -396,6 +396,55 @@ def test_distributed_full_text_build(tmp_path):
     assert list(result.row_ids()) == [1]
 
 
+@pytest.mark.parametrize('kind,columns', [
+    ('btree', ['body', 'id']),
+    ('bitmap', ['id']),
+    ('fm', ['body']),
+])
+def test_distributed_scalar_build(tmp_path, kind, columns):
+    import json
+    import pickle
+    from pypaimon_rust import CommitMessage
+
+    table = _create_text_table(tmp_path)
+    if kind == 'bitmap':
+        assert table.new_global_index_build_builder().with_index_type(kind).with_index_column('id').execute() == 1
+        catalog = PaimonCatalog({'warehouse': str(tmp_path)})
+        catalog.alter_table('db.texts', json.dumps([
+            dict(action='updateColumnType', fieldNames=['id'], newDataType='BIGINT')]))
+        table = catalog.get_table('db.texts')
+
+    table = table.copy({'scalar-index.search-mode': 'fast'})
+    builder = (table.new_global_index_build_builder().with_index_type(kind).with_index_columns(columns)
+               .with_options({'sorted-index.records-per-file': '1'}))
+    plan = pickle.loads(pickle.dumps(builder.plan()))
+    shards = pickle.loads(pickle.dumps(plan.shards()))
+    assert [shard.row_range() for shard in shards] == [(0, 0), (1, 1)]
+    messages = plan.replacement_messages()
+    assert len(messages) == (1 if kind == 'bitmap' else 0)
+    if messages:
+        assert len(messages[0].new_files_increment().deleted_index_files()) == 1
+    worker = table.new_global_index_build_builder()
+    for shard in shards:
+        messages.extend(worker.build_shard(shard))
+    bodies = pickle.loads(pickle.dumps([message.serialize() for message in messages]))
+    commit = table.new_batch_write_builder().new_commit()
+    try:
+        commit.commit([CommitMessage.deserialize(body) for body in bodies])
+    finally:
+        commit.close()
+    assert not builder.plan().shards()
+    read = table.new_read_builder().with_projection(['id'])
+    if kind == 'fm':
+        read.with_filter({'method': 'contains', 'field': 'body', 'literals': ['eed']})
+    else:
+        read.with_filter({'method': 'equal', 'field': 'id', 'literals': [2]})
+        if kind == 'btree':
+            read.with_filter({'method': 'equal', 'field': 'body', 'literals': ['needle']})
+    splits = read.new_scan().plan().splits()
+    assert pa.Table.from_batches(read.new_read().read(splits)).column('id').to_pylist() == [2]
+
+
 @pytest.mark.parametrize('shared_json', [False, True, 'aliases'])
 @pytest.mark.parametrize('declared', [False, True])
 def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, shared_json, declared):
