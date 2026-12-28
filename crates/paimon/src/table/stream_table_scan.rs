@@ -30,7 +30,9 @@ use std::collections::HashMap;
 /// starts from `scan.mode`. Every plan still validates the scan options. A
 /// full state holds the merged live rows of its snapshot as inserts. Follow-up
 /// plans keep the physical events of APPEND deltas when no changelog producer
-/// is configured, or of changelogs otherwise. Empty follow-up plans and
+/// is configured, or of changelogs otherwise. Changelog follow-ups can
+/// resume from retained changelogs after snapshot expiration unless append
+/// overwrites are streamed. Empty follow-up plans and
 /// irrelevant commits are skipped, as in Java. `None` means there is no
 /// available next snapshot; clients can poll.
 /// Progress is persisted only by an explicit `notify_checkpoint_complete`.
@@ -284,30 +286,36 @@ impl StreamTableScan {
             }
         }
         let mode = self.follow_up_mode;
+        let changelogs = (mode == SnapshotScanMode::Changelog && !self.stream_append_overwrite)
+            .then(|| self.scan.paimon_table().changelog_manager());
         loop {
             let id = self.next_snapshot_id.expect("initial phase completed");
             let snapshot = match manager.get_snapshot(id).await {
-                Ok(snapshot) => snapshot,
-                Err(Error::SnapshotNotExist { .. }) => {
-                    // Like NextSnapshotFetcher, wait for publication but detect
-                    // expired checkpoints / recreated tables periodically.
-                    self.missing_snapshot_polls += 1;
-                    if self.missing_snapshot_polls.is_multiple_of(16) {
-                        let earliest = manager.earliest_snapshot_id().await?;
-                        let latest = manager.get_latest_snapshot_id().await?;
-                        if earliest.is_some_and(|first| first > id)
-                            || latest.is_some_and(|last| id > last + 1)
-                            || (latest.is_none() && id > 1)
-                        {
-                            return Err(Error::DataInvalid {
-                                message: format!("stream checkpoint {id} is outside the available snapshots {earliest:?}..{latest:?}"),
-                                source: None,
-                            });
-                        }
-                    }
-                    return Ok(None);
-                }
+                Ok(snapshot) => Some(snapshot),
+                Err(Error::SnapshotNotExist { .. }) => match &changelogs {
+                    Some(changelogs) => changelogs.get(id).await?,
+                    None => None,
+                },
                 Err(error) => return Err(error),
+            };
+            let Some(snapshot) = snapshot else {
+                // Like NextSnapshotFetcher, wait for publication but detect
+                // expired checkpoints / recreated tables periodically.
+                self.missing_snapshot_polls += 1;
+                if self.missing_snapshot_polls.is_multiple_of(16) {
+                    let earliest = manager.earliest_snapshot_id().await?;
+                    let latest = manager.get_latest_snapshot_id().await?;
+                    if earliest.is_some_and(|first| first > id)
+                        || latest.is_some_and(|last| id > last + 1)
+                        || (latest.is_none() && id > 1)
+                    {
+                        return Err(Error::DataInvalid {
+                            message: format!("stream checkpoint {id} is outside the available snapshots {earliest:?}..{latest:?}"),
+                            source: None,
+                        });
+                    }
+                }
+                return Ok(None);
             };
             self.missing_snapshot_polls = 0;
             // Java checks overwrite commits before the follow-up scanner.
