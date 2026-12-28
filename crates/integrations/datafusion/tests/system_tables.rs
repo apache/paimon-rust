@@ -513,8 +513,10 @@ async fn test_table_indexes_system_table() {
         ("row_range_end", DataType::Int64),
         ("index_field_id", DataType::Int32),
         ("index_field_name", DataType::Utf8),
+        ("scan_snapshot_id", DataType::Int64),
     ];
     let arrow_schema = batches[0].schema();
+    assert_eq!(arrow_schema.fields().len(), expected_columns.len());
     for (i, (name, dtype)) in expected_columns.iter().enumerate() {
         let field = arrow_schema.field(i);
         assert_eq!(field.name(), name, "column {i} name");
@@ -607,6 +609,11 @@ async fn test_table_indexes_system_table() {
         .as_any()
         .downcast_ref::<StringArray>()
         .expect("index_field_name is Utf8");
+    let scan_snapshot_ids = batch
+        .column(11)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("scan_snapshot_id is Int64");
 
     for (row, expected) in expected_entries.iter().enumerate() {
         assert!(!partitions.is_null(row), "partition should be non-null");
@@ -634,13 +641,89 @@ async fn test_table_indexes_system_table() {
                 (!index_field_names.is_null(row)).then(|| index_field_names.value(row)),
                 expected_field_name
             );
+            let expected_scan_snapshot_id = global_meta
+                .source_meta
+                .as_deref()
+                .filter(|bytes| {
+                    paimon::spec::DataEvolutionIndexSourceMeta::is_data_evolution_meta(Some(bytes))
+                })
+                .and_then(|bytes| {
+                    paimon::spec::DataEvolutionIndexSourceMeta::deserialize(bytes).ok()
+                })
+                .map(|meta| meta.scan_snapshot_id());
+            assert_eq!(
+                (!scan_snapshot_ids.is_null(row)).then(|| scan_snapshot_ids.value(row)),
+                expected_scan_snapshot_id
+            );
         } else {
             assert!(row_range_starts.is_null(row));
             assert!(row_range_ends.is_null(row));
             assert!(index_field_ids.is_null(row));
             assert!(index_field_names.is_null(row));
+            assert!(scan_snapshot_ids.is_null(row));
         }
     }
+}
+
+#[tokio::test]
+async fn test_table_indexes_scan_snapshot_id_sql() {
+    let (ctx, _catalog, _tmp) = create_context().await;
+    run_sql(
+        &ctx,
+        "CREATE TABLE paimon.default.de_idx_snap (id INT, val STRING) WITH (
+            'row-tracking.enabled' = 'true',
+            'data-evolution.enabled' = 'true',
+            'global-index.enabled' = 'true'
+        )",
+    )
+    .await;
+    run_sql(
+        &ctx,
+        "INSERT INTO paimon.default.de_idx_snap (id, val) VALUES (1, 'a'), (2, 'b')",
+    )
+    .await;
+    run_sql(
+        &ctx,
+        "CALL paimon.sys.create_global_index(table => 'default.de_idx_snap', index_column => 'id', index_type => 'btree')",
+    )
+    .await;
+
+    let batches = run_sql(
+        &ctx,
+        "SELECT index_type, index_field_name, scan_snapshot_id
+         FROM paimon.default.`de_idx_snap$table_indexes`
+         WHERE scan_snapshot_id = 1",
+    )
+    .await;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 1);
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "btree"
+    );
+    assert_eq!(
+        batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .value(0),
+        "id"
+    );
+    assert_eq!(
+        batches[0]
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        1
+    );
 }
 
 #[tokio::test]
