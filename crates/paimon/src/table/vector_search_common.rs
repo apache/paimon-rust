@@ -61,20 +61,6 @@ impl IndexVectorSemantics {
     }
 }
 
-/// Resolve a bounded batch using each shard's own format and persisted settings.
-pub(super) async fn read_shard_metrics(
-    io: &FileIO,
-    table_path: &str,
-    batch: &[&IndexManifestEntry],
-) -> crate::Result<Vec<Option<MetricType>>> {
-    futures::future::try_join_all(
-        batch
-            .iter()
-            .map(|entry| read_index_vector_metric(io, table_path, entry)),
-    )
-    .await
-}
-
 pub(super) async fn read_persisted_vector_metric(
     file_io: &FileIO,
     table_path: &str,

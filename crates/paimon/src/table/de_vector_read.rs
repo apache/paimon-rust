@@ -39,10 +39,9 @@ use crate::table::search_task::{
 };
 use crate::table::vector_read::Read;
 use crate::table::vector_search_common::{
-    indexed_search_limit, log_vindex_range_io_stats, normalize_metric,
-    read_persisted_vector_metric, read_shard_metrics, resolve_materialize_read_type,
-    resolve_vector_search_options, resolved_refine_factor, vindex_concurrency_limits,
-    VectorSearchOptions,
+    indexed_search_limit, log_vindex_range_io_stats, normalize_metric, read_index_vector_metric,
+    read_persisted_vector_metric, resolve_materialize_read_type, resolve_vector_search_options,
+    resolved_refine_factor, vindex_concurrency_limits, VectorSearchOptions,
 };
 use crate::table::{
     find_field_id_by_name, merge_row_ranges, ArrowRecordBatchStream, RowRange, Table,
@@ -61,7 +60,7 @@ use crate::vindex::reader::VindexVectorGlobalIndexReader;
 use crate::vindex::{is_vindex_index_type, vector_search_timing_enabled};
 use arrow_array::{Array, FixedSizeListArray, Float32Array, Int64Array, ListArray, RecordBatch};
 use arrow_select::interleave::interleave_record_batch;
-use futures::{stream, TryStreamExt};
+use futures::{future::try_join_all, stream, TryStreamExt};
 use paimon_vindex_core::blas::sgemm_a_bt;
 use paimon_vindex_core::distance::{fvec_inner_product, fvec_l2sqr, MetricType};
 use paimon_vindex_core::io::SeekRead;
@@ -2536,8 +2535,15 @@ async fn resolve_raw_vector_metric_resolved(
             .min(options.global_index_vindex_read_thread_num()?);
         let table_path = evaluation.table_path.trim_end_matches('/');
         for batch in unchecked.chunks(concurrency) {
-            let metrics = read_shard_metrics(evaluation.file_io, table_path, batch).await?;
-            for (entry, metric) in batch.iter().zip(metrics) {
+            let mut reads = Vec::with_capacity(batch.len());
+            for entry in batch {
+                reads.push(read_index_vector_metric(
+                    evaluation.file_io,
+                    table_path,
+                    entry,
+                ));
+            }
+            for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
                 if let Some(metric) = metric {
                     check.check(
                         VectorMetricCheck::file_key(&entry.index_file),
