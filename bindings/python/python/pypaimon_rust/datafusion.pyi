@@ -81,6 +81,7 @@ from . import (
     ReadBuilder as ReadBuilder,
     RecordBatchReader as RecordBatchReader,
     RowIdPlan as RowIdPlan,
+    RowIdReadIndex as RowIdReadIndex,
     ScanStats as ScanStats,
     ShardTableUpdator as ShardTableUpdator,
     Snapshot as Snapshot,
