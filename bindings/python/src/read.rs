@@ -1539,6 +1539,11 @@ impl PyPlan {
         }
     }
 
+    /// Keep complete file groups for mutation routing, preserving the original scan.
+    fn without_row_selection(&self) -> Self {
+        self.inner.clone().without_row_selection().into()
+    }
+
     fn splits(&self) -> Vec<PySplit> {
         self.inner
             .splits()

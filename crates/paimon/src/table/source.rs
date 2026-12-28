@@ -2004,6 +2004,18 @@ impl Plan {
         &self.splits
     }
 
+    /// Retain the physical file groups of a scan for row-ID mutation routing.
+    ///
+    /// A row selection limits the read, not the files owned by an update.
+    /// Keep the captured snapshot, file order, deletion vectors and authorization.
+    pub fn without_row_selection(mut self) -> Self {
+        for split in &mut self.splits {
+            split.row_ranges = None;
+            split.scores = None;
+        }
+        self
+    }
+
     /// Lightweight statistics collected in the same planning pass.
     pub fn stats(&self) -> &super::ScanStats {
         &self.scan_stats
@@ -2148,6 +2160,27 @@ mod tests {
             split.row_ranges.as_ref().unwrap(),
             cloned.row_ranges.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn routing_drops_only_the_selection_and_keeps_the_captured_metadata() {
+        let selected = split(vec![file("a.parquet", 10, Some(0))], true)
+            .with_selected_row_ranges(vec![RowRange::new(2, 3)])
+            .with_scores(vec![1.0, 2.0])
+            .unwrap();
+        let scan = Plan::from_splits(Some(1), vec![selected]);
+        let routing = scan.clone().without_row_selection();
+        assert_eq!(routing.snapshot_id(), Some(1));
+        let full = &routing.splits()[0];
+        assert!(full.row_ranges().is_none());
+        assert!(full.scores().is_none());
+        assert_eq!(full.row_count(), 10);
+        let original = &scan.splits()[0];
+        assert_eq!(original.row_count(), 2);
+        assert_eq!(original.scores().unwrap(), &[1.0, 2.0]);
+        assert!(Arc::ptr_eq(&original.data_files, &full.data_files));
+        assert!(crate::table::RowIdPlan::from_plan(scan).is_err());
+        assert!(crate::table::RowIdPlan::from_plan(routing).is_ok());
     }
 
     #[test]
