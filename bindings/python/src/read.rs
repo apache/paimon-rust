@@ -1429,8 +1429,7 @@ impl PyRecordBatchReader {
 #[pymethods]
 impl PyRecordBatchReader {
     /// Project the remaining batches in place and return this reader.
-    /// Pass names like ["id", "id"], aliases like {"city": ("profile", "city")},
-    /// or ordered (alias, path) pairs to preserve duplicate output names.
+    /// Pass a list of names like ["id", "id"] or a dict like {"city": ("profile", "city")}.
     fn project<'py>(
         mut slf: PyRefMut<'py, Self>,
         columns: &Bound<'_, PyAny>,

@@ -24,35 +24,35 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use std::sync::Arc;
 
-/// Like a PyArrow scanner, accept names or a mapping of aliases. Ordered
-/// pairs also represent repeated output names, which a dictionary cannot.
+/// A list preserves column order and repetitions. A dict names each output.
 pub(crate) fn projection_columns(
     columns: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<(String, Vec<String>)>> {
-    #[derive(FromPyObject)]
-    enum Column {
-        Path(String, Vec<String>),
-        Alias(String, String),
-        #[pyo3(transparent)]
-        Name(String),
+    if let Ok(names) = columns.cast::<PyList>() {
+        return names
+            .iter()
+            .map(|name| {
+                let name = name.extract::<String>()?;
+                Ok((name.clone(), vec![name]))
+            })
+            .collect();
     }
-
-    let items: Vec<Column> = match columns.cast::<PyDict>() {
-        Ok(mapping) => mapping.items().extract()?,
-        Err(_) => columns.extract()?,
-    };
-    items
-        .into_iter()
-        .map(|column| match column {
-            Column::Name(name) => Ok((name.clone(), vec![name])),
-            Column::Alias(alias, name) => Ok((alias, vec![name])),
-            Column::Path(_, path) if path.is_empty() => {
-                Err(PyValueError::new_err("Expected a non-empty column path"))
+    columns
+        .cast::<PyDict>()?
+        .iter()
+        .map(|(alias, path)| {
+            let path = if path.is_instance_of::<PyString>() {
+                vec![path.extract()?]
+            } else {
+                path.cast::<PyTuple>()?.extract::<Vec<String>>()?
+            };
+            if path.is_empty() {
+                return Err(PyValueError::new_err("Expected a non-empty column path"));
             }
-            Column::Path(alias, path) => Ok((alias, path)),
+            Ok((alias.extract()?, path))
         })
         .collect()
 }

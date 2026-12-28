@@ -688,12 +688,12 @@ def test_output_projection_is_applied_after_filtering():
         repeated = next(read.read_arrow(splits).project(["name", "name"]))
         assert repeated.schema.names == ["name", "name"]
         assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
-        same_alias = next(read.read_arrow(splits).project([("x", ["id"]), ("x", ["name"])]))
-        assert same_alias.schema.names == ["x", "x"]
-        assert same_alias.schema.types == [pa.int32(), pa.string()]
         other = read.read_arrow(splits)
+        for invalid in ([("x", ["id"])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
+            with pytest.raises(TypeError):
+                other.project(invalid)
         with pytest.raises(ValueError, match="path"):
-            other.project({"alias": []})
+            other.project({"alias": ()})
         other.project({"alias": "name"}).close()
         assert other.read_next_batch() is None
         assert read.read(splits)[0].schema.names == ["id", "name"]
