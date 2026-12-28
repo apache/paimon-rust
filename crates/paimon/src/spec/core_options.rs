@@ -134,6 +134,7 @@ const ROWKIND_FIELD_OPTION: &str = "rowkind.field";
 const IGNORE_DELETE_OPTION: &str = "ignore-delete";
 const IGNORE_UPDATE_BEFORE_OPTION: &str = "ignore-update-before";
 const STREAMING_READ_APPEND_OVERWRITE_OPTION: &str = "streaming-read-append-overwrite";
+const CONSUMER_IGNORE_PROGRESS_OPTION: &str = "consumer.ignore-progress";
 pub(super) const IGNORE_DELETE_FALLBACK_KEYS: &[&str] = &[
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
@@ -1040,6 +1041,21 @@ impl<'a> CoreOptions<'a> {
         self.options
             .get(STREAMING_READ_APPEND_OVERWRITE_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether streaming scans skip persisted consumer progress at startup.
+    /// Disabled by default, as in Java.
+    pub fn consumer_ignore_progress(&self) -> crate::Result<bool> {
+        match self.options.get(CONSUMER_IGNORE_PROGRESS_OPTION) {
+            None => Ok(false),
+            Some(raw) if raw.eq_ignore_ascii_case("true") => Ok(true),
+            Some(raw) if raw.eq_ignore_ascii_case("false") => Ok(false),
+            Some(raw) => Err(crate::Error::ConfigInvalid {
+                message: format!(
+                    "{CONSUMER_IGNORE_PROGRESS_OPTION} must be true or false, got '{raw}'"
+                ),
+            }),
+        }
     }
 
     /// Parallelism for batch incremental Diff pair reads (`diff.parallelism`).
@@ -4348,6 +4364,35 @@ mod tests {
         assert!(!CoreOptions::new(&options).blob_read_verify_crc().unwrap());
         options.insert(BLOB_READ_VERIFY_CRC_OPTION.into(), "typo".into());
         assert!(CoreOptions::new(&options).blob_read_verify_crc().is_err());
+    }
+
+    #[test]
+    fn consumer_ignore_progress_defaults_off_and_rejects_invalid_values() {
+        let mut options = HashMap::new();
+        assert!(!CoreOptions::new(&options)
+            .consumer_ignore_progress()
+            .unwrap());
+        for (value, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            ("false", false),
+            ("FALSE", false),
+        ] {
+            options.insert(CONSUMER_IGNORE_PROGRESS_OPTION.into(), value.into());
+            assert_eq!(
+                CoreOptions::new(&options)
+                    .consumer_ignore_progress()
+                    .unwrap(),
+                expected
+            );
+        }
+        for value in ["", "1", "yes", " true "] {
+            options.insert(CONSUMER_IGNORE_PROGRESS_OPTION.into(), value.into());
+            assert!(matches!(
+                CoreOptions::new(&options).consumer_ignore_progress(),
+                Err(crate::Error::ConfigInvalid { .. })
+            ));
+        }
     }
 
     #[test]
