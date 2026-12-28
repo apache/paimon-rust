@@ -29,8 +29,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
-use crate::blob::PyBlobInputStream;
-use crate::blob_batch::PyBlobBatchReader;
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
@@ -521,36 +519,6 @@ impl PyTable {
     fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
         let io = paimon::table::internal::data_file_io(self.native()?);
         Ok(crate::file_io::PyFileIO(io.clone()))
-    }
-
-    /// Open a seekable stream over a serialized BLOB range using this table's FileIO.
-    fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
-        self.file_io()?.open_blob(descriptor)
-    }
-
-    /// Fetch BLOB payloads in descriptor order, preserving duplicates.
-    #[pyo3(signature = (descriptors, *, parallelism=None))]
-    fn read_blobs<'py>(
-        &self,
-        py: Python<'py>,
-        descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
-        parallelism: Option<usize>,
-    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
-        self.file_io()?.read_blobs(py, descriptors, parallelism)
-    }
-
-    /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
-    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None, parallelism=None))]
-    fn stream_blobs(
-        &self,
-        py: Python<'_>,
-        descriptors: Vec<Bound<'_, pyo3::types::PyBytes>>,
-        max_buffered_bytes: Option<u64>,
-        parallelism: Option<usize>,
-    ) -> PyResult<PyBlobBatchReader> {
-        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
-        let io = self.file_io()?.0;
-        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
     }
 
     fn location(&self) -> String {

@@ -28,6 +28,7 @@ use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyMemoryView;
 
 use crate::blob::PyBlobInputStream;
+use crate::blob_batch::PyBlobBatchReader;
 use crate::catalog::execute;
 use crate::error::{to_catalog_py_err, to_py_err};
 
@@ -92,7 +93,7 @@ pub(crate) struct PyFileIO(pub(crate) FileIO);
 #[pymethods]
 impl PyFileIO {
     /// Open a seekable stream over a serialized BLOB range using this FileIO.
-    pub(crate) fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
+    fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(
             self.0.clone(),
             BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
@@ -101,7 +102,7 @@ impl PyFileIO {
 
     /// Fetch BLOB payloads in descriptor order, preserving duplicates.
     #[pyo3(signature = (descriptors, *, parallelism=None))]
-    pub(crate) fn read_blobs<'py>(
+    fn read_blobs<'py>(
         &self,
         py: Python<'py>,
         descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
@@ -116,6 +117,79 @@ impl PyFileIO {
             .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
             .map_err(to_py_err)?;
         Ok(crate::blob_batch::into_bytes(py, bodies))
+    }
+
+    /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
+    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None, parallelism=None))]
+    fn stream_blobs(
+        &self,
+        py: Python<'_>,
+        descriptors: Vec<Bound<'_, pyo3::types::PyBytes>>,
+        max_buffered_bytes: Option<u64>,
+        parallelism: Option<usize>,
+    ) -> PyResult<PyBlobBatchReader> {
+        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
+        let io = self.0.clone();
+        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
+    }
+
+    /// Read non-null (path, offset, length) tuples in input order. Adjacent
+    /// members share a buffer unless retaining the gaps would be too costly.
+    #[pyo3(signature = (ranges, *, parallelism=None, max_retained_amplification=2.0))]
+    fn read_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        ranges: Vec<(String, i64, i64)>,
+        parallelism: Option<usize>,
+        max_retained_amplification: f64,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        use arrow::array::{Array, UInt8Array};
+        use arrow::pyarrow::ToPyArrow;
+        use pyo3::types::{PyBytes, PySlice};
+        let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
+        if let Some(n) = parallelism {
+            reader = reader.with_parallelism(n).map_err(to_py_err)?;
+        }
+        let count = ranges.len();
+        let ranges = ranges
+            .into_iter()
+            .map(|(uri, offset, len)| BlobDescriptor::new(uri, offset, len.max(-1)))
+            .collect();
+        let spans = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::read_range_views(reader, ranges))
+            })
+            .map_err(to_py_err)?;
+        let empty = PyMemoryView::from(&PyBytes::new(py, &[]))?.into_any();
+        let mut result = vec![empty; count];
+        for span in spans {
+            if max_retained_amplification > 0.0
+                && span.data.len() as f64 > span.selected_bytes as f64 * max_retained_amplification
+            {
+                for (row, range) in span.slices {
+                    result[row] =
+                        PyMemoryView::from(&PyBytes::new(py, &span.data[range]))?.into_any();
+                }
+            } else {
+                // Arrow's C data interface keeps the owner of this Bytes allocation alive.
+                let array = UInt8Array::new(arrow::buffer::Buffer::from(span.data).into(), None);
+                let buffer = array
+                    .to_data()
+                    .to_pyarrow(py)?
+                    .call_method0("buffers")?
+                    .get_item(1)?;
+                let view = PyMemoryView::from(&buffer)?.call_method1("cast", ("B",))?;
+                for (row, range) in span.slices {
+                    result[row] = view.get_item(PySlice::new(
+                        py,
+                        range.start as isize,
+                        range.end as isize,
+                        1,
+                    ))?;
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
