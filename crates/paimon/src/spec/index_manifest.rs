@@ -22,7 +22,7 @@ use crate::spec::IndexFileMeta;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-use crate::Result;
+use crate::{Error, Result};
 
 /// Avro schema for IndexManifestEntry OCF serialization.
 ///
@@ -116,12 +116,26 @@ impl Display for IndexManifestEntry {
 /// Reference: [org.apache.paimon.index.IndexFileHandler](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/index/IndexFileHandler.java)
 pub struct IndexManifest;
 
+// Preserve the error kind and source while identifying the failed manifest.
+// Byte-only decoders have no path and are also used on in-memory payloads.
+pub(crate) fn with_manifest_path(path: &str, mut error: Error) -> Error {
+    match &mut error {
+        Error::UnexpectedError { message, .. }
+        | Error::DataUnexpected { message, .. }
+        | Error::DataInvalid { message, .. } => {
+            *message = format!("Index manifest {path}: {message}");
+        }
+        _ => {}
+    }
+    error
+}
+
 impl IndexManifest {
     /// Read index manifest entries from a file.
     pub async fn read(file_io: &FileIO, path: &str) -> Result<Vec<IndexManifestEntry>> {
-        let input_file = file_io.new_input(path)?;
-        let content = input_file.read().await?;
-        Self::read_from_bytes(&content)
+        Self::read_with_size(file_io, path)
+            .await
+            .map(|(entries, _)| entries)
     }
 
     /// Read index manifest entries and return their byte size.
@@ -132,7 +146,8 @@ impl IndexManifest {
         let input_file = file_io.new_input(path)?;
         let content = input_file.read().await?;
         let size = content.len() as i64;
-        let entries = Self::read_from_bytes(&content)?;
+        let entries =
+            Self::read_from_bytes(&content).map_err(|err| with_manifest_path(path, err))?;
         Ok((entries, size))
     }
 
@@ -153,6 +168,7 @@ impl IndexManifest {
         let input_file = file_io.new_input(path)?;
         let content = input_file.read().await?;
         Self::read_from_bytes_projected(&content, only_add, need_dv_ranges)
+            .map_err(|err| with_manifest_path(path, err))
     }
 
     /// Read index manifest entries from Avro-encoded bytes without a row filter.
@@ -186,6 +202,7 @@ impl IndexManifest {
         let input_file = file_io.new_input(path)?;
         let content = input_file.read().await?;
         Self::read_from_bytes_filtered(&content, only_add, dv_mode, keep)
+            .map_err(|err| with_manifest_path(path, err))
     }
 
     /// Read index manifest entries from Avro-encoded bytes with early filtering
@@ -243,6 +260,32 @@ mod tests {
     use super::*;
     use crate::spec::{DeletionVectorMeta, GlobalIndexMeta};
     use DvReadMode::{FilterByLocation, Read, Skip};
+
+    #[tokio::test]
+    async fn corrupt_index_manifest_reports_its_path() {
+        let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+        let path = "memory:/warehouse/manifest/index-manifest-123";
+        io.new_output(path)
+            .unwrap()
+            .write(b"broken".as_slice().into())
+            .await
+            .unwrap();
+
+        let errors = [
+            IndexManifest::read(&io, path).await.unwrap_err(),
+            IndexManifest::read_projected(&io, path, true, false)
+                .await
+                .unwrap_err(),
+            IndexManifest::read_filtered(&io, path, true, Skip, |_| Ok(true))
+                .await
+                .unwrap_err(),
+        ];
+        for err in errors {
+            let message = err.to_string();
+            assert!(message.contains(path), "{message}");
+            assert!(message.contains("magic"), "{message}");
+        }
+    }
 
     #[test]
     fn test_deletion_vectors_follow_writer_item_schema() {
