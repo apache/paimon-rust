@@ -20,7 +20,7 @@ mod common;
 use arrow_array::{types::Float32Type, ListArray, RecordBatch};
 use common::incremental_helpers::{memory_table, persist_table_schema, setup_dirs, write_batch};
 use paimon::spec::{ArrayType, DataType, FloatType, Schema, TableSchema};
-use paimon::table::{CommitMessage, Table, TableCommit};
+use paimon::table::{CommitMessage, SearchScanSplit, Table, TableCommit, VectorScanPlan};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -339,7 +339,6 @@ async fn recover_legacy_range_shards_without_manifest_metrics() {
 #[tokio::test]
 async fn mixed_case_vector_types_in_manifest_and_transported_plan() {
     use paimon::spec::IndexManifest;
-    use paimon::table::{SearchScanSplit, VectorScanPlan};
 
     let table = metric_table("memory:/mixed-case-vector", 1).await;
     metric_builder(&table, "ivf-flat", "l2")
@@ -387,10 +386,87 @@ async fn mixed_case_vector_types_in_manifest_and_transported_plan() {
     }
 }
 
+fn raw_only_plan(plan: &VectorScanPlan) -> VectorScanPlan {
+    let raw = plan
+        .splits()
+        .iter()
+        .filter(|split| matches!(split, SearchScanSplit::Raw { .. }))
+        .cloned()
+        .collect();
+    VectorScanPlan::new(plan.snapshot().cloned(), raw).unwrap()
+}
+
+#[tokio::test]
+async fn raw_only_search_rejects_conflicting_legacy_metrics_in_either_order() {
+    use paimon::spec::IndexManifest;
+
+    let table = metric_table("memory:/mixed-legacy-tail", 2).await;
+    metric_builder(&table, "ivf-flat", "inner_product")
+        .execute()
+        .await
+        .unwrap();
+    let sq = metric_builder(&table, "ivf-sq", "l2")
+        .build()
+        .await
+        .unwrap();
+    append_metric_batch(&table).await;
+
+    // Simulate old range shards with different metrics stored only in the file headers.
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let path = manager.manifest_path(snapshot.index_manifest().unwrap());
+    let mut entries = IndexManifest::read(table.file_io(), &path).await.unwrap();
+    entries.sort_by_key(|e| {
+        e.index_file
+            .global_index_meta
+            .as_ref()
+            .unwrap()
+            .row_range_start
+    });
+    entries[1].index_file = sq
+        .into_iter()
+        .flat_map(|m| m.new_index_files)
+        .find(|f| f.global_index_meta.as_ref().unwrap().row_range_start == 2)
+        .unwrap();
+    for entry in &mut entries {
+        entry
+            .index_file
+            .global_index_meta
+            .as_mut()
+            .unwrap()
+            .index_meta = Some(b"{}".to_vec());
+    }
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2)
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "full".into(),
+        )]));
+    for _ in 0..2 {
+        IndexManifest::write(table.file_io(), &path, &entries)
+            .await
+            .unwrap();
+        let plan = query.new_scan().unwrap().plan().await.unwrap();
+        let worker = raw_only_plan(&plan);
+        for source in [plan, worker] {
+            let result = query.new_read().unwrap().read(source).await;
+            let error = result.err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Cannot merge vector indexes with different metrics"),
+                "{error}"
+            );
+        }
+        entries.reverse();
+    }
+}
+
 #[tokio::test]
 async fn full_search_uses_persisted_metric_outside_indexed_range() {
-    use paimon::table::{SearchScanSplit, VectorScanPlan};
-
     let kind = "ivf-flat";
     let table = metric_table(&format!("memory:/tail-{kind}"), 1).await;
     metric_builder(&table, kind, "l2").execute().await.unwrap();
@@ -426,13 +502,7 @@ async fn full_search_uses_persisted_metric_outside_indexed_range() {
 
     // A worker can receive just the unindexed tail.
     let plan = search().new_scan().unwrap().plan().await.unwrap();
-    let raw = plan
-        .splits()
-        .iter()
-        .filter(|split| matches!(split, SearchScanSplit::Raw { .. }))
-        .cloned()
-        .collect();
-    let worker = VectorScanPlan::new(plan.snapshot().cloned(), raw).unwrap();
+    let worker = raw_only_plan(&plan);
     let wire = serde_json::to_vec(&worker).unwrap();
     // The worker must use the plan snapshot even after the index is dropped.
     table

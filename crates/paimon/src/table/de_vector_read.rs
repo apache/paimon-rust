@@ -2578,15 +2578,21 @@ async fn check_snapshot_metric(
     check: &VectorMetricCheck,
 ) -> crate::Result<()> {
     let entries = super::de_vector_scan::read_vector_index_entries(table).await?;
-    for entry in vector_candidates(&entries, field_id) {
-        let file = &entry.index_file;
-        if let Some(metric) =
-            read_persisted_vector_metric(table.file_io(), table.location(), entry).await?
-        {
-            return check.check(
-                VectorMetricCheck::file_key(file),
-                RawVectorMetric::parse(metric.as_str())?,
-            );
+    let options = table.schema().core_options();
+    let concurrency = options
+        .global_index_thread_num()?
+        .min(options.global_index_vindex_read_thread_num()?);
+    for batch in vector_candidates(&entries, field_id).chunks(concurrency) {
+        let reads = batch
+            .iter()
+            .map(|entry| read_persisted_vector_metric(table.file_io(), table.location(), entry));
+        for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
+            if let Some(metric) = metric {
+                check.check(
+                    VectorMetricCheck::file_key(&entry.index_file),
+                    RawVectorMetric::parse(metric.as_str())?,
+                )?;
+            }
         }
     }
     Ok(())
