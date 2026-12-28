@@ -309,8 +309,107 @@ impl PyVideoFormatWriter {
     }
 }
 
+type VideoSpan = (i64, i64, usize, Vec<Py<PyBytes>>);
+
+/// Collapse consecutive logical frames into a single physical range per
+/// view. No payloads are opened, and only the range heads cross into Python.
+#[pyfunction]
+fn video_spans(
+    py: Python<'_>,
+    batch: &Bound<'_, PyAny>,
+    columns: Vec<String>,
+) -> PyResult<Vec<VideoSpan>> {
+    use arrow::array::{Array, AsArray, Int64Array};
+    use arrow::datatypes::DataType;
+    use arrow::pyarrow::FromPyArrow;
+    let batch = RecordBatch::from_pyarrow_bound(batch)?;
+    let column = |name: &str| {
+        batch
+            .column_by_name(name)
+            .ok_or_else(|| PyValueError::new_err(format!("Missing frame column {name}")))
+    };
+    let key = |name: &str| {
+        let values = column(name)?;
+        if values.null_count() > 0 || !values.data_type().is_integer() {
+            return Err(PyValueError::new_err("missing_frame_key"));
+        }
+        let array = arrow::compute::cast(values, &DataType::Int64)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if array.null_count() > 0 {
+            return Err(PyValueError::new_err("missing_frame_key"));
+        }
+        Ok(Int64Array::from(array.to_data()))
+    };
+    let episode = key("episode_index")?;
+    let frame = key("frame_index")?;
+    let views = columns
+        .iter()
+        .map(|name| column(name))
+        .collect::<PyResult<Vec<_>>>()?;
+    let descriptor = |array: &ArrayRef, i: usize| {
+        if array.is_null(i) {
+            return Err(PyValueError::new_err("missing_frame_descriptor"));
+        }
+        let bytes = match array.data_type() {
+            DataType::Binary => array.as_binary::<i32>().value(i),
+            DataType::LargeBinary => array.as_binary::<i64>().value(i),
+            _ => return Err(PyValueError::new_err("Expected binary video descriptors")),
+        };
+        VideoFrameDescriptor::deserialize(bytes).map_err(to_py_err)
+    };
+    py.detach(|| {
+        let mut order: Vec<_> = (0..batch.num_rows()).collect();
+        order.sort_by_key(|&i| (episode.value(i), frame.value(i)));
+        let mut spans = Vec::new();
+        let mut start = 0;
+        while start < order.len() {
+            let first = order[start];
+            let mut end = start + 1;
+            while end < order.len()
+                && episode.value(order[end]) == episode.value(first)
+                && frame.value(order[end - 1]).checked_add(1) == Some(frame.value(order[end]))
+            {
+                end += 1;
+            }
+            let mut heads = Vec::with_capacity(views.len());
+            for view in &views {
+                let head = descriptor(view, first)?;
+                for (n, &i) in order[start + 1..end].iter().enumerate() {
+                    let next = descriptor(view, i)?;
+                    if next.payload_descriptor() != head.payload_descriptor()
+                        || head.frame_index().checked_add(n as i64 + 1) != Some(next.frame_index())
+                    {
+                        return Err(PyValueError::new_err("multiple_or_discontinuous_spans"));
+                    }
+                }
+                heads.push(head.serialize());
+            }
+            spans.push((episode.value(first), frame.value(first), end - start, heads));
+            start = end;
+        }
+        Ok(spans)
+    })
+    .map(|spans| {
+        spans
+            .into_iter()
+            .map(|(ep, first, len, heads)| {
+                (
+                    ep,
+                    first,
+                    len,
+                    heads
+                        .into_iter()
+                        .map(|head| PyBytes::new(py, &head).unbind())
+                        .collect(),
+                )
+            })
+            .collect()
+    })
+}
+
 pub(crate) fn register_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let data = module.getattr("data")?.cast_into::<PyModule>()?;
+    data.add_function(wrap_pyfunction!(video_spans, &data)?)?;
     data.add_class::<PyVideoFrameDescriptor>()?;
     data.add_class::<PyVideoFormatWriter>()
 }

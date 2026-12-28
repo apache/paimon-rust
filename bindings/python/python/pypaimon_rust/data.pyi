@@ -21,6 +21,8 @@ import pyarrow
 
 from .uri_reader import UriReaderFactory
 
+def video_spans(batch: pyarrow.RecordBatch, columns: Sequence[str]) -> list[tuple[int, int, int, list[bytes]]]: ...
+
 class VideoFrameDescriptor:
     """Java/PyPaimon-compatible reference to one frame of a complete encoded video."""
     def __init__(self, uri: str, offset: int, length: int, frame_index: int,
