@@ -2529,3 +2529,14 @@ def test_format_table_type_and_uuid(tmp_path):
     table = catalog.get_table(("d", "fmt"))
     assert table.table_type() is TableType.FORMAT_TABLE
     assert table.uuid() == "d.fmt"
+
+
+def test_bound_table_file_status(tmp_path):
+    _make_two_snapshot_table(str(tmp_path))
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("tdb.t")
+    root = table.location() + "/snapshot"
+    assert table._storage_token(0) is None
+    assert table.file_status(root + "/missing") is None
+    status = table.file_status(root + "/snapshot-1")
+    assert status[1] is False and status[2] > 0
+    assert status[:3] in [entry[:3] for entry in table.list_status(root)]

@@ -105,18 +105,35 @@ impl RESTTokenFileIO {
     }
 
     async fn current_file_io(&self) -> Result<FileIO> {
-        if let Some(file_io) = self.valid_file_io().await {
+        self.file_io_for(0).await
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(crate) async fn current_token(&self, minimum_validity_ms: i64) -> Result<RESTToken> {
+        self.file_io_for(minimum_validity_ms).await?;
+        Ok(self
+            .state
+            .read()
+            .await
+            .as_ref()
+            .expect("initialized by file_io_for")
+            .token
+            .clone())
+    }
+
+    async fn file_io_for(&self, minimum_validity_ms: i64) -> Result<FileIO> {
+        if let Some(file_io) = self.valid_file_io(minimum_validity_ms).await {
             return Ok(file_io);
         }
 
         let _refresh_guard = self.refresh_lock.lock().await;
-        if let Some(file_io) = self.valid_file_io().await {
+        if let Some(file_io) = self.valid_file_io(minimum_validity_ms).await {
             return Ok(file_io);
         }
 
         let initial_token = self.initial_token.lock().await.take();
         let token = match initial_token.as_ref() {
-            Some(token) if !Self::is_token_expired(token) => RESTToken::new(
+            Some(token) if !Self::expires_within(token, minimum_validity_ms) => RESTToken::new(
                 self.merge_token_with_catalog_options(token.token.clone()),
                 token.expire_at_millis,
             ),
@@ -134,15 +151,15 @@ impl RESTTokenFileIO {
     pub(crate) fn cached_token(&self) -> Option<RESTToken> {
         let state = self.state.try_read().ok()?;
         let token = &state.as_ref()?.token;
-        (!Self::is_token_expired(token)).then(|| token.clone())
+        (!Self::expires_within(token, 0)).then(|| token.clone())
     }
 
-    async fn valid_file_io(&self) -> Option<FileIO> {
+    async fn valid_file_io(&self, minimum_validity_ms: i64) -> Option<FileIO> {
         self.state
             .read()
             .await
             .as_ref()
-            .filter(|state| !Self::is_token_expired(&state.token))
+            .filter(|state| !Self::expires_within(&state.token, minimum_validity_ms))
             .map(|state| state.file_io.clone())
     }
 
@@ -171,12 +188,13 @@ impl RESTTokenFileIO {
         Ok(RESTToken::new(merged_token, expires_at_millis))
     }
 
-    fn is_token_expired(token: &RESTToken) -> bool {
+    fn expires_within(token: &RESTToken, minimum_validity_ms: i64) -> bool {
         let current_time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        token.expire_at_millis - current_time < TOKEN_EXPIRATION_SAFE_TIME_MILLIS
+        token.expire_at_millis.saturating_sub(current_time)
+            < TOKEN_EXPIRATION_SAFE_TIME_MILLIS.max(minimum_validity_ms)
     }
 
     fn merge_token_with_catalog_options(
