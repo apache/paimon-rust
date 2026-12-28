@@ -89,6 +89,7 @@ mod data_evolution_index_source;
 pub use data_evolution_index_source::*;
 
 mod index_manifest;
+pub(crate) use index_manifest::with_manifest_path as with_index_manifest_path;
 pub use index_manifest::{IndexManifest, IndexManifestEntry};
 mod manifest;
 pub(crate) use manifest::merge_active_entries;

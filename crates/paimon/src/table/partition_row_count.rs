@@ -42,7 +42,9 @@ use std::sync::Arc;
 
 use crate::io::FileIO;
 use crate::spec::avro::{visit_slim_index_manifest_entries, SharedSchemaCache, SlimManifestEntry};
-use crate::spec::{BinaryRow, CoreOptions, FileKind, ManifestFileMeta, Predicate};
+use crate::spec::{
+    with_index_manifest_path, BinaryRow, CoreOptions, FileKind, ManifestFileMeta, Predicate,
+};
 use crate::table::manifest_aggregate::{
     aggregate_manifests as aggregate_slim_manifests, PartitionMatcher, SlimPartitionAggregator,
     RETAINED_ADD_BUDGET,
@@ -338,6 +340,7 @@ async fn read_deletion_vectors(
         message: format!("index manifest decode task failed: {e}"),
         source: Some(Box::new(e)),
     })?
+    .map_err(|err| with_index_manifest_path(index_manifest_path, err))
 }
 
 impl Table {
@@ -704,6 +707,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn corrupt_index_manifest_reports_its_path() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let path = format!("{MANIFEST_DIR}/index-manifest-123");
+        io.new_output(&path)
+            .unwrap()
+            .write(b"broken".as_slice().into())
+            .await
+            .unwrap();
+
+        let err = read_deletion_vectors(&io, &path, None).await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::UnexpectedError { message, .. }
+                if message.contains(&path) && message.contains("magic")),
+            "{err}"
+        );
     }
 
     #[tokio::test]

@@ -118,7 +118,7 @@ pub struct IndexManifest;
 
 // Preserve the error kind and source while identifying the failed manifest.
 // Byte-only decoders have no path and are also used on in-memory payloads.
-fn with_manifest_path(path: &str, mut error: Error) -> Error {
+pub(crate) fn with_manifest_path(path: &str, mut error: Error) -> Error {
     match &mut error {
         Error::UnexpectedError { message, .. }
         | Error::DataUnexpected { message, .. }
