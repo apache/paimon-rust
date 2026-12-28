@@ -158,15 +158,16 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         )?;
         effective.extend(defaults);
         effective.extend(user);
+        // A table's centroid defaults do not apply to a range build. Like
+        // CreateGlobalIndexProcedure, reject explicit extra_fields on range.
         if !append_centroid {
-            let fields = centroid_scalar::parse_fields(self.table, column, &effective)?;
-            if let Some(scalars) = centroid_scalar::ScalarBuild::from_fields(fields, &effective)? {
-                let centroid = centroid.as_mut().ok_or_else(|| {
-                    crate::table::centroid_index::invalid(
-                        "Vector scalar extra fields require centroid sharding",
-                    )
-                })?;
-                centroid.scalars = Some(scalars);
+            if let Some(centroid) = centroid.as_mut() {
+                let fields = centroid_scalar::parse_fields(self.table, column, &effective)?;
+                centroid.scalars = centroid_scalar::ScalarBuild::from_fields(fields, &effective)?;
+            } else if procedure.contains_key(centroid_scalar::EXTRA_FIELDS) {
+                return Err(crate::table::centroid_index::invalid(
+                    "Vector scalar extra fields require centroid sharding",
+                ));
             }
         }
         Ok((effective, native, centroid))
