@@ -119,6 +119,61 @@ impl TableCommit {
     }
 }
 
+/// Resolve a staged path by field identity. A reused name can denote a
+/// different column after DDL, including inside a nested ROW.
+pub(super) fn rewrite_path(old: &[DataField], current: &[DataField], path: &str) -> Result<String> {
+    let missing = || crate::Error::DataInvalid {
+        message: format!("Row-id update cannot restore a dropped field '{path}'"),
+        source: None,
+    };
+    let (field, tail) = if let Some(field) = old.iter().find(|f| f.name() == path) {
+        (field, None)
+    } else {
+        let (head, tail) = path.split_once('.').ok_or_else(missing)?;
+        (
+            old.iter().find(|f| f.name() == head).ok_or_else(missing)?,
+            Some(tail),
+        )
+    };
+    let target = current
+        .iter()
+        .find(|f| f.id() == field.id())
+        .ok_or_else(missing)?;
+    if let Some(tail) = tail {
+        let (DataType::Row(before), DataType::Row(after)) = (field.data_type(), target.data_type())
+        else {
+            return Err(missing());
+        };
+        let child = rewrite_path(before.fields(), after.fields(), tail)?;
+        let name = format!("{}.{child}", target.name());
+        // project_by_paths resolves an exact top-level name first.
+        if current.iter().any(|f| f.name() == name) || target.name().contains('.') {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Ambiguous rewrite path '{name}'"),
+                source: None,
+            });
+        }
+        return Ok(name);
+    }
+    if matches!(field.data_type(), DataType::Row(_)) {
+        let mut before = HashSet::new();
+        let mut after = HashSet::new();
+        collect_nested_ids(field.data_type(), &mut before);
+        collect_nested_ids(target.data_type(), &mut after);
+        if !before.is_subset(&after) {
+            return Err(missing());
+        }
+        // Replaying a whole ROW would overwrite newly added children with NULL.
+        if !after.is_subset(&before) {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Row-id conflict rewrite cannot expand ROW field '{path}' with added nested fields"),
+                source: None,
+            });
+        }
+    }
+    Ok(target.name().to_owned())
+}
+
 fn collect_field_ids(fields: &[DataField], ids: &mut HashSet<i32>) {
     for field in fields {
         ids.insert(field.id());

@@ -299,7 +299,7 @@ pub use source::{
     merge_row_ranges, DataSplit, DataSplitBuilder, DeletionFile, PartitionBucket, Plan, RowRange,
 };
 pub use stream_table_scan::StreamTableScan;
-pub use table_commit::TableCommit;
+pub use table_commit::{RowIdRewriteGroup, RowIdRewritePlan, TableCommit};
 pub use table_merge_into::{
     evaluate_merge_actions, MergeActionOutput, MergeActions, MergeAssignment, MergeCondition,
     MergeSource, WhenMatched, WhenNotMatched,

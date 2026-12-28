@@ -19,9 +19,32 @@ use super::*;
 use crate::spec::TableSchema;
 use crate::table::data_evolution_fields::project_by_paths;
 use crate::table::data_evolution_writer::{rewrite_read_table, RowIdFileIndex};
-use crate::table::{DataSplit, TableUpdateByRowId};
+use crate::table::{DataSplit, Plan, TableUpdateByRowId};
 use futures::TryStreamExt;
 use indexmap::IndexMap;
+
+struct RewriteInputs {
+    keep: HashSet<usize>,
+    groups: IndexMap<Vec<usize>, Vec<String>>,
+    splits: Vec<DataSplit>,
+    size: i64,
+}
+
+/// An unpublished, distributed rewrite of prepared row-ID updates.
+pub struct RowIdRewritePlan {
+    /// Messages outside the stale ranges, rebased after the logical conflict check.
+    pub remaining: Vec<CommitMessage>,
+    /// Staged files may participate in several column groups. Count them once.
+    pub file_count: usize,
+    pub groups: Vec<RowIdRewriteGroup>,
+}
+
+/// Replay the projected columns in staged files against complete current file groups.
+pub struct RowIdRewriteGroup {
+    pub columns: Vec<String>,
+    pub staged: Plan,
+    pub current: Plan,
+}
 
 impl TableCommit {
     /// Enable PyPaimon's bounded recovery of partial updates after compaction.
@@ -55,19 +78,169 @@ impl TableCommit {
             return Ok(None);
         }
 
+        let Some(RewriteInputs {
+            keep,
+            groups,
+            splits,
+            size,
+        }) = self.collect_rewrite_inputs(snapshot, base, entries).await?
+        else {
+            return Ok(None);
+        };
+        self.check_row_id_from_snapshot(latest, entries, check_from)
+            .await?;
+        if size > self.row_id_rewrite_limit {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Row ID existence conflict: rewriting {size} bytes exceeds \
+                     'data-evolution.row-id-conflict-rewrite.max-size'={} bytes.",
+                    self.row_id_rewrite_limit
+                ),
+                source: None,
+            });
+        }
+        let mut keep = entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| keep.contains(i))
+            .map(|(_, entry)| entry.clone())
+            .collect::<Vec<_>>();
+        // A replacement needs another attempt to publish. Check before doing
+        // data I/O, and again in the retry loop to include time spent here.
+        self.check_retry_budget(retries, snapshot.id() + 1)?;
+        let index = RowIdFileIndex::from_splits(self.table.clone(), &splits)?;
+        let mut updater = TableUpdateByRowId::with_index(&self.table, index)?;
+        let read_table = rewrite_read_table(&self.table);
+        for (files, columns) in groups {
+            let staged = files.into_iter().map(|i| &entries[i]);
+            let batches = self
+                .read_staged_updates(&read_table, snapshot, &columns, staged)
+                .await?;
+            updater.update_projected_columns(batches, columns).await?;
+        }
+        keep.extend(self.messages_to_entries(updater.commit_messages()));
+        Ok(Some(keep))
+    }
+
+    /// Plan work for a distributed executor without applying the local rewrite byte
+    /// limit. The caller supplies a complete plan_all for the touched partitions.
+    /// Never advance a message baseline through a logical update or missing range.
+    pub async fn plan_row_id_rewrite(
+        &self,
+        messages: &[CommitMessage],
+        current: &Plan,
+    ) -> Result<Option<RowIdRewritePlan>> {
+        let (Some(source), Some(head)) =
+            (self.check_from_snapshot(messages)?, current.snapshot_id())
+        else {
+            return Ok(None);
+        };
+        if !self.data_evolution_enabled
+            || self.deletion_vectors_enabled
+            || self.table.schema().core_options().query_auth_enabled()
+            || source >= head
+            || messages
+                .iter()
+                .any(|m| !m.deleted_files.is_empty() || !m.new_changelog_files.is_empty())
+            || current
+                .splits()
+                .iter()
+                .any(|s| s.is_streaming() || s.row_ranges().is_some() || s.snapshot_id() != head)
+        {
+            return Ok(None);
+        }
+        let snapshot = self.snapshot_manager.get_snapshot(head).await?;
+        let mut base = Vec::new();
+        for split in current.splits() {
+            let partition = split.partition().to_serialized_bytes();
+            base.extend(split.data_files().iter().map(|file| {
+                ManifestEntry::new(
+                    FileKind::Add,
+                    partition.clone(),
+                    split.bucket(),
+                    split.total_buckets(),
+                    file.clone(),
+                    2,
+                )
+            }));
+        }
+        let entries = self.messages_to_entries(messages);
+        let Some(inputs) = self
+            .collect_rewrite_inputs(&snapshot, &base, &entries)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.check_row_id_conflicts(messages, head, source).await?;
+        let mut remaining = messages.to_vec();
+        let mut index = 0;
+        for message in &mut remaining {
+            message.check_from_snapshot = Some(head);
+            message.new_files.retain(|_| {
+                let keep = inputs.keep.contains(&index);
+                index += 1;
+                keep
+            });
+        }
+        remaining.retain(|m| {
+            !m.new_files.is_empty()
+                || !m.new_index_files.is_empty()
+                || !m.deleted_index_files.is_empty()
+        });
+        let mut groups = Vec::new();
+        for (files, columns) in inputs.groups {
+            let mut staged = Vec::new();
+            let mut buckets = HashSet::new();
+            for i in files {
+                let entry = &entries[i];
+                buckets.insert((entry.partition().to_vec(), entry.bucket()));
+                staged.push(self.rewrite_split(
+                    &snapshot,
+                    entry.partition(),
+                    entry.bucket(),
+                    vec![entry.file().clone()],
+                )?);
+            }
+            // Route through complete current groups, including dedicated and
+            // concurrent column files. Only staged input is projected.
+            let targets = current
+                .splits()
+                .iter()
+                .filter(|s| buckets.contains(&(s.partition().to_serialized_bytes(), s.bucket())))
+                .cloned()
+                .collect();
+            groups.push(RowIdRewriteGroup {
+                columns,
+                staged: Plan::from_splits(Some(head), staged),
+                current: Plan::from_splits(Some(head), targets),
+            });
+        }
+        Ok(Some(RowIdRewritePlan {
+            remaining,
+            file_count: entries.len() - inputs.keep.len(),
+            groups,
+        }))
+    }
+
+    async fn collect_rewrite_inputs(
+        &self,
+        snapshot: &Snapshot,
+        base: &[ManifestEntry],
+        entries: &[ManifestEntry],
+    ) -> Result<Option<RewriteInputs>> {
         let schema = self.table.schema();
         let current = base
             .iter()
             .filter(|e| is_data_evolution_normal_file(e.file()))
             .filter_map(|e| Some(((e.partition(), e.bucket()), e.file().row_id_range()?)))
             .collect::<HashSet<_>>();
-        let mut keep = Vec::new();
+        let mut keep = HashSet::new();
         let mut by_column = IndexMap::<String, Vec<usize>>::new();
         let mut ranges = HashMap::<_, Vec<RowRange>>::new();
         for (i, entry) in entries.iter().enumerate() {
             let file = entry.file();
             if !Self::references_existing_rows(file, snapshot.next_row_id()) {
-                keep.push(entry.clone());
+                keep.insert(i);
                 continue;
             }
             // A dedicated file can cover part of an anchor and must never be
@@ -80,7 +253,7 @@ impl TableCommit {
             };
             let key = (entry.partition(), entry.bucket());
             if current.contains(&(key, (start, end))) {
-                keep.push(entry.clone());
+                keep.insert(i);
                 continue;
             }
             // DataEvolutionUtils.partialFileWriteCols: omitted write columns
@@ -103,7 +276,18 @@ impl TableCommit {
                 .entry(key)
                 .or_default()
                 .push(RowRange::new(start, end));
+            let historical = if file.schema_id == schema.id() {
+                None
+            } else {
+                Some(self.row_id_file_schema(file).await?)
+            };
             for column in columns {
+                let column = match &historical {
+                    Some(old) => {
+                        super::row_id_fields::rewrite_path(old.fields(), schema.fields(), &column)?
+                    }
+                    None => column,
+                };
                 by_column.entry(column).or_default().push(i);
             }
         }
@@ -116,36 +300,14 @@ impl TableCommit {
         let Some((splits, size)) = self.rewrite_inputs(snapshot, base, ranges)? else {
             return Ok(None);
         };
-        self.check_row_id_from_snapshot(latest, entries, check_from)
-            .await?;
-        if size > self.row_id_rewrite_limit {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "Row ID existence conflict: rewriting {size} bytes exceeds \
-                     'data-evolution.row-id-conflict-rewrite.max-size'={} bytes.",
-                    self.row_id_rewrite_limit
-                ),
-                source: None,
-            });
-        }
-        let Some(groups) = rewrite_groups(schema, by_column) else {
-            return Ok(None);
-        };
-        // A replacement needs another attempt to publish. Check before doing
-        // data I/O, and again in the retry loop to include time spent here.
-        self.check_retry_budget(retries, snapshot.id() + 1)?;
-        let index = RowIdFileIndex::from_splits(self.table.clone(), &splits)?;
-        let mut updater = TableUpdateByRowId::with_index(&self.table, index)?;
-        let read_table = rewrite_read_table(&self.table);
-        for (files, columns) in groups {
-            let staged = files.into_iter().map(|i| &entries[i]);
-            let batches = self
-                .read_staged_updates(&read_table, snapshot, &columns, staged)
-                .await?;
-            updater.update_projected_columns(batches, columns).await?;
-        }
-        keep.extend(self.messages_to_entries(updater.commit_messages()));
-        Ok(Some(keep))
+        Ok(
+            rewrite_groups(schema, by_column).map(|groups| RewriteInputs {
+                keep,
+                groups,
+                splits,
+                size,
+            }),
+        )
     }
 
     fn rewrite_inputs(

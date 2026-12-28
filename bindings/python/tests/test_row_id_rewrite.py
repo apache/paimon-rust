@@ -548,6 +548,47 @@ def test_rewrite_preserves_java_text_nested_json(catalog, tmp_path):
     assert math.isnan(values[1]['items'][3])
 
 
+def test_distributed_rewrite_tracks_renamed_column(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'})
+    append(table, id=ints(1), v=ints(10))
+    append(table, id=ints(2), v=ints(20))
+    _, messages = stage(table, (0, {'v': ints(99)}))
+    catalog.alter_table('d.t', json.dumps([
+        dict(action='renameColumn', fieldNames=['v'], newName='renamed'),
+        dict(action='addColumn', fieldNames=['v'], dataType='INT')]))
+    table = catalog.get_table('d.t')
+    compact(table)
+    commit = table.new_batch_write_builder().new_commit()
+    plan = commit.plan_row_id_rewrite(messages, table.new_read_builder().new_scan().plan_all())
+    [(columns, staged, _)] = plan.groups
+    assert columns == ['renamed']
+    read = table.new_read_builder().with_projection(columns).new_read()
+    assert read.read(staged.splits())[0].to_pylist() == [{'renamed': 99}]
+    commit.abort(messages)
+
+
+def test_distributed_rewrite_plans_without_publishing(catalog):
+    table = make_table(catalog, {'id': 'INT', 'v': 'INT'},
+                       {'data-evolution.row-id-conflict-rewrite.max-size': '0 B'})
+    append(table, id=ints(1), v=ints(10))
+    append(table, id=ints(2), v=ints(20))
+    commit, messages = stage(table, (0, {'v': ints(99)}))
+    assert commit.plan_row_id_rewrite(messages, table.new_read_builder().new_scan().plan_all()) is None
+    compact(table)
+    current = table.new_read_builder().new_scan().plan_all()
+    plan = commit.plan_row_id_rewrite(messages, current)
+    assert plan.file_count == 1
+    assert plan.remaining == []
+    [(columns, staged, targets)] = plan.groups
+    assert columns == ['v']
+    assert staged.snapshot_id() == targets.snapshot_id() == current.snapshot_id()
+    assert sum(s.row_count() for s in targets.splits()) == 2
+    read = table.new_read_builder().with_projection(['v', '_ROW_ID']).new_read()
+    assert read.read(staged.splits())[0].to_pylist() == [{'v': 99, '_ROW_ID': 0}]
+    assert table.latest_snapshot().id() == current.snapshot_id()
+    commit.abort(messages)
+
+
 @pytest.mark.parametrize('other_id', [0, 1])
 def test_rewrite_checks_history_on_the_original_ranges(catalog, other_id):
     table = make_table(catalog, {'id': 'INT', 'v': 'INT'})
@@ -560,6 +601,8 @@ def test_rewrite_checks_history_on_the_original_ranges(catalog, other_id):
     compact(table)
     before = table.latest_snapshot().id()
     if other_id == 0:
+        with pytest.raises((ValueError, RuntimeError), match='MERGE INTO'):
+            commit.plan_row_id_rewrite(messages, table.new_read_builder().new_scan().plan_all())
         with pytest.raises((ValueError, RuntimeError), match='MERGE INTO') as exc:
             commit.commit(messages)
         assert not isinstance(exc.value, RowIdExistenceConflict)

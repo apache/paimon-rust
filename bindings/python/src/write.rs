@@ -1862,6 +1862,13 @@ impl PyBatchTableCommit {
     }
 }
 
+#[pyclass(name = "RowIdRewritePlan", module = "pypaimon_rust", frozen, get_all)]
+pub struct PyRowIdRewritePlan {
+    remaining: Py<pyo3::types::PyList>,
+    file_count: usize,
+    groups: Py<pyo3::types::PyList>,
+}
+
 #[pymethods]
 impl PyBatchTableCommit {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -1904,6 +1911,45 @@ impl PyBatchTableCommit {
             })
         })
         .map_err(to_callback_error)
+    }
+
+    /// Plan distributed recovery without publishing or consuming the committer.
+    fn plan_row_id_rewrite(
+        &self,
+        py: Python<'_>,
+        messages: &Bound<'_, PyAny>,
+        current: &crate::read::PyPlan,
+    ) -> PyResult<Option<PyRowIdRewritePlan>> {
+        let messages = self
+            .context
+            .messages(messages, "plan_row_id_rewrite", false)?;
+        let plan = py
+            .detach(|| {
+                runtime().block_on(
+                    self.context
+                        .inner
+                        .plan_row_id_rewrite(&messages, &current.inner),
+                )
+            })
+            .map_err(to_py_err)?;
+        let Some(plan) = plan else { return Ok(None) };
+        let remaining = wrap_messages(
+            plan.remaining,
+            self.context.table.location(),
+            &self.context.commit_user,
+        );
+        let groups = plan.groups.into_iter().map(|group| {
+            (
+                group.columns,
+                crate::read::PyPlan::from(group.staged),
+                crate::read::PyPlan::from(group.current),
+            )
+        });
+        Ok(Some(PyRowIdRewritePlan {
+            remaining: pyo3::types::PyList::new(py, remaining)?.unbind(),
+            file_count: plan.file_count,
+            groups: pyo3::types::PyList::new(py, groups)?.unbind(),
+        }))
     }
 
     /// Validate logical DML conflicts without publishing or deleting any files.
