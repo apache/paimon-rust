@@ -1580,6 +1580,42 @@ impl PyRowIdReadIndex {
             .collect()
     }
 
+    /// Map a request into a returned batch, independent of split and read order.
+    /// A row may be requested repeatedly but must identify a single physical result.
+    #[staticmethod]
+    fn take_indices(
+        py: Python<'_>,
+        found: &Bound<'_, PyAny>,
+        requested: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let found = row_id_array(found)?;
+        let requested = row_id_array(requested)?;
+        if found.null_count() != 0 || requested.null_count() != 0 {
+            return Err(PyRuntimeError::new_err("Null row id in row selection"));
+        }
+        let indices = py.detach(|| -> PyResult<Int64Array> {
+            let mut positions = HashMap::with_capacity(found.len());
+            for (i, &id) in found.values().iter().enumerate() {
+                if positions.insert(id, i as i64).is_some() {
+                    return Err(PyRuntimeError::new_err(format!("Duplicate row id {id}")));
+                }
+            }
+            requested
+                .values()
+                .iter()
+                .map(|id| {
+                    positions.get(id).copied().ok_or_else(|| {
+                        PyRuntimeError::new_err(format!(
+                            "Row id {id} disappeared from the read result"
+                        ))
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()
+                .map(Int64Array::from)
+        })?;
+        indices.to_data().to_pyarrow(py).map(Bound::unbind)
+    }
+
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<PySplit>> {
         let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
