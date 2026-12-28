@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use datafusion::arrow::array::Int64Array;
 use datafusion::physical_plan::displayable;
 use paimon::catalog::Identifier;
-use paimon::spec::{Datum, PredicateBuilder};
+use paimon::spec::{Datum, Predicate, PredicateBuilder};
 use paimon::{Catalog, Table};
 
 async fn setup_stats_table() -> (tempfile::TempDir, std::sync::Arc<paimon::FileSystemCatalog>) {
@@ -168,6 +168,115 @@ async fn test_scan_stats_records_not_in_data_stats_pruning() {
     .await;
     assert_eq!(rows, vec![(1, 10), (3, 30)]);
     drop(tmp);
+}
+
+#[tokio::test]
+async fn test_scan_stats_prune_string_predicates() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = common::create_sql_context(catalog.clone()).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.events (id INT, category STRING, sku STRING, shard INT)
+         PARTITIONED BY (shard) WITH ('metadata.stats-mode' = 'full')",
+    )
+    .await;
+    // Each file has one non-null category, two distinct SKUs sharing a prefix, and a null row.
+    let rows = (0..8)
+        .map(|i| {
+            let category = if i == 4 { "app-east" } else { "app-west" };
+            format!(
+                "({i}0, '{category}', 'K{i}A42', {i}), ({i}1, '{category}', 'K{i}B43', {i}),
+                 ({i}2, NULL, NULL, {i})"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    common::exec(
+        &ctx,
+        &format!("INSERT INTO paimon.test_db.events VALUES {rows}"),
+    )
+    .await;
+
+    let table = load_table(&catalog, "events").await;
+    let all = table.new_read_builder().new_scan().plan().await.unwrap();
+    assert_eq!(all.stats().final_files, 8);
+    for (filter, files) in [
+        ("category = 'app-east'", 1),
+        ("category LIKE '%east'", 1),
+        ("category LIKE '%-eas%'", 1),
+        ("category LIKE '%south'", 0),
+        ("category LIKE '%app'", 0),
+        ("sku NOT LIKE 'K4%'", 7),
+        ("sku NOT LIKE 'K4%' OR sku IS NULL", 8),
+    ] {
+        let sql = format!("SELECT id, shard AS value FROM paimon.test_db.events WHERE {filter}");
+        let plan = ctx
+            .sql(&sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let plan_text = displayable(plan.as_ref()).indent(true).to_string();
+        assert_eq!(stats_counter(&plan_text, "files"), files, "{plan_text}");
+        assert_eq!(
+            stats_counter(&plan_text, "data_stats_pruned"),
+            8 - files,
+            "{plan_text}"
+        );
+
+        // Project the condition without filtering so the reference scan reads every file.
+        let mut expected = common::collect_id_value(
+            &ctx,
+            &format!(
+                "SELECT id, CASE WHEN {filter} THEN shard ELSE CAST(-1 AS INT) END AS value
+                 FROM paimon.test_db.events"
+            ),
+        )
+        .await;
+        expected.retain(|&(_, shard)| shard >= 0);
+        let actual = common::collect_id_value(&ctx, &sql).await;
+        assert_eq!(actual, expected, "{filter}");
+    }
+}
+
+#[tokio::test]
+async fn test_string_predicates_with_truncated_stats() {
+    let (_tmp, catalog) = common::create_test_env();
+    let ctx = common::create_sql_context(catalog.clone()).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.truncated (category STRING, sku STRING, short_sku STRING, tag STRING)
+         WITH ('metadata.stats-mode' = 'truncate(3)', 'fields.short_sku.stats-mode' = 'truncate(2)',
+               'fields.tag.stats-mode' = 'truncate(1)')",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.truncated VALUES
+         ('app-east', 'K4A42', 'K4A42', '\u{10ffff}x'), ('app-east', 'K4B43', 'K4B43', NULL)",
+    )
+    .await;
+    let table = load_table(&catalog, "truncated").await;
+    let pb = PredicateBuilder::new(table.schema().fields());
+    let like =
+        |field: &str, pattern: &str| pb.like(field, Datum::String(pattern.into()), None).unwrap();
+    for (predicate, files) in [
+        (like("category", "%east"), 1),
+        (like("category", "%-eas%"), 1),
+        // [K4A, K4C] proves the prefix, [K4, K5] does not.
+        (Predicate::negate(like("sku", "K4%")), 0),
+        (Predicate::negate(like("short_sku", "K4%")), 1),
+        // The largest Unicode scalar cannot be incremented to form an upper bound.
+        (Predicate::negate(like("tag", "\u{10ffff}%")), 1),
+    ] {
+        let mut reader = table.new_read_builder();
+        reader.with_filter(predicate.clone());
+        let plan = reader.new_scan().plan().await.unwrap();
+        assert_eq!(plan.stats().final_files, files, "{predicate}");
+    }
 }
 
 #[tokio::test]
