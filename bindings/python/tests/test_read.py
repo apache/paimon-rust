@@ -2542,6 +2542,9 @@ def test_table_file_io(tmp_path):
     assert not io.delete(root + "/missing", recursive=True)
     with pytest.raises(FileNotFoundError):
         io.get_file_status(root + "/missing")
+    with pytest.raises(FileNotFoundError) as exc:
+        io.list_status(root + "/missing")
+    assert str(exc.value) == root + "/missing"
     with pytest.raises(FileNotFoundError):
         io.new_input_stream(root + "/missing")
     with pytest.raises(IsADirectoryError):
