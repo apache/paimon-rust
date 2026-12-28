@@ -43,6 +43,22 @@ async fn query(ctx: &SQLContext, sql: &str) -> (String, RecordBatch) {
     (explain, rows)
 }
 
+// Keep the provider, session settings and other optimizer rules identical.
+fn without_map_key_pushdown(ctx: &SQLContext) -> SessionContext {
+    let state = ctx.ctx().state();
+    let rules = state
+        .optimizers()
+        .iter()
+        .filter(|rule| rule.name() != "push_down_map_selected_keys")
+        .cloned()
+        .collect();
+    SessionContext::new_with_state(
+        SessionStateBuilder::new_from_existing(state)
+            .with_optimizer_rules(rules)
+            .build(),
+    )
+}
+
 #[tokio::test]
 async fn selected_keys_preserve_results_and_schema() {
     let (_tmp, ctx) = common::setup_sql_context().await;
@@ -93,6 +109,66 @@ async fn selected_keys_preserve_results_and_schema() {
     );
     assert_eq!(rows.num_rows(), 4);
     assert_eq!(rows.column(0).null_count(), 4);
+}
+
+#[tokio::test]
+async fn scalar_projections_match_full_map_reads() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.t (id INT, m MAP(STRING, BIGINT), n MAP(STRING, BIGINT))
+         WITH ('fields.m.map.storage-layout'='shared-shredding',
+               'fields.m.map.shared-shredding.max-columns'='1',
+               'fields.n.map.storage-layout'='shared-shredding')",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t
+         SELECT 1, map(['a','b'], [10,20]), map(['x'], [3])
+         UNION ALL SELECT 2, map(['a','b'], [NULL,21]), map(['x'], [4])
+         UNION ALL SELECT 3, map(['a'], [12]), NULL
+         UNION ALL SELECT 4, NULL, map(['x'], [5])
+         UNION ALL SELECT 5, map([], []), map([], [])",
+    )
+    .await;
+
+    for enabled in [true, false] {
+        common::exec(
+            &ctx,
+            &format!("SET datafusion.optimizer.enable_leaf_expression_pushdown = {enabled}"),
+        )
+        .await;
+        let baseline = without_map_key_pushdown(&ctx);
+        for (projection, keys) in [
+            ("s.m['a'] + 1", r#"m=["a"]"#),
+            ("m['b'] + m['a'] AS total", r#"m=["a", "b"]"#),
+            ("CAST(m['a'] AS DOUBLE)", r#"m=["a"]"#),
+            ("COALESCE(m['a'], 0) AS filled", r#"m=["a"]"#),
+            (
+                "CASE WHEN m['a'] IS NULL THEN 0 ELSE m['b'] END",
+                r#"m=["a", "b"]"#,
+            ),
+            (
+                "m['a'] + m['b'] AS total, COALESCE(m['a'], 0) AS a_or_zero",
+                r#"m=["a", "b"]"#,
+            ),
+            (
+                "abs(n['x'] - m['b']) AS delta, m['b'] + m['b'] AS twice, m['missing'] + 1",
+                r#"m=["b", "missing"], n=["x"]"#,
+            ),
+        ] {
+            let sql = format!("SELECT id, {projection} FROM paimon.test_db.t AS s ORDER BY id");
+            let (plan, rows) = query(&ctx, &sql).await;
+            assert!(
+                plan.contains(&format!("PushedMapKeys=[{keys}]")),
+                "leaf pushdown={enabled}, {sql}\n{plan}"
+            );
+            let batches = baseline.sql(&sql).await.unwrap().collect().await.unwrap();
+            let expected = concat_batches(&batches[0].schema(), &batches).unwrap();
+            assert_eq!(rows, expected, "leaf pushdown={enabled}, {sql}");
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -155,20 +231,8 @@ async fn selected_key_reads_fewer_parquet_blocks_than_the_same_query_without_the
         .ctx()
         .register_table("observed", provider)
         .unwrap();
-    // Keep the provider, session settings and other optimizer rules identical.
-    let state = optimized.ctx().state();
-    let rules = state
-        .optimizers()
-        .iter()
-        .filter(|rule| rule.name() != "push_down_map_selected_keys")
-        .cloned()
-        .collect();
-    let baseline = SessionContext::new_with_state(
-        SessionStateBuilder::new_from_existing(state)
-            .with_optimizer_rules(rules)
-            .build(),
-    );
-    let sql = "SELECT id, attrs['k1'] AS v FROM observed ORDER BY id";
+    let baseline = without_map_key_pushdown(&optimized);
+    let sql = "SELECT id, attrs['k1'] + 1 AS v FROM observed ORDER BY id";
     // Warm the footer cache before measuring either query.
     baseline.sql(sql).await.unwrap().collect().await.unwrap();
     bytes.0.store(0, Ordering::Relaxed);
@@ -211,7 +275,7 @@ async fn maps_are_selected_and_disqualified_independently() {
 
     let (plan, rows) = query(
         &ctx,
-        "SELECT p.other['k1'] AS a, p.m['k6'] AS b, p.m['k1'] AS c,
+        "SELECT p.other['k1'] AS a, p.m['k6'] + 1 AS b, p.m['k1'] AS c,
             p.plain['k1'], p.codes[CAST(1 AS INT)] FROM paimon.test_db.t p WHERE id > 0",
     )
     .await;
@@ -221,12 +285,13 @@ async fn maps_are_selected_and_disqualified_independently() {
         "{plan}"
     );
     assert_eq!(common::string_value(rows.column(0), 0), "ok");
-    assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![16]));
+    assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![17]));
     assert_eq!(rows.column(2).as_ref(), &Int64Array::from(vec![11]));
 
     for expr in [
         "m",
         "m[k]",
+        "m['k6'] + m[k]",
         "m[NULL]",
         "m['']",
         "m['a;b']",
@@ -234,7 +299,10 @@ async fn maps_are_selected_and_disqualified_independently() {
         "map_extract(m, 'k1')",
         "element_at(m, 'k1')",
         "map_keys(m)",
-        "m['k6'] + 1",
+        "CASE WHEN m IS NULL THEN 0 ELSE m['k6'] END",
+        "m['k6'] + size(map_keys(m))",
+        "m['k6'] + m['a;b']",
+        "m['k6'] + size(m) + length(other['k1'])",
     ] {
         let sql =
             format!("SELECT m['k1'] AS a, other['k1'] AS b, {expr} AS c FROM paimon.test_db.t");
@@ -247,7 +315,7 @@ async fn maps_are_selected_and_disqualified_independently() {
             "{sql}\n{explain}"
         );
         // DataFusion requires a scalar, typed key at execution.
-        if !matches!(expr, "m[k]" | "m[NULL]") {
+        if !matches!(expr, "m[k]" | "m['k6'] + m[k]" | "m[NULL]") {
             let batches = collect(plan, task).await.unwrap();
             assert_eq!(batches[0].column(0).as_ref(), &Int64Array::from(vec![11]));
             assert_eq!(common::string_value(batches[0].column(1), 0), "ok");
@@ -449,7 +517,7 @@ async fn pushdown_is_scan_local_and_preserves_a_pinned_snapshot() {
     ctx.ctx()
         .register_table("pinned", Arc::new(provider))
         .unwrap();
-    let sql = "SELECT m['a'] AS a FROM pinned";
+    let sql = "SELECT m['a'] + 1 AS a FROM pinned";
     let logical = ctx.sql(sql).await.unwrap().into_optimized_plan().unwrap();
     assert_eq!(ctx.ctx().state().optimize(&logical).unwrap(), logical);
     let (_, explain) = query(&ctx, &format!("EXPLAIN {sql}")).await;
@@ -460,13 +528,13 @@ async fn pushdown_is_scan_local_and_preserves_a_pinned_snapshot() {
     );
     let (plan, rows) = query(
         &ctx,
-        "SELECT m['a'] AS v FROM pinned
-        UNION ALL SELECT m['b'] AS v FROM pinned ORDER BY v",
+        "SELECT m['a'] + 1 AS v FROM pinned
+        UNION ALL SELECT m['b'] + 2 AS v FROM pinned ORDER BY v",
     )
     .await;
     assert!(plan.contains(r#"PushedMapKeys=[m=["a"]]"#), "{plan}");
     assert!(plan.contains(r#"PushedMapKeys=[m=["b"]]"#), "{plan}");
-    assert_eq!(rows.column(0).as_ref(), &Int64Array::from(vec![10, 20]));
+    assert_eq!(rows.column(0).as_ref(), &Int64Array::from(vec![11, 22]));
     let (plan, rows) = query(&ctx, "SELECT m FROM pinned").await;
     assert!(!plan.contains("PushedMapKeys"));
     assert_eq!(rows.num_rows(), 1);
@@ -517,6 +585,242 @@ async fn selected_keys_keep_nested_values_and_the_catalog_string_type() {
     assert_eq!(list.value(0).as_ref(), &Int64Array::from(vec![1, 2]));
 }
 
+async fn setup_two_maps() -> (tempfile::TempDir, SQLContext) {
+    let (tmp, ctx) = common::setup_sql_context().await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.t (id BIGINT, m MAP(STRING, BIGINT), n MAP(STRING, BIGINT))
+         WITH ('fields.m.map.storage-layout'='shared-shredding',
+               'fields.n.map.storage-layout'='shared-shredding')",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t
+         SELECT 1, map(['a'], [10]), map(['x'], [30])
+         UNION ALL SELECT 2, map(['b'], [20]), map(['x'], [40])",
+    )
+    .await;
+    (tmp, ctx)
+}
+
+#[tokio::test]
+async fn scalar_pushdown_excludes_aggregate_sort_and_window_inputs() {
+    let (_tmp, ctx) = setup_two_maps().await;
+    for enabled in [true, false] {
+        common::exec(
+            &ctx,
+            &format!("SET datafusion.optimizer.enable_leaf_expression_pushdown = {enabled}"),
+        )
+        .await;
+        let baseline = without_map_key_pushdown(&ctx);
+        // DataFusion can materialize a shared expression in a projection
+        // even when only an aggregate, sort or window consumes it.
+        for sql in [
+            "SELECT SUM(COALESCE(m['a'] + 1, 0)) FROM paimon.test_db.t",
+            "SELECT SUM(id) FILTER (WHERE m['a'] + 1 > 0),
+                    MIN(id) FILTER (WHERE m['a'] + 1 > 0) FROM paimon.test_db.t",
+            "SELECT id FROM paimon.test_db.t ORDER BY COALESCE(m['a'] + 1, 0)",
+            "SELECT SUM(COALESCE(m['a'] + 1, 0)) OVER () AS s FROM paimon.test_db.t",
+            "SELECT ROW_NUMBER() OVER (ORDER BY COALESCE(m['a'] + 1, 0), id) AS r
+             FROM paimon.test_db.t ORDER BY r",
+            "SELECT ROW_NUMBER() OVER (PARTITION BY COALESCE(m['a'] + 1, 0) ORDER BY id) AS r
+             FROM paimon.test_db.t ORDER BY id",
+        ] {
+            let (plan, rows) = query(&ctx, sql).await;
+            assert!(
+                !plan.contains("PushedMapKeys"),
+                "leaf pushdown={enabled}, {sql}\n{plan}"
+            );
+            let batches = baseline.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(
+                rows,
+                concat_batches(&batches[0].schema(), &batches).unwrap()
+            );
+        }
+
+        // A hidden sort key must not disable an unrelated projected MAP.
+        let (plan, rows) = query(
+            &ctx,
+            "SELECT n['x'] + 1 FROM paimon.test_db.t ORDER BY COALESCE(m['a'] + 1, 0)",
+        )
+        .await;
+        assert!(plan.contains(r#"PushedMapKeys=[n=["x"]]"#), "{plan}");
+        assert_eq!(rows.column(0).as_ref(), &Int64Array::from(vec![41, 31]));
+
+        // Sorting by a projected value must still allow the scalar lookup.
+        let (plan, rows) = query(
+            &ctx,
+            "SELECT m['a'] + 1 AS v FROM paimon.test_db.t ORDER BY v NULLS LAST",
+        )
+        .await;
+        assert!(plan.contains(r#"PushedMapKeys=[m=["a"]]"#), "{plan}");
+        assert_eq!(
+            rows.column(0).as_ref(),
+            &Int64Array::from(vec![Some(11), None])
+        );
+
+        // Leaf expression pushdown already exposes bare lookups to this rule.
+        let (plan, _) = query(&ctx, "SELECT SUM(m['a']) FROM paimon.test_db.t").await;
+        assert_eq!(
+            plan.contains(r#"PushedMapKeys=[m=["a"]]"#),
+            enabled,
+            "{plan}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn filters_follow_projected_columns() {
+    let (_tmp, ctx) = setup_two_maps().await;
+    for enabled in [true, false] {
+        common::exec(
+            &ctx,
+            &format!("SET datafusion.optimizer.enable_leaf_expression_pushdown = {enabled}"),
+        )
+        .await;
+        let baseline = without_map_key_pushdown(&ctx);
+        // Only the MAP that supplies the filtered value must be read in full.
+        for (sql, expected) in [
+            // The filter can reference an expanded value or a pass-through column.
+            (
+                "SELECT * FROM (
+                     SELECT UNNEST([m['a'] + 1, m['b'] + 1]) AS a, n['x'] + 1 AS b
+                     FROM paimon.test_db.t
+                 ) s WHERE a = 11",
+                r#"n=["x"]"#,
+            ),
+            // Expanding a struct shifts the position of b. Both a and i
+            // come from one input, so projecting i must not mask a filter on a.
+            (
+                "SELECT * FROM (
+                     SELECT UNNEST(named_struct('v', m['a'] + 1, 'i', id)), n['x'] + 1
+                     FROM paimon.test_db.t
+                 ) s(a, i, b) WHERE a > 0",
+                r#"n=["x"]"#,
+            ),
+            (
+                "SELECT * FROM (
+                     SELECT UNNEST(named_struct('v', m['a'] + 1, 'i', id)), n['x'] + 1 AS b
+                     FROM paimon.test_db.t ORDER BY b LIMIT 1
+                 ) s WHERE b > 0",
+                r#"m=["a"]"#,
+            ),
+            (
+                "SELECT * FROM (
+                     SELECT a, b, ROW_NUMBER() OVER (ORDER BY id) AS r FROM (
+                         SELECT id, m['a'] + 1 AS a, n['x'] + 1 AS b
+                         FROM paimon.test_db.t ORDER BY id LIMIT 2
+                     ) s
+                 ) q WHERE a > 0",
+                r#"n=["x"]"#,
+            ),
+            (
+                "SELECT * FROM (
+                     SELECT a, b, ROW_NUMBER() OVER (ORDER BY a) AS r FROM (
+                         SELECT id, m['a'] + 1 AS a, n['x'] + 1 AS b
+                         FROM paimon.test_db.t ORDER BY id LIMIT 2
+                     ) s
+                 ) q WHERE r = 1",
+                r#"n=["x"]"#,
+            ),
+            (
+                "SELECT * FROM (
+                     SELECT s.a, s.b FROM (
+                         SELECT id, m['a'] + 1 AS a, n['x'] + 1 AS b
+                         FROM paimon.test_db.t ORDER BY id LIMIT 2
+                     ) s JOIN paimon.test_db.t t ON s.id = t.id
+                     ORDER BY s.id LIMIT 1
+                 ) q WHERE a > 0",
+                r#"n=["x"]"#,
+            ),
+            (
+                "SELECT * FROM (
+                     SELECT l.v AS a, r.v AS b FROM (
+                         SELECT id, m['b'] + 1 AS v FROM paimon.test_db.t ORDER BY id LIMIT 2
+                     ) l LEFT JOIN (
+                         SELECT id, m['a'] + 1 AS v FROM paimon.test_db.t ORDER BY id LIMIT 2
+                     ) r ON l.id = r.id ORDER BY l.id LIMIT 1
+                 ) q WHERE b > 0",
+                r#"m=["b"]"#,
+            ),
+        ] {
+            let (plan, rows) = query(&ctx, sql).await;
+            assert_eq!(plan.matches("PushedMapKeys").count(), 1, "{sql}\n{plan}");
+            assert!(
+                plan.contains(&format!("PushedMapKeys=[{expected}]")),
+                "leaf pushdown={enabled}, {sql}\n{plan}"
+            );
+            let batches = baseline.sql(sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(rows.num_rows(), 1);
+            assert_eq!(
+                rows,
+                concat_batches(&batches[0].schema(), &batches).unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn join_predicates_disqualify_only_the_maps_they_use() {
+    let (_tmp, ctx) = setup_two_maps().await;
+    for enabled in [true, false] {
+        common::exec(
+            &ctx,
+            &format!("SET datafusion.optimizer.enable_leaf_expression_pushdown = {enabled}"),
+        )
+        .await;
+        let baseline = without_map_key_pushdown(&ctx);
+        let projected = "(SELECT m['a'] + 1 AS a, n['x'] + 1 AS b FROM paimon.test_db.t)";
+        let m = r#"PushedMapKeys=[m=["a"]]"#;
+        let n = r#"PushedMapKeys=[n=["x"]]"#;
+        for (sql, expected) in [
+            // The optimizer folds this WHERE into a non-equi join filter.
+            (
+                format!(
+                    "SELECT q.a, q.b FROM {projected} q CROSS JOIN paimon.test_db.t t
+                     WHERE q.a > t.id + 9"
+                ),
+                vec![n],
+            ),
+            // IN becomes a semi join. Its right-hand key is absent from the output.
+            (
+                format!("SELECT * FROM {projected} q WHERE q.a IN (SELECT r.a FROM {projected} r)"),
+                vec![n],
+            ),
+            // Each join key must leave the same-named output on the other side eligible.
+            (
+                format!(
+                    "SELECT l.a AS la, l.b AS lb, r.a AS ra, r.b AS rb
+                     FROM {projected} l JOIN (
+                         SELECT m['b'] + 1 AS a, n['x'] + 1 AS b FROM paimon.test_db.t
+                     ) r ON l.b = r.a + 10"
+                ),
+                vec![m, n],
+            ),
+        ] {
+            let (plan, rows) = query(&ctx, &sql).await;
+            assert_eq!(
+                plan.matches("PushedMapKeys").count(),
+                expected.len(),
+                "leaf pushdown={enabled}, {sql}\n{plan}"
+            );
+            for keys in expected {
+                assert!(
+                    plan.contains(keys),
+                    "leaf pushdown={enabled}, {sql}\n{plan}"
+                );
+            }
+            let batches = baseline.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(rows.num_rows(), 1);
+            assert_eq!(
+                rows,
+                concat_batches(&batches[0].schema(), &batches).unwrap()
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn residual_filters_disqualify_only_the_map_they_use() {
     let (_tmp, ctx) = common::setup_sql_context().await;
@@ -542,6 +846,19 @@ async fn residual_filters_disqualify_only_the_map_they_use() {
             "SELECT x.m['a'] AS v, x.n['x'] AS w FROM paimon.test_db.t x WHERE x.m['b'] = 20",
             "SELECT v, w FROM (
                  SELECT m['a'] AS v, n['x'] AS w FROM paimon.test_db.t LIMIT 1
+             ) x WHERE v = 10",
+            "SELECT abs(m['a']) AS v, abs(n['x']) AS w FROM paimon.test_db.t
+             WHERE m['b'] + 1 = 21",
+            "SELECT v, w FROM (
+                 SELECT m['b'] - m['a'] AS v, COALESCE(n['x'], 0) AS w FROM paimon.test_db.t LIMIT 1
+             ) x WHERE v = 10",
+            "SELECT v, w FROM (
+                 SELECT DISTINCT abs(n['x']) AS w, m['b'] - m['a'] AS v
+                 FROM paimon.test_db.t ORDER BY w LIMIT 2
+             ) x WHERE v = 10",
+            "SELECT v, w FROM (
+                 SELECT DISTINCT m['a'] AS v, n['x'] AS w
+                 FROM paimon.test_db.t ORDER BY w LIMIT 2
              ) x WHERE v = 10",
         ] {
             let (plan, rows) = query(&ctx, sql).await;
@@ -581,9 +898,13 @@ async fn a_user_defined_get_field_keeps_its_map_argument() {
             Ok(ColumnarValue::Scalar(ScalarValue::Int64(Some(42))))
         }),
     ));
-    let (plan, rows) = query(&ctx, "SELECT get_field(m, 'a') FROM paimon.test_db.t").await;
+    let (plan, rows) = query(
+        &ctx,
+        "SELECT m['a'] + get_field(m, 'b') FROM paimon.test_db.t",
+    )
+    .await;
     assert!(!plan.contains("PushedMapKeys"), "{plan}");
-    assert_eq!(rows.column(0).as_ref(), &Int64Array::from(vec![42]));
+    assert_eq!(rows.column(0).as_ref(), &Int64Array::from(vec![52]));
 }
 
 #[tokio::test]
@@ -687,13 +1008,13 @@ async fn column_comments_do_not_request_map_keys() {
     // Neither a valid-looking marker nor one with the wrong arity selects a ROW.
     let (plan, rows) = query(
         &ctx,
-        "SELECT payload.v, details.v AS other, m['b'] FROM paimon.test_db.t",
+        "SELECT payload.v, details.v AS other, m['b'] + payload.v FROM paimon.test_db.t",
     )
     .await;
     assert!(plan.contains(r#"PushedMapKeys=[m=["b"]]"#), "{plan}");
     assert_eq!(rows.column(0).as_ref(), &Int64Array::from(vec![7]));
     assert_eq!(rows.column(1).as_ref(), &Int64Array::from(vec![8]));
-    assert_eq!(rows.column(2).as_ref(), &Int64Array::from(vec![20]));
+    assert_eq!(rows.column(2).as_ref(), &Int64Array::from(vec![27]));
 
     // Reading the full MAP must not prune 'b' based on its persisted comment.
     let (plan, rows) = query(&ctx, "SELECT m, m['b'] FROM paimon.test_db.t").await;

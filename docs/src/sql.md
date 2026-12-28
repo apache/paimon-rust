@@ -629,6 +629,10 @@ bytes.
 
 For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
 can push literal key lookups in the SELECT list into the Paimon scan.
+This also works inside scalar expressions such as arithmetic, `CAST`,
+`COALESCE`, and `CASE`. The rule searches for nested lookups in projected
+values and skips expressions computed solely for aggregation, sorting, or
+window functions.
 
 ```sql
 CREATE TABLE paimon.my_db.events (
@@ -639,26 +643,35 @@ CREATE TABLE paimon.my_db.events (
     'fields.features.map.storage-layout' = 'shared-shredding'
 );
 
-EXPLAIN SELECT id, features['k1'] AS a, features['k6'] AS b
+EXPLAIN SELECT id, features['k1'] + features['k6'] AS total,
+               COALESCE(features['k1'], 0) AS k1_or_zero
 FROM paimon.my_db.events;
 ```
 
 The physical plan shows `PushedMapKeys=[features=["k1", "k6"]]` on
-`PaimonTableScan`. Each MAP column has its own set of keys. Repeated lookups
-share a read and keep their original output positions and aliases. Keys are
-case-sensitive, and a dot in a key is literal. Missing keys, NULL values,
-NULL maps and empty maps all yield SQL `NULL`.
+`PaimonTableScan`. Each MAP column has its own set of keys. The scan reads
+`k1` once for both expressions. DataFusion evaluates the expressions and
+preserves their output names and types. Keys are case-sensitive, and a dot
+in a key is literal. Missing keys, NULL values, NULL maps and empty maps
+all yield SQL `NULL` for the lookup. For example, if `k1` is missing,
+`total` is NULL and `k1_or_zero` is 0.
 
 For each shredded Parquet file, the reader keeps `__field_mapping`, the
 physical columns that can contain the requested keys, and `__overflow` when
 needed. Older files with ordinary MAPs still work. The amount of data skipped
 depends on key placement and how the reader combines byte ranges.
 
-The scan keeps the full MAP if a scan or residual filter uses that column,
-the query also returns it as a whole, or another expression needs the
-original MAP type. This includes list-returning `map_extract` and `element_at`
-calls. Other MAP columns can still use key selection. Dynamic keys, NULL or
-empty keys, keys containing `;`, and keys starting with
+The scan keeps the full MAP if a filter or join condition uses that column.
+This also applies when a filter refers to a projected value through
+`DISTINCT`, `UNNEST`, a window function, or a join. For example, if
+DataFusion rewrites an `IN` subquery as a semi join, the scan keeps the
+full MAP for any column that supplies a join key.
+
+Returning the whole MAP or passing it to `map_keys`, `map_extract`, or
+`element_at` also requires the original MAP, even when the same expression
+contains a literal lookup. Other MAP columns can still use key selection.
+
+Dynamic keys, NULL or empty keys, keys containing `;`, and keys starting with
 `__PAIMON_MAP_SELECTED_KEYS:` are ineligible. A configured field or default
 aggregate function also disables selection for that column. Tables with
 query authorization keep their original read schema. This optimization
