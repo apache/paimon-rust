@@ -589,10 +589,17 @@ def test_primary_key_sequence_metadata_does_not_require_row_tracking():
         ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 11), (2, 22)")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("pksequence.t")
         builder = table.new_read_builder().with_case_sensitive(False)
+        split = builder.new_scan().plan().splits()[0]
+        assert split.row_count() == 2
+        assert split.merged_row_count() == 2  # One raw-convertible file.
         builder.with_projection(["id", "_sequence_number"])
         builder.with_filter({"method": "equal", "field": "_sequence_number", "literals": [1]})
         result = pa.Table.from_batches(builder.new_read().read(builder.new_scan().plan().splits()))
         assert result.to_pylist() == [{"id": 2, "_SEQUENCE_NUMBER": 1}]
+        ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 33)")
+        overlap = table.new_read_builder().new_scan().plan().splits()[0]
+        assert overlap.row_count() == 3
+        assert overlap.merged_row_count() is None
 
 
 def test_row_tracking_append_row_ranges_keep_global_row_ids():
@@ -720,6 +727,7 @@ def test_split_pickle_roundtrip():
         split = splits[0]
         restored = pickle.loads(pickle.dumps(split))
         assert restored.row_count() == split.row_count()
+        assert restored.merged_row_count() == split.merged_row_count() == 3
 
 
 def test_split_wire_roundtrip_reads_same_rows():
@@ -754,6 +762,7 @@ def test_indexed_split_wire_roundtrip_preserves_row_ranges():
         rows = pa.Table.from_batches(builder.new_read().read([restored]))
 
         assert restored.row_count() == 1
+        assert restored.merged_row_count() == 1
         assert rows.column("id").to_pylist() == [2]
 
 
