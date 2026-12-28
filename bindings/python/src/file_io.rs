@@ -29,7 +29,7 @@ use pyo3::types::PyMemoryView;
 
 use crate::blob::PyBlobInputStream;
 use crate::catalog::execute;
-use crate::error::to_py_err;
+use crate::error::{to_catalog_py_err, to_py_err};
 
 #[pyclass(name = "FileStatus", module = "pypaimon_rust", frozen)]
 pub(crate) struct PyFileStatus(FileStatus);
@@ -104,10 +104,16 @@ impl PyFileIO {
     }
 
     fn list_status(&self, py: Python<'_>, path: &str) -> PyResult<Vec<PyFileStatus>> {
-        Ok(execute(py, self.0.list_status_verbatim(path))?
-            .into_iter()
-            .map(PyFileStatus)
-            .collect())
+        let entries = py
+            .detach(|| runtime().block_on(self.0.list_status_verbatim(path)))
+            .map_err(|e| {
+                if e.is_file_not_found() {
+                    PyFileNotFoundError::new_err(path.to_owned())
+                } else {
+                    to_catalog_py_err(e)
+                }
+            })?;
+        Ok(entries.into_iter().map(PyFileStatus).collect())
     }
 
     fn exists(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
