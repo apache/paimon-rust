@@ -611,31 +611,31 @@ impl BlockReader {
 
     /// Read only the key at the given byte offset, skipping value parsing.
     /// Returns (key_slice, next_entry_offset).
-    fn read_key_at(&self, offset: usize) -> (&[u8], usize) {
-        let (key_len, consumed) = decode_var_int_from_slice(&self.data, offset);
+    fn read_key_at(&self, offset: usize) -> crate::Result<(&[u8], usize)> {
+        let (key_len, consumed) = decode_var_int_from_slice(&self.data, offset)?;
         let key_start = offset + consumed;
         let key = &self.data[key_start..key_start + key_len as usize];
 
         let val_offset = key_start + key_len as usize;
-        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, val_offset);
+        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, val_offset)?;
         let next_offset = val_offset + consumed2 + val_len as usize;
 
-        (key, next_offset)
+        Ok((key, next_offset))
     }
 
     /// Read a key-value entry at the given byte offset, returning (key, value, next_offset).
     /// Returns slices into the block's data buffer (zero-copy).
-    pub(crate) fn read_entry_at(&self, offset: usize) -> (&[u8], &[u8], usize) {
-        let (key_len, consumed) = decode_var_int_from_slice(&self.data, offset);
+    pub(crate) fn read_entry_at(&self, offset: usize) -> crate::Result<(&[u8], &[u8], usize)> {
+        let (key_len, consumed) = decode_var_int_from_slice(&self.data, offset)?;
         let key_start = offset + consumed;
         let key = &self.data[key_start..key_start + key_len as usize];
 
         let val_offset = key_start + key_len as usize;
-        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, val_offset);
+        let (val_len, consumed2) = decode_var_int_from_slice(&self.data, val_offset)?;
         let val_start = val_offset + consumed2;
         let value = &self.data[val_start..val_start + val_len as usize];
 
-        (key, value, val_start + val_len as usize)
+        Ok((key, value, val_start + val_len as usize))
     }
 
     /// Create a sequential iterator over all entries.
@@ -664,7 +664,11 @@ impl BlockReader {
         while left <= right {
             let mid = left + (right - left) / 2;
             let byte_offset = self.seek_to_position(mid as usize);
-            let (key, _next_offset) = self.read_key_at(byte_offset);
+            let (key, _next_offset) = self
+                .read_key_at(byte_offset)
+                .map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                })?;
 
             match cmp(key, target_key)? {
                 Ordering::Equal => {
@@ -718,14 +722,19 @@ impl<'a> BlockIter<'a> {
     }
 
     /// Returns (key, value) as borrowed slices (zero-copy).
-    pub fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+    pub fn next(&mut self) -> Option<crate::Result<(&'a [u8], &'a [u8])>> {
         if !self.has_next() {
             return None;
         }
-        let (key, value, next_offset) = self.reader.read_entry_at(self.offset);
-        self.offset = next_offset;
-        self.index += 1;
-        Some((key, value))
+        Some(
+            self.reader
+                .read_entry_at(self.offset)
+                .map(|(key, value, next_offset)| {
+                    self.offset = next_offset;
+                    self.index += 1;
+                    (key, value)
+                }),
+        )
     }
 }
 
@@ -812,7 +821,7 @@ mod tests {
             let mut iter = reader.iter();
             let mut v = Vec::new();
             while let Some(e) = iter.next() {
-                v.push(e);
+                v.push(e.unwrap());
             }
             v
         };
@@ -836,7 +845,7 @@ mod tests {
             let mut iter = reader.iter();
             let mut v = Vec::new();
             while let Some(e) = iter.next() {
-                v.push(e);
+                v.push(e.unwrap());
             }
             v
         };
@@ -861,14 +870,14 @@ mod tests {
         // Exact match
         let (found, mut iter) = reader.seek_and_iter(b"banana", &cmp).unwrap();
         assert!(found);
-        let (k, v) = iter.next().unwrap();
+        let (k, v) = iter.next().unwrap().unwrap();
         assert_eq!(k, b"banana");
         assert_eq!(v, b"2");
 
         // Seek to position >= "bz" -> should land on "cherry"
         let (found, mut iter) = reader.seek_and_iter(b"bz", &cmp).unwrap();
         assert!(!found);
-        let (k, _) = iter.next().unwrap();
+        let (k, _) = iter.next().unwrap().unwrap();
         assert_eq!(k, b"cherry");
 
         // Seek past all entries

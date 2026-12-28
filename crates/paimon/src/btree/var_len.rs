@@ -98,21 +98,41 @@ pub fn encode_var_int_to_slice(bytes: &mut [u8], offset: usize, value: i32) -> u
 
 /// Decode var-int from a byte slice, returning (value, bytes_consumed).
 ///
-/// Panics on bytes that are not a var-int, so it is only for block-header bytes the
-/// reader has already validated. Use [`try_decode_var_int_from_slice`] for bytes whose
-/// shape is not known, such as a key read from an index file.
-pub fn decode_var_int_from_slice(bytes: &[u8], offset: usize) -> (i32, usize) {
+/// Returns an error on bytes that are not a valid var-int (truncated slice,
+/// runaway continuation bytes) instead of panicking. Use this for block-header
+/// bytes the reader has already validated as well as keys read from index files.
+pub fn decode_var_int_from_slice(bytes: &[u8], offset: usize) -> crate::Result<(i32, usize)> {
     let mut result: u32 = 0;
     let mut i = 0;
     for shift in (0..32).step_by(7) {
-        let b = bytes[offset + i] as u32;
+        let b = *bytes
+            .get(offset.checked_add(i).ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "Var-int at offset {offset} runs past the end of a {}-byte slice",
+                    bytes.len()
+                ),
+                source: None,
+            })?)
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "Var-int at offset {offset} runs past the end of a {}-byte slice",
+                    bytes.len()
+                ),
+                source: None,
+            })? as u32;
         result |= (b & 0x7F) << shift;
         i += 1;
         if (b & 0x80) == 0 {
-            return (result as i32, i);
+            return Ok((result as i32, i));
         }
     }
-    panic!("Malformed integer");
+    Err(crate::Error::DataInvalid {
+        message: format!(
+            "Malformed var-int at offset {offset} of a {}-byte slice",
+            bytes.len()
+        ),
+        source: None,
+    })
 }
 
 /// [`decode_var_int_from_slice`] for bytes that may not hold a var-int at all.
@@ -180,7 +200,7 @@ mod tests {
     fn test_var_int_slice_roundtrip() {
         let mut buf = [0u8; 10];
         let written = encode_var_int_to_slice(&mut buf, 0, 300);
-        let (decoded, consumed) = decode_var_int_from_slice(&buf, 0);
+        let (decoded, consumed) = decode_var_int_from_slice(&buf, 0).unwrap();
         assert_eq!(300, decoded);
         assert_eq!(written, consumed);
         assert_eq!(
@@ -189,8 +209,7 @@ mod tests {
         );
     }
 
-    /// The infallible decoder panics on these; a key read from an index file built
-    /// before the column's type changed reaches the fallible one instead.
+    /// Both decoders report malformed bytes instead of panicking.
     #[test]
     fn test_try_decode_var_int_reports_malformed_bytes_instead_of_panicking() {
         // Offset past the end, and a truncated continuation.
@@ -199,5 +218,15 @@ mod tests {
         assert!(try_decode_var_int_from_slice(&[0x80], 0).is_err());
         // Five continuation bytes never terminate an i32.
         assert!(try_decode_var_int_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80], 0).is_err());
+    }
+
+    /// The infallible slice decoder now returns errors instead of panicking on
+    /// truncated slices or runaway continuation bytes.
+    #[test]
+    fn test_decode_var_int_from_slice_reports_malformed_bytes() {
+        assert!(decode_var_int_from_slice(&[], 0).is_err());
+        assert!(decode_var_int_from_slice(&[0x00], 1).is_err());
+        assert!(decode_var_int_from_slice(&[0x80], 0).is_err());
+        assert!(decode_var_int_from_slice(&[0x80, 0x80, 0x80, 0x80, 0x80], 0).is_err());
     }
 }

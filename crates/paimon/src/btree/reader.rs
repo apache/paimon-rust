@@ -248,12 +248,13 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         let mut index_iter = self.index.sst_reader.index_block().iter();
         let mut result = RoaringTreemap::new();
 
-        while let Some((_key, handle_bytes)) = index_iter.next() {
+        while let Some(result) = index_iter.next() {
+            let (_key, handle_bytes) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let handle = BlockHandle::decode(handle_bytes)?;
             let block = self.read_data_block(&handle).await?;
             let mut offset = 0;
             while offset < block.data.len() {
-                let (key, value, next_offset) = block.read_entry_at(offset);
+                let (key, value, next_offset) = block.read_entry_at(offset).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 offset = next_offset;
                 if predicate(key) {
                     posting_list::add_to(value, self.index.footer.version, &mut result)?;
@@ -305,7 +306,8 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                 .index_block()
                 .seek_and_iter(&[], &cmp)?;
             let mut first = true;
-            while let Some((_, handle_bytes)) = index_iter.next() {
+            while let Some(result) = index_iter.next() {
+                let (_, handle_bytes) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 let handle = BlockHandle::decode(handle_bytes)?;
                 let block = match &last_block {
                     Some((previous, block))
@@ -327,7 +329,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
                 };
                 let mut done = false;
                 while offset < block.data.len() {
-                    let (key, value, next) = block.read_entry_at(offset);
+                    let (key, value, next) = block.read_entry_at(offset).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     offset = next;
                     if interval
                         .upper
@@ -372,7 +374,8 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
 
         // First data block: seek within it
         let first_block = match index_iter.next() {
-            Some((_key, handle_bytes)) => {
+            Some(result) => {
+                let (_key, handle_bytes) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                 let handle = BlockHandle::decode(handle_bytes)?;
                 self.read_data_block(&handle).await?
             }
@@ -396,7 +399,8 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         }
 
         // Continue with subsequent data blocks
-        while let Some((_key, handle_bytes)) = index_iter.next() {
+        while let Some(result) = index_iter.next() {
+            let (_key, handle_bytes) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let handle = BlockHandle::decode(handle_bytes)?;
             let block = self.read_data_block(&handle).await?;
             let mut block_offset = 0;
@@ -430,7 +434,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         result: &mut RoaringTreemap,
     ) -> io::Result<bool> {
         while *offset < block.data.len() {
-            let (key, value, next_offset) = block.read_entry_at(*offset);
+            let (key, value, next_offset) = block.read_entry_at(*offset).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             *offset = next_offset;
 
             if !from_inclusive && self.compare(key, from)? == Ordering::Equal {
@@ -554,14 +558,16 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
 
         let index_block = self.index.sst_reader.index_block();
         let (_, mut index_iter) = index_block.seek_and_iter(key, &cmp)?;
-        let Some((_last_key, handle_bytes)) = index_iter.next() else {
+        let Some(result) = index_iter.next() else {
             return Ok(RoaringTreemap::new());
         };
+        let (_last_key, handle_bytes) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         let handle = BlockHandle::decode(handle_bytes)?;
         let block = self.read_data_block(&handle).await?;
         let (found, mut entry_iter) = block.seek_and_iter(key, &cmp)?;
         let mut result = RoaringTreemap::new();
-        if let (true, Some((_entry_key, value))) = (found, entry_iter.next()) {
+        if let (true, Some(result)) = (found, entry_iter.next()) {
+            let (_entry_key, value) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             posting_list::add_to(value, self.index.footer.version, &mut result)?;
         }
         Ok(result)
@@ -678,9 +684,10 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         let mut target_blocks: Vec<(BlockHandle, Vec<&[u8]>)> = Vec::new();
         for key in bloom_matches {
             let (_, mut index_iter) = index_block.seek_and_iter(key, &cmp)?;
-            let Some((_last_key, handle_bytes)) = index_iter.next() else {
+            let Some(result) = index_iter.next() else {
                 break;
             };
+            let (_last_key, handle_bytes) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             let handle = BlockHandle::decode(handle_bytes)?;
 
             match target_blocks.last_mut() {
@@ -698,7 +705,8 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
             let block = self.read_data_block(&handle).await?;
             for key in block_keys {
                 let (found, mut entry_iter) = block.seek_and_iter(key, &cmp)?;
-                if let (true, Some((_entry_key, value))) = (found, entry_iter.next()) {
+                if let (true, Some(result)) = (found, entry_iter.next()) {
+                    let (_entry_key, value) = result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     posting_list::add_to(value, self.index.footer.version, &mut result)?;
                 }
             }
