@@ -2571,11 +2571,7 @@ async fn check_snapshot_metric(
     field_id: i32,
     check: &VectorMetricCheck,
 ) -> crate::Result<()> {
-    let Some(name) = table.snapshot().and_then(|s| s.index_manifest()) else {
-        return Ok(());
-    };
-    let path = table.snapshot_manager().manifest_path(name);
-    let entries = crate::spec::IndexManifest::read(table.file_io(), &path).await?;
+    let entries = super::de_vector_scan::read_vector_index_entries(table).await?;
     for entry in vector_candidates(&entries, field_id) {
         let file = &entry.index_file;
         if let Some(metric) =

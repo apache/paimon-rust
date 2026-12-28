@@ -288,7 +288,6 @@ impl Scan for DeVectorScan {
             return Ok(plan);
         }
 
-        let snapshot_manager = execution_table.snapshot_manager();
         let snapshot_start = timing_enabled.then(Instant::now);
         let snapshot = execution_table.resolve_read_snapshot().await?;
         if let Some(timing) = &mut plan.timing {
@@ -317,13 +316,7 @@ impl Scan for DeVectorScan {
         }
 
         let manifest_start = timing_enabled.then(Instant::now);
-        plan.index_entries = match snapshot.index_manifest() {
-            Some(index_manifest_name) => {
-                let manifest_path = snapshot_manager.manifest_path(index_manifest_name);
-                IndexManifest::read(execution_table.file_io(), &manifest_path).await?
-            }
-            None => Vec::new(),
-        };
+        plan.index_entries = read_vector_index_entries(&plan.table).await?;
         if let Some(filter) = &self.filter {
             let (partition, _) = split_partition_and_data_predicates(
                 filter.clone(),
@@ -351,6 +344,20 @@ impl Scan for DeVectorScan {
         plan.skip_search = false;
         Ok(plan)
     }
+}
+
+pub(super) async fn read_vector_index_entries(
+    table: &super::SnapshotRead,
+) -> crate::Result<Vec<IndexManifestEntry>> {
+    let Some(name) = table.snapshot().and_then(|s| s.index_manifest()) else {
+        return Ok(Vec::new());
+    };
+    let path = table.snapshot_manager().manifest_path(name);
+    let mut entries = IndexManifest::read(table.file_io(), &path).await?;
+    for entry in &mut entries {
+        super::global_index_types::canonicalize_vector_index_type(&mut entry.index_file.index_type);
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

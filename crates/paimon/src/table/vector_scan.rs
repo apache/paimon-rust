@@ -24,6 +24,7 @@ use roaring::RoaringTreemap;
 
 use crate::spec::{CoreOptions, Predicate, Snapshot};
 use crate::table::de_vector_scan::{DeVectorScan, PreparedVectorSearchFilter};
+use crate::table::global_index_types::canonicalize_vector_index_type;
 use crate::table::pk_vector_scan::{PkVectorScan, PkVectorScanPlan};
 use crate::table::vector_search_common::targets_primary_key_column;
 use crate::table::SearchScanSplit;
@@ -70,7 +71,7 @@ impl VectorScanPlan {
 
     fn from_splits(
         snapshot: Option<Snapshot>,
-        splits: Vec<SearchScanSplit>,
+        mut splits: Vec<SearchScanSplit>,
     ) -> crate::Result<Self> {
         if snapshot.is_none() && !splits.is_empty() {
             return Err(crate::Error::DataInvalid {
@@ -93,6 +94,20 @@ impl VectorScanPlan {
             });
         }
         if !primary_key {
+            for split in &mut splits {
+                match split {
+                    SearchScanSplit::Index { index_files, .. } => {
+                        for file in index_files {
+                            canonicalize_vector_index_type(&mut file.index_type);
+                        }
+                    }
+                    SearchScanSplit::Raw {
+                        index_type: Some(kind),
+                        ..
+                    } => canonicalize_vector_index_type(kind),
+                    _ => {}
+                }
+            }
             super::search_scan_split::global_entries_from_splits(&splits, false)?;
         }
         if let Some(snapshot) = &snapshot {

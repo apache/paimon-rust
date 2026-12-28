@@ -123,10 +123,6 @@ pub const SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP: &str =
 
 /// Resolve a built-in global index type case-insensitively.
 pub fn normalize_global_index_type(index_type: &str) -> Option<&'static str> {
-    builtin_global_index_type(index_type)
-}
-
-pub(crate) fn builtin_global_index_type(index_type: &str) -> Option<&'static str> {
     normalize_queryable_global_index_type(index_type)
         .or_else(|| {
             index_type
@@ -134,6 +130,13 @@ pub(crate) fn builtin_global_index_type(index_type: &str) -> Option<&'static str
                 .then_some(FULL_TEXT_GLOBAL_INDEX_TYPE)
         })
         .or_else(|| builtin_vector_index_type(index_type))
+}
+
+// Normalize legacy names at the DE read boundary, leaving other index types untouched.
+pub(super) fn canonicalize_vector_index_type(kind: &mut str) {
+    if kind.bytes().any(|b| b.is_ascii_uppercase()) && builtin_vector_index_type(kind).is_some() {
+        kind.make_ascii_lowercase();
+    }
 }
 
 pub(super) fn builtin_vector_index_type(index_type: &str) -> Option<&'static str> {

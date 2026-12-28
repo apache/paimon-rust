@@ -334,6 +334,52 @@ async fn recover_legacy_range_shards_without_manifest_metrics() {
 }
 
 #[tokio::test]
+async fn mixed_case_vector_types_in_manifest_and_transported_plan() {
+    use paimon::spec::IndexManifest;
+    use paimon::table::{SearchScanSplit, VectorScanPlan};
+
+    let table = metric_table("memory:/mixed-case-vector", 1).await;
+    metric_builder(&table, "ivf-flat", "l2")
+        .execute()
+        .await
+        .unwrap();
+    append_metric_batch(&table).await;
+
+    // Current commits canonicalize type names. Simulate an older manifest.
+    let manager = table.snapshot_manager();
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let path = manager.manifest_path(snapshot.index_manifest().unwrap());
+    let mut entries = IndexManifest::read(table.file_io(), &path).await.unwrap();
+    entries[0].index_file.index_type = "Ivf-Flat".into();
+    IndexManifest::write(table.file_io(), &path, &entries)
+        .await
+        .unwrap();
+
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2)
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "fast".into(),
+        )]));
+    let plan = query.new_scan().unwrap().plan().await.unwrap();
+    let [SearchScanSplit::Index { index_files, .. }] = plan.splits() else {
+        panic!("expected only the indexed rows");
+    };
+    assert_eq!(index_files[0].index_type, "ivf-flat");
+    let wire = serde_json::to_string(&plan).unwrap();
+    let legacy = wire.replace(r#""ivf-flat""#, r#""IVF-FLAT""#);
+    assert_ne!(legacy, wire);
+    let worker: VectorScanPlan = serde_json::from_str(&legacy).unwrap();
+    let result = query.new_read().unwrap().read(worker).await.unwrap();
+    let hits = result.row_ids().unwrap();
+    assert_eq!(hits.row_ids, vec![0, 1]);
+    assert_eq!(hits.scores, vec![0.5, 0.02]);
+}
+
+#[tokio::test]
 async fn full_search_uses_persisted_metric_outside_indexed_range() {
     use paimon::table::{SearchScanSplit, VectorScanPlan};
 
