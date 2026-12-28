@@ -21,12 +21,11 @@
 //! same manifest merge and the caller's snapshot publication/recovery protocol.
 
 use super::*;
-use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
+use crate::spec::{GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
 use crate::table::global_index_build_common::vector::is_vector_field;
 use crate::table::global_index_types::{
-    builtin_global_index_type, builtin_vector_index_type, global_index_identity_type,
-    sorted_run_key, sorted_run_type,
+    builtin_vector_index_type, global_index_identity_type, sorted_run_key, sorted_run_type,
 };
 use std::borrow::Cow;
 
@@ -107,11 +106,58 @@ pub(super) struct ResolvedIndexes {
 }
 
 impl TableCommit {
-    pub(super) async fn validate_vector_metrics(&self, messages: &[CommitMessage]) -> Result<()> {
-        if self.direct_index_domain() == IndexDomain::GlobalRowIds
-            && self.table.schema().core_options().data_evolution_enabled()
-        {
-            validate_vector_metrics(&self.table, messages).await?;
+    // Compare only columns receiving new vector shards, after retiring replaced files.
+    pub(super) async fn validate_vector_metrics(
+        &self,
+        updates: &[IndexManifestEntry],
+        retained: &[IndexManifestEntry],
+    ) -> Result<()> {
+        if !self.data_evolution_enabled || self.direct_index_domain() != IndexDomain::GlobalRowIds {
+            return Ok(());
+        }
+        let mut columns = HashMap::<i32, Vec<_>>::new();
+        for entry in updates {
+            if let Some(id) = vector_field_id(entry) {
+                if self
+                    .table
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|f| f.id() == id && is_vector_field(f))
+                {
+                    columns.entry(id).or_default().push((entry, true));
+                }
+            }
+        }
+        if columns.is_empty() {
+            return Ok(());
+        }
+        for entry in retained {
+            if let Some(files) = vector_field_id(entry).and_then(|id| columns.get_mut(&id)) {
+                files.push((entry, false));
+            }
+        }
+        for (id, files) in columns {
+            if files.len() < 2 {
+                continue;
+            }
+            let mut metric = None;
+            for (entry, added) in files {
+                let current = vector_metric(&self.table, &entry.index_file).await?;
+                if metric.is_some_and(|prior| prior != current) {
+                    let message =
+                        format!("Cannot merge vector indexes with different metrics on field {id}");
+                    return Err(if added {
+                        crate::Error::DataInvalid {
+                            message,
+                            source: None,
+                        }
+                    } else {
+                        crate::Error::CommitConflict { message }
+                    });
+                }
+                metric = Some(current);
+            }
         }
         Ok(())
     }
@@ -224,10 +270,10 @@ impl TableCommit {
             latest_snapshot,
             data_entries,
             explicit,
-            &retained,
             check_from_snapshot,
         )
         .await?;
+        self.validate_vector_metrics(&updates, &retained).await?;
         let mut merged = Self::add_index_entries(retained, &updates, domain)?;
         if domain == IndexDomain::GlobalRowIds {
             self.check_sorted_index_coverage(
@@ -582,85 +628,39 @@ impl IndexDomain {
     }
 }
 
-pub(super) fn is_vector_column(table: &Table, id: i32) -> bool {
-    table
-        .schema()
-        .fields()
-        .iter()
-        .find(|field| field.id() == id)
-        .is_some_and(is_vector_field)
+fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
+    let file = &entry.index_file;
+    if entry.kind != FileKind::Add || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
+    {
+        return None;
+    }
+    builtin_vector_index_type(&file.index_type)?;
+    Some(file.global_index_meta.as_ref()?.index_field_id)
 }
 
-pub(super) async fn vector_metric(
+async fn vector_metric(
     table: &Table,
     file: &IndexFileMeta,
-) -> Result<Option<crate::vindex::pkvector::metric::VectorSearchMetric>> {
+) -> Result<crate::vindex::pkvector::metric::VectorSearchMetric> {
     use crate::vindex::pkvector::metric::VectorSearchMetric;
-    if Descriptor::is_router(file) {
-        return Ok(Some(VectorSearchMetric::from_vindex(
-            Descriptor::parse(file)?.unwrap().router_metric()?,
-        )));
+    if let Some(router) = Descriptor::parse(file)? {
+        return Ok(VectorSearchMetric::from_vindex(router.router_metric()?));
     }
-    // Older Rust v14 range shards stored an empty JSON object. The native
-    // header still distinguishes independently planned builds on the same snapshot.
-    if builtin_vector_index_type(&file.index_type).is_some()
-        && file.global_index_meta.as_ref().is_some_and(|meta| {
-            meta.index_meta.as_deref() == Some(b"{}")
-                && DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
-        })
-    {
-        let location = crate::table::index_file_path::IndexFileLocation::Global {
-            table_path: table.location().trim_end_matches('/'),
-        };
-        let path = location.resolve(&file.file_name, file.external_path.as_deref());
-        let header = crate::table::vector_search_common::read_vector_index_header(
-            table.file_io(),
-            &path,
-            file.file_size.max(0) as u64,
-        )
-        .await?;
-        return Ok(Some(VectorSearchMetric::from_vindex(header.metric)));
+    if let Some(meta) = crate::vector_index::RangeMeta::read(file) {
+        return meta.scoring_metric();
     }
-    crate::vector_index::RangeMeta::read(file)
-        .map(|m| m.scoring_metric())
-        .transpose()
-}
-
-// Independently planned builds cannot see each other's scoring metric.
-async fn validate_vector_metrics(table: &Table, messages: &[CommitMessage]) -> Result<()> {
-    let mut metrics = HashMap::new();
-    for message in messages {
-        for file in &message.new_index_files {
-            let Some(meta) = &file.global_index_meta else {
-                continue;
-            };
-            let kind = builtin_global_index_type(&file.index_type).unwrap_or(&file.index_type);
-            if !crate::vindex::is_vindex_index_type(kind)
-                || !is_vector_column(table, meta.index_field_id)
-                || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
-            {
-                continue;
-            }
-            let id = meta.index_field_id;
-            let current = vector_metric(table, file).await?;
-            let Some((prior, metric)) = metrics.insert(id, (file, current)) else {
-                continue;
-            };
-            let previous = &prior.index_type;
-            let reason = match (metric, current) {
-                (Some(a), Some(b)) if a != b => "different metrics",
-                (Some(_), Some(_)) => continue,
-                _ => "unknown metrics",
-            };
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "Cannot combine {previous} and {kind} with {reason} on field {id}"
-                ),
-                source: None,
-            });
-        }
-    }
-    Ok(())
+    // Legacy range shards keep the metric in the native header.
+    let location = crate::table::index_file_path::IndexFileLocation::Global {
+        table_path: table.location().trim_end_matches('/'),
+    };
+    let path = location.resolve(&file.file_name, file.external_path.as_deref());
+    let header = crate::table::vector_search_common::read_vector_index_header(
+        table.file_io(),
+        &path,
+        file.file_size.max(0) as u64,
+    )
+    .await?;
+    Ok(VectorSearchMetric::from_vindex(header.metric))
 }
 
 fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {

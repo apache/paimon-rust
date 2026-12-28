@@ -170,6 +170,67 @@ fn round_trip(messages: &[CommitMessage]) -> Vec<CommitMessage> {
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_legacy_builds_validate_surviving_metrics() {
+    let table = metric_table("memory:/concurrent-metrics", 1).await;
+    let mut ip = metric_builder(&table, "ivf-flat", "inner_product")
+        .build()
+        .await
+        .unwrap();
+    let mut l2 = metric_builder(&table, "ivf-sq", "l2")
+        .build()
+        .await
+        .unwrap();
+    for file in ip
+        .iter_mut()
+        .chain(&mut l2)
+        .flat_map(|m| &mut m.new_index_files)
+    {
+        file.global_index_meta.as_mut().unwrap().index_meta = None;
+    }
+    let start = Arc::new(tokio::sync::Barrier::new(2));
+    let submit = |user: &str, messages| {
+        let commit = TableCommit::new(table.clone(), user.into());
+        let start = start.clone();
+        tokio::spawn(async move {
+            start.wait().await;
+            commit.commit(messages).await
+        })
+    };
+    let (a, b) = tokio::join!(submit("ip", round_trip(&ip)), submit("l2", round_trip(&l2)));
+    let (winner, mut replacement, error, expected) = match (a.unwrap(), b.unwrap()) {
+        (Ok(_), Err(e)) => (ip, l2, e, vec![1, 0]),
+        (Err(e), Ok(_)) => (l2, ip, e, vec![0, 1]),
+        _ => panic!("exactly one commit should succeed"),
+    };
+    assert!(
+        matches!(error, paimon::Error::CommitConflict { .. })
+            && error.to_string().contains("different metrics"),
+        "{error}"
+    );
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2);
+    assert_eq!(
+        query.execute().await.unwrap().row_ids().unwrap().row_ids,
+        expected
+    );
+
+    // Replacing the entire index may change the metric.
+    replacement[0].deleted_index_files =
+        winner.into_iter().flat_map(|m| m.new_index_files).collect();
+    TableCommit::new(table.clone(), "replace".into())
+        .commit(replacement)
+        .await
+        .unwrap();
+    assert_eq!(
+        query.execute().await.unwrap().row_ids().unwrap().row_ids,
+        vec![expected[1], expected[0]]
+    );
+}
+
 #[tokio::test]
 async fn reject_mixed_metrics_between_shards_of_one_type() {
     let kind = "ivf-flat";
@@ -200,7 +261,7 @@ async fn reject_mixed_metrics_between_shards_of_one_type() {
         .commit(round_trip(&legacy))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("unknown metrics"), "{error}");
+    assert!(error.to_string().contains("different metrics"), "{error}");
     commit("first").commit(round_trip(&first)).await.unwrap();
     let after = snapshots.get_latest_snapshot_id().await.unwrap();
     let error = commit("stale")

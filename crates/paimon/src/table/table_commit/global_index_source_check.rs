@@ -29,7 +29,6 @@ impl TableCommit {
         latest_snapshot: &Option<Snapshot>,
         data_entries: &[ManifestEntry],
         index_entries: &[IndexManifestEntry],
-        retained: &[IndexManifestEntry],
         check_from_snapshot: Option<i64>,
     ) -> Result<()> {
         if !self.data_evolution_enabled {
@@ -80,7 +79,6 @@ impl TableCommit {
         } else {
             HashMap::new()
         };
-        let mut checked = HashSet::new();
         for &entry in &additions {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
             if !ranges.covers(entry) {
@@ -89,13 +87,8 @@ impl TableCommit {
                     entry.index_file.file_name
                 )));
             }
-            let router = Descriptor::is_router(&entry.index_file);
-            if Descriptor::is_wrapped(&entry.index_file) && !router {
-                // A complete centroid group is checked by its router.
-                continue;
-            }
             let legacy = index_commit::legacy_sorted_file(&entry.index_file);
-            let baseline = if legacy
+            if legacy
                 || DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
             {
                 // Legacy Java did not record a build snapshot. Use the
@@ -111,6 +104,11 @@ impl TableCommit {
                 })?;
                 if source.scan_snapshot_id() > latest.id() {
                     return Err(index_conflict("Global index source conflict: source snapshot is newer than the latest snapshot."));
+                }
+                let router = Descriptor::is_router(&entry.index_file);
+                if Descriptor::is_wrapped(&entry.index_file) && !router {
+                    // A complete centroid group is checked by its router.
+                    continue;
                 }
                 let source_id = match check_from_snapshot {
                     Some(baseline)
@@ -128,24 +126,12 @@ impl TableCommit {
                         "Global index source conflict: invalid check-from snapshot.",
                     ));
                 }
-                sources.push((source_id, entry));
-                Some(source_id)
-            } else {
-                None
-            };
-            let kind = entry.index_file.index_type.as_str();
-            if let Some(latest) = latest_snapshot {
-                if checked.insert((baseline, meta.index_field_id, kind, router)) {
-                    self.check_index_build_snapshot(
-                        baseline,
-                        latest,
-                        retained,
-                        meta.index_field_id,
-                        &entry.index_file,
-                        router,
-                    )
-                    .await?;
+                // The centroid guard uses the complete delta history after its baseline.
+                // Retention can remove the baseline snapshot while keeping those deltas.
+                if !router && source_id != latest.id() {
+                    self.snapshot_manager.get_snapshot(source_id).await?;
                 }
+                sources.push((source_id, entry));
             }
         }
         if sources.is_empty() {
@@ -199,76 +185,6 @@ impl TableCommit {
             let changes = self.read_delta_entries(filter.as_ref(), &snapshot).await?;
             self.check_index_column_changes(active, &changes, Some(id), first_new_id)
                 .await?;
-        }
-        Ok(())
-    }
-
-    async fn check_index_build_snapshot(
-        &self,
-        baseline: Option<i64>,
-        latest: &Snapshot,
-        retained: &[IndexManifestEntry],
-        field_id: i32,
-        incoming: &crate::spec::IndexFileMeta,
-        router: bool,
-    ) -> Result<()> {
-        let mut peers = HashSet::new();
-        if crate::vindex::is_vindex_index_type(&incoming.index_type)
-            && index_commit::is_vector_column(&self.table, field_id)
-        {
-            let metric = index_commit::vector_metric(&self.table, incoming).await?;
-            for entry in retained {
-                let file = &entry.index_file;
-                if crate::vindex::is_vindex_index_type(&file.index_type)
-                    && (!Descriptor::is_wrapped(file) || Descriptor::is_router(file))
-                    && file
-                        .global_index_meta
-                        .as_ref()
-                        .is_some_and(|m| m.index_field_id == field_id)
-                {
-                    match (
-                        metric,
-                        index_commit::vector_metric(&self.table, file).await?,
-                    ) {
-                        (Some(a), Some(b)) if a != b => {
-                            return Err(index_conflict(format!(
-                            "Cannot merge vector indexes with different metrics on field {field_id}"
-                        )))
-                        }
-                        (Some(_), Some(_)) => {}
-                        _ => {
-                            peers.insert((&file.index_type, &file.file_name));
-                        }
-                    }
-                }
-            }
-        }
-        let Some(source_id) = baseline else {
-            return Ok(());
-        };
-        // Centroid delta checks alone do not require a retained baseline snapshot.
-        if source_id == latest.id() || (router && peers.is_empty()) {
-            return Ok(());
-        }
-        let source = self.snapshot_manager.get_snapshot(source_id).await?;
-        if peers.is_empty() || source.index_manifest() == latest.index_manifest() {
-            return Ok(());
-        }
-        // Legacy files without a metric must have been checked at planning time.
-        let planned = Self::read_prev_index_entries(
-            self.snapshot_manager.file_io(),
-            &self.snapshot_manager.manifest_dir(),
-            &Some(source),
-        )
-        .await?;
-        for entry in &planned {
-            let file = &entry.index_file;
-            peers.remove(&(&file.index_type, &file.file_name));
-        }
-        if !peers.is_empty() {
-            return Err(index_conflict(format!(
-                "A new vector index was committed on field {field_id} after snapshot {source_id}. Replan the index build."
-            )));
         }
         Ok(())
     }
