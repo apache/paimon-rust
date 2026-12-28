@@ -23,12 +23,12 @@
 use super::*;
 use crate::spec::{GlobalIndexMeta, IndexFileMeta};
 use crate::table::centroid_index::{self, Descriptor};
-use crate::table::global_index_build_common::vector::{
-    find_metric_conflict, is_vector_field, vector_field_id,
-};
+use crate::table::global_index_build_common::vector::is_vector_field;
 use crate::table::global_index_types::{
-    global_index_identity_type, sorted_run_key, sorted_run_type,
+    builtin_vector_index_type, global_index_identity_type, sorted_run_key, sorted_run_type,
 };
+use crate::table::vector_search_common::read_index_vector_metric;
+use crate::vindex::pkvector::metric::VectorSearchMetric;
 use std::borrow::Cow;
 
 mod sorted;
@@ -143,7 +143,7 @@ impl TableCommit {
             if files.len() < 2 {
                 continue;
             }
-            if let Some(entry) = find_metric_conflict(&self.table, &files, None).await? {
+            if let Some(entry) = find_metric_conflict(&self.table, &files).await? {
                 let message =
                     format!("Cannot merge vector indexes with different metrics on field {id}");
                 return Err(if updates.contains(entry) {
@@ -623,6 +623,54 @@ impl IndexDomain {
         }
         Ok(sorted_runs)
     }
+}
+
+fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
+    let file = &entry.index_file;
+    if entry.kind != FileKind::Add || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
+    {
+        return None;
+    }
+    builtin_vector_index_type(&file.index_type)?;
+    Some(file.global_index_meta.as_ref()?.index_field_id)
+}
+
+async fn vector_metric(
+    table: &Table,
+    entry: &IndexManifestEntry,
+) -> Result<Option<VectorSearchMetric>> {
+    if let Some(meta) = crate::vector_index::RangeMeta::read(&entry.index_file) {
+        return meta.scoring_metric().map(Some);
+    }
+    // Older range shards and centroid routers store the metric outside RangeMeta.
+    let path = table.location().trim_end_matches('/');
+    Ok(read_index_vector_metric(table.file_io(), path, entry)
+        .await?
+        .map(VectorSearchMetric::from_vindex))
+}
+
+// Compare new shards first, then retained ones.
+async fn find_metric_conflict<'a>(
+    table: &Table,
+    entries: &[&'a IndexManifestEntry],
+) -> Result<Option<&'a IndexManifestEntry>> {
+    let mut expected = None;
+    let options = table.schema().core_options();
+    let concurrency = options
+        .global_index_thread_num()?
+        .min(options.global_index_vindex_read_thread_num()?);
+    for batch in entries.chunks(concurrency) {
+        let metrics =
+            futures::future::try_join_all(batch.iter().map(|entry| vector_metric(table, entry)))
+                .await?;
+        for (entry, metric) in batch.iter().zip(metrics) {
+            let Some(metric) = metric else { continue };
+            if *expected.get_or_insert(metric) != metric {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {

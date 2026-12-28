@@ -294,11 +294,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             )?;
         }
 
-        if !shards.is_empty() && self.table.schema().core_options().data_evolution_enabled() {
-            validation::validate_incremental_metric(self.table, &options, index_field, retained())
-                .await?;
-        }
-
         Ok(GlobalIndexBuildPlan::new(
             self.table,
             Some(snapshot.clone()),

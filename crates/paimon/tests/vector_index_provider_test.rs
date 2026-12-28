@@ -141,10 +141,7 @@ async fn reject_conflicting_metrics_across_index_types() {
         .unwrap();
     let before = snapshots.get_latest_snapshot_id().await.unwrap();
     let error = build(second, "l2").execute().await.unwrap_err();
-    assert!(
-        error.to_string().contains("Cannot change the metric"),
-        "{error}"
-    );
+    assert_metric_conflict(error);
     assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), before);
     assert_eq!(
         query.execute().await.unwrap().row_ids().unwrap().row_ids,
@@ -154,6 +151,14 @@ async fn reject_conflicting_metrics_across_index_types() {
     assert_eq!(
         query.execute().await.unwrap().row_ids().unwrap().row_ids,
         vec![1, 0]
+    );
+}
+
+fn assert_metric_conflict(error: paimon::Error) {
+    assert!(
+        matches!(error, paimon::Error::CommitConflict { .. })
+            && error.to_string().contains("different metrics"),
+        "{error}"
     );
 }
 
@@ -203,11 +208,7 @@ async fn concurrent_legacy_builds_validate_surviving_metrics() {
         (Err(e), Ok(_)) => (l2, ip, e, vec![0, 1]),
         _ => panic!("exactly one commit should succeed"),
     };
-    assert!(
-        matches!(error, paimon::Error::CommitConflict { .. })
-            && error.to_string().contains("different metrics"),
-        "{error}"
-    );
+    assert_metric_conflict(error);
     let mut query = table.new_vector_search_builder();
     query
         .with_vector_column("embedding")
@@ -273,14 +274,12 @@ async fn reject_mixed_metrics_between_shards_of_one_type() {
         "{error}"
     );
     assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), after);
-    let error = builder
-        .plan()
-        .await
-        .expect_err("incompatible incremental build");
-    assert!(
-        error.to_string().contains("Cannot change the metric"),
-        "{error}"
-    );
+    let incremental = builder.build().await.unwrap();
+    assert_eq!(incremental.len(), 1);
+    let retry = commit("incremental");
+    assert_metric_conflict(retry.commit(round_trip(&incremental)).await.unwrap_err());
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), after);
+    retry.abort(&incremental).await.unwrap();
     commit("second").commit(round_trip(&second)).await.unwrap();
     let mut query = table.new_vector_search_builder();
     query
@@ -319,14 +318,13 @@ async fn recover_legacy_range_shards_without_manifest_metrics() {
         2
     );
     assert_eq!(commit.filter_and_commit(checkpoints).await.unwrap(), 0);
-    let error = metric_builder(&table, "ivf-sq", "l2")
-        .plan()
+    let added = metric_builder(&table, "ivf-sq", "l2")
+        .build()
         .await
-        .expect_err("legacy shards use inner product");
-    assert!(
-        error.to_string().contains("Cannot change the metric"),
-        "{error}"
-    );
+        .unwrap();
+    let later = TableCommit::new(table.clone(), "later".into());
+    assert_metric_conflict(later.commit(round_trip(&added)).await.unwrap_err());
+    later.abort(&added).await.unwrap();
     assert!(build("inner_product")
         .plan()
         .await
