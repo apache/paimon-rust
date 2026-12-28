@@ -138,7 +138,19 @@ impl TableCommit {
                 files.push(entry);
             }
         }
-        for (id, files) in columns {
+        for (id, mut files) in columns {
+            // A trained router can outlive all its vector shards.
+            if files.iter().any(|e| Descriptor::is_wrapped(&e.index_file)) {
+                let routers = centroid_index::group(files.iter().copied())?
+                    .into_iter()
+                    .filter(|generation| generation.vector_count > 0)
+                    .map(|generation| generation.router.index_file.file_name.as_str())
+                    .collect::<HashSet<_>>();
+                files.retain(|entry| {
+                    !Descriptor::is_wrapped(&entry.index_file)
+                        || routers.contains(entry.index_file.file_name.as_str())
+                });
+            }
             if files.len() < 2 {
                 continue;
             }
@@ -626,8 +638,7 @@ impl IndexDomain {
 
 fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
     let file = &entry.index_file;
-    if entry.kind != FileKind::Add || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
-    {
+    if entry.kind != FileKind::Add {
         return None;
     }
     builtin_vector_index_type(&file.index_type)?;

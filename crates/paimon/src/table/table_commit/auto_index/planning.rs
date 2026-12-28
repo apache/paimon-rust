@@ -25,7 +25,7 @@ use crate::table::global_index_build_common::{
     resolve_index_fields, GlobalIndexBuildView, IndexColumns,
 };
 use crate::table::global_index_schema::GlobalIndexSchema;
-use crate::table::global_index_types::global_index_identity_type;
+use crate::table::global_index_types::{builtin_vector_index_type, global_index_identity_type};
 use crate::table::index_build::full_text::{full_text_config, native_full_text_options};
 use crate::table::source::exclude_row_ranges;
 use crate::table::universal_compaction::{Run, UniversalCompaction};
@@ -147,6 +147,8 @@ async fn plan_impl(
             .is_some()
                 || indexes.iter().any(|entry| {
                     entry.kind == FileKind::Add
+                        && global_index_identity_type(&entry.index_file.index_type)
+                            == definition.index_type
                         && entry
                             .index_file
                             .global_index_meta
@@ -220,7 +222,7 @@ async fn plan_impl(
                 && (global_index_identity_type(&entry.index_file.index_type)
                     == definition.index_type
                     || vector_options.is_some()
-                        && crate::vindex::is_vindex_index_type(&entry.index_file.index_type))
+                        && builtin_vector_index_type(&entry.index_file.index_type).is_some())
                 && entry
                     .index_file
                     .global_index_meta

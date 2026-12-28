@@ -405,11 +405,13 @@ async fn build_centroid(table: &Table, metric: &str) {
 }
 
 #[tokio::test]
-async fn empty_centroid_router_does_not_set_worker_metric() {
+async fn empty_centroid_router_does_not_set_search_or_commit_metric() {
     use paimon::spec::IndexManifest;
 
     let table = metric_table("memory:/empty-router", 1).await;
     build_centroid(&table, "inner_product").await;
+    let other = || metric_builder(&table, "ivf-sq", "l2");
+    assert_metric_conflict(other().execute().await.unwrap_err());
     append_metric_batch(&table).await;
     let manager = table.snapshot_manager();
     let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
@@ -440,6 +442,8 @@ async fn empty_centroid_router_does_not_set_worker_metric() {
     assert_eq!(expected.row_ids.len(), 2);
     assert_eq!(actual.row_ids, expected.row_ids);
     assert_eq!(actual.scores, expected.scores);
+
+    other().execute().await.unwrap();
 }
 
 fn raw_only_plan(plan: &VectorScanPlan) -> VectorScanPlan {
@@ -674,50 +678,112 @@ async fn centroid_bitmap_does_not_bypass_overlapping_range_filter() {
     }
 }
 
+fn auto_schema(id: i64, kind: &str, metric: &str) -> TableSchema {
+    let schema = vector_schema()
+        .option("write-only", "false")
+        .option("global-index.vector.index-columns", "embedding")
+        .option("fields.embedding.global-index.vector.index-type", kind)
+        .option(
+            "fields.embedding.global-index.vector.distance-metric",
+            metric,
+        )
+        .option(
+            "fields.embedding.global-index.vector.index-options",
+            r#"{"dimension":1,"nlist":1}"#,
+        )
+        .build()
+        .unwrap();
+    TableSchema::new(id, &schema)
+}
+
 #[tokio::test]
 async fn automatic_maintenance_preserves_manual_vector_index() {
     use paimon::spec::IndexManifest;
+    for centroid in [false, true] {
+        let path = "memory:/auto-and-manual";
+        let (io, table) = memory_table(path, auto_schema(0, "ivf-sq", "l2"));
+        setup_dirs(&io, path).await;
+        persist_table_schema(&io, path, table.schema()).await;
+        append_metric_batch(&table).await;
+        if centroid {
+            build_centroid(&table, "l2").await;
+        } else {
+            metric_builder(&table, "ivf-flat", "l2")
+                .execute()
+                .await
+                .unwrap();
+        }
+        let manager = table.snapshot_manager();
+        let indexes = || async {
+            let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+            IndexManifest::read(
+                table.file_io(),
+                &manager.manifest_path(snapshot.index_manifest().unwrap()),
+            )
+            .await
+            .unwrap()
+        };
+        let before = indexes().await;
+        append_metric_batch(&table).await;
+        let after = indexes().await;
+        let manual = before
+            .iter()
+            .filter(|e| e.index_file.index_type == "ivf-flat")
+            .collect::<Vec<_>>();
+        assert!(!manual.is_empty());
+        assert!(manual.iter().all(|entry| after.contains(entry)));
+        assert_eq!(
+            after
+                .iter()
+                .filter(|e| e.index_file.index_type == "ivf-sq")
+                .count(),
+            2
+        );
+        for mode in ["fast", "full"] {
+            let result = table
+                .new_vector_search_builder()
+                .with_vector_column("embedding")
+                .with_query_vector(vec![1.])
+                .with_limit(4)
+                .with_options(HashMap::from([(
+                    "vector-index.search-mode".into(),
+                    mode.into(),
+                )]))
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(result.row_ids().unwrap().row_ids, vec![0, 2, 1, 3]);
+        }
+    }
+}
 
-    let path = "memory:/auto-and-manual";
-    let schema = vector_schema()
-        .option("write-only", "false")
-        .option("global-index.ivf-flat.index-columns", "embedding")
-        .option("ivf-flat.dimension", "1")
-        .option("ivf-flat.nlist", "1")
-        .option("ivf-flat.metric", "l2")
-        .build()
-        .unwrap();
-    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+#[tokio::test]
+async fn automatic_maintenance_replaces_mixed_case_legacy_index() {
+    use paimon::spec::IndexManifest;
+    let path = "memory:/auto-legacy";
+    let (io, table) = memory_table(path, auto_schema(0, "ivf-flat", "inner_product"));
     setup_dirs(&io, path).await;
     persist_table_schema(&io, path, table.schema()).await;
     append_metric_batch(&table).await;
-    metric_builder(&table, "ivf-sq", "l2")
-        .execute()
-        .await
-        .unwrap();
     let manager = table.snapshot_manager();
-    let indexes = || async {
-        let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
-        IndexManifest::read(
-            table.file_io(),
-            &manager.manifest_path(snapshot.index_manifest().unwrap()),
-        )
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let manifest = manager.manifest_path(snapshot.index_manifest().unwrap());
+    let mut entries = IndexManifest::read(&io, &manifest).await.unwrap();
+    entries[0].index_file.index_type = "Ivf-Flat".into();
+    IndexManifest::write(&io, &manifest, &entries)
         .await
-        .unwrap()
-    };
-    let before = indexes().await;
-    let manual = before
-        .iter()
-        .find(|e| e.index_file.index_type == "ivf-sq")
         .unwrap();
-    append_metric_batch(&table).await;
-    let after = indexes().await;
-    assert!(after.contains(manual));
-    assert_eq!(
-        after
-            .iter()
-            .filter(|e| e.index_file.index_type == "ivf-flat")
-            .count(),
-        2
-    );
+    let schema = auto_schema(1, "ivf-sq", "l2");
+    persist_table_schema(&io, path, &schema).await;
+    let changed = table.copy_with_resolved_schema(schema, "main").unwrap();
+    append_metric_batch(&changed).await;
+    let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+    let entries = IndexManifest::read(
+        &io,
+        &manager.manifest_path(snapshot.index_manifest().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.index_file.index_type == "ivf-sq"));
 }
