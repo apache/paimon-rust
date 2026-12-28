@@ -340,7 +340,9 @@ impl AppendDedicatedFormatFileWriter {
                     )
                 });
             }
-            if next == self.current_video {
+            // Java returns no video group when every video field is null.
+            // Those rows obey the usual row and size limits independently.
+            if next == self.current_video && next.iter().any(Option::is_some) {
                 continue;
             }
             if row > start {
@@ -537,22 +539,21 @@ mod tests {
                     .serialize()
             })
             .collect();
+        // Without a payload there is no group to protect from a row-count roll.
+        let video = LargeBinaryArray::from_iter(frames.iter().map(Some).chain([None; 5]));
         let batch = RecordBatch::try_from_iter([
             (
                 "id",
-                Arc::new(Int32Array::from_iter_values(0..5)) as ArrayRef,
+                Arc::new(Int32Array::from_iter_values(0..10)) as ArrayRef,
             ),
-            (
-                "v",
-                Arc::new(LargeBinaryArray::from_iter_values(&frames)) as ArrayRef,
-            ),
+            ("v", Arc::new(video) as ArrayRef),
         ])
         .unwrap();
         let fields = vec![
             DataField::new(0, "id".into(), DataType::Int(IntType::new())),
             DataField::new(1, "v".into(), DataType::Blob(BlobType::new())),
         ];
-        for chunk in [1, 2, 5] {
+        for chunk in [1, 2, 5, 10] {
             let mut writer = AppendDedicatedFormatFileWriter::new(
                 io.clone(),
                 "memory:/table".into(),
@@ -575,9 +576,9 @@ mod tests {
                 &HashSet::new(),
             )
             .unwrap();
-            for pos in (0..5).step_by(chunk) {
+            for pos in (0..10).step_by(chunk) {
                 writer
-                    .write(&batch.slice(pos, chunk.min(5 - pos)))
+                    .write(&batch.slice(pos, chunk.min(10 - pos)))
                     .await
                     .unwrap();
             }
@@ -588,7 +589,7 @@ mod tests {
                     .filter(|f| f.file_name.ends_with(ext))
                     .map(|f| f.row_count)
                     .collect();
-                assert_eq!(counts, [3, 2]);
+                assert_eq!(counts, [3, 2, 2, 2, 1]);
             }
         }
     }
