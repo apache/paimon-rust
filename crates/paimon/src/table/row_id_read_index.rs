@@ -19,6 +19,8 @@
 
 use std::collections::BTreeMap;
 
+use super::global_index_scanner::RowRangeIndex;
+use super::source::is_data_evolution_normal_file;
 use super::{merge_row_ranges, DataSplit, RowRange};
 
 /// Read-only index over already planned splits. Unlike a mutation plan this
@@ -27,8 +29,34 @@ pub struct RowIdReadIndex {
     splits: Vec<DataSplit>,
     intervals: Vec<(i64, i64, usize)>,
     max_ends: Vec<i64>,
-    // Exclusive position end and first row ID, in original split order.
+    // Exclusive position end and first row ID, in scan order.
     positions: Option<Vec<(u64, i64)>>,
+}
+
+fn ranges_in_read_order(split: &DataSplit) -> Vec<RowRange> {
+    let files = split.data_files();
+    let file_ranges = files
+        .iter()
+        .filter_map(|file| file.row_id_range())
+        .map(|(start, end)| RowRange::new(start, end));
+
+    // Raw reads follow file order, even when chunk shuffle sorts by name.
+    // Data Evolution groups dedicated column files by row ID even for raw splits.
+    let out_of_order = split.raw_convertible()
+        && !files.is_sorted_by_key(|file| file.first_row_id)
+        && files.iter().all(is_data_evolution_normal_file);
+    match split.row_ranges() {
+        Some(ranges) if out_of_order => {
+            // A single selected range can span several files.
+            let selected = RowRangeIndex::create(ranges.to_vec());
+            file_ranges
+                .flat_map(|r| selected.intersected_ranges(r.from(), r.to()))
+                .collect()
+        }
+        Some(ranges) => merge_row_ranges(ranges.to_vec()),
+        None if out_of_order => file_ranges.collect(),
+        None => merge_row_ranges(file_ranges.collect()),
+    }
 }
 
 impl RowIdReadIndex {
@@ -36,17 +64,8 @@ impl RowIdReadIndex {
     pub fn new(splits: Vec<DataSplit>) -> Self {
         let mut intervals = Vec::new();
         for (index, split) in splits.iter().enumerate() {
-            let ranges = match split.row_ranges() {
-                Some(ranges) => ranges.to_vec(),
-                None => split
-                    .data_files()
-                    .iter()
-                    .filter_map(|file| file.row_id_range())
-                    .map(|(start, end)| RowRange::new(start, end))
-                    .collect(),
-            };
             intervals.extend(
-                merge_row_ranges(ranges)
+                ranges_in_read_order(split)
                     .into_iter()
                     .map(|r| (r.from(), r.to(), index)),
             );
@@ -131,5 +150,108 @@ impl RowIdReadIndex {
                     .with_selected_row_ranges(merge_row_ranges(ranges))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spec::DataFileMeta;
+    use crate::table::table_read::tests::{file, split};
+
+    fn tracked_file(name: &str, first: i64, row_count: i64) -> DataFileMeta {
+        DataFileMeta {
+            first_row_id: Some(first),
+            row_count,
+            ..file(name, 0, None)
+        }
+    }
+
+    fn assert_positions(index: &RowIdReadIndex, ids: &[i64]) {
+        assert_eq!(index.position_count(), Some(ids.len() as u64));
+        for (position, &id) in ids.iter().enumerate() {
+            assert_eq!(index.row_id_at(position as u64), Some(id));
+        }
+        assert_eq!(index.row_id_at(ids.len() as u64), None);
+    }
+
+    #[test]
+    fn append_positions_follow_file_order_without_row_ranges() {
+        let files = vec![
+            tracked_file("a.parquet", 10, 2),
+            tracked_file("b.parquet", 0, 2),
+        ];
+        let index = RowIdReadIndex::new(vec![split(files, true)]);
+        assert_positions(&index, &[10, 11, 0, 1]);
+        assert!(!index.contains(2));
+    }
+
+    #[test]
+    fn append_positions_split_a_merged_selection_at_file_boundaries() {
+        let files = vec![
+            tracked_file("a.parquet", 3, 3),
+            tracked_file("b.parquet", 0, 3),
+        ];
+        let selected = split(files, true).with_selected_row_ranges(vec![RowRange::new(1, 4)]);
+        let index = RowIdReadIndex::new(vec![selected]);
+        assert_positions(&index, &[3, 4, 1, 2]);
+        assert!(!index.contains(0));
+        assert!(!index.contains(5));
+    }
+
+    #[test]
+    fn data_evolution_positions_count_each_row_once_in_row_id_order() {
+        let files = vec![
+            tracked_file("a.parquet", 10, 2),
+            tracked_file("b.parquet", 0, 2),
+            tracked_file("update.parquet", 0, 2),
+        ];
+        let index = RowIdReadIndex::new(vec![split(files, false)]);
+        assert_positions(&index, &[0, 1, 10, 11]);
+    }
+
+    #[test]
+    fn dedicated_column_files_follow_row_id_order_even_in_raw_splits() {
+        let files = vec![
+            tracked_file("a.vector.parquet", 10, 2),
+            tracked_file("b.vector.parquet", 0, 2),
+        ];
+        let index = RowIdReadIndex::new(vec![split(files, true)]);
+        assert_positions(&index, &[0, 1, 10, 11]);
+    }
+
+    #[test]
+    fn positions_and_selection_preserve_split_order() {
+        let high = split(vec![tracked_file("a.parquet", 10, 2)], true);
+        let low = split(vec![tracked_file("b.parquet", 0, 2)], true);
+        let index = RowIdReadIndex::new(vec![high, low]);
+        assert_positions(&index, &[10, 11, 0, 1]);
+        let selected = index.select(&[0, 11]);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].row_ranges().unwrap(), &[RowRange::new(11, 11)]);
+        assert_eq!(selected[1].row_ranges().unwrap(), &[RowRange::new(0, 0)]);
+    }
+
+    #[test]
+    fn nested_splits_disable_positions_but_keep_both_matches() {
+        let outer = split(vec![tracked_file("a.parquet", 0, 11)], true);
+        let inner = split(vec![tracked_file("b.parquet", 2, 3)], true);
+        let index = RowIdReadIndex::new(vec![outer, inner]);
+        assert_eq!(index.position_count(), None);
+        assert_eq!(index.row_id_at(0), None);
+        assert!(index.contains(10));
+        assert_eq!(index.select(&[10]).len(), 1);
+        assert_eq!(index.select(&[3, 3]).len(), 2);
+    }
+
+    #[test]
+    fn position_count_overflow_preserves_id_lookup() {
+        let all =
+            split(vec![], true).with_selected_row_ranges(vec![RowRange::new(i64::MIN, i64::MAX)]);
+        let index = RowIdReadIndex::new(vec![all]);
+        assert_eq!(index.position_count(), None);
+        assert_eq!(index.row_id_at(0), None);
+        assert!(index.contains(i64::MIN));
+        assert!(index.contains(i64::MAX));
     }
 }
