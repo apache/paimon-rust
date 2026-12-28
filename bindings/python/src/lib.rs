@@ -161,6 +161,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<shard_update::PyShardTableUpdator>()?;
     m.add_class::<write::PyStreamTableUpdate>()?;
     m.add_class::<write::PyStreamTableWrite>()?;
+    m.add_class::<write::PyRowIdRewriteGroup>()?;
+    m.add_class::<write::PyRowIdRewritePlan>()?;
     m.add_class::<write::PyBatchTableCommit>()?;
     m.add_class::<write::PyStreamTableCommit>()?;
     m.add_class::<write::PyCommitMessage>()?;

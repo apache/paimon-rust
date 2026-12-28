@@ -62,6 +62,7 @@ mod index_commit;
 mod rest_lease;
 mod row_id_fields;
 mod row_id_rewrite;
+pub use row_id_rewrite::{RowIdRewriteGroup, RowIdRewritePlan};
 
 use index_commit::IndexChanges;
 use rest_lease::{CommitLock, Lease};

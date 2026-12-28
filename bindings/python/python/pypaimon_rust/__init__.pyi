@@ -1219,6 +1219,23 @@ class CommitCallbackContext:
         """Internal lossless PyPaimon Snapshot conversion."""
         ...
 
+class RowIdRewriteGroup:
+    """Replay the staged columns against complete current file groups."""
+    @property
+    def columns(self) -> List[str]: ...
+    @property
+    def staged(self) -> Plan: ...
+    @property
+    def current(self) -> Plan: ...
+
+class RowIdRewritePlan:
+    @property
+    def remaining_messages(self) -> List[CommitMessage]: ...
+    @property
+    def rewritten_file_count(self) -> int: ...
+    @property
+    def groups(self) -> List[RowIdRewriteGroup]: ...
+
 class BatchTableCommit:
     def add_commit_callback(self, callback: Callable[[CommitCallbackContext], None]) -> None:
         """Register an idempotent callback for confirmed snapshots, in registration order.
@@ -1233,6 +1250,11 @@ class BatchTableCommit:
         snapshot_properties: Optional[Dict[str, str]] = None,
     ) -> None:
         """Commit once, using the builder's overwrite configuration and batch identifier."""
+        ...
+    def plan_row_id_rewrite(
+        self, messages: Iterable[CommitMessage], snapshot: Snapshot
+    ) -> Optional[RowIdRewritePlan]:
+        """Plan compaction recovery against a captured snapshot without publishing."""
         ...
     def check_row_id_conflicts(
         self, messages: Iterable[CommitMessage], latest_snapshot_id: int, check_from_snapshot: int
