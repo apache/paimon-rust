@@ -5084,7 +5084,7 @@ dependencies = [
  "percent-encoding",
  "pretty_assertions",
  "prost 0.13.5",
- "quick-xml 0.41.0",
+ "quick-xml 0.42.0",
  "rand 0.8.7",
  "regex",
  "reqsign-aliyun-oss",

@@ -82,7 +82,7 @@ rand = "0.8.5"
 url = "2.5.2"
 # Already in the tree via `url`; direct dep for `RESTUtil::decode_string`.
 percent-encoding = "2.3"
-quick-xml = { version = "0.41", features = ["serialize"], optional = true }
+quick-xml = { version = "0.42", default-features = false, features = ["serialize"], optional = true }
 reqsign-aliyun-oss = { version = "3.1.5", optional = true }
 reqsign-core = { version = "3.3.1", optional = true }
 reqsign-file-read-tokio = { version = "3.0.6", optional = true }
