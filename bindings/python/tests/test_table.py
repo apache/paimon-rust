@@ -82,6 +82,31 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert blue.latest_snapshot().id() == 1
 
 
+def test_aggregation_fields_matches_sql(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.agg (id INT PRIMARY KEY, total BIGINT) WITH (
+        'bucket'='1', 'merge-engine'='aggregation', 'fields.total.aggregate-function'='sum')""")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("default.agg")
+    sql = pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.default."agg$aggregation_fields"'))
+    native = table.new_system_read("aggregation_fields").read()
+    assert native.schema == sql.schema
+    assert native.to_pylist() == sql.to_pylist()
+    assert table.new_system_read("aggregation_fields").with_limit(1).read().num_rows == 1
+
+    read = table.new_system_read("aggregation_fields").with_projection(["function"])
+    read.with_filter({"method": "equal", "field": "field_name", "literals": ["total"]})
+    assert read.read().to_pylist() == [{"function": "[sum]"}]
+
+    catalog.alter_table("default.agg", json.dumps([
+        dict(action="addColumn", fieldNames=["extra"], dataType="INT"),
+    ]))
+    assert table.new_system_read("aggregation_fields").read().equals(native)
+    refreshed = catalog.get_table("default.agg").new_system_read("aggregation_fields").read()
+    assert refreshed.column("field_name").to_pylist() == ["id", "total", "extra"]
+
+
 def test_physical_files_size_matches_sql(tmp_path, branch_tables):
     main, _, _ = branch_tables
     ctx = SQLContext()

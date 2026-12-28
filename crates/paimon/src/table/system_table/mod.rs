@@ -24,6 +24,7 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
 use std::sync::Arc;
 
+mod aggregation_fields;
 pub(super) mod branch_scan;
 mod branches;
 mod buckets;
@@ -43,6 +44,7 @@ mod table_indexes;
 mod tags;
 
 const NAMES: &[&str] = &[
+    "aggregation_fields",
     "audit_log",
     "binlog",
     "branches",
@@ -206,6 +208,7 @@ impl SystemRead {
             }
         }
         let batch = match self.name {
+            "aggregation_fields" => aggregation_fields::read(&self.table)?,
             "audit_log" | "binlog" => return self.read_log(needed).await,
             "branches" => {
                 branches::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
@@ -324,6 +327,7 @@ fn normalize_predicate(predicate: Predicate, fields: &[DataField]) -> Result<Pre
 
 fn schema_for_name(name: &str) -> SchemaRef {
     match name {
+        "aggregation_fields" => aggregation_fields::schema(),
         "branches" => branches::branches_schema(),
         "buckets" => buckets::buckets_schema(),
         "consumers" => consumers::consumers_schema(),
@@ -380,15 +384,19 @@ mod tests {
     use arrow_array::StringArray;
 
     async fn table() -> Table {
-        let file_io = crate::io::FileIO::from_path("memory:///")
-            .unwrap()
-            .build()
-            .unwrap();
         let schema = PaimonSchema::builder()
             .column("id", DataType::Int(IntType::new()))
             .option("a", "skip")
             .option("b", "match")
             .option("c", "match")
+            .build()
+            .unwrap();
+        table_with_schema(schema).await
+    }
+
+    async fn table_with_schema(schema: PaimonSchema) -> Table {
+        let file_io = crate::io::FileIO::from_path("memory:///")
+            .unwrap()
             .build()
             .unwrap();
         let schema = TableSchema::new(0, &schema);
@@ -406,6 +414,92 @@ mod tests {
             "main",
         )
         .unwrap()
+    }
+
+    async fn aggregation_table() -> Table {
+        use crate::spec::BigIntType;
+
+        let schema = PaimonSchema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column_with_description(
+                "total",
+                DataType::BigInt(BigIntType::new()),
+                Some("Sum".into()),
+            )
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .option("merge-engine", "aggregation")
+            .option("fields.total.aggregate-function", "sum")
+            .build()
+            .unwrap();
+        table_with_schema(schema).await
+    }
+
+    #[tokio::test]
+    async fn aggregation_fields_use_the_resolved_schema() -> Result<()> {
+        use arrow_array::cast::AsArray;
+
+        let table = aggregation_table().await;
+        let read = table.new_system_read("aggregation_fields")?;
+        let batch = read.read().await?;
+        assert_eq!(batch.schema(), read.schema());
+        let fields = read.read_type();
+        let expected = [
+            ("field_name", false, [Some("id"), Some("total")]),
+            ("field_type", false, [Some("INT NOT NULL"), Some("BIGINT")]),
+            ("function", true, [Some("[]"), Some("[sum]")]),
+            (
+                "function_options",
+                true,
+                [Some("[]"), Some("[fields.total.aggregate-function]")],
+            ),
+            ("comment", true, [None, Some("Sum")]),
+        ];
+        assert_eq!(batch.num_columns(), expected.len());
+        for (i, (name, nullable, values)) in expected.into_iter().enumerate() {
+            assert_eq!(fields[i].id(), i as i32);
+            assert_eq!(fields[i].name(), name);
+            assert_eq!(batch.schema().field(i).is_nullable(), nullable);
+            assert_eq!(
+                batch.column(i).as_string::<i32>(),
+                &StringArray::from_iter(values)
+            );
+        }
+
+        let table =
+            table.copy_with_options([("fields.total.ignore-retract".into(), "true".into())].into());
+        let batch = table.new_system_read("aggregation_fields")?.read().await?;
+        assert_eq!(batch.column(2).as_string::<i32>().value(1), "[sum, true]");
+        assert_eq!(
+            batch.column(3).as_string::<i32>().value(1),
+            "[fields.total.aggregate-function, fields.total.ignore-retract]"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregation_fields_filter_before_projection_and_limit() -> Result<()> {
+        use crate::spec::PredicateBuilder;
+        use arrow_array::cast::AsArray;
+
+        let table = aggregation_table().await;
+        let mut read = table.new_system_read("aggregation_fields")?;
+        let predicates = PredicateBuilder::new(read.full_row_type().fields());
+        read.with_projection(&["function"])?;
+        read.with_filter(predicates.equal("field_name", Datum::String("total".into()))?)?
+            .with_limit(1);
+        let batch = read.read().await?;
+        assert_eq!(batch.num_columns(), 1);
+        assert_eq!(
+            batch.column(0).as_string::<i32>(),
+            &StringArray::from(vec!["[sum]"])
+        );
+        read.with_projection(&[])?;
+        let batch = read.read().await?;
+        assert_eq!((batch.num_columns(), batch.num_rows()), (0, 1));
+        read.with_filter(predicates.equal("field_name", Datum::String("missing".into()))?)?;
+        assert_eq!(read.read().await?.num_rows(), 0);
+        Ok(())
     }
 
     #[tokio::test]

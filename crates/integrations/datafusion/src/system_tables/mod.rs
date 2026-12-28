@@ -30,7 +30,6 @@ use paimon::table::Table;
 
 use crate::error::to_datafusion_error;
 
-mod aggregation_fields;
 mod audit_log;
 mod metadata;
 mod partitions;
@@ -42,7 +41,9 @@ type Builder = fn(Table) -> DFResult<Arc<dyn TableProvider>>;
 // in `load` because it needs the catalog handle (for metastore-tracked audit
 // metadata via `Catalog::list_partitions`).
 const TABLES: &[(&str, Builder)] = &[
-    ("aggregation_fields", aggregation_fields::build),
+    ("aggregation_fields", |table| {
+        metadata::build(table, "aggregation_fields")
+    }),
     ("audit_log", audit_log::build),
     ("binlog", audit_log::build_binlog),
     ("branches", |table| metadata::build(table, "branches")),
@@ -118,7 +119,6 @@ pub(crate) fn is_registered(name: &str) -> bool {
 pub(crate) fn is_system_table_provider(provider: &dyn TableProvider) -> bool {
     provider.is::<metadata::MetadataTableProvider>()
         || provider.is::<audit_log::AuditLogTable>()
-        || provider.is::<aggregation_fields::AggregationFieldsTable>()
         || provider.is::<partitions::PartitionsTable>()
         || provider.is::<referenced_files_size::ReferencedFilesSizeTable>()
 }

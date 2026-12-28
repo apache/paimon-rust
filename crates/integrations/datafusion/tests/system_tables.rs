@@ -1681,6 +1681,14 @@ async fn test_aggregation_fields_system_table() {
         id.2, "[]",
         "a field with no fields.* option has no option key"
     );
+
+    let filtered = run_sql(
+        &ctx,
+        "SELECT \"function\" FROM paimon.default.agg_fields$aggregation_fields WHERE field_name = 'total'",
+    )
+    .await;
+    assert_eq!(filtered.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    assert_eq!(string_value(filtered[0].column(0).as_ref(), 0), "[sum]");
 }
 
 #[tokio::test]
