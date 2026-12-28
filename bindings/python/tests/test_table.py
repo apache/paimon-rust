@@ -1145,7 +1145,7 @@ def test_filesystem_partition_spec_uses_schema_order(tmp_path):
     assert token is None
     table = catalog.get_table("db.t")
     entries = table.new_read_builder().new_scan().list_partition_entries()
-    assert [entry.spec for entry in entries] == [part["spec"] for part in json.loads(rows)]
+    assert [entry.spec for entry in entries] == [part.spec for part in rows]
     assert [list(entry.spec) for entry in entries] == [["z", "a"], ["z", "a"]]
 
 
@@ -1182,12 +1182,12 @@ def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch
     rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
     # Java's filesystem catalog returns every partition in a single page.
     assert token is None
-    assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    assert sorted(p.spec["dt"] for p in rows) == ["blue", "main"]
     rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
-    part, = json.loads(rows)
-    assert part["spec"] == {"dt": "blue"}
-    assert part["recordCount"] == part["fileCount"] == 1
-    assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
+    part, = rows
+    assert part.spec == {"dt": "blue"}
+    assert part.record_count == part.file_count == 1
+    assert part.last_file_creation_time > 0 and isinstance(part.total_buckets, int)
 
 
 def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):

@@ -84,7 +84,7 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<catalog::PaimonCatalog>()?;
+    catalog::register(m)?;
     m.add_class::<catalog_version::PyInstant>()?;
     m.add_class::<catalog_version::PyGetTagResponse>()?;
     m.add_class::<catalog_version::PyTableSnapshot>()?;

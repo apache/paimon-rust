@@ -222,6 +222,18 @@ pub struct GetFunctionResponse {
 }
 
 impl GetFunctionResponse {
+    pub(crate) fn into_function(self, identifier: crate::catalog::Identifier) -> Function {
+        Function::new(
+            identifier,
+            self.input_params,
+            self.return_params,
+            self.deterministic,
+            self.definitions,
+            self.comment,
+            self.options,
+        )
+    }
+
     /// Create a response from a catalog function.
     pub fn from_function(function: &Function, audit: AuditRESTResponse) -> Self {
         Self {
