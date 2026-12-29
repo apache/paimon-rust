@@ -1454,6 +1454,25 @@ def test_physical_manifest_readers(branch_tables):
         main.read_manifest("../other")
 
 
+def test_drop_stats_keeps_primary_key_bounds(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, v INT, PRIMARY KEY (id) NOT ENFORCED)
+        WITH ('bucket'='1', 'write-only'='true')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (10, 100), (20, 200)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    snapshot = table.latest_snapshot()
+    full = table.read_snapshot_entries(snapshot)[0].file
+    stripped = table.read_snapshot_entries(snapshot, drop_stats=True)[0].file
+    assert full.min_key != full.max_key
+    assert (stripped.min_key, stripped.max_key) == (full.min_key, full.max_key)
+    assert stripped.key_stats.min_values == full.key_stats.min_values
+    assert stripped.key_stats.max_values == full.key_stats.max_values
+    assert stripped.key_stats.null_counts == full.key_stats.null_counts == [0]
+    assert stripped.value_stats.null_counts == []
+    assert stripped.value_stats_cols == []
+
+
 def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     main, blue, _ = branch_tables
     logs = main.changelog_manager()
