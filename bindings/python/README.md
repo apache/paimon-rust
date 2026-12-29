@@ -258,7 +258,7 @@ finish, with the original input indices.
 ```python
 from contextlib import closing
 
-with closing(table.stream_blobs(descriptors)) as batches:
+with closing(table.file_io().stream_blobs(descriptors)) as batches:
     for indices, images in batches:
         for i, image in zip(indices, images):
             process(i, image)
@@ -267,6 +267,17 @@ with closing(table.stream_blobs(descriptors)) as batches:
 `max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
 Oversized payloads run alone. Open-ended ranges share one size lookup per URI.
 After `fork()`, create a new reader in the child process.
+
+For an Arrow binary column, pass it directly to `table.file_io().read_blobs(column)`.
+Tagged BLOB and video-frame descriptors are fetched from storage. Inline bytes
+and nulls are returned unchanged. Pass a list of arrays to coalesce reads across
+columns and receive one flat list in column order.
+
+Use `data.blob_locations(column)` for scheduling by file and offset. Inline bytes
+and nulls have no location. For a known descriptor column, including legacy v0/v1
+descriptors without headers, use `data.deserialize_blob_descriptors(column)`.
+Both return Arrow structs with a dictionary-encoded file, offset and length that
+`FileIO.read_blobs()` can consume directly.
 
 ### Scan statistics
 

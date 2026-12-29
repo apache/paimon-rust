@@ -47,7 +47,7 @@ use crate::output_projection::{project_batch, project_schema, projection_columns
 use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
-mod blob_descriptors;
+pub(crate) mod blob_descriptors;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
