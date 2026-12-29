@@ -637,16 +637,12 @@ pub(crate) fn wrap_messages(
         .collect()
 }
 
-fn import_table_batches(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-    table
+fn arrow_table_batches(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+    let mut batches = table
         .call_method0("to_batches")?
         .try_iter()?
         .map(|batch| crate::arrow_input::write_batch_from_pyarrow(&batch?))
-        .collect()
-}
-
-fn arrow_table_batches(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
-    let mut batches = import_table_batches(table)?;
+        .collect::<PyResult<Vec<_>>>()?;
     // Preserve empty input schema so core validates columns even with no rows.
     if batches.is_empty() {
         batches.push(RecordBatch::new_empty(Arc::new(
@@ -1106,7 +1102,7 @@ impl WriteState {
         bucket: Option<i32>,
     ) -> PyResult<()> {
         if batch.hasattr("to_batches")? {
-            let batches = import_table_batches(batch)?;
+            let batches = arrow_table_batches(batch)?;
             return self.write_batches(py, &batches, bucket);
         }
         let batch = crate::arrow_input::write_batch_from_pyarrow(batch)?;

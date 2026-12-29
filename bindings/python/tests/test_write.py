@@ -468,6 +468,9 @@ def test_write_arrow_type_mismatch_raises():
         bad = pa.record_batch([["x", "y"], ["a", "b"]], names=["id", "name"])  # id as STRING
         with pytest.raises(ValueError):
             write.write_arrow(bad)
+        # An empty Table has no batches, but still carries its input schema.
+        with pytest.raises(ValueError, match="data type mismatch"):
+            write.write_arrow(pa.Table.from_batches([], schema=bad.schema))
 
 
 def test_write_arrow_binary_family_mismatch_raises():
