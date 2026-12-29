@@ -646,6 +646,10 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
         ctx.sql("""INSERT INTO paimon.rdb.tracked VALUES
             (4, 'b'), (5, 'b'), (6, 'b')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.tracked")
+        scan = table.new_read_builder().with_projection(["id"]).with_limit(1).new_scan()
+        assert scan.file_group_ranges() == [(0, 2), (3, 5)]
+        selected = table.new_read_builder().with_partition_spec({"pt": "b"}).new_scan()
+        assert selected.file_group_ranges() == [(3, 5)]
         builder = table.new_read_builder().with_row_ranges([(3, 4)])
 
         plan = builder.new_scan().plan()

@@ -404,6 +404,9 @@ class TableScan:
         """Split Plan including L0 and all matching data-evolution column files.
         Retains scan filters and limits. Requires unrestricted query authorization."""
         ...
+    def file_group_ranges(self) -> List[Tuple[int, int]]:
+        """Inclusive ranges of overlapping files before projection, row selection and LIMIT."""
+        ...
     def list_partition_entries(self) -> List["PartitionEntry"]:
         """Physical statistics for each selected partition before projection and LIMIT."""
         ...
