@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use common::{create_sql_context, create_test_env};
+use common::{create_sql_context, create_test_env, exec};
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::catalog::CatalogProvider;
 use datafusion::datasource::MemTable;
@@ -2426,6 +2426,41 @@ async fn test_alter_table_rename() {
         tables.contains(&"new_name".to_string()),
         "new_name should exist after rename"
     );
+}
+
+#[tokio::test]
+async fn test_alter_table_rename_qualified_target() {
+    let (_tmp, catalog) = create_test_env();
+    let mut sql_context = create_sql_context(catalog.clone()).await;
+    let (_other_tmp, other) = create_test_env();
+    sql_context.register_catalog("other", other).await.unwrap();
+    for sql in [
+        "CREATE SCHEMA paimon.mydb",
+        "CREATE SCHEMA paimon.archive",
+        "CREATE TABLE paimon.mydb.t (id INT)",
+        "INSERT INTO paimon.mydb.t VALUES (7)",
+        "ALTER TABLE paimon.mydb.t RENAME TO mydb.t2",
+        "ALTER TABLE paimon.mydb.t2 RENAME TO paimon.mydb.t3",
+        "ALTER TABLE paimon.mydb.t3 RENAME TO archive.t4",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+    assert!(catalog.list_tables("mydb").await.unwrap().is_empty());
+    assert_eq!(catalog.list_tables("archive").await.unwrap(), ["t4"]);
+    let rows = sql_context
+        .sql("SELECT * FROM paimon.archive.t4")
+        .await
+        .unwrap()
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    for target in ["missing.t5", "other.archive.t5", "a.b.c.d"] {
+        let sql = format!("ALTER TABLE paimon.archive.t4 RENAME TO {target}");
+        assert!(sql_context.sql(&sql).await.is_err(), "{sql}");
+    }
+    assert_eq!(catalog.list_tables("archive").await.unwrap(), ["t4"]);
 }
 
 #[tokio::test]

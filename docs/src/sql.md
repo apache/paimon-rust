@@ -1155,6 +1155,9 @@ ALTER TABLE paimon.my_db.users RENAME COLUMN name TO username;
 -- Rename a table
 ALTER TABLE paimon.my_db.users RENAME TO members;
 
+-- Move a table to another database of the same catalog
+ALTER TABLE paimon.my_db.members RENAME TO archive_db.members;
+
 -- Set table properties
 ALTER TABLE paimon.my_db.users SET TBLPROPERTIES('data-evolution.enabled' = 'true');
 ```

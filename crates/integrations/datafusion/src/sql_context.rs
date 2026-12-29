@@ -2103,12 +2103,12 @@ impl SQLContext {
                     }
                 }
                 AlterTableOperation::RenameTable { table_name } => {
-                    let new_name = match table_name {
-                        RenameTableNameKind::To(name) | RenameTableNameKind::As(name) => {
-                            object_name_to_string(name)
-                        }
-                    };
-                    rename_to = Some(Identifier::new(identifier.database().to_string(), new_name));
+                    let (RenameTableNameKind::To(new_name) | RenameTableNameKind::As(new_name)) =
+                        table_name;
+                    rename_to = Some(
+                        self.resolve_rename_target(catalog, name, &identifier, new_name)
+                            .await?,
+                    );
                 }
                 AlterTableOperation::SetTblProperties { table_properties }
                 | AlterTableOperation::SetOptionsParens {
@@ -2164,6 +2164,49 @@ impl SQLContext {
         }
 
         ok_result(&self.ctx)
+    }
+
+    /// Resolve the new name of `ALTER TABLE ... RENAME TO`. A name without a database
+    /// keeps the table in its database.
+    async fn resolve_rename_target(
+        &self,
+        catalog: &Arc<dyn Catalog>,
+        source_name: &ObjectName,
+        source: &Identifier,
+        new_name: &ObjectName,
+    ) -> DFResult<Identifier> {
+        if new_name.0.len() == 1 {
+            return Ok(Identifier::new(
+                source.database().to_string(),
+                object_name_to_string(new_name),
+            ));
+        }
+        let (_, source_catalog, _) = self.resolve_catalog_and_table(source_name)?;
+        let target = if new_name.0.len() == 2 {
+            // `db.table` stays in the catalog of the source table.
+            let mut qualified = new_name.clone();
+            qualified.0.insert(
+                0,
+                ObjectNamePart::Identifier(Ident::with_quote('"', source_catalog.clone())),
+            );
+            self.resolve_table_name(&qualified)?
+        } else {
+            let (_, target_catalog, target) = self.resolve_catalog_and_table(new_name)?;
+            if target_catalog != source_catalog {
+                return Err(DataFusionError::Plan(format!(
+                    "ALTER TABLE RENAME TO cannot move a table from catalog \
+                     '{source_catalog}' to catalog '{target_catalog}'"
+                )));
+            }
+            target
+        };
+        if target.database() != source.database() {
+            catalog
+                .get_database(target.database())
+                .await
+                .map_err(to_datafusion_error)?;
+        }
+        Ok(target)
     }
 
     /// Reject writes that require the latest snapshot while the session is
