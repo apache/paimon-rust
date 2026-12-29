@@ -38,23 +38,16 @@ fn table_location_preserves_root() {
 #[test]
 fn database_location_in_properties() -> Result<()> {
     let mut opts = options("/warehouse");
-    let mut db = HiveDatabase::default();
-    db.location_uri = Some("hdfs://hive/db".into());
-    db.parameters
-        .insert("paimon_location".into(), "s3://data/db".into());
+    let property = Some("s3://data/db".to_string());
+    let uri = Some("hdfs://hive/db".to_string());
+    let hive = HiveCatalog::new(opts.clone())?;
+    assert_eq!(hive.location(property.clone(), uri.clone()), uri);
 
-    let location = |opts: &Options, db: &HiveDatabase| -> Result<_> {
-        let resolved = HiveCatalog::new(opts.clone())?.resolve_database("db", db.clone());
-        Ok(resolved.options[DB_LOCATION_PROP].clone())
-    };
-    assert_eq!(location(&opts, &db)?, "hdfs://hive/db");
     opts.set("location-in-properties", "true");
-    assert_eq!(location(&opts, &db)?, "s3://data/db");
-    db.location_uri = None;
-    assert_eq!(location(&opts, &db)?, "s3://data/db");
-    db.parameters.clear();
-    db.location_uri = Some("hdfs://hive/db".into());
-    assert_eq!(location(&opts, &db)?, "hdfs://hive/db");
+    let hive = HiveCatalog::new(opts)?;
+    assert_eq!(hive.location(property.clone(), uri.clone()), property);
+    assert_eq!(hive.location(property.clone(), None), property);
+    assert_eq!(hive.location(None, uri.clone()), uri);
     Ok(())
 }
 
