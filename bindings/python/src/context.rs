@@ -112,7 +112,7 @@ fn batches_to_pyarrow(py: Python<'_>, batches: &[RecordBatch]) -> PyResult<Vec<P
         .collect()
 }
 
-const OSS_IMPL: &str = "fs.oss.impl";
+pub(crate) const OSS_IMPL: &str = "fs.oss.impl";
 const JINDO_LIBRARY_PATH: &str = "fs.jindo.library.path";
 const JINDOSDK_LIBRARY_PATH: &str = "JINDOSDK_LIBRARY_PATH";
 const JINDOSDK_HOME: &str = "JINDOSDK_HOME";
