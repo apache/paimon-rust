@@ -1179,8 +1179,9 @@ impl FileIO {
     }
 
     /// Publish a complete immutable file only if the target does not exist.
-    /// Returns `false` only for a definite publication conflict. Other failures
-    /// may have an unknown outcome and must never trigger an unconditional write.
+    /// Returns `false` on a conditional conflict. A retry can conflict with
+    /// its own successful write, so callers that need to identify the winner
+    /// must verify the published contents. Never retry unconditionally.
     pub(crate) async fn write_atomic_if_not_exists(
         &self,
         path: &str,
