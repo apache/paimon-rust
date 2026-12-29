@@ -47,6 +47,8 @@ use crate::output_projection::{project_batch, project_schema, projection_columns
 use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
+mod blob_descriptors;
+
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
     read_type: &'a Option<Vec<DataField>>,
@@ -1239,6 +1241,32 @@ fn default_split_policy(
 }
 
 impl PyTableRead {
+    fn builder<'a>(&self, table: &'a Table) -> PyResult<paimon::table::ReadBuilder<'a>> {
+        let mut builder = table.new_read_builder();
+        if self.full_scan {
+            builder.with_full_scan();
+        }
+        if let Some(head) = &self.snapshot {
+            builder.with_snapshot(head.clone());
+        }
+        apply_read_config(
+            &mut builder,
+            PyReadProjection {
+                columns: &self.projection,
+                read_type: &self.read_type,
+            },
+            self.limit,
+            &self.filter,
+            self.case_sensitive,
+        )?;
+        if let Some(blob_parallelism) = self.blob_parallelism {
+            builder
+                .with_blob_parallelism(blob_parallelism)
+                .map_err(to_py_err)?;
+        }
+        Ok(builder)
+    }
+
     fn read_stream(
         &self,
         py: Python<'_>,
@@ -1256,28 +1284,7 @@ impl PyTableRead {
             owned.as_slice()
         };
         py.detach(|| {
-            let mut builder = self.table.new_read_builder();
-            if self.full_scan {
-                builder.with_full_scan();
-            }
-            if let Some(head) = &self.snapshot {
-                builder.with_snapshot(head.clone());
-            }
-            apply_read_config(
-                &mut builder,
-                PyReadProjection {
-                    columns: &self.projection,
-                    read_type: &self.read_type,
-                },
-                self.limit,
-                &self.filter,
-                self.case_sensitive,
-            )?;
-            if let Some(blob_parallelism) = self.blob_parallelism {
-                builder
-                    .with_blob_parallelism(blob_parallelism)
-                    .map_err(to_py_err)?;
-            }
+            let builder = self.builder(&self.table)?;
             // Validate config (e.g. projection) before the empty-splits fast
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
@@ -1320,6 +1327,16 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
+    /// Read projected scalars and dictionary-encoded managed BLOB locations in index order.
+    fn preload_blob_descriptors(
+        &self,
+        py: Python<'_>,
+        index: &PyRowIdReadIndex,
+        max_bytes: usize,
+    ) -> PyResult<Py<PyAny>> {
+        blob_descriptors::preload(py, self, &index.inner, max_bytes)
+    }
+
     /// Stream PyArrow RecordBatches with a shared row limit.
     ///
     /// By default, only filtered Data Evolution BLOB batch reads without a

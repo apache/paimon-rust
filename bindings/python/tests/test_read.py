@@ -1423,6 +1423,75 @@ def test_read_arrow_close_is_idempotent_and_stops_iteration():
         reader.close()
 
 
+def test_blob_descriptor_budget_counts_bit_packed_chunks(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (flag BOOLEAN, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    for _ in range(3):
+        ctx.sql("INSERT INTO paimon.db.t (flag, payload) VALUES (true, X'01')")
+    builder = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t").new_read_builder()
+    index = RowIdReadIndex(builder.new_scan().plan().splits())
+    read = builder.new_read()
+    cached = read.preload_blob_descriptors(index, 4096)
+    assert cached["flag"].to_pylist() == [True] * 3
+    assert read.preload_blob_descriptors(index, cached.nbytes).equals(cached)
+    with pytest.raises(MemoryError):
+        read.preload_blob_descriptors(index, cached.nbytes - 1)
+
+
+def test_preload_managed_blob_descriptors(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB, caption STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    for ids, payloads, captions in [([1, 2], [b"a", None], ["first", "second"]),
+                                    ([3, 4], [b"c", b"d"], ["third", "last"])]:
+        write = table.new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch([pa.array(ids, pa.int32()), pa.array(payloads, pa.large_binary()),
+                                            pa.array(captions)], names=["id", "payload", "caption"]))
+        write.new_commit().commit(writer.prepare_commit())
+    builder = table.new_read_builder().with_projection(["payload", "caption", "_ROW_ID"])
+    splits = builder.new_scan().plan().splits()[::-1]
+    assert len(splits) == 2
+    index = RowIdReadIndex(splits)
+    read = builder.new_read()
+    data = read.preload_blob_descriptors(index, 4096)
+    assert data.column_names == ["payload", "caption", "_ROW_ID"]
+    assert data["caption"].to_pylist() == ["third", "last", "first", "second"]
+    assert data["_ROW_ID"].to_pylist() == index.row_ids_at(range(4))
+    locations = data["payload"].chunk(0)
+    assert pa.types.is_dictionary(locations.field("file").type)
+    assert len(locations.field("file").dictionary) == 2
+    assert locations[3].as_py() is None
+    restored = pickle.loads(pickle.dumps(data))
+    refs = restored.take([1, 0, 2, 1])["payload"].to_pylist()
+    ranges = [(r["file"], r["offset"], r["length"]) for r in refs]
+    assert [bytes(b) for b in table.file_io().read_ranges(ranges, parallelism=2)] == [
+        b"d", b"c", b"a", b"d"]
+    assert read.preload_blob_descriptors(index, data.nbytes).equals(data)
+    with pytest.raises(MemoryError, match="descriptor_cache_max_bytes"):
+        read.preload_blob_descriptors(index, data.nbytes - 1)
+    only = table.new_read_builder().with_projection(["payload"]).new_read()
+    assert only.preload_blob_descriptors(index, 4096).column_names == ["payload"]
+    empty = RowIdReadIndex([])
+    assert only.preload_blob_descriptors(empty, 4096).num_rows == 0
+    assert read.preload_blob_descriptors(empty, 4096).schema == data.schema
+    for invalid in (table.new_read_builder().with_limit(1),
+                    table.new_read_builder().with_projection(["id"]),
+                    table.copy({"blob-as-descriptor": "true"}).new_read_builder()):
+        with pytest.raises(ValueError, match="managed BLOB"):
+            invalid.new_read().preload_blob_descriptors(index, 4096)
+    with pytest.raises(ValueError, match="managed BLOB"):
+        read.preload_blob_descriptors(RowIdReadIndex(splits * 2), 4096)
+
+
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
 @pytest.mark.parametrize("descriptors", [False, True])
 @pytest.mark.parametrize("ordered", [False, True])
