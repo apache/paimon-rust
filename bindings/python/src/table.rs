@@ -33,7 +33,7 @@ use pyo3::types::PyDict;
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
-use crate::context::{complete_storage_options, OSS_IMPL};
+use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
@@ -227,48 +227,19 @@ impl PyTable {
     // Writers and committers share the same storage and resolved snapshot.
     pub(crate) fn write_table(&self, py: Python<'_>) -> PyResult<&Arc<paimon::table::Table>> {
         self.write_table.get_or_try_init(py, || {
-            let storage = self.writable_storage(py)?;
-            let table = storage.as_ref().unwrap_or(self);
-            let inner = table.native()?;
-            let changes = table.boolean_changes(&[
+            let inner = self.native()?;
+            let changes = self.boolean_changes(&[
                 "row-tracking.partition-group-on-commit",
                 "data-evolution.row-sidecar.enabled",
             ])?;
             if changes.is_empty() {
                 return Ok(inner.clone());
             }
-            Ok(table
+            Ok(self
                 .copy_without_time_travel(py, changes)?
                 .native()?
                 .clone())
         })
-    }
-
-    fn writable_storage(&self, py: Python<'_>) -> PyResult<Option<Self>> {
-        if !self.native()?.location().starts_with("oss://") {
-            return Ok(None);
-        }
-        let catalog = match self.origin.as_ref() {
-            Origin::Path(options) => {
-                if !options.get(OSS_IMPL).is_some_and(|v| {
-                    v.eq_ignore_ascii_case("jindo") || v.eq_ignore_ascii_case("cpp")
-                }) {
-                    return Ok(None);
-                }
-                None
-            }
-            Origin::Filesystem(catalog) | Origin::Rest(catalog, _) => {
-                let Some(writer) = catalog.get().writable_oss(py)? else {
-                    return Ok(None);
-                };
-                Some(writer)
-            }
-        };
-        let mut state = self.state();
-        if let TableState::Filesystem { options, .. } = &mut state.0 {
-            options.insert(OSS_IMPL.into(), "legacy".into());
-        }
-        Self::from_state(py, state, catalog).map(Some)
     }
 
     // Normalize Python spellings only on the view that consumes the flags.

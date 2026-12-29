@@ -212,8 +212,8 @@ impl RESTTokenFileIO {
         token: HashMap<String, String>,
     ) -> HashMap<String, String> {
         let mut merged = token;
-        // An OSS writer explicitly selects OpenDAL. A token hint for a read-only
-        // SDK must not replace it on initial load or credential refresh.
+        // Keep an explicit OpenDAL selection on initial load and refresh.
+        // A token hint cannot assume a native SDK is installed on the worker.
         if self.path.starts_with("oss://")
             && self
                 .catalog_options

@@ -17,6 +17,7 @@
 
 fn main() {
     if std::env::var_os("CARGO_FEATURE_STORAGE_JINDO").is_some() {
+        println!("cargo:rerun-if-changed=src/io/jindo_ffi.cc");
         cc::Build::new()
             .cpp(true)
             .file("src/io/jindo_ffi.cc")

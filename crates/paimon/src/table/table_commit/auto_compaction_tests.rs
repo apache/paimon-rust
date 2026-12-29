@@ -172,9 +172,13 @@ impl SnapshotCommit for Publisher {
                     1,
                 ) => {
                     let bucket = i32::from(matches!(self.race, Race::CompactOtherBucket));
-                    other
-                        .commit(stage(&self.table, bucket, 2, false).await)
-                        .await?;
+                    let messages = stage(&self.table, bucket, 2, false).await;
+                    // Run the competing writer on its own task so two complete
+                    // compaction pipelines do not share one nested call stack.
+                    // Wait for publication before reporting the conflict.
+                    tokio::spawn(async move { other.commit(messages).await })
+                        .await
+                        .unwrap()?;
                     if matches!(self.race, Race::CompactThenAppend) {
                         append_only(&self.table, 0, 3).await;
                     }

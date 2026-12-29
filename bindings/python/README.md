@@ -666,9 +666,10 @@ catalog configuration again. A valid data token can be reused until refresh.
 Treat pickles as sensitive because they can contain credentials. Only load
 pickles from trusted sources.
 
-Use the same table for reads, writes and commits. When an OSS reader uses
-Jindo or the C++ SDK, the write builders use OpenDAL with the table's existing
-credentials. The original read client and the resolved table view stay intact.
+Use the same resolved table for reads, writes and commits. OSS write builders
+reuse the table's storage backend and credentials, including Jindo and OSS C++.
+Install a write-capable JindoSDK or the ABI v3 C++ bridge on each worker that
+uses it. Set `fs.oss.impl=legacy` to select OpenDAL's built-in OSS service.
 
 `catalog.table_from_resolved_schema(identifier, location, schema_json, branch=None)`
 restores a captured schema. Filesystem catalogs reuse their FileIO directly.

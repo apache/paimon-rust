@@ -17,6 +17,7 @@
 
 import base64
 import json
+import os
 import pickle
 from pathlib import Path
 
@@ -396,17 +397,30 @@ def test_write_options_are_local_to_the_resolved_branch(tmp_path):
         worker.copy({key: "invalid"}).new_batch_write_builder()
 
 
-@pytest.mark.parametrize("backend", ["jindo", "cpp"])
+@pytest.mark.parametrize("backend,missing", [
+    ("legacy", False), ("jindo", True), ("cpp", True), ("jindo", False), ("cpp", False)
+])
 @pytest.mark.parametrize("source", ["path", "catalog", "rest"])
-def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, source):
+def test_oss_writes_keep_resolved_backend_and_credentials(tmp_path, backend, missing, source):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
+    library = None
+    if backend != "legacy":
+        env = "PAIMON_JINDO_SDK_LIBRARY" if backend == "jindo" else "OSS_CPP_BRIDGE_LIBRARY"
+        library = str(tmp_path / "missing.so") if missing else os.getenv(env)
+        if not library:
+            pytest.skip(f"Set {env} to test native uploads")
     uploads = {}
 
     class Store(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self):
-            if "list-type=2" in self.path:
+            if "list-type=2" in self.path or "prefix=" in self.path:
                 body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
                 self.send_response(200)
             elif self.path.endswith("/snapshot"):
@@ -424,28 +438,36 @@ def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, sou
             uploads[self.path] = (self.headers.get("x-oss-security-token"), data)
             self.send_response(200)
             self.send_header("ETag", '"test"')
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *args):
             pass
 
     schema = _table(tmp_path, options={"write-only": "true"}).schema_json()
-    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1.
-    path = "oss://127/db.db/t"
+    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1. The
+    # native SDKs use path style, also making the selected backend observable.
+    bucket, host = ("127", "0.0.1") if backend == "legacy" else ("bucket", "127.0.0.1")
+    path = f"oss://{bucket}/db.db/t"
     with ThreadingHTTPServer(("127.0.0.1", 0), Store) as server:
         options = {
             "fs.oss.impl": backend,
-            "fs.oss.endpoint": f"http://0.0.1:{server.server_port}",
+            "fs.oss.endpoint": f"http://{host}:{server.server_port}",
             "fs.oss.region": "cn-hangzhou",
             "fs.oss.accessKeyId": "test-id",
             "fs.oss.accessKeySecret": "test-secret",
             "fs.oss.securityToken": "test-token",
-            "fs.oss.cpp.library.path": "/unused/libbridge.so",
         }
+        if backend == "jindo":
+            options["fs.jindo.library.path"] = library
+            options["fs.oss.second.level.domain.enable"] = "true"
+        elif backend == "cpp":
+            options["fs.oss.cpp.library.path"] = library
+            options["fs.oss.cpp.path-style"] = "true"
         if source == "path":
             table = pypaimon_rust.Table.from_resolved_schema(path, schema, options=options)
         elif source == "catalog":
-            catalog = PaimonCatalog(dict(options, warehouse="oss://127"))
+            catalog = PaimonCatalog(dict(options, warehouse=f"oss://{bucket}"))
             table = catalog.table_from_resolved_schema("db.t", path, schema)
         else:
             response = dict(id="table-id", database="db", name="t", path=path,
@@ -459,12 +481,21 @@ def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, sou
         thread.start()
         try:
             for view in (table, pickle.loads(pickle.dumps(table))):
+                if missing:
+                    # A missing SDK must not silently route writes through a second catalog.
+                    expected = "Jindo" if backend == "jindo" else "fs.oss.cpp.library.path"
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_batch_write_builder(), [1], [10])
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_stream_write_builder(), [2], [20], 1)
+                    continue
                 assert _prepare(view.new_batch_write_builder(), [1], [10])
                 assert _prepare(view.new_stream_write_builder(), [2], [20], 1)
         finally:
             server.shutdown()
             thread.join()
-    assert len(uploads) == 4
+    assert len(uploads) == (0 if missing else 4)
+    assert all(key.startswith("/bucket/") == (backend != "legacy") for key in uploads)
     assert all(token == "test-token" and data.startswith(b"PAR1") for token, data in uploads.values())
 
 
