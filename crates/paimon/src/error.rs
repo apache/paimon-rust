@@ -55,6 +55,12 @@ pub enum Error {
         current_first_row_id: Option<i64>,
         current_row_count: Option<i64>,
     },
+    /// A row was absent from the selected snapshot or removed by a deletion vector.
+    #[snafu(display("{}", message))]
+    RowIdNotFound { row_id: i64, message: String },
+    /// Invalid input independent of the target snapshot (negative or duplicate IDs).
+    #[snafu(display("{}", message))]
+    InvalidRowId { message: String },
     /// A proposed publication conflicts with current table or index metadata.
     #[snafu(display("{}", message))]
     CommitConflict { message: String },
@@ -230,6 +236,8 @@ impl Error {
         loop {
             if let Some(paimon_error) = error.downcast_ref::<Self>() {
                 match paimon_error {
+                    Error::RowIdNotFound { .. } => return Some("PAIMON_ROW_ID_NOT_FOUND"),
+                    Error::InvalidRowId { .. } => return Some("PAIMON_INVALID_ROW_ID"),
                     Error::ConfigInvalid { .. } => return Some("PAIMON_INVALID_CONFIGURATION"),
                     Error::SnapshotNotExist { .. } => return Some("PAIMON_SNAPSHOT_NOT_FOUND"),
                     Error::IoUnexpected { source, .. } => {
