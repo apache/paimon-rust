@@ -465,6 +465,7 @@ def test_index_captured_row_id_selections():
         assert overlap.position_count() is None
         with pytest.raises(IndexError):
             overlap.row_ids_at([0])
+        assert len(overlap.select(pa.array([3]))) == 2
         assert RowIdReadIndex([]).position_count() == 0
 
 
@@ -481,7 +482,6 @@ def test_row_id_take_indices():
         take(pa.array([4, 4]), pa.array([4]))
     with pytest.raises(RuntimeError, match="Null"):
         take(found, pa.array([4, None]))
-        assert len(overlap.select(pa.array([3]))) == 2
 
 
 def test_with_row_ranges():
