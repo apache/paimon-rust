@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::{self, BoxStream, FuturesUnordered, StreamExt};
 use futures::{FutureExt, TryStreamExt};
@@ -31,8 +32,9 @@ use super::{
 };
 use crate::{Error, Result};
 
-type Output = (Vec<usize>, Vec<Vec<u8>>);
-pub type BlobBatchStream = BoxStream<'static, Result<Output>>;
+type Output = (Vec<usize>, Vec<Bytes>);
+type ReadStream<T> = BoxStream<'static, Result<(Vec<usize>, Vec<T>)>>;
+pub type BlobBatchStream = ReadStream<Vec<u8>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum ReadMode {
@@ -95,7 +97,7 @@ impl Work {
             Read::Empty(row) => {
                 return Ok(Completed {
                     charge: self.charge,
-                    output: (vec![*row], vec![Vec::new()]),
+                    output: (vec![*row], vec![Bytes::new()]),
                     remaining: Vec::new(),
                 })
             }
@@ -159,7 +161,7 @@ impl Work {
             };
             Ok(Completed {
                 charge: self.charge,
-                output: reads.into_iter().map(|r| (r.row, r.data.to_vec())).unzip(),
+                output: reads.into_iter().map(|r| (r.row, r.data)).unzip(),
                 remaining,
             })
         }
@@ -244,11 +246,47 @@ pub fn stream_blobs(
     )
 }
 
+/// Restore input order. Missing requests stay null, while empty reads produce a value.
+pub(super) async fn collect<T: Clone + Default>(
+    mut stream: ReadStream<T>,
+    count: usize,
+) -> Result<Vec<T>> {
+    let mut values = vec![T::default(); count];
+    while let Some((indices, bodies)) = stream.try_next().await? {
+        for (index, body) in indices.into_iter().zip(bodies) {
+            values[index] = body;
+        }
+    }
+    Ok(values)
+}
+
+/// Read already decoded file ranges with the same planner as serialized BLOBs.
+#[cfg(feature = "internal-api")]
+pub async fn read_blob_descriptors(
+    reader: BlobReader,
+    descriptors: Vec<Option<BlobDescriptor>>,
+) -> Result<Vec<Option<Bytes>>> {
+    let count = descriptors.len();
+    let stream = plan(reader, descriptors.into_iter().map(Ok), ReadMode::Collect)?;
+    collect(stream, count).await
+}
+
 pub(super) fn read_ranges(
     reader: BlobReader,
     descriptors: impl IntoIterator<Item = impl AsRef<[u8]>>,
     mode: ReadMode,
 ) -> Result<BlobBatchStream> {
+    let decoded = descriptors
+        .into_iter()
+        .map(|bytes| BlobDescriptor::deserialize_payload(bytes.as_ref()).map(Some));
+    plan(reader, decoded, mode)
+}
+
+fn plan<T: From<Bytes> + Send + 'static>(
+    reader: BlobReader,
+    descriptors: impl Iterator<Item = Result<Option<BlobDescriptor>>>,
+    mode: ReadMode,
+) -> Result<ReadStream<T>> {
     let limit = mode.limit();
     if limit == 0 {
         return Err(Error::DataInvalid {
@@ -257,9 +295,10 @@ pub(super) fn read_ranges(
         });
     }
     let mut groups = BTreeMap::<String, Vec<BlobReadRequestSpec>>::new();
-    for (row, bytes) in descriptors.into_iter().enumerate() {
-        let desc = BlobDescriptor::deserialize_payload(bytes.as_ref())
-            .map_err(|err| blob_error_with_context(err, &[row], None))?;
+    for (row, desc) in descriptors.enumerate() {
+        let Some(desc) = desc.map_err(|err| blob_error_with_context(err, &[row], None))? else {
+            continue;
+        };
         let range = desc
             .range_spec()
             .map_err(|err| blob_error_with_context(err, &[row], Some(desc.uri())))?;
@@ -332,6 +371,8 @@ pub(super) fn read_ranges(
             bodies.append(&mut payloads);
         }
         state.fill();
+        // Keep the shared slices for consumers that can copy straight into their final buffers.
+        let bodies = bodies.into_iter().map(T::from).collect();
         Ok(Some(((indices, bodies), state)))
     })
     .boxed())
@@ -342,7 +383,6 @@ mod tests {
     use super::super::BlobReadLimiter;
     use super::*;
     use crate::io::FileIOBuilder;
-    use bytes::Bytes;
     use futures::{poll, TryStreamExt};
     use tokio::time::{timeout, Duration};
 

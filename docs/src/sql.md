@@ -628,11 +628,10 @@ bytes.
 ### Selecting keys from a shared-shredding MAP
 
 For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
-can push literal key lookups in the SELECT list into the Paimon scan.
-This also works inside scalar expressions such as arithmetic, `CAST`,
-`COALESCE`, and `CASE`. The rule searches for nested lookups in projected
-values and skips expressions computed solely for aggregation, sorting, or
-window functions.
+can select the keys used by literal lookups in `SELECT` and `WHERE`.
+The rule also finds lookups inside scalar expressions such as arithmetic,
+`CAST`, `COALESCE`, and `CASE`. It skips nested lookups computed solely
+for aggregation, sorting, or window functions.
 
 ```sql
 CREATE TABLE paimon.my_db.events (
@@ -643,29 +642,38 @@ CREATE TABLE paimon.my_db.events (
     'fields.features.map.storage-layout' = 'shared-shredding'
 );
 
-EXPLAIN SELECT id, features['k1'] + features['k6'] AS total,
-               COALESCE(features['k1'], 0) AS k1_or_zero
-FROM paimon.my_db.events;
+EXPLAIN SELECT id, features['click'] + features['like'] AS total
+FROM paimon.my_db.events
+WHERE features['score'] > 80 AND features['click'] IS NOT NULL;
 ```
 
-The physical plan shows `PushedMapKeys=[features=["k1", "k6"]]` on
-`PaimonTableScan`. Each MAP column has its own set of keys. The scan reads
-`k1` once for both expressions. DataFusion evaluates the expressions and
-preserves their output names and types. Keys are case-sensitive, and a dot
-in a key is literal. Missing keys, NULL values, NULL maps and empty maps
-all yield SQL `NULL` for the lookup. For example, if `k1` is missing,
-`total` is NULL and `k1_or_zero` is 0.
+The physical plan shows `PushedMapKeys=[features=["click", "like", "score"]]`
+on `PaimonTableScan`. Each scan collects keys separately for each MAP column.
+It reads `click` once for both expressions and keeps `score` out of the
+result. The following query selects just `score` even though the result
+contains only a count.
+
+```sql
+SELECT COUNT(*) FROM paimon.my_db.events WHERE features['score'] IS NOT NULL;
+```
+
+Key selection only changes which data the scan reads. DataFusion still
+evaluates the filter before applying `LIMIT`, either in a filter operator
+or as a runtime filter on the scan. Keys are case-sensitive, and a dot in
+a key is literal. Missing keys, NULL values, NULL maps and empty maps all
+yield SQL `NULL` for the lookup. These rows match `features['score'] IS NULL`
+and do not match `features['score'] > 80`.
 
 For each shredded Parquet file, the reader keeps `__field_mapping`, the
 physical columns that can contain the requested keys, and `__overflow` when
 needed. Older files with ordinary MAPs still work. The amount of data skipped
 depends on key placement and how the reader combines byte ranges.
 
-The scan keeps the full MAP if a filter or join condition uses that column.
-This also applies when a filter refers to a projected value through
-`DISTINCT`, `UNNEST`, a window function, or a join. For example, if
-DataFusion rewrites an `IN` subquery as a semi join, the scan keeps the
-full MAP for any column that supplies a join key.
+The scan keeps the full MAP for join conditions and for indirect filter
+dependencies through `LIMIT`, `DISTINCT`, `UNNEST`, aggregates, window
+functions, or joins. This includes a MAP that supplies a join key through
+a grouping expression or an aggregate such as `MAX(features['score'])`.
+The same rule applies when DataFusion rewrites an `IN` subquery as a semi join.
 
 Returning the whole MAP or passing it to `map_keys`, `map_extract`, or
 `element_at` also requires the original MAP, even when the same expression
@@ -675,7 +683,7 @@ Dynamic keys, NULL or empty keys, keys containing `;`, and keys starting with
 `__PAIMON_MAP_SELECTED_KEYS:` are ineligible. A configured field or default
 aggregate function also disables selection for that column. Tables with
 query authorization keep their original read schema. This optimization
-adds no predicate or statistics pushdown.
+adds no Paimon predicate, statistics, or page index pushdown.
 
 ### Variant Usage
 
@@ -3805,7 +3813,7 @@ SELECT * FROM full_text_search('table_name', 'column_name', 'query_text', limit)
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The text column to search |
-| `query_text` | STRING | Search query (Tantivy query syntax) |
+| `query_text` | STRING | Plain text or a full-text JSON query such as `{"match":{"query":"paimon"}}` |
 | `limit` | INT | Maximum number of results (top-k) |
 
 Example:
@@ -3816,7 +3824,40 @@ SELECT * FROM full_text_search('paimon.my_db.docs', 'content', 'paimon search', 
 
 The function searches across all Tantivy full-text index files for the target column, merges results by relevance score, and returns the top-k matching rows. If no matching index is found, an empty result is returned.
 
-Build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)), or with Java Paimon; both write the same format.
+For Data Evolution tables, build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)) or with Java Paimon.
+
+### Primary-key full-text search
+
+On primary-key tables, compaction builds the full-text index. The following
+example uses deletion vectors, which require `local-cache.enabled=true` on the
+catalog for compaction.
+
+```sql
+CREATE TABLE paimon.my_db.pk_docs (
+    id INT NOT NULL, content STRING, PRIMARY KEY (id)
+) WITH (
+    'bucket' = '1',
+    'deletion-vectors.enabled' = 'true',
+    'pk-full-text.index.columns' = 'content'
+);
+INSERT INTO paimon.my_db.pk_docs VALUES (1, 'paimon search'), (2, 'apache paimon');
+CALL sys.compact(table => 'my_db.pk_docs');
+
+SELECT id, _score
+FROM full_text_search('paimon.my_db.pk_docs', 'content', 'paimon', 10)
+ORDER BY _score DESC, id;
+```
+
+Primary-key searches support only `fast` mode (the default). They search
+indexed, compacted rows and apply deletion vectors from the same snapshot.
+Compact again to include new writes and updates. Searches on the configured
+column append a non-null `FLOAT` column named `_score`. Higher scores rank
+first. The names `_score` and `__paimon_search_score` are reserved for these
+searches.
+
+An empty query string raises an error. A valid query with no matches returns
+zero rows. An outer `WHERE` filters the top-k hits, so fewer than k rows can
+remain. An outer `LIMIT` further restricts the result.
 
 ### Rust full-text builder
 
@@ -3863,7 +3904,9 @@ and preserves the original index corpus for BM25 scoring.
 The existing `with_text_column()` / `with_query_text()` API continues to
 accept plain text for the SQL table function. Set prefilters through the Rust
 core builder's `with_filter()` or use an eligible [SQL MATCH filter](#boolean-term-filters).
-Primary-key materialized reads use `execute_read()`.
+For primary-key tables, use `execute_read()` to retrieve all columns or
+`result.new_read_builder().with_projection(&["id"]).read().await?` to read
+selected columns and the score in relevance order.
 
 
 ## Time Travel

@@ -82,6 +82,31 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert blue.latest_snapshot().id() == 1
 
 
+def test_aggregation_fields_matches_sql(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.agg (id INT PRIMARY KEY, total BIGINT) WITH (
+        'bucket'='1', 'merge-engine'='aggregation', 'fields.total.aggregate-function'='sum')""")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("default.agg")
+    sql = pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.default."agg$aggregation_fields"'))
+    native = table.new_system_read("aggregation_fields").read()
+    assert native.schema == sql.schema
+    assert native.to_pylist() == sql.to_pylist()
+    assert table.new_system_read("aggregation_fields").with_limit(1).read().num_rows == 1
+
+    read = table.new_system_read("aggregation_fields").with_projection(["function"])
+    read.with_filter({"method": "equal", "field": "field_name", "literals": ["total"]})
+    assert read.read().to_pylist() == [{"function": "[sum]"}]
+
+    catalog.alter_table("default.agg", json.dumps([
+        dict(action="addColumn", fieldNames=["extra"], dataType="INT"),
+    ]))
+    assert table.new_system_read("aggregation_fields").read().equals(native)
+    refreshed = catalog.get_table("default.agg").new_system_read("aggregation_fields").read()
+    assert refreshed.column("field_name").to_pylist() == ["id", "total", "extra"]
+
+
 def test_physical_files_size_matches_sql(tmp_path, branch_tables):
     main, _, _ = branch_tables
     ctx = SQLContext()
@@ -713,8 +738,21 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert blue.list_snapshot_ids(branch="blue") == [1]
     assert empty.latest_snapshot() is None
     assert [s.id() for s in main.list_snapshots()] == [2, 1]
+    assert [s.id() for s in main.list_snapshots(limit=1)] == [2]
+    assert [s.id() for s in main.list_snapshots(ascending=True, limit=1)] == [1]
+    assert [s.id() for s in main.list_snapshots(ascending=True)] == [1, 2]
+    assert main.list_snapshots(limit=0) == []
     assert [s.id() for s in blue.list_snapshots()] == [1]
     assert empty.list_snapshots() == []
+
+
+def test_snapshot_limit_applies_before_loading_files(branch_tables):
+    main, _, _ = branch_tables
+    # A file outside the requested range must never be deserialized.
+    (Path(main.location()) / "snapshot" / "snapshot-4").write_text("invalid")
+    assert [s.id() for s in main.list_snapshots(ascending=True, limit=2)] == [1, 2]
+    with pytest.raises(ValueError):
+        main.list_snapshots(limit=1)
 
 
 def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
@@ -1452,6 +1490,55 @@ def test_physical_manifest_readers(branch_tables):
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
         main.read_manifest("../other")
+
+
+def test_manifest_data_file_paths(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, pt STRING) PARTITIONED BY (pt)
+        WITH ('bucket'='-1', 'data-file.path-directory'='data')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b'), (2, 'plain')")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (3, 'a/b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    assert table.data_file_paths([]) == []
+    first, second, third = table.read_snapshot_entries(table.latest_snapshot())
+    entries = [second, first, third, first]
+    paths = table.data_file_paths(entries)
+    assert len(paths) == len(entries)
+    assert paths[1] == paths[3]
+    assert sum("/data/pt=a%2Fb/bucket-0/" in path for path in paths[:3]) == 2
+    assert sum("/data/pt=plain/bucket-0/" in path for path in paths[:3]) == 1
+    for entry, path in zip(entries, paths):
+        assert path.endswith("/" + entry.file.file_name)
+        assert table.file_io().exists(path)
+
+
+def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT, PRIMARY KEY (id)) WITH ('bucket'='2')")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1), (2), (3), (4)")
+    table = PaimonCatalog({"warehouse": tmp_path.as_uri()}).get_table("default.t")
+    entries = table.read_snapshot_entries(table.latest_snapshot())
+    assert {entry.bucket for entry in entries} == {0, 1}
+    paths = table.data_file_paths(entries)
+    assert len(paths) == len(entries)
+    for entry, path in zip(entries, paths):
+        assert path.startswith("file:/") and not path.startswith("file:///")
+        assert path.endswith(f"/bucket-{entry.bucket}/{entry.file.file_name}")
+
+
+def test_manifest_data_file_paths_preserve_external_paths(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    external = (tmp_path / "elsewhere").as_uri()
+    ctx.sql(f"""CREATE TABLE paimon.default.t (id INT) WITH ('bucket'='-1',
+        'data-file.external-paths'='{external}', 'data-file.external-paths.strategy'='round-robin')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    entry, = table.read_snapshot_entries(table.latest_snapshot())
+    assert entry.file.external_path is not None
+    assert table.data_file_paths([entry]) == [entry.file.external_path]
 
 
 def test_drop_stats_keeps_primary_key_bounds(tmp_path):

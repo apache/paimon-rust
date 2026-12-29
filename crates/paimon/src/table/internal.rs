@@ -28,7 +28,7 @@ pub use manifest::{read_index_manifest, read_manifest, read_manifest_list, read_
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
-pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
+pub use super::blob_resolver::batch::{read_blob_descriptors, stream_blobs, BlobBatchStream};
 pub use super::blob_resolver::{read_range_views, BlobReadSpan};
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
@@ -48,6 +48,8 @@ pub struct TableView {
     snapshot: Option<crate::spec::Snapshot>,
     dynamic_keys: std::collections::HashSet<String>,
     has_session: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hive_external: bool,
 }
 
 impl TableView {
@@ -58,10 +60,12 @@ impl TableView {
             snapshot: table.travel_snapshot().cloned(),
             dynamic_keys: table.applied_dynamic_option_keys.clone(),
             has_session: table.query_auth_session.is_some(),
+            hive_external: table.hive_external,
         }
     }
 
     pub fn apply(self, table: &mut Table) {
+        table.hive_external = self.hive_external;
         table.branch_reference = self.branch_reference;
         table.time_traveled = self.time_traveled;
         table.travel_snapshot = self
@@ -73,6 +77,19 @@ impl TableView {
             table.query_auth_session = None;
         }
     }
+}
+
+#[cfg(feature = "hive")]
+pub fn is_hive_external(table: &Table) -> bool {
+    table.hive_external
+}
+
+#[cfg(feature = "hive")]
+pub fn hive_table_file_io(
+    catalog: &crate::catalog::HiveCatalog,
+    path: &str,
+) -> crate::Result<crate::io::FileIO> {
+    catalog.table_file_io(path)
 }
 
 pub fn data_file_io(table: &Table) -> &crate::io::FileIO {
@@ -212,6 +229,52 @@ pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super:
     scan.plan_for_update().await
 }
 
+/// Open a table stream and describe its output without polling any batches.
+pub fn read_arrow(
+    read: &super::TableRead<'_>,
+    splits: &[super::DataSplit],
+    include_row_kind: bool,
+) -> crate::Result<(arrow_schema::SchemaRef, super::ArrowRecordBatchStream)> {
+    let stream = if include_row_kind {
+        read.to_arrow_with_row_kind(splits)?
+    } else {
+        read.to_arrow(splits)?
+    };
+    let mut fields = std::borrow::Cow::Borrowed(read.read_type());
+    if include_row_kind {
+        fields
+            .to_mut()
+            .insert(0, super::table_read::row_kind_field());
+    }
+    let mut schema = crate::arrow::build_target_arrow_schema(&fields)?;
+    // The reader has verified that any restricted grant is shared by every split.
+    if let Some(grant) = splits.first().and_then(super::DataSplit::query_auth_grant) {
+        let masks = &grant.rules().masks;
+        if !masks.is_empty() {
+            schema =
+                super::query_auth::mask_schema(&schema, masks, grant.fields(read.table()), &fields);
+        }
+    } else if splits.is_empty() && read.table().schema().core_options().query_auth_enabled() {
+        // An empty plan carries no grant, so any selected field may be masked.
+        schema = std::sync::Arc::new(arrow_schema::Schema::new(
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    Ok((schema, stream))
+}
+
+/// The shard reader consumes its extra row ID internally.
+pub fn shard_arrow_reader(
+    updater: &mut super::ShardTableUpdater,
+) -> crate::Result<(arrow_schema::SchemaRef, super::ArrowRecordBatchStream)> {
+    let schema = crate::arrow::build_target_arrow_schema(&updater.read_type)?;
+    Ok((schema, updater.arrow_reader()?))
+}
+
 /// Only the mutation reader may consume the canonical row ID under a whole-table grant.
 pub fn read_for_merge<'a>(read: super::TableRead<'a>) -> super::TableRead<'a> {
     read.for_update()
@@ -334,6 +397,26 @@ pub fn snapshot_manager_for_branch(
         }
         _ => Ok(manager),
     }
+}
+
+/// Order and limit retained IDs before doing any snapshot file reads.
+/// Use the same concurrency and expiration handling as SnapshotManager::list_all.
+pub async fn list_snapshots(
+    manager: &super::SnapshotManager,
+    ascending: bool,
+    limit: Option<usize>,
+) -> crate::Result<Vec<crate::spec::Snapshot>> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut ids = manager.list_all_ids().await?;
+    if !ascending {
+        ids.reverse();
+    }
+    if let Some(limit) = limit {
+        ids.truncate(limit);
+    }
+    manager.load_snapshots_sorted(ids).await
 }
 
 /// Resolve consumer paths relative to the original table, even on a branch handle.

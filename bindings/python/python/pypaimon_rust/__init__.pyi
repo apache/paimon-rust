@@ -165,8 +165,15 @@ class RowIdReadIndex:
     def __init__(self, splits: Sequence[Split]) -> None: ...
     def __contains__(self, row_id: int) -> bool: ...
     def position_count(self) -> Optional[int]: ...
-    def row_ids_at(self, positions: Sequence[int]) -> List[int]: ...
-    def select(self, row_ids: pyarrow.Int64Array) -> List[Split]: ...
+    def row_ids_at(self, positions: Sequence[int]) -> pyarrow.Int64Array:
+        """Resolve positions in input order, including repeats, for select() and take_indices()."""
+        ...
+    def select(self, row_ids: pyarrow.Int64Array) -> Plan:
+        """Select a plan for TableRead. Use plan.splits() for individual splits.
+
+        The index retains the original file selections. It has no scan snapshot ID.
+        """
+        ...
     @staticmethod
     def take_indices(found: pyarrow.Int64Array, requested: pyarrow.Int64Array) -> pyarrow.Int64Array:
         """Arrow take indices in request order. Returned row IDs must be unique and cover the request."""
@@ -435,8 +442,8 @@ class BlobBatchReader:
 
 class RecordBatchReader:
     @property
-    def schema(self) -> Optional[pyarrow.Schema]:
-        """SQL output schema, or None until the first batch for table and shard reads."""
+    def schema(self) -> pyarrow.Schema:
+        """Output schema before reading, including projections and empty streams."""
         ...
     def project(
         self,
@@ -457,7 +464,12 @@ class RecordBatchReader:
         ...
 
 class TableRead:
-    def read_arrow(self, splits: Sequence[Split], *, parallelism: int | None = None,
+    def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:
+        """Cache projected scalars and one managed BLOB as a nullable struct of file, offset and length.
+        File paths are dictionary encoded. Raises MemoryError if projected metadata exceeds max_bytes.
+        """
+        ...
+    def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
 
@@ -467,7 +479,7 @@ class TableRead:
         and disable background Parquet prefetch. close() cancels pending reads.
         """
         ...
-    def read(self, splits: Sequence[Split], *, parallelism: int | None = None,
+    def read(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
         """Collect read_arrow() batches into a list."""
         ...
@@ -701,6 +713,12 @@ class FileIO:
                     parallelism: Optional[int] = None,
                     max_retained_amplification: float = 2.0) -> List[memoryview]: ...
     def open_blob(self, descriptor: bytes) -> BinaryIO: ...
+    @overload
+    def read_blobs(self, descriptors: pyarrow.StructArray, *,
+                   parallelism: Optional[int] = None) -> List[Optional[bytes]]:
+        """Read dictionary-encoded file, offset and length locations, preserving nulls."""
+        ...
+    @overload
     def read_blobs(self, descriptors: Sequence[bytes], *,
                    parallelism: Optional[int] = None) -> List[bytes]: ...
     def create_blob_presigned_url(
@@ -786,6 +804,9 @@ class Table:
     def read_manifest(self, name: str, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
         ...
+    def data_file_paths(self, entries: Sequence["ManifestEntry"]) -> List[str]:
+        """Resolve physical data paths in entry order, preserving external paths and duplicates."""
+        ...
     def read_snapshot_entries(self, snapshot: Snapshot, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
         ...
@@ -850,13 +871,18 @@ class Table:
     def list_snapshot_ids(self, *, branch: Optional[str] = None) -> List[int]:
         """List persisted snapshot IDs in ascending order without loading the files."""
         ...
-    def list_snapshots(self, *, branch: Optional[str] = None) -> List[Snapshot]:
+    def list_snapshots(self, *, branch: Optional[str] = None, ascending: bool = False,
+                       limit: Optional[int] = None) -> List[Snapshot]:
         """
-        Returns all snapshots ordered newest first (descending by ID).
+        Return snapshots newest first by default. Apply the limit before loading snapshot files.
 
         Warning: This method blocks on a DataFusion runtime.
         Calling this from an active asyncio event loop will result in a panic.
         """
+        ...
+    def commit_snapshot(self, base_snapshot_uuid: Optional[str], snapshot: Snapshot,
+                        statistics_json: str = "[]") -> bool:
+        """Publish on this table's branch. Return False if another writer won."""
         ...
     def rollback_to(self, instant: "Instant") -> None:
         """Roll back this branch to a snapshot ID or a tag."""

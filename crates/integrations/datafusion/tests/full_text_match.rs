@@ -17,9 +17,15 @@
 
 mod common;
 
-use common::{dml_count, exec, setup_sql_context};
+use std::sync::Arc;
+
+use common::{
+    assert_sql_error, collect_id_name_from_batches_in_order, collect_id_name_in_batch_order,
+    create_sql_context, dml_count, exec, setup_sql_context,
+};
 use datafusion::arrow::array::cast::AsArray;
-use datafusion::arrow::datatypes::Int32Type;
+use datafusion::arrow::datatypes::{Float32Type, Int32Type, Int64Type};
+use paimon::{CatalogOptions, FileSystemCatalog, Options};
 use paimon_datafusion::SQLContext;
 
 const BUILD_INDEX: &str = "CALL sys.create_global_index(
@@ -283,7 +289,7 @@ async fn sql_full_text_search_applies_match_before_ranking() {
     ctx.set_current_database("test_db").await.unwrap();
     exec(
         &ctx,
-        r#"CREATE TABLE docs (id INT, content STRING, label STRING) WITH (
+        r#"CREATE TABLE docs (id INT, content STRING, label STRING, _score INT) WITH (
          'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
          'global-index.enabled'='true', 'fields.label.index-options'='{"tokenizer":"raw"}'
         )"#,
@@ -291,10 +297,10 @@ async fn sql_full_text_search_applies_match_before_ranking() {
     .await;
     exec(
         &ctx,
-        "INSERT INTO docs (id, content, label) VALUES
-        (1, 'paimon paimon paimon', 'is active'),
-        (2, 'paimon handles critical errors', 'active'),
-        (3, 'paimon paimon', 'active')",
+        "INSERT INTO docs (id, content, label, _score) VALUES
+        (1, 'paimon paimon paimon', 'is active', 10),
+        (2, 'paimon handles critical errors', 'active', 20),
+        (3, 'paimon paimon', 'active', 30)",
     )
     .await;
     exec(&ctx, BUILD_INDEX).await;
@@ -307,6 +313,13 @@ async fn sql_full_text_search_applies_match_before_ranking() {
     .await;
     let top_hit = "SELECT id FROM full_text_search('test_db.docs', 'content', 'paimon', 1)";
     assert_ids(&ctx, top_hit, &[1]).await;
+    // Global row-ID scans retain the user-defined column.
+    assert_ids(
+        &ctx,
+        "SELECT _score FROM full_text_search('test_db.docs', 'content', 'paimon', 1)",
+        &[10],
+    )
+    .await;
     assert_ids(
         &ctx,
         &format!("{top_hit} WHERE MATCH_ANY(content, 'critical')"),
@@ -326,6 +339,181 @@ async fn sql_full_text_search_applies_match_before_ranking() {
     )
     .await;
     assert_ids(&ctx, &format!("{top_hit} WHERE id = 2"), &[]).await;
+}
+
+async fn setup_pk_docs() -> (tempfile::TempDir, SQLContext) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut options = Options::new();
+    options.set(
+        CatalogOptions::WAREHOUSE,
+        format!("file://{}", tmp.path().join("warehouse").display()),
+    );
+    options.set("local-cache.enabled", "true");
+    options.set(
+        "local-cache.dir",
+        tmp.path().join("cache").to_str().unwrap(),
+    );
+    let ctx = create_sql_context(Arc::new(FileSystemCatalog::new(options).unwrap())).await;
+    exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    ctx.set_current_database("test_db").await.unwrap();
+    exec(
+        &ctx,
+        "CREATE TABLE docs (id INT NOT NULL, name STRING, content STRING, PRIMARY KEY (id))
+         WITH ('bucket'='1', 'write-only'='true', 'deletion-vectors.enabled'='true',
+               'pk-full-text.index.columns'='content')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO docs VALUES
+         (1, 'first', 'paimon supports full text search'),
+         (2, 'second', 'other'),
+         (3, 'third', 'paimon paimon paimon'),
+         (4, 'fourth', 'paimon paimon')",
+    )
+    .await;
+    exec(&ctx, "CALL sys.compact(table => 'test_db.docs')").await;
+    (tmp, ctx)
+}
+
+#[tokio::test]
+async fn sql_pk_full_text_search_projects_in_rank_order() {
+    let (_tmp, ctx) = setup_pk_docs().await;
+    let sql = r#"SELECT name, id FROM full_text_search(
+        'test_db.docs', 'content', '{"match":{"query":"paimon"}}', 2)"#;
+    assert_eq!(
+        collect_id_name_in_batch_order(&ctx, sql).await,
+        [(3, "third".into()), (4, "fourth".into())]
+    );
+}
+
+#[tokio::test]
+async fn sql_pk_full_text_search_applies_filters_and_limits_after_top_k() {
+    let (_tmp, ctx) = setup_pk_docs().await;
+    let sql = "SELECT id FROM full_text_search('test_db.docs', 'content', 'paimon', 2)";
+    assert_ids(&ctx, &format!("{sql} LIMIT 1"), &[3]).await;
+    assert_ids(&ctx, &format!("{sql} LIMIT 1 OFFSET 1"), &[4]).await;
+    assert_ids(&ctx, &format!("{sql} WHERE id = 1"), &[]).await;
+    assert_ids(&ctx, &format!("{sql} WHERE id <> 3 LIMIT 1"), &[4]).await;
+    let count = ctx
+        .sql("SELECT count(*) FROM full_text_search('test_db.docs', 'content', 'paimon', 2)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(count[0].column(0).as_primitive::<Int64Type>().value(0), 2);
+}
+
+#[tokio::test]
+async fn sql_pk_full_text_search_distinguishes_empty_queries_from_no_hits() {
+    let (_tmp, ctx) = setup_pk_docs().await;
+    assert_sql_error(
+        &ctx,
+        "SELECT id FROM full_text_search('test_db.docs', 'content', '', 10)",
+        "Query text cannot be empty",
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        r#"SELECT id, _score FROM full_text_search(
+            'test_db.docs', 'content', '{"match":{"query":"paimon other","operator":"and"}}', 10)"#,
+        &[],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sql_pk_full_text_search_scores_follow_ranked_rows() {
+    let (_tmp, ctx) = setup_pk_docs().await;
+    let search = "full_text_search('test_db.docs', 'content', 'paimon', 3)";
+    let rows = ctx
+        .sql(&format!("SELECT _score, id FROM {search}"))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let rows = arrow_select::concat::concat_batches(&rows[0].schema(), &rows).unwrap();
+    let scores = rows.column(0).as_primitive::<Float32Type>().values();
+    assert_eq!(
+        rows.column(1).as_primitive::<Int32Type>().values(),
+        &[3, 4, 1]
+    );
+    assert!(scores[0] > scores[1] && scores[1] > scores[2] && scores[2] > 0.0);
+    assert_ids(
+        &ctx,
+        &format!("SELECT id FROM {search} ORDER BY _score ASC LIMIT 1"),
+        &[1],
+    )
+    .await;
+    let best = ctx
+        .sql(&format!(
+            "SELECT _score FROM {search} ORDER BY _score DESC LIMIT 1"
+        ))
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        best[0].column(0).as_primitive::<Float32Type>().value(0),
+        scores[0]
+    );
+}
+
+#[tokio::test]
+async fn sql_pk_full_text_search_keeps_the_planned_snapshot_across_compaction() {
+    let (_tmp, ctx) = setup_pk_docs().await;
+    let search = "SELECT id, name FROM full_text_search('test_db.docs', 'content', 'paimon', 2)";
+    let plan = ctx
+        .sql(search)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    exec(&ctx, "DELETE FROM docs WHERE id = 3").await;
+    exec(
+        &ctx,
+        "INSERT INTO docs VALUES (4, 'updated', 'replacement')",
+    )
+    .await;
+    exec(&ctx, "CALL sys.compact(table => 'test_db.docs')").await;
+    let prior = datafusion::physical_plan::collect(plan, ctx.ctx().task_ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_id_name_from_batches_in_order(&prior),
+        [(3, "third".into()), (4, "fourth".into())]
+    );
+    assert_eq!(
+        collect_id_name_in_batch_order(&ctx, search).await,
+        [(1, "first".into())]
+    );
+    assert_eq!(
+        collect_id_name_in_batch_order(
+            &ctx,
+            "SELECT id, name FROM full_text_search('test_db.docs', 'content', 'replacement', 1)",
+        )
+        .await,
+        [(4, "updated".into())]
+    );
+}
+
+#[tokio::test]
+async fn sql_pk_full_text_search_rejects_score_column_collisions() {
+    let (_tmp, ctx) = setup_pk_docs().await;
+    for name in ["_score", "__paimon_search_score"] {
+        exec(&ctx, &format!("ALTER TABLE docs ADD COLUMN {name} REAL")).await;
+        assert_sql_error(
+            &ctx,
+            "SELECT * FROM full_text_search('test_db.docs', 'content', 'paimon', 1)",
+            &format!("reserved column {name}"),
+        )
+        .await;
+        exec(&ctx, &format!("ALTER TABLE docs DROP COLUMN {name}")).await;
+    }
 }
 
 #[tokio::test]

@@ -180,6 +180,43 @@ def rollback_table(transport, tmp_path):
     return server, table
 
 
+def test_commit_prepared_snapshot_uses_rest_branch_identity(transport, tmp_path):
+    server, catalog = transport
+    branch = "t$branch_dev"
+    snapshot = catalog.load_snapshot(("db", branch)).snapshot()
+    server.body = dict(id="dev-id", name=branch, schemaId=2, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                   partitionKeys=[], primaryKeys=[], options={}))
+    table = catalog.get_table(("db", branch))
+    server.requests.clear()
+    server.body = {"success": True}
+    statistics = [dict(spec={"day": "today"}, recordCount=3, fileSizeInBytes=32, fileCount=1,
+                       lastFileCreationTime=123, totalBuckets=1)]
+    assert table.commit_snapshot("base-uuid", snapshot, json.dumps(statistics))
+    (method, path, body), = server.requests
+    assert (method, path) == ("POST", "/v1/tenant/databases/db/tables/t%24branch_dev/commit")
+    assert body["tableId"] == "dev-id"
+    assert body["baseSnapshotUuid"] == "base-uuid"
+    assert body["snapshot"]["uuid"] == "snapshot-uuid"
+    assert body["statistics"] == statistics
+
+    server.status, server.body = 403, {"message": "rejected"}
+    with pytest.raises(CatalogError) as caught:
+        table.commit_snapshot("base-uuid", snapshot)
+    assert caught.value.code == 403
+    assert len(server.requests) == 2
+
+
+def test_commit_prepared_snapshot_rejects_another_branch_identity(rollback_table):
+    server, main = rollback_table
+    snapshot = main.latest_snapshot()
+    other = main.copy_with_resolved_schema(main.schema_json(), branch="blue")
+    server.requests.clear()
+    with pytest.raises(ValueError, match="branch"):
+        other.commit_snapshot(None, snapshot)
+    assert not server.requests
+
+
 def test_table_rollback_uses_copied_branch_identity(rollback_table):
     server, main = rollback_table
     blue = main.copy_with_resolved_schema(main.schema_json(), branch="blue")

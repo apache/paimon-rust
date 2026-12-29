@@ -60,6 +60,24 @@ def _append(table, ids, partitions):
     builder.new_commit().commit(_prepare(builder, ids, partitions))
 
 
+def test_plan_pickle_and_direct_read(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    _append(table, [1, 2], [3, 4])
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    restored = pickle.loads(pickle.dumps(plan))
+    assert restored.snapshot_id() == plan.snapshot_id() == 1
+    assert restored.stats().manifest_entries_read == plan.stats().manifest_entries_read > 0
+    assert [s.partition() for s in restored.splits()] == [s.partition() for s in plan.splits()]
+    reader = builder.new_read()
+    expected = reader.read(plan.splits(), ordered=True)
+    assert reader.read(restored, ordered=True) == expected
+    assert list(reader.read_arrow(restored, ordered=True)) == expected
+    empty = pickle.loads(pickle.dumps(pypaimon_rust.Plan(1, [])))
+    assert empty.snapshot_id() == 1
+    assert reader.read(empty) == []
+
+
 @pytest.mark.parametrize("threshold, storage", [("1mb", "EMBEDDED"), ("0 B", "FILE")])
 def test_file_indexes_system_table(tmp_path, threshold, storage):
     table = _table(tmp_path, options={
@@ -765,3 +783,92 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
     assert file.extra_files == []
     assert context.snapshot.properties() == {'source': 'typed-callback'}
     assert _rows(table) == [1, 2]
+
+
+def test_commit_prepared_snapshot_on_table_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    snapshot = table.latest_snapshot()
+    assert not table.commit_snapshot(None, snapshot)
+    table.create_branch("dev")
+    branch = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t$branch_dev")
+    _append(table, [2], [3])
+    following = table.latest_snapshot()
+    assert not branch.commit_snapshot(None, following)
+    assert branch.latest_snapshot() is None
+    assert branch.commit_snapshot(None, snapshot)
+    assert not branch.commit_snapshot(None, snapshot)
+    assert branch.latest_snapshot().id() == snapshot.id()
+    assert branch.commit_snapshot(snapshot.uuid(), following)
+    assert branch.latest_snapshot().id() == following.id()
+    assert table.list_snapshot_ids() == [1, 2]
+    historical = table.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.commit_snapshot(None, snapshot)
+
+
+def test_prepared_snapshot_cannot_republish_expired_id(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [1])
+    expired = table.latest_snapshot()
+    _append(table, [2], [2])
+    _append(table, [3], [3])
+    directory = Path(table.location()) / "snapshot"
+    for snapshot_id in (1, 2):
+        (directory / f"snapshot-{snapshot_id}").unlink()
+    (directory / "EARLIEST").write_text("3")
+
+    assert not table.commit_snapshot(None, expired)
+    assert table.list_snapshot_ids() == [3]
+    assert (directory / "LATEST").read_text().strip() == "3"
+    assert table.latest_snapshot().id() == 3
+    assert _rows(table) == [1, 2, 3]
+
+
+def test_prepared_snapshot_requires_schema_on_target_branch(tmp_path):
+    table = _table(tmp_path)
+    table.create_branch("dev")
+    branch = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t$branch_dev")
+    change = json.dumps([dict(action="setOption", key="custom", value="v")])
+    table.schema_manager().commit_changes(change)
+    _append(table, [1], [2])
+    snapshot = table.latest_snapshot()
+    assert snapshot.id() == 1
+    assert snapshot.schema_id() == 1
+    assert branch.schema_manager().list_all_ids() == [0]
+
+    with pytest.raises(ValueError, match="Branch 'dev' does not contain schema 1"):
+        branch.commit_snapshot(None, snapshot)
+    assert branch.latest_snapshot() is None
+    assert branch.list_snapshot_ids() == []
+
+    # The referenced schema must exist, but need not be the latest version.
+    branch.schema_manager().commit_changes(change)
+    branch.schema_manager().commit_changes(json.dumps([dict(action="setOption", key="custom", value="new")]))
+    assert branch.schema_manager().list_all_ids() == [0, 1, 2]
+    assert branch.commit_snapshot(None, snapshot)
+    assert _rows(branch) == [1]
+
+
+def test_prepared_snapshot_requires_existing_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    missing = table.copy_with_resolved_schema(table.schema_json(), branch="missing")
+    with pytest.raises(ValueError, match="Branch 'missing' does not exist"):
+        missing.commit_snapshot(None, table.latest_snapshot())
+    assert not list(tmp_path.rglob("branch-missing"))
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"query-auth.enabled": "true"}, "query-auth.enabled"),
+    ({"type": "format-table"}, "Format Table"),
+    ({"type": "iceberg-table"}, "iceberg-table"),
+])
+def test_prepared_snapshot_requires_writable_file_store(tmp_path, options, reason):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    schema = json.loads(table.schema_json())
+    schema["options"].update(options)
+    view = table.copy_with_resolved_schema(json.dumps(schema))
+    with pytest.raises(NotImplementedError, match=reason):
+        view.commit_snapshot(None, table.latest_snapshot())

@@ -355,3 +355,110 @@ async fn sequence_group_delete_matches_java_across_commits_and_projection() {
         );
     }
 }
+
+const FIRST_NON_NULL_FIELDS: [&str; 4] = ["id", "seq", "metric", "other"];
+
+/// Values of (seq, metric, other).
+type FirstNonNullRow = [Option<i32>; 3];
+
+async fn first_non_null_table(path: &str) -> Table {
+    let mut builder = Schema::builder();
+    for field in FIRST_NON_NULL_FIELDS {
+        builder = builder.column(field, DataType::Int(IntType::new()));
+    }
+    let schema = builder
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("file.format", "parquet")
+        .option("merge-engine", "partial-update")
+        .option("fields.seq.sequence-group", "metric,other")
+        .option("fields.metric.aggregate-function", "first_non_null_value")
+        .build()
+        .unwrap();
+    let (file_io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&file_io, path).await;
+    persist_table_schema(&file_io, path, table.schema()).await;
+    table
+}
+
+fn first_non_null_batch(rows: &[FirstNonNullRow]) -> RecordBatch {
+    let mut columns: Vec<Arc<dyn Array>> = vec![Arc::new(Int32Array::from(vec![1; rows.len()]))];
+    columns.extend((0..3).map(|index| {
+        Arc::new(Int32Array::from(
+            rows.iter().map(|row| row[index]).collect::<Vec<_>>(),
+        )) as Arc<dyn Array>
+    }));
+    let fields = FIRST_NON_NULL_FIELDS
+        .into_iter()
+        .map(|name| ArrowField::new(name, ArrowDataType::Int32, name != "id"))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+}
+
+#[tokio::test]
+async fn first_non_null_value_ignores_older_null_and_takes_older_value() {
+    // The first case is the snapshot that Java and pypaimon-rust read in
+    // apache/paimon#10990; the others are Java
+    // PartialUpdateMergeFunctionTest.testFirstNonNullValue. Each row is
+    // (seq, metric, other) followed by the row read after committing it.
+    let cases: [&[(FirstNonNullRow, FirstNonNullRow)]; 3] = [
+        &[
+            (
+                [Some(10), Some(70), Some(100)],
+                [Some(10), Some(70), Some(100)],
+            ),
+            ([Some(4), None, Some(40)], [Some(10), Some(70), Some(100)]),
+        ],
+        &[
+            ([Some(2), Some(2), Some(2)], [Some(2), Some(2), Some(2)]),
+            ([Some(1), None, Some(1)], [Some(2), Some(2), Some(2)]),
+            ([Some(0), Some(3), Some(3)], [Some(2), Some(3), Some(2)]),
+        ],
+        &[
+            ([Some(2), None, Some(2)], [Some(2), None, Some(2)]),
+            ([Some(1), Some(3), Some(1)], [Some(2), Some(3), Some(2)]),
+            ([Some(3), Some(4), Some(3)], [Some(3), Some(3), Some(3)]),
+        ],
+    ];
+    let expect = |values: FirstNonNullRow| {
+        std::iter::once(Some(1))
+            .chain(values)
+            .zip(FIRST_NON_NULL_FIELDS)
+            .map(|(value, name)| (name.to_string(), value))
+            .collect::<Vec<_>>()
+    };
+    for (case, steps) in cases.into_iter().enumerate() {
+        // Separate commits keep every version in its own file until the read.
+        let table = first_non_null_table(&format!(
+            "memory:/partial_update_parity/first_non_null_{case}_separate"
+        ))
+        .await;
+        for (step, (row, expected)) in steps.iter().enumerate() {
+            write_batch(&table, &first_non_null_batch(&[*row])).await;
+            assert_eq!(
+                scan_one(&table, None).await,
+                expect(*expected),
+                "case {case}, step {step}"
+            );
+            assert_eq!(
+                scan_one(&table, Some(&["id", "metric"])).await,
+                vec![("id".into(), Some(1)), ("metric".into(), expected[1])],
+                "projection, case {case}, step {step}"
+            );
+        }
+
+        // One commit merges every version in the write buffer.
+        let table = first_non_null_table(&format!(
+            "memory:/partial_update_parity/first_non_null_{case}_combined"
+        ))
+        .await;
+        let rows = steps.iter().map(|(row, _)| *row).collect::<Vec<_>>();
+        write_batch(&table, &first_non_null_batch(&rows)).await;
+        let expected = steps.last().unwrap().1;
+        assert_eq!(
+            scan_one(&table, None).await,
+            expect(expected),
+            "combined, case {case}"
+        );
+    }
+}

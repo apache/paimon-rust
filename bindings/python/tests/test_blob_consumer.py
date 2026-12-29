@@ -313,6 +313,44 @@ def test_file_io_read_ranges(tmp_path):
         io.read_ranges([(str(path), -1, 2)])
 
 
+def test_read_blob_locations(tmp_path):
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"abcdef")
+    files = pa.array([str(path)] * 3).dictionary_encode()
+
+    def locations(offsets):
+        return pa.StructArray.from_arrays(
+            [files, pa.array(offsets), pa.array([2, 0, 1])], names=["file", "offset", "length"])
+
+    assert io.read_blobs(locations([3, 0, 1])) == [b"de", b"", b"b"]
+    with pytest.raises(TypeError, match="BLOB locations"):
+        io.read_blobs(locations([3, None, 1]))
+    with pytest.raises(ValueError):
+        io.read_blobs(locations([-1, 0, 1]))
+
+
+def test_blob_locations_keep_input_positions_and_read_errors(tmp_path):
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    path = tmp_path / 'data.bin'
+    path.write_bytes(b'abcdef')
+
+    def locations(offsets, lengths):
+        files = pa.array([str(path)] * len(offsets)).dictionary_encode()
+        return pa.StructArray.from_arrays(
+            [files, pa.array(offsets), pa.array(lengths)], names=['file', 'offset', 'length'],
+            mask=pa.array([offset is None for offset in offsets]))
+
+    refs = locations([0, None, 4, 2, 4, 6], [1, None, -1, 0, 2, -1])
+    assert io.read_blobs(refs.slice(1), parallelism=2) == [None, b'ef', b'', b'ef', b'']
+    assert io.read_blobs(refs.slice(1, 1)) == [None]
+    for inputs in (locations([None, -1], [None, 1]), [_file_descriptor(path), _file_descriptor(path, -1, 1)]):
+        with pytest.raises(ValueError, match=r'input indices \[1\].*offset must be non-negative'):
+            io.read_blobs(inputs)
+
+
 def test_open_blob_binary_io(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / "lines.bin"

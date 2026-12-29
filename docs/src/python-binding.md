@@ -119,6 +119,18 @@ Omit both access key options to use environment credentials, OIDC or an ECS
 RAM role. BLOB URL signing uses the same credential precedence and refreshes
 role credentials when their remaining lifetime is too short for the URL.
 
+### Hive Catalog
+
+Read Paimon tables registered in a Hive Metastore over plain Thrift. Catalog DDL is unsupported.
+
+```python
+catalog = PaimonCatalog({
+    "metastore": "hive",
+    "uri": "thrift://hms:9083",
+    "warehouse": "/path/to/warehouse",
+})
+```
+
 ### REST Catalog
 
 ```python

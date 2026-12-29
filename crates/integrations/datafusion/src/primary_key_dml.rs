@@ -74,13 +74,15 @@ pub(crate) async fn write_rows(
     let commit = write_builder
         .try_new_commit()
         .map_err(to_datafusion_error)?;
+    let table_schema = paimon::arrow::build_target_arrow_schema(table.schema().fields())
+        .map_err(to_datafusion_error)?;
     let mut writer = write_builder.new_write().map_err(to_datafusion_error)?;
 
     let staged = async {
         let mut stream = input.execute_stream().await?;
         let mut matched_rows = 0;
         while let Some(batch) = stream.next().await {
-            let batch = to_paimon_batch(batch?, false)?;
+            let batch = to_paimon_batch(batch?, &table_schema, false)?;
             matched_rows += batch.num_rows() as u64;
             let schema = batch.schema();
             let mut fields = schema.fields().to_vec();

@@ -21,6 +21,7 @@ use std::collections::{hash_map::Entry, BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use crate::spec::{BinaryRow, DataField, DataFileMeta, DataType, TableSchema};
+use crate::table::data_file_path_factory::java_file_path;
 use crate::table::{DataSplit, Table};
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
@@ -523,14 +524,6 @@ pub(super) fn display_path(path: &str, roots: Option<&FilePathRoots>) -> String 
         }
     }
     java_file_path(path)
-}
-
-fn java_file_path(path: &str) -> String {
-    if let Some((scheme, tail)) = path.split_once(":///") {
-        format!("{scheme}:/{tail}")
-    } else {
-        path.to_string()
-    }
 }
 
 fn data_file_format_identifier(file_name: &str) -> crate::Result<String> {

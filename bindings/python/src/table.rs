@@ -31,6 +31,7 @@ use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
+use crate::commit_callback::PyManifestEntry;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -262,11 +263,17 @@ impl PyTable {
                 options,
             } => {
                 if let Some(catalog) = catalog {
-                    let table = catalog
-                        .get()
-                        .filesystem()?
-                        .table_from_resolved_schema(id, location, schema, branch)
-                        .map_err(to_py_err)?;
+                    let table = if let Some(hive) = catalog.get().as_hive() {
+                        let io = paimon::table::internal::hive_table_file_io(hive, &location)
+                            .map_err(to_py_err)?;
+                        paimon::table::Table::from_resolved_schema(io, id, location, schema, branch)
+                    } else {
+                        catalog
+                            .get()
+                            .filesystem()?
+                            .table_from_resolved_schema(id, location, schema, branch)
+                    }
+                    .map_err(to_py_err)?;
                     Self::from_catalog(table, catalog)
                 } else {
                     Self::from_path_schema(id, location, schema, branch, options)?
@@ -622,6 +629,7 @@ impl PyTable {
     /// Whether the catalog registered this table at an external location.
     fn is_external(&self) -> bool {
         matches!(self.origin.as_ref(), Origin::Rest(_, true))
+            || matches!(&self.source, TableSource::Native(table) if paimon::table::internal::is_hive_external(table))
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<TablePickle> {
@@ -734,7 +742,7 @@ impl PyTable {
         py: Python<'_>,
         name: &str,
         drop_stats: bool,
-    ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+    ) -> PyResult<Vec<PyManifestEntry>> {
         Ok(execute(
             py,
             paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
@@ -744,13 +752,23 @@ impl PyTable {
         .collect())
     }
 
+    fn data_file_paths(
+        &self,
+        py: Python<'_>,
+        entries: Vec<Py<PyManifestEntry>>,
+    ) -> PyResult<Vec<String>> {
+        let table = self.native()?;
+        py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
         py: Python<'_>,
         snapshot: &PySnapshot,
         drop_stats: bool,
-    ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+    ) -> PyResult<Vec<PyManifestEntry>> {
         Ok(execute(
             py,
             paimon::table::internal::read_snapshot_entries(
@@ -1011,13 +1029,38 @@ impl PyTable {
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (*, branch=None))]
-    fn list_snapshots(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PySnapshot>> {
+    #[pyo3(signature = (*, branch=None, ascending=false, limit=None))]
+    fn list_snapshots(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<PySnapshot>> {
         let sm = self.snapshot_manager(branch)?;
-        let snaps = py
-            .detach(|| runtime().block_on(sm.list_all()))
-            .map_err(to_py_err)?;
-        Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+        let snapshots = execute(
+            py,
+            paimon::table::internal::list_snapshots(&sm, ascending, limit),
+        )?;
+        Ok(snapshots.into_iter().map(PySnapshot::new).collect())
+    }
+
+    /// Publish an already prepared snapshot on the table's own branch.
+    #[pyo3(signature = (base_snapshot_uuid, snapshot, statistics_json="[]"))]
+    fn commit_snapshot(
+        &self,
+        py: Python<'_>,
+        base_snapshot_uuid: Option<&str>,
+        snapshot: &PySnapshot,
+        statistics_json: &str,
+    ) -> PyResult<bool> {
+        let statistics: Vec<paimon::spec::PartitionStatistics> =
+            crate::catalog::decode(statistics_json)?;
+        execute(
+            py,
+            self.native()?
+                .commit_snapshot(base_snapshot_uuid, &snapshot.inner, &statistics),
+        )
     }
 
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
