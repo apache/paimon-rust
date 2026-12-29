@@ -566,20 +566,17 @@ async fn workers_do_not_scan_unassigned_legacy_shards() {
     assert_eq!(result.row_ids().unwrap().scores, vec![0.5, 0.02]);
 }
 
-#[tokio::test]
-async fn planning_rejects_conflicting_legacy_metrics_before_dispatch() {
+async fn legacy_metric_manifest(
+    table: &Table,
+    tail: &RecordBatch,
+) -> (String, Vec<paimon::spec::IndexManifestEntry>) {
     use paimon::spec::IndexManifest;
-
-    let table = metric_table("memory:/mixed-legacy-tail", 2).await;
-    metric_builder(&table, "ivf-flat", "inner_product")
+    metric_builder(table, "ivf-flat", "inner_product")
         .execute()
         .await
         .unwrap();
-    let sq = metric_builder(&table, "ivf-sq", "l2")
-        .build()
-        .await
-        .unwrap();
-    append_metric_batch(&table).await;
+    let sq = metric_builder(table, "ivf-sq", "l2").build().await.unwrap();
+    write_batch(table, tail).await;
 
     // Simulate old range shards with different metrics stored only in the file headers.
     let manager = table.snapshot_manager();
@@ -606,6 +603,15 @@ async fn planning_rejects_conflicting_legacy_metrics_before_dispatch() {
             .unwrap()
             .index_meta = Some(b"{}".to_vec());
     }
+    (path, entries)
+}
+
+#[tokio::test]
+async fn planning_rejects_conflicting_legacy_metrics_before_dispatch() {
+    use paimon::spec::IndexManifest;
+
+    let table = metric_table("memory:/mixed-legacy-tail", 2).await;
+    let (path, mut entries) = legacy_metric_manifest(&table, &metric_batch()).await;
     let mut query = table.new_vector_search_builder();
     query
         .with_vector_column("embedding")
@@ -628,6 +634,72 @@ async fn planning_rejects_conflicting_legacy_metrics_before_dispatch() {
         );
         entries.reverse();
     }
+}
+
+#[tokio::test]
+async fn raw_worker_uses_metric_from_selected_partition() {
+    use paimon::spec::{Datum, IndexManifest, IntType, PredicateBuilder};
+
+    let path = "memory:/partitioned-metrics";
+    let schema = vector_schema()
+        .column("pt", DataType::Int(IntType::new()))
+        .partition_keys(["pt"])
+        .build()
+        .unwrap();
+    let (io, table) = memory_table(path, TableSchema::new(0, &schema));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    let batch = |pt: i32| {
+        RecordBatch::try_from_iter([
+            ("embedding", metric_batch().column(0).clone()),
+            (
+                "pt",
+                Arc::new(arrow_array::Int32Array::from(vec![pt; 2])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap()
+    };
+    write_batch(&table, &batch(0)).await;
+    write_batch(&table, &batch(1)).await;
+    let (manifest, mut entries) = legacy_metric_manifest(&table, &batch(1)).await;
+    let search = |pt, start| {
+        let mut query = table.new_vector_search_builder();
+        query
+            .with_vector_column("embedding")
+            .with_query_vector(vec![1.])
+            .with_limit(2)
+            .with_row_range(paimon::table::RowRange::new(start, start + 1))
+            .with_filter(
+                PredicateBuilder::new(table.schema().fields())
+                    .equal("pt", Datum::Int(pt))
+                    .unwrap(),
+            )
+            .with_options(HashMap::from([(
+                "vector-index.search-mode".into(),
+                "full".into(),
+            )]));
+        query
+    };
+    for _ in 0..2 {
+        IndexManifest::write(&io, &manifest, &entries)
+            .await
+            .unwrap();
+        let query = search(1, 4);
+        let plan = query.new_scan().unwrap().plan().await.unwrap();
+        let wire = serde_json::to_vec(&raw_only_plan(&plan)).unwrap();
+        for work in [plan, serde_json::from_slice(&wire).unwrap()] {
+            let result = query.new_read().unwrap().read(work).await.unwrap();
+            let hits = result.row_ids().unwrap();
+            assert_eq!(hits.row_ids, vec![4, 5]);
+            assert_eq!(hits.scores, vec![0.5, 0.02]);
+        }
+        entries.reverse();
+    }
+
+    // No local shard can disambiguate the column metric for a new partition.
+    write_batch(&table, &batch(2)).await;
+    let error = search(2, 6).execute().await.err().unwrap();
+    assert!(error.to_string().contains("different metrics"), "{error}");
 }
 
 #[tokio::test]

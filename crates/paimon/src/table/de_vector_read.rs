@@ -1762,7 +1762,8 @@ async fn evaluate_batch_vector_search_with_executor(
                 RawVectorMetric::Cosine
             } else {
                 if !has_local_index && (sources.is_some() || evaluation.filter.is_some()) {
-                    resolve_missing_metric(table, field_id, &metric_check).await?;
+                    resolve_missing_metric(table, field_id, evaluation.filter, &metric_check)
+                        .await?;
                 }
                 resolve_raw_vector_metric_resolved(
                     evaluation,
@@ -2511,15 +2512,39 @@ async fn resolve_raw_vector_metric(
     .await
 }
 
-// A raw-only split or a pruned partition can lack a local index. The planner
-// checked shard compatibility before dispatch, so one populated shard suffices.
+// A raw-only worker must apply the same partition predicate as the planner
+// before consulting the pinned manifest for a scoring metric.
 async fn resolve_missing_metric(
     table: &super::SnapshotRead,
     field_id: i32,
+    filter: Option<&Predicate>,
     check: &VectorMetricCheck,
 ) -> crate::Result<()> {
-    let entries = super::de_vector_scan::read_vector_index_entries(table).await?;
-    let (candidates, _) = centroid::plan(&vector_candidates(&entries, field_id))?;
+    use super::de_vector_scan::{read_vector_index_entries, vector_partition_filter};
+
+    let entries = read_vector_index_entries(table).await?;
+    let all = vector_candidates(&entries, field_id);
+    let mut selected = Vec::new();
+    if let Some(partition) = filter.and_then(|p| vector_partition_filter(table, p)) {
+        for entry in &all {
+            if partition.matches_entry(&entry.partition)? {
+                selected.push(*entry);
+            }
+        }
+        // With no shard in this partition, only an unambiguous column metric is safe.
+        if selected.is_empty()
+            && super::vector_search_common::find_metric_conflict(table, all.clone(), None)
+                .await?
+                .is_some()
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Cannot merge vector indexes with different metrics".into(),
+                source: None,
+            });
+        }
+    }
+    let candidates = if selected.is_empty() { all } else { selected };
+    let (candidates, _) = centroid::plan(&candidates)?;
     for entry in candidates {
         if let Some(metric) =
             read_persisted_vector_metric(table.file_io(), table.location(), entry).await?

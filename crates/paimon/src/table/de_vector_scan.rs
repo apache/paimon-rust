@@ -316,14 +316,7 @@ impl Scan for DeVectorScan {
         let manifest_start = timing_enabled.then(Instant::now);
         plan.index_entries = read_vector_index_entries(&plan.table).await?;
         if let Some(filter) = &self.filter {
-            let (partition, _) = split_partition_and_data_predicates(
-                filter.clone(),
-                plan.table.schema().fields(),
-                plan.table.schema().partition_keys(),
-            );
-            if let Some(partition) = partition {
-                let fields = plan.table.schema().partition_fields();
-                let partition = PartitionFilter::from_predicate(partition, &fields);
+            if let Some(partition) = vector_partition_filter(&plan.table, filter) {
                 let mut entries = Vec::with_capacity(plan.index_entries.len());
                 for entry in plan.index_entries {
                     if partition.matches_entry(&entry.partition)? {
@@ -342,6 +335,19 @@ impl Scan for DeVectorScan {
         plan.skip_search = false;
         Ok(plan)
     }
+}
+
+pub(super) fn vector_partition_filter(
+    table: &super::SnapshotRead,
+    filter: &Predicate,
+) -> Option<PartitionFilter> {
+    let schema = table.schema();
+    let (partition, _) = split_partition_and_data_predicates(
+        filter.clone(),
+        schema.fields(),
+        schema.partition_keys(),
+    );
+    partition.map(|p| PartitionFilter::from_predicate(p, &schema.partition_fields()))
 }
 
 pub(super) async fn read_vector_index_entries(
