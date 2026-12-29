@@ -30,7 +30,7 @@ use datafusion_ffi::catalog_provider::FFI_CatalogProvider;
 use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use paimon::api::rest_api::RESTApi;
 use paimon::api::PagedList;
-use paimon::catalog::{FileSystemCatalog, Identifier, ParsedObjectName, RESTCatalog};
+use paimon::catalog::{FileSystemCatalog, HiveCatalog, Identifier, ParsedObjectName, RESTCatalog};
 use paimon::spec::{Schema, SchemaChange};
 use paimon::table::{RESTEnv, RestTableMetadata};
 use paimon::{Catalog, CatalogFactory, Options};
@@ -118,6 +118,10 @@ impl PaimonCatalog {
             .as_any()
             .and_then(|catalog| catalog.downcast_ref::<FileSystemCatalog>())
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
+    }
+
+    pub(crate) fn as_hive(&self) -> Option<&HiveCatalog> {
+        self.catalog.as_any()?.downcast_ref::<HiveCatalog>()
     }
 
     fn as_rest(&self) -> Option<&RESTCatalog> {

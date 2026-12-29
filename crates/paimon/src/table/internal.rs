@@ -28,7 +28,7 @@ pub use manifest::{read_index_manifest, read_manifest, read_manifest_list, read_
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
-pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
+pub use super::blob_resolver::batch::{read_blob_descriptors, stream_blobs, BlobBatchStream};
 pub use super::blob_resolver::{read_range_views, BlobReadSpan};
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
@@ -48,6 +48,8 @@ pub struct TableView {
     snapshot: Option<crate::spec::Snapshot>,
     dynamic_keys: std::collections::HashSet<String>,
     has_session: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    hive_external: bool,
 }
 
 impl TableView {
@@ -58,10 +60,12 @@ impl TableView {
             snapshot: table.travel_snapshot().cloned(),
             dynamic_keys: table.applied_dynamic_option_keys.clone(),
             has_session: table.query_auth_session.is_some(),
+            hive_external: table.hive_external,
         }
     }
 
     pub fn apply(self, table: &mut Table) {
+        table.hive_external = self.hive_external;
         table.branch_reference = self.branch_reference;
         table.time_traveled = self.time_traveled;
         table.travel_snapshot = self
@@ -73,6 +77,19 @@ impl TableView {
             table.query_auth_session = None;
         }
     }
+}
+
+#[cfg(feature = "hive")]
+pub fn is_hive_external(table: &Table) -> bool {
+    table.hive_external
+}
+
+#[cfg(feature = "hive")]
+pub fn hive_table_file_io(
+    catalog: &crate::catalog::HiveCatalog,
+    path: &str,
+) -> crate::Result<crate::io::FileIO> {
+    catalog.table_file_io(path)
 }
 
 pub fn data_file_io(table: &Table) -> &crate::io::FileIO {

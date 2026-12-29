@@ -377,6 +377,16 @@ def test_certificate_verification_failure_is_not_retried(tmp_path, monkeypatch):
         thread.join()
 
 
+def test_hive_catalog_is_read_only(tmp_path):
+    catalog = PaimonCatalog({
+        "metastore": "hive",
+        "uri": "thrift://127.0.0.1:9083",
+        "warehouse": str(tmp_path),
+    })
+    with pytest.raises(NotImplementedError, match="Hive catalog is read-only"):
+        catalog.drop_table("db.t")
+
+
 def test_filesystem_branch_ddl(tmp_path):
     native = PaimonCatalog({"warehouse": str(tmp_path)})
     schema = tmp_path / "db.db" / "t" / "schema"

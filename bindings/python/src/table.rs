@@ -263,11 +263,17 @@ impl PyTable {
                 options,
             } => {
                 if let Some(catalog) = catalog {
-                    let table = catalog
-                        .get()
-                        .filesystem()?
-                        .table_from_resolved_schema(id, location, schema, branch)
-                        .map_err(to_py_err)?;
+                    let table = if let Some(hive) = catalog.get().as_hive() {
+                        let io = paimon::table::internal::hive_table_file_io(hive, &location)
+                            .map_err(to_py_err)?;
+                        paimon::table::Table::from_resolved_schema(io, id, location, schema, branch)
+                    } else {
+                        catalog
+                            .get()
+                            .filesystem()?
+                            .table_from_resolved_schema(id, location, schema, branch)
+                    }
+                    .map_err(to_py_err)?;
                     Self::from_catalog(table, catalog)
                 } else {
                     Self::from_path_schema(id, location, schema, branch, options)?
@@ -623,6 +629,7 @@ impl PyTable {
     /// Whether the catalog registered this table at an external location.
     fn is_external(&self) -> bool {
         matches!(self.origin.as_ref(), Origin::Rest(_, true))
+            || matches!(&self.source, TableSource::Native(table) if paimon::table::internal::is_hive_external(table))
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<TablePickle> {
