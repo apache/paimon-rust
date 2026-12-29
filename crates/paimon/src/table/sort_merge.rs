@@ -853,6 +853,13 @@ impl PartialUpdateMergeFunction {
                             {
                                 current_delete_row = true;
                                 meet_delete = true;
+                                // Start fresh for a reinsert, but keep the DELETE payload
+                                // as the initial row for subsequent sparse updates.
+                                if let Some(aggregators) = aggregators.as_mut() {
+                                    for aggregator in aggregators.iter_mut().flatten() {
+                                        aggregator.reset();
+                                    }
+                                }
                                 Self::replace_with_source(
                                     &mut selected_by_col,
                                     aggregators.as_mut().map(|guard| guard.as_mut_slice()),

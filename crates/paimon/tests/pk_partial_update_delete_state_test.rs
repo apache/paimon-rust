@@ -274,6 +274,33 @@ async fn delete_state_survives_subsequent_retractions() {
 }
 
 #[tokio::test]
+async fn whole_row_delete_restarts_first_value_aggregation() {
+    let left = |kind, sequence, value| event(kind, (Some(sequence), value), (None, None), None);
+    let delete = left(RowKind::Delete, 11, None);
+    let restored = left(RowKind::Insert, 12, Some(80));
+    for function in ["first_non_null_value", "first_value"] {
+        let mut options = group_options(false, false);
+        options.push(("fields.left_value.aggregate-function", function));
+        for mut events in [
+            vec![left(RowKind::Insert, 10, Some(70)), delete],
+            // The first value came from an older input.
+            vec![
+                left(RowKind::Insert, 10, None),
+                left(RowKind::Insert, 4, Some(70)),
+                delete,
+            ],
+        ] {
+            // Exercise the reset in both the reader and the write buffer.
+            assert_deleted_then_restored(&options, &events, restored, restored.values).await;
+            let table = table(&options).await;
+            events.push(restored);
+            write(&table, &events).await;
+            assert_projections(&table, Some(restored.values), 0).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn whole_row_delete_drops_update_before_payload() {
     // After a DELETE, an UPDATE_BEFORE keeps the row removed. The next add
     // starts a new row (Java PR 11711), so the UPDATE_BEFORE fields do not
