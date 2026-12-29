@@ -1038,6 +1038,24 @@ impl PyTable {
         Ok(snapshots.into_iter().map(PySnapshot::new).collect())
     }
 
+    /// Publish an already prepared snapshot on the table's own branch.
+    #[pyo3(signature = (base_snapshot_uuid, snapshot, statistics_json="[]"))]
+    fn commit_snapshot(
+        &self,
+        py: Python<'_>,
+        base_snapshot_uuid: Option<&str>,
+        snapshot: &PySnapshot,
+        statistics_json: &str,
+    ) -> PyResult<bool> {
+        let statistics: Vec<paimon::spec::PartitionStatistics> =
+            crate::catalog::decode(statistics_json)?;
+        execute(
+            py,
+            self.native()?
+                .commit_snapshot(base_snapshot_uuid, &snapshot.inner, &statistics),
+        )
+    }
+
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
         execute(py, self.native()?.rollback_to(&instant.inner))
     }
