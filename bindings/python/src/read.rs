@@ -1246,7 +1246,15 @@ impl PyTableRead {
         parallelism: Option<usize>,
         ordered: bool,
     ) -> PyResult<ArrowRecordBatchStream> {
-        let splits = extract_splits(splits)?;
+        let plan;
+        let owned;
+        let splits = if let Ok(value) = splits.cast::<PyPlan>() {
+            plan = value.try_borrow()?;
+            plan.inner.splits()
+        } else {
+            owned = extract_splits(splits)?;
+            owned.as_slice()
+        };
         py.detach(|| {
             let mut builder = self.table.new_read_builder();
             if self.full_scan {
@@ -1279,7 +1287,7 @@ impl PyTableRead {
             } else {
                 let policy = default_split_policy(
                     &read,
-                    &splits,
+                    splits,
                     self.filter.is_some() && self.limit.is_none(),
                 );
                 let read = if policy.budget_strings {
@@ -1299,7 +1307,7 @@ impl PyTableRead {
                 read
             };
             let splits = runtime()
-                .block_on(read.authorize_splits(&splits))
+                .block_on(read.authorize_splits(splits))
                 .map_err(to_py_err)?;
             if self.include_row_kind {
                 read.to_arrow_with_row_kind(&splits).map_err(to_py_err)
@@ -1525,6 +1533,25 @@ impl PyPlan {
         Ok(Self {
             inner: paimon::table::Plan::from_splits(snapshot_id, splits),
         })
+    }
+
+    /// Keep the complete native selections and scan counters in one opaque pickle payload.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Py<PyBytes>,))> {
+        let py = slf.py();
+        let inner = &slf.borrow().inner;
+        let bytes = py
+            .detach(|| serde_json::to_vec(inner))
+            .map_err(|err| PyValueError::new_err(format!("Cannot serialize plan: {err}")))?;
+        let restore = slf.get_type().getattr("_restore")?.unbind();
+        Ok((restore, (PyBytes::new(py, &bytes).unbind(),)))
+    }
+
+    #[staticmethod]
+    fn _restore(py: Python<'_>, state: &[u8]) -> PyResult<Self> {
+        let inner = py
+            .detach(|| serde_json::from_slice(state))
+            .map_err(|err| PyValueError::new_err(format!("Invalid plan: {err}")))?;
+        Ok(Self { inner })
     }
 
     /// Snapshot selected by the scan, even when pruning produces no splits.
