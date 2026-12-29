@@ -97,6 +97,12 @@ pub struct paimon_result_new_read {
 }
 
 #[repr(C)]
+pub struct paimon_result_system_read {
+    pub read: *mut paimon_system_read,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
 pub struct paimon_result_read_builder {
     pub read_builder: *mut paimon_read_builder,
     pub error: *mut paimon_error,
@@ -111,6 +117,19 @@ pub struct paimon_result_resource_context {
 #[repr(C)]
 pub struct paimon_result_table_scan {
     pub scan: *mut paimon_table_scan,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
+pub struct paimon_result_diff_plan {
+    pub plan: *mut paimon_diff_plan,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
+pub struct paimon_result_diff_pair {
+    pub before: paimon_bytes_array,
+    pub after: paimon_bytes_array,
     pub error: *mut paimon_error,
 }
 

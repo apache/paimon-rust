@@ -153,8 +153,8 @@ impl Table {
         .await?;
         let tags = self.tag_manager();
         if !append {
-            // Tags must go first. After a partial copy a retry may see a prefix
-            // and append the remainder without deleting any target tags.
+            // Remove obsolete tags and changelogs first. After a partial copy
+            // a retry may see a prefix and only append the remainder.
             let obsolete_tags = tags.list_all().await?;
             io.delete_file(&target.latest_hint_path()).await?;
             for (name, snapshot) in obsolete_tags {
@@ -162,6 +162,9 @@ impl Table {
                     tags.delete(&name).await?;
                 }
             }
+            self.changelog_manager()
+                .delete_after(earliest.saturating_sub(1))
+                .await?;
             for id in target_ids.into_iter().filter(|id| *id >= earliest) {
                 target.delete_snapshot(id).await?;
             }

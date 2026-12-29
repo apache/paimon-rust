@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Split, TableType
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, RowIdReadIndex, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -432,6 +432,58 @@ def test_chunk_shuffle_reads_split_local_ranges_across_files():
         assert sorted(value for chunk in chunks for value in chunk) == [1, 2, 3, 4]
 
 
+def test_index_captured_row_id_selections():
+    with tempfile.TemporaryDirectory() as warehouse:
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", {"warehouse": warehouse})
+        ctx.sql("CREATE SCHEMA paimon.rdb")
+        ctx.sql("""CREATE TABLE paimon.rdb.de (id INT, name STRING) WITH (
+            'row-tracking.enabled' = 'true',
+            'data-evolution.enabled' = 'true')""")
+        ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
+            VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
+        table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
+        builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
+        splits = builder.new_scan().plan().splits()
+        index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
+        assert index.position_count() == 3
+        assert index.row_ids_at([2, 1, 0, 1]) == [3, 2, 0, 2]
+        with pytest.raises(IndexError):
+            index.row_ids_at([3])
+        assert 2 in index and 1 not in index
+        assert index.select(pa.array([], type=pa.int64())) == []
+        assert index.select(pa.array([1, 4])) == []
+        with pytest.raises(ValueError, match="null"):
+            index.select(pa.array([1, None]))
+
+        selected = index.select(pa.array([2, 3, 1, 0, 3]).slice(1))
+        rows = pa.Table.from_batches(builder.new_read().read(selected))
+        assert rows.column("id").to_pylist() == [1, 4]
+        assert len(index.select(pa.array([2]))) == 1
+
+        overlap = RowIdReadIndex(splits * 2)
+        assert overlap.position_count() is None
+        with pytest.raises(IndexError):
+            overlap.row_ids_at([0])
+        assert RowIdReadIndex([]).position_count() == 0
+
+
+def test_row_id_take_indices():
+    take = RowIdReadIndex.take_indices
+    found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
+    requested = pa.array([4, 2**63 - 1, 9, 4])
+    assert found.take(take(found, requested)).equals(requested)
+    empty = pa.array([], type=pa.int64())
+    assert take(empty, empty).equals(empty)
+    with pytest.raises(RuntimeError, match="disappeared"):
+        take(found, pa.array([0]))
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        take(pa.array([4, 4]), pa.array([4]))
+    with pytest.raises(RuntimeError, match="Null"):
+        take(found, pa.array([4, None]))
+        assert len(overlap.select(pa.array([3]))) == 2
+
+
 def test_with_row_ranges():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = SQLContext()
@@ -537,10 +589,17 @@ def test_primary_key_sequence_metadata_does_not_require_row_tracking():
         ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 11), (2, 22)")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("pksequence.t")
         builder = table.new_read_builder().with_case_sensitive(False)
+        split = builder.new_scan().plan().splits()[0]
+        assert split.row_count() == 2
+        assert split.merged_row_count() == 2  # One raw-convertible file.
         builder.with_projection(["id", "_sequence_number"])
         builder.with_filter({"method": "equal", "field": "_sequence_number", "literals": [1]})
         result = pa.Table.from_batches(builder.new_read().read(builder.new_scan().plan().splits()))
         assert result.to_pylist() == [{"id": 2, "_SEQUENCE_NUMBER": 1}]
+        ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 33)")
+        overlap = table.new_read_builder().new_scan().plan().splits()[0]
+        assert overlap.row_count() == 3
+        assert overlap.merged_row_count() is None
 
 
 def test_row_tracking_append_row_ranges_keep_global_row_ids():
@@ -633,6 +692,61 @@ def test_plan_without_filter_succeeds():
         assert len(plan.splits()) >= 1
 
 
+def test_output_projection_is_applied_after_filtering():
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_table_with_data(warehouse)
+        builder = table.new_read_builder().with_filter(
+            {"method": "equal", "field": "name", "literals": ["a"]})
+        splits = builder.new_scan().plan().splits()
+        schema = pa.schema([("a", pa.int32()), ("again", pa.int32())])
+        read = builder.new_read()
+        source = read.read_arrow(splits)
+        reader = source.project(columns={"a": "id", "again": "id"})
+        assert reader is source and reader.schema is None
+        batch = next(reader)
+        assert batch.schema == reader.schema == schema
+        assert batch.to_pylist() == [{"a": 1, "again": 1}]
+        assert next(read.read_arrow(splits).project([])).num_rows == 1
+        repeated = next(read.read_arrow(splits).project(["name", "name"]))
+        assert repeated.schema.names == ["name", "name"]
+        assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
+        other = read.read_arrow(splits)
+        for invalid in ([("x", ["id"])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
+            with pytest.raises(TypeError):
+                other.project(invalid)
+        with pytest.raises(ValueError, match="path"):
+            other.project({"alias": ()})
+        other.project({"alias": "name"}).close()
+        assert other.read_next_batch() is None
+        assert read.read(splits)[0].schema.names == ["id", "name"]
+
+
+def test_output_projection_nested_row_and_map(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    catalog.create_table("d.t", json.dumps({"fields": [
+        {"id": 0, "name": "r", "type": {"type": "ROW", "fields": [
+            {"id": 1, "name": "m", "type": {"type": "MAP", "key": "STRING NOT NULL", "value": "INT"}}
+        ]}}
+    ], "partitionKeys": [], "primaryKeys": [], "options": {}}))
+    table = catalog.get_table("d.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    try:
+        dtype = pa.struct([("m", pa.map_(pa.string(), pa.int32()))])
+        values = pa.array([{"m": [("k", 3), ("k", 5)]}, None, {"m": []}], dtype)
+        writer.write_arrow(pa.record_batch({"r": values}))
+        write.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    batch = next(reader)
+    assert batch.schema == pa.schema([("v", pa.int32())])
+    assert batch.column(0).to_pylist() == [3, None, None]
+
+
 def test_filtered_plan_preserves_snapshot_and_projection():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_string_table(warehouse)
@@ -668,6 +782,7 @@ def test_split_pickle_roundtrip():
         split = splits[0]
         restored = pickle.loads(pickle.dumps(split))
         assert restored.row_count() == split.row_count()
+        assert restored.merged_row_count() == split.merged_row_count() == 3
 
 
 def test_split_wire_roundtrip_reads_same_rows():
@@ -702,6 +817,7 @@ def test_indexed_split_wire_roundtrip_preserves_row_ranges():
         rows = pa.Table.from_batches(builder.new_read().read([restored]))
 
         assert restored.row_count() == 1
+        assert restored.merged_row_count() == 1
         assert rows.column("id").to_pylist() == [2]
 
 
@@ -1305,6 +1421,75 @@ def test_read_arrow_close_is_idempotent_and_stops_iteration():
         assert reader.read_next_batch() is None
         assert list(reader) == []
         reader.close()
+
+
+def test_blob_descriptor_budget_counts_bit_packed_chunks(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (flag BOOLEAN, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    for _ in range(3):
+        ctx.sql("INSERT INTO paimon.db.t (flag, payload) VALUES (true, X'01')")
+    builder = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t").new_read_builder()
+    index = RowIdReadIndex(builder.new_scan().plan().splits())
+    read = builder.new_read()
+    cached = read.preload_blob_descriptors(index, 4096)
+    assert cached["flag"].to_pylist() == [True] * 3
+    assert read.preload_blob_descriptors(index, cached.nbytes).equals(cached)
+    with pytest.raises(MemoryError):
+        read.preload_blob_descriptors(index, cached.nbytes - 1)
+
+
+def test_preload_managed_blob_descriptors(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB, caption STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    for ids, payloads, captions in [([1, 2], [b"a", None], ["first", "second"]),
+                                    ([3, 4], [b"c", b"d"], ["third", "last"])]:
+        write = table.new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch([pa.array(ids, pa.int32()), pa.array(payloads, pa.large_binary()),
+                                            pa.array(captions)], names=["id", "payload", "caption"]))
+        write.new_commit().commit(writer.prepare_commit())
+    builder = table.new_read_builder().with_projection(["payload", "caption", "_ROW_ID"])
+    splits = builder.new_scan().plan().splits()[::-1]
+    assert len(splits) == 2
+    index = RowIdReadIndex(splits)
+    read = builder.new_read()
+    data = read.preload_blob_descriptors(index, 4096)
+    assert data.column_names == ["payload", "caption", "_ROW_ID"]
+    assert data["caption"].to_pylist() == ["third", "last", "first", "second"]
+    assert data["_ROW_ID"].to_pylist() == index.row_ids_at(range(4))
+    locations = data["payload"].chunk(0)
+    assert pa.types.is_dictionary(locations.field("file").type)
+    assert len(locations.field("file").dictionary) == 2
+    assert locations[3].as_py() is None
+    restored = pickle.loads(pickle.dumps(data))
+    refs = restored.take([1, 0, 2, 1])["payload"].to_pylist()
+    ranges = [(r["file"], r["offset"], r["length"]) for r in refs]
+    assert [bytes(b) for b in table.file_io().read_ranges(ranges, parallelism=2)] == [
+        b"d", b"c", b"a", b"d"]
+    assert read.preload_blob_descriptors(index, data.nbytes).equals(data)
+    with pytest.raises(MemoryError, match="descriptor_cache_max_bytes"):
+        read.preload_blob_descriptors(index, data.nbytes - 1)
+    only = table.new_read_builder().with_projection(["payload"]).new_read()
+    assert only.preload_blob_descriptors(index, 4096).column_names == ["payload"]
+    empty = RowIdReadIndex([])
+    assert only.preload_blob_descriptors(empty, 4096).num_rows == 0
+    assert read.preload_blob_descriptors(empty, 4096).schema == data.schema
+    for invalid in (table.new_read_builder().with_limit(1),
+                    table.new_read_builder().with_projection(["id"]),
+                    table.copy({"blob-as-descriptor": "true"}).new_read_builder()):
+        with pytest.raises(ValueError, match="managed BLOB"):
+            invalid.new_read().preload_blob_descriptors(index, 4096)
+    with pytest.raises(ValueError, match="managed BLOB"):
+        read.preload_blob_descriptors(RowIdReadIndex(splits * 2), 4096)
 
 
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
@@ -2413,3 +2598,255 @@ def test_format_table_type_and_uuid(tmp_path):
     table = catalog.get_table(("d", "fmt"))
     assert table.table_type() is TableType.FORMAT_TABLE
     assert table.uuid() == "d.fmt"
+
+
+def test_table_file_io(tmp_path):
+    _make_two_snapshot_table(str(tmp_path))
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("tdb.t")
+    root = table.location() + "/snapshot"
+    io = table.file_io()
+    assert not io.exists(root + "/missing")
+    assert not io.delete(root + "/missing")
+    assert not io.delete(root + "/missing", recursive=True)
+    with pytest.raises(FileNotFoundError):
+        io.get_file_status(root + "/missing")
+    with pytest.raises(FileNotFoundError) as exc:
+        io.list_status(root + "/missing")
+    assert str(exc.value) == root + "/missing"
+    with pytest.raises(FileNotFoundError):
+        io.new_input_stream(root + "/missing")
+    with pytest.raises(IsADirectoryError):
+        io.new_input_stream(root)
+    status = io.get_file_status(root + "/snapshot-1")
+    assert not status.is_dir and status.size > 0
+    assert status.base_name == "snapshot-1"
+    assert status.path in {entry.path for entry in io.list_status(root)}
+    with io.new_input_stream(status.path) as stream:
+        assert stream.read(1) == b"{"
+        assert stream.seek(0, 2) == status.size
+
+    path = table.location() + "/scratch"
+    assert io.mkdirs(path)
+    assert io.get_file_status(path).is_dir
+    with io.new_output_stream(path + "/a") as stream:
+        assert stream.write(b"ab") == 2
+        stream.flush()
+        assert stream.tell() == 2
+        with catalog.file_io().new_input_stream(path + "/a") as reader:
+            assert reader.read() == b"ab"
+        stream.write(b"c")
+    assert catalog.file_io().exists(path + "/a")
+    io.copy_file(path + "/a", path + "/b")
+    with pytest.raises(FileExistsError):
+        io.copy_file(path + "/a", path + "/b")
+    assert not io.rename(path + "/b", path + "/a")
+    assert io.rename(path + "/b", path + "/c")
+    with io.new_input_stream(path + "/c") as stream:
+        assert stream.read() == b"abc"
+    assert io.delete(path + "/a")
+    assert not io.delete(path + "/a")
+    assert io.delete(path, recursive=True)
+    assert not io.exists(path + "/c")
+
+
+def test_file_io_rejects_relative_local_paths(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    source = tmp_path / "data"
+    source.write_bytes(b"keep")
+    for path in ["sample", "./sample", "file:sample", "x" + str(source)]:
+        with pytest.raises(ValueError, match="absolute"):
+            io.exists(path)
+    # The first character must never be dropped to turn a relative path into
+    # the absolute path of an existing file.
+    relative = "x" + str(source)
+    with pytest.raises(ValueError, match="absolute"):
+        io.delete(relative, recursive=True)
+    with pytest.raises(ValueError, match="absolute"):
+        io.rename(str(source), relative)
+    with pytest.raises(ValueError, match="absolute"):
+        io.copy_file(relative, str(tmp_path / "other"))
+    assert source.read_bytes() == b"keep"
+
+
+def test_file_io_preserves_literal_siblings(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    plain, spaced = tmp_path / "data", tmp_path / "data "
+    plain.write_bytes(b"keep")
+    spaced.write_bytes(b"other")
+    (tmp_path / "link").symlink_to(plain)
+    for root in [str(tmp_path), f"file://{tmp_path}"]:
+        entries = {s.base_name: s for s in io.list_status(root)}
+        assert entries["data"].size == 4 and entries["data "].size == 5
+        assert entries["link"].size == io.get_file_status(entries["link"].path).size == 4
+    for path in [str(spaced), f"file://{spaced}"]:
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_input_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_output_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.rename(path, str(tmp_path / "renamed"))
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(str(plain), path, overwrite=True)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(path, str(tmp_path / "copy"))
+    assert plain.read_bytes() == b"keep"
+    assert spaced.read_bytes() == b"other"
+
+
+def test_file_io_output_accepts_buffers(tmp_path):
+    from io import BufferedWriter, TextIOWrapper
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    path = tmp_path / "buffer"
+    with io.new_output_stream(str(path)) as stream:
+        buf = bytearray(b"abc")
+        assert stream.write(buf) == 3
+        buf[0] = ord("x")
+        assert stream.write(memoryview(buf)[1:]) == 2
+        assert stream.tell() == 5
+        with pytest.raises(TypeError):
+            stream.write(3)
+        with BufferedWriter(stream) as buffered:
+            buffered.write(b"end")
+            buffered.flush()
+    assert path.read_bytes() == b"abcbcend"
+    with TextIOWrapper(io.new_output_stream(str(path)), encoding="utf-8") as text:
+        text.write("你好")
+    assert path.read_text(encoding="utf-8") == "你好"
+
+
+def test_file_io_directory_prefix_round_trip():
+    io = PaimonCatalog({"warehouse": "memory:/warehouse/"}).file_io()
+    directory = "memory:/warehouse/folder "
+    child = directory + "/data"
+    assert io.mkdirs(directory)
+    assert io.exists(directory)
+    assert io.get_file_status(directory).is_dir
+    with io.new_output_stream(child) as stream:
+        stream.write(b"hello")
+    assert [s.path for s in io.list_status(directory)] == [child]
+    assert not io.delete(directory)
+    assert io.exists(child)
+    assert io.delete(directory, recursive=True)
+    assert not io.exists(directory)
+
+
+def test_file_io_recursive_delete_preserves_sibling(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    sibling = tmp_path / "data"
+    sibling.write_bytes(b"keep")
+    directory = tmp_path / "data "
+    assert io.mkdirs(str(directory))
+    assert io.exists(str(directory))
+    assert io.get_file_status(str(directory)).is_dir
+    (directory / "item").write_bytes(b"delete")
+    assert not io.delete(str(directory))
+    assert (directory / "item").exists()
+    assert io.delete(str(directory), recursive=True)
+    assert not directory.exists()
+    assert not io.delete(str(directory), recursive=True)
+    assert sibling.read_bytes() == b"keep"
+
+
+def test_file_io_directory_rename(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "item", tmp_path / "folder"
+    dst.mkdir()
+    assert not io.rename(str(src), str(dst))
+    src.write_bytes(b"first")
+    assert io.rename(str(src), str(dst))
+    src.write_bytes(b"second")
+    assert not io.rename(str(src), str(dst))
+    assert (dst / "item").read_bytes() == b"first"
+    assert src.read_bytes() == b"second"
+
+
+def test_file_io_copy_preserves_target_for_invalid_source(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "dir", tmp_path / "data"
+    src.mkdir()
+    dst.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="directory"):
+        io.copy_file(str(src), str(dst), overwrite=True)
+    assert dst.read_bytes() == b"keep"
+    empty = tmp_path / "empty"
+    empty.touch()
+    io.copy_file(str(empty), str(dst), overwrite=True)
+    assert dst.read_bytes() == b""
+
+
+def test_file_io_long_copy_name(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "data", tmp_path / ("x" * 220)
+    src.write_bytes(b"content")
+    io.copy_file(str(src), str(dst))
+    assert dst.read_bytes() == b"content"
+    assert set(tmp_path.iterdir()) == {src, dst}
+
+
+def test_file_io_atomic_without_rename():
+    root = "memory:/warehouse"
+    io = PaimonCatalog({"warehouse": root}).file_io()
+    assert io.mkdirs(root + "/folder")
+    assert not io.try_to_write_atomic(root + "/folder", "hidden")
+    assert io.get_file_status(root + "/folder").is_dir
+    assert io.try_to_write_atomic(root + "/meta", "first")
+    assert not io.try_to_write_atomic(root + "/meta", "second")
+    io.copy_file(root + "/meta", root + "/copy")
+    with io.new_input_stream(root + "/copy") as stream:
+        assert stream.read() == b"first"
+    payload = b"x" * (8 * 1024 * 1024) + b"end"
+    with io.new_output_stream(root + "/large") as stream:
+        stream.write(payload)
+    with pytest.raises(FileExistsError):
+        io.copy_file(root + "/large", root + "/folder")
+    assert io.get_file_status(root + "/folder").is_dir
+    io.copy_file(root + "/large", root + "/large-copy")
+    with io.new_input_stream(root + "/large-copy") as stream:
+        assert stream.read() == payload
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy_file", "write"])
+def test_file_io_concurrent_no_overwrite(tmp_path, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    target = str(tmp_path / "published")
+    sources = [tmp_path / f"source-{i}" for i in range(8)]
+    for src in sources:
+        src.write_bytes(src.name.encode())
+    ready = Barrier(len(sources))
+
+    def publish(src):
+        ready.wait(timeout=10)
+        if operation == "write":
+            return io.try_to_write_atomic(target, src.name)
+        if operation == "rename":
+            return io.rename(str(src), target)
+        try:
+            io.copy_file(str(src), target)
+            return True
+        except FileExistsError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        results = list(pool.map(publish, sources))
+    assert sum(results) == 1
+    winner = sources[results.index(True)]
+    assert (tmp_path / "published").read_bytes() == winner.name.encode()
+    for src in sources:
+        assert src.exists() == (operation != "rename" or src != winner)
+    if operation == "copy_file":
+        other = next(src for src in sources if src != winner)
+        io.copy_file(str(other), target, overwrite=True)
+        assert (tmp_path / "published").read_bytes() == other.name.encode()

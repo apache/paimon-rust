@@ -28,10 +28,12 @@
 
 mod audit_read;
 mod commit_messages;
+mod diff_read;
 mod full_text_search;
 mod memory_pool;
 mod read_type;
 mod routing;
+mod system_read;
 mod table_arrow_schema;
 
 use std::collections::HashMap;

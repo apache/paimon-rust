@@ -49,7 +49,7 @@ pub struct BlobReader {
 /// A signed object GET and its descriptor-relative range metadata.
 /// Treat the URL as a secret. Range is not an object authorization boundary.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub struct PresignedBlob {
+pub struct PresignedBlobRequest {
     pub url: String,
     pub method: String,
     pub headers: HashMap<String, String>,
@@ -140,7 +140,7 @@ impl BlobReader {
         bytes: &[u8],
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
-    ) -> Result<PresignedBlob> {
+    ) -> Result<PresignedBlobRequest> {
         crate::io::validate_presign_read(&range, expires)?;
         let stream = self.open_blob(bytes)?;
         stream.presign(range, expires).await.map_err(|err| {
@@ -192,6 +192,20 @@ impl std::fmt::Debug for BlobStream {
 }
 
 impl BlobStream {
+    /// Open an entire file using the status obtained at open time, with no
+    /// descriptor encoding or additional metadata request on first read.
+    pub fn from_file(file_io: FileIO, status: crate::io::FileStatus) -> Self {
+        Self {
+            file_io,
+            uri: status.path,
+            offset: 0,
+            length: Some(status.size),
+            position: 0,
+            reader: None,
+            limiter: BlobReadLimiter::new(),
+        }
+    }
+
     /// Current position relative to the descriptor start.
     pub fn position(&self) -> u64 {
         self.position
@@ -201,7 +215,7 @@ impl BlobStream {
         &self,
         range: std::ops::Range<u64>,
         expires: std::time::Duration,
-    ) -> Result<PresignedBlob> {
+    ) -> Result<PresignedBlobRequest> {
         let check_length = |length: u64| {
             if range.end > length {
                 return Err(Error::DataInvalid {
@@ -235,7 +249,7 @@ impl BlobStream {
             }
         };
         let request = target.sign(start..end, expires).await?;
-        Ok(PresignedBlob {
+        Ok(PresignedBlobRequest {
             url: request.uri().to_string(),
             method: request.method().to_string(),
             headers: presigned_headers(request.header())?,
@@ -710,6 +724,101 @@ async fn read_blob_groups(
     Ok(grouped_results.into_iter().flatten().collect())
 }
 
+async fn read_span(
+    uri: &str,
+    reader: &Arc<dyn FileRead>,
+    merged: &MergedBlobRead,
+    limiter: &BlobReadLimiter,
+) -> Result<Bytes> {
+    let expected_len = merged.end - merged.start;
+    let _permits = limiter.acquire_read(expected_len, uri).await?;
+    let data =
+        reader
+            .read(merged.start..merged.end)
+            .await
+            .map_err(|e| crate::Error::UnexpectedError {
+                message: format!(
+                    "Failed to read BlobDescriptor URI '{uri}' range {}..{}: {e}",
+                    merged.start, merged.end
+                ),
+                source: Some(Box::new(e)),
+            })?;
+    let actual_len = data.len() as u64;
+    if actual_len != expected_len {
+        return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Failed to read BlobDescriptor URI '{uri}': short read for range {}..{}, expected={expected_len} bytes, actual={actual_len} bytes",
+                            merged.start, merged.end
+                        ),
+                        source: None,
+                    });
+    }
+    Ok(data)
+}
+
+/// A physical read and the requested slices, indexed by their original position.
+#[cfg(feature = "internal-api")]
+pub struct BlobReadSpan {
+    pub data: Bytes,
+    pub slices: Vec<(usize, std::ops::Range<usize>)>,
+    pub selected_bytes: u64,
+}
+
+/// Reuse the descriptor planner and request budget without serializing raw ranges.
+#[cfg(feature = "internal-api")]
+pub async fn read_range_views(
+    reader: BlobReader,
+    ranges: Vec<BlobDescriptor>,
+) -> Result<Vec<BlobReadSpan>> {
+    let mut requests = HashMap::<String, Vec<_>>::new();
+    for (row, desc) in ranges.into_iter().enumerate() {
+        let range = desc.range_spec()?;
+        requests
+            .entry(desc.uri().to_owned())
+            .or_default()
+            .push(BlobReadRequestSpec {
+                row,
+                offset: range.offset(),
+                length: range.length(),
+            });
+    }
+    let limiter = &reader.limiter;
+    let mut spans = Vec::new();
+    for (uri, requests) in requests {
+        let io = reader.file_io_for(&uri)?;
+        let (group, _) = BlobReadGroup::plan(&io, &uri, requests, limiter, u64::MAX).await?;
+        if let Some(group) = group {
+            let uri = sanitize_blob_uri(&group.uri);
+            for merged in group.reads {
+                let source = group.reader.clone();
+                let uri = uri.clone();
+                spans.push(async move {
+                    let data = read_span(&uri, &source, &merged, limiter).await?;
+                    // read_span checked the whole span fits in memory and every member
+                    // was bounded by the planner before merging.
+                    let slices = merged
+                        .requests
+                        .into_iter()
+                        .map(|req| {
+                            let start = (req.offset - merged.start) as usize;
+                            (req.row, start..start + req.length as usize)
+                        })
+                        .collect();
+                    Ok(BlobReadSpan {
+                        data,
+                        slices,
+                        selected_bytes: merged.selected_bytes,
+                    })
+                });
+            }
+        }
+    }
+    stream::iter(spans)
+        .buffer_unordered(limiter.parallelism())
+        .try_collect()
+        .await
+}
+
 async fn read_merged_blob_ranges(
     uri: &str,
     reader: Arc<dyn FileRead>,
@@ -723,31 +832,8 @@ async fn read_merged_blob_ranges(
             let reader = reader.clone();
             let limiter = limiter.clone();
             async move {
-                let expected_len = merged.end - merged.start;
-                let copy_values = expected_len > merged.selected_bytes;
-                let _permits = limiter
-                    .acquire_read(expected_len, &uri)
-                    .await?;
-                let data = reader
-                    .read(merged.start..merged.end)
-                    .await
-                    .map_err(|e| crate::Error::UnexpectedError {
-                        message: format!(
-                            "Failed to read BlobDescriptor URI '{uri}' range {}..{}: {e}",
-                            merged.start, merged.end
-                        ),
-                        source: Some(Box::new(e)),
-                    })?;
-                let actual_len = data.len() as u64;
-                if actual_len != expected_len {
-                    return Err(crate::Error::DataInvalid {
-                        message: format!(
-                            "Failed to read BlobDescriptor URI '{uri}': short read for range {}..{}, expected={expected_len} bytes, actual={actual_len} bytes",
-                            merged.start, merged.end
-                        ),
-                        source: None,
-                    });
-                }
+                let copy_values = merged.end - merged.start > merged.selected_bytes;
+                let data = read_span(&uri, &reader, &merged, &limiter).await?;
                 merged
                     .requests
                     .into_iter()

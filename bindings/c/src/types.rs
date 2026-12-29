@@ -331,6 +331,9 @@ impl TableReadState {
     }
 }
 
+/// Opaque plan whose work units are complete before/after bucket pairs.
+pub struct paimon_diff_plan(pub(crate) paimon::IncrementalPlan);
+
 #[repr(C)]
 pub struct paimon_plan {
     pub inner: *mut c_void,
@@ -346,6 +349,9 @@ pub struct paimon_record_batch_reader {
 pub struct paimon_predicate {
     pub inner: *mut c_void,
 }
+
+/// Opaque handle owning a system table read and its table view.
+pub struct paimon_system_read(pub(crate) paimon::table::SystemRead);
 
 /// Opaque handle owning the table and the full-text search configuration.
 pub struct paimon_full_text_search_builder(

@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 const SELECTOR: &str = "fields.items.index-options";
 
-fn table(automatic: bool, partitioned: bool) -> Table {
+pub(super) fn table(automatic: bool, partitioned: bool) -> Table {
     let fields = vec![
         DataField::new(2, "key".into(), DataType::Int(IntType::new())),
         DataField::new(
@@ -85,7 +85,7 @@ fn batch(table: &Table, json: &str) -> RecordBatch {
         .unwrap()
 }
 
-async fn append(table: &Table, user: &str, rows: &str) {
+pub(super) async fn append(table: &Table, user: &str, rows: &str) {
     let mut writer = TableWrite::new(table, user.into()).unwrap();
     writer.write_arrow_batch(&batch(table, rows)).await.unwrap();
     TableCommit::new(table.clone(), user.into())
@@ -104,7 +104,7 @@ async fn build(table: &Table) -> usize {
         .unwrap()
 }
 
-async fn files(table: &Table) -> Vec<IndexFileMeta> {
+pub(super) async fn files(table: &Table) -> Vec<IndexFileMeta> {
     let manager = table.snapshot_manager();
     let latest = manager.get_latest_snapshot().await.unwrap().unwrap();
     let path = manager.manifest_path(latest.index_manifest().unwrap());
@@ -118,7 +118,12 @@ async fn files(table: &Table) -> Vec<IndexFileMeta> {
     files
 }
 
-async fn matching_ids(table: &Table, child: &str, literal: Datum, search_mode: &str) -> Vec<i32> {
+pub(super) async fn matching_ids(
+    table: &Table,
+    child: &str,
+    literal: Datum,
+    search_mode: &str,
+) -> Vec<i32> {
     let table = table.copy_with_options(HashMap::from([(
         "scalar-index.search-mode".into(),
         search_mode.into(),
@@ -150,7 +155,7 @@ async fn matching_ids(table: &Table, child: &str, literal: Datum, search_mode: &
     ids
 }
 
-fn check_file(file: &IndexFileMeta, source_rows: i64, child_ids: &[i32]) {
+pub(super) fn check_file(file: &IndexFileMeta, source_rows: i64, child_ids: &[i32]) {
     assert_eq!(file.row_count, source_rows);
     let meta = file
         .global_index_meta

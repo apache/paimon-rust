@@ -75,6 +75,7 @@ pub use audit::AuditLogScan;
 mod restore_splits;
 
 mod file_scan;
+mod partition_listing;
 pub use file_scan::FileScanPlan;
 
 /// Path segment for manifest directory under table.
@@ -862,6 +863,35 @@ pub(super) fn merge_manifest_entries(mut entries: Vec<ManifestEntry>) -> Vec<Man
         .collect();
     entries.retain(|e| *e.kind() == FileKind::Add && !deleted.contains(&e.identifier()));
     entries
+}
+
+// TimeTravelUtil compares the actual counts of shared partitions only.
+fn validate_append_diff_buckets(
+    before: &[ManifestEntry],
+    after: &[ManifestEntry],
+) -> crate::Result<()> {
+    fn counts(entries: &[ManifestEntry]) -> HashMap<&[u8], HashSet<i32>> {
+        let mut counts = HashMap::new();
+        for entry in entries {
+            let values = counts.entry(entry.partition()).or_insert_with(HashSet::new);
+            if entry.total_buckets() >= 0 {
+                values.insert(entry.total_buckets());
+            }
+        }
+        counts
+    }
+    let previous = counts(before);
+    for (partition, current) in counts(after) {
+        if let Some(old) = previous.get(partition) {
+            if old.len() != 1 || old != &current {
+                return Err(crate::Error::DataInvalid {
+                    message: "Inconsistent bucket counts in append snapshot diff".into(),
+                    source: None,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether scan-owned pruning still preserves `merged_row_count()` as a safe
@@ -2345,6 +2375,21 @@ impl<'a> PaimonTableScan<'a> {
             if incremental.is_de_diff() {
                 return Ok((incremental.plan_de_diff(stats).await?, None));
             }
+            if let Some((before, after)) = incremental.diff_snapshots() {
+                let options = self.table.schema().core_options();
+                options.ensure_read_authorized()?;
+                if self.table.schema().primary_keys().is_empty() {
+                    let plan = self.plan_append_diff(before, after, stats).await?;
+                    return Ok((self.finish_plan(plan).await?, None));
+                }
+                let splits = incremental
+                    .plan_pk_pairs(before, after)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(left, right)| DataSplit::diff_bucket(left, right))
+                    .collect();
+                return Ok((Plan::new(splits).with_snapshot_id(after.id()), None));
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok((Plan::new(Vec::new()).with_snapshot_id(end), None));
             }
@@ -3193,6 +3238,30 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
+    // Java RawFileSplitRead only consumes files newly present in the end state.
+    async fn plan_append_diff(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+        stats: &mut ScanStats,
+    ) -> crate::Result<Plan> {
+        let options = self.table.schema().core_options();
+        let old = self.plan_manifest_entries(before).await?;
+        let mut added = self
+            .read_filtered_manifest_entries(ManifestListSource::Snapshot(after, None), None, stats)
+            .await?;
+        if options.bucket() != -1 {
+            validate_append_diff_buckets(&old, &added)?;
+        }
+        let old: HashSet<_> = old.into_iter().map(|entry| entry.identifier()).collect();
+        added.retain(|entry| !old.contains(&entry.identifier()));
+        let indexes = self
+            .read_index_manifest_entries(after, false, options.deletion_vectors_enabled())
+            .await?;
+        self.plan_snapshot_from_entries(after.clone(), added, None, indexes, None, &[], stats)
+            .await
+    }
+
     /// Plan before/after full-snapshot states for Diff incremental scan.
     ///
     /// Loads full manifest entries for both snapshots, rejects bucket rescale,
@@ -4023,8 +4092,9 @@ mod tests {
         prune_data_evolution_group_by_read_fields, read_manifest_bytes_with_sidecar,
         retain_index_manifest_entry, retain_index_manifest_entry_for_scan, retain_manifest_buckets,
         retain_manifest_entry_row_ranges, retain_manifest_row_ranges, scan_predicate_field_ids,
-        should_skip_level_zero_for_scan, split_row_ranges_for_files, LimitPushdownAccumulator,
-        ManifestSidecarPruning, PaimonTableScan, ProjectionAnchor, RowRangeIndex, TableScan,
+        should_skip_level_zero_for_scan, split_row_ranges_for_files, validate_append_diff_buckets,
+        LimitPushdownAccumulator, ManifestSidecarPruning, PaimonTableScan, ProjectionAnchor,
+        RowRangeIndex, TableScan,
     };
     use crate::catalog::Identifier;
     use crate::io::FileIOBuilder;
@@ -4427,6 +4497,24 @@ mod tests {
                 (b"b".as_slice(), 0, vec!["b-0.parquet"]),
             ]
         );
+    }
+
+    #[test]
+    fn append_diff_checks_only_shared_partitions() {
+        let entry = |part: u8, buckets| {
+            ManifestEntry::new(
+                FileKind::Add,
+                vec![part],
+                0,
+                buckets,
+                make_evo_file("data", 1, 1, 1, None),
+                2,
+            )
+        };
+        let before = [entry(1, 2), entry(2, 4)];
+        validate_append_diff_buckets(&before, &[entry(1, 2), entry(3, 8)]).unwrap();
+        assert!(validate_append_diff_buckets(&before, &[entry(1, 4)]).is_err());
+        assert!(validate_append_diff_buckets(&before, &[entry(1, 2), entry(1, 4)]).is_err());
     }
 
     #[tokio::test]
@@ -9351,6 +9439,11 @@ mod tests {
             scan = scan.with_file_filters(skip, only_real).unwrap();
             let plan = scan.plan_files().await.unwrap();
             assert_eq!(plan.files().len(), expected);
+            let entries = scan.list_partition_entries().await.unwrap();
+            assert_eq!(
+                entries.iter().map(|entry| entry.file_count).sum::<i64>(),
+                expected as i64
+            );
             assert!(plan
                 .files()
                 .iter()

@@ -166,6 +166,7 @@ pub mod referenced_files;
 pub(crate) mod rest_env;
 mod rollback;
 pub(crate) mod row_id_predicate;
+mod row_id_read_index;
 mod row_kind_generator;
 mod row_position_selection;
 mod row_sidecar;
@@ -226,7 +227,7 @@ use crate::Result;
 use arrow_array::RecordBatch;
 pub use audit_log_table::AuditLogTable;
 pub use batch_vector_search_builder::BatchVectorSearchBuilder;
-pub use blob_resolver::{BlobReader, BlobStream, PresignedBlob};
+pub use blob_resolver::{BlobReader, BlobStream, PresignedBlobRequest};
 pub use branch_manager::BranchManager;
 pub use bucket_router::BucketRouter;
 pub use changelog_manager::ChangelogManager;
@@ -287,6 +288,7 @@ pub use postpone_fixed_bucket_write_builder::PostponeFixedBucketWriteBuilder;
 pub(crate) use read_builder::SnapshotRead;
 pub use read_builder::{ReadBuilder, ReadSnapshot};
 pub use rest_env::{RESTEnv, RestTableMetadata};
+pub use row_id_read_index::RowIdReadIndex;
 pub use scan_stats::ScanStats;
 pub use schema_manager::SchemaManager;
 pub use search_scan_split::SearchScanSplit;
@@ -297,7 +299,7 @@ pub use source::{
     merge_row_ranges, DataSplit, DataSplitBuilder, DeletionFile, PartitionBucket, Plan, RowRange,
 };
 pub use stream_table_scan::StreamTableScan;
-pub use table_commit::TableCommit;
+pub use table_commit::{RowIdRewriteGroup, RowIdRewritePlan, TableCommit};
 pub use table_merge_into::{
     evaluate_merge_actions, MergeActionOutput, MergeActions, MergeAssignment, MergeCondition,
     MergeSource, WhenMatched, WhenNotMatched,
@@ -317,10 +319,7 @@ pub use write_builder::WriteBuilder;
 
 use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
-use crate::spec::{
-    bucket_path, bucket_path_under, scan_selectors, BinaryRow, CoreOptions, DataField,
-    PartitionComputer, Snapshot, TableSchema,
-};
+use crate::spec::{scan_selectors, CoreOptions, DataField, Snapshot, TableSchema};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -540,28 +539,6 @@ impl Table {
         )
     }
 
-    fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
-        let partition_keys = self.schema().partition_keys();
-        let data_location = self.data_file_location();
-        if partition_keys.is_empty() {
-            // Unpartitioned buckets sit directly under the data location.
-            return Ok(bucket_path_under(&data_location, "", bucket));
-        }
-        let options = self.schema().core_options();
-        let computer = PartitionComputer::new(
-            partition_keys,
-            self.schema().fields(),
-            options.partition_default_name(),
-            options.legacy_partition_name(),
-        )?;
-        bucket_path(
-            &data_location,
-            Some(&computer),
-            &BinaryRow::from_serialized_bytes(partition)?,
-            bucket,
-        )
-    }
-
     /// Get the table's schema.
     pub fn schema(&self) -> &TableSchema {
         &self.schema
@@ -644,6 +621,14 @@ impl Table {
 
     pub fn snapshot_manager(&self) -> SnapshotManager {
         SnapshotManager::for_table(self)
+    }
+
+    /// Select the snapshot publisher for this table's catalog.
+    fn new_snapshot_commit(&self, manager: &SnapshotManager) -> Arc<dyn SnapshotCommit> {
+        match &self.rest_env {
+            Some(env) => env.snapshot_commit(),
+            None => Arc::new(RenamingSnapshotCommit::new(manager.clone())),
+        }
     }
 
     pub fn tag_manager(&self) -> TagManager {

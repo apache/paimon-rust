@@ -51,16 +51,17 @@ loop {
 ```
 
 `notify_checkpoint_complete` persists the progress when the scan has a consumer,
-set by table option `consumer-id` or `StreamTableScan::with_consumer_id`. A new
-scan with the same consumer resumes from it. `restore(Some(id))` resumes from a
-checkpoint kept by the caller, and `restore(None)` starts over from consumer
-progress or `scan.mode`.
+set by table option `consumer-id` or `StreamTableScan::with_consumer_id`.
 
 ## Startup Modes
 
-An explicit checkpoint takes precedence over consumer progress, and both take
-precedence over `scan.mode`. Without either, the first plan starts from
-`scan.mode`:
+`restore(Some(id))` takes precedence over consumer progress and `scan.mode`.
+A new scan or a scan reset with `restore(None)` resumes from persisted consumer
+progress by default (`consumer.ignore-progress=false`). Set
+`consumer.ignore-progress=true` to skip reading that progress. The scan still
+persists acknowledged checkpoints.
+
+If consumer progress is absent or ignored, `scan.mode` determines the first plan.
 
 | `scan.mode` | Required option | First plan |
 |-------------|-----------------|------------|
@@ -120,8 +121,13 @@ level. Rows in the other levels arrive later as changelog from compaction.
 
 ## Limitations
 
-- Long-lived changelogs are not read. Restoring a checkpoint older than the
-  earliest snapshot fails.
-- `scan.bounded.watermark`, `streaming.read.snapshot.delay`,
-  `consumer.ignore-progress`, and `streaming-read-overwrite` on primary-key
-  tables are not supported.
+- Changelog follow-up scans look for a retained changelog at the same ID
+  when a snapshot is missing. This applies after explicit `restore`, when
+  resuming from consumer progress, and when snapshots expire during a scan.
+  Initial `from-snapshot` and `from-timestamp` discovery still uses snapshots only.
+- Independent changelog retention is not supported with `changelog-producer=none`.
+  Append tables that stream overwrites also require snapshots.
+- REST query authorization does not support transporting splits for retained
+  changelogs whose snapshots have expired.
+- `scan.bounded.watermark`, `streaming.read.snapshot.delay`, and
+  `streaming-read-overwrite` on primary-key tables are not supported.

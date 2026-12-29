@@ -493,6 +493,64 @@ paimon_error *attach_host_pool(paimon_read_builder *builder, void *ref) {
   Callbacks must be thread-safe and must never unwind across the ABI, call
   back into a consumer or wait for it to free memory.
 
+## Reading a System Table
+
+Open a system table on an existing table handle using its suffix, such as
+`snapshots`, `files` or `file_indexes`. The following function returns a reader
+for the commit kind and row count of snapshot 1. The filter uses a column
+that is absent from the output.
+
+```c
+paimon_result_record_batch_reader snapshot_summary(const paimon_table *table) {
+    paimon_result_system_read opened =
+        paimon_table_new_system_read(table, "snapshots", NULL);
+    if (opened.error) {
+        return (paimon_result_record_batch_reader){.error = opened.error};
+    }
+
+    const char *columns[] = {"commit_kind", "total_record_count", NULL};
+    const char *filter =
+        "{\"kind\":\"LEAF\",\"function\":\"EQUAL\",\"literals\":[1],"
+        "\"transform\":{\"name\":\"FIELD_REF\",\"fieldRef\":{"
+        "\"name\":\"snapshot_id\",\"type\":\"BIGINT\",\"index\":0}}}";
+    paimon_error *error =
+        paimon_system_read_with_projection(opened.read, columns);
+    if (!error) {
+        error = paimon_system_read_with_filter_json(opened.read, filter);
+    }
+    if (!error) {
+        error = paimon_system_read_with_limit(opened.read, 1);
+    }
+    paimon_result_record_batch_reader result = {.error = error};
+    if (!error) {
+        result = paimon_system_read_to_arrow(opened.read);
+    }
+    paimon_system_read_free(opened.read);
+    return result;
+}
+```
+
+- **Snapshot selection.** Pass a pointer to a positive `int64_t` snapshot ID
+  as the third argument to pin data for tables such as `files`. A missing
+  snapshot returns an error. Pass `NULL` to keep the table's scan settings.
+  The table supplies the read schema. History tables such as `snapshots`
+  still list their history, so use a predicate to select a history row.
+- **Projection and filtering.** Column names are exact. A list containing
+  only the terminating `NULL` selects zero columns and preserves row counts.
+  A null list pointer restores all columns. The filter uses Paimon's REST
+  predicate JSON format. Core resolves field names against the full system
+  schema and filters before projection and limit. Each setter replaces its
+  previous value.
+- **Schema and ownership.** `paimon_system_read_export_arrow_schema` writes
+  the projected schema into an initialized, empty `ArrowSchema`. Release it
+  through its release callback. A system read owns its table view, and a
+  returned reader can outlive both handles. Consume and free it as described
+  in [Reading Arrow Record Batches](#reading-arrow-record-batches).
+- **Execution.** Each call executes the whole relation and materializes one
+  batch in memory, including for empty results. Calling it on multiple workers
+  repeats the query. For distributed current-state audit reads over assigned
+  splits, use the audit API below.
+
 ## Current-state Audit Reads
 
 Use `paimon_read_builder_plan_audit` to plan a current-state audit scan from an
@@ -523,10 +581,56 @@ to consume and free it. Attached resource contexts are retained by the stream.
 Apply system-column predicates in the caller; builder predicates address the
 base table's fields.
 
-These APIs read the merged current state, retaining winning delete rows. They
-do not return every historical event and do not execute incremental Delta,
-Changelog or Diff plans. Incremental planning and transport require separate
-interfaces.
+These APIs read the merged current state, retaining winning delete rows.
+Use the streaming entry point below for physical change events.
+
+## Streaming Audit Reads
+
+A worker can execute a bounded set of streaming DataSplits assigned by a
+planner. The planner chooses the snapshot interval `(start, end]`, checks
+retained history and sends the resolved mode with the splits. The worker
+reads only the selected splits and stops at end of input. It never plans the
+interval again or subscribes to later snapshots.
+
+Pass `"delta"` for data files from append snapshots or `"changelog"` for
+persisted changelog files. A DataSplit carries a streaming flag but does not
+identify its source manifest, so the caller must supply the matching mode.
+The reader rejects non-streaming splits and other modes, including `"auto"`
+and `"diff"`. Diff needs paired before and after inputs that a single
+serialized DataSplit cannot represent.
+
+For example, import one assigned DataSplit and use a read created with
+`paimon_read_builder_new_read` on the corresponding base table:
+
+```c
+paimon_result_record_batch_reader read_audit_split(
+    const paimon_table_read *read, const uint8_t *data, uintptr_t len,
+    const char *mode) {
+    paimon_result_plan imported = paimon_plan_from_split_bytes(data, len);
+    if (imported.error != NULL) {
+        return (paimon_result_record_batch_reader){.error = imported.error};
+    }
+    paimon_result_record_batch_reader result =
+        paimon_table_read_to_streaming_audit_log_arrow(
+            read, imported.plan, 0, 1, mode);
+    paimon_plan_free(imported.plan);
+    return result;
+}
+```
+
+For a plan with multiple splits, `offset` and `length` select whole splits
+and stop at the end of the plan. An empty selection returns an empty stream.
+The returned reader can outlive the input handles. Free errors with
+`paimon_error_free`, batches with `paimon_arrow_batch_free` and the reader
+with `paimon_record_batch_reader_free`, including on early cancellation.
+
+Append-only Delta emits `+I`. Primary-key Delta and Changelog expose the
+stored row kinds, so repeated keys and retracts survive the read. A Delta
+file may already have combined updates during writing. Use Changelog when
+you need the events retained by the changelog producer. The output follows
+the same projection rules as current-state audit reads, including system-only
+projections. Index score projection is unsupported. Apply residual predicates
+and the final limit in the caller.
 
 ## Projection and Predicates
 
@@ -584,6 +688,83 @@ and ranges. Combine predicates with `paimon_predicate_and`,
     Do not reuse or free a predicate after passing it to one of these functions.
     A predicate that has not been consumed must be released with
     `paimon_predicate_free`.
+
+## Primary-key Diff reads
+
+Use `paimon_table_plan_diff(table, start, end)` to compare two retained
+snapshot states for the interval `(start, end]`. Equal endpoints give an
+empty plan. Reversed or unavailable endpoints return an error. The
+[core Diff restrictions](incremental-reading.md#diff-restrictions) apply,
+including primary keys, the deduplicate merge engine and no bucket rescaling.
+
+A `paimon_diff_plan` owns complete before/after pairs. Each pair covers one
+partition and bucket. `paimon_diff_plan_num_pairs` counts these work units.
+Create a read on the same table using `paimon_read_builder_new_read`. Both
+read functions take `(read, plan, offset, length)`, where the range selects
+whole pairs and stops at the end of the plan.
+
+| Function | Result |
+| --- | --- |
+| `paimon_table_read_to_diff_arrow` | After images of inserts and updates. Deleted keys are omitted. |
+| `paimon_table_read_to_diff_audit_log_arrow` | Inserts (`+I`), update pairs (`-U`, `+U`) and deletes (`-D`). |
+
+Diff compares full rows before projection. Audit output prepends `rowkind`
+and the optional configured `_SEQUENCE_NUMBER`. An empty user projection
+keeps just these system columns. Index score projection is unsupported.
+
+Both Diff functions return `Unsupported` for a read created with
+`paimon_read_builder_with_filter`. Use an unfiltered read and apply predicates
+and limits to the output. For example, when a name changes from `old` to
+`new`, filtering both snapshots by `name = 'new'` would discard the old row
+and misclassify the update as an insert.
+
+### Distributing a pair
+
+Call `paimon_diff_plan_export_pair(plan, index)` for each zero-based index.
+The result owns two arrays of Java `SplitSerializer` v1 frames. Send **both
+arrays together** to one worker, preserving each frame's length and order.
+Free each exported array with `paimon_bytes_array_free` after copying it.
+The arrays outlive the plan.
+
+A Java planner can also scan each endpoint with `scan.snapshot-id`, group
+the full DataSplits by partition and bucket, and call
+`SplitSerializer.serialize(split)` on each. Use the union of the bucket
+keys from both endpoints. Preserve shared files, the deletion vectors of
+each snapshot and every split in a bucket. Do not prune either side by
+limit, row range or value predicate. The planner must ensure that the two
+snapshots belong to the same table and use compatible bucket layouts.
+
+Java 2.1.0 `IncrementalSplit` can omit shared files and carries only one
+snapshot ID. Passing it directly to the importer fails. For example, a
+changed key can have its old value in a shared file. Omitting that file
+would make the update look like an insert. Java 2.1.0 audit Diff also
+returns the changed after image and retained deletes, while Rust audit
+Diff emits both update images and uses the old row for a delete.
+
+A worker can import one pair without looking up snapshots or replanning:
+
+```c
+paimon_result_record_batch_reader read_diff_pair(
+    const paimon_table_read *read, const paimon_bytes *before, uintptr_t n_before,
+    const paimon_bytes *after, uintptr_t n_after) {
+    paimon_result_diff_plan imported =
+        paimon_diff_plan_from_pair(before, n_before, after, n_after);
+    if (imported.error != NULL) {
+        return (paimon_result_record_batch_reader){.error = imported.error};
+    }
+    paimon_result_record_batch_reader result =
+        paimon_table_read_to_diff_audit_log_arrow(read, imported.plan, 0, 1);
+    paimon_diff_plan_free(imported.plan);
+    return result;
+}
+```
+
+Counts are numbers of frames. Use `NULL, 0` for a bucket absent from one
+endpoint. Both sides empty is invalid. The importer borrows the buffers
+only during the call and validates the snapshot IDs and bucket identity
+present in the pair. It cannot detect omitted files. Release each plan
+with `paimon_diff_plan_free`. The reader owns its inputs and can outlive
+the read and plan. Use the usual Arrow batch, reader and error free functions.
 
 ## Scored full-text search
 

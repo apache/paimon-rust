@@ -88,8 +88,10 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
         self.agg(array.as_ref(), row_idx)
     }
 
-    /// Replace the accumulator cell with a DELETE row's payload. Java resets
-    /// the row here and resets the field aggregators on the next row of the key.
+    /// Replace the accumulator cell with a DELETE row's payload.
+    /// For a whole-row sequence-group DELETE, partial update resets field
+    /// state before installing the payload. Aggregation resets it before
+    /// processing the next non-DELETE row for the key.
     fn replace_with_delete(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
         self.reset();
         self.agg(array, row_idx)
@@ -359,7 +361,9 @@ mod tests {
             new_aggregator("first_non_null_value", "v", &data_type, &options).unwrap();
         first_non_null.agg(&input, 2).unwrap();
         first_non_null.agg_reversed(&input, 3).unwrap();
-        assert!(first_non_null.result().unwrap().is_null(0));
+        let result = first_non_null.result().unwrap();
+        let result = result.as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(result.is_valid(0).then(|| result.value(0)), Some(10));
     }
 
     /// Java's legacy alias must build the very same aggregator, not merely pass

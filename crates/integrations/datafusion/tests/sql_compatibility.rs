@@ -456,3 +456,45 @@ async fn group_concat_formats_single_and_multiple_arguments_consistently() {
         assert_eq!(result[0][0], result[0][1], "{value}: {result:?}");
     }
 }
+
+/// The analyzer coerces CASE and UNION branches after the planner has cast the
+/// source of an INSERT to the column types.
+#[tokio::test]
+async fn insert_casts_branches_coerced_after_planning() {
+    let (_tmp, ctx) = common::setup_sql_context().await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.t (id INT, d DECIMAL(10,2), s STRUCT<x INT, y STRING>)",
+    )
+    .await;
+    let select = "SELECT v AS id, \
+         CASE WHEN v = 1 THEN CAST(1.5 AS DECIMAL(10,2)) ELSE 2.345 END AS d, \
+         CASE WHEN v = 1 THEN named_struct('x', v, 'y', 'a') \
+              ELSE named_struct('x', v, 'y', CAST(v AS STRING)) END AS s \
+         FROM (SELECT CAST(1 AS INT) AS v UNION ALL SELECT 2) AS source";
+    for insert in ["INSERT INTO", "INSERT OVERWRITE"] {
+        common::exec(&ctx, &format!("{insert} paimon.test_db.t {select}")).await;
+        assert_eq!(
+            rows(
+                &ctx,
+                "SELECT id, CAST(d AS STRING), s['x'], s['y'] FROM paimon.test_db.t ORDER BY id"
+            )
+            .await,
+            vec![vec!["1", "1.50", "1", "a"], vec!["2", "2.35", "2", "2"]],
+            "{insert}"
+        );
+    }
+
+    // A value that doesn't fit the column is an error, as without CASE.
+    common::assert_sql_error(
+        &ctx,
+        "INSERT INTO paimon.test_db.t (id) \
+         SELECT CASE WHEN id = 1 THEN id ELSE 2147483648 END FROM paimon.test_db.t",
+        "Can't cast value 2147483648 to type Int32",
+    )
+    .await;
+    assert_eq!(
+        rows(&ctx, "SELECT count(*) FROM paimon.test_db.t").await,
+        vec![vec!["2"]]
+    );
+}

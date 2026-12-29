@@ -62,6 +62,7 @@ mod index_commit;
 mod rest_lease;
 mod row_id_fields;
 mod row_id_rewrite;
+pub use row_id_rewrite::{RowIdRewriteGroup, RowIdRewritePlan};
 
 use index_commit::IndexChanges;
 use rest_lease::{CommitLock, Lease};
@@ -233,13 +234,7 @@ pub struct TableCommit {
 impl TableCommit {
     pub fn new(table: Table, commit_user: String) -> Self {
         let snapshot_manager = table.snapshot_manager();
-        let snapshot_commit = if let Some(env) = &table.rest_env {
-            env.snapshot_commit()
-        } else {
-            Arc::new(crate::table::snapshot_commit::RenamingSnapshotCommit::new(
-                snapshot_manager.clone(),
-            ))
-        };
+        let snapshot_commit = table.new_snapshot_commit(&snapshot_manager);
         let core_options = CoreOptions::new(table.schema().options());
         let ignore_empty_commit = core_options.snapshot_ignore_empty_commit();
         let total_buckets = core_options.bucket();
@@ -1783,20 +1778,7 @@ impl TableCommit {
                     source: None,
                 });
         }
-        let latest = self.table.schema_manager().latest().await?;
-        if let Some(schema) = latest {
-            return Ok(schema.id());
-        }
-        // A resolved schema may open a main table without on-disk metadata.
-        // Selecting a branch must never implicitly create it during publication.
-        if self.table.is_main_branch() {
-            Ok(self.table.schema().id())
-        } else {
-            Err(crate::Error::DataInvalid {
-                message: format!("Branch '{}' does not exist.", self.table.branch()),
-                source: None,
-            })
-        }
+        self.table.latest_filesystem_schema_id().await
     }
 
     async fn inherited_statistics(

@@ -29,7 +29,10 @@ mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
 pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
+pub use super::blob_resolver::{read_range_views, BlobReadSpan};
+pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
+pub use super::source::row_id_plan_for_scan;
 pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
@@ -72,11 +75,15 @@ impl TableView {
     }
 }
 
-pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
-    let io = table
+pub fn data_file_io(table: &Table) -> &crate::io::FileIO {
+    table
         .object_table()
-        .map_or_else(|| table.file_io(), |object| object.file_io());
-    io.provider_as::<crate::catalog::RESTTokenFileIO>()?
+        .map_or_else(|| table.file_io(), |object| object.file_io())
+}
+
+pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
+    data_file_io(table)
+        .provider_as::<crate::catalog::RESTTokenFileIO>()?
         .cached_token()
 }
 
@@ -329,6 +336,26 @@ pub fn snapshot_manager_for_branch(
     }
 }
 
+/// Order and limit retained IDs before doing any snapshot file reads.
+/// Use the same concurrency and expiration handling as SnapshotManager::list_all.
+pub async fn list_snapshots(
+    manager: &super::SnapshotManager,
+    ascending: bool,
+    limit: Option<usize>,
+) -> crate::Result<Vec<crate::spec::Snapshot>> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut ids = manager.list_all_ids().await?;
+    if !ascending {
+        ids.reverse();
+    }
+    if let Some(limit) = limit {
+        ids.truncate(limit);
+    }
+    manager.load_snapshots_sorted(ids).await
+}
+
 /// Resolve consumer paths relative to the original table, even on a branch handle.
 pub fn consumer_manager_for_branch(
     table: &Table,
@@ -507,14 +534,22 @@ impl SplitPartitions {
         )?)))
     }
 
-    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
-        if let Some(computer) = &self.0 {
-            split.partition_spec = Some(computer.generate_part_values(split.partition())?.into());
-        } else if split.partition().arity() != 0 {
-            return Err(crate::Error::DataInvalid {
+    /// Partition names and formatted values in schema order.
+    pub fn values(&self, row: &crate::spec::BinaryRow) -> crate::Result<Vec<(String, String)>> {
+        match &self.0 {
+            Some(computer) => computer.generate_part_values(row),
+            None if row.arity() == 0 => Ok(Vec::new()),
+            None => Err(crate::Error::DataInvalid {
                 message: "Partitioned split requires a partitioned schema".into(),
                 source: None,
-            });
+            }),
+        }
+    }
+
+    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
+        let values = self.values(split.partition())?;
+        if !values.is_empty() {
+            split.partition_spec = Some(values.into());
         }
         Ok(())
     }
@@ -609,6 +644,20 @@ pub async fn copy_with_resolved_schema(
 /// Apply Java's dynamic options, including removals, and resolve the selected schema.
 pub async fn copy_with_dynamic_options(
     table: &Table,
+    changes: std::collections::HashMap<String, Option<String>>,
+) -> crate::Result<Table> {
+    let view = copy_without_time_travel(table, changes).await?;
+    if view.object_table.is_some() {
+        return Ok(view);
+    }
+    // Java Table.copy keeps unresolved selectors for scan planning.
+    view.resolve_time_travel(false).await
+}
+
+/// Like Java FileStoreTable.copyWithoutTimeTravel, apply dynamic options to
+/// the branch schema without resolving a new snapshot or replacing its fields.
+pub async fn copy_without_time_travel(
+    table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
     check_immutable_options(table.schema(), &changes)?;
@@ -646,12 +695,23 @@ pub async fn copy_with_dynamic_options(
     if base.is_format_table() {
         base.ensure_format_table_partition_options_unchanged(options)?;
     }
-    if crate::spec::scan_selectors().any(|key| base.schema().options().get(key) != options.get(key))
-    {
-        view.travel_snapshot = None;
+    if let Some(snapshot) = base.travel_snapshot() {
+        // A scan mode change leaves the point-in-time selection intact. A reader
+        // can also replace a tag or timestamp with the ID it already resolved.
+        let selector_changed = crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .any(|&key| base.schema().options().get(key) != options.get(key));
+        if selector_changed
+            && !matches!(
+                view.schema.core_options().try_time_travel_selector(),
+                Ok(Some(crate::spec::TimeTravelSelector::SnapshotId { value, .. }))
+                    if value.parse::<i64>() == Ok(snapshot.id())
+            )
+        {
+            view.travel_snapshot = None;
+        }
     }
-    // Java Table.copy keeps unresolved selectors for scan planning.
-    view.resolve_time_travel(false).await
+    Ok(view)
 }
 
 /// Change options on a resolved schema without opening a catalog or resolving a branch.

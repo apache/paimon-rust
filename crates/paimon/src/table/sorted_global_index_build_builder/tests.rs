@@ -17,6 +17,8 @@
 
 use super::*;
 
+mod distributed;
+
 #[tokio::test]
 async fn direct_scalar_builder_normalizes_native_type_and_manifest_together() {
     use crate::spec::IndexManifestEntry;

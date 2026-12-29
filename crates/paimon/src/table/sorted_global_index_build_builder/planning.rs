@@ -21,6 +21,7 @@ use crate::spec::{
     bucket_dir_name, BinaryRow, CoreOptions, DataField, DataFileMeta, FileKind, ManifestEntry,
     PartitionComputer,
 };
+use crate::table::global_index_build_common::vector::VectorIndexShard;
 use crate::table::source::{exclude_row_ranges, is_data_evolution_normal_file};
 use crate::table::RowRange;
 use crate::{Error, Result};
@@ -39,8 +40,40 @@ pub(crate) struct SortedGlobalIndexShard {
     pub(super) bucket_path: String,
 }
 
+impl From<SortedGlobalIndexShard> for VectorIndexShard {
+    fn from(shard: SortedGlobalIndexShard) -> Self {
+        Self {
+            partition: shard.partition,
+            partition_bytes: shard.partition_bytes,
+            files: shard.files,
+            row_range_start: shard.row_range_start,
+            row_range_end: shard.row_range_end,
+            snapshot_id: shard.snapshot_id,
+            source_bucket: shard.source_bucket,
+            total_buckets: shard.total_buckets,
+            bucket_path: shard.bucket_path,
+        }
+    }
+}
+
+impl From<&VectorIndexShard> for SortedGlobalIndexShard {
+    fn from(shard: &VectorIndexShard) -> Self {
+        Self {
+            partition: shard.partition.clone(),
+            partition_bytes: shard.partition_bytes.clone(),
+            files: shard.files.clone(),
+            row_range_start: shard.row_range_start,
+            row_range_end: shard.row_range_end,
+            snapshot_id: shard.snapshot_id,
+            source_bucket: shard.source_bucket,
+            total_buckets: shard.total_buckets,
+            bucket_path: shard.bucket_path.clone(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn plan_sorted_index_shards(
+pub(in crate::table) fn plan_sorted_index_shards(
     table_location: &str,
     partition_keys: &[String],
     schema_fields: &[DataField],

@@ -54,7 +54,7 @@ use datafusion::arrow::array::{
     new_null_array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
     Int32Array, Int64Array, Int8Array, StringArray,
 };
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::{
@@ -5221,7 +5221,12 @@ fn append_partition_columns(
             let col = batch.column(source_col_idx).clone();
             let target_type = target.data_type();
             let col = if col.data_type() != target_type {
-                cast(&col, target_type).map_err(|e| {
+                // A value that does not fit the column is an error, not NULL.
+                let options = CastOptions {
+                    safe: false,
+                    ..Default::default()
+                };
+                cast_with_options(&col, target_type, &options).map_err(|e| {
                     DataFusionError::Plan(format!(
                         "Cannot cast column '{name}' from {:?} to {:?}: {e}",
                         col.data_type(),

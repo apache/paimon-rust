@@ -30,6 +30,7 @@ mod consumer;
 mod context;
 mod error;
 mod evolution;
+mod file_io;
 mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
@@ -39,8 +40,10 @@ mod merge_execution;
 mod merge_into;
 mod merge_types;
 mod oss_cpp;
+mod output_projection;
 mod predicate;
 mod read;
+mod rows;
 mod schema;
 mod search_plan;
 mod search_task;
@@ -49,6 +52,7 @@ mod system_table;
 mod table;
 mod udf;
 mod update_assignment;
+mod upsert;
 mod variant;
 mod vector_search;
 mod video;
@@ -60,13 +64,21 @@ mod partition;
 mod snapshot;
 mod tag;
 mod temporal;
+mod temporal_interpolation;
 
 #[pymodule]
 fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_module(py, m)?;
     register_native_classes(m)?;
     context::register_module(py, m)?;
+    m.add_class::<temporal::TemporalGroups>()?;
+    m.add_class::<temporal::TemporalWindows>()?;
+    m.add_class::<temporal::TemporalGather>()?;
     m.add_function(wrap_pyfunction!(temporal::temporal_match, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        temporal_interpolation::temporal_interpolate,
+        m
+    )?)?;
     variant::register_module(py, m)?;
     evolution::register_module(m)?;
     video::register_module(m)?;
@@ -74,7 +86,7 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<catalog::PaimonCatalog>()?;
+    catalog::register(m)?;
     m.add_class::<catalog_version::PyInstant>()?;
     m.add_class::<catalog_version::PyGetTagResponse>()?;
     m.add_class::<catalog_version::PyTableSnapshot>()?;
@@ -83,6 +95,9 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
     )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<file_io::PyFileIO>()?;
+    m.add_class::<file_io::PyFileStatus>()?;
+    m.add_class::<file_io::PyPresignedBlob>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
     m.add_class::<manifest::PyManifestFile>()?;
@@ -124,6 +139,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyStreamTableScan>()?;
     m.add_class::<read::PyPlan>()?;
     m.add_class::<read::PyRowIdPlan>()?;
+    m.add_class::<read::PyRowIdReadIndex>()?;
     m.add_class::<read::PyFileScanPlan>()?;
     m.add_class::<read::PyScanStats>()?;
     m.add_class::<read::PyTableRead>()?;
@@ -132,6 +148,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableQueryAuthResult>()?;
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
+    m.add_class::<table::PySchemaManager>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
     m.add_class::<changelog::PyChangelogManager>()?;
@@ -153,6 +170,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<shard_update::PyShardTableUpdator>()?;
     m.add_class::<write::PyStreamTableUpdate>()?;
     m.add_class::<write::PyStreamTableWrite>()?;
+    m.add_class::<write::PyRowIdRewriteGroup>()?;
+    m.add_class::<write::PyRowIdRewritePlan>()?;
     m.add_class::<write::PyBatchTableCommit>()?;
     m.add_class::<write::PyStreamTableCommit>()?;
     m.add_class::<write::PyCommitMessage>()?;
@@ -165,6 +184,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<commit_callback::PyBinaryTableStats>()?;
     m.add_class::<snapshot::PySnapshot>()?;
     m.add_class::<tag::PyTag>()?;
+    m.add_class::<partition::PyPartitionEntry>()?;
     m.add_class::<partition::PyPartitionStat>()?;
     Ok(())
 }

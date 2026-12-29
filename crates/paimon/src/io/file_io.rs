@@ -127,6 +127,8 @@ enum FileIOBackend {
 
 #[derive(Clone)]
 pub struct FileIO {
+    #[cfg(feature = "storage-oss")]
+    pub(super) oss_signing: Option<Arc<super::oss_presign::SigningOptions>>,
     backend: FileIOBackend,
     cache_namespace: Arc<str>,
     cache: Option<Arc<LocalCache>>,
@@ -419,7 +421,7 @@ impl FileIO {
         self.with_internal_provider(provider, true)
     }
 
-    #[cfg(feature = "internal-api")]
+    #[cfg(any(feature = "internal-api", feature = "storage-oss"))]
     pub(crate) fn provider_as<T: 'static>(&self) -> Option<&T> {
         match &self.backend {
             FileIOBackend::Provider { provider, .. } => {
@@ -434,6 +436,10 @@ impl FileIO {
         provider: Arc<dyn FileIOProvider>,
         requires_parent_dir: bool,
     ) -> Self {
+        #[cfg(feature = "storage-oss")]
+        {
+            self.oss_signing = None;
+        }
         self.backend = FileIOBackend::Provider {
             provider,
             requires_parent_dir,
@@ -713,6 +719,86 @@ impl FileIO {
         })
     }
 
+    /// Filesystem-style lookup for callers that do not distinguish object keys
+    /// from directory prefixes. Prefer the exact file when both exist.
+    #[cfg(any(test, feature = "internal-api"))]
+    pub async fn get_file_or_dir_status(&self, path: &str) -> Result<FileStatus> {
+        if !path.ends_with(char::is_whitespace) {
+            match self.get_status(path).await {
+                Err(e) if e.is_file_not_found() && !path.ends_with('/') => {}
+                result => return result,
+            }
+        }
+        let mut dir = self.get_status(&format!("{path}/")).await?;
+        dir.path = path.to_owned();
+        Ok(dir)
+    }
+
+    /// A missing path is a no-op. Resolve files and directories with the
+    /// same precedence as status, including when a key also has children.
+    #[cfg(any(test, feature = "internal-api"))]
+    pub async fn delete_if_exists(&self, path: &str, recursive: bool) -> Result<bool> {
+        let status = match self.get_file_or_dir_status(path).await {
+            Err(e) if e.is_file_not_found() => return Ok(false),
+            result => result?,
+        };
+        if !status.is_dir {
+            self.delete_file(path).await?;
+        } else if recursive {
+            self.delete_dir(path).await?;
+        } else {
+            // Removing a directory marker alone would leave a nonempty
+            // prefix visible. Stop at the first child (including a subdir).
+            let dir = format!("{}/", path.trim_end_matches('/'));
+            let (op, relative) = self.create(&dir).await?;
+            let prefix = normalize_root(&relative);
+            let mut entries = op.lister_with(&prefix).limit(2).await?;
+            while let Some(entry) = entries.try_next().await? {
+                if entry.path().trim_start_matches('/') != prefix.trim_start_matches('/') {
+                    return Ok(false);
+                }
+            }
+            self.delete_file(&dir).await?;
+        }
+        Ok(true)
+    }
+
+    /// OpenDAL's filesystem lister trims whitespace from entry names. Use
+    /// native directory entries for the built-in local backend so that an
+    /// unrepresentable filename never appears as a different, usable path.
+    #[cfg(feature = "internal-api")]
+    pub async fn list_status_verbatim(&self, path: &str) -> Result<Vec<FileStatus>> {
+        #[cfg(all(feature = "storage-fs", unix))]
+        if let Some(dir) = self.local_directory(&directory_path(path)) {
+            let base = path.strip_suffix('/').unwrap_or(path).to_owned();
+            return tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                let mut entries = Vec::new();
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let meta = match std::fs::metadata(entry.path()) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        result => result?,
+                    };
+                    let name = entry.file_name().into_string().map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "Non-UTF-8 filename")
+                    })?;
+                    let suffix = if meta.is_dir() { "/" } else { "" };
+                    entries.push(FileStatus {
+                        size: meta.len(),
+                        is_dir: meta.is_dir(),
+                        path: format!("{base}/{name}{suffix}"),
+                        last_modified: meta.modified().ok().map(DateTime::from),
+                    });
+                }
+                Ok(entries)
+            })
+            .await
+            .map_err(|e| new_std_io_error(e.into()))?
+            .map_err(|e| new_std_io_error(e).into());
+        }
+        self.list_status(&directory_path(path)).await
+    }
+
     /// Return the size of an immutable ROW sidecar without repeating remote
     /// status requests for subsequent reads through the same cache context.
     pub(crate) async fn immutable_row_sidecar_size(&self, path: &str) -> Result<u64> {
@@ -890,7 +976,7 @@ impl FileIO {
 
     /// Check if a directory exists.
     pub async fn exists_dir(&self, path: &str) -> Result<bool> {
-        let (op, relative_path) = self.create(path).await?;
+        let (op, relative_path) = self.create(&directory_path(path)).await?;
         let dir_path = normalize_root(relative_path.as_ref());
 
         op.exists(&dir_path).await.map_err(|error| {
@@ -926,7 +1012,8 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L139>
     pub async fn delete_dir(&self, path: &str) -> Result<()> {
-        let (op, relative_path, cache_path) = self.create_with_cache_path(path).await?;
+        let (op, relative_path, cache_path) =
+            self.create_with_cache_path(&directory_path(path)).await?;
         // Without a trailing `/`, OpenDAL trims the path's surrounding whitespace,
         // and a recursive delete it emulates by listing removes every key with
         // this prefix.
@@ -956,7 +1043,7 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L150>
     pub async fn mkdirs(&self, path: &str) -> Result<()> {
-        let (op, relative_path) = self.create(path).await?;
+        let (op, relative_path) = self.create(&directory_path(path)).await?;
         // Opendal create_dir expects the path to end with `/` to indicate a directory.
         let dir_path = normalize_root(relative_path.as_ref());
         op.create_dir(&dir_path).await.map_err(|error| {
@@ -980,10 +1067,114 @@ impl FileIO {
     ///
     /// Overwrites dst if it already exists.
     pub async fn copy_file(&self, src: &str, dst: &str) -> Result<()> {
-        let input = self.new_input(src)?;
-        let bytes = input.read().await?;
-        let output = self.new_output(dst)?;
-        output.write(bytes).await?;
+        let (op, _) = self.create(dst).await?;
+        if matches!(op.info().scheme(), "fs" | "azdls" | "hdfs-native") {
+            // Position writers can truncate an alias of the source before
+            // all ranges have been read. Publish a completed sibling instead.
+            return self.copy_via_staging(src, dst, false).await.map(|_| ());
+        }
+        self.copy_file_streaming(src, dst).await
+    }
+
+    async fn copy_via_staging(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
+        // A staged tag must not be discoverable as another tag. Avoid
+        // appending to a destination component that may already be NAME_MAX.
+        let parent = dst
+            .rfind(['/', std::path::MAIN_SEPARATOR])
+            .map_or("", |i| &dst[..=i]);
+        let staging = format!("{parent}.tmp-{}", uuid::Uuid::new_v4());
+        let result = async {
+            self.copy_file_streaming(src, &staging).await?;
+            self.rename_impl(&staging, dst, no_replace).await
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            let _ = self.delete_file(&staging).await;
+        }
+        result
+    }
+
+    /// Publish a complete copy, returning false if another writer won the destination.
+    #[cfg(feature = "internal-api")]
+    pub async fn copy_file_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
+        let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
+        if op.exists(&relative).await? {
+            return Ok(false);
+        }
+        let info = op.info();
+        let capability = info.capability();
+        if info.scheme() == "fs" || capability.rename_with_if_not_exists {
+            return self.copy_via_staging(src, dst, true).await;
+        }
+        let (input, size) = self.copy_input(src).await?;
+        // Memory already owns the complete object and publishes it as one
+        // value. Single-chunk copies also use the provider's atomic write.
+        if info.scheme() == "memory" || size <= FILE_WRITE_CHUNK_SIZE as u64 {
+            return self
+                .try_to_write_atomic(dst, input.read_with_size(size).await?)
+                .await;
+        }
+        if !capability.write_with_if_not_exists || !matches!(info.scheme(), "s3" | "oss" | "gcs") {
+            return Err(Error::IoUnsupported {
+                message: format!(
+                    "Storage '{}' cannot conditionally copy to '{dst}'",
+                    info.scheme()
+                ),
+            });
+        }
+        // Keep the precondition on the final multipart publication too.
+        let mut writer = op
+            .writer_with(&relative)
+            .if_not_exists(true)
+            .chunk(FILE_WRITE_CHUNK_SIZE)
+            .await?;
+        let result = async {
+            Self::copy_contents(src, input.reader_with_size(size).await?, size, &mut writer)
+                .await?;
+            FileWrite::close(&mut writer).await
+        }
+        .await;
+        if let Err(error) = result {
+            let _ = writer.abort().await;
+            if matches!(&error, Error::IoUnexpected { source, .. } if matches!(source.kind(),
+                opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch))
+            {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        self.invalidate_published_file(dst, cache_path).await?;
+        Ok(true)
+    }
+
+    /// Publish without replacing another writer's completed file.
+    #[cfg(feature = "internal-api")]
+    pub async fn try_to_write_atomic(&self, dst: &str, bytes: Bytes) -> Result<bool> {
+        let (op, relative, cache_path) = self.create_with_cache_path(dst).await?;
+        // Memory stores directory markers separately from file keys. Do not
+        // shadow an existing directory. OSS uses its conditional PUT directly.
+        if relative.ends_with('/')
+            || (op.info().scheme() == "memory" && op.exists(&normalize_root(&relative)).await?)
+        {
+            return Ok(false);
+        }
+        let published = self.write_atomic_if_not_exists(dst, bytes).await?;
+        if published {
+            self.invalidate_published_file(dst, cache_path).await?;
+        }
+        Ok(published)
+    }
+
+    #[cfg(feature = "internal-api")]
+    async fn invalidate_published_file(&self, dst: &str, cache_path: Option<String>) -> Result<()> {
+        self.file_format_metadata_cache
+            .invalidate_row_sidecar_size(cache_path.as_deref().unwrap_or(dst));
+        if let (Some(cache), Some(path)) = (
+            self.cache.as_ref().filter(|c| c.is_cacheable(dst)),
+            cache_path,
+        ) {
+            cache.invalidate_path(&path).await?;
+        }
         Ok(())
     }
 
@@ -1122,15 +1313,37 @@ impl FileIO {
     /// Format Table publication uses this when a backend does not support
     /// rename, as is common for object stores and the in-memory test backend.
     pub async fn copy_file_streaming(&self, src: &str, dst: &str) -> Result<()> {
-        const CHUNK_SIZE: u64 = 8 * 1024 * 1024;
+        let (input, size) = self.copy_input(src).await?;
+        if src == dst {
+            return Ok(());
+        }
+        let reader = input.reader_with_size(size).await?;
+        let mut writer = self.new_output(dst)?.writer().await?;
+        Self::copy_contents(src, reader, size, writer.as_mut()).await?;
+        writer.close().await
+    }
+
+    async fn copy_input(&self, src: &str) -> Result<(InputFile, u64)> {
         let input = self.new_input(src)?;
-        let size = input.metadata().await?.size;
-        let reader = input.reader().await?;
-        let output = self.new_output(dst)?;
-        let mut writer = output.writer().await?;
+        let status = input.metadata().await?;
+        if status.is_dir {
+            return Err(Error::DataInvalid {
+                message: format!("Cannot copy directory '{src}' as a file"),
+                source: None,
+            });
+        }
+        Ok((input, status.size))
+    }
+
+    async fn copy_contents(
+        src: &str,
+        reader: impl FileRead,
+        size: u64,
+        writer: &mut dyn FileWrite,
+    ) -> Result<()> {
         let mut position = 0;
         while position < size {
-            let end = (position + CHUNK_SIZE).min(size);
+            let end = (position + FILE_WRITE_CHUNK_SIZE as u64).min(size);
             let bytes = reader.read(position..end).await?;
             if bytes.len() as u64 != end - position {
                 return Err(Error::DataInvalid {
@@ -1145,7 +1358,6 @@ impl FileIO {
             writer.write(bytes).await?;
             position = end;
         }
-        writer.close().await?;
         Ok(())
     }
 
@@ -1153,14 +1365,53 @@ impl FileIO {
     ///
     /// Reference: <https://github.com/apache/paimon/blob/release-0.8.2/paimon-common/src/main/java/org/apache/paimon/fs/FileIO.java#L159>
     pub async fn rename(&self, src: &str, dst: &str) -> Result<()> {
+        self.rename_impl(src, dst, false).await.map(|_| ())
+    }
+
+    /// Move into a local directory as in LocalFileIO, without replacing a file.
+    #[cfg(feature = "internal-api")]
+    pub async fn rename_if_not_exists(&self, src: &str, dst: &str) -> Result<bool> {
+        if self.create(dst).await?.0.info().scheme() == "fs" {
+            let target;
+            let dst = match self.get_file_or_dir_status(dst).await {
+                Ok(status) if status.is_dir => {
+                    let base = src
+                        .trim_end_matches('/')
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default();
+                    target = format!("{}/{base}", dst.trim_end_matches('/'));
+                    &target
+                }
+                Ok(_) => return Ok(false),
+                Err(e) if e.is_file_not_found() => dst,
+                Err(e) => return Err(e),
+            };
+            return self.rename_impl(src, dst, true).await;
+        }
+        self.rename_impl(src, dst, true).await
+    }
+
+    async fn rename_impl(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
         let (op_src, relative_path_src, cache_path_src) = self.create_with_cache_path(src).await?;
         let (op_dst, relative_path_dst, cache_path_dst) = self.create_with_cache_path(dst).await?;
-        if matches!(self.backend, FileIOBackend::Provider { .. })
+        if (no_replace || matches!(self.backend, FileIOBackend::Provider { .. }))
             && !Arc::ptr_eq(op_src.service(), op_dst.service())
         {
             return Err(Error::IoUnsupported {
-                message: "Rename through a FileIOProvider requires the same shared storage service"
-                    .to_string(),
+                message: "Rename requires the same shared storage service".to_string(),
+            });
+        }
+        #[cfg(feature = "storage-fs")]
+        let local = op_src.info().scheme() == "fs";
+        #[cfg(not(feature = "storage-fs"))]
+        let local = false;
+        if no_replace && !local && !op_src.info().capability().rename_with_if_not_exists {
+            return Err(Error::IoUnsupported {
+                message: format!(
+                    "Storage '{}' cannot rename without replacing '{dst}'",
+                    op_src.info().scheme()
+                ),
             });
         }
         let shared_invalidation = if cache_path_src.is_some() || cache_path_dst.is_some() {
@@ -1172,22 +1423,46 @@ impl FileIO {
             None
         };
         let shared_cache_fenced = shared_invalidation.is_some();
-        let rename_result = op_src
-            .rename(relative_path_src.as_ref(), relative_path_dst.as_ref())
-            .await
-            .map_err(|error| {
-                Error::from_opendal_with_context(
-                    error,
-                    format!("Failed to rename '{src}' to '{dst}'"),
-                )
-            });
+        let result = match no_replace {
+            false => op_src.rename(&relative_path_src, &relative_path_dst).await,
+            #[cfg(feature = "storage-fs")]
+            true if local => {
+                rename_local_exclusive(&op_src, &relative_path_src, &relative_path_dst).await
+            }
+            true => {
+                op_src
+                    .rename_with(&relative_path_src, &relative_path_dst)
+                    .if_not_exists(true)
+                    .await
+            }
+        };
         // A failed rename may still complete remotely. Leave the shared cache
         // fenced rather than publish data read while its outcome is uncertain.
-        rename_result?;
+        let renamed = match result {
+            Ok(()) => true,
+            Err(error) if no_replace && local && error.kind() == opendal::ErrorKind::NotFound => {
+                false
+            }
+            Err(error)
+                if no_replace
+                    && matches!(
+                        error.kind(),
+                        opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch
+                    ) =>
+            {
+                false
+            }
+            Err(error) => {
+                return Err(Error::from_opendal_with_context(
+                    error,
+                    format!("Failed to rename '{src}' to '{dst}'"),
+                ))
+            }
+        };
         if let Some(invalidation) = shared_invalidation {
             invalidation.finish().await;
         }
-        if !shared_cache_fenced {
+        if renamed && !shared_cache_fenced {
             if let Some(cache) = &self.cache {
                 if let Some(cache_path) = cache_path_src {
                     cache.invalidate_prefix(&cache_path).await?;
@@ -1198,8 +1473,74 @@ impl FileIO {
             }
         }
 
-        Ok(())
+        Ok(renamed)
     }
+}
+
+#[cfg(feature = "storage-fs")]
+async fn rename_local_exclusive(op: &Operator, src: &str, dst: &str) -> opendal::Result<()> {
+    use std::path::{Component, Path};
+    let resolve = |path: &str| {
+        let relative = normalize_path(path);
+        if !Path::new(&relative)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(opendal::Error::new(
+                opendal::ErrorKind::ConfigInvalid,
+                "Invalid local rename path",
+            ));
+        }
+        Ok(Path::new(&op.info().root()).join(relative))
+    };
+    let (src, dst) = (resolve(src)?, resolve(dst)?);
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, src, CWD, dst, RenameFlags::NOREPLACE)?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+            let wide = |path: &Path| {
+                path.as_os_str()
+                    .encode_wide()
+                    .chain(Some(0))
+                    .collect::<Vec<_>>()
+            };
+            let (from, to) = (wide(&src), wide(&dst));
+            if from[..from.len() - 1].contains(&0) || to[..to.len() - 1].contains(&0) {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            }
+            // SAFETY: both paths are live NUL-terminated UTF-16 buffers.
+            // Zero flags prohibit replacing an existing destination.
+            if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        )))]
+        return Err(std::io::ErrorKind::Unsupported.into());
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        ))]
+        Ok(())
+    })
+    .await
+    .map_err(|error| new_std_io_error(error.into()))?
+    .map_err(new_std_io_error)
 }
 
 async fn resolve_provider(
@@ -1220,20 +1561,36 @@ async fn resolve_provider_with_cache_namespace(
     Ok((op, relative_path, cache_namespace))
 }
 
-fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
+pub(super) fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
+    // Providers may represent a bucket root (s3://bucket) as "/".
+    if relative_path == "/" && !path.ends_with("//") {
+        return Ok(());
+    }
     // Filesystem paths retain their existing separator normalization. Object
     // keys must not silently resolve to another object through OpenDAL's path
     // normalization (e.g. `a//b` -> `a/b` or `key ` -> `key`).
     if path.contains("://")
         && !path.starts_with("file:/")
         && !relative_path.is_empty()
-        && normalize_path(relative_path) != relative_path
+        && (relative_path.starts_with('/')
+            || relative_path.contains("//")
+            || relative_path.trim() != relative_path)
     {
         return Err(Error::ConfigInvalid {
             message: "Object path would be changed by OpenDAL normalization".to_string(),
         });
     }
     Ok(())
+}
+
+// A trailing slash protects whitespace in a directory name before path
+// resolution. File operations must reject the same ambiguous spelling.
+fn directory_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.ends_with(char::is_whitespace) {
+        format!("{path}/").into()
+    } else {
+        path.into()
+    }
 }
 
 fn listing_base_path(path: &str, relative_path: &str) -> Result<String> {
@@ -1424,6 +1781,14 @@ impl FileIOBuilder {
             .take()
             .map(Ok)
             .unwrap_or_else(|| GlobalIndexCacheContext::from_props(&self.props))?;
+        #[cfg(feature = "storage-oss")]
+        let oss_signing = (self.provider.is_none()
+            && self.operator.is_none()
+            && self
+                .scheme_str
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("oss")))
+        .then(|| Arc::new(super::oss_presign::SigningOptions::new(&self.props)));
         let backend = if let Some(provider) = self.provider.take() {
             if self.operator.is_some() {
                 return Err(Error::ConfigInvalid {
@@ -1438,6 +1803,8 @@ impl FileIOBuilder {
             FileIOBackend::Storage(Arc::new(Storage::build(self)?))
         };
         Ok(FileIO {
+            #[cfg(feature = "storage-oss")]
+            oss_signing,
             backend,
             cache_namespace,
             cache,
@@ -2134,6 +2501,12 @@ impl OutputFile {
                 .await?,
         );
         Ok(self.with_cache_invalidation(writer, cache_path))
+    }
+
+    /// Open a stream that can drain partial chunks before close.
+    #[cfg(feature = "internal-api")]
+    pub async fn flushable_writer(&self) -> crate::Result<Box<dyn FileWrite>> {
+        self.blob_writer(true).await
     }
 
     /// Built-in local files can consume borrowed BLOB slices directly. A BLOB
@@ -2899,6 +3272,55 @@ mod file_action_test {
         assert!(file_io.exists_dir("memory:/markerless").await.unwrap());
 
         assert!(!file_io.exists_dir("memory:/missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn file_or_dir_status_recognizes_object_prefixes() {
+        let io = setup_memory_file_io();
+        assert!(io.new_output("memory:/dir/file ").is_err());
+        assert!(io.new_output("memory:/ dir/file").is_err());
+        io.mkdirs("memory:/empty").await.unwrap();
+        io.new_output("memory:/implicit/child")
+            .unwrap()
+            .write(Bytes::from("data"))
+            .await
+            .unwrap();
+        for path in ["memory:/empty", "memory:/implicit"] {
+            let status = io.get_file_or_dir_status(path).await.unwrap();
+            assert!(status.is_dir);
+            assert_eq!(status.path, path);
+        }
+        assert!(io.delete_if_exists("memory:/empty", false).await.unwrap());
+        assert!(!io.exists_dir("memory:/empty").await.unwrap());
+        assert!(!io
+            .delete_if_exists("memory:/implicit", false)
+            .await
+            .unwrap());
+        assert!(io.exists("memory:/implicit/child").await.unwrap());
+        io.new_output("memory:/implicit")
+            .unwrap()
+            .write(Bytes::from("file"))
+            .await
+            .unwrap();
+        assert!(
+            !io.get_file_or_dir_status("memory:/implicit")
+                .await
+                .unwrap()
+                .is_dir
+        );
+        assert!(io
+            .get_file_or_dir_status("memory:/missing")
+            .await
+            .unwrap_err()
+            .is_file_not_found());
+        assert!(io.delete_if_exists("memory:/implicit", true).await.unwrap());
+        assert!(!io.exists("memory:/implicit").await.unwrap());
+        assert!(io.exists("memory:/implicit/child").await.unwrap());
+        assert!(io
+            .delete_if_exists("memory:/implicit/", true)
+            .await
+            .unwrap());
+        assert!(!io.exists("memory:/implicit/child").await.unwrap());
     }
 
     #[tokio::test]

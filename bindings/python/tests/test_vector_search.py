@@ -238,6 +238,10 @@ def test_pk_distance_range_and_pickled_plan(pk_table, batch):
         for i, result in enumerate(planned):
             ids = [1, 2, 3] if i == 0 else [3, 2, 1]
             scores = [0.5, 0.2, 0.1][:limit]
+            restored = pickle.loads(pickle.dumps(result))
+            assert restored.snapshot_id() == result.snapshot_id()
+            assert restored.positions() == result.positions()
+            assert restored.splits() == result.splits()
             assert result.positions() == direct[i].positions()
             assert [pos[-1] for pos in result.positions()] == pytest.approx(scores)
             _assert_ranked_hits(result, ids[:limit], scores)
@@ -330,6 +334,19 @@ def test_vector_build_echoed_schema_retains_source_semantics(table, kind):
     assert sorted(_single(configured).execute().row_ids().values()) == pytest.approx([0, 1, 1])
 
 
+def test_range_build_ignores_inherited_centroid_fields(table):
+    fields = {"extra_fields": '{"id":"bitmap"}'}
+    options = {"ivf-flat.dimension": "2", "ivf-flat.nlist": "1", "ivf-flat.sharding": "range"}
+
+    def builder(source):
+        return source.new_global_index_build_builder().with_index_column("embedding").with_index_type("ivf-flat")
+
+    assert builder(table.copy(fields)).with_options(options).plan().shards()
+    for value in (fields["extra_fields"], "{}"):
+        with pytest.raises(ValueError, match="require centroid"):
+            builder(table).with_options({**options, "extra_fields": value}).plan()
+
+
 def test_distributed_centroid_build_replaces_range_indexes(table):
     import pickle
     options = {'ivf-flat.dimension': '2', 'ivf-flat.nlist': '1', 'ivf-flat.metric': 'cosine'}
@@ -390,6 +407,55 @@ def test_distributed_full_text_build(tmp_path):
     result = (table.new_full_text_search_builder().with_query('body', '{"match":{"query":"needle"}}')
               .with_limit(3).execute())
     assert list(result.row_ids()) == [1]
+
+
+@pytest.mark.parametrize('kind,columns', [
+    ('btree', ['body', 'id']),
+    ('bitmap', ['id']),
+    ('fm', ['body']),
+])
+def test_distributed_scalar_build(tmp_path, kind, columns):
+    import json
+    import pickle
+    from pypaimon_rust import CommitMessage
+
+    table = _create_text_table(tmp_path)
+    if kind == 'bitmap':
+        assert table.new_global_index_build_builder().with_index_type(kind).with_index_column('id').execute() == 1
+        catalog = PaimonCatalog({'warehouse': str(tmp_path)})
+        catalog.alter_table('db.texts', json.dumps([
+            dict(action='updateColumnType', fieldNames=['id'], newDataType='BIGINT')]))
+        table = catalog.get_table('db.texts')
+
+    table = table.copy({'scalar-index.search-mode': 'fast'})
+    builder = (table.new_global_index_build_builder().with_index_type(kind).with_index_columns(columns)
+               .with_options({'sorted-index.records-per-file': '1'}))
+    plan = pickle.loads(pickle.dumps(builder.plan()))
+    shards = pickle.loads(pickle.dumps(plan.shards()))
+    assert [shard.row_range() for shard in shards] == [(0, 0), (1, 1)]
+    messages = plan.replacement_messages()
+    assert len(messages) == (1 if kind == 'bitmap' else 0)
+    if messages:
+        assert len(messages[0].new_files_increment().deleted_index_files()) == 1
+    worker = table.new_global_index_build_builder()
+    for shard in shards:
+        messages.extend(worker.build_shard(shard))
+    bodies = pickle.loads(pickle.dumps([message.serialize() for message in messages]))
+    commit = table.new_batch_write_builder().new_commit()
+    try:
+        commit.commit([CommitMessage.deserialize(body) for body in bodies])
+    finally:
+        commit.close()
+    assert not builder.plan().shards()
+    read = table.new_read_builder().with_projection(['id'])
+    if kind == 'fm':
+        read.with_filter({'method': 'contains', 'field': 'body', 'literals': ['eed']})
+    else:
+        read.with_filter({'method': 'equal', 'field': 'id', 'literals': [2]})
+        if kind == 'btree':
+            read.with_filter({'method': 'equal', 'field': 'body', 'literals': ['needle']})
+    splits = read.new_scan().plan().splits()
+    assert pa.Table.from_batches(read.new_read().read(splits)).column('id').to_pylist() == [2]
 
 
 @pytest.mark.parametrize('shared_json', [False, True, 'aliases'])
@@ -982,6 +1048,25 @@ def test_builders_have_no_separate_type_setter(table):
     for builder in (table.new_vector_search_builder(), table.new_batch_vector_search_builder(),
                     table.new_hybrid_search_builder()):
         assert not hasattr(builder, 'with_vector_index_type')
+
+
+def test_pickle_search_selections(table):
+    import pickle
+
+    found = _single(table).with_limit(2).execute()
+    for selection in (found, GlobalIndexResult.from_scored_row_ids({}),
+                      GlobalIndexResult.from_row_ranges([(1, 2)])):
+        restored = pickle.loads(pickle.dumps(selection))
+        assert restored.snapshot_id() == selection.snapshot_id()
+        assert len(restored) == len(selection)
+        builder = table.new_read_builder().with_projection(['id'])
+
+        def ids(result):
+            plan = builder.new_scan().with_global_index_result(result).plan()
+            return [row for batch in builder.new_read().read(plan.splits()) for row in batch.to_pylist()]
+
+        assert ids(restored) == ids(selection)
+    assert pickle.loads(pickle.dumps(found)).row_ids() == found.row_ids()
 
 
 def test_external_result_uses_same_scan_type_without_search_context(table):

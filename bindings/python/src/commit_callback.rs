@@ -73,7 +73,7 @@ impl PyCommitCallbackContext {
 
 #[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
-    inner: ManifestEntry,
+    pub(crate) inner: ManifestEntry,
 }
 
 impl From<ManifestEntry> for PyManifestEntry {

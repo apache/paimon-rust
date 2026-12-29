@@ -96,7 +96,8 @@ pub(super) fn normalize_match_key(
     // Python matches None independently of the declared type of an active
     // Union child. Only selected logical values reach here, so an all-NULL
     // child needs no cast from its unrelated physical type.
-    if decoded.null_count() == decoded.len() {
+    // NullArray has no physical validity bitmap. Every slot is logically NULL.
+    if decoded.data_type() == &DataType::Null || decoded.null_count() == decoded.len() {
         return Ok(new_null_array(expected, decoded.len()));
     }
     let source = decoded.data_type();
@@ -173,6 +174,17 @@ mod tests {
     };
     use arrow_schema::TimeUnit;
     use std::sync::Arc;
+
+    #[test]
+    fn untyped_null_keys_use_the_declared_match_type() {
+        let keys = new_null_array(&DataType::Null, 4);
+        for target in [DataType::Int32, DataType::Utf8] {
+            let normalized = normalize_match_key(&keys.slice(1, 2), &target).unwrap();
+            assert_eq!(normalized.data_type(), &target);
+            assert_eq!(normalized.len(), 2);
+            assert_eq!(normalized.null_count(), 2);
+        }
+    }
 
     #[test]
     fn dictionary_keys_use_value_validity_as_well_as_index_validity() {

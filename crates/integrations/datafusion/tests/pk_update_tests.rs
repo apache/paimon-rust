@@ -682,3 +682,25 @@ async fn primary_key_update_assignment_failures_preserve_the_table() {
         vec![(1, 10)]
     );
 }
+
+#[tokio::test]
+async fn primary_key_update_casts_coerced_case_branches() {
+    let (_tmp, _, ctx) = setup(1, "").await;
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t VALUES (1, 10, 100), (2, 20, 200)",
+    )
+    .await;
+    assert_eq!(
+        dml_count(
+            &ctx,
+            "UPDATE paimon.test_db.t SET v = CASE WHEN id = 1 THEN v ELSE 0 END"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        rows(&ctx).await,
+        vec![(1, Some(10), Some(100)), (2, Some(0), Some(200))]
+    );
+}

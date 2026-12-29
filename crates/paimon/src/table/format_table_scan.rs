@@ -30,8 +30,8 @@ use crate::api::RestError;
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{
     escape_path_name, extract_datum, unescape_path_name, BinaryRow, BinaryRowBuilder, CoreOptions,
-    DataField, DataFileMeta, DataType, Datum, Partition, PartitionComputer, Predicate,
-    PredicateOperator,
+    DataField, DataFileMeta, DataType, Datum, Partition, PartitionComputer, PartitionEntry,
+    Predicate, PredicateOperator,
 };
 use crate::table::partition_filter::PartitionFilter;
 use crate::table::source::{DataSplitBuilder, RowRange};
@@ -268,40 +268,8 @@ impl<'a> FormatTableScan<'a> {
             core_options.format_table_partition_only_value_in_path(),
         );
         let default_partition_name = core_options.partition_default_name();
-        // Ask the catalog only for the partitions the filter can reach. Downloading every
-        // registration of a table with many partitions is what dominates planning time,
-        // and the local match below still decides what is actually scanned.
-        let pattern = match &self.partition_filter {
-            Some(filter) => {
-                let mut leading_values = leading_equality_partition_values(
-                    filter,
-                    partition_fields,
-                    default_partition_name,
-                    core_options.legacy_partition_name(),
-                )?;
-                // A name pattern compares spellings, so it can only stand in for an equality on a
-                // column whose values have one. Another engine may register `month=01` or
-                // `active=TRUE`, which would fall out of a pattern built from `month = 1` or
-                // `active = true` before the typed match below ever saw them.
-                let single_spelling = partition_fields
-                    .iter()
-                    .take_while(|field| {
-                        matches!(field.data_type(), DataType::Char(_) | DataType::VarChar(_))
-                    })
-                    .count();
-                leading_values.truncate(single_spelling);
-                partition_paths.name_prefix_pattern(&leading_values)
-            }
-            None => None,
-        };
-        let filter = match &self.partition_filter {
-            Some(PartitionFilter::Predicate(predicate)) => {
-                partition_filter_json(predicate).map(|filter| filter.to_string())
-            }
-            _ => None,
-        };
         let partitions = self
-            .list_catalog_partitions(rest_env, pattern.as_deref(), filter.as_deref())
+            .list_catalog_partitions(rest_env, &partition_paths, partition_fields)
             .await?;
         let mut locations = FormatPartitionLocations::new(table_path)?;
         let mut roots = Vec::with_capacity(partitions.len());
@@ -339,12 +307,47 @@ impl<'a> FormatTableScan<'a> {
     async fn list_catalog_partitions(
         &self,
         rest_env: &RESTEnv,
-        pattern: Option<&str>,
-        filter: Option<&str>,
+        partition_paths: &FormatTablePartitionPaths,
+        partition_fields: &[DataField],
     ) -> crate::Result<Vec<Partition>> {
+        let core_options = self.table.schema().core_options();
+        let default_partition_name = core_options.partition_default_name();
+        // Ask the catalog only for the partitions the filter can reach. Downloading every
+        // registration of a table with many partitions is what dominates planning time,
+        // and the local match below still decides what is actually scanned.
+        let pattern = match &self.partition_filter {
+            Some(filter) => {
+                let mut leading_values = leading_equality_partition_values(
+                    filter,
+                    partition_fields,
+                    default_partition_name,
+                    core_options.legacy_partition_name(),
+                )?;
+                // A name pattern compares spellings, so it can only stand in for an equality on a
+                // column whose values have one. Another engine may register `month=01` or
+                // `active=TRUE`, which would fall out of a pattern built from `month = 1` or
+                // `active = true` before the typed match below ever saw them.
+                let single_spelling = partition_fields
+                    .iter()
+                    .take_while(|field| {
+                        matches!(field.data_type(), DataType::Char(_) | DataType::VarChar(_))
+                    })
+                    .count();
+                leading_values.truncate(single_spelling);
+                partition_paths.name_prefix_pattern(&leading_values)
+            }
+            None => None,
+        };
+        let filter = match &self.partition_filter {
+            Some(PartitionFilter::Predicate(predicate)) => {
+                partition_filter_json(predicate).map(|filter| filter.to_string())
+            }
+            _ => None,
+        };
+        let pattern = pattern.as_deref();
         let api = rest_env.api();
         let identifier = rest_env.identifier();
-        if let Some(filter) = filter {
+        if let Some(filter) = filter.as_deref() {
             match api
                 .list_partitions_by_filter(identifier, filter, pattern)
                 .await
@@ -860,31 +863,74 @@ fn partition_row_from_path(
     Ok(Some(builder.build()))
 }
 
-impl Table {
-    /// Match Java FileSystemSplitEnumerator: enumerate partition directories, including
-    /// empty ones, without listing the data files inside each partition.
-    pub(crate) async fn discover_format_partition_rows(&self) -> crate::Result<Vec<BinaryRow>> {
-        let schema = self.schema();
+impl FormatTableScan<'_> {
+    /// Keep registered statistics for managed partitions. Directory discovery
+    /// includes empty partitions and cannot measure their contents.
+    pub(crate) async fn list_partition_entries(&self) -> crate::Result<Vec<PartitionEntry>> {
+        self.ensure_query_auth_allowed()?;
+        let schema = self.table.schema();
         let options = schema.core_options();
         let fields = schema.partition_fields();
         let paths = FormatTablePartitionPaths::new(
             schema.partition_keys().iter().cloned(),
             options.format_table_partition_only_value_in_path(),
         );
-        let root = options.path().unwrap_or_else(|| self.location());
-        paths
-            .discover(self.file_io(), root, options.partition_default_name())
-            .await?
-            .into_iter()
-            .map(|spec| {
-                partition_row_from_catalog_spec(
-                    &spec,
-                    &fields,
-                    schema.partition_keys(),
-                    options.partition_default_name(),
-                )
-            })
-            .collect()
+        let row = |spec: &HashMap<String, String>| {
+            partition_row_from_catalog_spec(
+                spec,
+                &fields,
+                schema.partition_keys(),
+                options.partition_default_name(),
+            )
+        };
+        let mut entries = Vec::new();
+        if let Some(env) = self
+            .table
+            .rest_env()
+            .filter(|_| self.table.has_catalog_managed_partitions())
+        {
+            let partitions = self.list_catalog_partitions(env, &paths, &fields).await?;
+            let mut seen = std::collections::HashSet::new();
+            for part in partitions {
+                let name = paths
+                    .partition_name(&part.spec)
+                    .map_err(|error| self.invalid_catalog_partition_metadata(error))?;
+                if !seen.insert(name) {
+                    continue;
+                }
+                let partition = row(&part.spec)
+                    .map_err(|error| self.invalid_catalog_partition_metadata(error))?;
+                if self.partition_matches(&partition)? {
+                    entries.push(PartitionEntry {
+                        partition,
+                        record_count: part.record_count,
+                        file_size_in_bytes: part.file_size_in_bytes,
+                        file_count: part.file_count,
+                        last_file_creation_time: Some(part.last_file_creation_time),
+                        total_buckets: part.total_buckets,
+                    });
+                }
+            }
+        } else {
+            let root = options.path().unwrap_or_else(|| self.table.location());
+            let specs = paths
+                .discover(self.table.file_io(), root, options.partition_default_name())
+                .await?;
+            for spec in specs {
+                let partition = row(&spec)?;
+                if self.partition_matches(&partition)? {
+                    entries.push(PartitionEntry {
+                        partition,
+                        record_count: Partition::UNKNOWN,
+                        file_size_in_bytes: Partition::UNKNOWN,
+                        file_count: Partition::UNKNOWN,
+                        last_file_creation_time: Some(Partition::UNKNOWN),
+                        total_buckets: Partition::UNKNOWN_TOTAL_BUCKETS,
+                    });
+                }
+            }
+        }
+        Ok(entries)
     }
 }
 
@@ -1302,6 +1348,9 @@ mod tests {
                 &[&format!("{path}/_SUCCESS"), "incomplete/file.parquet"],
             )
             .await;
+            let filter = partition_set(&table, &[&[Some("a/b"), Some("east")]]);
+            let scan = FormatTableScan::new(&table, Some(filter), None, None);
+            assert!(scan.list_partition_entries().await.unwrap().is_empty());
             let parts = crate::catalog::list_partitions_from_file_system(&table)
                 .await
                 .unwrap();

@@ -47,7 +47,7 @@ impl FileScanPlan {
     }
 }
 
-impl TableScan<'_> {
+impl<'a> TableScan<'a> {
     /// Override file-level policies used by [`Self::plan`] and [`Self::plan_files`].
     /// Snapshot selection and whole-file metadata authorization are unchanged.
     /// Unconfigured queries keep their normal merge-engine and deletion-vector
@@ -79,8 +79,7 @@ impl TableScan<'_> {
     /// By default include level zero and pending buckets; configured bucket
     /// exclusions also survive [`Self::with_scan_all_files`].
     pub async fn plan_files(&self) -> crate::Result<FileScanPlan> {
-        let mut requested = self.clone();
-        let TableScanKind::Paimon(scan) = &mut requested.0 else {
+        let TableScanKind::Paimon(scan) = &self.0 else {
             return Err(crate::Error::Unsupported {
                 message: "Format tables do not have Paimon manifest entries".into(),
             });
@@ -89,6 +88,22 @@ impl TableScan<'_> {
             skip_level0: false,
             only_read_real_buckets: scan.only_real_buckets(),
         });
+        let scan = self.authorized_file_scan(filters).await?;
+        let plan = scan
+            .plan_file_entries(filters.skip_level0, filters.only_read_real_buckets)
+            .await?;
+        scan.check_planned_files().await?;
+        Ok(plan)
+    }
+
+    pub(super) async fn authorized_file_scan(
+        &self,
+        filters: FileScanOptions,
+    ) -> crate::Result<PaimonTableScan<'a>> {
+        let mut requested = self.clone();
+        let TableScanKind::Paimon(scan) = &mut requested.0 else {
+            unreachable!("file metadata planning only accepts Paimon tables")
+        };
         scan.projected_read_field_ids = None;
         scan.row_ranges = None;
         // File plans ignore split distribution, but a physical bucket restricts the file set.
@@ -105,19 +120,15 @@ impl TableScan<'_> {
         // Authorize before turning on trusted metadata-reader behavior.
         scan.scan_all_files = false;
         let authorized = requested.authorize_all_files().await?;
-        let TableScanKind::Paimon(scan) = &authorized.0 else {
+        let TableScanKind::Paimon(scan) = authorized.0 else {
             unreachable!("file metadata planning only accepts Paimon tables")
         };
-        let plan = scan
-            .plan_file_entries(filters.skip_level0, filters.only_read_real_buckets)
-            .await?;
-        scan.check_planned_files().await?;
-        Ok(plan)
+        Ok(scan)
     }
 }
 
 impl PaimonTableScan<'_> {
-    async fn plan_file_entries(
+    pub(super) async fn plan_file_entries(
         &self,
         skip_level0: bool,
         only_read_real_buckets: bool,
@@ -130,6 +141,22 @@ impl PaimonTableScan<'_> {
                     snapshot_id: None,
                 });
             };
+            if let Some((_, end)) = incremental
+                .diff_snapshots()
+                .filter(|_| options.incremental_to_auto_tag().is_some())
+            {
+                let files = self
+                    .read_file_entries(
+                        ManifestListSource::Snapshot(end, None),
+                        skip_level0,
+                        only_read_real_buckets,
+                    )
+                    .await?;
+                return Ok(FileScanPlan {
+                    files,
+                    snapshot_id: Some(end.id()),
+                });
+            }
             if let Some(end) = incremental.empty_event_end() {
                 return Ok(FileScanPlan {
                     files: Vec::new(),

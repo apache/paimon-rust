@@ -154,17 +154,11 @@ impl DataEvolutionWriter {
             });
         }
         let partition_keys = schema.partition_keys();
-        let video_fields = core_options.video_frame_fields();
         for col in &update_columns {
             let top_level = DataEvolutionPartialWriter::top_level_write_name(col, schema.fields());
             if !allow_partition_columns && partition_keys.iter().any(|key| key == top_level) {
                 return Err(crate::Error::Unsupported {
                     message: format!("Cannot update partition column '{col}' in MERGE INTO"),
-                });
-            }
-            if video_fields.contains(top_level) {
-                return Err(crate::Error::Unsupported {
-                    message: format!("Updating packed VIDEO column '{col}' is not supported"),
                 });
             }
         }
@@ -1400,8 +1394,8 @@ type PartialCommitGroup = (Option<i64>, Vec<DataFileMeta>);
 /// `file_source = APPEND (0)`, caller-supplied `first_row_id`, and `write_cols`.
 /// VECTOR columns use dedicated `*.vector.<format>` files when `vector.file.format`
 /// is configured.
-/// Raw BLOB, ARRAY<BLOB> and MAP<X, BLOB> columns use dedicated `*.blob`
-/// files with Java's placeholder tags for unchanged rows.
+/// Dedicated BLOB columns use `*.blob` or `*.video` for packed frames.
+/// Both formats use Java's placeholder tags for unchanged rows.
 pub(crate) struct DataEvolutionPartialWriter {
     file_io: FileIO,
     table_location: String,
@@ -1592,12 +1586,18 @@ impl DataEvolutionPartialWriter {
             });
         }
 
+        let video_fields = core_options.video_frame_fields();
         for field in blob_fields {
             let schema = crate::arrow::build_target_arrow_schema(std::slice::from_ref(&field))?;
             write_sets.push(PartialWriteSet {
                 kind: PartialFileKind::Blob(field.id()),
                 target_file_size: core_options.blob_target_file_size(),
-                file_format: "blob".to_string(),
+                file_format: if video_fields.contains(field.name()) {
+                    "video"
+                } else {
+                    "blob"
+                }
+                .to_string(),
                 write_columns: vec![field.name().to_string()],
                 write_fields: vec![field],
                 omit_write_cols: false,
@@ -1701,10 +1701,12 @@ impl DataEvolutionPartialWriter {
             };
             let mut writer =
                 self.new_file_writer(&write_set, partition_path, file.bucket, file.first_row_id)?;
-            if let Some(rows) = updated_rows {
-                writer.set_blob_update_rows(rows, self.blob_uri_reader_factory.clone())?;
-            } else if self.blob_uri_reader_factory.is_some() {
-                writer.set_blob_writer_options(None, self.blob_uri_reader_factory.clone())?;
+            if updated_rows.is_some() || self.blob_uri_reader_factory.is_some() {
+                writer.set_blob_writer_options(
+                    None,
+                    self.blob_uri_reader_factory.clone(),
+                    updated_rows,
+                )?;
             }
             self.writers.insert(key.clone(), writer);
         }

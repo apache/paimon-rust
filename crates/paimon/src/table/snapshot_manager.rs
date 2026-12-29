@@ -347,7 +347,10 @@ impl SnapshotManager {
         self.load_snapshots_sorted(ids).await
     }
 
-    async fn load_snapshots_sorted(&self, ids: Vec<i64>) -> crate::Result<Vec<Snapshot>> {
+    pub(super) async fn load_snapshots_sorted(
+        &self,
+        ids: Vec<i64>,
+    ) -> crate::Result<Vec<Snapshot>> {
         let results = self
             .snapshots_by_id(ids, snapshot_read_concurrency())
             .await?;

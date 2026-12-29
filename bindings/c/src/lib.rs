@@ -27,6 +27,7 @@ mod blob_reader;
 mod bucket_router;
 mod bucket_vector_search_split;
 mod catalog;
+mod diff_read;
 mod error;
 mod file_io;
 mod full_text_search;
@@ -34,6 +35,7 @@ mod identifier;
 mod resource;
 mod result;
 mod search;
+mod system_read;
 mod table;
 #[cfg(test)]
 mod tests;

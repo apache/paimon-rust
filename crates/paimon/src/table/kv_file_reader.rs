@@ -4249,10 +4249,10 @@ mod tests {
 
         write_commit(&table, &make(Some(30), 3)).await;
         write_commit(&table, &make(None, 0)).await;
-        assert_eq!(
-            int_column(&read_rows(&table, None, None).await, "value"),
-            vec![30]
-        );
+        let rows = read_rows(&table, None, None).await;
+        assert_eq!(int_column(&rows, "id"), vec![1]);
+        let value = rows[0].column(rows[0].schema().index_of("value").unwrap());
+        assert!(value.is_null(0));
 
         let mut write = TableWrite::new(&table, "test-user".to_string()).unwrap();
         write

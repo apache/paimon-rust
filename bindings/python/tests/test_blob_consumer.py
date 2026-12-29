@@ -253,14 +253,18 @@ def test_read_blobs_from_projected_descriptors(tmp_path):
     rows = pa.Table.from_batches(scan.new_read().read_arrow(splits)).to_pylist()
     by_id = {r['id']: r['payload'] for r in rows}
     assert by_id[2] is None
-    assert _collect(table.stream_blobs([by_id[3], by_id[1]])) == [b'', b'payload']
-    assert table.read_blobs([]) == []
-    assert table.read_blobs((by_id[3], by_id[1], by_id[1])) == [b'', b'payload', b'payload']
+    assert _collect(table.file_io().stream_blobs([by_id[3], by_id[1]])) == [b'', b'payload']
+    io = table.file_io()
+    with io.open_blob(by_id[1]) as stream:
+        assert stream.read() == b'payload'
+    assert io.read_blobs([by_id[3], by_id[1], by_id[1]], parallelism=2) == [b'', b'payload', b'payload']
+    assert table.file_io().read_blobs([]) == []
+    assert table.file_io().read_blobs((by_id[3], by_id[1], by_id[1])) == [b'', b'payload', b'payload']
     with pytest.raises(TypeError):
-        table.read_blobs([None])
+        table.file_io().read_blobs([None])
     with pytest.raises(ValueError, match='input indices'):
-        table.read_blobs([by_id[1], b'bad'])
-    assert table.read_blobs([by_id[1]]) == [b'payload']
+        table.file_io().read_blobs([by_id[1], b'bad'])
+    assert table.file_io().read_blobs([by_id[1]]) == [b'payload']
 
 
 def _file_descriptor(path, offset=0, length=1):
@@ -269,12 +273,52 @@ def _file_descriptor(path, offset=0, length=1):
             + uri + struct.pack('<qq', offset, length))
 
 
+def test_file_io_presigning_rejects_cross_table_ranges(tmp_path):
+    from datetime import timedelta
+
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    uri = b"oss://bucket/other/data.bin"
+    descriptor = (struct.pack('<BQi', 2, 0x424C4F4244455343, len(uri))
+                  + uri + struct.pack('<qq', 0, 4))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_blob_presigned_url("oss://bucket/data", descriptor, timedelta(seconds=60))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_blob_presigned_url(
+            "oss://bucket/data", descriptor, timedelta(seconds=60), endpoint="download.example.com")
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_temporary_presigned_blob("oss://bucket/data", descriptor, timedelta(seconds=60))
+    with pytest.raises(ValueError, match="under table root"):
+        io.create_temporary_presigned_blob(
+            "oss://bucket/data", descriptor, timedelta(seconds=60),
+            header=b"header", content_type="application/example",
+            staging_prefix="oss://staging/tmp", endpoint="https://download.example.com",
+        )
+
+
+def test_file_io_read_ranges(tmp_path):
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    path = tmp_path / "ranges.bin"
+    path.write_bytes(b"abcdefgh")
+    ranges = [(str(path), 4, 2), (str(path), 0, 2), (str(path), 4, 2)]
+    shared = io.read_ranges(ranges, max_retained_amplification=0)
+    assert shared == [b"ef", b"ab", b"ef"]
+    assert shared[0].obj is shared[1].obj is shared[2].obj
+    sparse = io.read_ranges(ranges, max_retained_amplification=1)
+    assert sparse == shared
+    assert sparse[0].obj is not sparse[1].obj
+    assert io.read_ranges([(str(path), 7, -1), (str(path), 0, 0)]) == [b"h", b""]
+    with pytest.raises(ValueError):
+        io.read_ranges([(str(path), -1, 2)])
+
+
 def test_open_blob_binary_io(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / "lines.bin"
     source.write_bytes(b"_ab\ncd_")
     desc = _file_descriptor(source, 1, 5)
-    with table.open_blob(desc) as stream:
+    with table.file_io().open_blob(desc) as stream:
         with pytest.raises(TypeError):
             stream.readinto(b"readonly")
         assert stream.tell() == 0
@@ -289,7 +333,7 @@ def test_open_blob_binary_io(tmp_path):
         assert stream.read(None) == b"ab\ncd"
         stream.seek(0)
         assert list(stream) == [b"ab\n", b"cd"]
-    with io.BufferedReader(table.open_blob(desc), 2) as buffered:
+    with io.BufferedReader(table.file_io().open_blob(desc), 2) as buffered:
         assert buffered.read(3) == b"ab\n"
         assert buffered.read() == b"cd"
     with pytest.raises(ValueError):
@@ -300,17 +344,17 @@ def test_open_blob_uses_descriptor_relative_offsets(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / 'values.bin'
     source.write_bytes(b'abcdefgh')
-    with table.open_blob(_file_descriptor(source, 2, 4)) as stream:
+    with table.file_io().open_blob(_file_descriptor(source, 2, 4)) as stream:
         assert stream.read(2) == b'cd'
         assert stream.tell() == 2
         assert stream.seek(-1, 2) == 3
         assert stream.read() == b'f'
         assert stream.read() == b''
     assert stream.closed
-    with table.open_blob(_file_descriptor(source, 5, -1)) as stream:
+    with table.file_io().open_blob(_file_descriptor(source, 5, -1)) as stream:
         assert stream.read() == b'fgh'
     with pytest.raises(ValueError):
-        table.open_blob(b'bad')
+        table.file_io().open_blob(b'bad')
 
 
 def _collect(reader):
@@ -330,12 +374,12 @@ def test_video_frame_reads_the_encoded_payload(tmp_path):
     uri = source.as_uri().encode()
     header = struct.pack("<BQi", 1, 0x564944454F46524D, len(uri)) + uri
     frames = [header + struct.pack("<qqqqq", 2, 7, index, 2, 4) for index in (4, 5)]
-    assert table.read_blobs(frames) == [b"payload"] * 2
-    assert _collect(table.stream_blobs(frames)) == [b"payload"] * 2
-    with table.open_blob(frames[0]) as stream:
+    assert table.file_io().read_blobs(frames) == [b"payload"] * 2
+    assert _collect(table.file_io().stream_blobs(frames)) == [b"payload"] * 2
+    with table.file_io().open_blob(frames[0]) as stream:
         assert stream.read() == b"payload"
     with pytest.raises(ValueError):
-        table.open_blob(frames[0][:-1])
+        table.file_io().open_blob(frames[0][:-1])
 
 
 def test_stream_blobs_groups_by_file_and_preserves_positions(tmp_path):
@@ -345,9 +389,9 @@ def test_stream_blobs_groups_by_file_and_preserves_positions(tmp_path):
         path.write_bytes(data)
     inputs = [_file_descriptor(files[i % 2], (i // 2) % 3) for i in range(601)]
     expected = [b'axbycz'[i % 6:i % 6 + 1] for i in range(len(inputs))]
-    assert table.read_blobs(inputs) == expected
-    assert _collect(table.stream_blobs(inputs)) == expected
-    for indices, bodies in table.stream_blobs(inputs, max_buffered_bytes=4):
+    assert table.file_io().read_blobs(inputs) == expected
+    assert _collect(table.file_io().stream_blobs(inputs)) == expected
+    for indices, bodies in table.file_io().stream_blobs(inputs, max_buffered_bytes=4):
         assert sum(map(len, bodies)) <= 4
         assert bodies == [expected[i] for i in indices]
 
@@ -358,7 +402,7 @@ def test_stream_blobs_rejects_inherited_reader(tmp_path):
     path = tmp_path / 'values.bin'
     path.write_bytes(b'ab')
     inputs = [_file_descriptor(path, i) for i in range(2)]
-    reader = table.stream_blobs(inputs, max_buffered_bytes=1)
+    reader = table.file_io().stream_blobs(inputs, max_buffered_bytes=1)
     assert next(reader) == ([0], [b'a'])
 
     def check_child():
@@ -393,22 +437,22 @@ def test_stream_blobs_boundaries_and_close(tmp_path):
     inputs = [descriptor(2, 2), descriptor(0, 2), descriptor(0, 2),
               descriptor(0, 5), descriptor(3, -1), descriptor(1, 0)]
     expected = [b'cd', b'ab', b'ab', b'abcde', b'defgh', b'']
-    assert list(table.stream_blobs([])) == []
-    assert table.read_blobs(inputs, parallelism=1) == expected
-    assert _collect(table.stream_blobs(inputs, parallelism=2, max_buffered_bytes=4)) == expected
-    for read in (table.read_blobs, table.stream_blobs):
+    assert list(table.file_io().stream_blobs([])) == []
+    assert table.file_io().read_blobs(inputs, parallelism=1) == expected
+    assert _collect(table.file_io().stream_blobs(inputs, parallelism=2, max_buffered_bytes=4)) == expected
+    for read in (table.file_io().read_blobs, table.file_io().stream_blobs):
         with pytest.raises(ValueError, match='parallelism'):
             read(inputs, parallelism=0)
-    assert table.read_blobs(inputs) == expected
-    assert _collect(table.stream_blobs(inputs, max_buffered_bytes=None)) == expected
-    batches = list(table.stream_blobs(inputs, max_buffered_bytes=4))
+    assert table.file_io().read_blobs(inputs) == expected
+    assert _collect(table.file_io().stream_blobs(inputs, max_buffered_bytes=None)) == expected
+    batches = list(table.file_io().stream_blobs(inputs, max_buffered_bytes=4))
     assert _collect(batches) == expected
     for indices, bodies in batches:
         if 3 in indices or 4 in indices:
             assert len(indices) == 1
         else:
             assert sum(map(len, bodies)) <= 4
-    reader = table.stream_blobs(inputs * 10, max_buffered_bytes=1)
+    reader = table.file_io().stream_blobs(inputs * 10, max_buffered_bytes=1)
     assert isinstance(reader, pypaimon_rust.BlobBatchReader)
     assert iter(reader) is reader
     assert next(reader)[1]
@@ -416,13 +460,13 @@ def test_stream_blobs_boundaries_and_close(tmp_path):
     reader.close()
     assert list(reader) == []
     with pytest.raises(ValueError, match='max_buffered_bytes'):
-        table.stream_blobs(inputs, max_buffered_bytes=0)
+        table.file_io().stream_blobs(inputs, max_buffered_bytes=0)
     with pytest.raises(ValueError, match=r'input indices \[1\]'):
-        table.stream_blobs([inputs[0], descriptor(-1, 1)])
+        table.file_io().stream_blobs([inputs[0], descriptor(-1, 1)])
     with pytest.raises(TypeError):
-        table.stream_blobs([None])
+        table.file_io().stream_blobs([None])
 
-    reader = table.stream_blobs(inputs)
+    reader = table.file_io().stream_blobs(inputs)
     source.unlink()
     with pytest.raises(ValueError):
         list(reader)
@@ -436,7 +480,7 @@ def test_stream_blobs_reports_original_input_indices(tmp_path):
 
     valid = _file_descriptor(source)
     missing = _file_descriptor(tmp_path / 'missing.bin')
-    reader = table.stream_blobs([valid] * 256 + [missing, valid, missing])
+    reader = table.file_io().stream_blobs([valid] * 256 + [missing, valid, missing])
     with pytest.raises(ValueError, match=r'input indices \[256, 258\]'):
         list(reader)
     assert list(reader) == []
@@ -465,8 +509,8 @@ def test_open_blob_http_uses_the_same_uri_reader_as_batch(tmp_path):
             header = struct.pack("<BQi", 2, 0x424C4F4244455343, len(uri)) + uri
             for length, expected in [(3, b"bcd"), (-1, b"bcdef")]:
                 desc = header + struct.pack("<qq", 1, length)
-                assert table.read_blobs([desc]) == [expected]
-                with table.open_blob(desc) as stream:
+                assert table.file_io().read_blobs([desc]) == [expected]
+                with table.file_io().open_blob(desc) as stream:
                     assert stream.read(1) == b"b"
                     requests = Handler.requests
                     assert stream.read(1) == b"c"

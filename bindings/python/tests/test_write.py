@@ -357,7 +357,8 @@ def test_precomputed_bucket_api_roundtrip_and_closed_writer(tmp_path, streaming,
             builder.with_restore_snapshot(0)
     writer = builder.new_write()
     try:
-        writer.write_arrow(_batch([1, 1, 2], ["old", "new", "other"]), bucket=3)
+        data = pa.Table.from_batches([_batch([1], ["old"]), _batch([1, 2], ["new", "other"])])
+        writer.write_arrow(data, bucket=3)
         with pytest.raises(ValueError, match="Bucket id"):
             writer.write_arrow(_batch([3], ["wrong"]), bucket=-1)
         messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
@@ -397,6 +398,27 @@ def test_custom_data_file_prefix_matches_table_option(tmp_path, primary_key):
     assert all(file.name.startswith("custom-") for file in files)
     assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pydict() == {
         "id": [1], "name": ["a"]}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_write_chunked_table(tmp_path, streaming):
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        data = pa.Table.from_batches([_batch([1], ["a"]), _batch([2, 3], ["b", None])])
+        writer.write_arrow(data.slice(0, 0))
+        writer.write_arrow(data)
+        writer.write_arrow(_batch([4], ["d"]))
+        if streaming:
+            builder.new_commit().commit(1, writer.prepare_commit(True, 1))
+        else:
+            builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t ORDER BY id"))
+    assert result.to_pydict() == {"id": [1, 2, 3, 4], "name": ["a", "b", None, "d"]}
 
 
 def test_write_multiple_batches():
@@ -446,6 +468,9 @@ def test_write_arrow_type_mismatch_raises():
         bad = pa.record_batch([["x", "y"], ["a", "b"]], names=["id", "name"])  # id as STRING
         with pytest.raises(ValueError):
             write.write_arrow(bad)
+        # An empty Table has no batches, but still carries its input schema.
+        with pytest.raises(ValueError, match="data type mismatch"):
+            write.write_arrow(pa.Table.from_batches([], schema=bad.schema))
 
 
 def test_write_arrow_binary_family_mismatch_raises():

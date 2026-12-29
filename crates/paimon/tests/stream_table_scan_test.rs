@@ -22,7 +22,7 @@ use common::incremental_helpers::{
 };
 use futures::TryStreamExt;
 use paimon::spec::{DataType, IntType, Schema, TableSchema};
-use paimon::table::{Plan, Table};
+use paimon::table::{Plan, StreamTableScan, Table};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -121,6 +121,41 @@ fn with_options(table: &Table, options: &[(&str, &str)]) -> Table {
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect(),
     )
+}
+
+async fn input_table_with_commits(name: &str, count: i32) -> Table {
+    let table = table(name, "input").await;
+    for id in 1..=count {
+        write_batch(&table, &make_batch(vec![id], vec![id * 10])).await;
+    }
+    table
+}
+
+async fn expire_into_changelog(table: &Table, id: i64) {
+    let snapshots = table.snapshot_manager();
+    let snapshot = snapshots.get_snapshot(id).await.unwrap();
+    table
+        .changelog_manager()
+        .commit(id, &snapshot)
+        .await
+        .unwrap();
+    snapshots.delete_snapshot(id).await.unwrap();
+}
+
+async fn assert_data_invalid_at(scan: &mut StreamTableScan, id: i64) {
+    assert!(matches!(
+        scan.plan().await,
+        Err(paimon::Error::DataInvalid { .. })
+    ));
+    assert_eq!(scan.checkpoint(), Some(id));
+}
+
+async fn assert_expired_checkpoint(scan: &mut StreamTableScan, id: i64) {
+    for _ in 0..15 {
+        assert!(scan.plan().await.unwrap().is_none());
+        assert_eq!(scan.checkpoint(), Some(id));
+    }
+    assert_data_invalid_at(scan, id).await;
 }
 
 #[tokio::test]
@@ -433,6 +468,347 @@ async fn large_gap_preserves_every_changelog_frame() {
     }
     assert!(scan.plan().await.unwrap().is_none());
     assert_eq!(scan.checkpoint(), Some(25));
+}
+
+#[tokio::test]
+async fn restore_replays_retained_events_then_live_and_new_snapshots() {
+    let table = table("memory:/stream-retained-events", "input").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![1, 1], vec![10, 11], vec![1, 2]),
+    )
+    .await;
+    write_batch(&table, &make_batch_with_kinds(vec![1], vec![11], vec![3])).await;
+    write_batch(&table, &make_batch(vec![2], vec![20])).await;
+    for id in 1..=4 {
+        patch_snapshot(&table, id, "watermark", (100 * id).into()).await;
+        if id < 4 {
+            expire_into_changelog(&table, id).await;
+        }
+    }
+
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    for (id, expected) in [
+        (1, vec![("+I".into(), 1, 10)]),
+        (2, vec![("+U".into(), 1, 11), ("-U".into(), 1, 10)]),
+        (3, vec![("-D".into(), 1, 11)]),
+        (4, vec![("+I".into(), 2, 20)]),
+    ] {
+        let plan = scan.plan().await.unwrap().unwrap();
+        assert_eq!(plan.snapshot_id(), Some(id));
+        assert!(plan.splits().iter().all(|split| split.is_streaming()));
+        assert_eq!(events(&table, plan).await, expected);
+        assert_eq!(scan.watermark(), Some(100 * id));
+        assert_eq!(scan.checkpoint(), Some(id + 1));
+    }
+    assert!(scan.plan().await.unwrap().is_none());
+    write_batch(&table, &make_batch(vec![3], vec![30])).await;
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(5));
+    assert_eq!(events(&table, plan).await, vec![("+I".into(), 3, 30)]);
+    assert_eq!(scan.checkpoint(), Some(6));
+}
+
+#[tokio::test]
+async fn consumer_resumes_retained_changelogs_unless_progress_is_ignored() {
+    let table = input_table_with_commits("memory:/stream-retained-consumer", 3).await;
+    expire_into_changelog(&table, 1).await;
+    expire_into_changelog(&table, 2).await;
+    let consumers = table.consumer_manager();
+    consumers.reset("job", 1).await.unwrap();
+    let selected = with_options(&table, &[("consumer-id", "job")]);
+    let mut scan = selected.new_stream_scan().unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert_eq!(values(&table, plan).await, vec![(1, 10)]);
+    assert_eq!(consumers.get("job").await.unwrap(), Some(1));
+    scan.notify_checkpoint_complete(scan.checkpoint())
+        .await
+        .unwrap();
+    assert_eq!(consumers.get("job").await.unwrap(), Some(2));
+
+    let mut resumed = selected.new_stream_scan().unwrap();
+    assert_eq!(
+        resumed.plan().await.unwrap().unwrap().snapshot_id(),
+        Some(2)
+    );
+    let mut ignored = with_options(&selected, &[("consumer.ignore-progress", "true")])
+        .new_stream_scan()
+        .unwrap();
+    let full = ignored.plan().await.unwrap().unwrap();
+    assert_eq!(full.snapshot_id(), Some(3));
+    assert!(!full.splits()[0].is_streaming());
+    ignored.restore(Some(1)).unwrap();
+    assert_eq!(
+        ignored.plan().await.unwrap().unwrap().snapshot_id(),
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn running_scan_follows_snapshots_that_expire_between_plans() {
+    let table = input_table_with_commits("memory:/stream-expire-between-plans", 4).await;
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    assert_eq!(scan.plan().await.unwrap().unwrap().snapshot_id(), Some(1));
+    for id in 1..=3 {
+        expire_into_changelog(&table, id).await;
+    }
+    for id in 2..=4 {
+        let plan = scan.plan().await.unwrap().unwrap();
+        assert_eq!(plan.snapshot_id(), Some(id));
+        assert_eq!(
+            values(&table, plan).await,
+            vec![(id as i32, id as i32 * 10)]
+        );
+        assert_eq!(scan.checkpoint(), Some(id + 1));
+    }
+}
+
+#[tokio::test]
+async fn snapshot_takes_precedence_even_when_corrupt() {
+    let table = input_table_with_commits("memory:/stream-retained-precedence", 1).await;
+    let snapshots = table.snapshot_manager();
+    let first = snapshots.get_snapshot(1).await.unwrap();
+    table.changelog_manager().commit(1, &first).await.unwrap();
+    patch_snapshot(&table, 1, "watermark", 42.into()).await;
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    assert_eq!(scan.plan().await.unwrap().unwrap().snapshot_id(), Some(1));
+    assert_eq!(scan.watermark(), Some(42));
+
+    scan.restore(Some(1)).unwrap();
+    patch_snapshot(&table, 1, "id", 2.into()).await;
+    assert_data_invalid_at(&mut scan, 1).await;
+    table
+        .file_io()
+        .new_output(&snapshots.snapshot_path(1))
+        .unwrap()
+        .write("invalid".into())
+        .await
+        .unwrap();
+    assert_data_invalid_at(&mut scan, 1).await;
+}
+
+#[tokio::test]
+async fn invalid_retained_metadata_keeps_the_checkpoint_retryable() {
+    let table = input_table_with_commits("memory:/stream-invalid-retained", 2).await;
+    let snapshots = table.snapshot_manager();
+    let first = snapshots.get_snapshot(1).await.unwrap();
+    snapshots.delete_snapshot(1).await.unwrap();
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    let output = table
+        .file_io()
+        .new_output(&format!("{}/changelog/changelog-1", table.location()))
+        .unwrap();
+    output.write(" \n".into()).await.unwrap();
+    assert!(scan.plan().await.unwrap().is_none());
+    assert_eq!(scan.checkpoint(), Some(1));
+    output.write("invalid".into()).await.unwrap();
+    assert_data_invalid_at(&mut scan, 1).await;
+
+    let changelogs = table.changelog_manager();
+    changelogs
+        .commit(1, &snapshots.get_snapshot(2).await.unwrap())
+        .await
+        .unwrap();
+    assert_data_invalid_at(&mut scan, 1).await;
+    changelogs.commit(1, &first).await.unwrap();
+    assert_eq!(scan.plan().await.unwrap().unwrap().snapshot_id(), Some(1));
+}
+
+#[tokio::test]
+async fn missing_retained_manifest_can_be_retried() {
+    use paimon::spec::ManifestList;
+
+    let table = input_table_with_commits("memory:/stream-retained-manifest", 1).await;
+    let first = table.snapshot_manager().get_snapshot(1).await.unwrap();
+    let dir = format!("{}/manifest", table.location());
+    let list = format!("{dir}/{}", first.changelog_manifest_list().unwrap());
+    let io = table.file_io();
+    let manifests = ManifestList::read(io, &list).await.unwrap();
+    let path = format!("{dir}/{}", manifests[0].file_name());
+    let bytes = io.new_input(&path).unwrap().read().await.unwrap();
+    expire_into_changelog(&table, 1).await;
+    io.delete_file(&path).await.unwrap();
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    assert!(scan.plan().await.is_err());
+    assert_eq!(scan.checkpoint(), Some(1));
+    io.new_output(&path).unwrap().write(bytes).await.unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(values(&table, plan).await, vec![(1, 10)]);
+    assert_eq!(scan.checkpoint(), Some(2));
+}
+
+#[tokio::test]
+async fn checkpoint_before_retained_history_does_not_skip_ahead() {
+    let table = input_table_with_commits("memory:/stream-before-retained", 3).await;
+    table.snapshot_manager().delete_snapshot(1).await.unwrap();
+    expire_into_changelog(&table, 2).await;
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    assert_expired_checkpoint(&mut scan, 1).await;
+}
+
+#[tokio::test]
+async fn gap_between_retained_changelogs_and_snapshots_is_not_skipped() {
+    let table = input_table_with_commits("memory:/stream-retained-gap", 5).await;
+    expire_into_changelog(&table, 1).await;
+    expire_into_changelog(&table, 2).await;
+    table.snapshot_manager().delete_snapshot(3).await.unwrap();
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    for id in 1..=2 {
+        assert_eq!(scan.plan().await.unwrap().unwrap().snapshot_id(), Some(id));
+    }
+    assert_expired_checkpoint(&mut scan, 3).await;
+}
+
+#[tokio::test]
+async fn retained_changelog_without_snapshots_resets_missing_polls() {
+    let table = input_table_with_commits("memory:/stream-retained-only", 1).await;
+    let snapshots = table.snapshot_manager();
+    let first = snapshots.get_snapshot(1).await.unwrap();
+    snapshots.delete_snapshot(1).await.unwrap();
+    table
+        .file_io()
+        .delete_file(&format!("{}/LATEST", snapshots.snapshot_dir()))
+        .await
+        .unwrap();
+    assert_eq!(snapshots.get_latest_snapshot_id().await.unwrap(), None);
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    for _ in 0..5 {
+        assert!(scan.plan().await.unwrap().is_none());
+    }
+    table.changelog_manager().commit(1, &first).await.unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert_eq!(values(&table, plan).await, vec![(1, 10)]);
+    assert_expired_checkpoint(&mut scan, 2).await;
+}
+
+#[tokio::test]
+async fn retained_commit_without_changelog_skips_its_nonempty_delta() {
+    let table = input_table_with_commits("memory:/stream-retained-empty", 3).await;
+    patch_snapshot(&table, 1, "changelogManifestList", serde_json::Value::Null).await;
+    expire_into_changelog(&table, 1).await;
+    expire_into_changelog(&table, 2).await;
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert_eq!(values(&table, plan).await, vec![(2, 20)]);
+    assert_eq!(scan.checkpoint(), Some(3));
+}
+
+#[tokio::test]
+async fn delta_follow_up_requires_a_snapshot() {
+    let table = table("memory:/stream-retained-delta", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    write_batch(&table, &make_batch(vec![2], vec![20])).await;
+    expire_into_changelog(&table, 1).await;
+    let mut scan = table.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    assert_expired_checkpoint(&mut scan, 1).await;
+}
+
+#[tokio::test]
+async fn startup_uses_live_snapshots_even_with_retained_changelogs() {
+    let table = input_table_with_commits("memory:/stream-retained-startup", 3).await;
+    expire_into_changelog(&table, 1).await;
+    let mut latest = with_options(&table, &[("scan.mode", "latest-full")])
+        .new_stream_scan()
+        .unwrap();
+    let full = latest.plan().await.unwrap().unwrap();
+    assert_eq!(full.snapshot_id(), Some(3));
+    assert!(!full.splits()[0].is_streaming());
+    assert_eq!(values(&table, full).await, vec![(1, 10), (2, 20), (3, 30)]);
+
+    for (mode, expected) in [
+        ("from-snapshot-full", vec![(1, 10), (2, 20)]),
+        ("from-snapshot", vec![(2, 20)]),
+    ] {
+        let mut scan = with_options(&table, &[("scan.mode", mode), ("scan.snapshot-id", "1")])
+            .new_stream_scan()
+            .unwrap();
+        let plan = scan.plan().await.unwrap().unwrap();
+        assert_eq!(plan.snapshot_id(), Some(2));
+        assert_eq!(plan.splits()[0].is_streaming(), mode == "from-snapshot");
+        assert_eq!(values(&table, plan).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn fast_forward_replacement_discards_only_replaced_changelogs() {
+    for earliest in [1, 2] {
+        let main = input_table_with_commits("memory:/stream-fast-forward", 3).await;
+        let base = main
+            .snapshot_manager()
+            .get_snapshot(earliest)
+            .await
+            .unwrap();
+        main.tag_manager().create("base", &base).await.unwrap();
+        main.create_branch("dev", Some("base")).await.unwrap();
+        for id in 1..=2 {
+            expire_into_changelog(&main, id).await;
+        }
+        main.fast_forward_from_filesystem("dev").await.unwrap();
+
+        let main = main.copy_with_latest_schema().await.unwrap();
+        assert_eq!(
+            main.changelog_manager().list_ids().await.unwrap(),
+            (1..earliest).collect::<Vec<_>>()
+        );
+        let mut scan = main.new_stream_scan().unwrap();
+        let full = scan.plan().await.unwrap().unwrap();
+        assert_eq!(full.snapshot_id(), Some(earliest));
+        assert!(!full.splits()[0].is_streaming());
+        let expected = (1..=earliest as i32)
+            .map(|id| (id, id * 10))
+            .collect::<Vec<_>>();
+        assert_eq!(values(&main, full).await, expected);
+        assert!(scan.plan().await.unwrap().is_none());
+        assert_eq!(scan.checkpoint(), Some(earliest + 1));
+
+        write_batch(&main, &make_batch(vec![4], vec![40])).await;
+        let next = scan.plan().await.unwrap().unwrap();
+        assert_eq!(next.snapshot_id(), Some(earliest + 1));
+        assert_eq!(values(&main, next).await, vec![(4, 40)]);
+        assert_eq!(scan.checkpoint(), Some(earliest + 2));
+    }
+}
+
+#[tokio::test]
+async fn retained_changelog_lookup_is_branch_local() {
+    let main = input_table_with_commits("memory:/stream-retained-branch", 1).await;
+    let branch = main
+        .copy_with_resolved_schema(main.schema().clone(), "dev")
+        .unwrap();
+    let branch_path = format!("{}/branch/branch-dev", main.location());
+    setup_dirs(main.file_io(), &branch_path).await;
+    persist_table_schema(main.file_io(), &branch_path, branch.schema()).await;
+    patch_snapshot(&main, 1, "watermark", 42.into()).await;
+    let dev_snapshot = main.snapshot_manager().get_snapshot(1).await.unwrap();
+    patch_snapshot(&main, 1, "watermark", 99.into()).await;
+    expire_into_changelog(&main, 1).await;
+
+    let mut scan = branch.new_stream_scan().unwrap();
+    scan.restore(Some(1)).unwrap();
+    assert!(scan.plan().await.unwrap().is_none());
+    assert_eq!(scan.checkpoint(), Some(1));
+    branch
+        .changelog_manager()
+        .commit(1, &dev_snapshot)
+        .await
+        .unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(scan.watermark(), Some(42));
+    assert_eq!(values(&branch, plan).await, vec![(1, 10)]);
 }
 
 #[tokio::test]
@@ -857,6 +1233,10 @@ async fn consumer_progress_overrides_the_startup_mode() {
     for options in [
         &[("scan.mode", "latest")][..],
         &[
+            ("scan.mode", "latest"),
+            ("consumer.ignore-progress", "false"),
+        ][..],
+        &[
             ("scan.mode", "from-snapshot-full"),
             ("scan.snapshot-id", "1"),
         ][..],
@@ -869,6 +1249,162 @@ async fn consumer_progress_overrides_the_startup_mode() {
         assert_eq!(plan.snapshot_id(), Some(2), "{options:?}");
         assert!(plan.splits().iter().all(|split| split.is_streaming()));
     }
+}
+
+#[tokio::test]
+async fn ignoring_consumer_progress_uses_scan_mode_unless_explicitly_restored() {
+    let table = table("memory:/stream-ignore-progress", "none").await;
+    for id in 1..=3 {
+        write_batch(&table, &make_batch(vec![id], vec![id * 10])).await;
+    }
+    let consumers = table.consumer_manager();
+    consumers.reset("job", 100).await.unwrap();
+    let selected = with_options(
+        &table,
+        &[
+            ("consumer-id", "job"),
+            ("consumer.ignore-progress", "true"),
+            ("scan.mode", "from-snapshot"),
+            ("scan.snapshot-id", "2"),
+        ],
+    );
+    let mut scan = selected.new_stream_scan().unwrap();
+    let mut restored = scan.clone();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert!(plan.splits()[0].is_streaming());
+    assert_eq!(consumers.get("job").await.unwrap(), Some(100));
+
+    restored.restore(Some(3)).unwrap();
+    assert_eq!(
+        restored.plan().await.unwrap().unwrap().snapshot_id(),
+        Some(3)
+    );
+    restored.restore(None).unwrap();
+    assert_eq!(
+        restored.plan().await.unwrap().unwrap().snapshot_id(),
+        Some(2)
+    );
+
+    scan.notify_checkpoint_complete(scan.checkpoint())
+        .await
+        .unwrap();
+    assert_eq!(consumers.get("job").await.unwrap(), Some(3));
+
+    let mut resumed = with_options(&table, &[("consumer-id", "job")])
+        .new_stream_scan()
+        .unwrap();
+    let plan = resumed.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(3));
+    assert!(plan.splits()[0].is_streaming());
+}
+
+#[tokio::test]
+async fn ignoring_progress_with_consumer_id_still_persists_acknowledgements() {
+    let table = table("memory:/stream-ignore-progress-ack", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    write_batch(&table, &make_batch(vec![2], vec![20])).await;
+    let consumers = table.consumer_manager();
+    consumers.reset("job", 1).await.unwrap();
+    let selected = with_options(
+        &table,
+        &[
+            ("consumer.ignore-progress", "TRUE"),
+            ("scan.mode", "latest-full"),
+        ],
+    );
+    let mut scan = selected.new_stream_scan().unwrap();
+    scan.with_consumer_id("job").unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert!(!plan.splits()[0].is_streaming());
+    assert_eq!(values(&table, plan).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(consumers.get("job").await.unwrap(), Some(1));
+    scan.notify_checkpoint_complete(scan.checkpoint())
+        .await
+        .unwrap();
+    assert_eq!(consumers.get("job").await.unwrap(), Some(3));
+}
+
+#[tokio::test]
+async fn ignoring_consumer_progress_exposes_invalid_stream_startup_options() {
+    let table = table("memory:/stream-ignore-progress-errors", "none").await;
+    table.consumer_manager().reset("job", 1).await.unwrap();
+    let selected = with_options(
+        &table,
+        &[
+            ("consumer-id", "job"),
+            ("consumer.ignore-progress", "true"),
+            ("scan.tag-name", "t"),
+        ],
+    );
+    let mut scan = selected.new_stream_scan().unwrap();
+    assert!(matches!(
+        scan.plan().await,
+        Err(paimon::Error::DataInvalid { .. })
+    ));
+}
+
+#[tokio::test]
+async fn consumer_ignore_progress_is_parsed_only_when_restoring_consumer_progress() {
+    let table = table("memory:/stream-invalid-ignore-progress", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    let selected = with_options(&table, &[("consumer.ignore-progress", "yes")]);
+    let mut scan = selected.new_stream_scan().unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert!(!plan.splits()[0].is_streaming());
+
+    let configured = with_options(&selected, &[("consumer-id", "job")]);
+    let mut explicit = selected.new_stream_scan().unwrap();
+    explicit.with_consumer_id("job").unwrap();
+    for mut scan in [configured.new_stream_scan().unwrap(), explicit] {
+        // A failed attempt must not mark consumer progress as restored.
+        for _ in 0..2 {
+            assert!(matches!(
+                scan.plan().await,
+                Err(paimon::Error::ConfigInvalid { .. })
+            ));
+        }
+    }
+
+    let mut restored = configured.new_stream_scan().unwrap();
+    restored.restore(Some(1)).unwrap();
+    let plan = restored.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert!(plan.splits()[0].is_streaming());
+}
+
+#[tokio::test]
+async fn ignoring_consumer_progress_skips_a_corrupt_consumer_file() {
+    let table = table("memory:/stream-corrupt-consumer", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    let directory = format!("{}/consumer", table.location());
+    let file_io = table.file_io();
+    file_io.mkdirs(&directory).await.unwrap();
+    file_io
+        .new_output(&format!("{directory}/consumer-job"))
+        .unwrap()
+        .write(bytes::Bytes::from_static(b"{"))
+        .await
+        .unwrap();
+
+    let configured = with_options(&table, &[("consumer-id", "job")]);
+    let disabled = with_options(&configured, &[("consumer.ignore-progress", "false")]);
+    for selected in [&configured, &disabled] {
+        let mut scan = selected.new_stream_scan().unwrap();
+        assert!(matches!(
+            scan.plan().await,
+            Err(paimon::Error::DataInvalid { .. })
+        ));
+    }
+
+    let mut scan = with_options(&configured, &[("consumer.ignore-progress", "true")])
+        .new_stream_scan()
+        .unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert!(!plan.splits()[0].is_streaming());
 }
 
 #[tokio::test]
@@ -1053,4 +1589,18 @@ async fn append_overwrite_follow_up_streams_added_files_only_when_enabled() {
     assert_eq!(plan.snapshot_id(), Some(2));
     assert_eq!(values(&enabled, plan).await, vec![(2, 20)]);
     assert_eq!(scan.checkpoint(), Some(3));
+
+    expire_into_changelog(&table, 2).await;
+    scan.restore(Some(2)).unwrap();
+    assert!(scan.plan().await.unwrap().is_none());
+    assert_eq!(scan.checkpoint(), Some(2));
+
+    // Dynamically override the producer to exercise the !stream_append_overwrite
+    // guard independently of the append table's default Delta mode.
+    let mut scan = with_options(&enabled, &[("changelog-producer", "input")])
+        .new_stream_scan()
+        .unwrap();
+    scan.restore(Some(2)).unwrap();
+    assert!(scan.plan().await.unwrap().is_none());
+    assert_eq!(scan.checkpoint(), Some(2));
 }

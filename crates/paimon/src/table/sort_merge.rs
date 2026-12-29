@@ -1303,6 +1303,13 @@ impl PartialUpdateMergeFunction {
                             {
                                 current_delete_row = true;
                                 meet_delete = true;
+                                // Start fresh for a reinsert, but keep the DELETE payload
+                                // as the initial row for subsequent sparse updates.
+                                if let Some(aggregators) = aggregators.as_mut() {
+                                    for aggregator in aggregators.iter_mut().flatten() {
+                                        aggregator.reset();
+                                    }
+                                }
                                 Self::replace_with_source(
                                     &mut selected_by_col,
                                     aggregators.as_mut().map(|guard| guard.as_mut_slice()),
@@ -1397,6 +1404,17 @@ impl PartialUpdateMergeFunction {
             seeded_empty = false;
             initialized = true;
             if !self.sequence_group_enabled {
+                if meet_delete {
+                    // Java PR 11711: the DELETE removed the record, so this row
+                    // starts a new one instead of keeping the deleted values in
+                    // its null fields.
+                    selected_by_col.fill(None);
+                    if let Some(aggregators) = aggregators.as_mut() {
+                        for aggregator in aggregators.iter_mut().flatten() {
+                            aggregator.reset();
+                        }
+                    }
+                }
                 current_delete_row = false;
                 meet_delete = false;
             }
@@ -2471,6 +2489,7 @@ fn sort_merge_stream(
         // Reused for every key, so grouping allocates nothing per key.
         let mut winner_key: Vec<u8> = Vec::new();
         let mut same_key_rows: Vec<MergeRow> = Vec::new();
+        let mut retired_rows = 0usize;
 
         loop {
             let winner_idx = tree.winner();
@@ -2516,6 +2535,7 @@ fn sort_merge_stream(
                     let cursor = cursors[current_winner].as_mut().unwrap();
                     cursor.advance();
                     if cursor.is_finished() {
+                        retired_rows = retired_rows.saturating_add(cursor.batch.num_rows());
                         // Try to get next non-empty batch from this stream.
                         // Loop to skip empty batches.
                         cursors[current_winner] = None;
@@ -2581,6 +2601,7 @@ fn sort_merge_stream(
                     }
                 }
             }
+            let pending_before_merge = output_indices.len();
             let (merged, changelog) = match merge_function.merge_picked(
                 &same_key_rows, &batch_buffer, &source_output_col_indices, &output_schema,
             )? {
@@ -2642,14 +2663,21 @@ fn sort_merge_stream(
                     changelog_rows = 0;
                 }
             }
-            if output_indices.is_empty()
-                && compact_batch_buffer(&mut batch_buffer, &mut stream_batch_idx, &cursors)
+            // Pending output pins consumed batches across omitted keys. Flush only
+            // after a complete key, keeping full batches for dense merges.
+            if output_indices.is_empty() {
+                // With no lookup, only an exhausted cursor can leave a source batch behind.
+                if retired_rows == 0 && lookup.is_none() {
+                    continue;
+                }
+                retired_rows = 0;
+                if compact_batch_buffer(&mut batch_buffer, &mut stream_batch_idx, &cursors) {
+                    detach_changelog(&mut changelog_chunks, &mut pending_changelog)?;
+                }
+            } else if output_indices.len() >= batch_size
+                || (retired_rows >= batch_size && output_indices.len() == pending_before_merge)
             {
-                detach_changelog(&mut changelog_chunks, &mut pending_changelog)?;
-            }
-
-            // Yield a batch when we've accumulated enough rows.
-            if output_indices.len() >= batch_size {
+                retired_rows = 0;
                 let batch = build_output(
                     &output_schema,
                     &batch_buffer,
@@ -3363,7 +3391,12 @@ mod tests {
         ]);
         // Stream 1: two batches
         let s1 = stream_from_batches(vec![
-            make_batch(&schema, vec![2, 4], vec![1, 1], vec![Some("b"), Some("d")]),
+            make_batch(
+                &schema,
+                vec![2, 3, 4],
+                vec![1, 2, 1],
+                vec![Some("b"), Some("c"), Some("d")],
+            ),
             make_batch(&schema, vec![6], vec![1], vec![Some("f")]),
         ]);
 
@@ -3379,12 +3412,15 @@ mod tests {
             output_schema,
             Box::new(DeduplicateMergeFunction),
         )
+        .with_batch_size(5)
         .build()
         .unwrap()
         .try_collect::<Vec<_>>()
         .await
         .unwrap();
 
+        // Five input rows are consumed after four keys. Dense output should still fill a batch.
+        assert_eq!(result[0].num_rows(), 5);
         let pks: Vec<i32> = result
             .iter()
             .flat_map(|b| {
@@ -3398,6 +3434,77 @@ mod tests {
             })
             .collect();
         assert_eq!(pks, vec![1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[tokio::test]
+    async fn sparse_merge_releases_consumed_batches_with_pending_output() {
+        const ROWS: usize = 1024;
+        const KEEP: i32 = 1000;
+        let schema = make_schema();
+        // Generate batches lazily so the input itself holds no consumed arrays.
+        let tracker = Arc::new(std::sync::Mutex::new((Vec::new(), 0)));
+        let source = |newer: bool| {
+            let schema = schema.clone();
+            let tracker = tracker.clone();
+            futures::stream::iter((0..200).map(move |i| {
+                let start = (i * ROWS) as i32;
+                let keys = start..start + ROWS as i32;
+                let kinds = keys
+                    .clone()
+                    .map(|k| {
+                        if newer && k >= KEEP {
+                            RowKind::Delete as i8
+                        } else {
+                            RowKind::Insert as i8
+                        }
+                    })
+                    .collect();
+                let batch = make_batch_with_kind(
+                    &schema,
+                    keys.collect(),
+                    vec![if newer { 2 } else { 1 }; ROWS],
+                    kinds,
+                    vec![Some(if newer { "new" } else { "old" }); ROWS],
+                );
+                let (live, peak) = &mut *tracker.lock().unwrap();
+                live.push(Arc::downgrade(batch.column(3)));
+                live.retain(|array| array.strong_count() > 0);
+                *peak = (*peak).max(live.len());
+                Ok(batch)
+            }))
+            .boxed()
+        };
+        let mut output = SortMergeReaderBuilder::new(
+            vec![source(false), source(true)],
+            schema,
+            vec![0],
+            1,
+            2,
+            vec![],
+            vec![3],
+            make_output_schema(),
+            Box::new(DeduplicateMergeFunction),
+        )
+        .with_batch_size(ROWS)
+        .build()
+        .unwrap();
+
+        let mut next = 0;
+        while let Some(batch) = output.try_next().await.unwrap() {
+            let keys = batch
+                .column(0)
+                .as_primitive::<arrow_array::types::Int32Type>();
+            let values = batch.column(1).as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                assert_eq!(keys.value(i), next);
+                assert_eq!(values.value(i), "new");
+                next += 1;
+            }
+        }
+        assert_eq!(next, KEEP);
+        let peak = tracker.lock().unwrap().1;
+        // Allow both streams to pull their next batch before the current key completes.
+        assert!(peak <= 4, "retained {peak} source arrays");
     }
 
     #[tokio::test]
@@ -5520,7 +5627,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partial_update_delete_value_is_baseline_for_later_sparse_insert() {
+    async fn test_partial_update_delete_value_is_dropped_by_later_sparse_insert() {
         let schema = make_schema();
         let stream = stream_from_batches(vec![make_batch_with_kind(
             &schema,
@@ -5554,15 +5661,7 @@ mod tests {
         .unwrap();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].num_rows(), 1);
-        assert_eq!(
-            output[0]
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "from-delete"
-        );
+        assert!(output[0].column(1).is_null(0));
     }
 
     #[tokio::test]

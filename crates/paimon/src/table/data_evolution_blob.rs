@@ -106,7 +106,8 @@ pub(super) async fn baseline_field_ids(
 ) -> Result<HashSet<i32>> {
     let mut ids = HashSet::new();
     for file in files {
-        if !file.file_name.to_ascii_lowercase().ends_with(".blob") {
+        if !crate::table::dedicated_format_file_writer::is_blob_or_video_file_name(&file.file_name)
+        {
             continue;
         }
         let columns = file

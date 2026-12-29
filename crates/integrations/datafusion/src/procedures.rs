@@ -92,8 +92,8 @@ use paimon::api::{
 use paimon::catalog::{Catalog, Identifier, RESTCatalog};
 use paimon::spec::{CoreOptions, DataType, Datum, Predicate, PredicateBuilder, Snapshot};
 use paimon::table::{
-    normalize_global_index_type, BranchManager, CompactMetrics, ConsumerManager, Instant,
-    SnapshotManager, Table, TagManager, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP,
+    normalize_global_index_type, BranchManager, ChangelogManager, CompactMetrics, ConsumerManager,
+    Instant, SnapshotManager, Table, TagManager, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP,
 };
 
 use crate::error::to_datafusion_error;
@@ -1149,6 +1149,7 @@ async fn proc_rename_tag(
 async fn clean_larger_than(
     sm: &SnapshotManager,
     tm: &TagManager,
+    cm: &ChangelogManager,
     retained_snapshot_id: i64,
 ) -> DFResult<()> {
     // 1. Update LATEST hint
@@ -1165,11 +1166,12 @@ async fn clean_larger_than(
         sm.delete_snapshot(id).await.map_err(to_datafusion_error)?;
     }
 
-    // TODO: clean long-lived changelogs newer than retained_snapshot_id
-    // Java's RollbackHelper.cleanLargerThan also calls cleanLongLivedChangelogs here.
-    // Implement once ChangelogManager is available.
+    // 3. Delete long-lived changelogs newer than the target
+    cm.delete_after(retained_snapshot_id)
+        .await
+        .map_err(to_datafusion_error)?;
 
-    // 3. Delete tags that reference snapshots newer than the target
+    // 4. Delete tags that reference snapshots newer than the target
     let tags = tm.list_all().await.map_err(to_datafusion_error)?;
     for (name, snap) in tags.iter().rev() {
         if snap.id() <= retained_snapshot_id {
@@ -1184,6 +1186,7 @@ async fn clean_larger_than(
 async fn rollback_to_snapshot(
     sm: &SnapshotManager,
     tm: &TagManager,
+    cm: &ChangelogManager,
     snapshot: &Snapshot,
 ) -> DFResult<()> {
     let id = snapshot.id();
@@ -1202,7 +1205,7 @@ async fn rollback_to_snapshot(
             .await
             .map_err(to_datafusion_error)?;
     }
-    clean_larger_than(sm, tm, id).await
+    clean_larger_than(sm, tm, cm, id).await
 }
 
 async fn proc_rollback_to(
@@ -1252,7 +1255,13 @@ async fn rollback_table(
             .map_err(to_datafusion_error);
     }
     let snapshot = resolve_rollback_target(table, target).await?;
-    rollback_to_snapshot(&table.snapshot_manager(), &table.tag_manager(), &snapshot).await
+    rollback_to_snapshot(
+        &table.snapshot_manager(),
+        &table.tag_manager(),
+        &table.changelog_manager(),
+        &snapshot,
+    )
+    .await
 }
 
 async fn proc_rollback_to_timestamp(
@@ -1282,7 +1291,7 @@ async fn proc_rollback_to_timestamp(
         .ok_or_else(|| {
             DataFusionError::Plan(format!("No snapshot found with commit time <= {timestamp}"))
         })?;
-    clean_larger_than(&sm, &tm, snapshot.id()).await?;
+    rollback_to_snapshot(&sm, &tm, &table.changelog_manager(), &snapshot).await?;
     ok_result(ctx)
 }
 
@@ -2472,13 +2481,140 @@ mod tests {
         sm.write_latest_hint(3).await.unwrap();
         tm.create("v1", &test_snapshot(1, 1000)).await.unwrap();
         tm.create("v3", &test_snapshot(3, 3000)).await.unwrap();
+        let cm = table.changelog_manager();
+        cm.commit(2, &test_snapshot(2, 2000)).await.unwrap();
         let target = resolve_snapshot_by_id(&table, 1).await.unwrap();
 
-        let error = rollback_to_snapshot(&sm, &tm, &target).await.unwrap_err();
+        let error = rollback_to_snapshot(&sm, &tm, &cm, &target)
+            .await
+            .unwrap_err();
         assert!(error
             .to_string()
             .contains("snapshot publication unavailable"));
         assert_eq!(sm.list_all_ids().await.unwrap(), vec![2, 3]);
+        assert_eq!(sm.get_latest_snapshot_id().await.unwrap(), Some(3));
+        assert!(cm.exists(2).await.unwrap());
+        assert!(tm.tag_exists("v1").await.unwrap());
+        assert!(tm.tag_exists("v3").await.unwrap());
+        assert!(!file_io.exists(&sm.snapshot_path(1)).await.unwrap());
+    }
+
+    struct SingleTableCatalog(Table);
+
+    #[async_trait::async_trait]
+    impl Catalog for SingleTableCatalog {
+        async fn list_databases(&self) -> paimon::Result<Vec<String>> {
+            unimplemented!()
+        }
+
+        async fn create_database(
+            &self,
+            _name: &str,
+            _ignore_if_exists: bool,
+            _properties: HashMap<String, String>,
+        ) -> paimon::Result<()> {
+            unimplemented!()
+        }
+
+        async fn get_database(&self, _name: &str) -> paimon::Result<paimon::catalog::Database> {
+            unimplemented!()
+        }
+
+        async fn drop_database(
+            &self,
+            _name: &str,
+            _ignore_if_not_exists: bool,
+            _cascade: bool,
+        ) -> paimon::Result<()> {
+            unimplemented!()
+        }
+
+        async fn get_table(&self, identifier: &Identifier) -> paimon::Result<Table> {
+            assert_eq!(identifier, self.0.identifier());
+            Ok(self.0.clone())
+        }
+
+        async fn list_tables(&self, _database_name: &str) -> paimon::Result<Vec<String>> {
+            unimplemented!()
+        }
+
+        async fn create_table(
+            &self,
+            _identifier: &Identifier,
+            _creation: paimon::spec::Schema,
+            _ignore_if_exists: bool,
+        ) -> paimon::Result<()> {
+            unimplemented!()
+        }
+
+        async fn drop_table(
+            &self,
+            _identifier: &Identifier,
+            _ignore_if_not_exists: bool,
+        ) -> paimon::Result<()> {
+            unimplemented!()
+        }
+
+        async fn rename_table(
+            &self,
+            _from: &Identifier,
+            _to: &Identifier,
+            _ignore_if_not_exists: bool,
+        ) -> paimon::Result<()> {
+            unimplemented!()
+        }
+
+        async fn alter_table(
+            &self,
+            _identifier: &Identifier,
+            _changes: Vec<paimon::spec::SchemaChange>,
+            _ignore_if_not_exists: bool,
+        ) -> paimon::Result<()> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rollback_to_timestamp_publication_failure_preserves_history() {
+        let op = opendal::Operator::new(opendal::services::Memory::default()).unwrap();
+        let file_io = FileIOBuilder::new("memory")
+            .with_provider(Arc::new(RejectSnapshotPublication(op)))
+            .build()
+            .unwrap();
+        let table = test_table(file_io.clone(), "memory:/rollback_to_timestamp_failure");
+        let (sm, tm) = managers(&table);
+        for id in [2, 3] {
+            file_io
+                .new_output(&sm.snapshot_path(id))
+                .unwrap()
+                .write(
+                    serde_json::to_vec(&test_snapshot(id, id as u64 * 1000))
+                        .unwrap()
+                        .into(),
+                )
+                .await
+                .unwrap();
+        }
+        sm.write_earliest_hint(2).await.unwrap();
+        sm.write_latest_hint(3).await.unwrap();
+        tm.create("v1", &test_snapshot(1, 1000)).await.unwrap();
+        tm.create("v3", &test_snapshot(3, 3000)).await.unwrap();
+
+        let ctx = SessionContext::new();
+        let catalog: Arc<dyn Catalog> = Arc::new(SingleTableCatalog(table));
+        let args = HashMap::from([
+            ("table".to_string(), "default.test".to_string()),
+            ("timestamp".to_string(), "1500".to_string()),
+        ]);
+
+        let error = proc_rollback_to_timestamp(&ctx, &catalog, "paimon", &args)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("snapshot publication unavailable"));
+        assert_eq!(sm.list_all_ids().await.unwrap(), vec![2, 3]);
+        assert_eq!(sm.earliest_snapshot_id().await.unwrap(), Some(2));
         assert_eq!(sm.get_latest_snapshot_id().await.unwrap(), Some(3));
         assert!(tm.tag_exists("v1").await.unwrap());
         assert!(tm.tag_exists("v3").await.unwrap());
@@ -2487,7 +2623,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_rollback_restores_expired_snapshot_before_cleaning_history() {
-        let (_, sm, tm) = setup("memory:/rollback_expired").await;
+        let (table, sm, tm) = setup("memory:/rollback_expired").await;
         for id in [2, 3] {
             sm.commit_snapshot(&test_snapshot(id, id as u64 * 1000))
                 .await
@@ -2496,10 +2632,14 @@ mod tests {
         let target = test_snapshot(1, 1000);
         tm.create("v1", &target).await.unwrap();
         tm.create("v3", &test_snapshot(3, 3000)).await.unwrap();
+        let cm = table.changelog_manager();
+        cm.commit(1, &target).await.unwrap();
+        cm.commit(2, &test_snapshot(2, 2000)).await.unwrap();
 
-        rollback_to_snapshot(&sm, &tm, &target).await.unwrap();
+        rollback_to_snapshot(&sm, &tm, &cm, &target).await.unwrap();
 
         assert_eq!(sm.get_snapshot(1).await.unwrap(), target);
+        assert_eq!(cm.list_ids().await.unwrap(), vec![1]);
         assert_eq!(sm.list_all_ids().await.unwrap(), vec![1]);
         assert_eq!(sm.get_latest_snapshot_id().await.unwrap(), Some(1));
         assert_eq!(sm.earliest_snapshot_id().await.unwrap(), Some(1));

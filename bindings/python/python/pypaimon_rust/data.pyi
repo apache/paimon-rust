@@ -15,11 +15,23 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import BinaryIO, Optional, Sequence
+from typing import BinaryIO, Iterator, Optional, Sequence
 
 import pyarrow
 
 from .uri_reader import UriReaderFactory
+
+class LeRobotVideoSpan:
+    @property
+    def episode_index(self) -> int: ...
+    @property
+    def frame_index(self) -> int: ...
+    @property
+    def frame_count(self) -> int: ...
+    @property
+    def first_frames(self) -> list[bytes]: ...
+
+def lerobot_video_spans(batch: pyarrow.RecordBatch, columns: Sequence[str]) -> list[LeRobotVideoSpan]: ...
 
 class VideoFrameDescriptor:
     """Java/PyPaimon-compatible reference to one frame of a complete encoded video."""
@@ -63,6 +75,8 @@ class VideoFormatWriter:
     def abort(self) -> None:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
+
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple]: ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
     """Build an Arrow schema with the nullability declared in Paimon field JSON."""

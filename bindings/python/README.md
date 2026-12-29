@@ -21,6 +21,19 @@
 
 This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.org/docs/master/pypaimon/) while also providing DataFusion integration for querying Paimon tables.
 
+## PyPaimon Compatibility
+
+Install matching `pypaimon` and `pypaimon-rust` releases together.
+`pypaimon-rust` 0.7.0+ appends the nullable `scan_snapshot_id` column to
+unprojected `$table_indexes` system-table reads. All native `$table_indexes`
+reads through `pypaimon` (including both filesystem and REST catalogs)
+require a `pypaimon` client that projects the declared columns before reading
+(Apache Paimon PR #12270). Older `pypaimon` clients that cast the whole
+unprojected batch and whose dependency range permits newer `pypaimon-rust`
+wheels without an upper bound (such as `pypaimon-rust>=0.5.0` or
+`pypaimon-rust>=0.6.0rc2`) should pin `pypaimon-rust<0.7.0` or upgrade
+`pypaimon` alongside `pypaimon-rust`.
+
 ## Usage
 
 Import native catalog, table, read, write and search APIs directly from
@@ -212,6 +225,26 @@ Known-size BLOBs share `read.blob.output.max-buffered-bytes` (512 MiB per
 available core, up to 4 GiB). Oversized groups run alone. Setting the budget
 explicitly also isolates groups with only unknown sizes. The budget excludes
 descriptors, decoder memory and batches held by the caller.
+
+### Cache BLOB locations for repeated sampling
+
+For an unfiltered, row-tracked Data Evolution read, project one managed BLOB
+and any scalar columns. Use the same disjoint splits for the index and subsequent
+position lookups. The cache keeps scalar values and a nullable BLOB location
+with a dictionary-encoded file path, byte offset and length. It raises
+`MemoryError` if the Arrow table exceeds `max_bytes`.
+
+```python
+from pypaimon_rust import RowIdReadIndex
+
+builder = table.new_read_builder().with_projection(["id", "image"])
+index = RowIdReadIndex(builder.new_scan().plan().splits())
+cached = builder.new_read().preload_blob_descriptors(index, max_bytes=64 * 1024 * 1024)
+refs = cached.take([2, 0, 2])["image"].to_pylist()
+ranges = [(r["file"], r["offset"], r["length"]) for r in refs if r is not None]
+payloads = iter(table.file_io().read_ranges(ranges))
+images = [None if ref is None else bytes(next(payloads)) for ref in refs]
+```
 
 ### Fetch BLOBs by descriptor
 
