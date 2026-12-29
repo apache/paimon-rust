@@ -226,6 +226,26 @@ available core, up to 4 GiB). Oversized groups run alone. Setting the budget
 explicitly also isolates groups with only unknown sizes. The budget excludes
 descriptors, decoder memory and batches held by the caller.
 
+### Cache BLOB locations for repeated sampling
+
+For an unfiltered, row-tracked Data Evolution read, project one managed BLOB
+and any scalar columns. Use the same disjoint splits for the index and subsequent
+position lookups. The cache keeps scalar values and a nullable BLOB location
+with a dictionary-encoded file path, byte offset and length. It raises
+`MemoryError` if the Arrow table exceeds `max_bytes`.
+
+```python
+from pypaimon_rust import RowIdReadIndex
+
+builder = table.new_read_builder().with_projection(["id", "image"])
+index = RowIdReadIndex(builder.new_scan().plan().splits())
+cached = builder.new_read().preload_blob_descriptors(index, max_bytes=64 * 1024 * 1024)
+refs = cached.take([2, 0, 2])["image"].to_pylist()
+ranges = [(r["file"], r["offset"], r["length"]) for r in refs if r is not None]
+payloads = iter(table.file_io().read_ranges(ranges))
+images = [None if ref is None else bytes(next(payloads)) for ref in refs]
+```
+
 ### Fetch BLOBs by descriptor
 
 Both methods accept an optional positive `parallelism` to limit concurrent

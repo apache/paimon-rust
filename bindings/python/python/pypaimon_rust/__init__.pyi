@@ -457,6 +457,11 @@ class RecordBatchReader:
         ...
 
 class TableRead:
+    def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:
+        """Cache projected scalars and one managed BLOB as a nullable struct of file, offset and length.
+        File paths are dictionary encoded. Raises MemoryError if projected metadata exceeds max_bytes.
+        """
+        ...
     def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
