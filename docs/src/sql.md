@@ -4224,6 +4224,8 @@ Columns:
 | `changelog_record_count` | BIGINT | Changelog record count |
 | `watermark` | BIGINT | Watermark |
 | `next_row_id` | BIGINT | Next row id |
+| `operation` | STRING | Logical operation recorded by the writer, such as `WRITE` or `MERGE`. NULL when absent. |
+| `writer_version` | STRING | Engine version recorded by the writer. NULL when absent. |
 
 ### $consumers
 
