@@ -709,7 +709,7 @@ class FileIO:
     @overload
     def read_blobs(self, descriptors: pyarrow.StructArray, *,
                    parallelism: Optional[int] = None) -> List[Optional[bytes]]:
-        """Read a location column from TableRead.preload_blob_descriptors, preserving nulls."""
+        """Read dictionary-encoded file, offset and length locations, preserving nulls."""
         ...
     @overload
     def read_blobs(self, descriptors: Sequence[bytes], *,

@@ -86,21 +86,12 @@ impl PyFileStatus {
     }
 }
 
-/// Consume the column from preload_blob_descriptors without expanding the
-/// file dictionary into Python strings or re-serializing each descriptor.
-fn read_locations<'py>(
-    py: Python<'py>,
-    reader: paimon::table::BlobReader,
-    locations: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, PyList>> {
+/// Extract physical ranges while keeping null rows in the original index space.
+fn blob_descriptors(data: &arrow::array::ArrayRef) -> PyResult<Vec<Option<BlobDescriptor>>> {
     use arrow::array::{Array, AsArray};
     use arrow::datatypes::{Int32Type, Int64Type};
-    let invalid = || {
-        pyo3::exceptions::PyTypeError::new_err(
-            "Expected BLOB locations from preload_blob_descriptors (file, offset, length)",
-        )
-    };
-    let data = crate::arrow_input::array_from_pyarrow(locations)?;
+    let invalid =
+        || pyo3::exceptions::PyTypeError::new_err("Expected BLOB locations (file, offset, length)");
     let rows = data.as_struct_opt().ok_or_else(invalid)?;
     let column = |name| rows.column_by_name(name).ok_or_else(invalid);
     let files = column("file")?
@@ -113,38 +104,23 @@ fn read_locations<'py>(
     let lengths = column("length")?
         .as_primitive_opt::<Int64Type>()
         .ok_or_else(invalid)?;
-    let mut ranges = Vec::with_capacity(rows.len());
-    let mut positions = Vec::with_capacity(rows.len());
-    for i in 0..rows.len() {
-        if rows.is_null(i) {
-            continue;
-        }
-        let key = files.key(i).ok_or_else(invalid)?;
-        if paths.is_null(key) || offsets.is_null(i) || lengths.is_null(i) {
-            return Err(invalid());
-        }
-        positions.push(i);
-        ranges.push(BlobDescriptor::new(
-            paths.value(key).to_owned(),
-            offsets.value(i),
-            lengths.value(i),
-        ));
-    }
-    let spans = py
-        .detach(|| runtime().block_on(paimon::table::internal::read_range_views(reader, ranges)))
-        .map_err(to_py_err)?;
-    // Zero-length requests have no backing span.
-    let empty = PyBytes::new(py, &[]);
-    let mut result = vec![None; rows.len()];
-    for &i in &positions {
-        result[i] = Some(empty.clone());
-    }
-    for span in spans {
-        for (row, range) in span.slices {
-            result[positions[row]] = Some(PyBytes::new(py, &span.data[range]));
-        }
-    }
-    PyList::new(py, result)
+    (0..rows.len())
+        .map(|i| {
+            if rows.is_null(i) {
+                return Ok(None);
+            }
+            let key = files.key(i).ok_or_else(invalid)?;
+            if key >= paths.len() || paths.is_null(key) || offsets.is_null(i) || lengths.is_null(i)
+            {
+                return Err(invalid());
+            }
+            Ok(Some(BlobDescriptor::new(
+                paths.value(key).to_owned(),
+                offsets.value(i),
+                lengths.value(i),
+            )))
+        })
+        .collect()
 }
 
 /// A clone of the bound FileIO shares its operator, caches and REST provider.
@@ -174,7 +150,21 @@ impl PyFileIO {
             reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
         }
         if descriptors.hasattr("__arrow_c_array__")? {
-            return read_locations(py, reader, descriptors);
+            let data = crate::arrow_input::array_from_pyarrow(descriptors)?;
+            let bodies = py.detach(|| {
+                let ranges = blob_descriptors(&data)?;
+                runtime()
+                    .block_on(paimon::table::internal::read_blob_descriptors(
+                        reader, ranges,
+                    ))
+                    .map_err(to_py_err)
+            })?;
+            return PyList::new(
+                py,
+                bodies
+                    .into_iter()
+                    .map(|body| body.map(|bytes| PyBytes::new(py, &bytes))),
+            );
         }
         let descriptors = descriptors.extract::<Vec<Bound<'_, PyBytes>>>()?;
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
