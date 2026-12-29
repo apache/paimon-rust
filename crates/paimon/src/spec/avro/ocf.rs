@@ -105,6 +105,20 @@ impl<'a> OcfBlockIter<'a> {
             });
         }
 
+        // Paimon manifest entries encode at least one byte (including the
+        // top-level union discriminator), so the object count cannot exceed
+        // the decompressed block size. Reject corrupt counts before callers
+        // reserve or loop based on them.
+        if object_count > data.len() {
+            return Err(Error::UnexpectedError {
+                message: format!(
+                    "avro ocf: object count {object_count} exceeds block data size {}",
+                    data.len()
+                ),
+                source: None,
+            });
+        }
+
         Ok(Some(OcfBlock {
             object_count,
             data,
