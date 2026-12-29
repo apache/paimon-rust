@@ -248,17 +248,46 @@ impl PyFileIO {
     fn read_ranges<'py>(
         &self,
         py: Python<'py>,
-        ranges: Vec<(String, i64, i64)>,
+        ranges: &Bound<'py, PyAny>,
         parallelism: Option<usize>,
         max_retained_amplification: f64,
-    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        use arrow::array::{Array, UInt8Array};
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use arrow::array::{Array, BinaryArray, UInt8Array};
         use arrow::pyarrow::ToPyArrow;
         use pyo3::types::PySlice;
         let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
         if let Some(n) = parallelism {
             reader = reader.with_parallelism(n).map_err(to_py_err)?;
         }
+        if ranges.hasattr("__arrow_c_array__")? {
+            let array = array_from_pyarrow(ranges)?;
+            let rows = array.as_struct_opt().ok_or_else(|| {
+                pyo3::exceptions::PyTypeError::new_err("Expected a struct array of BLOB locations")
+            })?;
+            let output = py.detach(|| {
+                let mut inputs = Vec::with_capacity(rows.len());
+                append_blob_locations(rows, &mut inputs)?;
+                let bodies = runtime()
+                    .block_on(paimon::table::internal::read_blob_descriptors(
+                        reader, inputs,
+                    ))
+                    .map_err(to_py_err)?;
+                let mut size = 0usize;
+                for body in bodies.iter().flatten() {
+                    size = size.saturating_add(body.len());
+                    if size > i32::MAX as usize {
+                        return Err(PyValueError::new_err(
+                            "Binary output exceeds 32-bit offsets",
+                        ));
+                    }
+                }
+                Ok(BinaryArray::from_iter(
+                    bodies.iter().map(|body| body.as_deref()),
+                ))
+            })?;
+            return output.to_data().to_pyarrow(py);
+        }
+        let ranges = ranges.extract::<Vec<(String, i64, i64)>>()?;
         let count = ranges.len();
         let ranges = ranges
             .into_iter()
@@ -298,7 +327,7 @@ impl PyFileIO {
                 }
             }
         }
-        Ok(result)
+        Ok(PyList::new(py, result)?.into_any())
     }
 
     fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
