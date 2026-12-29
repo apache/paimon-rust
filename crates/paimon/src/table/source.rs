@@ -717,6 +717,40 @@ impl DataSplit {
         })
     }
 
+    /// Estimate the selected bytes for scheduling, counting overlapping column files once.
+    pub fn estimated_size(&self) -> u64 {
+        let size = self.total_size();
+        if self.row_ranges.is_none() || size == 0 {
+            return size;
+        }
+        let mut ranges = Vec::new();
+        let mut physical = 0u128;
+        let mut tracked = true;
+        for file in self.data_files.iter() {
+            if file.row_count <= 0 {
+                continue;
+            }
+            physical += file.row_count as u128;
+            if let Some((start, end)) = file.row_id_range() {
+                ranges.push(RowRange::new(start, end));
+            } else {
+                tracked = false;
+            }
+        }
+        if tracked {
+            physical = merge_row_ranges(ranges)
+                .iter()
+                .map(|r| r.count() as u128)
+                .sum();
+        }
+        let selected = self.row_count().max(0) as u128;
+        if selected >= physical {
+            size
+        } else {
+            (selected * size as u128).div_ceil(physical) as u64
+        }
+    }
+
     /// Deletion files for each data file (same order as `data_files`); `None` = no deletion file for that data file.
     pub fn data_deletion_files(&self) -> Option<&[Option<DeletionFile>]> {
         self.data_deletion_files.as_deref()
@@ -2053,6 +2087,43 @@ impl Plan {
     }
     pub fn splits(&self) -> &[DataSplit] {
         &self.splits
+    }
+
+    /// Assign whole splits to workers by estimated bytes. Equal sizes retain scan order
+    /// and ties between workers go to the lower ordinal. Never return empty tasks.
+    pub fn split_by_size(&self, count: usize) -> crate::Result<Vec<Self>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        if count == 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Worker count must be positive".into(),
+                source: None,
+            });
+        }
+        let count = count.min(self.splits.len());
+        let mut groups = vec![Vec::new(); count];
+        let mut work = self
+            .splits
+            .iter()
+            .map(|split| (split.estimated_size(), split))
+            .collect::<Vec<_>>();
+        work.sort_by_key(|(size, _)| Reverse(*size));
+        let mut workers = (0..count)
+            .map(|i| Reverse((0u128, i)))
+            .collect::<BinaryHeap<_>>();
+        for (size, split) in work {
+            let mut worker = workers
+                .peek_mut()
+                .expect("nonempty work has at least one worker");
+            let Reverse((total, id)) = *worker;
+            groups[id].push(split.clone());
+            *worker = Reverse((total + size as u128, id));
+        }
+        Ok(groups
+            .into_iter()
+            .filter(|g| !g.is_empty())
+            .map(|g| Self::from_splits(self.snapshot_id, g))
+            .collect())
     }
 
     /// Lightweight statistics collected in the same planning pass.

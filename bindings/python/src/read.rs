@@ -1709,6 +1709,79 @@ impl PyPlan {
             .collect()
     }
 
+    fn __getitem__<'py>(
+        &self,
+        py: Python<'py>,
+        index: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use pyo3::types::{PySlice, PySliceMethods};
+        let splits = self.inner.splits();
+        let len = splits.len() as isize;
+        if let Ok(slice) = index.cast::<PySlice>() {
+            let indices = slice.indices(len)?;
+            let plan = py.detach(|| {
+                let items = (0..indices.slicelength)
+                    .map(|i| splits[(indices.start + i as isize * indices.step) as usize].clone())
+                    .collect();
+                Self::from(paimon::table::Plan::from_splits(
+                    self.inner.snapshot_id(),
+                    items,
+                ))
+            });
+            return Ok(Bound::new(py, plan)?.into_any());
+        }
+        let i = index.extract::<isize>()?;
+        let i = if i < 0 { len + i } else { i };
+        let split = splits
+            .get(i as usize)
+            .ok_or_else(|| pyo3::exceptions::PyIndexError::new_err("split index out of range"))?;
+        Ok(Bound::new(
+            py,
+            PySplit {
+                inner: split.clone(),
+            },
+        )?
+        .into_any())
+    }
+
+    fn split_by_size(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Self>> {
+        py.detach(|| {
+            self.inner
+                .split_by_size(count)
+                .map(|plans| plans.into_iter().map(Self::from).collect())
+                .map_err(to_py_err)
+        })
+    }
+
+    fn estimated_size(&self, py: Python<'_>) -> u64 {
+        py.detach(|| {
+            self.inner
+                .splits()
+                .iter()
+                .map(DataSplit::estimated_size)
+                .fold(0, u64::saturating_add)
+        })
+    }
+
+    fn merged_row_count(&self, py: Python<'_>) -> Option<i64> {
+        py.detach(|| {
+            self.inner
+                .splits()
+                .iter()
+                .try_fold(0i64, |sum, s| sum.checked_add(s.merged_row_count()?))
+        })
+    }
+
+    fn file_paths(&self, py: Python<'_>) -> Vec<String> {
+        py.detach(|| {
+            self.inner
+                .splits()
+                .iter()
+                .flat_map(|s| s.data_files().iter().map(|file| s.data_file_path(file)))
+                .collect()
+        })
+    }
+
     fn __len__(&self) -> usize {
         self.inner.splits().len()
     }

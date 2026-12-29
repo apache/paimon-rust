@@ -455,6 +455,21 @@ def test_index_captured_row_id_selections():
         plan = builder.new_scan().plan()
         splits = plan.splits()
         index = pickle.loads(pickle.dumps(RowIdReadIndex(plan)))
+        repeated = Plan(plan.snapshot_id(), splits * 5)
+        assert repeated[-1].serialize() == splits[-1].serialize()
+        assert [s.serialize() for s in repeated[::-2]] == [s.serialize() for s in (splits * 5)[::-2]]
+        assert repeated[:0].snapshot_id() == plan.snapshot_id()
+        assert repeated[:0].split_by_size(2) == []
+        with pytest.raises(IndexError):
+            repeated[len(repeated)]
+        with pytest.raises(ValueError, match="positive"):
+            repeated.split_by_size(0)
+        tasks = pickle.loads(pickle.dumps(repeated.split_by_size(2)))
+        assert len(tasks) == 2 and all(task.snapshot_id() == plan.snapshot_id() for task in tasks)
+        assert sum(map(len, tasks)) == len(repeated)
+        assert sum(task.estimated_size() for task in tasks) == 5 * plan.estimated_size()
+        assert sorted(path for task in tasks for path in task.file_paths()) == sorted(plan.file_paths() * 5)
+        assert plan.merged_row_count() == 3
         assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
