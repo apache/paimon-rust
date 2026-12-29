@@ -70,6 +70,11 @@ impl<'a> AuditLogRead<'a> {
                 "a primary-key audit log read cannot apply a row filter or column masking",
             ));
         }
+        if data_splits.iter().any(|split| split.diff_before.is_some()) {
+            return Err(crate::Error::Unsupported {
+                message: "Audit log reads cannot consume primary-key DIFF splits".into(),
+            });
+        }
         self.read.with_blob_view_names(|read| {
             if has_primary_keys && read.resolves_inline_views() {
                 return read.read_inline_views(|inner| Self::read_splits(inner, data_splits));

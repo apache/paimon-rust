@@ -446,6 +446,60 @@ async fn audit_log_current_scan_keeps_delete_and_sequence_number() {
     );
 }
 
+#[tokio::test]
+async fn audit_log_accepts_append_but_rejects_pk_tag_diff() -> paimon::Result<()> {
+    use paimon::Error::Unsupported;
+
+    let append = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .build()?;
+    for schema in [TableSchema::new(0, &append), pk_schema(&[])] {
+        let path = "memory:/audit_log/tag_diff";
+        let (io, table) = memory_table(path, schema);
+        setup_dirs(&io, path).await;
+        persist_table_schema(&io, path, table.schema()).await;
+        write_batch(&table, &make_batch(vec![1, 2], vec![10, 20])).await;
+        write_batch(&table, &make_batch(vec![1], vec![11])).await;
+        let commit = table.new_write_builder().new_commit();
+        commit.truncate_table().await?;
+        for (id, name) in [(1, "2026-02-01"), (2, "2026-02-02"), (3, "2026-02-03")] {
+            let snapshot = table.snapshot_manager().get_snapshot(id).await?;
+            table.tag_manager().create(name, &snapshot).await?;
+        }
+
+        for (key, range, deleted) in [
+            ("incremental-between", "2026-02-01,2026-02-02", false),
+            ("incremental-between", "2026-02-02,2026-02-03", true),
+            ("incremental-to-auto-tag", "2026-02-03", true),
+        ] {
+            let view = table.copy_with_options([(key.into(), range.into())].into());
+            let system = view.new_system_read("audit_log")?.read().await;
+            let inserted = [("+I".to_owned(), 1, 11)];
+            if table.schema().primary_keys().is_empty() {
+                let expected = if deleted { &[] } else { &inserted[..] };
+                assert_eq!(collect_audit_rows(&[system?]), expected);
+                continue;
+            }
+            assert!(matches!(system, Err(Unsupported { .. })));
+            let audit = AuditLogTable::new(view.clone());
+            let scan = audit.new_scan();
+            assert!(matches!(scan.plan().await, Err(Unsupported { .. })));
+            let reader = view.new_read_builder();
+            let plan = reader.new_scan().plan().await?;
+            assert_eq!(plan.splits().is_empty(), deleted);
+            if !deleted {
+                let direct = audit.new_read()?.to_arrow(plan.splits());
+                assert!(matches!(direct, Err(Unsupported { .. })));
+                let rows = reader.new_read()?.to_arrow_with_row_kind(plan.splits())?;
+                let batches: Vec<_> = rows.try_collect().await?;
+                assert_eq!(collect_audit_rows(&batches), inserted);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn audit_diff_rows(
     table: &paimon::table::Table,
     start: i64,

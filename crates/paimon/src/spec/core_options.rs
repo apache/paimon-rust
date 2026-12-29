@@ -762,21 +762,29 @@ impl<'a> CoreOptions<'a> {
         if self.incremental_to_auto_tag().is_some() {
             return Ok(IncrementalScanMode::Diff);
         }
+        let mode = self.incremental_between_scan_mode()?;
+        if mode == IncrementalScanMode::Diff && !self.data_evolution_enabled() {
+            return Err(crate::Error::Unsupported {
+                message: "Unsupported incremental-between-scan-mode 'diff' for batch event scans"
+                    .into(),
+            });
+        }
+        Ok(mode)
+    }
+
+    /// Parse the configured mode before applying restrictions specific to the resolved bounds.
+    pub(crate) fn incremental_between_scan_mode(
+        &self,
+    ) -> crate::Result<crate::table::IncrementalScanMode> {
+        use crate::table::IncrementalScanMode;
         match self.options.get(INCREMENTAL_BETWEEN_SCAN_MODE_OPTION) {
             None => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("delta") => Ok(IncrementalScanMode::Delta),
-            Some(mode) if mode.eq_ignore_ascii_case("diff") && self.data_evolution_enabled() => {
-                Ok(IncrementalScanMode::Diff)
-            }
+            Some(mode) if mode.eq_ignore_ascii_case("diff") => Ok(IncrementalScanMode::Diff),
             Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
                 Ok(IncrementalScanMode::Changelog)
             }
-            Some(mode) if mode.eq_ignore_ascii_case("diff") => Err(crate::Error::Unsupported {
-                message: format!(
-                    "Unsupported incremental-between-scan-mode '{mode}' for batch event scans"
-                ),
-            }),
             Some(mode) => Err(crate::Error::DataInvalid {
                 message: format!("Invalid incremental-between-scan-mode '{mode}'"),
                 source: None,
