@@ -283,9 +283,8 @@ async fn sql_match_pads_char_values_before_raw_tokenization() {
     assert_ids(&ctx, padded, &[1, 2]).await;
 }
 
-#[tokio::test]
-async fn sql_full_text_search_applies_match_before_ranking() {
-    let (_tmp, ctx) = setup_sql_context().await;
+async fn setup_de_docs() -> (tempfile::TempDir, SQLContext) {
+    let (tmp, ctx) = setup_sql_context().await;
     ctx.set_current_database("test_db").await.unwrap();
     exec(
         &ctx,
@@ -304,6 +303,88 @@ async fn sql_full_text_search_applies_match_before_ranking() {
     )
     .await;
     exec(&ctx, BUILD_INDEX).await;
+    (tmp, ctx)
+}
+
+#[tokio::test]
+async fn sql_full_text_search_applies_scalar_filters_before_ranking() {
+    let (_tmp, ctx) = setup_de_docs().await;
+    exec(
+        &ctx,
+        "CALL sys.create_global_index(
+            table => 'test_db.docs', index_column => 'label', index_type => 'bitmap'
+        )",
+    )
+    .await;
+    let top_hit = "SELECT id FROM full_text_search('test_db.docs', 'content', 'paimon', 1)";
+    assert_ids(&ctx, top_hit, &[1]).await;
+    assert_ids(&ctx, &format!("{top_hit} WHERE label = 'active'"), &[3]).await;
+
+    // An incomplete OR stays above Top-K. With AND, only the label
+    // comparison runs before ranking and DataFusion checks the remainder.
+    for (filter, expected) in [
+        ("label = 'active' OR id % 2 = 1", vec![1]),
+        ("label = 'active' AND id % 2 = 1", vec![3]),
+        ("label = 'active' AND id % 2 = 0", vec![]),
+    ] {
+        assert_ids(&ctx, &format!("{top_hit} WHERE {filter}"), &expected).await;
+    }
+
+    // Without an id index, fast mode excludes even the unfiltered winner.
+    assert_ids(&ctx, &format!("{top_hit} WHERE id = 1"), &[]).await;
+    exec(
+        &ctx,
+        "SET 'paimon.scalar-index.prefilter.search-mode' = 'full'",
+    )
+    .await;
+    assert_ids(&ctx, &format!("{top_hit} WHERE id = 2"), &[2]).await;
+}
+
+#[tokio::test]
+async fn full_text_search_only_pushes_complete_filters_on_unrestricted_de_tables() {
+    use datafusion::catalog::TableFunctionArgs;
+    use datafusion::logical_expr::TableProviderFilterPushDown::{Inexact, Unsupported};
+    use datafusion::prelude::{col, lit};
+
+    let (_tmp, ctx) = setup_sql_context().await;
+    let search = ctx.ctx().table_function("full_text_search").unwrap();
+    let filter = col("id").eq(lit(2));
+    let partial = filter.clone().or((col("id") % lit(2)).eq(lit(1)));
+    // SQL NOT needs a residual for NULL semantics, even when it translates.
+    let negated = !filter.clone();
+    for (name, de, auth, expected) in [
+        ("docs", true, false, Inexact),
+        ("protected", true, true, Unsupported),
+        ("plain", false, false, Unsupported),
+    ] {
+        let table = format!("test_db.{name}");
+        exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE paimon.{table} (id INT, content STRING) WITH (
+                    'row-tracking.enabled'='true', 'data-evolution.enabled'='{de}',
+                    'query-auth.enabled'='{auth}'
+                )"
+            ),
+        )
+        .await;
+        let args = [lit(table), lit("content"), lit("paimon"), lit(1)];
+        let provider = search
+            .create_table_provider_with_args(TableFunctionArgs::new(&args, &ctx.ctx().state()))
+            .unwrap();
+        assert_eq!(
+            provider
+                .supports_filters_pushdown(&[&filter, &partial, &negated])
+                .unwrap(),
+            [expected, Unsupported, Unsupported],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sql_full_text_search_applies_match_before_ranking() {
+    let (_tmp, ctx) = setup_de_docs().await;
     exec(
         &ctx,
         "CALL sys.create_global_index(
@@ -338,7 +419,6 @@ async fn sql_full_text_search_applies_match_before_ranking() {
         &[2],
     )
     .await;
-    assert_ids(&ctx, &format!("{top_hit} WHERE id = 2"), &[]).await;
 }
 
 async fn setup_pk_docs() -> (tempfile::TempDir, SQLContext) {
