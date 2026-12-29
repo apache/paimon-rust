@@ -429,16 +429,12 @@ impl WriteTarget {
 
     async fn write_arrow(
         &mut self,
-        batch: &RecordBatch,
+        batches: &[RecordBatch],
         bucket: Option<i32>,
     ) -> paimon::Result<()> {
         match (self, bucket) {
-            (Self::Table(writer), bucket) => {
-                writer
-                    .write_arrow(std::slice::from_ref(batch), bucket)
-                    .await
-            }
-            (Self::PostponeFixed(writer), None) => writer.write_arrow_batch(batch).await,
+            (Self::Table(writer), bucket) => writer.write_arrow(batches, bucket).await,
+            (Self::PostponeFixed(writer), None) => writer.write_arrow(batches).await,
             (Self::PostponeFixed(_), Some(_)) => Err(paimon::Error::DataInvalid {
                 message: "Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables"
                     .into(),
@@ -1105,8 +1101,12 @@ impl WriteState {
         batch: &Bound<'_, PyAny>,
         bucket: Option<i32>,
     ) -> PyResult<()> {
+        if batch.hasattr("to_batches")? {
+            let batches = arrow_table_batches(batch)?;
+            return self.write_batches(py, &batches, bucket);
+        }
         let batch = crate::arrow_input::write_batch_from_pyarrow(batch)?;
-        self.write_batch(py, batch, bucket)
+        self.write_batches(py, &[batch], bucket)
     }
 
     fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
@@ -1188,17 +1188,17 @@ impl WriteState {
         }
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(schema)), columns)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        self.write_batch(py, batch, None)
+        self.write_batches(py, &[batch], None)
     }
 
-    fn write_batch(
+    fn write_batches(
         &mut self,
         py: Python<'_>,
-        batch: RecordBatch,
+        batches: &[RecordBatch],
         bucket: Option<i32>,
     ) -> PyResult<()> {
         let inner = self.writer_mut()?;
-        let result = py.detach(|| runtime().block_on(inner.write_arrow(&batch, bucket)));
+        let result = py.detach(|| runtime().block_on(inner.write_arrow(batches, bucket)));
         self.prune_callbacks();
         self.write_result(result)
     }
@@ -2660,15 +2660,19 @@ writer.with_blob_consumer(Callback(writer, 'first'))
                 if batch {
                     let mut writer = object.extract::<PyRefMut<'_, PyBatchTableWrite>>().unwrap();
                     let inner = writer.state.writer_mut().unwrap();
-                    py.detach(|| runtime().block_on(inner.write_arrow(&input, None)))
-                        .unwrap();
+                    py.detach(|| {
+                        runtime().block_on(inner.write_arrow(std::slice::from_ref(&input), None))
+                    })
+                    .unwrap();
                 } else {
                     let mut writer = object
                         .extract::<PyRefMut<'_, PyStreamTableWrite>>()
                         .unwrap();
                     let inner = writer.state.writer_mut().unwrap();
-                    py.detach(|| runtime().block_on(inner.write_arrow(&input, None)))
-                        .unwrap();
+                    py.detach(|| {
+                        runtime().block_on(inner.write_arrow(std::slice::from_ref(&input), None))
+                    })
+                    .unwrap();
                 }
                 drop(object);
                 py.run(
@@ -2754,8 +2758,10 @@ first = install('first')
                 .unwrap();
                 let mut borrowed = writer.borrow_mut(py);
                 let inner = borrowed.state.writer_mut().unwrap();
-                py.detach(|| runtime().block_on(inner.write_arrow(&input, None)))
-                    .unwrap();
+                py.detach(|| {
+                    runtime().block_on(inner.write_arrow(std::slice::from_ref(&input), None))
+                })
+                .unwrap();
             };
             write_partition(1);
             py.run(
