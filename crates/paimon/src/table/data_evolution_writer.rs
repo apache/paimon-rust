@@ -89,6 +89,12 @@ pub struct DataEvolutionWriter {
     blob_uri_reader_factory: Option<Arc<dyn crate::io::UriReaderFactory>>,
 }
 
+enum UpdateMode {
+    Merge,
+    RowId,
+    Upsert,
+}
+
 impl DataEvolutionWriter {
     /// Create a new writer for the given table and update columns.
     ///
@@ -98,25 +104,31 @@ impl DataEvolutionWriter {
     /// - No primary keys
     /// - Update columns don't include partition keys
     pub fn new(table: &Table, update_columns: Vec<String>) -> Result<Self> {
-        Self::with_partition_columns(table, update_columns, false)
+        Self::with_mode(table, update_columns, UpdateMode::Merge)
     }
 
     /// Row-ID inputs may carry unchanged partition values, as complete-row
     /// upserts do. Validate their values against the pinned file index before
     /// writing; changing a partition requires delete + insert.
     pub(super) fn for_row_id(table: &Table, update_columns: Vec<String>) -> Result<Self> {
-        Self::with_partition_columns(table, update_columns, true)
+        Self::with_mode(table, update_columns, UpdateMode::RowId)
     }
 
-    fn with_partition_columns(
-        table: &Table,
-        update_columns: Vec<String>,
-        allow_partition_columns: bool,
-    ) -> Result<Self> {
+    pub(super) fn for_upsert(table: &Table, update_columns: Vec<String>) -> Result<Self> {
+        Self::with_mode(table, update_columns, UpdateMode::Upsert)
+    }
+
+    fn with_mode(table: &Table, update_columns: Vec<String>, mode: UpdateMode) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
 
         if !core_options.data_evolution_enabled() {
+            if matches!(mode, UpdateMode::Upsert) {
+                return Err(crate::Error::DataInvalid {
+                    message: "upsert_by_key requires 'data-evolution.enabled' = 'true'.".into(),
+                    source: None,
+                });
+            }
             return Err(crate::Error::Unsupported {
                 message:
                     "MERGE INTO is only supported for tables with 'data-evolution.enabled' = 'true'"
@@ -156,7 +168,9 @@ impl DataEvolutionWriter {
         let partition_keys = schema.partition_keys();
         for col in &update_columns {
             let top_level = DataEvolutionPartialWriter::top_level_write_name(col, schema.fields());
-            if !allow_partition_columns && partition_keys.iter().any(|key| key == top_level) {
+            if matches!(mode, UpdateMode::Merge)
+                && partition_keys.iter().any(|key| key == top_level)
+            {
                 return Err(crate::Error::Unsupported {
                     message: format!("Cannot update partition column '{col}' in MERGE INTO"),
                 });
