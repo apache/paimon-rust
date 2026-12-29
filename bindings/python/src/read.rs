@@ -1410,7 +1410,7 @@ impl PyTableRead {
         let column = schema.index_of("_ROW_ID").map_err(|_| {
             PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")
         })?;
-        let batches = py.detach(|| {
+        let batches = py.detach(|| -> PyResult<Vec<RecordBatch>> {
             let input = runtime()
                 .block_on(stream.try_collect::<Vec<_>>())
                 .map_err(to_py_err)?;
