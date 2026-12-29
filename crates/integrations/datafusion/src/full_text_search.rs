@@ -28,19 +28,23 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef as ArrowSchemaRef};
 use datafusion::catalog::Session;
 use datafusion::catalog::TableFunctionImpl;
 use datafusion::common::project_schema;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
+use futures::stream;
 use paimon::catalog::Catalog;
 use paimon::spec::Predicate;
-use paimon::table::Table;
+use paimon::table::{GlobalIndexResult, Table};
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::ranked_full_text_predicate;
@@ -50,9 +54,11 @@ use crate::table_function_args::{
     extract_int_literal, extract_string_literal, parse_table_identifier,
 };
 use crate::table_loader::load_search_table;
+use crate::vector_search::{read_position_hits_with_score, SEARCH_SCORE_COLUMN};
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "full_text_search";
+const SCORE_COLUMN: &str = "_score";
 
 /// Register the `full_text_search` table-valued function on a [`SessionContext`].
 pub fn register_full_text_search(
@@ -151,9 +157,31 @@ impl TableFunctionImpl for FullTextSearchFunction {
         )?;
 
         let inner = PaimonTableProvider::try_new(table)?;
+        let mut schema = inner.schema();
+        let table_schema = inner.table().schema();
+        let options = table_schema.core_options();
+        // Only the PK index on the requested column returns scored positions.
+        if !table_schema.primary_keys().is_empty()
+            && !options.data_evolution_enabled()
+            && options
+                .global_index_columns("full-text")
+                .contains(&column_name)
+        {
+            for name in [SCORE_COLUMN, SEARCH_SCORE_COLUMN] {
+                if schema.column_with_name(name).is_some() {
+                    return Err(DataFusionError::Plan(format!(
+                        "{FUNCTION_NAME}: table already contains reserved column {name}"
+                    )));
+                }
+            }
+            let mut fields = schema.fields().to_vec();
+            fields.push(Arc::new(Field::new(SCORE_COLUMN, DataType::Float32, false)));
+            schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+        }
 
         Ok(Arc::new(FullTextSearchTableProvider {
             inner,
+            schema,
             column_name,
             query_text,
             limit: limit as usize,
@@ -166,6 +194,7 @@ impl TableFunctionImpl for FullTextSearchFunction {
 #[derive(Debug)]
 pub(crate) struct FullTextSearchTableProvider {
     inner: PaimonTableProvider,
+    schema: ArrowSchemaRef,
     column_name: String,
     query_text: String,
     limit: usize,
@@ -204,7 +233,7 @@ impl FullTextSearchTableProvider {
 #[async_trait]
 impl TableProvider for FullTextSearchTableProvider {
     fn schema(&self) -> ArrowSchemaRef {
-        self.inner.schema()
+        self.schema.clone()
     }
 
     fn table_type(&self) -> TableType {
@@ -237,17 +266,32 @@ impl TableProvider for FullTextSearchTableProvider {
         })
         .await
         .map_err(|error| to_datafusion_table_error(error, table.identifier()))?;
+
+        if result.is_empty() {
+            let schema = project_schema(&self.schema, projection)?;
+            return Ok(Arc::new(EmptyExec::new(schema)));
+        }
+        if result.positions().is_ok() {
+            let schema = project_schema(&self.schema, projection)?;
+            let hits = FullTextPositionHits {
+                result: Arc::new(result),
+                schema: schema.clone(),
+            };
+            return Ok(Arc::new(StreamingTableExec::try_new(
+                schema,
+                vec![Arc::new(hits)],
+                None,
+                [],
+                false,
+                limit,
+            )?));
+        }
+
+        // Read matching row IDs from the same snapshot that supplied the hits.
         let row_ranges = result
             .row_ids()
             .and_then(|hits| hits.to_row_ranges())
             .map_err(to_datafusion_error)?;
-
-        if row_ranges.is_empty() {
-            let schema = project_schema(&self.schema(), projection)?;
-            return Ok(Arc::new(EmptyExec::new(schema)));
-        }
-
-        // Read matching row IDs from the same snapshot that supplied the hits.
         let table = result.table().ok_or_else(|| {
             DataFusionError::Internal("Full-text search result has no source table".into())
         })?;
@@ -266,7 +310,7 @@ impl TableProvider for FullTextSearchTableProvider {
         let target = state.config_options().execution.target_partitions;
         PaimonScanBuilder {
             table,
-            schema: &self.schema(),
+            schema: &self.schema,
             plan,
             projection,
             pushed_predicate: None,
@@ -293,5 +337,34 @@ impl TableProvider for FullTextSearchTableProvider {
                 }
             })
             .collect())
+    }
+}
+
+/// Keep the ranked positions and their snapshot together until execution.
+#[derive(Debug)]
+struct FullTextPositionHits {
+    result: Arc<GlobalIndexResult>,
+    schema: ArrowSchemaRef,
+}
+
+impl PartitionStream for FullTextPositionHits {
+    fn schema(&self) -> &ArrowSchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let result = self.result.clone();
+        let schema = self.schema.clone();
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            stream::once(async move {
+                await_with_runtime(read_position_hits_with_score(
+                    &result,
+                    &schema,
+                    SCORE_COLUMN,
+                ))
+                .await
+            }),
+        ))
     }
 }

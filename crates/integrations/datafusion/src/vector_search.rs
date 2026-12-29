@@ -68,7 +68,7 @@ use crate::table_loader::load_search_table;
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "vector_search";
-const SEARCH_SCORE_COLUMN: &str = "__paimon_search_score";
+pub(crate) const SEARCH_SCORE_COLUMN: &str = "__paimon_search_score";
 
 /// Register the `vector_search` table function for Top-K and range queries.
 pub fn register_vector_search(
@@ -802,11 +802,24 @@ pub(crate) fn project_search_batch(
     batch: RecordBatch,
     schema: &ArrowSchemaRef,
 ) -> DFResult<RecordBatch> {
+    project_search_batch_with_score(batch, schema, SEARCH_SCORE_COLUMN)
+}
+
+fn project_search_batch_with_score(
+    batch: RecordBatch,
+    schema: &ArrowSchemaRef,
+    score_column: &str,
+) -> DFResult<RecordBatch> {
     let columns = schema
         .fields()
         .iter()
         .map(|field| {
-            let column = batch.column(batch.schema().index_of(field.name())?);
+            let name = if field.name() == score_column {
+                SEARCH_SCORE_COLUMN
+            } else {
+                field.name()
+            };
+            let column = batch.column(batch.schema().index_of(name)?);
             cast(column, field.data_type())
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -843,11 +856,20 @@ pub(crate) async fn read_position_hits(
     result: &GlobalIndexResult,
     schema: &ArrowSchemaRef,
 ) -> DFResult<RecordBatch> {
+    read_position_hits_with_score(result, schema, SEARCH_SCORE_COLUMN).await
+}
+
+/// Map the core score to the table function's output name without reading it from storage.
+pub(crate) async fn read_position_hits_with_score(
+    result: &GlobalIndexResult,
+    schema: &ArrowSchemaRef,
+    score_column: &str,
+) -> DFResult<RecordBatch> {
     let projection = schema
         .fields()
         .iter()
         .map(|field| field.name().as_str())
-        .filter(|&name| name != SEARCH_SCORE_COLUMN)
+        .filter(|&name| name != score_column)
         .collect::<Vec<_>>();
     if projection.is_empty() {
         return position_scores(result.positions().map_err(to_datafusion_error)?, schema);
@@ -860,7 +882,11 @@ pub(crate) async fn read_position_hits(
         .map_err(to_datafusion_error)?;
     let mut batches = Vec::new();
     while let Some(batch) = stream.try_next().await.map_err(to_datafusion_error)? {
-        batches.push(project_search_batch(batch, schema)?);
+        batches.push(project_search_batch_with_score(
+            batch,
+            schema,
+            score_column,
+        )?);
     }
     Ok(arrow_select::concat::concat_batches(schema, &batches)?)
 }
