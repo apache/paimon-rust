@@ -17,7 +17,9 @@
 
 """Branch operations use core REST APIs and release the GIL during requests."""
 
+import inspect
 import json
+import pickle
 import shutil
 import socket
 import ssl
@@ -110,11 +112,35 @@ def catalog(rest_server):
     return native, requests
 
 
+def test_catalog_constructor_only_takes_options():
+    assert list(inspect.signature(PaimonCatalog).parameters) == ["catalog_options"]
+
+
 def test_resolved_rest_configuration_is_not_fetched_again(rest_server):
     options, requests = rest_server
-    native = PaimonCatalog(dict(options, prefix="resolved-prefix"), config_required=False)
+    native = PaimonCatalog._from_options(dict(options, prefix="resolved-prefix"))
     assert native.list_branches("db.t") == ["dev", "release"]
     assert requests == [("GET", "/v1/resolved-prefix/databases/db/tables/t/branches", None)]
+
+
+def test_worker_reuses_effective_catalog_options(catalog):
+    native, requests = catalog
+    assert native.supports_version_management()
+    assert native.options() == native.rest_options()
+    assert native.options()["prefix"] == "test"
+    restored = pickle.loads(pickle.dumps(native))
+    assert restored.list_branches("db.t") == ["dev", "release"]
+    assert requests == [("GET", "/v1/test/databases/db/tables/t/branches", None)]
+
+
+@pytest.mark.parametrize("method, args", [
+    ("rename_branch", ("dev", "v2")), ("rename_tag", ("old", "new")), ("replace_tag", ("tag", 1)),
+])
+def test_unsupported_operations_fail_before_table_lookup(catalog, method, args):
+    native, requests = catalog
+    with pytest.raises(NotImplementedError, match=method):
+        getattr(native, method)("db.t", *args)
+    assert not requests
 
 
 def test_rest_branch_operations_use_core_protocol(catalog):
@@ -215,10 +241,10 @@ def test_tls_handshake_transport_failures_are_retried(tmp_path, monkeypatch, fau
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        native = PaimonCatalog({
+        native = PaimonCatalog._from_options({
             "metastore": "rest", "uri": "https://127.0.0.1:%d" % server.server_port,
             "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
-        }, config_required=False)
+        })
         if fault == "protocol":
             with pytest.raises(CatalogError):
                 native.list_branches("db.t")
@@ -298,10 +324,10 @@ def test_transport_failure_has_structured_catalog_error():
 
     with socket.socket() as listener:
         listener.bind(("localhost", 0))
-        native = PaimonCatalog({
+        native = PaimonCatalog._from_options({
             "metastore": "rest", "uri": "http://localhost:%d" % listener.getsockname()[1],
             "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
-        }, config_required=False)
+        })
         with pytest.raises(CatalogError) as raised:
             native.drop_branch("db.t", "dev")
     assert raised.value.code == 0
@@ -364,10 +390,10 @@ def test_certificate_verification_failure_is_not_retried(tmp_path, monkeypatch):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        native = PaimonCatalog({
+        native = PaimonCatalog._from_options({
             "metastore": "rest", "uri": "https://127.0.0.1:%d" % server.server_port,
             "warehouse": "warehouse", "token.provider": "bear", "token": "test-token",
-        }, config_required=False)
+        })
         with pytest.raises(CatalogError):
             native.list_branches("db.t")
         assert len(handshakes) == 1
@@ -375,6 +401,14 @@ def test_certificate_verification_failure_is_not_retried(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
+def test_hive_rejects_unsupported_scans_before_contacting_metastore(tmp_path, key):
+    catalog = PaimonCatalog({"metastore": "hive", "uri": "thrift://127.0.0.1:1",
+                             "warehouse": str(tmp_path), key: "other"})
+    with pytest.raises(ValueError, match=key):
+        catalog.get_table("db.t")
 
 
 def test_hive_catalog_is_read_only(tmp_path):
@@ -397,6 +431,10 @@ def test_filesystem_branch_ddl(tmp_path):
         "primaryKeys": [], "partitionKeys": [], "options": {}, "timeMillis": 1,
     }))
     native.create_branch("db.t", "dev")
+    native.create_branch("db.t$branch_dev", "child")
+    native.rename_branch("db.t", "child", "renamed")
+    assert set(native.list_branches("db.t")) == {"dev", "renamed"}
+    native.drop_branch("db.t", "renamed")
     assert native.list_branches("db.t") == ["dev"]
     assert native.get_table("db.t$branch_dev").branch() == "dev"
     with pytest.raises(CatalogError, match="no snapshot"):

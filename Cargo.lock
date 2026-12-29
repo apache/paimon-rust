@@ -5870,6 +5870,7 @@ dependencies = [
  "paimon",
  "paimon-datafusion",
  "paimon-vindex-core",
+ "percent-encoding",
  "pyo3",
  "pythonize",
  "roaring",

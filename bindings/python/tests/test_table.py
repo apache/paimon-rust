@@ -203,7 +203,31 @@ def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables,
     assert blue.latest_snapshot().id() == 1
 
 
-def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
+def test_catalog_tag_operations_and_branch_source(tmp_path, branch_tables):
+    main, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.rename_tag("bdb.t", "main", "moved")
+    catalog.replace_tag("bdb.t", "moved", snapshot_id=1)
+    assert main.get_tag_json("main") is None
+    assert json.loads(main.get_tag_json("moved"))["id"] == 1
+    catalog.create_branch("bdb.t$branch_blue", "copy", from_tag="blue")
+    assert catalog.get_table("bdb.t$branch_copy").latest_snapshot().id() == blue.latest_snapshot().id()
+    rows, token = catalog.list_partitions_paged("bdb.t", -1, "ignored")
+    assert len(rows) == 2 and token is None
+
+
+def test_table_from_path_normalizes_relative_parents(tmp_path, branch_tables, monkeypatch):
+    main, _, _ = branch_tables
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    for location in ("../bdb.db/t", "file:../bdb.db/t", "missing/../../bdb.db/t"):
+        table = Table.from_path(location)
+        assert table.location() == main.location()
+        assert table.latest_snapshot().id() == 2
+
+
+def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypatch):
     main, _, _ = branch_tables
     root = tmp_path / "with space"
     literal = tmp_path / "with%20space"
@@ -211,6 +235,10 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
     (literal / "schema").mkdir(parents=True)
     shutil.copy(root / "schema" / "schema-0", literal / "schema" / "schema-0")
 
+    monkeypatch.chdir(tmp_path)
+    relative = Table.from_path("file:with%20space")
+    monkeypatch.chdir(tmp_path.parent)
+    assert relative.latest_snapshot().id() == 2
     assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
     assert Table.from_path(str(literal)).latest_snapshot() is None
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None

@@ -45,7 +45,7 @@ use crate::catalog_version::{PyGetTagResponse, PyInstant, PyTableSnapshot};
 use crate::context::complete_storage_options;
 use crate::error::{to_catalog_py_err, to_py_err};
 use crate::read::PyTableQueryAuthResult;
-use crate::table::PyTable;
+use crate::table::{file_uri_path, PyTable};
 use function::*;
 use management::*;
 use metadata::*;
@@ -113,11 +113,57 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
 }
 
 impl PaimonCatalog {
+    fn from_catalog(catalog: Arc<dyn Catalog>, options: Properties) -> Self {
+        let provider = Arc::new(
+            PaimonCatalogProvider::new(
+                None,
+                Arc::clone(&catalog),
+                Default::default(),
+                Default::default(),
+                None,
+            )
+            .with_schema_force_view_types(false),
+        );
+        Self {
+            catalog,
+            provider,
+            options,
+        }
+    }
+
+    fn as_filesystem(&self) -> Option<&FileSystemCatalog> {
+        self.catalog.as_any()?.downcast_ref::<FileSystemCatalog>()
+    }
+
     pub(crate) fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
-        self.catalog
-            .as_any()
-            .and_then(|catalog| catalog.downcast_ref::<FileSystemCatalog>())
+        self.as_filesystem()
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
+    }
+
+    fn filesystem_table(
+        slf: Py<Self>,
+        py: Python<'_>,
+        identifier: PyIdentifier,
+        operation: &str,
+    ) -> PyResult<PyTable> {
+        if slf.get().as_filesystem().is_none() {
+            return Err(PyNotImplementedError::new_err(format!(
+                "Only the filesystem catalog supports {operation}."
+            )));
+        }
+        Self::get_table(slf, py, identifier)
+    }
+
+    pub(crate) fn display_location(&self, location: &str) -> Option<String> {
+        // Keep the original absolute file URI at the Python boundary. The
+        // filesystem uses a decoded root and resolves relative roots itself.
+        let root = self.options.get("warehouse")?;
+        if !root.starts_with("file:/") || !root.contains('%') {
+            return None;
+        }
+        let suffix =
+            location.strip_prefix(self.as_filesystem()?.warehouse().trim_end_matches('/'))?;
+        Some(format!("{}{suffix}", root.trim_end_matches('/')))
     }
 
     pub(crate) fn as_hive(&self) -> Option<&HiveCatalog> {
@@ -129,8 +175,11 @@ impl PaimonCatalog {
     }
 
     fn rest_catalog(&self) -> PyResult<&RESTCatalog> {
-        self.as_rest()
-            .ok_or_else(|| PyNotImplementedError::new_err("Expected a REST catalog"))
+        self.as_rest().ok_or_else(|| {
+            PyNotImplementedError::new_err(
+                "Operation not supported by this catalog. A REST catalog is required.",
+            )
+        })
     }
 
     fn rest(&self) -> PyResult<&RESTApi> {
@@ -138,29 +187,21 @@ impl PaimonCatalog {
     }
 }
 
-fn build_paimon_catalog(
-    catalog_options: HashMap<String, String>,
-    config_required: bool,
-) -> PyResult<Arc<dyn Catalog>> {
-    let catalog_options = complete_storage_options(catalog_options);
-    let rt = runtime();
-    rt.block_on(async {
-        let options = Options::from_map(catalog_options);
-        let catalog: Arc<dyn Catalog> =
-            if !config_required && options.get("metastore").map(String::as_str) == Some("rest") {
-                let catalog = paimon::catalog::RESTCatalog::new(options, false)
-                    .await
-                    .map_err(to_catalog_py_err)?;
-                let options = catalog.options().clone();
-                paimon::catalog::CachingCatalog::wrap(Arc::new(catalog), &options)
-                    .map_err(to_catalog_py_err)?
-            } else {
-                CatalogFactory::create(options)
-                    .await
-                    .map_err(to_catalog_py_err)?
-            };
-        Ok::<_, PyErr>(catalog)
-    })
+fn build_paimon_catalog(catalog_options: Properties) -> PyResult<Arc<dyn Catalog>> {
+    let mut catalog_options = complete_storage_options(catalog_options);
+    if matches!(
+        catalog_options.get("metastore").map(String::as_str),
+        None | Some("filesystem")
+    ) {
+        let warehouse = catalog_options
+            .remove("warehouse")
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| PyValueError::new_err("Filesystem catalog requires a warehouse"))?;
+        catalog_options.insert("warehouse".to_owned(), file_uri_path(warehouse)?);
+    }
+    runtime()
+        .block_on(CatalogFactory::create(Options::from_map(catalog_options)))
+        .map_err(to_catalog_py_err)
 }
 
 fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
@@ -204,6 +245,17 @@ fn parse_table_name(identifier: &Identifier) -> PyResult<ParsedObjectName> {
     Ok(parsed)
 }
 
+pub(crate) fn validate_hive_scan(options: &Properties) -> PyResult<()> {
+    for key in ["scan.primary-branch", "scan.fallback-branch"] {
+        if options.get(key).is_some_and(|value| !value.is_empty()) {
+            return Err(PyValueError::new_err(format!(
+                "Unsupported Hive scan option: {key}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 // Resolved tables take a physical identifier and a separate metadata branch.
 pub(crate) fn resolved_table_identifier(
     identifier: &Identifier,
@@ -227,34 +279,14 @@ pub(crate) fn resolved_table_identifier(
 impl PaimonCatalog {
     /// Create a Paimon catalog that can be registered into a DataFusion session.
     #[new]
-    #[pyo3(signature = (catalog_options, *, config_required=true))]
-    pub(crate) fn new(
-        py: Python<'_>,
-        catalog_options: HashMap<String, String>,
-        config_required: bool,
-    ) -> PyResult<Self> {
-        let catalog =
-            py.detach(|| build_paimon_catalog(catalog_options.clone(), config_required))?;
+    fn new(py: Python<'_>, catalog_options: Properties) -> PyResult<Self> {
+        let catalog = py.detach(|| build_paimon_catalog(catalog_options.clone()))?;
         let options = catalog
             .as_any()
             .and_then(|c| c.downcast_ref::<RESTCatalog>())
             .map(|rest| rest.options().to_map().clone())
             .unwrap_or(catalog_options);
-        let provider = Arc::new(
-            PaimonCatalogProvider::new(
-                None,
-                Arc::clone(&catalog),
-                Default::default(),
-                Default::default(),
-                None,
-            )
-            .with_schema_force_view_types(false),
-        );
-        Ok(Self {
-            catalog,
-            provider,
-            options,
-        })
+        Ok(Self::from_catalog(catalog, options))
     }
 
     // Pickle memoizes this loader across tables. Workers open one client from the
@@ -267,8 +299,69 @@ impl PaimonCatalog {
     }
 
     #[staticmethod]
-    fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
-        Self::new(py, options, false)
+    pub(crate) fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
+        if options.get("metastore").map(String::as_str) != Some("rest") {
+            return Self::new(py, options);
+        }
+        // The driver already merged the server configuration.
+        py.detach(|| {
+            let options = Options::from_map(complete_storage_options(options));
+            let rest = runtime()
+                .block_on(RESTCatalog::new(options, false))
+                .map_err(to_catalog_py_err)?;
+            let options = rest.options().clone();
+            let catalog = paimon::catalog::CachingCatalog::wrap(Arc::new(rest), &options)
+                .map_err(to_catalog_py_err)?;
+            Ok(Self::from_catalog(catalog, options.to_map().clone()))
+        })
+    }
+
+    /// Effective catalog properties, including any server defaults and overrides.
+    fn options(&self) -> Properties {
+        self.options.clone()
+    }
+
+    fn supports_version_management(&self) -> bool {
+        self.as_rest().is_some()
+    }
+
+    fn get_database_path(&self, py: Python<'_>, name: &str) -> PyResult<String> {
+        if let Some(hive) = self.as_hive() {
+            let database = execute(py, hive.get_database(name))?;
+            if let Some(location) = database
+                .options
+                .get(paimon::catalog::DB_LOCATION_PROP)
+                .filter(|s| !s.is_empty())
+            {
+                return Ok(location.clone());
+            }
+        }
+        let warehouse = self
+            .options
+            .get("warehouse")
+            .ok_or_else(|| PyValueError::new_err("Missing catalog warehouse"))?;
+        Ok(format!(
+            "{}/{}{}",
+            warehouse.trim_end_matches('/'),
+            name,
+            paimon::catalog::DB_SUFFIX
+        ))
+    }
+
+    fn get_table_path(&self, py: Python<'_>, identifier: PyIdentifier) -> PyResult<String> {
+        let id = identifier.0;
+        let name = id.parsed_object_name().map_err(to_py_err)?;
+        if let Some(hive) = self.as_hive() {
+            let table = id
+                .with_branch(name.branch_or_default())
+                .map_err(to_py_err)?;
+            return Ok(execute(py, hive.get_table(&table))?.location().to_owned());
+        }
+        Ok(format!(
+            "{}/{}",
+            self.get_database_path(py, id.database())?,
+            name.table()
+        ))
     }
 
     /// Export this catalog as a DataFusion catalog provider PyCapsule.
@@ -315,7 +408,20 @@ impl PaimonCatalog {
                 RestTableMetadata::from_response(&id, response).map_err(to_catalog_py_err)?;
             return PyTable::from_rest(py, slf, metadata, None);
         }
-        let table = execute(py, slf.get().catalog.get_table(&id))?;
+        let catalog = slf.get();
+        if catalog.as_filesystem().is_some() && catalog.options.contains_key("scan.fallback-branch")
+        {
+            return Err(PyValueError::new_err(
+                "Unsupported CoreOption scan.fallback-branch",
+            ));
+        }
+        if catalog.as_hive().is_some() {
+            validate_hive_scan(&catalog.options)?;
+        }
+        let table = execute(py, catalog.catalog.get_table(&id))?;
+        if catalog.as_hive().is_some() {
+            validate_hive_scan(table.schema().options())?;
+        }
         Ok(PyTable::from_catalog(table, slf))
     }
 
@@ -371,7 +477,7 @@ impl PaimonCatalog {
         let catalog = slf.get().filesystem()?;
         let (id, branch) = resolved_table_identifier(&identifier.0, branch)?;
         let table = catalog
-            .table_from_resolved_schema(id, location, decode(schema_json)?, branch)
+            .table_from_resolved_schema(id, file_uri_path(location)?, decode(schema_json)?, branch)
             .map_err(to_catalog_py_err)?;
         Ok(PyTable::from_catalog(table, slf))
     }
@@ -488,6 +594,16 @@ impl PaimonCatalog {
     ) -> PyResult<()> {
         let id = identifier.into_table()?;
         let schema: Schema = decode(schema_json)?;
+        if self.as_filesystem().is_some()
+            && schema
+                .options()
+                .get("auto-create")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        {
+            return Err(PyValueError::new_err(
+                "The value of auto-create property should be False.",
+            ));
+        }
         execute(py, self.catalog.create_table(&id, schema, ignore_if_exists))
     }
 
@@ -517,6 +633,9 @@ impl PaimonCatalog {
     ) -> PyResult<()> {
         let source = source.into_table()?;
         let target = target.into_table()?;
+        if let Some(fs) = self.as_filesystem() {
+            execute(py, fs.get_database(target.database()))?;
+        }
         execute(
             py,
             self.catalog
@@ -567,16 +686,22 @@ impl PaimonCatalog {
         &self,
         py: Python<'_>,
         identifier: PyIdentifier,
-        max_results: Option<u32>,
+        max_results: Option<&Bound<'_, PyAny>>,
         page_token: Option<&str>,
         partition_name_pattern: Option<&str>,
     ) -> PyResult<Page<PyPartition>> {
         let id = identifier.into_table()?;
-        if self.filesystem().is_ok() && partition_name_pattern.is_none() {
+        if self.as_filesystem().is_some() {
+            if partition_name_pattern.is_some() {
+                return Err(PyNotImplementedError::new_err(
+                    "Filesystem catalog does not support partition name patterns.",
+                ));
+            }
             let table = execute(py, self.catalog.load_table(&id))?;
             let partitions = execute(py, table.ordered_file_system_partitions(&id))?;
             return Ok((PyPartition::collect(py, partitions)?, None));
         }
+        let max_results = max_results.map(|limit| limit.extract()).transpose()?;
         let page = if let Some(pattern) = partition_name_pattern {
             execute(
                 py,
@@ -1015,13 +1140,56 @@ impl PaimonCatalog {
         from_tag: Option<&str>,
     ) -> PyResult<()> {
         let identifier = identifier.into_table()?;
-        py.detach(|| {
-            runtime().block_on(
-                self.catalog
-                    .create_branch(&identifier, branch_name, from_tag),
-            )
-        })
-        .map_err(to_catalog_py_err)
+        if let Some(fs) = self.as_filesystem() {
+            if parse_table_name(&identifier)?.branch().is_some() {
+                let source = execute(py, fs.get_table(&identifier))?;
+                return execute(py, source.create_branch(branch_name, from_tag));
+            }
+        }
+        execute(
+            py,
+            self.catalog
+                .create_branch(&identifier, branch_name, from_tag),
+        )
+    }
+
+    fn rename_branch(
+        slf: Py<Self>,
+        py: Python<'_>,
+        identifier: PyIdentifier,
+        source: &str,
+        target: &str,
+    ) -> PyResult<()> {
+        Self::filesystem_table(slf, py, identifier, "rename_branch")?
+            .rename_branch(py, source, target)
+    }
+
+    fn rename_tag(
+        slf: Py<Self>,
+        py: Python<'_>,
+        identifier: PyIdentifier,
+        source: &str,
+        target: &str,
+    ) -> PyResult<()> {
+        Self::filesystem_table(slf, py, identifier, "rename_tag")?.rename_tag(py, source, target)
+    }
+
+    #[pyo3(signature = (identifier, name, snapshot_id=None, time_retained=None))]
+    fn replace_tag(
+        slf: Py<Self>,
+        py: Python<'_>,
+        identifier: PyIdentifier,
+        name: &str,
+        snapshot_id: Option<i64>,
+        time_retained: Option<&str>,
+    ) -> PyResult<()> {
+        Self::filesystem_table(slf, py, identifier, "replace_tag")?.replace_tag(
+            py,
+            name,
+            snapshot_id,
+            time_retained,
+            None,
+        )
     }
 
     /// Delete branch metadata through its owning catalog.
@@ -1044,6 +1212,11 @@ impl PaimonCatalog {
         branch_name: &str,
     ) -> PyResult<()> {
         let identifier = identifier.into_table()?;
+        if self.options.contains_key("scan.fallback-branch") {
+            return Err(PyValueError::new_err(
+                "Unsupported CoreOption scan.fallback-branch",
+            ));
+        }
         py.detach(|| runtime().block_on(self.catalog.fast_forward(&identifier, branch_name)))
             .map_err(to_catalog_py_err)
     }

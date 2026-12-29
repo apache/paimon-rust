@@ -105,7 +105,7 @@ def transport(monkeypatch):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        yield server, PaimonCatalog(server.options, config_required=False)
+        yield server, PaimonCatalog._from_options(server.options)
     finally:
         server.shutdown()
         server.server_close()
@@ -389,14 +389,34 @@ def test_rename_preserves_overflow_policy(tmp_path, function):
     assert f"fields.v.{suffix}" not in options
 
 
+def test_filesystem_catalog_decodes_only_the_warehouse_uri(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for root, expected in [("file:relative%20path", tmp_path / "relative path"),
+                           ((tmp_path / "absolute path").as_uri(), tmp_path / "absolute path"),
+                           (str(tmp_path / "literal%20path"), tmp_path / "literal%20path")]:
+        catalog = PaimonCatalog({"warehouse": root})
+        assert catalog.options() == {"warehouse": root}
+        assert not catalog.supports_version_management()
+        assert catalog.get_database_path("d") == root + "/d.db"
+        assert catalog.get_table_path("d.t$branch_dev") == root + "/d.db/t"
+        catalog.create_database("d")
+        assert (expected / "d.db").is_dir()
+
+
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
+    with pytest.raises(NotImplementedError, match="not supported"):
+        catalog.alter_database("d", [], {"key": "value"})
     assert catalog.get_database("d") == {}
     schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[],
                   partitionKeys=[], options={"bucket": "-1"})
     catalog.create_table(("d", "t"), json.dumps(schema))
     original = catalog.get_table("d.t")
+    for system in ("d.t$snapshots", "d.t$branch_dev$snapshots"):
+        assert catalog.get_table_path(system) == original.location()
+        with pytest.raises(ValueError, match="system-table"):
+            catalog.drop_table(system)
     document = json.loads(original.schema_json())
     assert (document["id"], document["highestFieldId"]) == (0, 0)
     with pytest.raises(CatalogError) as conflict:
@@ -406,6 +426,9 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert json.loads(catalog.get_table("d.t").schema_json())["id"] == 1
     restored = catalog.table_from_resolved_schema("d.t", original.location(), original.schema_json())
     assert json.loads(restored.schema_json()) == document
+    with pytest.raises(CatalogError) as missing:
+        catalog.rename_table("d.t", "missing.t")
+    assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
     catalog.rename_table("d.t", "d.u")
     assert catalog.list_tables("d") == ["u"]
     catalog.drop_table("d.u")
@@ -757,7 +780,7 @@ def test_semantic_view_config_prefix_is_one_opaque_segment(transport, prefix, se
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 def test_semantic_view_compressed_commit_and_error(transport, database, encoding):
     server, _ = transport
-    catalog = PaimonCatalog({**server.options, "header.Accept-Encoding": encoding}, config_required=False)
+    catalog = PaimonCatalog._from_options({**server.options, "header.Accept-Encoding": encoding})
     server.response_headers["Content-Encoding"] = encoding
     identifier = (database, "v")
     definition = {"format": "custom", "content": "input"}
@@ -778,7 +801,7 @@ def test_semantic_view_reads_and_writes_use_catalog_proxy(transport, monkeypatch
     for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
         monkeypatch.setenv(name, server.options["uri"])
     origin = "http://127.0.0.1:1"
-    catalog = PaimonCatalog(dict(server.options, uri=origin), config_required=False)
+    catalog = PaimonCatalog._from_options(dict(server.options, uri=origin))
     definition = {"format": "custom", "content": "input"}
     for db, segment in [("db", "db"), (".", "%2E")]:
         server.body = {"name": "v", "definition": definition}
@@ -789,7 +812,7 @@ def test_semantic_view_reads_and_writes_use_catalog_proxy(transport, monkeypatch
         path = f"{origin}/v1/tenant/databases/{segment}/semantic-views/v"
         assert [r[1] for r in server.requests[-3:]] == [path] * 3
 
-    tls = PaimonCatalog(dict(server.options, uri="https://127.0.0.1:1"), config_required=False)
+    tls = PaimonCatalog._from_options(dict(server.options, uri="https://127.0.0.1:1"))
     with pytest.raises(CatalogError):
         tls.delete_semantic_view((".", "v"))
     assert server.requests[-1] == ("CONNECT", "127.0.0.1:1", None)
@@ -814,11 +837,11 @@ def test_semantic_view_get_redirect_preserves_encoded_segments_and_checks_status
 @pytest.mark.parametrize("database", ["db", "."])
 def test_semantic_view_list_checks_status_and_resigns_retries(transport, database):
     server, _ = transport
-    catalog = PaimonCatalog({
+    catalog = PaimonCatalog._from_options({
         **server.options, "token.provider": "dlf", "dlf.region": "cn-hangzhou",
         "dlf.signing-algorithm": "openapi-v4", "dlf.access-key-id": "test-key",
         "dlf.access-key-secret": "test-secret",
-    }, config_required=False)
+    })
     page = {"semanticViews": ["v"]}
     replies = iter([(206, page), (503, ""), (202, page)])
     server.body = lambda _: next(replies)
