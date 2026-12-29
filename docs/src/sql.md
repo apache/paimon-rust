@@ -1145,9 +1145,15 @@ DROP TEMPORARY VIEW IF EXISTS paimon.my_db.active_users;
 ```sql
 -- Add a column
 ALTER TABLE paimon.my_db.users ADD COLUMN email STRING;
+ALTER TABLE paimon.my_db.users ADD COLUMN IF NOT EXISTS email STRING;
+
+-- Add a column at a position
+ALTER TABLE paimon.my_db.users ADD COLUMN region STRING FIRST;
+ALTER TABLE paimon.my_db.users ADD COLUMN city STRING AFTER name;
 
 -- Drop a column
 ALTER TABLE paimon.my_db.users DROP COLUMN age;
+ALTER TABLE paimon.my_db.users DROP COLUMN IF EXISTS age;
 
 -- Rename a column
 ALTER TABLE paimon.my_db.users RENAME COLUMN name TO username;

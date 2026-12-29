@@ -80,10 +80,10 @@ use datafusion::sql::sqlparser::ast::{
     ColumnOption, CommentDef, CommentObject, CreateFunction, CreateFunctionBody, CreateTable,
     CreateTableOptions, CreateView, DataType as SqlDataType, Delete, ExcludeSelectItem,
     Expr as SqlExpr, ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert,
-    Merge, ObjectName, ObjectNamePart, ObjectType, OnInsert, Query, RenameTableNameKind, Reset,
-    ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor,
-    TableObject, Truncate, Update, Use, Value as SqlValue, Visit, Visitor,
-    WildcardAdditionalOptions,
+    Merge, MySQLColumnPosition, ObjectName, ObjectNamePart, ObjectType, OnInsert, Query,
+    RenameTableNameKind, Reset, ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject,
+    SqlOption, Statement, TableFactor, TableObject, Truncate, Update, Use, Value as SqlValue,
+    Visit, Visitor, WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::dialect::{GenericDialect, HiveDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -96,10 +96,11 @@ use paimon::catalog::{
 };
 use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
-    CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
-    DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType, MapType as PaimonMapType,
-    MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType,
-    TinyIntType, VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
+    ColumnMove, CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType,
+    Datum, DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType,
+    MapType as PaimonMapType, MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType,
+    TableType, TimestampType, TinyIntType, VarBinaryType, VarCharType, VariantType,
+    ROW_ID_FIELD_NAME,
 };
 use paimon::table::Table;
 
@@ -2014,33 +2015,83 @@ impl SQLContext {
             ));
         }
 
+        // `ADD COLUMN IF NOT EXISTS` and `DROP COLUMN IF EXISTS` depend on the columns
+        // left by the preceding operations of the statement.
+        let has_column_guard = operations.iter().any(|operation| {
+            matches!(
+                operation,
+                AlterTableOperation::AddColumn {
+                    if_not_exists: true,
+                    ..
+                } | AlterTableOperation::DropColumn {
+                    if_exists: true,
+                    ..
+                }
+            )
+        });
+        let mut columns = HashSet::new();
+        if has_column_guard {
+            match catalog.get_table(&identifier).await {
+                Ok(table) => columns.extend(
+                    table
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().to_string()),
+                ),
+                Err(error) if if_exists && is_table_not_exist(&error) => {
+                    return ok_result(&self.ctx);
+                }
+                Err(error) => return Err(to_datafusion_error(error)),
+            }
+        }
+
         let mut changes = Vec::new();
         let mut rename_to: Option<Identifier> = None;
 
         for op in operations {
             match op {
-                AlterTableOperation::AddColumn { column_def, .. } => {
+                AlterTableOperation::AddColumn {
+                    if_not_exists,
+                    column_def,
+                    column_position,
+                    ..
+                } => {
+                    let name =
+                        normalize_schema_identifier(&column_def.name, enable_ident_normalization);
+                    if !columns.insert(name) && *if_not_exists {
+                        continue;
+                    }
                     changes.push(column_def_to_add_column(
                         column_def,
+                        column_position.as_ref(),
                         enable_ident_normalization,
                     )?);
                 }
-                AlterTableOperation::DropColumn { column_names, .. } => {
+                AlterTableOperation::DropColumn {
+                    column_names,
+                    if_exists: column_if_exists,
+                    ..
+                } => {
                     for col in column_names {
-                        changes.push(SchemaChange::drop_column(normalize_schema_identifier(
-                            col,
-                            enable_ident_normalization,
-                        )));
+                        let name = normalize_schema_identifier(col, enable_ident_normalization);
+                        if !columns.remove(&name) && *column_if_exists {
+                            continue;
+                        }
+                        changes.push(SchemaChange::drop_column(name));
                     }
                 }
                 AlterTableOperation::RenameColumn {
                     old_column_name,
                     new_column_name,
                 } => {
-                    changes.push(SchemaChange::rename_column(
-                        normalize_schema_identifier(old_column_name, enable_ident_normalization),
-                        normalize_schema_identifier(new_column_name, enable_ident_normalization),
-                    ));
+                    let old_name =
+                        normalize_schema_identifier(old_column_name, enable_ident_normalization);
+                    let new_name =
+                        normalize_schema_identifier(new_column_name, enable_ident_normalization);
+                    columns.remove(&old_name);
+                    columns.insert(new_name.clone());
+                    changes.push(SchemaChange::rename_column(old_name, new_name));
                 }
                 AlterTableOperation::AlterColumn { column_name, op } => {
                     changes.push(alter_column_to_schema_change(
@@ -4196,19 +4247,25 @@ pub(crate) fn normalize_schema_identifier(
 /// Convert a sqlparser [`ColumnDef`] to a Paimon [`SchemaChange::AddColumn`].
 fn column_def_to_add_column(
     col: &ColumnDef,
+    position: Option<&MySQLColumnPosition>,
     enable_ident_normalization: bool,
 ) -> DFResult<SchemaChange> {
     let paimon_type = column_def_to_paimon_type(col)?;
     let comment = column_def_comment(col);
+    let name = normalize_schema_identifier(&col.name, enable_ident_normalization);
+    let column_move = position.map(|position| match position {
+        MySQLColumnPosition::First => ColumnMove::move_first(name.clone()),
+        MySQLColumnPosition::After(reference) => ColumnMove::move_after(
+            name.clone(),
+            normalize_schema_identifier(reference, enable_ident_normalization),
+        ),
+    });
 
     Ok(SchemaChange::AddColumn {
-        field_names: vec![normalize_schema_identifier(
-            &col.name,
-            enable_ident_normalization,
-        )],
+        field_names: vec![name],
         data_type: paimon_type,
         comment,
-        column_move: None,
+        column_move,
     })
 }
 
