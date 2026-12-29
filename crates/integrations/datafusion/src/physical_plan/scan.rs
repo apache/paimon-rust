@@ -261,21 +261,36 @@ struct RuntimeDecoderFilterPlan {
     datafusion_filters: Vec<Arc<dyn PhysicalExpr>>,
 }
 
-/// Partition conjuncts run on batches with the split values restored.
-fn references_partition_column(
+// A ROW comment alone cannot identify a selected-key MAP.
+fn is_selected_map(field: &DataField, table: &Table) -> bool {
+    paimon::spec::is_map_selected_keys_field(field)
+        && table.schema().fields().iter().any(|source| {
+            source.id() == field.id()
+                && matches!(source.data_type(), paimon::spec::DataType::Map(_))
+        })
+}
+
+/// Partition values and selected MAP keys are assembled after decoding.
+/// In particular, a key named "__col_0" is unrelated to the physical slot
+/// of that name. Only evaluate these conjuncts on the restored batch.
+fn requires_post_read_filter(
     conjunct: &Arc<dyn PhysicalExpr>,
     table: &Table,
+    read_type: &[DataField],
     case_sensitive: bool,
 ) -> bool {
     let partition_keys = table.schema().partition_keys();
     collect_columns(conjunct).iter().any(|column| {
-        partition_keys.iter().any(|key| {
-            if case_sensitive {
-                key == column.name()
-            } else {
-                key.eq_ignore_ascii_case(column.name())
-            }
-        })
+        read_type
+            .get(column.index())
+            .is_some_and(|field| is_selected_map(field, table))
+            || partition_keys.iter().any(|key| {
+                if case_sensitive {
+                    key == column.name()
+                } else {
+                    key.eq_ignore_ascii_case(column.name())
+                }
+            })
     })
 }
 
@@ -1397,9 +1412,10 @@ impl ExecutionPlan for PaimonTableScan {
                             conjunct,
                             self.table.schema().fields(),
                             self.case_sensitive,
-                        ) && !references_partition_column(
+                        ) && !requires_post_read_filter(
                             conjunct,
                             &self.table,
+                            &self.read_type,
                             self.case_sensitive,
                         )
                     })
@@ -1553,13 +1569,9 @@ impl PaimonTableScan {
             let selected = self
                 .read_type
                 .iter()
+                .filter(|field| is_selected_map(field, &self.table))
                 .filter_map(|field| {
                     let keys = paimon::spec::map_selected_keys(field).ok()??;
-                    // An ordinary ROW can have the same prefix in its comment.
-                    self.table.schema().fields().iter().find(|source| {
-                        source.id() == field.id()
-                            && matches!(source.data_type(), paimon::spec::DataType::Map(_))
-                    })?;
                     Some(format!("{}={keys:?}", field.name()))
                 })
                 .collect::<Vec<_>>();
