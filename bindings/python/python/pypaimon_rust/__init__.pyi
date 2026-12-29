@@ -707,9 +707,13 @@ class FileIO:
                     max_retained_amplification: float = 2.0) -> List[memoryview]: ...
     def open_blob(self, descriptor: bytes) -> BinaryIO: ...
     @overload
-    def read_blobs(self, descriptors: pyarrow.StructArray, *,
+    def read_blobs(self, descriptors: Union[pyarrow.Array, Sequence[pyarrow.Array]], *,
                    parallelism: Optional[int] = None) -> List[Optional[bytes]]:
-        """Read dictionary-encoded file, offset and length locations, preserving nulls."""
+        """Read binary BLOB columns or decoded location structs in input order.
+
+        Binary columns resolve tagged descriptors and preserve inline data and nulls.
+        Multiple arrays are read together and returned as one flat list.
+        """
         ...
     @overload
     def read_blobs(self, descriptors: Sequence[bytes], *,

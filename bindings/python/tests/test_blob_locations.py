@@ -20,7 +20,13 @@ import struct
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.data import VideoFrameDescriptor, blob_locations, contains_blob_descriptor
+from pypaimon_rust import PaimonCatalog
+from pypaimon_rust.data import (
+    VideoFrameDescriptor,
+    blob_locations,
+    contains_blob_descriptor,
+    deserialize_blob_descriptors,
+)
 
 
 def _descriptor(uri, offset, length, version=2):
@@ -39,10 +45,10 @@ def test_locations(kind):
     assert contains_blob_descriptor(values.slice(3, 1))
     assert not contains_blob_descriptor(values.slice(4, 1))
     assert not contains_blob_descriptor(values.slice(1, 0))
-    mixed = blob_locations(values, allow_blob_data=True)
+    mixed = blob_locations(values)
     assert mixed.is_valid().to_pylist() == [False, True, False, True, False, True, False]
     assert mixed[3].as_py() == {'file': uri, 'offset': 0, 'length': 64}
-    result = blob_locations(values.slice(1, 5))
+    result = deserialize_blob_descriptors(values.slice(1, 5))
     assert result.field('file').dictionary.to_pylist() == [uri, 'file:///empty']
     assert result.to_pylist() == [
         {'file': uri, 'offset': 4, 'length': -1},
@@ -61,7 +67,36 @@ def test_header_detection_does_not_hide_broken_descriptors():
     with pytest.raises(ValueError, match='BlobDescriptor'):
         blob_locations(values)
     with pytest.raises(ValueError, match='BlobDescriptor'):
-        blob_locations(values, allow_blob_data=True)
-    for operation in (contains_blob_descriptor, blob_locations):
+        deserialize_blob_descriptors(values)
+    with pytest.raises(ValueError, match='BlobDescriptor'):
+        deserialize_blob_descriptors(pa.array([b'raw']))
+    for operation in (contains_blob_descriptor, blob_locations, deserialize_blob_descriptors):
         with pytest.raises(TypeError, match='binary'):
             operation(pa.array([1]))
+
+
+@pytest.mark.parametrize('version', [0, 1])
+def test_read_mixed_and_known_descriptor_columns(tmp_path, version):
+    catalog = PaimonCatalog({'warehouse': str(tmp_path)})
+    io = catalog.file_io()
+    path = tmp_path / 'payload'
+    path.write_bytes(b'abcdef')
+    uri = path.as_uri()
+    legacy = _descriptor(uri, 1, 2, version=version)
+    current = _descriptor(uri, 3, -1)
+    frame = VideoFrameDescriptor(uri, 2, 3, 0).serialize()
+    mixed = pa.array([current[:-1], None, legacy, b'', b'raw', current, frame]).slice(1)
+    known = deserialize_blob_descriptors(pa.array([None, legacy], type=pa.large_binary()))
+    other = pa.array([current, None, b'tail'], type=pa.large_binary())
+    expected = [None, legacy, b'', b'raw', b'def', b'cde']
+    assert io.read_blobs(mixed) == expected
+    assert io.read_blobs([mixed, known, other], parallelism=2) == expected + [None, b'bc', b'def', None, b'tail']
+    assert io.read_blobs(mixed.slice(0, 0)) == []
+    assert io.read_blobs(mixed.slice(0, 4)) == expected[:4]
+    assert io.read_blobs(blob_locations(mixed)) == [None, None, None, None, b'def', b'cde']
+    with pytest.raises(ValueError, match='BlobDescriptor'):
+        io.read_blobs(pa.array([b'raw', current[:-1]]))
+    with pytest.raises(ValueError, match='unresolved blob-view'):
+        io.read_blobs(pa.array([struct.pack('<BQ', 1, 0x424C4F4256494557)]))
+    with pytest.raises(ValueError, match=r'input indices \[2\]'):
+        io.read_blobs([pa.array([b'raw', None]), pa.array([_descriptor(uri, -1, 2)])])

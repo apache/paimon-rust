@@ -25,12 +25,12 @@ def contains_blob_descriptor(column: pyarrow.Array) -> bool:
     """Whether any binary value has a BLOB or video-frame descriptor header."""
     ...
 
-def blob_locations(column: pyarrow.Array, *, allow_blob_data: bool = False) -> pyarrow.StructArray:
-    """Decode binary descriptors into a dictionary-encoded file, offset and length per row.
+def deserialize_blob_descriptors(column: pyarrow.Array) -> pyarrow.StructArray:
+    """Decode every non-null descriptor into a file, offset and length, including legacy v0/v1."""
+    ...
 
-    Null inputs have null locations. Set allow_blob_data for mixed columns to leave
-    untagged bytes inline, including legacy v1 values without a descriptor header.
-    """
+def blob_locations(column: pyarrow.Array) -> pyarrow.StructArray:
+    """Extract tagged BLOB and video-frame locations. Inline data and nulls have no location."""
     ...
 
 class LeRobotVideoSpan:

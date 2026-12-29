@@ -83,6 +83,10 @@ pub(crate) fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         &data
     )?)?;
     data.add_function(wrap_pyfunction!(
+        crate::read::blob_descriptors::deserialize_blob_descriptors,
+        &data
+    )?)?;
+    data.add_function(wrap_pyfunction!(
         crate::read::blob_descriptors::blob_locations,
         &data
     )?)?;

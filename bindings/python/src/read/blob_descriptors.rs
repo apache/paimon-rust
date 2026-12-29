@@ -27,7 +27,9 @@ use paimon::spec::{BigIntType, BlobDescriptor, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAM
 use paimon::table::RowIdReadIndex;
 use pyo3::exceptions::PyMemoryError;
 
-fn binary_values(column: &ArrayRef) -> PyResult<Box<dyn Iterator<Item = Option<&[u8]>> + '_>> {
+pub(crate) fn binary_values(
+    column: &ArrayRef,
+) -> PyResult<Box<dyn Iterator<Item = Option<&[u8]>> + '_>> {
     if let Some(array) = column.as_binary_opt::<i32>() {
         Ok(Box::new(array.iter()))
     } else if let Some(array) = column.as_binary_opt::<i64>() {
@@ -53,21 +55,33 @@ pub(crate) fn contains_blob_descriptor(
     })
 }
 
-/// Decode physical payload ranges. In mixed columns only tagged bytes are descriptors.
+/// Decode every non-null descriptor, including legacy values without a magic header.
 #[pyfunction]
-#[pyo3(signature = (column, *, allow_blob_data = false))]
-pub(crate) fn blob_locations(
+pub(crate) fn deserialize_blob_descriptors(
     py: Python<'_>,
     column: &Bound<'_, PyAny>,
-    allow_blob_data: bool,
+) -> PyResult<Py<PyAny>> {
+    locations(py, column, |_| true)
+}
+
+/// Extract only tagged BLOB and video-frame ranges from a mixed column.
+#[pyfunction]
+pub(crate) fn blob_locations(py: Python<'_>, column: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    locations(py, column, is_serialized_descriptor)
+}
+
+fn locations(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    is_descriptor: fn(&[u8]) -> bool,
 ) -> PyResult<Py<PyAny>> {
     let column = crate::arrow_input::array_from_pyarrow(column)?;
     let locations = py.detach(|| -> PyResult<_> {
         let mut locations = Locations::default();
         for value in binary_values(&column)? {
-            let descriptor = value.filter(|raw| !allow_blob_data || is_serialized_descriptor(raw));
             locations.push(
-                descriptor
+                value
+                    .filter(|raw| is_descriptor(raw))
                     .map(BlobDescriptor::deserialize_payload)
                     .transpose()
                     .map_err(to_py_err)?,
