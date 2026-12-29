@@ -389,6 +389,20 @@ def test_rename_preserves_overflow_policy(tmp_path, function):
     assert f"fields.v.{suffix}" not in options
 
 
+def test_filesystem_catalog_decodes_only_the_warehouse_uri(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for root, expected in [("file:relative%20path", tmp_path / "relative path"),
+                           ((tmp_path / "absolute path").as_uri(), tmp_path / "absolute path"),
+                           (str(tmp_path / "literal%20path"), tmp_path / "literal%20path")]:
+        catalog = PaimonCatalog({"warehouse": root})
+        assert catalog.options() == {"warehouse": root}
+        assert not catalog.supports_version_management()
+        assert catalog.get_database_path("d") == root + "/d.db"
+        assert catalog.get_table_path("d.t$branch_dev") == root + "/d.db/t"
+        catalog.create_database("d")
+        assert (expected / "d.db").is_dir()
+
+
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
@@ -406,6 +420,9 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert json.loads(catalog.get_table("d.t").schema_json())["id"] == 1
     restored = catalog.table_from_resolved_schema("d.t", original.location(), original.schema_json())
     assert json.loads(restored.schema_json()) == document
+    with pytest.raises(CatalogError) as missing:
+        catalog.rename_table("d.t", "missing.t")
+    assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
     catalog.rename_table("d.t", "d.u")
     assert catalog.list_tables("d") == ["u"]
     catalog.drop_table("d.u")
@@ -449,6 +466,7 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
         assert isinstance(resolved, Table)
         assert resolved.identifier_parts() == identifier
         assert resolved.uuid() == "u/+~"
+        assert resolved.uses_catalog_branches() == (not external)
         assert resolved.is_external() is external
         assert resolved.location() == str(tmp_path)
         schema = json.loads(resolved.schema_json())

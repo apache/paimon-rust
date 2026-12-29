@@ -638,6 +638,11 @@ UUID, including for REST external tables. For filesystem tables it joins the
 full table name and the earliest schema file's modification time in milliseconds
 with a dot, matching Java `AbstractFileStoreTable.uuid()`.
 
+Use `catalog.options()` to obtain the effective settings, including defaults and
+overrides returned by a REST server. If a client already has these settings,
+`PaimonCatalog.from_resolved_options(settings)` opens the catalog without a second
+configuration request. The settings can contain credentials. Keep them out of logs.
+
 Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
 the bucket count and last file creation time. A filesystem catalog returns one
 page from manifests. A REST catalog falls back to manifests on HTTP 501 unless

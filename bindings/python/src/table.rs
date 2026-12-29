@@ -216,12 +216,17 @@ impl PyTable {
         })
     }
 
-    fn with_table(&self, table: paimon::table::Table) -> Self {
-        Self {
+    fn with_table(&self, table: paimon::table::Table) -> PyResult<Self> {
+        if let Origin::Filesystem(catalog) = self.origin.as_ref() {
+            if catalog.get().as_hive().is_some() {
+                crate::catalog::validate_hive_scan(table.schema().options())?;
+            }
+        }
+        Ok(Self {
             source: TableSource::Native(Arc::new(table)),
             write_table: PyOnceLock::new(),
             origin: self.origin.clone(),
-        }
+        })
     }
 
     // Writers and committers share the same storage and resolved snapshot.
@@ -461,6 +466,27 @@ pub(crate) fn copy_error(err: paimon::Error) -> PyErr {
     }
 }
 
+/// Decode a Python file URI once at the root. Paths inside tables, including
+/// escaped partition values, must stay literal.
+pub(crate) fn file_uri_path(location: String) -> PyResult<String> {
+    let Some(path) = location.strip_prefix("file:") else {
+        return Ok(location);
+    };
+    if !path.starts_with('/') {
+        return Ok(percent_encoding::percent_decode_str(path)
+            .decode_utf8_lossy()
+            .into_owned());
+    }
+    if !path.contains('%') {
+        return Ok(location);
+    }
+    url::Url::parse(&location)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .ok_or_else(|| PyValueError::new_err(format!("Invalid file URI: {location}")))
+}
+
 #[pymethods]
 impl PyTable {
     /// Load the latest persisted schema and retain its FileIO for subsequent reads and writes.
@@ -471,17 +497,14 @@ impl PyTable {
         location: String,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        // Decode a Python file URI once at the table root. FileIO must keep
-        // literal percent escapes in local paths and partition directories.
-        let location = if location.starts_with("file:/") && location.contains('%') {
-            url::Url::parse(&location)
-                .ok()
-                .and_then(|url| url.to_file_path().ok())
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .ok_or_else(|| PyValueError::new_err(format!("Invalid file URI: {location}")))?
-        } else {
-            location
-        };
+        let mut location = file_uri_path(location)?;
+        // Resolve local roots on the driver, before workers change directories.
+        if std::path::Path::new(&location).is_relative() && url::Url::parse(&location).is_err() {
+            location = std::path::absolute(&location)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| PyValueError::new_err("Table path is not valid UTF-8"))?;
+        }
         let options = options
             .map(crate::read::extract_options)
             .transpose()?
@@ -616,7 +639,7 @@ impl PyTable {
                 ))
             })
             .map_err(to_py_err)?;
-        Ok(self.with_table(table))
+        self.with_table(table)
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
@@ -629,7 +652,7 @@ impl PyTable {
                 ))
             })
             .map_err(copy_error)?;
-        Ok(self.with_table(table))
+        self.with_table(table)
     }
 
     /// Keep the resolved schema when editing scan options.
@@ -646,7 +669,7 @@ impl PyTable {
                 ))
             })
             .map_err(copy_error)?;
-        Ok(self.with_table(table))
+        self.with_table(table)
     }
 
     /// The declared type, defaulting to TableType.TABLE for a file-store table.
@@ -691,7 +714,14 @@ impl PyTable {
 
     pub(crate) fn location(&self) -> String {
         match &self.source {
-            TableSource::Native(table) => table.location().to_string(),
+            TableSource::Native(table) => {
+                if let Origin::Filesystem(catalog) = self.origin.as_ref() {
+                    if let Some(uri) = catalog.get().display_location(table.location()) {
+                        return uri;
+                    }
+                }
+                table.location().to_owned()
+            }
             TableSource::Metadata(metadata) => metadata.location.clone(),
         }
     }
@@ -705,6 +735,11 @@ impl PyTable {
                 .clone()
                 .ok_or_else(|| PyValueError::new_err("Table response missing id (uuid)")),
         }
+    }
+
+    /// Managed REST tables use the catalog branch endpoints.
+    fn uses_catalog_branches(&self) -> bool {
+        matches!(self.origin.as_ref(), Origin::Rest(_, false))
     }
 
     /// Whether the catalog registered this table at an external location.
@@ -779,7 +814,7 @@ impl PyTable {
     /// Refresh this branch's schema, retaining the current options and FileIO.
     fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
         let table = execute(py, self.native()?.copy_with_latest_schema())?;
-        Ok(self.with_table(table))
+        self.with_table(table)
     }
 
     /// Get a version through the table's schema cache.
@@ -1215,7 +1250,7 @@ impl PyTable {
     }
 
     #[pyo3(signature = (name, snapshot_id=None, time_retained=None, *, snapshot=None))]
-    fn replace_tag(
+    pub(crate) fn replace_tag(
         &self,
         py: Python<'_>,
         name: &str,
@@ -1242,7 +1277,7 @@ impl PyTable {
         })
     }
 
-    fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+    pub(crate) fn rename_tag(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
         let manager = self.native()?.tag_manager();
         execute(py, manager.rename(source, target))
     }
@@ -1256,7 +1291,7 @@ impl PyTable {
         execute(py, self.native()?.create_branch(name, from_tag))
     }
 
-    fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+    pub(crate) fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
         let branches = self
             .native()?
             .filesystem_branch_manager()
