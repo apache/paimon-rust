@@ -728,28 +728,36 @@ impl PyTable {
         .collect())
     }
 
+    #[pyo3(signature = (name, *, drop_stats=false))]
     fn read_manifest(
         &self,
         py: Python<'_>,
         name: &str,
+        drop_stats: bool,
     ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_manifest(self.native()?, name, None),
+            paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
         )?
         .into_iter()
         .map(Into::into)
         .collect())
     }
 
+    #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
         py: Python<'_>,
         snapshot: &PySnapshot,
+        drop_stats: bool,
     ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_snapshot_entries(self.native()?, &snapshot.inner),
+            paimon::table::internal::read_snapshot_entries(
+                self.native()?,
+                &snapshot.inner,
+                drop_stats,
+            ),
         )?
         .into_iter()
         .map(Into::into)
