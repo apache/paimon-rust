@@ -321,7 +321,7 @@ impl FieldAggregator for SumAgg {
                     Some(prev) => prev.checked_add(v),
                 };
                 let next = next.filter(|value| decimal_fits_precision(*value, *precision));
-                if next.is_none() && self.fail_on_overflow {
+                if next.is_none() && fails {
                     return Err(overflow_error("sum", &self.field_name));
                 }
                 *acc = next;
@@ -388,7 +388,7 @@ impl FieldAggregator for SumAgg {
                     .unwrap_or(i256::ZERO)
                     .checked_sub(value)
                     .filter(|result| decimal_fits_precision(*result, *precision));
-                if next.is_none() && self.fail_on_overflow {
+                if next.is_none() && fails {
                     return Err(overflow_error("sum", &self.field_name));
                 }
                 *acc = next;

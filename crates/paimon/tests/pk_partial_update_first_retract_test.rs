@@ -434,17 +434,18 @@ async fn try_write_decimal(
 }
 
 async fn decimal_amounts(table: &Table) -> Vec<Option<i128>> {
+    try_decimal_amounts(table).await.unwrap()
+}
+
+async fn try_decimal_amounts(table: &Table) -> paimon::Result<Vec<Option<i128>>> {
     let builder = table.new_read_builder();
-    let plan = builder.new_scan().plan().await.unwrap();
+    let plan = builder.new_scan().plan().await?;
     let batches: Vec<RecordBatch> = builder
-        .new_read()
-        .unwrap()
-        .to_arrow(plan.splits())
-        .unwrap()
+        .new_read()?
+        .to_arrow(plan.splits())?
         .try_collect()
-        .await
-        .unwrap();
-    batches
+        .await?;
+    Ok(batches
         .iter()
         .flat_map(|batch| {
             let amounts = batch
@@ -456,7 +457,7 @@ async fn decimal_amounts(table: &Table) -> Vec<Option<i128>> {
                 .clone();
             (0..amounts.len()).map(move |row| (!amounts.is_null(row)).then(|| amounts.value(row)))
         })
-        .collect()
+        .collect())
 }
 
 /// A flush that starts with a retraction keeps its rows when a partial sum
@@ -1438,6 +1439,117 @@ async fn zero_retraction_before_an_overflow() {
         let error = write_batches(table.clone(), vec![rows]).await.unwrap_err();
         assert!(error.to_string().contains("overflowed"), "{error}");
         assert_eq!(amounts(&table).await, vec![Some(stored)]);
+    }
+}
+
+/// DECIMAL sums and products with and without `fail-on-overflow`. `Some` is the
+/// amount in every layout, and `None` an overflow. It fails a flush that sums the
+/// rows, and otherwise the reads.
+#[tokio::test]
+async fn decimal_overflow_options_in_every_layout() {
+    type Case = (
+        &'static str,
+        i128,
+        &'static [(RowKind, i128, i32)],
+        Option<Option<i128>>,
+        Option<Option<i128>>,
+    );
+    let cases: [Case; 6] = [
+        // The history fits, although the flush alone passes 140.
+        (
+            "sum",
+            -80,
+            &[
+                (UpdateBefore, -80, 2),
+                (UpdateAfter, 60, 3),
+                (UpdateBefore, 60, 4),
+                (UpdateAfter, -70, 5),
+            ],
+            Some(Some(-70)),
+            Some(Some(-70)),
+        ),
+        (
+            "sum",
+            90,
+            &[(UpdateBefore, 60, 2), (UpdateBefore, 60, 3)],
+            Some(Some(-30)),
+            Some(Some(-30)),
+        ),
+        // The history overflows.
+        (
+            "sum",
+            0,
+            &[
+                (UpdateBefore, 0, 2),
+                (UpdateAfter, 80, 3),
+                (Insert, 80, 4),
+                (Insert, -70, 5),
+            ],
+            Some(Some(-70)),
+            None,
+        ),
+        (
+            "sum",
+            0,
+            &[(Insert, 80, 2), (Insert, 80, 3), (Insert, -70, 4)],
+            Some(Some(-70)),
+            None,
+        ),
+        (
+            "product",
+            6,
+            &[(UpdateBefore, 3, 2), (UpdateAfter, 5, 3), (Insert, 7, 4)],
+            Some(Some(70)),
+            Some(Some(70)),
+        ),
+        (
+            "product",
+            60,
+            &[(UpdateBefore, 3, 2), (UpdateAfter, 7, 3)],
+            Some(None),
+            None,
+        ),
+    ];
+    for (function, stored, rows, unchecked, checked) in cases {
+        for (fail, expected) in [("false", unchecked), ("true", checked)] {
+            for together in [true, false] {
+                let case = format!("{function} {rows:?}, fail={fail}, together={together}");
+                let option = format!("fields.amount.{function}.fail-on-overflow");
+                let table = decimal_table_with(
+                    2,
+                    &[
+                        ("write-only", "true"),
+                        ("fields.amount.aggregate-function", function),
+                        (&option, fail),
+                    ],
+                )
+                .await;
+                write_decimal(&table, 2, &[(Insert, stored, 1)]).await;
+                let written = if together {
+                    try_write_decimal(&table, 2, rows).await
+                } else {
+                    for row in rows {
+                        write_decimal(&table, 2, &[*row]).await;
+                    }
+                    Ok(())
+                };
+                let Some(expected) = expected else {
+                    let error = if together && function == "sum" {
+                        assert_eq!(decimal_amounts(&table).await, vec![Some(stored)], "{case}");
+                        written.unwrap_err()
+                    } else {
+                        written.unwrap();
+                        try_decimal_amounts(&table).await.unwrap_err()
+                    };
+                    assert!(error.to_string().contains("overflowed"), "{case}: {error}");
+                    continue;
+                };
+                written.unwrap_or_else(|error| panic!("{case}: {error}"));
+                assert_eq!(decimal_amounts(&table).await, vec![expected], "{case}");
+                compact(&table).await;
+                assert_eq!(decimal_amounts(&table).await, vec![expected], "{case}");
+            }
+        }
     }
 }
 
