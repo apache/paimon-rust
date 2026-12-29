@@ -1607,21 +1607,25 @@ pub struct PyRowIdReadIndex {
 #[pymethods]
 impl PyRowIdReadIndex {
     #[new]
-    fn new(py: Python<'_>, splits: Vec<PyRef<'_, PySplit>>) -> Self {
-        let splits = splits.iter().map(|s| s.inner.clone()).collect();
-        Self {
+    fn new(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let splits = if let Ok(plan) = splits.cast::<PyPlan>() {
+            let plan = plan.try_borrow()?;
+            let data = plan.inner.splits();
+            py.detach(|| data.to_vec())
+        } else {
+            extract_splits(splits)?
+        };
+        Ok(Self {
             inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
-        }
+        })
     }
 
-    fn __getnewargs__(&self) -> (Vec<PySplit>,) {
-        (self
-            .inner
-            .splits()
-            .iter()
-            .cloned()
-            .map(|inner| PySplit { inner })
-            .collect(),)
+    // Reuse the plan pickle so worker handoff never creates a Python object per split.
+    fn __getnewargs__(&self, py: Python<'_>) -> (PyPlan,) {
+        (
+            py.detach(|| paimon::table::Plan::new(self.inner.splits().to_vec()))
+                .into(),
+        )
     }
 
     fn __contains__(&self, row_id: i64) -> bool {

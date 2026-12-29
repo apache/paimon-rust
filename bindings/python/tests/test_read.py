@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, RowIdReadIndex, Split, TableType
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdReadIndex, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -444,8 +444,10 @@ def test_index_captured_row_id_selections():
             VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
         builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
-        splits = builder.new_scan().plan().splits()
-        index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
+        plan = builder.new_scan().plan()
+        splits = plan.splits()
+        index = pickle.loads(pickle.dumps(RowIdReadIndex(plan)))
+        assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
         assert ids.equals(pa.array([3, 2, 0, 2]))
@@ -474,6 +476,15 @@ def test_index_captured_row_id_selections():
         with pytest.raises(IndexError):
             overlap.row_ids_at([0])
         assert RowIdReadIndex([]).position_count() == 0
+
+        # A deletion vector makes the physical row count an unsafe position index.
+        cls, (raw,) = splits[0].__reduce__()
+        payload = json.loads(raw)
+        payload["data_deletion_files"] = [
+            {"path": "dv/idx-0", "offset": 4, "length": 20, "cardinality": 1}
+        ] + [None] * (len(payload["data_files"]) - 1)
+        deleted = RowIdReadIndex(Plan(plan.snapshot_id(), [cls(json.dumps(payload).encode())]))
+        assert pickle.loads(pickle.dumps(deleted)).position_count() is None
 
 
 def test_row_id_take_indices():
