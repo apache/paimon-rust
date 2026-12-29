@@ -38,11 +38,12 @@ use paimon_datafusion::runtime::runtime;
 use paimon_datafusion::PaimonCatalogProvider;
 use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyCapsule;
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::catalog_version::{PyGetTagResponse, PyInstant, PyTableSnapshot};
-use crate::context::complete_storage_options;
+use crate::context::{complete_storage_options, OSS_IMPL};
 use crate::error::{to_catalog_py_err, to_py_err};
 use crate::read::PyTableQueryAuthResult;
 use crate::table::PyTable;
@@ -113,6 +114,24 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
 }
 
 impl PaimonCatalog {
+    // An explicit legacy backend keeps REST token hints from selecting a read-only
+    // SDK. Share one writable client across tables and their dynamic copies.
+    pub(crate) fn writable_oss(&self, py: Python<'_>) -> PyResult<Option<Py<Self>>> {
+        let needs_writer = match self.options.get(OSS_IMPL) {
+            Some(v) => v.eq_ignore_ascii_case("jindo") || v.eq_ignore_ascii_case("cpp"),
+            None => self.as_rest().is_some(),
+        };
+        if !needs_writer {
+            return Ok(None);
+        }
+        let catalog = self.writable_oss.get_or_try_init(py, || {
+            let mut options = self.options.clone();
+            options.insert(OSS_IMPL.into(), "legacy".into());
+            Py::new(py, Self::new(py, options, false)?)
+        })?;
+        Ok(Some(catalog.clone_ref(py)))
+    }
+
     pub(crate) fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
         self.catalog
             .as_any()
@@ -184,6 +203,7 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_Logic
 pub struct PaimonCatalog {
     pub(crate) catalog: Arc<dyn Catalog>,
     options: Properties,
+    writable_oss: PyOnceLock<Py<Self>>,
     provider: Arc<PaimonCatalogProvider>,
 }
 
@@ -254,6 +274,7 @@ impl PaimonCatalog {
             catalog,
             provider,
             options,
+            writable_oss: PyOnceLock::new(),
         })
     }
 

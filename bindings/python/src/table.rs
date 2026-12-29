@@ -26,13 +26,14 @@ use paimon::table::RestTableMetadata;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
-use crate::context::complete_storage_options;
+use crate::context::{complete_storage_options, OSS_IMPL};
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
@@ -51,6 +52,7 @@ type IndexEntry = (
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     source: TableSource,
+    write_table: PyOnceLock<Arc<paimon::table::Table>>,
     origin: Arc<Origin>,
 }
 
@@ -170,6 +172,7 @@ impl PyTable {
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
         Self {
             source: TableSource::Native(inner),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(Properties::new())),
         }
     }
@@ -177,6 +180,7 @@ impl PyTable {
     pub(crate) fn from_catalog(table: paimon::table::Table, catalog: Py<PaimonCatalog>) -> Self {
         Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Filesystem(catalog)),
         }
     }
@@ -207,6 +211,7 @@ impl PyTable {
         };
         Ok(Self {
             source,
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Rest(catalog, external)),
         })
     }
@@ -214,8 +219,45 @@ impl PyTable {
     fn with_table(&self, table: paimon::table::Table) -> Self {
         Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: self.origin.clone(),
         }
+    }
+
+    // Writers and committers share the same storage and resolved snapshot.
+    pub(crate) fn write_table(&self, py: Python<'_>) -> PyResult<&Arc<paimon::table::Table>> {
+        self.write_table.get_or_try_init(py, || {
+            let storage = self.writable_storage(py)?;
+            let table = storage.as_ref().unwrap_or(self);
+            crate::write::normalize_write_options(py, table.native()?)
+        })
+    }
+
+    fn writable_storage(&self, py: Python<'_>) -> PyResult<Option<Self>> {
+        if !self.native()?.location().starts_with("oss://") {
+            return Ok(None);
+        }
+        let catalog = match self.origin.as_ref() {
+            Origin::Path(options) => {
+                if !options.get(OSS_IMPL).is_some_and(|v| {
+                    v.eq_ignore_ascii_case("jindo") || v.eq_ignore_ascii_case("cpp")
+                }) {
+                    return Ok(None);
+                }
+                None
+            }
+            Origin::Filesystem(catalog) | Origin::Rest(catalog, _) => {
+                let Some(writer) = catalog.get().writable_oss(py)? else {
+                    return Ok(None);
+                };
+                Some(writer)
+            }
+        };
+        let mut state = self.state();
+        if let TableState::Filesystem { options, .. } = &mut state.0 {
+            options.insert(OSS_IMPL.into(), "legacy".into());
+        }
+        Self::from_state(py, state, catalog).map(Some)
     }
 
     fn state(&self) -> (TableState, Option<TableView>) {
@@ -334,6 +376,7 @@ impl PyTable {
                 .map_err(to_py_err)?;
         Ok(Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(options)),
         })
     }
@@ -426,6 +469,7 @@ impl PyTable {
         .map_err(to_py_err)?;
         Ok(Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(options)),
         })
     }
@@ -870,9 +914,10 @@ impl PyTable {
 
     fn new_global_index_build_builder(
         &self,
+        py: Python<'_>,
     ) -> PyResult<crate::index_build::PyGlobalIndexBuildBuilder> {
         Ok(crate::index_build::PyGlobalIndexBuildBuilder::new(
-            Arc::clone(self.native()?),
+            self.write_table(py)?.clone(),
         ))
     }
 
@@ -891,8 +936,8 @@ impl PyTable {
         )
     }
 
-    fn new_batch_write_builder(&self) -> PyResult<PyBatchWriteBuilder> {
-        Ok(PyBatchWriteBuilder::new(Arc::clone(self.native()?)))
+    fn new_batch_write_builder(&self, py: Python<'_>) -> PyResult<PyBatchWriteBuilder> {
+        Ok(PyBatchWriteBuilder::new(self.write_table(py)?.clone()))
     }
 
     fn changelog_manager(&self) -> PyResult<crate::changelog::PyChangelogManager> {
@@ -923,12 +968,13 @@ impl PyTable {
 
     fn new_postpone_fixed_bucket_write_builder(
         &self,
+        py: Python<'_>,
     ) -> PyResult<PyPostponeFixedBucketWriteBuilder> {
-        PyPostponeFixedBucketWriteBuilder::new(Arc::clone(self.native()?))
+        PyPostponeFixedBucketWriteBuilder::new(self.write_table(py)?.clone())
     }
 
-    fn new_stream_write_builder(&self) -> PyResult<PyStreamWriteBuilder> {
-        Ok(PyStreamWriteBuilder::new(Arc::clone(self.native()?)))
+    fn new_stream_write_builder(&self, py: Python<'_>) -> PyResult<PyStreamWriteBuilder> {
+        Ok(PyStreamWriteBuilder::new(self.write_table(py)?.clone()))
     }
 
     /// Resolve explicit selectors on the current branch, including scan.version tag priority.

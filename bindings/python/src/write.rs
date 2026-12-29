@@ -170,14 +170,43 @@ impl WriteContext {
 }
 
 fn boolean_option(table: &Table, key: &str, default: bool) -> PyResult<bool> {
-    match table.schema().options().get(key) {
-        None => Ok(default),
-        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-        Some(value) => Err(PyValueError::new_err(format!(
+    let Some(value) = table.schema().options().get(key) else {
+        return Ok(default);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(PyValueError::new_err(format!(
             "Invalid boolean option {key}: {value}"
         ))),
     }
+}
+
+// Core consumes these flags directly. Preserve Python's boolean spellings on
+// the read table and only apply the changed flags to the writer.
+pub(crate) fn normalize_write_options(py: Python<'_>, table: &Arc<Table>) -> PyResult<Arc<Table>> {
+    let mut changes = HashMap::new();
+    for key in [
+        "row-tracking.partition-group-on-commit",
+        "data-evolution.row-sidecar.enabled",
+    ] {
+        if let Some(value) = table.schema().options().get(key) {
+            if !matches!(value.as_str(), "true" | "false") {
+                let enabled = boolean_option(table, key, false)?;
+                changes.insert(key.to_owned(), Some(enabled.to_string()));
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(table.clone());
+    }
+    py.detach(|| {
+        runtime().block_on(paimon::table::internal::copy_without_time_travel(
+            table, changes,
+        ))
+    })
+    .map(Arc::new)
+    .map_err(to_py_err)
 }
 
 /// Java partition specs encode schema-typed values as strings. Other Python

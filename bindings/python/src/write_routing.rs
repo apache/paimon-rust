@@ -155,8 +155,12 @@ impl PyDynamicBucketAssigner {
         restore_snapshot_id: Option<i64>,
         overwrite: bool,
     ) -> PyResult<Self> {
-        let builder =
-            DynamicBucketAssigner::builder(table.native()?, num_channels, num_assigners, assign_id);
+        let builder = DynamicBucketAssigner::builder(
+            table.write_table(py)?,
+            num_channels,
+            num_assigners,
+            assign_id,
+        );
         let builder = match restore_snapshot_id {
             Some(id) => builder
                 .with_restore_snapshot(id)

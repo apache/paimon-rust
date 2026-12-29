@@ -371,14 +371,101 @@ def test_batch_writer_and_commit_are_one_shot(tmp_path):
     assert _rows(table) == []
 
 
-@pytest.mark.parametrize("ignore", ["true", "false", "False"])
+@pytest.mark.parametrize("ignore", ["true", "false", "False", " on ", "off", "0", "yes"])
 def test_batch_empty_commit_honors_option(tmp_path, ignore):
     table = _table(tmp_path, options={"snapshot.ignore-empty-commit": ignore})
     commit = table.new_batch_write_builder().new_commit()
     commit.commit([])
-    assert (table.latest_snapshot() is None) == (ignore.lower() == "true")
+    assert (table.latest_snapshot() is None) == (ignore.strip().lower() in ("true", "on", "yes"))
+    assert table.schema().options()["snapshot.ignore-empty-commit"] == ignore
     with pytest.raises(RuntimeError, match="one-time"):
         commit.commit([])
+
+
+def test_write_options_are_local_to_the_resolved_branch(tmp_path):
+    table = _table(tmp_path)
+    table.create_branch("dev")
+    key = "row-tracking.partition-group-on-commit"
+    view = table.copy({"branch": "dev", key: " off "})
+    worker = pickle.loads(pickle.dumps(view))
+    _append(worker, [1], [10])
+    assert _rows(worker) == [1]
+    assert worker.schema().options()[key] == " off "
+    assert table.latest_snapshot() is None
+    with pytest.raises(ValueError, match=key):
+        worker.copy({key: "invalid"}).new_batch_write_builder()
+
+
+@pytest.mark.parametrize("backend", ["jindo", "cpp"])
+@pytest.mark.parametrize("source", ["path", "catalog", "rest"])
+def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, source):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    uploads = {}
+
+    class Store(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if "list-type=2" in self.path:
+                body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                self.send_response(200)
+            elif self.path.endswith("/snapshot"):
+                body = b'{"code":404,"message":"empty table","resourceType":"SNAPSHOT"}'
+                self.send_response(404)
+            else:
+                body = b"<Error><Code>NoSuchKey</Code></Error>"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            uploads[self.path] = (self.headers.get("x-oss-security-token"), data)
+            self.send_response(200)
+            self.send_header("ETag", '"test"')
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    schema = _table(tmp_path, options={"write-only": "true"}).schema_json()
+    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1.
+    path = "oss://127/db.db/t"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Store) as server:
+        options = {
+            "fs.oss.impl": backend,
+            "fs.oss.endpoint": f"http://0.0.1:{server.server_port}",
+            "fs.oss.region": "cn-hangzhou",
+            "fs.oss.accessKeyId": "test-id",
+            "fs.oss.accessKeySecret": "test-secret",
+            "fs.oss.securityToken": "test-token",
+            "fs.oss.cpp.library.path": "/unused/libbridge.so",
+        }
+        if source == "path":
+            table = pypaimon_rust.Table.from_resolved_schema(path, schema, options=options)
+        elif source == "catalog":
+            catalog = PaimonCatalog(dict(options, warehouse="oss://127"))
+            table = catalog.table_from_resolved_schema("db.t", path, schema)
+        else:
+            response = dict(id="table-id", database="db", name="t", path=path,
+                            schemaId=0, schema=json.loads(schema), isExternal=False)
+            table = pypaimon_rust.Table.from_rest_response(
+                json.dumps(response), database="db", table="t",
+                rest_options={"uri": f"http://127.0.0.1:{server.server_port}", "warehouse": "warehouse",
+                              "data-token.enabled": "true", "token.provider": "bear", "token": "test"},
+                initial_data_token=(options, 4102444800000))
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            for view in (table, pickle.loads(pickle.dumps(table))):
+                assert _prepare(view.new_batch_write_builder(), [1], [10])
+                assert _prepare(view.new_stream_write_builder(), [2], [20], 1)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(uploads) == 4
+    assert all(token == "test-token" and data.startswith(b"PAR1") for token, data in uploads.values())
 
 
 def test_snapshot_lookups_preserve_order_gaps_and_branch(tmp_path):
