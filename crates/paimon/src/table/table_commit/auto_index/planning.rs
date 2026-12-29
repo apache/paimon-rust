@@ -156,9 +156,17 @@ impl TableCommit {
         &self,
         indexes: &[IndexManifestEntry],
     ) -> Result<()> {
-        let table = &self.table;
+        if self.table.schema().core_options().write_only()?
+            || !indexes
+                .iter()
+                .any(|e| builtin_vector_index_type(&e.index_file.index_type).is_some())
+        {
+            return Ok(());
+        }
+        // A historical writer can outlive the automatic index declaration.
+        let table = &self.post_commit_table().await?;
         let core = table.schema().core_options();
-        if indexes.is_empty() || !core.vector_index_enabled() || core.write_only()? {
+        if !core.vector_index_enabled() || core.write_only()? {
             return Ok(());
         }
         for definition in definitions(table)? {

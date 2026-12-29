@@ -929,10 +929,10 @@ async fn switch_to_sq(table: &Table, metric: &str) -> Table {
 
 #[tokio::test]
 async fn automatic_maintenance_replaces_mixed_case_legacy_index() {
-    for legacy in [false, true] {
+    for (legacy, old_writer) in [(false, false), (true, false), (true, true)] {
         let (table, _) = automatic_flat_table(legacy).await;
         let changed = switch_to_sq(&table, "l2").await;
-        append_metric_batch(&changed).await;
+        append_metric_batch(if old_writer { &table } else { &changed }).await;
         let entries = automatic_files(&changed).await;
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(|e| e.index_file.index_type == "ivf-sq"));
@@ -981,15 +981,17 @@ async fn ambiguous_legacy_switch_fails_before_append() {
     let manager = table.snapshot_manager();
     let before = manager.get_latest_snapshot_id().await.unwrap();
     let changed = switch_to_sq(&table, "l2").await;
-    let builder = changed.new_write_builder();
-    let mut writer = builder.new_write().unwrap();
-    writer.write_arrow_batch(&metric_batch()).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    let error = builder.new_commit().commit(messages).await.unwrap_err();
-    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), before);
-    assert!(error.to_string().contains("metric"), "{error}");
-    assert_eq!(
-        automatic_files(&table).await[0].index_file.file_name,
-        original
-    );
+    for writer_table in [&changed, &table] {
+        let builder = writer_table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        writer.write_arrow_batch(&metric_batch()).await.unwrap();
+        let messages = writer.prepare_commit().await.unwrap();
+        let error = builder.new_commit().commit(messages).await.unwrap_err();
+        assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), before);
+        assert!(error.to_string().contains("metric"), "{error}");
+        assert_eq!(
+            automatic_files(&table).await[0].index_file.file_name,
+            original
+        );
+    }
 }
