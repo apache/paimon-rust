@@ -713,6 +713,10 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert blue.list_snapshot_ids(branch="blue") == [1]
     assert empty.latest_snapshot() is None
     assert [s.id() for s in main.list_snapshots()] == [2, 1]
+    assert [s.id() for s in main.list_snapshots(limit=1)] == [2]
+    assert [s.id() for s in main.list_snapshots(ascending=True, limit=1)] == [1]
+    assert [s.id() for s in main.list_snapshots(ascending=True)] == [1, 2]
+    assert main.list_snapshots(limit=0) == []
     assert [s.id() for s in blue.list_snapshots()] == [1]
     assert empty.list_snapshots() == []
 
@@ -1452,6 +1456,19 @@ def test_physical_manifest_readers(branch_tables):
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
         main.read_manifest("../other")
+
+
+def test_manifest_data_file_path(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, pt STRING) PARTITIONED BY (pt)
+        WITH ('bucket'='-1', 'data-file.path-directory'='data')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    entry, = table.read_snapshot_entries(table.latest_snapshot())
+    path = table.data_file_path(entry)
+    assert path.endswith("/data/pt=a%2Fb/bucket-0/" + entry.file.file_name)
+    assert table.file_io().exists(path)
 
 
 def test_drop_stats_keeps_primary_key_bounds(tmp_path):

@@ -744,6 +744,12 @@ impl PyTable {
         .collect())
     }
 
+    fn data_file_path(&self, entry: &crate::commit_callback::PyManifestEntry) -> PyResult<String> {
+        self.native()?
+            .data_file_path(&entry.inner)
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
@@ -1011,13 +1017,30 @@ impl PyTable {
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (*, branch=None))]
-    fn list_snapshots(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PySnapshot>> {
+    #[pyo3(signature = (*, branch=None, ascending=false, limit=None))]
+    fn list_snapshots(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<PySnapshot>> {
         let sm = self.snapshot_manager(branch)?;
-        let snaps = py
-            .detach(|| runtime().block_on(sm.list_all()))
-            .map_err(to_py_err)?;
-        Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut ids = execute(py, sm.list_all_ids())?;
+        if !ascending {
+            ids.reverse();
+        }
+        if let Some(limit) = limit {
+            ids.truncate(limit);
+        }
+        Ok(execute(py, sm.snapshots_by_id(ids, 4))?
+            .into_iter()
+            .flatten()
+            .map(PySnapshot::new)
+            .collect())
     }
 
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {

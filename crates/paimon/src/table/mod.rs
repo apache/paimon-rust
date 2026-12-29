@@ -542,6 +542,17 @@ impl Table {
         )
     }
 
+    /// Resolve a manifest file against this table's physical layout, like
+    /// Java DataFilePathFactory.toPath(DataFileMeta).
+    pub fn data_file_path(&self, entry: &crate::spec::ManifestEntry) -> Result<String> {
+        let file = entry.file();
+        if let Some(path) = &file.external_path {
+            return Ok(path.clone());
+        }
+        let bucket = self.data_file_bucket_path(entry.partition(), entry.bucket())?;
+        Ok(file.data_file_path(&bucket))
+    }
+
     fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
         let partition_keys = self.schema().partition_keys();
         let data_location = self.data_file_location();
