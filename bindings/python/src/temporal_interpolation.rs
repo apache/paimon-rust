@@ -39,13 +39,32 @@ fn aligned(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef> {
     Ok(make_array(data))
 }
 
-struct Times {
+pub(crate) struct Times {
     before: ArrayRef,
     after: ArrayRef,
     targets: ArrayRef,
 }
 
 impl Times {
+    pub(crate) fn new(before: ArrayRef, after: ArrayRef, targets: ArrayRef) -> PyResult<Self> {
+        if [&before, &after]
+            .iter()
+            .any(|a| a.len() != targets.len() || a.data_type() != targets.data_type())
+        {
+            return Err(invalid("Mismatched interpolation arrays"));
+        }
+        let axis = |values: ArrayRef| match values.data_type() {
+            DataType::Int64 | DataType::Float64 => Ok(values),
+            DataType::Float32 => cast(&values, &DataType::Float64).map_err(invalid),
+            _ => Err(invalid("Expected int64, float32 or float64 time keys")),
+        };
+        Ok(Self {
+            before: axis(before)?,
+            after: axis(after)?,
+            targets: axis(targets)?,
+        })
+    }
+
     // Subtract on the integer time axis before converting to a float. Keep
     // ratios exact for integer payloads, even with a floating time axis.
     fn ratio(&self, i: usize) -> PyResult<BigRational> {
@@ -93,7 +112,12 @@ impl Times {
             .ok_or_else(|| invalid("Invalid interpolation weight"))
     }
 
-    fn interpolate(&self, left: &ArrayRef, right: &ArrayRef, stride: usize) -> PyResult<ArrayRef> {
+    pub(crate) fn interpolate(
+        &self,
+        left: &ArrayRef,
+        right: &ArrayRef,
+        stride: usize,
+    ) -> PyResult<ArrayRef> {
         if let DataType::FixedSizeList(_, size) = left.data_type() {
             let a = left.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
             let b = right.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
@@ -189,25 +213,13 @@ pub fn temporal_interpolate(
         aligned(right)?,
     );
     let result = py.detach(move || {
-        if [&before, &after, &left, &right]
-            .iter()
-            .any(|a| a.len() != targets.len())
+        if left.len() != targets.len()
+            || right.len() != targets.len()
             || left.data_type() != right.data_type()
-            || before.data_type() != targets.data_type()
-            || after.data_type() != targets.data_type()
         {
             return Err(invalid("Mismatched interpolation arrays"));
         }
-        let axis = |values: ArrayRef| match values.data_type() {
-            DataType::Int64 | DataType::Float64 => Ok(values),
-            DataType::Float32 => cast(&values, &DataType::Float64).map_err(invalid),
-            _ => Err(invalid("Expected int64, float32 or float64 time keys")),
-        };
-        let times = Times {
-            before: axis(before)?,
-            after: axis(after)?,
-            targets: axis(targets)?,
-        };
+        let times = Times::new(before, after, targets)?;
         times.interpolate(&left, &right, 1)
     })?;
     Ok(result.to_data().to_pyarrow(py)?.unbind())

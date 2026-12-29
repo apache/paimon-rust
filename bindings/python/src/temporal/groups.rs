@@ -20,12 +20,13 @@ use arrow::array::{
     make_array, Array, ArrayData, ArrayRef, Decimal128Array, Float64Array, Int64Array,
 };
 use arrow::compute::{cast, take};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use arrow_row::{RowConverter, SortField};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -159,6 +160,49 @@ impl TemporalWindows {
 
     fn indices(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         Ok(self.indices.to_data().to_pyarrow(py)?.unbind())
+    }
+
+    fn aggregate_batch(
+        &self,
+        py: Python<'_>,
+        values: &Bound<'_, PyAny>,
+        aggregations: &Bound<'_, PyDict>,
+    ) -> PyResult<Py<PyAny>> {
+        let batch = super::payload(values, self.indices.len())?;
+        let schema = batch.schema();
+        let mut requests = Vec::with_capacity(aggregations.len());
+        for (alias, spec) in aggregations.iter() {
+            let alias = alias.extract::<String>()?;
+            let (name, op) = if spec.is_instance_of::<PyString>() {
+                (alias.clone(), spec.extract::<String>()?)
+            } else {
+                spec.extract::<(String, String)>()?
+            };
+            let index = schema
+                .index_of(&name)
+                .map_err(|_| invalid(format!("Unknown payload column {name}")))?;
+            requests.push((alias, index, op));
+        }
+        let result = py.detach(|| {
+            let mut fields = Vec::with_capacity(requests.len());
+            let mut columns = Vec::with_capacity(requests.len());
+            for (alias, index, op) in requests {
+                let values = self.reduce(batch.column(index), &op)?;
+                // First and last preserve the input logical type, including extensions.
+                let field = match op.as_str() {
+                    "first" | "last" => schema
+                        .field(index)
+                        .clone()
+                        .with_name(alias)
+                        .with_nullable(true),
+                    _ => Field::new(alias, values.data_type().clone(), op != "count"),
+                };
+                fields.push(field);
+                columns.push(values);
+            }
+            super::output_batch(Schema::new(fields), columns, self.ranges.len())
+        })?;
+        Ok(result.to_pyarrow(py)?.unbind())
     }
 
     fn aggregate(
