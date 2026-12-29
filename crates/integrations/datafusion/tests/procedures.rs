@@ -3137,7 +3137,7 @@ async fn test_rollback_removes_retained_changelogs_before_snapshot_id_reuse() {
 }
 
 #[tokio::test]
-async fn test_rollback_to_timestamp_restores_expired_tagged_snapshot() {
+async fn test_rollback_to_timestamp_restores_tagged_snapshot_with_retained_changelogs() {
     let sql = format!(
         "CALL sys.rollback_to_timestamp(table => 'test_db.t1', timestamp => {})",
         SNAPSHOT_TIMES[0]
