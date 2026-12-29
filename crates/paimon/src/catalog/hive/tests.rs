@@ -29,6 +29,12 @@ fn options(path: &str) -> Options {
     options
 }
 
+#[test]
+fn table_location_preserves_root() {
+    assert_eq!(table_location("/"), "/");
+    assert_eq!(table_location("oss://bucket/t/"), "oss://bucket/t");
+}
+
 #[tokio::test]
 async fn factory_and_read_only_ddl() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -92,11 +98,19 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     ));
     hms.sd.output_format = "org.apache.paimon.hive.mapred.PaimonOutputFormat".into();
     let view = hive.open_table(&id, hms.clone()).await?;
+    assert!(!view.hive_external);
+    hms.table_type = "EXTERNAL_TABLE".into();
     assert_eq!(view.location(), table.location());
     assert_batch(&view, &batch).await?;
 
     let branch = Identifier::new("db", "t$branch_dev");
-    hms.sd.location = Some(table.location().into());
+    hms.sd.location = Some(format!("{}/", table.location()));
+    let view = hive.open_table(&id, hms.clone()).await?;
+    assert_eq!(
+        view.snapshot_manager().snapshot_dir(),
+        table.snapshot_manager().snapshot_dir()
+    );
+    assert_batch(&view, &batch).await?;
     hms.parameters
         .insert("paimon_location".into(), "unused".into());
     fs.alter_table(
@@ -117,12 +131,14 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     opts.set("location-in-properties", "true");
     opts.set("local-cache.enabled", "true");
     hms.parameters
-        .insert("paimon_location".into(), table.location().into());
+        .insert("paimon_location".into(), format!("{}//", table.location()));
     hms.sd.location = Some("unused".into());
     let hive = HiveCatalog::new(opts)?;
     let cached = hive.open_table(&id, hms).await?;
     assert_eq!(cached.location(), table.location());
     assert!(cached.file_io().has_local_cache());
+    assert!(cached.hive_external);
+    assert_batch(&cached, &batch).await?;
     Ok(())
 }
 

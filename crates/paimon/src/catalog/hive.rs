@@ -64,6 +64,13 @@ fn read_only() -> Result<()> {
     })
 }
 
+fn table_location(path: &str) -> &str {
+    match path.trim_end_matches('/') {
+        "" => "/",
+        location => location,
+    }
+}
+
 fn is_paimon(table: &HiveTable) -> bool {
     table.sd.input_format == "org.apache.paimon.hive.mapred.PaimonInputFormat"
         && table.sd.output_format == "org.apache.paimon.hive.mapred.PaimonOutputFormat"
@@ -109,6 +116,14 @@ impl HiveCatalog {
             .or(default.filter(|s| !s.is_empty()))
     }
 
+    pub(crate) fn table_file_io(&self, path: &str) -> Result<FileIO> {
+        let mut builder = FileIO::from_path(path)?.with_props(self.options.to_map().iter());
+        if let Some(cache) = &self.cache {
+            builder = builder.with_local_cache(cache.clone());
+        }
+        builder.build()
+    }
+
     async fn open_table(&self, id: &Identifier, mut hms: HiveTable) -> Result<Table> {
         let missing = || Error::TableNotExist {
             full_name: id.full_name(),
@@ -127,12 +142,9 @@ impl HiveCatalog {
                     parsed.table()
                 )
             });
-        let mut builder = FileIO::from_path(&path)?.with_props(self.options.to_map().iter());
-        if let Some(cache) = &self.cache {
-            builder = builder.with_local_cache(cache.clone());
-        }
-        let io = builder.build()?;
-        let mut manager = SchemaManager::new(io.clone(), path.clone());
+        let path = table_location(&path);
+        let io = self.table_file_io(path)?;
+        let mut manager = SchemaManager::new(io.clone(), path.to_owned());
         if parsed.branch_or_default() != super::DEFAULT_MAIN_BRANCH {
             manager = manager.with_branch(parsed.branch_or_default());
         }
@@ -144,13 +156,15 @@ impl HiveCatalog {
                 message: "Hive catalog cannot resolve BLOB views. Set blob-view.resolve.enabled=false to read references.".into(),
             });
         }
-        Table::from_resolved_schema(
+        let mut table = Table::from_resolved_schema(
             io,
             Identifier::new(id.database(), parsed.table()),
-            path,
+            path.to_owned(),
             schema.as_ref().clone(),
             parsed.branch_or_default(),
-        )
+        )?;
+        table.hive_external = hms.table_type == "EXTERNAL_TABLE";
+        Ok(table)
     }
 }
 
