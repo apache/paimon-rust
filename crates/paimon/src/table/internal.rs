@@ -336,6 +336,26 @@ pub fn snapshot_manager_for_branch(
     }
 }
 
+/// Order and limit retained IDs before doing any snapshot file reads.
+/// Use the same concurrency and expiration handling as SnapshotManager::list_all.
+pub async fn list_snapshots(
+    manager: &super::SnapshotManager,
+    ascending: bool,
+    limit: Option<usize>,
+) -> crate::Result<Vec<crate::spec::Snapshot>> {
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
+    let mut ids = manager.list_all_ids().await?;
+    if !ascending {
+        ids.reverse();
+    }
+    if let Some(limit) = limit {
+        ids.truncate(limit);
+    }
+    manager.load_snapshots_sorted(ids).await
+}
+
 /// Resolve consumer paths relative to the original table, even on a branch handle.
 pub fn consumer_manager_for_branch(
     table: &Table,

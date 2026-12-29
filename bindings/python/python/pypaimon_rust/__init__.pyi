@@ -786,6 +786,9 @@ class Table:
     def read_manifest(self, name: str, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
         ...
+    def data_file_paths(self, entries: Sequence["ManifestEntry"]) -> List[str]:
+        """Resolve physical data paths in entry order, preserving external paths and duplicates."""
+        ...
     def read_snapshot_entries(self, snapshot: Snapshot, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
         ...
@@ -850,9 +853,10 @@ class Table:
     def list_snapshot_ids(self, *, branch: Optional[str] = None) -> List[int]:
         """List persisted snapshot IDs in ascending order without loading the files."""
         ...
-    def list_snapshots(self, *, branch: Optional[str] = None) -> List[Snapshot]:
+    def list_snapshots(self, *, branch: Optional[str] = None, ascending: bool = False,
+                       limit: Optional[int] = None) -> List[Snapshot]:
         """
-        Returns all snapshots ordered newest first (descending by ID).
+        Return snapshots newest first by default. Apply the limit before loading snapshot files.
 
         Warning: This method blocks on a DataFusion runtime.
         Calling this from an active asyncio event loop will result in a panic.

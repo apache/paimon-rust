@@ -31,6 +31,7 @@ use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
+use crate::commit_callback::PyManifestEntry;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -734,7 +735,7 @@ impl PyTable {
         py: Python<'_>,
         name: &str,
         drop_stats: bool,
-    ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+    ) -> PyResult<Vec<PyManifestEntry>> {
         Ok(execute(
             py,
             paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
@@ -744,13 +745,23 @@ impl PyTable {
         .collect())
     }
 
+    fn data_file_paths(
+        &self,
+        py: Python<'_>,
+        entries: Vec<Py<PyManifestEntry>>,
+    ) -> PyResult<Vec<String>> {
+        let table = self.native()?;
+        py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
         py: Python<'_>,
         snapshot: &PySnapshot,
         drop_stats: bool,
-    ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+    ) -> PyResult<Vec<PyManifestEntry>> {
         Ok(execute(
             py,
             paimon::table::internal::read_snapshot_entries(
@@ -1011,13 +1022,20 @@ impl PyTable {
             .map_err(to_py_err)
     }
 
-    #[pyo3(signature = (*, branch=None))]
-    fn list_snapshots(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PySnapshot>> {
+    #[pyo3(signature = (*, branch=None, ascending=false, limit=None))]
+    fn list_snapshots(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<PySnapshot>> {
         let sm = self.snapshot_manager(branch)?;
-        let snaps = py
-            .detach(|| runtime().block_on(sm.list_all()))
-            .map_err(to_py_err)?;
-        Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
+        let snapshots = execute(
+            py,
+            paimon::table::internal::list_snapshots(&sm, ascending, limit),
+        )?;
+        Ok(snapshots.into_iter().map(PySnapshot::new).collect())
     }
 
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
