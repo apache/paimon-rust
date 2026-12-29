@@ -49,9 +49,6 @@ pub(super) trait Scan: Sync {
 pub struct VectorScanPlan {
     snapshot: Option<Snapshot>,
     pub(super) splits: Vec<SearchScanSplit>,
-    // Only local, unfiltered planning guarantees complete index coverage for this column.
-    #[serde(skip)]
-    pub(super) complete_index_column: Option<String>,
     /// DE range scans select different sources from ordinary Top-K scans.
     #[serde(skip_serializing_if = "Option::is_none")]
     planned_for_range: Option<bool>,
@@ -132,7 +129,6 @@ impl VectorScanPlan {
         Ok(Self {
             snapshot,
             splits,
-            complete_index_column: None,
             planned_for_range: None,
             explicit_splits: false,
             scalar_prefilter_ranges: vec![],
@@ -446,9 +442,6 @@ impl VectorScan {
                     .await?
                 };
                 let mut sources = VectorScanPlan::from_splits(snapshot, splits)?;
-                if self.context.filter.is_none() {
-                    sources.complete_index_column = Some(self.context.column.clone());
-                }
                 sources.planned_for_range = Some(self.range_search);
                 sources.scalar_prefilter_ranges = scalar_prefilter_ranges;
                 Ok(sources)

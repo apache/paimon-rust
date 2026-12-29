@@ -27,7 +27,7 @@ use crate::table::global_index_build_common::vector::is_vector_field;
 use crate::table::global_index_types::{
     builtin_vector_index_type, global_index_identity_type, sorted_run_key, sorted_run_type,
 };
-use crate::table::vector_search_common::read_persisted_vector_metric;
+use crate::table::vector_search_common::find_metric_conflict;
 use std::borrow::Cow;
 
 mod sorted;
@@ -138,23 +138,8 @@ impl TableCommit {
                 files.push(entry);
             }
         }
-        for (id, mut files) in columns {
-            // A trained router can outlive all its vector shards.
-            if files.iter().any(|e| Descriptor::is_wrapped(&e.index_file)) {
-                let routers = centroid_index::group(files.iter().copied())?
-                    .into_iter()
-                    .filter(|generation| generation.vector_count > 0)
-                    .map(|generation| generation.router.index_file.file_name.as_str())
-                    .collect::<HashSet<_>>();
-                files.retain(|entry| {
-                    !Descriptor::is_wrapped(&entry.index_file)
-                        || routers.contains(entry.index_file.file_name.as_str())
-                });
-            }
-            if files.len() < 2 {
-                continue;
-            }
-            if let Some(entry) = find_metric_conflict(&self.table, &files).await? {
+        for (id, files) in columns {
+            if let Some(entry) = find_metric_conflict(&self.table, files).await? {
                 let message =
                     format!("Cannot merge vector indexes with different metrics on field {id}");
                 return Err(if updates.contains(entry) {
@@ -636,32 +621,6 @@ fn vector_field_id(entry: &IndexManifestEntry) -> Option<i32> {
     }
     builtin_vector_index_type(&file.index_type)?;
     Some(file.global_index_meta.as_ref()?.index_field_id)
-}
-
-// Compare new shards first, then retained ones.
-async fn find_metric_conflict<'a>(
-    table: &Table,
-    entries: &[&'a IndexManifestEntry],
-) -> Result<Option<&'a IndexManifestEntry>> {
-    let mut expected = None;
-    let options = table.schema().core_options();
-    let concurrency = options
-        .global_index_thread_num()?
-        .min(options.global_index_vindex_read_thread_num()?);
-    for batch in entries.chunks(concurrency) {
-        let metrics =
-            futures::future::try_join_all(batch.iter().map(|entry| {
-                read_persisted_vector_metric(table.file_io(), table.location(), entry)
-            }))
-            .await?;
-        for (entry, metric) in batch.iter().zip(metrics) {
-            let Some(metric) = metric else { continue };
-            if *expected.get_or_insert(metric) != metric {
-                return Ok(Some(entry));
-            }
-        }
-    }
-    Ok(None)
 }
 
 fn duplicate_sorted_file(file: &IndexFileMeta) -> crate::Error {

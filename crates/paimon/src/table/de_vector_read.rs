@@ -1086,6 +1086,7 @@ async fn evaluate_batch_vector_search_with_executor(
     // persisted metric, including indexes outside the requested interval.
     let mut vector_entries = vector_candidates(index_entries, field_id);
     let (mut vector_search_entries, mut centroid_files) = centroid::plan(&vector_entries)?;
+    let has_local_index = !vector_search_entries.is_empty();
     let raw_index_type = sources
         .into_iter()
         .flatten()
@@ -1103,6 +1104,22 @@ async fn evaluate_batch_vector_search_with_executor(
         )?;
         Ok(IndexSearchConfig { options, limit: 0 })
     };
+    let raw_index_type = raw_index_type.or_else(|| {
+        vector_search_entries
+            .iter()
+            .map(|entry| entry.index_file.index_type.as_str())
+            .min()
+    });
+    if let Some(range) = row_range {
+        let overlaps = |entry: &&IndexManifestEntry| {
+            let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+            range.overlaps_inclusive(meta.row_range_start, meta.row_range_end)
+        };
+        vector_entries.retain(overlaps);
+        vector_search_entries.retain(overlaps);
+        centroid_files.retain(|_, group| overlaps(&group.router));
+    }
+
     let mut configurations = BTreeMap::new();
     for entry in &vector_search_entries {
         let kind = Some(entry.index_file.index_type.as_str());
@@ -1112,15 +1129,6 @@ async fn evaluate_batch_vector_search_with_executor(
     }
     if configurations.is_empty() {
         configurations.insert(raw_index_type, resolve(raw_index_type)?);
-    }
-    if let Some(range) = row_range {
-        let overlaps = |entry: &&IndexManifestEntry| {
-            let meta = entry.index_file.global_index_meta.as_ref().unwrap();
-            range.overlaps_inclusive(meta.row_range_start, meta.row_range_end)
-        };
-        vector_entries.retain(overlaps);
-        vector_search_entries.retain(overlaps);
-        centroid_files.retain(|_, group| overlaps(&group.router));
     }
 
     if sources.is_none() && vector_entries.is_empty() && search_mode == GlobalIndexSearchMode::Fast
@@ -1682,17 +1690,6 @@ async fn evaluate_batch_vector_search_with_executor(
         refine = refine_start.map_or(Duration::ZERO, |start| start.elapsed());
     }
 
-    // Independently assigned splits must produce scores that can be merged across workers.
-    if let Some(table) = evaluation.table {
-        if evaluation.filter.is_some()
-            || source_plan.is_some_and(|plan| {
-                plan.complete_index_column.as_deref() != Some(field_name.as_str())
-            })
-        {
-            check_snapshot_metric(table, field_id, &metric_check).await?;
-        }
-    }
-
     if sources.is_some()
         || search_mode != GlobalIndexSearchMode::Fast
         || scalar_search_mode.is_some_and(|mode| mode != GlobalIndexSearchMode::Fast)
@@ -1764,6 +1761,9 @@ async fn evaluate_batch_vector_search_with_executor(
             let metric = if list_scoring.is_some() {
                 RawVectorMetric::Cosine
             } else {
+                if !has_local_index && (sources.is_some() || evaluation.filter.is_some()) {
+                    resolve_missing_metric(table, field_id, &metric_check).await?;
+                }
                 resolve_raw_vector_metric_resolved(
                     evaluation,
                     raw_config,
@@ -2511,6 +2511,29 @@ async fn resolve_raw_vector_metric(
     .await
 }
 
+// A raw-only split or a pruned partition can lack a local index. The planner
+// checked shard compatibility before dispatch, so one populated shard suffices.
+async fn resolve_missing_metric(
+    table: &super::SnapshotRead,
+    field_id: i32,
+    check: &VectorMetricCheck,
+) -> crate::Result<()> {
+    let entries = super::de_vector_scan::read_vector_index_entries(table).await?;
+    let (candidates, _) = centroid::plan(&vector_candidates(&entries, field_id))?;
+    for entry in candidates {
+        if let Some(metric) =
+            read_persisted_vector_metric(table.file_io(), table.location(), entry).await?
+        {
+            check.check(
+                VectorMetricCheck::file_key(&entry.index_file),
+                RawVectorMetric::parse(metric.as_str())?,
+            )?;
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn resolve_raw_vector_metric_resolved(
     evaluation: VectorSearchEvaluation<'_>,
     configuration: &VectorSearchOptions,
@@ -2574,41 +2597,6 @@ async fn resolve_raw_vector_metric_resolved(
     };
     state.resolved = Some(metric);
     Ok(metric)
-}
-
-async fn check_snapshot_metric(
-    table: &super::SnapshotRead,
-    field_id: i32,
-    check: &VectorMetricCheck,
-) -> crate::Result<()> {
-    let entries = super::de_vector_scan::read_vector_index_entries(table).await?;
-    let options = table.schema().core_options();
-    let concurrency = options
-        .global_index_thread_num()?
-        .min(options.global_index_vindex_read_thread_num()?);
-    let (mut candidates, _) = centroid::plan(&vector_candidates(&entries, field_id))?;
-    {
-        let state = check.lock_state()?;
-        candidates.retain(|entry| {
-            !state
-                .validated_files
-                .contains(VectorMetricCheck::file_key(&entry.index_file))
-        });
-    }
-    for batch in candidates.chunks(concurrency) {
-        let reads = batch
-            .iter()
-            .map(|entry| read_persisted_vector_metric(table.file_io(), table.location(), entry));
-        for (entry, metric) in batch.iter().zip(try_join_all(reads).await?) {
-            if let Some(metric) = metric {
-                check.check(
-                    VectorMetricCheck::file_key(&entry.index_file),
-                    RawVectorMetric::parse(metric.as_str())?,
-                )?;
-            }
-        }
-    }
-    Ok(())
 }
 
 fn resolved_vector_metric_override(

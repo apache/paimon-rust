@@ -2056,6 +2056,40 @@ async fn indexed_search_rejects_mixed_metrics_and_conflicting_query_metric() {
 }
 
 #[tokio::test]
+async fn row_range_ignores_refinement_for_excluded_index_types() {
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let bytes = build_vindex_segment_bytes("l2");
+    let mut flat = make_vector_entry("flat.idx", IVF_FLAT_IDENTIFIER, FileKind::Add, 2);
+    flat.index_file.file_size = bytes.len() as i64;
+    flat.index_file
+        .global_index_meta
+        .as_mut()
+        .unwrap()
+        .row_range_end = 2;
+    io.new_output("memory:///test_table/index/flat.idx")
+        .unwrap()
+        .write(bytes.into())
+        .await
+        .unwrap();
+    let mut sq = make_vector_entry("sq.idx", "ivf-sq", FileKind::Add, 2);
+    sq.index_file
+        .global_index_meta
+        .as_mut()
+        .unwrap()
+        .row_range_start = 3;
+    let fields = vec![make_field(2, "embedding")];
+    let options = HashMap::from([("fields.embedding.ivf-sq.refine-factor".into(), "4".into())]);
+    let range = RowRange::new(0, 2);
+    let mut evaluation = eval_context(&io, &options, &fields, None);
+    evaluation.row_range = Some(&range);
+    let query = VectorSearch::new(vec![1., 0.], 1, "embedding".into()).unwrap();
+    let hits = evaluate_vector_search(evaluation, &[flat, sq], &query)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+}
+
+#[tokio::test]
 async fn filtered_rerank_rejects_metric_from_a_skipped_shard() {
     use crate::spec::IndexManifest;
     use crate::table::vector_search_test_utils::append_de_vectors;

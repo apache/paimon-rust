@@ -500,7 +500,73 @@ fn raw_only_plan(plan: &VectorScanPlan) -> VectorScanPlan {
 }
 
 #[tokio::test]
-async fn workers_reject_conflicting_legacy_metrics_in_either_order() {
+async fn workers_do_not_scan_unassigned_legacy_shards() {
+    let table = metric_table("memory:/worker-metric", 2).await;
+    let mut shards = metric_builder(&table, "ivf-flat", "l2")
+        .build()
+        .await
+        .unwrap();
+    for file in shards.iter_mut().flat_map(|m| &mut m.new_index_files) {
+        file.global_index_meta.as_mut().unwrap().index_meta = None;
+    }
+    TableCommit::new(table.clone(), "legacy".into())
+        .commit(shards)
+        .await
+        .unwrap();
+    append_metric_batch(&table).await;
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2)
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "full".into(),
+        )]));
+    let plan = query.new_scan().unwrap().plan().await.unwrap();
+    let snapshot = plan.snapshot().unwrap();
+    let path = table
+        .snapshot_manager()
+        .manifest_path(snapshot.index_manifest().unwrap());
+    let files = paimon::spec::IndexManifest::read(table.file_io(), &path)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    // Only the first header is needed to score the raw tail.
+    table
+        .file_io()
+        .delete_file(&format!(
+            "{}/index/{}",
+            table.location(),
+            files[1].index_file.file_name
+        ))
+        .await
+        .unwrap();
+    let raw = query
+        .new_read()
+        .unwrap()
+        .read(raw_only_plan(&plan))
+        .await
+        .unwrap();
+    assert_eq!(raw.row_ids().unwrap().scores, vec![0.5, 0.02]);
+
+    // The worker with the first shard needs neither the manifest nor its peer.
+    table.file_io().delete_file(&path).await.unwrap();
+    let split = plan
+        .splits()
+        .iter()
+        .find(|s| {
+            matches!(s, SearchScanSplit::Index { index_files, .. }
+        if index_files[0].file_name == files[0].index_file.file_name)
+        })
+        .unwrap();
+    let worker = VectorScanPlan::new(Some(snapshot.clone()), vec![split.clone()]).unwrap();
+    let result = query.new_read().unwrap().read(worker).await.unwrap();
+    assert_eq!(result.row_ids().unwrap().scores, vec![0.5, 0.02]);
+}
+
+#[tokio::test]
+async fn planning_rejects_conflicting_legacy_metrics_before_dispatch() {
     use paimon::spec::IndexManifest;
 
     let table = metric_table("memory:/mixed-legacy-tail", 2).await;
@@ -552,31 +618,13 @@ async fn workers_reject_conflicting_legacy_metrics_in_either_order() {
         IndexManifest::write(table.file_io(), &path, &entries)
             .await
             .unwrap();
-        let plan = query.new_scan().unwrap().plan().await.unwrap();
-        let worker = raw_only_plan(&plan);
-        let mut plans = vec![worker.clone()];
-        for split in plan.splits() {
-            if matches!(split, SearchScanSplit::Index { .. }) {
-                plans.push(
-                    VectorScanPlan::new(plan.snapshot().cloned(), vec![split.clone()]).unwrap(),
-                );
-                let mut splits = worker.splits().to_vec();
-                splits.push(split.clone());
-                plans.push(VectorScanPlan::new(plan.snapshot().cloned(), splits).unwrap());
-            }
-        }
-        assert_eq!(plans.len(), 5);
-        plans.push(plan);
-        for source in plans {
-            let result = query.new_read().unwrap().read(source).await;
-            let error = result.err().unwrap();
-            assert!(
-                error
-                    .to_string()
-                    .contains("Cannot merge vector indexes with different metrics"),
-                "{error}"
-            );
-        }
+        let error = query.new_scan().unwrap().plan().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot merge vector indexes with different metrics"),
+            "{error}"
+        );
         entries.reverse();
     }
 }
@@ -719,6 +767,23 @@ async fn centroid_bitmap_does_not_bypass_overlapping_range_filter() {
             vec![0]
         );
     }
+
+    // Transported filtered plans already carry all index files for this column.
+    let plan = query.new_scan().unwrap().plan().await.unwrap();
+    let wire = serde_json::to_vec(&plan).unwrap();
+    let manifest = plan.snapshot().unwrap().index_manifest().unwrap();
+    table
+        .file_io()
+        .delete_file(&table.snapshot_manager().manifest_path(manifest))
+        .await
+        .unwrap();
+    let hits = query
+        .new_read()
+        .unwrap()
+        .read(serde_json::from_slice(&wire).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(hits.row_ids().unwrap().row_ids, vec![0]);
 }
 
 fn auto_schema(id: i64, kind: &str, metric: &str) -> TableSchema {
@@ -798,6 +863,36 @@ async fn automatic_maintenance_preserves_manual_vector_index() {
             assert_eq!(result.row_ids().unwrap().row_ids, vec![0, 2, 1, 3]);
         }
     }
+}
+
+#[tokio::test]
+async fn switching_automatic_type_preserves_manual_centroids() {
+    use paimon::spec::IndexManifest;
+    let path = "memory:/auto-switch-centroid";
+    let (io, table) = memory_table(path, auto_schema(0, "ivf-flat", "l2"));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    append_metric_batch(&table).await;
+    build_centroid(&table, "l2").await;
+    let manager = table.snapshot_manager();
+    let indexes = || async {
+        let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
+        IndexManifest::read(
+            &io,
+            &manager.manifest_path(snapshot.index_manifest().unwrap()),
+        )
+        .await
+        .unwrap()
+    };
+    let before = indexes().await;
+    assert!(before.len() > 1);
+    let schema = auto_schema(1, "ivf-sq", "l2");
+    persist_table_schema(&io, path, &schema).await;
+    let changed = table.copy_with_resolved_schema(schema, "main").unwrap();
+    append_metric_batch(&changed).await;
+    let after = indexes().await;
+    assert!(before.iter().all(|e| after.contains(e)));
+    assert!(after.iter().any(|e| e.index_file.index_type == "ivf-sq"));
 }
 
 #[tokio::test]

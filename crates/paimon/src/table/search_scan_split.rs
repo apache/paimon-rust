@@ -125,7 +125,7 @@ pub(super) async fn global_search_splits(
         .cloned()
         .collect::<Vec<_>>();
     let mut grouped = BTreeMap::<(i64, i64, &str), Vec<IndexFileMeta>>::new();
-    for entry in selected {
+    for entry in &selected {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         grouped
             .entry((
@@ -135,6 +135,17 @@ pub(super) async fn global_search_splits(
             ))
             .or_default()
             .push(entry.index_file.clone());
+    }
+    // Validate before dispatch so workers need only their assigned shards.
+    if !full_text
+        && selected.len() > 1
+        && super::vector_search_common::find_metric_conflict(table, selected)
+            .await?
+            .is_some()
+    {
+        return Err(invalid_source(
+            "Cannot merge vector indexes with different metrics",
+        ));
     }
     let intersecting_scalar = |ranges: &[RowRange], include_full_text: bool| {
         scalar_files

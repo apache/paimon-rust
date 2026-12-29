@@ -256,6 +256,10 @@ async fn plan_impl(
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         let kind = global_index_identity_type(&entry.index_file.index_type);
         if kind != definition.index_type {
+            // Automatic maintenance only builds range shards.
+            if crate::table::centroid_index::Descriptor::is_wrapped(&entry.index_file) {
+                continue;
+            }
             // Retire a previous automatic definition, never a separate manual index.
             let Some(bytes) = meta.source_meta.as_deref() else {
                 continue;

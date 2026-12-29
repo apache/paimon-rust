@@ -61,6 +61,52 @@ impl IndexVectorSemantics {
     }
 }
 
+pub(super) async fn find_metric_conflict<'a>(
+    table: &Table,
+    mut entries: Vec<&'a IndexManifestEntry>,
+) -> crate::Result<Option<&'a IndexManifestEntry>> {
+    use super::centroid_index::{self, Descriptor};
+    use std::collections::HashSet;
+
+    // A trained router can outlive all its vector shards.
+    if entries
+        .iter()
+        .any(|e| Descriptor::is_wrapped(&e.index_file))
+    {
+        let routers = centroid_index::group(entries.iter().copied())?
+            .into_iter()
+            .filter(|generation| generation.vector_count > 0)
+            .map(|generation| generation.router.index_file.file_name.as_str())
+            .collect::<HashSet<_>>();
+        entries.retain(|entry| {
+            !Descriptor::is_wrapped(&entry.index_file)
+                || routers.contains(entry.index_file.file_name.as_str())
+        });
+    }
+    if entries.len() < 2 {
+        return Ok(None);
+    }
+    let mut expected = None;
+    let options = table.schema().core_options();
+    let concurrency = options
+        .global_index_thread_num()?
+        .min(options.global_index_vindex_read_thread_num()?);
+    for batch in entries.chunks(concurrency) {
+        let metrics =
+            futures::future::try_join_all(batch.iter().map(|entry| {
+                read_persisted_vector_metric(table.file_io(), table.location(), entry)
+            }))
+            .await?;
+        for (entry, metric) in batch.iter().zip(metrics) {
+            let Some(metric) = metric else { continue };
+            if *expected.get_or_insert(metric) != metric {
+                return Ok(Some(entry));
+            }
+        }
+    }
+    Ok(None)
+}
+
 pub(super) async fn read_persisted_vector_metric(
     file_io: &FileIO,
     table_path: &str,
