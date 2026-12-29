@@ -1395,17 +1395,16 @@ impl PyTableRead {
     }
 
     /// Gather selected rows in request order. Repeated IDs share the physical read.
-    #[pyo3(signature = (index, row_ids, *, exact=false, parallelism=None))]
+    #[pyo3(signature = (index, row_ids, *, parallelism=None))]
     fn read_row_ids(
         &self,
         py: Python<'_>,
         index: &PyRowIdReadIndex,
         row_ids: &Bound<'_, PyAny>,
-        exact: bool,
         parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
-        let splits = index.selection(py, &requested, exact)?;
+        let splits = index.selection(py, &requested, true)?;
         let (schema, stream) = self.read_splits(py, &splits, parallelism, true)?;
         let column = schema.index_of("_ROW_ID").map_err(|_| {
             PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")

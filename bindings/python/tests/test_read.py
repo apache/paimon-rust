@@ -458,13 +458,16 @@ def test_index_captured_row_id_selections():
         assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
         reader = table.new_read_builder().with_projection(["name", "_ROW_ID"]).new_read()
         ids = pa.array([1, 3, 2, 0, 2]).slice(1)
-        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids, exact=True)).read_all()
+        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
         assert list(reader.read_row_ids(index, ids.slice(0, 0))) == []
         with pytest.raises(KeyError, match="outside Dataset"):
-            reader.read_row_ids(index, pa.array([1]), exact=True)
+            reader.read_row_ids(index, pa.array([0, 1]))
+        # The captured index contains row 0 but the reader can still filter it out.
+        filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
+                    .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
         with pytest.raises(RuntimeError, match="disappeared"):
-            reader.read_row_ids(index, pa.array([1]))
+            filtered.new_read().read_row_ids(index, pa.array([0, 2]))
         with pytest.raises(ValueError, match="projection"):
             builder.new_read().read_row_ids(index, ids)
         assert index.position_count() == 3
