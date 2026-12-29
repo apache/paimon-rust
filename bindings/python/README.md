@@ -639,9 +639,9 @@ full table name and the earliest schema file's modification time in milliseconds
 with a dot, matching Java `AbstractFileStoreTable.uuid()`.
 
 Use `catalog.options()` to obtain the effective settings, including defaults and
-overrides returned by a REST server. If a client already has these settings,
-`PaimonCatalog(settings, config_required=False)` opens the catalog without a second
-configuration request. The settings can contain credentials. Keep them out of logs.
+overrides returned by a REST server. A worker that unpickles the catalog reuses
+these settings without a second configuration request. The settings can contain
+credentials. Keep them out of logs.
 
 Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
 the bucket count and last file creation time. A filesystem catalog returns one
@@ -729,8 +729,7 @@ credential scope and action headers as Java. GET requests retry HTTP 429/503 up
 to five times and honor Retry-After; branch mutations are sent once and ignore
 successful response payloads.
 
-`PaimonCatalog(options, config_required=False)` reuses already resolved REST
-options without fetching `/config` again. Branch operation failures raise
+Branch operation failures raise
 `CatalogError`, a `ValueError` subclass with `code`, `resource_type`,
 `resource_name` and `message` attributes. `code=0` identifies transport or
 response-decoding failures without an HTTP error status. Malformed identifiers

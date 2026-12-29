@@ -16,6 +16,7 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
@@ -499,8 +500,20 @@ impl PyTable {
     ) -> PyResult<Self> {
         let mut location = file_uri_path(location)?;
         // Resolve local roots on the driver, before workers change directories.
-        if std::path::Path::new(&location).is_relative() && url::Url::parse(&location).is_err() {
-            location = std::path::absolute(&location)?
+        let path = Path::new(&location);
+        if path.is_relative() && url::Url::parse(&location).is_err() {
+            // Resolve '..' lexically like os.path.abspath, even for missing/../table.
+            let mut root = std::env::current_dir()?;
+            for component in path.components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        root.pop();
+                    }
+                    part => root.push(part),
+                }
+            }
+            location = root
                 .into_os_string()
                 .into_string()
                 .map_err(|_| PyValueError::new_err("Table path is not valid UTF-8"))?;
@@ -590,7 +603,7 @@ impl PyTable {
             RestTableMetadata::from_response(&identifier, response).map_err(to_py_err)?;
         let mut options = rest_options;
         options.insert("metastore".into(), "rest".into());
-        let catalog = Py::new(py, PaimonCatalog::new(py, options, false)?)?;
+        let catalog = Py::new(py, PaimonCatalog::_from_options(py, options)?)?;
         let token = initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
         Self::from_rest(py, catalog, metadata, token)
     }

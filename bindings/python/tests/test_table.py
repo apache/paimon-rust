@@ -216,6 +216,17 @@ def test_catalog_tag_operations_and_branch_source(tmp_path, branch_tables):
     assert len(rows) == 2 and token is None
 
 
+def test_table_from_path_normalizes_relative_parents(tmp_path, branch_tables, monkeypatch):
+    main, _, _ = branch_tables
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    for location in ("../bdb.db/t", "file:../bdb.db/t", "missing/../../bdb.db/t"):
+        table = Table.from_path(location)
+        assert table.location() == main.location()
+        assert table.latest_snapshot().id() == 2
+
+
 def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypatch):
     main, _, _ = branch_tables
     root = tmp_path / "with space"

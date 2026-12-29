@@ -113,6 +113,24 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
 }
 
 impl PaimonCatalog {
+    fn from_catalog(catalog: Arc<dyn Catalog>, options: Properties) -> Self {
+        let provider = Arc::new(
+            PaimonCatalogProvider::new(
+                None,
+                Arc::clone(&catalog),
+                Default::default(),
+                Default::default(),
+                None,
+            )
+            .with_schema_force_view_types(false),
+        );
+        Self {
+            catalog,
+            provider,
+            options,
+        }
+    }
+
     fn as_filesystem(&self) -> Option<&FileSystemCatalog> {
         self.catalog.as_any()?.downcast_ref::<FileSystemCatalog>()
     }
@@ -166,10 +184,7 @@ impl PaimonCatalog {
     }
 }
 
-fn build_paimon_catalog(
-    catalog_options: HashMap<String, String>,
-    config_required: bool,
-) -> PyResult<Arc<dyn Catalog>> {
+fn build_paimon_catalog(catalog_options: Properties) -> PyResult<Arc<dyn Catalog>> {
     let mut catalog_options = complete_storage_options(catalog_options);
     if matches!(
         catalog_options.get("metastore").map(String::as_str),
@@ -181,24 +196,9 @@ fn build_paimon_catalog(
             .ok_or_else(|| PyValueError::new_err("Filesystem catalog requires a warehouse"))?;
         catalog_options.insert("warehouse".to_owned(), file_uri_path(warehouse)?);
     }
-    let rt = runtime();
-    rt.block_on(async {
-        let options = Options::from_map(catalog_options);
-        let catalog: Arc<dyn Catalog> =
-            if !config_required && options.get("metastore").map(String::as_str) == Some("rest") {
-                let catalog = paimon::catalog::RESTCatalog::new(options, false)
-                    .await
-                    .map_err(to_catalog_py_err)?;
-                let options = catalog.options().clone();
-                paimon::catalog::CachingCatalog::wrap(Arc::new(catalog), &options)
-                    .map_err(to_catalog_py_err)?
-            } else {
-                CatalogFactory::create(options)
-                    .await
-                    .map_err(to_catalog_py_err)?
-            };
-        Ok::<_, PyErr>(catalog)
-    })
+    runtime()
+        .block_on(CatalogFactory::create(Options::from_map(catalog_options)))
+        .map_err(to_catalog_py_err)
 }
 
 fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
@@ -276,34 +276,14 @@ pub(crate) fn resolved_table_identifier(
 impl PaimonCatalog {
     /// Create a Paimon catalog that can be registered into a DataFusion session.
     #[new]
-    #[pyo3(signature = (catalog_options, *, config_required=true))]
-    pub(crate) fn new(
-        py: Python<'_>,
-        catalog_options: HashMap<String, String>,
-        config_required: bool,
-    ) -> PyResult<Self> {
-        let catalog =
-            py.detach(|| build_paimon_catalog(catalog_options.clone(), config_required))?;
+    fn new(py: Python<'_>, catalog_options: Properties) -> PyResult<Self> {
+        let catalog = py.detach(|| build_paimon_catalog(catalog_options.clone()))?;
         let options = catalog
             .as_any()
             .and_then(|c| c.downcast_ref::<RESTCatalog>())
             .map(|rest| rest.options().to_map().clone())
             .unwrap_or(catalog_options);
-        let provider = Arc::new(
-            PaimonCatalogProvider::new(
-                None,
-                Arc::clone(&catalog),
-                Default::default(),
-                Default::default(),
-                None,
-            )
-            .with_schema_force_view_types(false),
-        );
-        Ok(Self {
-            catalog,
-            provider,
-            options,
-        })
+        Ok(Self::from_catalog(catalog, options))
     }
 
     // Pickle memoizes this loader across tables. Workers open one client from the
@@ -316,8 +296,21 @@ impl PaimonCatalog {
     }
 
     #[staticmethod]
-    fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
-        Self::new(py, options, false)
+    pub(crate) fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
+        if options.get("metastore").map(String::as_str) != Some("rest") {
+            return Self::new(py, options);
+        }
+        // The driver already merged the server configuration.
+        py.detach(|| {
+            let options = Options::from_map(complete_storage_options(options));
+            let rest = runtime()
+                .block_on(RESTCatalog::new(options, false))
+                .map_err(to_catalog_py_err)?;
+            let options = rest.options().clone();
+            let catalog = paimon::catalog::CachingCatalog::wrap(Arc::new(rest), &options)
+                .map_err(to_catalog_py_err)?;
+            Ok(Self::from_catalog(catalog, options.to_map().clone()))
+        })
     }
 
     /// Effective catalog properties, including any server defaults and overrides.
@@ -353,14 +346,18 @@ impl PaimonCatalog {
     }
 
     fn get_table_path(&self, py: Python<'_>, identifier: PyIdentifier) -> PyResult<String> {
-        let id = identifier.into_table()?;
+        let id = identifier.0;
+        let name = id.parsed_object_name().map_err(to_py_err)?;
         if let Some(hive) = self.as_hive() {
-            return Ok(execute(py, hive.get_table(&id))?.location().to_owned());
+            let table = id
+                .with_branch(name.branch_or_default())
+                .map_err(to_py_err)?;
+            return Ok(execute(py, hive.get_table(&table))?.location().to_owned());
         }
         Ok(format!(
             "{}/{}",
             self.get_database_path(py, id.database())?,
-            parse_table_name(&id)?.table()
+            name.table()
         ))
     }
 
