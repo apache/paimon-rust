@@ -314,3 +314,61 @@ fn diff_rejects_invalid_intervals_and_malformed_or_mismatched_pairs() {
         unwrap_table(table);
     }
 }
+
+#[test]
+fn diff_rejects_filtered_reads_for_native_and_imported_pairs() {
+    unsafe {
+        let table = wrap_table(diff_table());
+        let native = paimon_table_plan_diff(table, 1, 2);
+        assert!(native.error.is_null());
+        let builder = paimon_table_new_read_builder(table).read_builder;
+        // Key 1 changes from "old" to "new". Filtering both endpoints would
+        // discard its before image and turn the +U into a +I.
+        let name = b"new";
+        let value = paimon_datum {
+            tag: 7,
+            str_data: name.as_ptr(),
+            str_len: name.len(),
+            ..Default::default()
+        };
+        let predicate = paimon_predicate_equal(table, c"name".as_ptr(), value);
+        assert!(predicate.error.is_null());
+        assert!(paimon_read_builder_with_filter(builder, predicate.predicate).is_null());
+        let read = paimon_read_builder_new_read(builder);
+        assert!(read.error.is_null());
+
+        let check = |plan| {
+            for result in [
+                paimon_table_read_to_diff_audit_log_arrow(read.read, plan, 0, usize::MAX),
+                paimon_table_read_to_diff_arrow(read.read, plan, 0, usize::MAX),
+            ] {
+                assert!(result.reader.is_null());
+                assert!(!result.error.is_null());
+                assert_eq!((*result.error).code, PaimonErrorCode::Unsupported as i32);
+                assert!(error_message(result.error).contains("unfiltered read"));
+                paimon_error_free(result.error);
+            }
+        };
+        check(native.plan);
+        assert_eq!(paimon_diff_plan_num_pairs(native.plan), 2);
+        for index in 0..paimon_diff_plan_num_pairs(native.plan) {
+            let pair = paimon_diff_plan_export_pair(native.plan, index);
+            assert!(pair.error.is_null());
+            let imported = paimon_diff_plan_from_pair(
+                pair.before.data,
+                pair.before.len,
+                pair.after.data,
+                pair.after.len,
+            );
+            assert!(imported.error.is_null());
+            check(imported.plan);
+            paimon_diff_plan_free(imported.plan);
+            paimon_bytes_array_free(pair.before);
+            paimon_bytes_array_free(pair.after);
+        }
+        paimon_table_read_free(read.read);
+        paimon_read_builder_free(builder);
+        paimon_diff_plan_free(native.plan);
+        unwrap_table(table);
+    }
+}

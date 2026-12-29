@@ -606,9 +606,13 @@ whole pairs and stops at the end of the plan.
 
 Diff compares full rows before projection. Audit output prepends `rowkind`
 and the optional configured `_SEQUENCE_NUMBER`. An empty user projection
-keeps just these system columns. Apply output filters and limits after the
-comparison. Filtering the input states separately can change the kind of
-a change. Index score projection is unsupported.
+keeps just these system columns. Index score projection is unsupported.
+
+Both Diff functions return `Unsupported` for a read created with
+`paimon_read_builder_with_filter`. Use an unfiltered read and apply predicates
+and limits to the output. For example, when a name changes from `old` to
+`new`, filtering both snapshots by `name = 'new'` would discard the old row
+and misclassify the update as an insert.
 
 ### Distributing a pair
 

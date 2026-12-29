@@ -181,7 +181,8 @@ pub unsafe extern "C" fn paimon_diff_plan_from_pair(
 }
 
 /// Read inserted and updated after images, omitting deletes. Offset and length
-/// select whole pairs and saturate at the end. The reader owns its inputs.
+/// select whole pairs and saturate at the end. Filtered reads return Unsupported.
+/// Apply predicates to the Diff output in the caller. The reader owns its inputs.
 /// Free it with paimon_record_batch_reader_free.
 ///
 /// # Safety
@@ -198,7 +199,7 @@ pub unsafe extern "C" fn paimon_table_read_to_diff_arrow(
 
 /// Like paimon_table_read_to_diff_arrow, with Rust audit semantics: +I,
 /// -U/+U and -D. Output prepends rowkind and optional _SEQUENCE_NUMBER.
-/// Apply final output predicates and LIMIT in the caller.
+/// Filtered reads return Unsupported. Apply predicates and LIMIT in the caller.
 ///
 /// # Safety
 /// `read` and `plan` must be live handles or null (returns error).
@@ -230,6 +231,14 @@ unsafe fn read_diff(
         {
             return Err(paimon::Error::Unsupported {
                 message: "Diff requires a deduplicate primary-key table".into(),
+            });
+        }
+        // Filtering either endpoint before comparison can turn an update
+        // into an insert or delete, even if the caller filters again.
+        if state.filter.is_some() {
+            return Err(paimon::Error::Unsupported {
+                message: "Diff requires an unfiltered read. Apply predicates to the Diff output."
+                    .into(),
             });
         }
         if state.index_score_name.is_some() {
