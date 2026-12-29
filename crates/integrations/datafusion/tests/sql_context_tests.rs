@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use common::{create_sql_context, create_test_env};
+use common::{create_sql_context, create_test_env, exec};
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::catalog::CatalogProvider;
 use datafusion::datasource::MemTable;
@@ -2426,6 +2426,24 @@ async fn test_alter_table_rename() {
         tables.contains(&"new_name".to_string()),
         "new_name should exist after rename"
     );
+}
+
+#[tokio::test]
+async fn test_create_table_like_and_clone_are_rejected() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog.clone()).await;
+    exec(&sql_context, "CREATE SCHEMA paimon.mydb").await;
+    exec(&sql_context, "CREATE TABLE paimon.mydb.t (id INT)").await;
+
+    for clause in ["LIKE", "CLONE"] {
+        let sql = format!("CREATE TABLE paimon.mydb.copy {clause} paimon.mydb.t");
+        let error = sql_context.sql(&sql).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("CREATE TABLE {clause} is not supported")),
+            "{error}"
+        );
+    }
+    assert_eq!(catalog.list_tables("mydb").await.unwrap(), ["t"]);
 }
 
 #[tokio::test]

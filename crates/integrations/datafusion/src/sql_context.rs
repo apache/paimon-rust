@@ -1432,6 +1432,16 @@ impl SQLContext {
                 "CREATE TABLE AS SELECT is not yet supported for Paimon tables.".to_string(),
             ));
         }
+        if ct.like.is_some() {
+            return Err(DataFusionError::Plan(
+                "CREATE TABLE LIKE is not supported for Paimon tables.".to_string(),
+            ));
+        }
+        if ct.clone.is_some() {
+            return Err(DataFusionError::Plan(
+                "CREATE TABLE CLONE is not supported for Paimon tables.".to_string(),
+            ));
+        }
 
         let identifier = self.resolve_table_name(&ct.name)?;
 
