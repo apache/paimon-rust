@@ -707,7 +707,7 @@ def test_write_normalizes_nested_and_fixed_binary(tmp_path, primary_key, stream)
     writer.close()
 
 
-def test_format_write_schema_error_preserves_accepted_rows(tmp_path):
+def test_format_table_reorders_and_checks_all_chunks_before_write(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.wdb")
@@ -716,9 +716,35 @@ def test_format_write_schema_error_preserves_accepted_rows(tmp_path):
     builder = _get_table(str(tmp_path)).new_batch_write_builder()
     writer = builder.new_write()
     try:
+        first = pa.record_batch({"name": ["first"], "id": [1]})
+        overflow = pa.record_batch({"name": ["bad"], "id": [2**40]})
+        with pytest.raises(ValueError):
+            writer.write_arrow(pa.Table.from_batches([first, overflow]))
+        writer.write_arrow(first)
+        builder.new_commit().commit(writer.prepare_commit())
+        result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t"))
+        assert result.to_pydict() == {"id": [1], "name": ["first"]}
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("id_type", [pa.int32(), pa.int64()])
+def test_format_write_input_error_preserves_accepted_rows(tmp_path, id_type):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT NOT NULL, name STRING) "
+            "WITH ('type' = 'format-table', 'file.format' = 'parquet')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    writer = builder.new_write()
+    try:
         writer.write_arrow(_batch([1], ["first"]))
         with pytest.raises(ValueError):
             writer.write_arrow(_batch([9], ["invalid"]).rename_columns(["wrong", "name"]))
+        chunks = [pa.record_batch({"id": pa.array([value], type=id_type), "name": ["bad"]})
+                  for value in (9, None)]
+        with pytest.raises(ValueError, match="Cannot write null to non-null column"):
+            writer.write_arrow(pa.Table.from_batches(chunks))
         writer.write_arrow(_batch([2], ["second"]))
         builder.new_commit().commit(writer.prepare_commit())
         result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t ORDER BY id"))

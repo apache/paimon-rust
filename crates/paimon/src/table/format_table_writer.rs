@@ -196,37 +196,31 @@ impl FormatTableWriter {
         })
     }
 
-    pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+    pub(super) async fn write_batches(&mut self, batches: &[RecordBatch]) -> Result<()> {
         if self.failed {
             return Err(crate::Error::DataInvalid {
                 message: "Format Table writer failed; create a new writer".into(),
                 source: None,
             });
         }
-        // Reject schema mistakes before entering the mutation/failure path.
-        self.check_schema(batch)?;
-        let result = self.write_inner(batch).await;
-        if result.is_err() {
-            self.failed = true;
-            self.close().await;
+        // Preflight all chunks of one input before staging its first file.
+        let prepared = batches
+            .iter()
+            .map(|batch| self.prepare_batch(batch))
+            .collect::<Result<Vec<_>>>()?;
+        for batch in &prepared {
+            if let Err(error) = self.write_inner(batch).await {
+                self.failed = true;
+                self.close().await;
+                return Err(error);
+            }
         }
-        result
+        Ok(())
     }
 
     async fn write_inner(&mut self, batch: &RecordBatch) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
-        }
-
-        // Validate all non-null fields before opening a file. Java validates the
-        // input row before default-value replacement and partition extraction.
-        for (field_index, field) in self.full_schema.fields().iter().enumerate() {
-            if !field.is_nullable() && batch.column(field_index).null_count() > 0 {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Cannot write null to non-null column({})", field.name()),
-                    source: None,
-                });
-            }
         }
 
         let batch = self.defaults.apply(batch)?;
@@ -281,7 +275,7 @@ impl FormatTableWriter {
         Ok(())
     }
 
-    fn check_schema(&self, batch: &RecordBatch) -> Result<()> {
+    fn prepare_batch(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let expected = self.full_schema.fields();
         let actual = batch.schema();
         if actual.fields().len() != expected.len() {
@@ -294,23 +288,39 @@ impl FormatTableWriter {
                 source: None,
             });
         }
+        // Check every chunk before staging any rows. Like Java, check NOT NULL
+        // before default-value replacement and partition extraction.
+        let mut columns = Vec::with_capacity(expected.len());
         for (index, field) in expected.iter().enumerate() {
-            let given = actual.field(index);
-            if field.name() != given.name() || field.data_type() != given.data_type() {
+            let input = if actual.field(index).name() == field.name() {
+                batch.column(index)
+            } else {
+                batch
+                    .column_by_name(field.name())
+                    .ok_or_else(|| crate::Error::DataInvalid {
+                        message: format!("Format Table write missing column '{}'", field.name()),
+                        source: None,
+                    })?
+            };
+            let column = super::update_input::cast_update_value(
+                input,
+                field.data_type(),
+                super::update_input::CastMode::Assignment,
+            )?;
+            if !field.is_nullable() && column.null_count() > 0 {
                 return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "Format Table column {} expects {}: {:?}, got {}: {:?}",
-                        index,
-                        field.name(),
-                        field.data_type(),
-                        given.name(),
-                        given.data_type()
-                    ),
+                    message: format!("Cannot write null to non-null column({})", field.name()),
                     source: None,
                 });
             }
+            columns.push(column);
         }
-        Ok(())
+        RecordBatch::try_new(self.full_schema.clone(), columns).map_err(|error| {
+            crate::Error::DataInvalid {
+                message: format!("Invalid Format Table input: {error}"),
+                source: Some(Box::new(error)),
+            }
+        })
     }
 
     fn project_data_columns(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -519,7 +529,10 @@ mod defaults_tests {
             ],
         )
         .unwrap();
-        writer.write(&input).await.unwrap();
+        writer
+            .write_batches(std::slice::from_ref(&input))
+            .await
+            .unwrap();
         let messages = writer.prepare_commit().await.unwrap();
         assert_eq!(messages.len(), 2);
         for message in messages {
