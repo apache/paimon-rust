@@ -1689,15 +1689,25 @@ impl PyRowIdReadIndex {
         indices.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
-    /// Preserve the narrowed splits in a plan that TableRead consumes directly.
-    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
+    /// Intersect with the captured ranges, or reject the first missing ID for an exact lookup.
+    #[pyo3(signature = (row_ids, *, exact=false))]
+    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>, exact: bool) -> PyResult<PyPlan> {
         let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        Ok(py
-            .detach(|| paimon::table::Plan::new(self.inner.select(ids.values())))
-            .into())
+        let splits = py
+            .detach(|| {
+                if exact {
+                    self.inner.select_exact(ids.values())
+                } else {
+                    Ok(self.inner.select(ids.values()))
+                }
+            })
+            .map_err(|id| {
+                pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
+            })?;
+        Ok(paimon::table::Plan::new(splits).into())
     }
 }
 
