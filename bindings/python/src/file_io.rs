@@ -25,7 +25,7 @@ use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::PyMemoryView;
+use pyo3::types::{PyBytes, PyList, PyMemoryView};
 
 use crate::blob::PyBlobInputStream;
 use crate::blob_batch::PyBlobBatchReader;
@@ -86,6 +86,67 @@ impl PyFileStatus {
     }
 }
 
+/// Consume the column from preload_blob_descriptors without expanding the
+/// file dictionary into Python strings or re-serializing each descriptor.
+fn read_locations<'py>(
+    py: Python<'py>,
+    reader: paimon::table::BlobReader,
+    locations: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyList>> {
+    use arrow::array::{Array, AsArray};
+    use arrow::datatypes::{Int32Type, Int64Type};
+    let invalid = || {
+        pyo3::exceptions::PyTypeError::new_err(
+            "Expected BLOB locations from preload_blob_descriptors (file, offset, length)",
+        )
+    };
+    let data = crate::arrow_input::array_from_pyarrow(locations)?;
+    let rows = data.as_struct_opt().ok_or_else(invalid)?;
+    let column = |name| rows.column_by_name(name).ok_or_else(invalid);
+    let files = column("file")?
+        .as_dictionary_opt::<Int32Type>()
+        .ok_or_else(invalid)?;
+    let paths = files.values().as_string_opt::<i32>().ok_or_else(invalid)?;
+    let offsets = column("offset")?
+        .as_primitive_opt::<Int64Type>()
+        .ok_or_else(invalid)?;
+    let lengths = column("length")?
+        .as_primitive_opt::<Int64Type>()
+        .ok_or_else(invalid)?;
+    let mut ranges = Vec::with_capacity(rows.len());
+    let mut positions = Vec::with_capacity(rows.len());
+    for i in 0..rows.len() {
+        if rows.is_null(i) {
+            continue;
+        }
+        let key = files.key(i).ok_or_else(invalid)?;
+        if paths.is_null(key) || offsets.is_null(i) || lengths.is_null(i) {
+            return Err(invalid());
+        }
+        positions.push(i);
+        ranges.push(BlobDescriptor::new(
+            paths.value(key).to_owned(),
+            offsets.value(i),
+            lengths.value(i),
+        ));
+    }
+    let spans = py
+        .detach(|| runtime().block_on(paimon::table::internal::read_range_views(reader, ranges)))
+        .map_err(to_py_err)?;
+    // Zero-length requests have no backing span.
+    let empty = PyBytes::new(py, &[]);
+    let mut result = vec![None; rows.len()];
+    for &i in &positions {
+        result[i] = Some(empty.clone());
+    }
+    for span in spans {
+        for (row, range) in span.slices {
+            result[positions[row]] = Some(PyBytes::new(py, &span.data[range]));
+        }
+    }
+    PyList::new(py, result)
+}
+
 /// A clone of the bound FileIO shares its operator, caches and REST provider.
 #[pyclass(name = "FileIO", module = "pypaimon_rust", frozen)]
 pub(crate) struct PyFileIO(pub(crate) FileIO);
@@ -105,18 +166,22 @@ impl PyFileIO {
     fn read_blobs<'py>(
         &self,
         py: Python<'py>,
-        descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
+        descriptors: &Bound<'py, PyAny>,
         parallelism: Option<usize>,
-    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
+    ) -> PyResult<Bound<'py, PyList>> {
         let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
         if let Some(parallelism) = parallelism {
             reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
         }
+        if descriptors.hasattr("__arrow_c_array__")? {
+            return read_locations(py, reader, descriptors);
+        }
+        let descriptors = descriptors.extract::<Vec<Bound<'_, PyBytes>>>()?;
         let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
         let bodies = py
             .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
             .map_err(to_py_err)?;
-        Ok(crate::blob_batch::into_bytes(py, bodies))
+        PyList::new(py, crate::blob_batch::into_bytes(py, bodies))
     }
 
     /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
@@ -145,7 +210,7 @@ impl PyFileIO {
     ) -> PyResult<Vec<Bound<'py, PyAny>>> {
         use arrow::array::{Array, UInt8Array};
         use arrow::pyarrow::ToPyArrow;
-        use pyo3::types::{PyBytes, PySlice};
+        use pyo3::types::PySlice;
         let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
         if let Some(n) = parallelism {
             reader = reader.with_parallelism(n).map_err(to_py_err)?;

@@ -313,6 +313,24 @@ def test_file_io_read_ranges(tmp_path):
         io.read_ranges([(str(path), -1, 2)])
 
 
+def test_read_blob_locations(tmp_path):
+    _, table = _table(tmp_path)
+    io = table.file_io()
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"abcdef")
+    files = pa.array([str(path)] * 3).dictionary_encode()
+
+    def locations(offsets):
+        return pa.StructArray.from_arrays(
+            [files, pa.array(offsets), pa.array([2, 0, 1])], names=["file", "offset", "length"])
+
+    assert io.read_blobs(locations([3, 0, 1])) == [b"de", b"", b"b"]
+    with pytest.raises(TypeError, match="BLOB locations"):
+        io.read_blobs(locations([3, None, 1]))
+    with pytest.raises(ValueError):
+        io.read_blobs(locations([-1, 0, 1]))
+
+
 def test_open_blob_binary_io(tmp_path):
     _, table = _table(tmp_path)
     source = tmp_path / "lines.bin"
