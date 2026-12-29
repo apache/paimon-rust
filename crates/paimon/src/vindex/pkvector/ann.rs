@@ -112,83 +112,15 @@ pub(crate) fn build_live_row_ids(
         return Ok(None);
     }
 
-    let mut live = roaring::RoaringTreemap::new();
-    let mut deleted = roaring::RoaringTreemap::new();
-    let mut file_offset: u64 = 0;
     let mut budget = MAX_LIVE_ROW_IDS;
-    for source_file in source_files {
-        let row_count = u64::try_from(source_file.row_count())
-            .map_err(|_| data_invalid("vector source row count must not be negative"))?;
-        let end = file_offset
-            .checked_add(row_count)
-            .ok_or_else(|| data_invalid("vector source row counts overflow u64"))?;
-        let active = active_source_files.contains(source_file.file_name());
-        if active && row_count > 0 {
-            match row_ranges_by_file.and_then(|selections| selections.get(source_file.file_name()))
-            {
-                // Unrestricted: the whole active file range is live. This is the
-                // no-entry case Java spells as `rowRanges == null`.
-                None => {
-                    charge_live_rows(&mut budget, row_count)?;
-                    live.insert_range(file_offset..end);
-                }
-                // Restricted to intervals. Added interval-wise, never position-wise:
-                // these bounds ride in on an engine-supplied split, so walking them
-                // would be unbounded work driven by untrusted numbers. Mirrors Java
-                // `live.addRange(range.addOffset(fileOffset))`.
-                Some(ranges) => {
-                    for range in ranges {
-                        // Java checks each range against the SOURCE file's row count.
-                        // On the bucket-split route that count came off the wire as
-                        // well (`PrimaryKeyIndexSourceMeta` is decoded from the
-                        // split's own `GlobalIndexMeta`), so this rejects a range
-                        // that disagrees with its own segment -- it is not a
-                        // resource bound.
-                        let from = u64::try_from(range.from()).map_err(|_| {
-                            data_invalid("vector pre-filter range bound must not be negative")
-                        })?;
-                        let to = u64::try_from(range.to()).map_err(|_| {
-                            data_invalid("vector pre-filter range bound must not be negative")
-                        })?;
-                        if to >= row_count {
-                            return Err(data_invalid(format!(
-                                "pre-filter range [{from}, {to}] is out of range for source file {} ({} rows)",
-                                source_file.file_name(),
-                                row_count
-                            )));
-                        }
-                        charge_live_rows(&mut budget, to - from + 1)?;
-                        live.insert_range((file_offset + from)..=(file_offset + to));
-                    }
-                }
-            }
-        }
-        if active {
-            if let Some(dv) = deletion_vectors.get(source_file.file_name()) {
-                for position in dv.iter() {
-                    // Bound the position against ITS OWN source file, as the residual
-                    // path above already does. Source files share one ordinal space
-                    // (`global = file_offset + position`), so a position past this
-                    // file's rows does not fall out of the mask -- it lands inside the
-                    // NEXT source file's range and deletes one of that file's rows.
-                    if position >= row_count {
-                        return Err(data_invalid(format!(
-                            "deleted position {position} is out of range for source file {} ({} rows)",
-                            source_file.file_name(),
-                            row_count
-                        )));
-                    }
-                    let global = file_offset.checked_add(position).ok_or_else(|| {
-                        data_invalid("vector source deleted position overflows u64")
-                    })?;
-                    deleted.insert(global);
-                }
-            }
-        }
-        file_offset = end;
-    }
-    live -= deleted;
-    Ok(Some(live))
+    crate::table::pk_search_filter::live_row_ids(
+        source_files,
+        |name| active_source_files.contains(name),
+        deletion_vectors,
+        row_ranges_by_file,
+        |rows| charge_live_rows(&mut budget, rows),
+    )
+    .map(Some)
 }
 
 /// Map ANN scores (or native distances when `score_metric` is absent) to

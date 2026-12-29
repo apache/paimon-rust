@@ -17,11 +17,11 @@
 
 //! Executes primary-key vector searches and materializes hits by bucket/file position.
 
-use crate::arrow::format::FilePredicates;
-use crate::arrow::residual::{evaluate_predicates_mask, widen_scan_fields};
 use crate::spec::{CoreOptions, DataField, Predicate};
-use crate::table::bucket_filter::split_partition_and_data_predicates;
 use crate::table::data_file_reader::DataFileReader;
+use crate::table::pk_search_filter::{
+    predicate_reader, residual_row_ranges_by_file, split_filter, RowRangesByFile,
+};
 use crate::table::pk_vector_data_file_reader::{
     append_batch_vectors, DataFilePkVectorReaderFactory,
 };
@@ -40,18 +40,19 @@ use crate::table::vector_search_common::{
     collect_ranked_rows, current_tokio_runtime_handle, log_vindex_range_io_stats,
     read_vector_index_header, reorder_and_strip_position, vindex_concurrency_limits, RankedRow,
 };
-use crate::table::{ArrowRecordBatchStream, RowRange, Table};
+#[cfg(test)]
+use crate::table::RowRange;
+use crate::table::{ArrowRecordBatchStream, Table};
 use crate::vector_search::{GlobalIndexIOMeta, GlobalIndexResult, VectorSearch};
 use crate::vindex::is_vindex_index_type;
 use crate::vindex::pkvector::ann::{AnnSegmentSource, PkVectorAnnSearcher, VindexAnnSearcher};
 use crate::vindex::pkvector::bucket::{BucketActiveFile, BucketAnnSegment, ExactFileSearchFuture};
 use crate::vindex::pkvector::metric::VectorSearchMetric;
-use crate::vindex::pkvector::RowRangesByFile;
 use crate::vindex::range_reader::{RangeReadLimiter, VindexFileReader};
 use crate::vindex::reader::VindexVectorGlobalIndexReader;
-use arrow_array::{Array, Int64Array, RecordBatch};
+use arrow_array::{Int64Array, RecordBatch};
 use futures::{stream, TryStreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 mod scheduled;
@@ -687,63 +688,34 @@ pub(super) async fn filtered_row_ranges(
     filter: Option<&Predicate>,
     plan: &PkVectorScanPlan,
 ) -> crate::Result<Option<Vec<RowRangesByFile>>> {
-    let residual_by_split: Option<Vec<RowRangesByFile>> = match filter {
-        Some(filter) => {
-            // The whole filter is pushed into scan planning (`PkVectorScan`), where
-            // partition-only conjuncts already prune partitions/files. Re-applying
-            // them as a per-row residual would be redundant, so keep only the data
-            // conjuncts here — a partition-only filter then needs no residual at
-            // all. Mixed partition/data conjuncts stay whole in `data_predicates`
-            // and evaluate against the same restored columns as result reads.
-            let (_partition_predicate, data_predicates) = split_partition_and_data_predicates(
-                filter.clone(),
-                table.schema().fields(),
-                table.schema().partition_keys(),
-            );
-            if data_predicates.is_empty() {
-                None
-            } else {
-                let file_predicates = FilePredicates {
-                    predicates: data_predicates,
-                    row_filter_factory: None,
-                    file_fields: table.schema().fields().to_vec(),
-                };
-                let residual_read_type = widen_scan_fields(&[], Some(&file_predicates));
-                let residual_reader = DataFileReader::new(
-                    table.file_io().clone(),
-                    table.schema_manager().clone(),
-                    table.schema().id(),
-                    table.schema().fields().to_vec(),
-                    table.data_fields_extractor(),
-                    residual_read_type,
-                    Vec::new(),
+    let (_, predicates) = split_filter(table, filter);
+    let residual_by_split = if predicates.is_empty() {
+        None
+    } else {
+        let (reader, residual) = predicate_reader(table, predicates);
+        let mut per_split = Vec::with_capacity(plan.splits.len());
+        for (index, split) in plan.splits.iter().enumerate() {
+            let allowed_rows = plan
+                .physical_row_ranges_by_split
+                .as_ref()
+                .and_then(|per_split| per_split.get(index));
+            let active = split
+                .active_files
+                .iter()
+                .map(|f| f.file_name.as_str())
+                .collect();
+            per_split.push(
+                residual_row_ranges_by_file(
+                    &reader,
+                    &split.data_split,
+                    &active,
+                    &residual,
+                    allowed_rows,
                 )
-                .with_partition_fields(table.schema().partition_fields())
-                .with_table_options(table.schema().options().clone());
-                let mut per_split = Vec::with_capacity(plan.splits.len());
-                for (index, split) in plan.splits.iter().enumerate() {
-                    // The plan's selection for this split, so the residual is
-                    // evaluated over the rows an engine-supplied split allows rather
-                    // than over the whole file.
-                    let allowed_rows = plan
-                        .physical_row_ranges_by_split
-                        .as_ref()
-                        .and_then(|per_split| per_split.get(index));
-                    per_split.push(
-                        residual_row_ranges_by_file(
-                            &residual_reader,
-                            &split.data_split,
-                            &split.active_files,
-                            &file_predicates,
-                            allowed_rows,
-                        )
-                        .await?,
-                    );
-                }
-                Some(per_split)
-            }
+                .await?,
+            );
         }
-        None => None,
+        Some(per_split)
     };
     // Preserve the external plan's ranges as well as the residual restriction.
     intersect_row_ranges_by_split(
@@ -751,123 +723,6 @@ pub(super) async fn filtered_row_ranges(
         residual_by_split,
         plan.splits.len(),
     )
-}
-
-/// Read the plan's allowed physical rows and return merged ranges matching the
-/// residual, as in Java `PrimaryKeyVectorRead.residualRowRanges`.
-///
-/// The reader projects predicate columns without pushing the predicate down, so
-/// each emitted row can be mapped back to its physical position. This uses neither
-/// `_ROW_ID` nor `first_row_id`. Ascending matches are coalesced as they arrive.
-///
-/// Missing `allowed_rows` entries permit the entire file; empty ranges skip it
-/// without a read. Every active file gets an output entry, including empty results,
-/// so a rejected file cannot become unrestricted in the search kernel. Inactive
-/// files are not searched and need no residual read.
-///
-/// `reader` must be predicate-free; `residual.file_fields` resolves predicate
-/// indices against each emitted batch by name.
-async fn residual_row_ranges_by_file(
-    reader: &DataFileReader,
-    split: &DataSplit,
-    active_files: &[BucketActiveFile],
-    residual: &FilePredicates,
-    allowed_rows: Option<&RowRangesByFile>,
-) -> crate::Result<RowRangesByFile> {
-    let scan_fields = reader.read_type().to_vec();
-    let active_names: HashSet<&str> = active_files.iter().map(|f| f.file_name.as_str()).collect();
-    let mut out: RowRangesByFile = HashMap::new();
-    for file_meta in split.data_files() {
-        // Only files the bucket search actually recalls from need residual
-        // positions; skip everything else to avoid a wasted read.
-        if !active_names.contains(file_meta.file_name.as_str()) {
-            continue;
-        }
-        // A file the plan lists an EMPTY range list for permits nothing; registering
-        // it empty says so and costs no read. A file the plan does not list at all
-        // is unrestricted, so the residual is evaluated over the whole file.
-        let selection = match allowed_rows.and_then(|by_file| by_file.get(&file_meta.file_name)) {
-            Some(ranges) if ranges.is_empty() => {
-                out.entry(file_meta.file_name.clone()).or_default();
-                continue;
-            }
-            Some(ranges) => Some(ranges.clone()),
-            None => None,
-        };
-        let data_fields = reader.derive_data_fields(file_meta).await?;
-        let mut stream = match selection.clone() {
-            Some(ranges) => reader.read_single_file_stream_local_ranges(
-                split,
-                file_meta.clone(),
-                data_fields,
-                None,
-                ranges,
-            )?,
-            None => {
-                reader.read_single_file_stream(split, file_meta.clone(), data_fields, None, None)?
-            }
-        };
-        // Register the file up front so a file whose rows all fail the residual
-        // still appears in the map (empty set).
-        let ranges = out.entry(file_meta.file_name.clone()).or_default();
-        // Rows arrive in ascending physical order, and the read emitted exactly what
-        // was selected (no pushdown predicate, no deletion vector), so walking the
-        // selection in step with the rows recovers each row's file-local position.
-        let mut selected: Box<dyn Iterator<Item = i64> + Send> = match &selection {
-            Some(ranges) => Box::new(
-                ranges
-                    .clone()
-                    .into_iter()
-                    .flat_map(|range| range.from()..=range.to()),
-            ),
-            None => Box::new(0..file_meta.row_count.max(0)),
-        };
-        while let Some(batch) = stream.try_next().await? {
-            let num_rows = batch.num_rows();
-            let mask = evaluate_predicates_mask(
-                &batch,
-                &residual.predicates,
-                &residual.file_fields,
-                &scan_fields,
-            )?;
-            for row_index in 0..num_rows {
-                let position = selected.next().ok_or_else(|| crate::Error::DataInvalid {
-                    message: format!(
-                        "residual scan of '{}' emitted more rows than the selection allows",
-                        file_meta.file_name
-                    ),
-                    source: None,
-                })?;
-                let keep = match &mask {
-                    // NULL follows the same NULL -> false convention the Arrow filter
-                    // kernel applies, so a null mask slot drops the row.
-                    Some(mask) => mask.is_valid(row_index) && mask.value(row_index),
-                    // No predicate contributed a mask (identity) -> keep every row.
-                    None => true,
-                };
-                if keep {
-                    // Reads return ascending physical positions, so coalesce
-                    // consecutive matches directly into Java's range form.
-                    match ranges.last_mut() {
-                        Some(last) if last.to().checked_add(1) == Some(position) => {
-                            *last = RowRange::new(last.from(), position);
-                        }
-                        _ => ranges.push(RowRange::new(position, position)),
-                    }
-                }
-            }
-        }
-        if selected.next().is_some() {
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "residual scan of '{}' emitted fewer rows than the selection allows",
-                    file_meta.file_name
-                ),
-                source: None,
-            });
-        }
-    }
-    Ok(out)
 }
 
 fn verify_segment_metric(

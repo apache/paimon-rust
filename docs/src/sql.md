@@ -3842,6 +3842,14 @@ bound schema, including schema-only column renames. `execute()` performs both
 stages directly and returns `GlobalIndexResult`, including scores and the
 captured read context.
 
+On primary-key tables, full-text search supports `fast` mode only. The scan
+prunes partitions and checks index coverage against all active files in each
+selected bucket. The reader evaluates `with_filter()` on the predicate columns
+of covered files, so those columns need no scalar index. Only matching,
+visible rows compete for Top-K. BM25 scores use the original index corpus.
+The filter requires compacted first-row data or deletion vectors with
+merge-on-read disabled. Unindexed files do not contribute hits.
+
 For Data Evolution, full-text and scalar `fast`, `full`, and `detail` modes
 control coverage. In `fast` mode, term prefilters keep hits proved by compatible
 shards when the index contains shards built with different analyzer options.
