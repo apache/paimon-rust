@@ -144,3 +144,13 @@ def test_rebatch_is_lazy_and_propagates_errors():
     assert next(stream).column(0).to_pylist() == [3, 4]
     with pytest.raises(RuntimeError, match="upstream"):
         next(stream)
+
+
+def test_rebatch_splits_before_nested_offset_overflow():
+    # Large logical offsets without allocating a multi-gigabyte value buffer.
+    size = 1 << 30
+    lists = pa.ListArray.from_arrays(pa.array([0, size], type=pa.int32()), pa.nulls(size))
+    batch = pa.record_batch({"payload": pa.StructArray.from_arrays([lists], names=["items"])})
+    result = list(rebatch([batch, batch], 2))
+    assert [part.num_rows for part in result] == [1, 1]
+    assert all(len(part.column(0).field(0).values) == size for part in result)
