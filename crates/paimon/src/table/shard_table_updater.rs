@@ -61,7 +61,7 @@ struct ReadState {
 pub struct ShardTableUpdater {
     table: Table,
     splits: Vec<DataSplit>,
-    read_type: Vec<DataField>,
+    pub(super) read_type: Vec<DataField>,
     write_schema: SchemaRef,
     index: RowIdFileIndex,
     writer: Option<DataEvolutionWriter>,

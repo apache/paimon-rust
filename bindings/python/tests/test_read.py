@@ -461,10 +461,10 @@ def test_index_captured_row_id_selections():
 
         selected = index.select(pa.array([2, 3, 1, 0, 3]).slice(1))
         assert selected.snapshot_id() is None
-        assert selected.masked_columns() == set()
         restored = pickle.loads(pickle.dumps(selected))
         assert [s.row_ranges() for s in restored.splits()] == [s.row_ranges() for s in selected.splits()]
-        rows = pa.Table.from_batches(builder.new_read().read(selected))
+        reader = builder.new_read().read_arrow(selected)
+        rows = pa.Table.from_batches(reader, schema=reader.schema)
         assert rows.column("id").to_pylist() == [1, 4]
         assert len(index.select(pa.array([2]))) == 1
 
@@ -709,7 +709,8 @@ def test_output_projection_is_applied_after_filtering():
         read = builder.new_read()
         source = read.read_arrow(splits)
         reader = source.project(columns={"a": "id", "again": "id"})
-        assert reader is source and reader.schema is None
+        assert reader is source and reader.schema == schema
+        assert reader.schema.field("a").metadata == reader.schema.field("again").metadata
         batch = next(reader)
         assert batch.schema == reader.schema == schema
         assert batch.to_pylist() == [{"a": 1, "again": 1}]
@@ -726,6 +727,25 @@ def test_output_projection_is_applied_after_filtering():
         other.project({"alias": "name"}).close()
         assert other.read_next_batch() is None
         assert read.read(splits)[0].schema.names == ["id", "name"]
+
+
+@pytest.mark.parametrize("row_kind", [False, True])
+def test_table_reader_schema_precedes_batches_and_survives_empty_plans(tmp_path, row_kind):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder().with_include_row_kind(row_kind)
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    reader = read.read_arrow(plan)
+    schema = reader.schema
+    assert schema.names == (["rowkind"] if row_kind else []) + ["id", "name"]
+    assert schema.field("id").metadata[b"PARQUET:field_id"] == b"0"
+    assert next(reader).schema.equals(schema, check_metadata=True)
+    reader.close()
+    for empty in (read.read_arrow([]), builder.with_limit(0).new_read().read_arrow(plan)):
+        assert empty.schema.equals(schema, check_metadata=True)
+        empty.project(["name", "name"])
+        assert empty.schema.names == ["name", "name"]
+        assert list(empty) == []
 
 
 def test_output_projection_nested_row_and_map(tmp_path):
@@ -749,6 +769,7 @@ def test_output_projection_nested_row_and_map(tmp_path):
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    assert reader.schema == pa.schema([("v", pa.int32())])
     batch = next(reader)
     assert batch.schema == pa.schema([("v", pa.int32())])
     assert batch.column(0).to_pylist() == [3, None, None]

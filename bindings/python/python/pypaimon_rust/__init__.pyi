@@ -155,9 +155,6 @@ class Plan:
         """Selected snapshot, preserved for empty plans; None if no snapshot was selected."""
         ...
     def splits(self) -> List[Split]: ...
-    def masked_columns(self) -> set[str]:
-        """Column names masked by any split in this plan."""
-        ...
     def stats(self) -> ScanStats:
         """Lightweight statistics collected during ordinary planning."""
         ...
@@ -445,8 +442,8 @@ class BlobBatchReader:
 
 class RecordBatchReader:
     @property
-    def schema(self) -> Optional[pyarrow.Schema]:
-        """SQL output schema, or None until the first batch for table and shard reads."""
+    def schema(self) -> pyarrow.Schema:
+        """Output schema before reading, including projections and empty streams."""
         ...
     def project(
         self,

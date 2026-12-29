@@ -212,6 +212,52 @@ pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super:
     scan.plan_for_update().await
 }
 
+/// Open a table stream and describe its output without polling any batches.
+pub fn read_arrow(
+    read: &super::TableRead<'_>,
+    splits: &[super::DataSplit],
+    include_row_kind: bool,
+) -> crate::Result<(arrow_schema::SchemaRef, super::ArrowRecordBatchStream)> {
+    let stream = if include_row_kind {
+        read.to_arrow_with_row_kind(splits)?
+    } else {
+        read.to_arrow(splits)?
+    };
+    let mut fields = std::borrow::Cow::Borrowed(read.read_type());
+    if include_row_kind {
+        fields
+            .to_mut()
+            .insert(0, super::table_read::row_kind_field());
+    }
+    let mut schema = crate::arrow::build_target_arrow_schema(&fields)?;
+    // The reader has verified that any restricted grant is shared by every split.
+    if let Some(grant) = splits.first().and_then(super::DataSplit::query_auth_grant) {
+        let masks = &grant.rules().masks;
+        if !masks.is_empty() {
+            schema =
+                super::query_auth::mask_schema(&schema, masks, grant.fields(read.table()), &fields);
+        }
+    } else if splits.is_empty() && read.table().schema().core_options().query_auth_enabled() {
+        // An empty plan carries no grant, so any selected field may be masked.
+        schema = std::sync::Arc::new(arrow_schema::Schema::new(
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone().with_nullable(true))
+                .collect::<Vec<_>>(),
+        ));
+    }
+    Ok((schema, stream))
+}
+
+/// The shard reader consumes its extra row ID internally.
+pub fn shard_arrow_reader(
+    updater: &mut super::ShardTableUpdater,
+) -> crate::Result<(arrow_schema::SchemaRef, super::ArrowRecordBatchStream)> {
+    let schema = crate::arrow::build_target_arrow_schema(&updater.read_type)?;
+    Ok((schema, updater.arrow_reader()?))
+}
+
 /// Only the mutation reader may consume the canonical row ID under a whole-table grant.
 pub fn read_for_merge<'a>(read: super::TableRead<'a>) -> super::TableRead<'a> {
     read.for_update()

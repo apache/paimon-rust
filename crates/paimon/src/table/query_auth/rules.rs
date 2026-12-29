@@ -369,10 +369,24 @@ pub(crate) fn mask_batch(
             columns[position] = Arc::clone(&masked);
         }
     }
+    let schema = mask_schema(batch.schema_ref(), masks, schema_fields, batch_fields);
+    RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| eval_err(&e))
+}
+
+pub(crate) fn mask_schema(
+    schema: &arrow_schema::Schema,
+    masks: &[ColumnMask],
+    schema_fields: &[DataField],
+    batch_fields: &[DataField],
+) -> arrow_schema::SchemaRef {
     // Masks may produce NULL for a NOT NULL table column. Only the output
     // schema changes; physical fields retain their declarations and metadata.
-    let fields = batch
-        .schema()
+    let fields = schema
         .fields()
         .iter()
         .enumerate()
@@ -387,16 +401,10 @@ pub(crate) fn mask_batch(
             }
         })
         .collect::<Vec<_>>();
-    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+    Arc::new(arrow_schema::Schema::new_with_metadata(
         fields,
-        batch.schema().metadata().clone(),
-    ));
-    RecordBatch::try_new_with_options(
-        schema,
-        columns,
-        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-    )
-    .map_err(|e| eval_err(&e))
+        schema.metadata().clone(),
+    ))
 }
 
 /// Execute one expression on complete input fields. Both filters and masks use
