@@ -2570,6 +2570,15 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
         table.new_read_builder().new_indexed_lookup(key)
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
     assert restored.plan([needle]).snapshot_id() == pinned
+    dtype = pa.int32() if key == "id" else pa.string()
+    keys = pa.array([None, needle, needle], type=dtype)
+    with pytest.raises(ValueError, match="null"):
+        lookup.plan(keys)
+    assert not lookup.plan(keys.slice(0, 0)).splits()
+    arrow_plan = restored.plan(keys.slice(1))
+    assert arrow_plan.snapshot_id() == pinned
+    reader = table.new_read_builder().new_read()
+    assert pa.Table.from_batches(reader.read(arrow_plan.splits()))[key].to_pylist() == [needle, needle]
     plan = lookup.plan([needle, needle])
     assert plan.snapshot_id() == pinned
     batches = table.new_read_builder().new_read().read(plan.splits())

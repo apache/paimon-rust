@@ -145,10 +145,26 @@ impl PyIndexedLookup {
 
     fn plan(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
         let data_type = self.inner.field().data_type();
-        let values = keys
-            .try_iter()?
-            .map(|key| crate::predicate::py_to_datum(&key?, data_type))
-            .collect::<PyResult<Vec<_>>>()?;
+        let values = if keys.hasattr("__arrow_c_array__")? {
+            let array = crate::arrow_input::array_from_pyarrow(keys)?;
+            let batch = RecordBatch::try_from_iter([("key", array)])
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            py.detach(|| {
+                (0..batch.num_rows())
+                    .map(|row| {
+                        paimon::spec::extract_datum_from_arrow(&batch, row, 0, data_type)
+                            .map_err(to_py_err)?
+                            .ok_or_else(|| {
+                                PyValueError::new_err("Lookup keys cannot contain nulls")
+                            })
+                    })
+                    .collect::<PyResult<Vec<_>>>()
+            })?
+        } else {
+            keys.try_iter()?
+                .map(|key| crate::predicate::py_to_datum(&key?, data_type))
+                .collect::<PyResult<Vec<_>>>()?
+        };
         let plan = crate::catalog::execute(py, self.inner.plan(values))?;
         self.partitions
             .capture_plan(plan)
