@@ -60,6 +60,24 @@ def _append(table, ids, partitions):
     builder.new_commit().commit(_prepare(builder, ids, partitions))
 
 
+def test_plan_pickle_and_direct_read(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    _append(table, [1, 2], [3, 4])
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    restored = pickle.loads(pickle.dumps(plan))
+    assert restored.snapshot_id() == plan.snapshot_id() == 1
+    assert restored.stats().manifest_entries_read == plan.stats().manifest_entries_read > 0
+    assert [s.partition() for s in restored.splits()] == [s.partition() for s in plan.splits()]
+    reader = builder.new_read()
+    expected = reader.read(plan.splits(), ordered=True)
+    assert reader.read(restored, ordered=True) == expected
+    assert list(reader.read_arrow(restored, ordered=True)) == expected
+    empty = pickle.loads(pickle.dumps(pypaimon_rust.Plan(1, [])))
+    assert empty.snapshot_id() == 1
+    assert reader.read(empty) == []
+
+
 @pytest.mark.parametrize("threshold, storage", [("1mb", "EMBEDDED"), ("0 B", "FILE")])
 def test_file_indexes_system_table(tmp_path, threshold, storage):
     table = _table(tmp_path, options={

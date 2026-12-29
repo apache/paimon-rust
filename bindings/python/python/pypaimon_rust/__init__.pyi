@@ -457,7 +457,7 @@ class RecordBatchReader:
         ...
 
 class TableRead:
-    def read_arrow(self, splits: Sequence[Split], *, parallelism: int | None = None,
+    def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
 
@@ -467,7 +467,7 @@ class TableRead:
         and disable background Parquet prefetch. close() cancels pending reads.
         """
         ...
-    def read(self, splits: Sequence[Split], *, parallelism: int | None = None,
+    def read(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
         """Collect read_arrow() batches into a list."""
         ...
