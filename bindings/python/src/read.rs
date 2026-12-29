@@ -1382,8 +1382,8 @@ impl PyTableRead {
 pub struct PyRecordBatchReader {
     schema: SchemaRef,
     stream: Mutex<Option<BoxStream<'static, PyResult<RecordBatch>>>>,
-    closed: AtomicBool,
-    close_notify: Notify,
+    closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
 }
 
 impl PyRecordBatchReader {
@@ -1398,9 +1398,29 @@ impl PyRecordBatchReader {
         Self {
             schema,
             stream: Mutex::new(Some(stream)),
-            closed: AtomicBool::new(false),
-            close_notify: Notify::new(),
+            closed: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(Notify::new()),
         }
+    }
+
+    fn map_batches(
+        &mut self,
+        schema: SchemaRef,
+        transform: impl Fn(RecordBatch, &SchemaRef) -> PyResult<RecordBatch> + Send + 'static,
+    ) -> PyResult<()> {
+        let stream = self
+            .stream
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?;
+        let source = stream
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
+        let output = schema.clone();
+        *stream = Some(Box::pin(source.and_then(move |batch| {
+            futures::future::ready(transform(batch, &output))
+        })));
+        self.schema = schema;
+        Ok(())
     }
 
     fn next_record_batch(&self) -> PyResult<Option<RecordBatch>> {
@@ -1447,6 +1467,46 @@ impl PyRecordBatchReader {
 
 #[pymethods]
 impl PyRecordBatchReader {
+    /// Transfer the remaining stream to Arrow. The original handle keeps
+    /// cancellation rights so close() can interrupt an in-flight C stream read.
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &mut self,
+        py: Python<'py>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyCapsule>> {
+        use arrow::ffi_stream::FFI_ArrowArrayStream;
+        use arrow::record_batch::RecordBatchIterator;
+        if requested_schema.is_some() {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "Project the reader before exporting the Arrow stream",
+            ));
+        }
+        let stream = self
+            .stream
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed or already exported"))?;
+        let reader = Self {
+            schema: self.schema.clone(),
+            stream: Mutex::new(Some(stream)),
+            closed: self.closed.clone(),
+            close_notify: self.close_notify.clone(),
+        };
+        let batches = std::iter::from_fn(move || {
+            reader.next_record_batch().transpose().map(|batch| {
+                batch.map_err(|err| arrow::error::ArrowError::ExternalError(Box::new(err)))
+            })
+        });
+        let reader = RecordBatchIterator::new(batches, self.schema.clone());
+        pyo3::types::PyCapsule::new_with_value(
+            py,
+            FFI_ArrowArrayStream::new(Box::new(reader)),
+            c"arrow_array_stream",
+        )
+    }
+
     /// Project the remaining batches in place and return this reader.
     /// Pass a list of names like ["id", "id"] or a dict like {"city": ("profile", "city")}.
     fn project<'py>(
@@ -1456,18 +1516,39 @@ impl PyRecordBatchReader {
         let columns = projection_columns(columns)?;
         let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
         let schema = project_schema(&slf.schema, &columns).map_err(error)?;
-        let stream = slf
-            .stream
-            .get_mut()
-            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?;
-        let source = stream
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
-        let output = schema.clone();
-        *stream = Some(Box::pin(source.and_then(move |batch| {
-            futures::future::ready(project_batch(&batch, &columns, &output).map_err(error))
-        })));
-        slf.schema = schema;
+        slf.map_batches(schema, move |batch, output| {
+            project_batch(&batch, &columns, output).map_err(error)
+        })?;
+        Ok(slf)
+    }
+
+    /// Rename fields by position so duplicate projections stay unambiguous.
+    fn rename_columns(
+        mut slf: PyRefMut<'_, Self>,
+        names: Vec<String>,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        use arrow::datatypes::Schema;
+        use arrow::record_batch::RecordBatchOptions;
+
+        if names.len() != slf.schema.fields().len() {
+            return Err(PyValueError::new_err("Expected one name per output column"));
+        }
+        let fields: Vec<_> = slf
+            .schema
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| field.as_ref().clone().with_name(name))
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            slf.schema.metadata().clone(),
+        ));
+        slf.map_batches(schema, |batch, output| {
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(output.clone(), batch.columns().to_vec(), &options)
+                .map_err(|err| PyValueError::new_err(err.to_string()))
+        })?;
         Ok(slf)
     }
 
