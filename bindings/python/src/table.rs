@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
 use paimon::io::FileIO;
-use paimon::spec::{BlobDescriptor, TableSchema, TableType};
+use paimon::spec::{TableSchema, TableType};
 use paimon::table::internal::{cached_table_token, TableView};
 use paimon::table::RestTableMetadata;
 use paimon_datafusion::runtime::runtime;
@@ -29,8 +29,6 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
-use crate::blob::PyBlobInputStream;
-use crate::blob_batch::{into_bytes, PyBlobBatchReader};
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::context::complete_storage_options;
@@ -79,6 +77,91 @@ enum TableState {
         branch: String,
         options: Properties,
     },
+}
+
+#[pyclass(name = "SchemaManager", module = "pypaimon_rust")]
+pub struct PySchemaManager {
+    inner: paimon::table::SchemaManager,
+    table: Arc<paimon::table::Table>,
+    origin: Arc<Origin>,
+    branch: String,
+}
+
+#[pymethods]
+impl PySchemaManager {
+    /// Run creation validation for dry runs without creating a catalog object.
+    #[staticmethod]
+    fn validate_schema(schema_json: &str) -> PyResult<()> {
+        let schema: paimon::spec::Schema = crate::catalog::decode(schema_json)?;
+        schema.into_validated().map(|_| ()).map_err(to_py_err)
+    }
+
+    fn copy_with_branch(&self, branch: &str) -> PyResult<Self> {
+        Ok(Self {
+            inner: paimon::table::internal::schema_manager_for_branch(&self.table, Some(branch))
+                .map_err(to_py_err)?,
+            branch: branch.to_owned(),
+            table: self.table.clone(),
+            origin: self.origin.clone(),
+        })
+    }
+
+    fn schema(&self, py: Python<'_>, schema_id: i64) -> PyResult<Option<PyTableSchema>> {
+        Ok(execute(py, self.inner.schema_if_exists(schema_id))?
+            .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
+    }
+
+    fn latest(&self, py: Python<'_>) -> PyResult<Option<PyTableSchema>> {
+        Ok(execute(py, self.inner.latest())?.map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
+    }
+
+    fn list_all_ids(&self, py: Python<'_>) -> PyResult<Vec<i64>> {
+        execute(py, self.inner.list_all_ids())
+    }
+
+    fn earliest_creation_time(&self, py: Python<'_>) -> PyResult<i64> {
+        execute(py, self.inner.earliest_creation_time())
+    }
+
+    #[pyo3(signature = (limit=None))]
+    fn list_all(&self, py: Python<'_>, limit: Option<usize>) -> PyResult<Vec<PyTableSchema>> {
+        Ok(execute(
+            py,
+            self.inner.list_all_with_limit(limit.unwrap_or(usize::MAX)),
+        )?
+        .into_iter()
+        .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s)))
+        .collect())
+    }
+
+    fn commit_changes(&self, py: Python<'_>, changes_json: &str) -> PyResult<PyTableSchema> {
+        if self.table.is_time_traveled()
+            || self
+                .table
+                .schema()
+                .core_options()
+                .has_time_travel_selector()
+        {
+            return Err(PyValueError::new_err(
+                "Cannot change schema through a historical table",
+            ));
+        }
+        let changes = crate::catalog::decode(changes_json)?;
+        if let Origin::Rest(catalog, _) = self.origin.as_ref() {
+            let catalog = catalog.borrow(py).catalog.clone();
+            let id = self
+                .table
+                .identifier()
+                .with_branch(&self.branch)
+                .map_err(to_py_err)?;
+            execute(py, catalog.alter_table(&id, changes, false))?;
+            return Ok(PyTableSchema::new(
+                execute(py, catalog.get_table(&id))?.schema().clone(),
+            ));
+        }
+        let schema = execute(py, self.inner.commit_changes(changes))?;
+        Ok(PyTableSchema::new(Arc::unwrap_or_clone(schema)))
+    }
 }
 
 impl PyTable {
@@ -261,11 +344,6 @@ impl PyTable {
                 .unwrap_or(location);
         }
         location
-    }
-
-    fn schema_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SchemaManager> {
-        paimon::table::internal::schema_manager_for_branch(self.native()?, branch)
-            .map_err(to_py_err)
     }
 
     fn snapshot_manager(&self, branch: Option<&str>) -> PyResult<paimon::table::SnapshotManager> {
@@ -523,47 +601,6 @@ impl PyTable {
         Ok(crate::file_io::PyFileIO(io.clone()))
     }
 
-    /// Open a seekable stream over a serialized BLOB range using this table's FileIO.
-    fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
-        PyBlobInputStream::new(
-            self.native()?.file_io().clone(),
-            BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
-        )
-    }
-
-    /// Fetch BLOB payloads in descriptor order, preserving duplicates.
-    #[pyo3(signature = (descriptors, *, parallelism=None))]
-    fn read_blobs<'py>(
-        &self,
-        py: Python<'py>,
-        descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
-        parallelism: Option<usize>,
-    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
-        let mut reader = paimon::table::BlobReader::from_file_io(self.native()?.file_io().clone());
-        if let Some(parallelism) = parallelism {
-            reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
-        }
-        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
-        let bodies = py
-            .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
-            .map_err(to_py_err)?;
-        Ok(into_bytes(py, bodies))
-    }
-
-    /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
-    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None, parallelism=None))]
-    fn stream_blobs(
-        &self,
-        py: Python<'_>,
-        descriptors: Vec<Bound<'_, pyo3::types::PyBytes>>,
-        max_buffered_bytes: Option<u64>,
-        parallelism: Option<usize>,
-    ) -> PyResult<PyBlobBatchReader> {
-        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
-        let io = self.native()?.file_io().clone();
-        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
-    }
-
     fn location(&self) -> String {
         match &self.source {
             TableSource::Native(table) => table.location().to_string(),
@@ -646,42 +683,14 @@ impl PyTable {
     }
 
     /// Get a version through the table's schema cache.
-    #[pyo3(signature = (schema_id, *, branch=None))]
-    fn get_schema(
-        &self,
-        py: Python<'_>,
-        schema_id: i64,
-        branch: Option<&str>,
-    ) -> PyResult<Option<PyTableSchema>> {
-        let manager = self.schema_manager(branch)?;
-        Ok(execute(py, manager.schema_if_exists(schema_id))?
-            .map(|schema| PyTableSchema::new((*schema).clone())))
-    }
-
-    #[pyo3(signature = (*, branch=None))]
-    fn latest_schema(
-        &self,
-        py: Python<'_>,
-        branch: Option<&str>,
-    ) -> PyResult<Option<PyTableSchema>> {
-        let manager = self.schema_manager(branch)?;
-        Ok(execute(py, manager.latest())?.map(|schema| PyTableSchema::new((*schema).clone())))
-    }
-
-    #[pyo3(signature = (*, branch=None))]
-    fn list_schema_ids(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<i64>> {
-        let manager = self.schema_manager(branch)?;
-        execute(py, manager.list_all_ids())
-    }
-
-    /// Enumerate the persisted schemas in ascending version order.
-    #[pyo3(signature = (*, branch=None))]
-    fn list_schemas(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Vec<PyTableSchema>> {
-        let manager = self.schema_manager(branch)?;
-        Ok(execute(py, manager.list_all())?
-            .into_iter()
-            .map(|schema| PyTableSchema::new(Arc::unwrap_or_clone(schema)))
-            .collect())
+    fn schema_manager(&self) -> PyResult<PySchemaManager> {
+        let table = self.native()?.clone();
+        Ok(PySchemaManager {
+            inner: table.schema_manager().clone(),
+            branch: table.branch().to_owned(),
+            table,
+            origin: self.origin.clone(),
+        })
     }
 
     /// Create a [`PyReadBuilder`]. With `options`, resolves scan options (incl.
@@ -719,28 +728,36 @@ impl PyTable {
         .collect())
     }
 
+    #[pyo3(signature = (name, *, drop_stats=false))]
     fn read_manifest(
         &self,
         py: Python<'_>,
         name: &str,
+        drop_stats: bool,
     ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_manifest(self.native()?, name, None),
+            paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
         )?
         .into_iter()
         .map(Into::into)
         .collect())
     }
 
+    #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
         py: Python<'_>,
         snapshot: &PySnapshot,
+        drop_stats: bool,
     ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
         Ok(execute(
             py,
-            paimon::table::internal::read_snapshot_entries(self.native()?, &snapshot.inner),
+            paimon::table::internal::read_snapshot_entries(
+                self.native()?,
+                &snapshot.inner,
+                drop_stats,
+            ),
         )?
         .into_iter()
         .map(Into::into)

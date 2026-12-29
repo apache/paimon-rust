@@ -17,10 +17,11 @@
 
 //! Arrow transport for pure Core input routing and bucket planning.
 
-use crate::arrow_input::{array_from_pyarrow, write_batch_from_pyarrow};
+use crate::arrow_input::array_from_pyarrow;
 use crate::error::{to_catalog_py_err, to_py_err};
 use crate::schema::PyTableSchema;
 use crate::table::PyTable;
+use crate::write::routing_batches;
 use arrow::array::{Array, Int32Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
@@ -31,9 +32,22 @@ use paimon::table::{
     PostponeBucketPlanner,
 };
 use paimon_datafusion::runtime::runtime;
-use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use std::sync::Arc;
+
+// Routing outputs are non-null Int32 columns. Keep the single-batch path
+// zero-copy and concatenate only the small result columns for chunked input.
+fn join_ids(mut parts: Vec<Int32Array>) -> Int32Array {
+    if parts.len() == 1 {
+        return parts.remove(0);
+    }
+    let mut ids = Vec::with_capacity(parts.iter().map(Array::len).sum());
+    for part in parts {
+        ids.extend_from_slice(part.values());
+    }
+    Int32Array::from(ids)
+}
 
 #[pyclass(name = "BucketRouter", module = "pypaimon_rust")]
 pub struct PyBucketRouter {
@@ -67,8 +81,16 @@ impl PyBucketRouter {
     }
 
     fn route(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let batch = write_batch_from_pyarrow(batch)?;
-        let buckets = py.detach(|| self.inner.route(&batch)).map_err(to_py_err)?;
+        let batches = routing_batches(batch)?;
+        let buckets = py
+            .detach(|| {
+                batches
+                    .iter()
+                    .map(|batch| self.inner.route(batch))
+                    .collect::<paimon::Result<Vec<_>>>()
+                    .map(join_ids)
+            })
+            .map_err(to_py_err)?;
         buckets.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 }
@@ -89,14 +111,25 @@ impl PyDynamicBucketAssignerRouter {
     }
 
     fn route(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let batch = write_batch_from_pyarrow(batch)?;
-        let routing = py.detach(|| self.inner.route(&batch)).map_err(to_py_err)?;
+        let batches = routing_batches(batch)?;
+        let (assigners, hashes) = py
+            .detach(|| {
+                let mut assigners = Vec::with_capacity(batches.len());
+                let mut hashes = Vec::with_capacity(batches.len());
+                for batch in &batches {
+                    let routing = self.inner.route(batch)?;
+                    assigners.push(routing.assigners);
+                    hashes.push(routing.key_hashes);
+                }
+                paimon::Result::Ok((join_ids(assigners), join_ids(hashes)))
+            })
+            .map_err(to_py_err)?;
         RecordBatch::try_new(
             Arc::new(Schema::new(vec![
                 Field::new("assigner", DataType::Int32, false),
                 Field::new("key_hash", DataType::Int32, false),
             ])),
-            vec![Arc::new(routing.assigners), Arc::new(routing.key_hashes)],
+            vec![Arc::new(assigners), Arc::new(hashes)],
         )
         .map_err(|error| PyTypeError::new_err(error.to_string()))?
         .to_pyarrow(py)
@@ -153,8 +186,16 @@ impl PyDynamicBucketAssigner {
         batch: &Bound<'_, PyAny>,
         key_hashes: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
-        let batch = write_batch_from_pyarrow(batch)?;
-        let hashes = key_hashes.map(array_from_pyarrow).transpose()?;
+        let batches = routing_batches(batch)?;
+        let hashes = key_hashes
+            .map(|value| {
+                if value.hasattr("combine_chunks")? {
+                    array_from_pyarrow(&value.call_method0("combine_chunks")?)
+                } else {
+                    array_from_pyarrow(value)
+                }
+            })
+            .transpose()?;
         let hashes = hashes
             .as_ref()
             .map(|hashes| {
@@ -164,8 +205,29 @@ impl PyDynamicBucketAssigner {
                     .ok_or_else(|| PyTypeError::new_err("key_hashes must be an Int32Array"))
             })
             .transpose()?;
+        // Reject a bad hash in any chunk before assigning the first key.
+        if let Some(hashes) = hashes {
+            if hashes.len() != batches.iter().map(RecordBatch::num_rows).sum::<usize>()
+                || hashes.null_count() != 0
+            {
+                return Err(PyValueError::new_err(
+                    "Dynamic key hashes must be non-null and match the input row count",
+                ));
+            }
+        }
         let buckets = py
-            .detach(|| runtime().block_on(self.inner.assign(&batch, hashes)))
+            .detach(|| {
+                runtime().block_on(async {
+                    let mut offset = 0;
+                    let mut buckets = Vec::with_capacity(batches.len());
+                    for batch in &batches {
+                        let slice = hashes.map(|hashes| hashes.slice(offset, batch.num_rows()));
+                        buckets.push(self.inner.assign(batch, slice.as_ref()).await?);
+                        offset += batch.num_rows();
+                    }
+                    paimon::Result::Ok(join_ids(buckets))
+                })
+            })
             .map_err(to_catalog_py_err)?;
         buckets.to_data().to_pyarrow(py).map(Bound::unbind)
     }
@@ -206,8 +268,8 @@ impl PyPostponeBucketPlanner {
     }
 
     fn input_statistics(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let batch = write_batch_from_pyarrow(batch)?;
-        py.detach(|| self.inner.input_statistics(&batch))
+        let batches = routing_batches(batch)?;
+        py.detach(|| paimon::table::internal::postpone_input_statistics(&self.inner, &batches))
             .map_err(to_py_err)?
             .to_pyarrow(py)
             .map(Bound::unbind)

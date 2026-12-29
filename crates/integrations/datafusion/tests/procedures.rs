@@ -3280,6 +3280,102 @@ async fn test_rollback_to_timestamp() {
 }
 
 #[tokio::test]
+async fn test_rollback_to_timestamp_restores_expired_tagged_snapshot() {
+    for timestamp in [SNAPSHOT_TIMES[0], SNAPSHOT_TIMES[1] - 1] {
+        let (tmp, sql_context) = setup_table_with_snapshot_times().await;
+        exec(
+            &sql_context,
+            "CALL sys.create_tag(table => 'test_db.t1', tag => 'v1', snapshot_id => 1)",
+        )
+        .await;
+        exec(
+            &sql_context,
+            "CALL sys.create_tag(table => 'test_db.t1', tag => 'v3', snapshot_id => 3)",
+        )
+        .await;
+
+        let snapshot_dir = tmp.path().join("test_db.db/t1/snapshot");
+        std::fs::remove_file(snapshot_dir.join("snapshot-1")).unwrap();
+        std::fs::write(snapshot_dir.join("EARLIEST"), "2").unwrap();
+        assert!(!snapshot_dir.join("snapshot-1").exists());
+
+        exec(
+            &sql_context,
+            &format!(
+                "CALL sys.rollback_to_timestamp(table => 'test_db.t1', timestamp => '{timestamp}')"
+            ),
+        )
+        .await;
+
+        let restored_path = snapshot_dir.join("snapshot-1");
+        assert!(restored_path.exists(), "timestamp {timestamp}");
+        let restored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&restored_path).unwrap()).unwrap();
+        assert_eq!(restored, read_tag(tmp.path(), "v1"));
+        assert!(!snapshot_dir.join("snapshot-2").exists());
+        assert!(!snapshot_dir.join("snapshot-3").exists());
+        assert_eq!(
+            std::fs::read_to_string(snapshot_dir.join("EARLIEST"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+        assert_eq!(
+            std::fs::read_to_string(snapshot_dir.join("LATEST"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        let rows = collect_id_name(&sql_context, "SELECT id, name FROM paimon.test_db.t1").await;
+        assert_eq!(
+            rows,
+            vec![(1, "alice".to_string())],
+            "timestamp {timestamp}"
+        );
+
+        let snapshots = sql_context
+            .sql("SELECT snapshot_id FROM paimon.test_db.`t1$snapshots` ORDER BY snapshot_id")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids = snapshots
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, vec![1], "timestamp {timestamp}");
+
+        assert_eq!(
+            row_count(
+                &sql_context,
+                "SELECT * FROM paimon.test_db.`t1$tags` WHERE tag_name = 'v1'",
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            row_count(
+                &sql_context,
+                "SELECT * FROM paimon.test_db.`t1$tags` WHERE tag_name = 'v3'",
+            )
+            .await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_create_tag_from_timestamp() {
     let (tmp, sql_context) = setup_table_with_snapshot_times().await;
     for (tag, timestamp, expected_snapshot) in [

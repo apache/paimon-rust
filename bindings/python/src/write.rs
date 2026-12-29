@@ -429,16 +429,12 @@ impl WriteTarget {
 
     async fn write_arrow(
         &mut self,
-        batch: &RecordBatch,
+        batches: &[RecordBatch],
         bucket: Option<i32>,
     ) -> paimon::Result<()> {
         match (self, bucket) {
-            (Self::Table(writer), bucket) => {
-                writer
-                    .write_arrow(std::slice::from_ref(batch), bucket)
-                    .await
-            }
-            (Self::PostponeFixed(writer), None) => writer.write_arrow_batch(batch).await,
+            (Self::Table(writer), bucket) => writer.write_arrow(batches, bucket).await,
+            (Self::PostponeFixed(writer), None) => writer.write_arrow(batches).await,
             (Self::PostponeFixed(_), Some(_)) => Err(paimon::Error::DataInvalid {
                 message: "Precomputed bucket writes require HASH_FIXED or HASH_DYNAMIC tables"
                     .into(),
@@ -684,6 +680,16 @@ fn arrow_table_batches(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
     Ok(batches)
 }
 
+/// Import every chunk without coalescing the payload columns. Empty tables
+/// still carry a schema for routing validation.
+pub(crate) fn routing_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+    if input.hasattr("to_batches")? {
+        arrow_table_batches(input)
+    } else {
+        Ok(vec![crate::arrow_input::write_batch_from_pyarrow(input)?])
+    }
+}
+
 /// Preserve each batch's supplied fields; core owns matching, deduplication
 /// and the distinction between missing columns and explicit NULL values.
 fn arrow_upsert_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
@@ -923,14 +929,21 @@ impl UpdateContext {
         })
     }
 
-    fn upsert_by_arrow_with_key(
+    fn upsert_by_key(
         &self,
         py: Python<'_>,
-        input: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
         keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let batches = arrow_upsert_batches(input)?;
+        let batches = if !data.hasattr("to_batches")?
+            && !data.is_empty()?
+            && data.get_item(0)?.is_instance_of::<PyDict>()
+        {
+            crate::upsert::batches(self.table.schema(), &data.extract::<Vec<_>>()?, &keys)?
+        } else {
+            arrow_upsert_batches(data)?
+        };
         let messages = py
             .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
             .map_err(to_callback_error)?;
@@ -1098,8 +1111,12 @@ impl WriteState {
         batch: &Bound<'_, PyAny>,
         bucket: Option<i32>,
     ) -> PyResult<()> {
+        if batch.hasattr("to_batches")? {
+            let batches = arrow_table_batches(batch)?;
+            return self.write_batches(py, &batches, bucket);
+        }
         let batch = crate::arrow_input::write_batch_from_pyarrow(batch)?;
-        self.write_batch(py, batch, bucket)
+        self.write_batches(py, &[batch], bucket)
     }
 
     fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
@@ -1181,17 +1198,17 @@ impl WriteState {
         }
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(schema)), columns)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        self.write_batch(py, batch, None)
+        self.write_batches(py, &[batch], None)
     }
 
-    fn write_batch(
+    fn write_batches(
         &mut self,
         py: Python<'_>,
-        batch: RecordBatch,
+        batches: &[RecordBatch],
         bucket: Option<i32>,
     ) -> PyResult<()> {
         let inner = self.writer_mut()?;
-        let result = py.detach(|| runtime().block_on(inner.write_arrow(&batch, bucket)));
+        let result = py.detach(|| runtime().block_on(inner.write_arrow(batches, bucket)));
         self.prune_callbacks();
         self.write_result(result)
     }
@@ -1399,17 +1416,13 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
-    fn upsert_by_arrow_with_key(
+    fn upsert_by_key(
         &self,
         py: Python<'_>,
-        table: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
-        commit_identifier: i64,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        // The stream committer applies the identifier to the returned messages.
-        let _ = commit_identifier;
-        self.context
-            .upsert_by_arrow_with_key(py, table, upsert_keys)
+        self.context.upsert_by_key(py, data, upsert_keys)
     }
 
     fn delete_by_row_id(
@@ -1552,14 +1565,13 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
-    fn upsert_by_arrow_with_key(
+    fn upsert_by_key(
         &self,
         py: Python<'_>,
-        table: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context
-            .upsert_by_arrow_with_key(py, table, upsert_keys)
+        self.context.upsert_by_key(py, data, upsert_keys)
     }
 
     fn delete_by_row_id(
@@ -2306,7 +2318,7 @@ for builder, identifier in [(batch, None), (stream, 7)]:
     assert update.with_plan(Plan(None, [])) is update
     options = {} if identifier is None else {'commit_identifier': identifier}
     operations = [
-        lambda: update.upsert_by_arrow_with_key(ExplodingInput(), ['id'], **options),
+        lambda: update.upsert_by_key(ExplodingInput(), ['id']),
         lambda: update.merge_into(ExplodingInput(), on=[], when_matched=[], when_not_matched=[], **options),
     ]
     for operation in operations:
@@ -2658,15 +2670,19 @@ writer.with_blob_consumer(Callback(writer, 'first'))
                 if batch {
                     let mut writer = object.extract::<PyRefMut<'_, PyBatchTableWrite>>().unwrap();
                     let inner = writer.state.writer_mut().unwrap();
-                    py.detach(|| runtime().block_on(inner.write_arrow(&input, None)))
-                        .unwrap();
+                    py.detach(|| {
+                        runtime().block_on(inner.write_arrow(std::slice::from_ref(&input), None))
+                    })
+                    .unwrap();
                 } else {
                     let mut writer = object
                         .extract::<PyRefMut<'_, PyStreamTableWrite>>()
                         .unwrap();
                     let inner = writer.state.writer_mut().unwrap();
-                    py.detach(|| runtime().block_on(inner.write_arrow(&input, None)))
-                        .unwrap();
+                    py.detach(|| {
+                        runtime().block_on(inner.write_arrow(std::slice::from_ref(&input), None))
+                    })
+                    .unwrap();
                 }
                 drop(object);
                 py.run(
@@ -2752,8 +2768,10 @@ first = install('first')
                 .unwrap();
                 let mut borrowed = writer.borrow_mut(py);
                 let inner = borrowed.state.writer_mut().unwrap();
-                py.detach(|| runtime().block_on(inner.write_arrow(&input, None)))
-                    .unwrap();
+                py.detach(|| {
+                    runtime().block_on(inner.write_arrow(std::slice::from_ref(&input), None))
+                })
+                .unwrap();
             };
             write_partition(1);
             py.run(
@@ -3320,14 +3338,14 @@ invalid = source.slice(0, 1)
             .unwrap();
             let source = locals.get_item("source").unwrap().unwrap();
             let messages = context
-                .upsert_by_arrow_with_key(py, &source, vec!["id".into()])
+                .upsert_by_key(py, &source, vec!["id".into()])
                 .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].inner.new_files.len(), 1);
             assert_eq!(messages[0].inner.new_files[0].row_count, 1);
             let invalid = locals.get_item("invalid").unwrap().unwrap();
             let error = context
-                .upsert_by_arrow_with_key(py, &invalid, vec!["id".into()])
+                .upsert_by_key(py, &invalid, vec!["id".into()])
                 .err()
                 .expect("a surviving NULL must still fail the declared target schema")
                 .to_string();
