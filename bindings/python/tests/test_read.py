@@ -1471,10 +1471,13 @@ def test_preload_managed_blob_descriptors(tmp_path):
     assert len(locations.field("file").dictionary) == 2
     assert locations[3].as_py() is None
     restored = pickle.loads(pickle.dumps(data))
-    refs = restored.take([1, 0, 2, 1])["payload"].to_pylist()
-    ranges = [(r["file"], r["offset"], r["length"]) for r in refs]
-    assert [bytes(b) for b in table.file_io().read_ranges(ranges, parallelism=2)] == [
-        b"d", b"c", b"a", b"d"]
+    refs = restored["payload"].chunk(0).take([2, 1, 3, 0, 2, 1])
+    io = table.file_io()
+    assert io.read_blobs(refs.slice(1), parallelism=2) == [b"d", None, b"c", b"a", b"d"]
+    assert io.read_blobs(refs.slice(2, 1)) == [None]
+    assert io.read_blobs(refs.slice(0, 0)) == []
+    with pytest.raises(TypeError, match="BLOB locations"):
+        io.read_blobs(pa.array([{"file": "a"}]))
     assert read.preload_blob_descriptors(index, data.nbytes).equals(data)
     with pytest.raises(MemoryError, match="descriptor_cache_max_bytes"):
         read.preload_blob_descriptors(index, data.nbytes - 1)
