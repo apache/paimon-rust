@@ -17,8 +17,9 @@
 
 use std::collections::VecDeque;
 
-use arrow::array::{RecordBatch, RecordBatchOptions};
-use arrow::compute::interleave_record_batch;
+use arrow::array::{ArrayData, RecordBatch, RecordBatchOptions};
+use arrow::compute::{concat_batches, interleave_record_batch};
+use arrow::datatypes::DataType;
 use arrow::error::ArrowError;
 use arrow::pyarrow::ToPyArrow;
 use paimon::table::internal::PythonRandom;
@@ -28,6 +29,104 @@ use pyo3::types::{PyInt, PyIterator};
 
 use crate::arrow_input::batch_from_pyarrow;
 use crate::error::to_py_err;
+
+/// Rebatch an ordered stream without reading beyond the next output batch.
+/// The caller owns the source and may close it after early termination.
+#[pyclass(module = "pypaimon_rust.data")]
+pub(crate) struct OrderedBatches {
+    source: Py<PyIterator>,
+    size: usize,
+    pending: Option<RecordBatch>,
+}
+
+#[pyfunction]
+pub(crate) fn rebatch(batches: &Bound<'_, PyAny>, batch_size: usize) -> PyResult<OrderedBatches> {
+    if batch_size == 0 {
+        return Err(PyValueError::new_err("batch_size must be positive"));
+    }
+    Ok(OrderedBatches {
+        source: batches.try_iter()?.unbind(),
+        size: batch_size,
+        pending: None,
+    })
+}
+
+#[pymethods]
+impl OrderedBatches {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let mut parts: Vec<RecordBatch> = Vec::new();
+        let mut remaining = self.size;
+        let mut offsets = 0;
+        while remaining > 0 {
+            let batch = if let Some(batch) = self.pending.take() {
+                batch
+            } else if let Some(item) = self.source.bind(py).clone().next() {
+                batch_from_pyarrow(&item?)?
+            } else {
+                break;
+            };
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if parts
+                .first()
+                .is_some_and(|first| first.schema_ref().fields() != batch.schema_ref().fields())
+            {
+                return Err(PyValueError::new_err("Input batch schemas differ"));
+            }
+            let take = remaining.min(batch.num_rows());
+            let part = batch.slice(0, take);
+            if !parts.is_empty() || take < remaining {
+                offsets += part
+                    .columns()
+                    .iter()
+                    .map(|c| offset_bound(&c.to_data()))
+                    .max()
+                    .unwrap_or(0);
+                if offsets > i32::MAX as usize {
+                    self.pending = Some(batch);
+                    break;
+                }
+            }
+            if take < batch.num_rows() {
+                self.pending = Some(batch.slice(take, batch.num_rows() - take));
+            }
+            parts.push(part);
+            remaining -= take;
+        }
+        let batch = match parts.len() {
+            0 => return Ok(None),
+            1 => parts.pop().unwrap(),
+            _ => py
+                .detach(|| concat_batches(parts[0].schema_ref(), &parts))
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        };
+        Ok(Some(batch.to_pyarrow(py)?.unbind()))
+    }
+}
+
+// Bound the growth of any 32-bit offset buffer before concatenating. Nested
+// lists and maps can overflow even when their child values occupy no bytes.
+fn offset_bound(data: &ArrayData) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
+    let own = match data.data_type() {
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => {
+            let offsets = data.buffer::<i32>(0);
+            (offsets[data.len()] - offsets[0]) as usize
+        }
+        _ => 0,
+    };
+    data.child_data()
+        .iter()
+        .map(offset_bound)
+        .fold(own, usize::max)
+}
 
 /// Both iterators share the scan RNG. The caller owns the input and closes it
 /// when abandoning a read, including when conversion of an output row fails.

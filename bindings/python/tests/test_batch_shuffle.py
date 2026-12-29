@@ -20,7 +20,7 @@ import random
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.data import shuffle_batches, shuffle_rows
+from pypaimon_rust.data import rebatch, shuffle_batches, shuffle_rows
 
 
 def shuffled(values, size, seed):
@@ -121,3 +121,36 @@ def test_shuffle_rejects_schema_changes():
     batches = [pa.record_batch({"id": [1]}), pa.record_batch({"id": ["x"]})]
     with pytest.raises(ValueError, match="schemas"):
         list(shuffle_batches(batches, 3, 1))
+
+
+def test_rebatch_preserves_order_slices_and_empty_projection():
+    batch = pa.record_batch({"v": [["a"], None, [], ["b"], ["c"], ["d"]]})
+    for source in [batch, batch.select([])]:
+        result = list(rebatch([source.slice(0, 0), source.slice(0, 3), source.slice(3)], 4))
+        assert [b.num_rows for b in result] == [4, 2]
+        assert pa.Table.from_batches(result).to_pylist() == source.to_pylist()
+    assert list(rebatch([], 1)) == []
+    with pytest.raises(ValueError, match="batch_size"):
+        rebatch([], 0)
+
+
+def test_rebatch_is_lazy_and_propagates_errors():
+    def source():
+        yield pa.record_batch({"k": [1, 2, 3, 4]})
+        raise RuntimeError("upstream")
+
+    stream = rebatch(source(), 2)
+    assert next(stream).column(0).to_pylist() == [1, 2]
+    assert next(stream).column(0).to_pylist() == [3, 4]
+    with pytest.raises(RuntimeError, match="upstream"):
+        next(stream)
+
+
+def test_rebatch_splits_before_nested_offset_overflow():
+    # Large logical offsets without allocating a multi-gigabyte value buffer.
+    size = 1 << 30
+    lists = pa.ListArray.from_arrays(pa.array([0, size], type=pa.int32()), pa.nulls(size))
+    batch = pa.record_batch({"payload": pa.StructArray.from_arrays([lists], names=["items"])})
+    result = list(rebatch([batch, batch], 2))
+    assert [part.num_rows for part in result] == [1, 1]
+    assert all(len(part.column(0).field(0).values) == size for part in result)
