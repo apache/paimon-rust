@@ -22,6 +22,7 @@ use crate::global_index_result::PyGlobalIndexResult;
 use crate::predicate::dict_to_table_predicate;
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::snapshot::PySnapshot;
+use paimon::spec::Predicate;
 use paimon::table::internal::plan_full_text_with_partitions;
 use paimon::table::{
     FullTextRead, FullTextScan, FullTextScanPlan, FullTextSearchBuilder, HybridSearchRouteBuilder,
@@ -84,11 +85,15 @@ impl PyFullTextSearchBuilder {
         // Java's primary-key full-text search accepts only partition predicates.
         // Reuse Core's field binding, including mixed and nested predicates.
         if !slf.table.schema().primary_keys().is_empty() {
-            slf.inner.with_partition_filter(filter).map_err(|_| {
-                pyo3::exceptions::PyNotImplementedError::new_err(
+            // A folded row predicate no longer carries its column. Explicit
+            // partition predicates use with_partition_filter directly.
+            if matches!(filter, Predicate::AlwaysTrue | Predicate::AlwaysFalse)
+                || slf.inner.with_partition_filter(filter).is_err()
+            {
+                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
                     "Primary-key full-text search does not support non-partition filters yet.",
-                )
-            })?;
+                ));
+            }
         } else {
             slf.inner.with_filter(filter);
         }

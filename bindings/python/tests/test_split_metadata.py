@@ -169,3 +169,7 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
     assert text.new_full_text_scan().scan().splits()
     with pytest.raises(NotImplementedError, match="non-partition"):
         text.with_filter({"method": "equal", "field": "id", "literals": [1]})
+    # A folded data predicate has lost its field, even on a partitioned table.
+    with pytest.raises(NotImplementedError, match="non-partition"):
+        text.with_filter({"method": "alwaysFalse"})
+    text.with_partition_filter({"method": "alwaysFalse"})
