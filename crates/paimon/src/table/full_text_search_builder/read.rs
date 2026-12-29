@@ -19,6 +19,7 @@
 
 use super::scan::PlanContext;
 use super::*;
+use crate::table::pk_search_filter::{predicate_reader, split_filter};
 
 /// An owned reader supplies table access and query configuration for captured
 /// source plans. Queries and limits can change without another source scan.
@@ -45,29 +46,19 @@ impl FullTextRead {
             .ok_or_else(|| crate::Error::ConfigInvalid {
                 message: "Query text must be set via with_query() or with_query_text()".into(),
             })?;
-        if context.primary_key_field_id.is_some() {
-            if table
+        if context.primary_key_field_id.is_some()
+            && table
                 .schema()
                 .core_options()
                 .full_text_index_search_mode()?
                 != GlobalIndexSearchMode::Fast
-            {
-                return Err(crate::Error::DataInvalid { message: "primary-key full-text search supports only the FAST global-index search mode".into(), source: None });
-            }
-            if let Some(filter) = &context.filter {
-                let (_, data) = super::super::bucket_filter::split_partition_and_data_predicates(
-                    filter.clone(),
-                    table.schema().fields(),
-                    table.schema().partition_keys(),
-                );
-                if !data.is_empty() {
-                    return Err(crate::Error::Unsupported {
-                        message:
-                            "Primary-key full-text search does not support non-partition filters"
-                                .into(),
-                    });
-                }
-            }
+        {
+            return Err(crate::Error::DataInvalid {
+                message:
+                    "primary-key full-text search supports only the FAST global-index search mode"
+                        .into(),
+                source: None,
+            });
         }
         // Keep empty PK queries subject to FullTextSearch::new's validation.
         let query = if config.query_is_dsl
@@ -128,19 +119,12 @@ impl FullTextRead {
             crate::table::SnapshotRead::new(self.table.clone()).with_snapshot(plan.snapshot());
         let table = std::sync::Arc::new(table);
         if self.context.primary_key_field_id.is_some() {
-            let partition_pruner = self.context.filter.as_ref().and_then(|filter| {
-                let (partition, _) =
-                    super::super::bucket_filter::split_partition_and_data_predicates(
-                        filter.clone(),
-                        table.schema().fields(),
-                        table.schema().partition_keys(),
-                    );
-                partition.map(|partition| {
-                    super::super::partition_filter::PartitionFilter::from_predicate(
-                        partition,
-                        &table.schema().partition_fields(),
-                    )
-                })
+            let (partition, predicates) = split_filter(&table, self.context.filter.as_ref());
+            let partition_pruner = partition.map(|partition| {
+                super::super::partition_filter::PartitionFilter::from_predicate(
+                    partition,
+                    &table.schema().partition_fields(),
+                )
             });
             let mut splits = Vec::new();
             for split in plan.splits() {
@@ -211,27 +195,19 @@ impl FullTextRead {
                 snapshot_id: plan.snapshot_id().unwrap_or(0),
                 splits,
             };
-            let materialize = DataFileReader::new(
-                table.file_io().clone(),
-                table.schema_manager().clone(),
-                table.schema().id(),
-                table.schema().fields().to_vec(),
-                table.data_fields_extractor(),
-                table.schema().fields().to_vec(),
-                Vec::new(),
-            )
-            .with_table_options(table.schema().options().clone());
+            let (reader, residual) = predicate_reader(&table, predicates);
             let read = PrimaryKeyFullTextRead::new(
                 table.file_io().clone(),
-                materialize,
+                reader,
                 table.location().trim_end_matches('/').to_string(),
                 table.schema().core_options().index_file_in_data_file_dir(),
-            );
+            )
+            .with_filter(residual);
             let result = read
                 .search_route(&source, &self.search.query_text, self.search.limit)
                 .await?;
             return crate::table::GlobalIndexResult::from_full_text_primary_key(
-                table.table.clone(),
+                table,
                 result.snapshot_id,
                 result.candidates,
                 result.splits,

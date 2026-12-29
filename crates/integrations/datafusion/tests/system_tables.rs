@@ -887,6 +887,7 @@ async fn test_snapshots_system_table() {
         ("changelog_record_count", DataType::Int64),
         ("watermark", DataType::Int64),
         ("next_row_id", DataType::Int64),
+        ("operation", DataType::Utf8),
         ("writer_version", DataType::Utf8),
     ];
     for (i, (name, dtype)) in expected_columns.iter().enumerate() {

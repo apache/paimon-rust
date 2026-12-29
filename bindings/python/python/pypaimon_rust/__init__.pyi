@@ -162,14 +162,14 @@ class Plan:
 
 class RowIdReadIndex:
     """Narrow row-tracked splits in memory, retaining their original selection and order."""
-    def __init__(self, splits: Sequence[Split]) -> None: ...
+    def __init__(self, splits: Union[Plan, Sequence[Split]]) -> None: ...
     def __contains__(self, row_id: int) -> bool: ...
     def position_count(self) -> Optional[int]: ...
     def row_ids_at(self, positions: Sequence[int]) -> pyarrow.Int64Array:
         """Resolve positions in input order, including repeats, for select() and take_indices()."""
         ...
-    def select(self, row_ids: pyarrow.Int64Array) -> Plan:
-        """Select a plan for TableRead. Use plan.splits() for individual splits.
+    def select(self, row_ids: pyarrow.Int64Array, *, exact: bool = False) -> Plan:
+        """Intersect with the indexed ranges. With exact=True, raise KeyError for the first missing ID.
 
         The index retains the original file selections. It has no scan snapshot ID.
         """
@@ -441,9 +441,15 @@ class BlobBatchReader:
         ...
 
 class RecordBatchReader:
+    def __arrow_c_stream__(self, requested_schema: None = None) -> Any:
+        """Transfer the remaining batches once. close() still cancels outstanding reads."""
+        ...
     @property
     def schema(self) -> pyarrow.Schema:
         """Output schema before reading, including projections and empty streams."""
+        ...
+    def rename_columns(self, names: List[str]) -> "RecordBatchReader":
+        """Rename columns in place by position, including duplicate names."""
         ...
     def project(
         self,
@@ -533,8 +539,13 @@ class ReadBuilder:
         rows. Query authorization rejects selectors on masked partition fields.
         """
         ...
-    def with_row_ranges(self, ranges: Sequence[tuple[int, int]]) -> "ReadBuilder":
-        """Set Data Evolution row ranges. Empty selects no rows; format tables are unsupported."""
+    def with_row_ranges(
+        self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array
+    ) -> "ReadBuilder":
+        """Set inclusive ranges or flat Data Evolution row IDs. Empty selects no rows.
+
+        Flat IDs are sorted and merged, ignoring duplicates. Format tables are unsupported.
+        """
         ...
     def new_scan(self) -> TableScan: ...
     def new_stream_scan(self) -> StreamTableScan:

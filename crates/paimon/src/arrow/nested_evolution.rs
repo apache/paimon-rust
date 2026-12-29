@@ -46,6 +46,22 @@ use crate::spec::{
     is_variant_extraction_row_type, map_selected_keys, DataField, DataType, MapType, RowType,
 };
 
+// Stored comments are not extraction instructions. A physical projection
+// (including a single validity anchor) can leave only VARIANT-marked
+// children. Disambiguate the decoder schema without changing the read type.
+pub(crate) fn physical_row_type(source: &DataType, mut fields: Vec<DataField>) -> DataType {
+    if fields
+        .iter()
+        .all(|field| crate::spec::is_variant_metadata_description(field.description()))
+    {
+        fields = fields
+            .into_iter()
+            .map(|field| field.with_description(None))
+            .collect();
+    }
+    DataType::Row(RowType::with_nullable(source.is_nullable(), fields))
+}
+
 /// Fallback formats decode complete roots. Keep the decoder's actual types,
 /// but do not resurrect descendants omitted by Java-compatible schema pruning.
 pub(crate) fn projected_source_fields(
@@ -71,10 +87,10 @@ fn projected_source_type(decoded: &DataType, projected: &DataType) -> DataType {
         return decoded.clone();
     }
     match (decoded, projected) {
-        (DataType::Row(source), DataType::Row(target)) => DataType::Row(RowType::with_nullable(
-            decoded.is_nullable(),
+        (DataType::Row(source), DataType::Row(target)) => physical_row_type(
+            decoded,
             projected_source_fields(source.fields(), target.fields()),
-        )),
+        ),
         (DataType::Array(source), DataType::Array(target)) => {
             DataType::Array(crate::spec::ArrayType::with_nullable(
                 decoded.is_nullable(),

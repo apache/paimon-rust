@@ -943,7 +943,7 @@ impl TableWrite {
     /// Write an Arrow RecordBatch. Rows are routed to the correct partition and bucket.
     pub async fn write_arrow_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         if let Some(writer) = self.format_writer.as_mut() {
-            return writer.write(batch).await;
+            return writer.write_batches(std::slice::from_ref(batch)).await;
         }
         self.ensure_active()?;
         let filtered = self.filter_write_input(batch)?;
@@ -1646,6 +1646,9 @@ impl TableWrite {
         batches: &[RecordBatch],
         bucket: Option<i32>,
     ) -> Result<()> {
+        if let (Some(writer), None) = (self.format_writer.as_mut(), bucket) {
+            return writer.write_batches(batches).await;
+        }
         for batch in batches {
             match bucket {
                 Some(bucket) => self.write_precomputed_bucket(batch, bucket).await?,

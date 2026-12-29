@@ -43,6 +43,7 @@ use crate::commit_callback::{data_files, PyCommitCallbackContext, PyDataFileMeta
 use crate::error::to_py_err;
 use crate::predicate::{dict_to_table_predicate, py_to_datum};
 use crate::search_plan::{file_values as index_files, PyIndexFileMeta};
+use crate::table::boolean_option;
 
 type PartitionSpec = HashMap<String, Option<Datum>>;
 pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
@@ -166,17 +167,6 @@ impl WriteContext {
             blob_consumers: Vec::new(),
             uri_references: None,
         })
-    }
-}
-
-fn boolean_option(table: &Table, key: &str, default: bool) -> PyResult<bool> {
-    match table.schema().options().get(key) {
-        None => Ok(default),
-        Some(value) if value.eq_ignore_ascii_case("true") => Ok(true),
-        Some(value) if value.eq_ignore_ascii_case("false") => Ok(false),
-        Some(value) => Err(PyValueError::new_err(format!(
-            "Invalid boolean option {key}: {value}"
-        ))),
     }
 }
 

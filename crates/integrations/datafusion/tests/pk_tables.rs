@@ -3167,3 +3167,51 @@ async fn test_pk_aggregation_count_star_empty_projection() {
          count means the empty-projection reorder dropped the row count"
     );
 }
+
+/// A DECIMAL overflow fails the write or the read when `fail-on-overflow` is
+/// set, and becomes NULL otherwise.
+#[tokio::test]
+async fn test_pk_aggregation_decimal_fail_on_overflow() {
+    let (_tmp, sql_context) = setup_sql_context().await;
+    let run = |sql: String| {
+        let sql_context = &sql_context;
+        async move { sql_context.sql(&sql).await?.collect().await }
+    };
+
+    for function in ["sum", "product"] {
+        for checked in [true, false] {
+            let table = format!("paimon.test_db.t_agg_{function}_{checked}");
+            run(format!(
+                "CREATE TABLE {table} (
+                    id INT NOT NULL, amount DECIMAL(4, 2),
+                    PRIMARY KEY (id)
+                ) WITH (
+                    'bucket' = '1',
+                    'merge-engine' = 'aggregation',
+                    'fields.amount.aggregate-function' = '{function}',
+                    'fields.amount.{function}.fail-on-overflow' = '{checked}'
+                )"
+            ))
+            .await
+            .unwrap();
+
+            let one_commit = run(format!("INSERT INTO {table} VALUES (1, 60.00), (1, 50.00)"));
+            assert_eq!(one_commit.await.is_err(), checked, "{function}");
+
+            for amount in ["60.00", "50.00"] {
+                run(format!("INSERT INTO {table} VALUES (2, {amount})"))
+                    .await
+                    .unwrap();
+            }
+            let read = run(format!("SELECT amount FROM {table} WHERE id = 2")).await;
+            if checked {
+                let error = read.unwrap_err().to_string();
+                assert!(error.contains("overflowed on field 'amount'"), "{error}");
+            } else {
+                let batches = read.unwrap();
+                let batch = batches.iter().find(|batch| batch.num_rows() > 0).unwrap();
+                assert!(batch.column(0).is_null(0), "{function}");
+            }
+        }
+    }
+}

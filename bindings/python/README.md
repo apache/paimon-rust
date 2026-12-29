@@ -666,9 +666,17 @@ catalog configuration again. A valid data token can be reused until refresh.
 Treat pickles as sensitive because they can contain credentials. Only load
 pickles from trusted sources.
 
-For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
-schema_json, branch=None)` restores the captured schema using that catalog's
-FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
+Use the same resolved table for reads, writes and commits. OSS write builders
+reuse the table's storage backend and credentials, including Jindo and OSS C++.
+Install a write-capable JindoSDK or the ABI v3 C++ bridge on each worker that
+uses it. Set `fs.oss.impl=legacy` to select OpenDAL's built-in OSS service.
+
+`catalog.table_from_resolved_schema(identifier, location, schema_json, branch=None)`
+restores a captured schema. Filesystem catalogs reuse their FileIO directly.
+REST and Hive catalogs load the source table, verify its location and resolve
+the requested branch before applying the schema.
+
+Catalog DDL, pagination, partitions, snapshots, permissions, policies,
 functions and persistent SQL views delegate to core. See the
 [Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
 and the JSON parameters of the Java REST objects.

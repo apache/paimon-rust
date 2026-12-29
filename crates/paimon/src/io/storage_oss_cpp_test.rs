@@ -89,13 +89,16 @@ async fn selection_is_explicit_and_missing_library_fails() {
     let config = oss_cpp_config_parse(props()).unwrap();
     let op = oss_cpp_config_build(&config, "bucket").unwrap();
     assert_eq!(op.info().scheme(), "oss-cpp");
+    assert!(op.info().capability().write_with_if_not_exists);
+    op.create_dir("/").await.unwrap();
+    op.delete("/").await.unwrap();
     assert_eq!(
         op.write("object", "data").await.unwrap_err().kind(),
-        ErrorKind::Unsupported
+        ErrorKind::ConfigInvalid
     );
     assert_eq!(
         op.delete("object").await.unwrap_err().kind(),
-        ErrorKind::Unsupported
+        ErrorKind::ConfigInvalid
     );
 }
 
@@ -325,6 +328,23 @@ async fn fixture(
         server,
         options,
     )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the compiled OSS C++ SDK bridge; no cloud credentials"]
+async fn real_sdk_writes() {
+    oss_native::tests::check_writes(
+        "cpp",
+        HashMap::from([
+            (
+                "fs.oss.cpp.library.path".into(),
+                std::env::var("OSS_CPP_BRIDGE_LIBRARY").unwrap(),
+            ),
+            ("fs.oss.cpp.path-style".into(), "true".into()),
+            ("fs.oss.region".into(), "cn-hangzhou".into()),
+        ]),
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -77,6 +77,11 @@ fn normalize_array_for_write(
 
 pub(crate) fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let data = m.getattr("data")?.cast_into::<PyModule>()?;
+    data.add_function(wrap_pyfunction!(
+        crate::batch_shuffle::shuffle_batches,
+        &data
+    )?)?;
+    data.add_function(wrap_pyfunction!(crate::batch_shuffle::shuffle_rows, &data)?)?;
     data.add_function(wrap_pyfunction!(cast_array_for_schema_evolution, &data)?)?;
     data.add_function(wrap_pyfunction!(
         crate::read::blob_descriptors::contains_blob_descriptor,

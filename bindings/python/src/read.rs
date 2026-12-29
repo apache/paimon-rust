@@ -465,22 +465,47 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// Set inclusive row ID ranges for Data Evolution scan planning.
-    /// Planned splits carry the ranges used by readers.
-    fn with_row_ranges(
-        mut slf: PyRefMut<'_, Self>,
-        ranges: Vec<(i64, i64)>,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        let mut row_ranges = Vec::with_capacity(ranges.len());
-        for (from, to) in ranges {
-            if from > to {
-                return Err(PyValueError::new_err(format!(
-                    "row range start {from} exceeds end {to}"
-                )));
+    /// Set inclusive ranges, accepting flat Arrow row IDs as a compact input.
+    fn with_row_ranges<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        ranges: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let ranges = if ranges.hasattr("__arrow_c_array__")? {
+            let ids = row_id_array(ranges)?;
+            if ids.null_count() != 0 {
+                return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
             }
-            row_ranges.push(RowRange::new(from, to));
-        }
-        slf.row_ranges = Some(row_ranges);
+            // Java Range.toRanges sorts IDs and folds duplicates and adjacent runs.
+            // Avoid allocating a singleton RowRange per ID for dense selections.
+            py.detach(|| {
+                let mut sorted;
+                let mut values: &[i64] = ids.values();
+                if !values.is_sorted() {
+                    sorted = values.to_vec();
+                    sorted.sort_unstable();
+                    values = &sorted;
+                }
+                values
+                    .chunk_by(|a, b| *b <= a.saturating_add(1))
+                    .map(|run| RowRange::new(run[0], run[run.len() - 1]))
+                    .collect()
+            })
+        } else {
+            ranges
+                .extract::<Vec<(i64, i64)>>()?
+                .into_iter()
+                .map(|(from, to)| {
+                    if from > to {
+                        return Err(PyValueError::new_err(format!(
+                            "row range start {from} exceeds end {to}"
+                        )));
+                    }
+                    Ok(RowRange::new(from, to))
+                })
+                .collect::<PyResult<_>>()?
+        };
+        slf.row_ranges = Some(ranges);
         Ok(slf)
     }
 
@@ -1382,8 +1407,8 @@ impl PyTableRead {
 pub struct PyRecordBatchReader {
     schema: SchemaRef,
     stream: Mutex<Option<BoxStream<'static, PyResult<RecordBatch>>>>,
-    closed: AtomicBool,
-    close_notify: Notify,
+    closed: Arc<AtomicBool>,
+    close_notify: Arc<Notify>,
 }
 
 impl PyRecordBatchReader {
@@ -1398,9 +1423,29 @@ impl PyRecordBatchReader {
         Self {
             schema,
             stream: Mutex::new(Some(stream)),
-            closed: AtomicBool::new(false),
-            close_notify: Notify::new(),
+            closed: Arc::new(AtomicBool::new(false)),
+            close_notify: Arc::new(Notify::new()),
         }
+    }
+
+    fn map_batches(
+        &mut self,
+        schema: SchemaRef,
+        transform: impl Fn(RecordBatch, &SchemaRef) -> PyResult<RecordBatch> + Send + 'static,
+    ) -> PyResult<()> {
+        let stream = self
+            .stream
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?;
+        let source = stream
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
+        let output = schema.clone();
+        *stream = Some(Box::pin(source.and_then(move |batch| {
+            futures::future::ready(transform(batch, &output))
+        })));
+        self.schema = schema;
+        Ok(())
     }
 
     fn next_record_batch(&self) -> PyResult<Option<RecordBatch>> {
@@ -1447,6 +1492,46 @@ impl PyRecordBatchReader {
 
 #[pymethods]
 impl PyRecordBatchReader {
+    /// Transfer the remaining stream to Arrow. The original handle keeps
+    /// cancellation rights so close() can interrupt an in-flight C stream read.
+    #[pyo3(signature = (requested_schema=None))]
+    fn __arrow_c_stream__<'py>(
+        &mut self,
+        py: Python<'py>,
+        requested_schema: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyCapsule>> {
+        use arrow::ffi_stream::FFI_ArrowArrayStream;
+        use arrow::record_batch::RecordBatchIterator;
+        if requested_schema.is_some() {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "Project the reader before exporting the Arrow stream",
+            ));
+        }
+        let stream = self
+            .stream
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?
+            .take()
+            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed or already exported"))?;
+        let reader = Self {
+            schema: self.schema.clone(),
+            stream: Mutex::new(Some(stream)),
+            closed: self.closed.clone(),
+            close_notify: self.close_notify.clone(),
+        };
+        let batches = std::iter::from_fn(move || {
+            reader.next_record_batch().transpose().map(|batch| {
+                batch.map_err(|err| arrow::error::ArrowError::ExternalError(Box::new(err)))
+            })
+        });
+        let reader = RecordBatchIterator::new(batches, self.schema.clone());
+        pyo3::types::PyCapsule::new_with_value(
+            py,
+            FFI_ArrowArrayStream::new(Box::new(reader)),
+            c"arrow_array_stream",
+        )
+    }
+
     /// Project the remaining batches in place and return this reader.
     /// Pass a list of names like ["id", "id"] or a dict like {"city": ("profile", "city")}.
     fn project<'py>(
@@ -1456,18 +1541,39 @@ impl PyRecordBatchReader {
         let columns = projection_columns(columns)?;
         let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
         let schema = project_schema(&slf.schema, &columns).map_err(error)?;
-        let stream = slf
-            .stream
-            .get_mut()
-            .map_err(|_| PyRuntimeError::new_err("native record batch reader lock poisoned"))?;
-        let source = stream
-            .take()
-            .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
-        let output = schema.clone();
-        *stream = Some(Box::pin(source.and_then(move |batch| {
-            futures::future::ready(project_batch(&batch, &columns, &output).map_err(error))
-        })));
-        slf.schema = schema;
+        slf.map_batches(schema, move |batch, output| {
+            project_batch(&batch, &columns, output).map_err(error)
+        })?;
+        Ok(slf)
+    }
+
+    /// Rename fields by position so duplicate projections stay unambiguous.
+    fn rename_columns(
+        mut slf: PyRefMut<'_, Self>,
+        names: Vec<String>,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        use arrow::datatypes::Schema;
+        use arrow::record_batch::RecordBatchOptions;
+
+        if names.len() != slf.schema.fields().len() {
+            return Err(PyValueError::new_err("Expected one name per output column"));
+        }
+        let fields: Vec<_> = slf
+            .schema
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| field.as_ref().clone().with_name(name))
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            slf.schema.metadata().clone(),
+        ));
+        slf.map_batches(schema, |batch, output| {
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(output.clone(), batch.columns().to_vec(), &options)
+                .map_err(|err| PyValueError::new_err(err.to_string()))
+        })?;
         Ok(slf)
     }
 
@@ -1607,21 +1713,25 @@ pub struct PyRowIdReadIndex {
 #[pymethods]
 impl PyRowIdReadIndex {
     #[new]
-    fn new(py: Python<'_>, splits: Vec<PyRef<'_, PySplit>>) -> Self {
-        let splits = splits.iter().map(|s| s.inner.clone()).collect();
-        Self {
+    fn new(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let splits = if let Ok(plan) = splits.cast::<PyPlan>() {
+            let plan = plan.try_borrow()?;
+            let data = plan.inner.splits();
+            py.detach(|| data.to_vec())
+        } else {
+            extract_splits(splits)?
+        };
+        Ok(Self {
             inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
-        }
+        })
     }
 
-    fn __getnewargs__(&self) -> (Vec<PySplit>,) {
-        (self
-            .inner
-            .splits()
-            .iter()
-            .cloned()
-            .map(|inner| PySplit { inner })
-            .collect(),)
+    // Reuse the plan pickle so worker handoff never creates a Python object per split.
+    fn __getnewargs__(&self, py: Python<'_>) -> (PyPlan,) {
+        (
+            py.detach(|| paimon::table::Plan::new(self.inner.splits().to_vec()))
+                .into(),
+        )
     }
 
     fn __contains__(&self, row_id: i64) -> bool {
@@ -1685,15 +1795,25 @@ impl PyRowIdReadIndex {
         indices.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
-    /// Preserve the narrowed splits in a plan that TableRead consumes directly.
-    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
+    /// Intersect with the captured ranges, or reject the first missing ID for an exact lookup.
+    #[pyo3(signature = (row_ids, *, exact=false))]
+    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>, exact: bool) -> PyResult<PyPlan> {
         let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        Ok(py
-            .detach(|| paimon::table::Plan::new(self.inner.select(ids.values())))
-            .into())
+        let splits = py
+            .detach(|| {
+                if exact {
+                    self.inner.select_exact(ids.values())
+                } else {
+                    Ok(self.inner.select(ids.values()))
+                }
+            })
+            .map_err(|id| {
+                pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
+            })?;
+        Ok(paimon::table::Plan::new(splits).into())
     }
 }
 

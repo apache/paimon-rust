@@ -17,7 +17,8 @@
 
 use std::sync::Arc;
 
-use datafusion::arrow::array::BooleanArray;
+use datafusion::arrow::array::{Array, ArrayRef, AsArray, BooleanArray, StructArray};
+use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::compute::{cast, filter_record_batch};
 use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, SchemaRef as ArrowSchemaRef, TimeUnit,
@@ -25,6 +26,7 @@ use datafusion::arrow::datatypes::{
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::quote_identifier;
 use datafusion::common::{ColumnStatistics, ScalarValue, Statistics};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::parquet::can_expr_be_pushed_down_with_schemas;
@@ -58,13 +60,52 @@ use datafusion::physical_plan::{
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use paimon::arrow::ReadBudget;
 use paimon::spec::{
-    CoreOptions, DataField, Datum, MergeEngine, Predicate, PredicateBuilder, PredicateOperator,
+    CoreOptions, DataField, DataType, Datum, MergeEngine, Predicate, PredicateBuilder,
+    PredicateOperator,
 };
 use paimon::table::{ArrowRecordBatchStream, ScanStats, Table, TableRead};
 use paimon::DataSplit;
 
 use crate::error::to_datafusion_error;
 use crate::filter_pushdown::{is_float_zero, scalar_to_datum};
+
+// get_field returns a child array directly. Parquet may omit its validity
+// when the child is required, even if an ancestor ROW is NULL.
+fn mask_row_children(
+    rows: &StructArray,
+    inherited: Option<&NullBuffer>,
+) -> DFResult<Option<ArrayRef>> {
+    let nulls = NullBuffer::union(rows.nulls(), inherited);
+    let mut hidden = None;
+    let mut columns = None;
+    for (i, column) in rows.columns().iter().enumerate() {
+        let missing = nulls
+            .as_ref()
+            .filter(|parent| !column.nulls().is_some_and(|child| child.contains(parent)));
+        let masked = if let Some(child) = column.as_struct_opt() {
+            mask_row_children(child, missing)?
+        } else if let Some(parent) = missing {
+            // Reuse the mask across siblings. For ARRAY and MAP only the
+            // container validity changes, preserving offsets and elements.
+            let mask = hidden.get_or_insert_with(|| BooleanArray::new(!parent.inner(), None));
+            Some(arrow_select::nullif::nullif(column.as_ref(), mask)?)
+        } else {
+            None
+        };
+        if let Some(masked) = masked {
+            columns.get_or_insert_with(|| rows.columns().to_vec())[i] = masked;
+        }
+    }
+    if inherited.is_none() && columns.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(StructArray::try_new_with_length(
+        rows.fields().clone(),
+        columns.unwrap_or_else(|| rows.columns().to_vec()),
+        nulls,
+        rows.len(),
+    )?)))
+}
 
 fn to_datafusion_batch(batch: RecordBatch, schema: &ArrowSchemaRef) -> DFResult<RecordBatch> {
     if batch.num_columns() != schema.fields().len() {
@@ -75,19 +116,17 @@ fn to_datafusion_batch(batch: RecordBatch, schema: &ArrowSchemaRef) -> DFResult<
         )));
     }
 
-    let row_count = batch.num_rows();
-    let columns = batch
-        .columns()
-        .iter()
-        .zip(schema.fields())
-        .map(|(column, field)| {
-            if column.data_type() == field.data_type() {
-                Ok(Arc::clone(column))
-            } else {
-                cast(column.as_ref(), field.data_type()).map_err(Into::into)
+    let (_, mut columns, row_count) = batch.into_parts();
+    for (column, field) in columns.iter_mut().zip(schema.fields()) {
+        if column.data_type() != field.data_type() {
+            *column = cast(column.as_ref(), field.data_type())?;
+        }
+        if let Some(rows) = column.as_struct_opt() {
+            if let Some(masked) = mask_row_children(rows, None)? {
+                *column = masked;
             }
-        })
-        .collect::<DFResult<Vec<_>>>()?;
+        }
+    }
     let options = RecordBatchOptions::new().with_row_count(Some(row_count));
 
     RecordBatch::try_new_with_options(Arc::clone(schema), columns, &options).map_err(Into::into)
@@ -123,10 +162,19 @@ impl paimon::arrow::RowFilter for DataFusionRowFilter {
         &mut self,
         batch: RecordBatch,
     ) -> Result<BooleanArray, datafusion::arrow::error::ArrowError> {
-        let value = self
-            .predicate
-            .evaluate(&batch)
-            .and_then(|value| value.into_array(batch.num_rows()))
+        // The decoder can discard a row before the scan's runtime filter
+        // sees it. Its get_field calls need the same parent validity.
+        let batch = if batch.columns().iter().any(|c| c.as_struct_opt().is_some()) {
+            to_datafusion_batch(batch, &self.projection)
+        } else {
+            Ok(batch)
+        };
+        let value = batch
+            .and_then(|batch| {
+                self.predicate
+                    .evaluate(&batch)?
+                    .into_array(batch.num_rows())
+            })
             .map_err(|error| {
                 datafusion::arrow::error::ArrowError::ComputeError(format!(
                     "failed to evaluate DataFusion row filter: {error}"
@@ -1486,6 +1534,35 @@ impl ExecutionPlan for PaimonTableScan {
     }
 }
 
+/// Show only narrowed ROWs. A complete subtree is represented by its own
+/// path, and quoting individual components distinguishes "a.b" from a.b.
+fn nested_projection_paths(
+    source: &[DataField],
+    read: &[DataField],
+    prefix: &str,
+    paths: &mut Vec<String>,
+) {
+    for field in read {
+        if let DataType::Row(selected) = field.data_type() {
+            let Some(DataType::Row(full)) = source
+                .iter()
+                .find(|f| f.id() == field.id())
+                .map(DataField::data_type)
+            else {
+                continue;
+            };
+            if full != selected {
+                let prefix = format!("{prefix}{}.", quote_identifier(field.name()));
+                nested_projection_paths(full.fields(), selected.fields(), &prefix, paths);
+                continue;
+            }
+        }
+        if !prefix.is_empty() {
+            paths.push(format!("{prefix}{}", quote_identifier(field.name())));
+        }
+    }
+}
+
 impl DisplayAs for PaimonTableScan {
     fn fmt_as(
         &self,
@@ -1578,6 +1655,16 @@ impl PaimonTableScan {
             if !selected.is_empty() {
                 write!(f, ", PushedMapKeys=[{}]", selected.join(", "))?;
             }
+            let mut paths = Vec::new();
+            nested_projection_paths(
+                self.table.schema().fields(),
+                &self.read_type,
+                "",
+                &mut paths,
+            );
+            if !paths.is_empty() {
+                write!(f, ", PushedNestedProjection=[{}]", paths.join(", "))?;
+            }
         }
         if let Some(ref pushed_variants) = self.pushed_variants {
             write!(f, ", PushedVariants=[{pushed_variants}]")?;
@@ -1635,6 +1722,43 @@ mod tests {
             ArrowDataType::Int32,
             false,
         )]))
+    }
+
+    #[test]
+    fn required_row_inherits_nulls_from_all_ancestors() {
+        let wrap = |child: StructArray, nullable, nulls| {
+            let field = Field::new("child", child.data_type().clone(), nullable);
+            StructArray::new(vec![field].into(), vec![Arc::new(child)], Some(nulls))
+        };
+        let leaf = StructArray::new_empty_fields(3, None);
+        let middle = wrap(leaf, false, vec![true, true, false].into());
+        let root = wrap(middle, true, vec![true, false, true].into());
+        let batch = RecordBatch::try_from_iter([("r", Arc::new(root) as ArrayRef)]).unwrap();
+        let schema = batch.schema();
+        let batch = to_datafusion_batch(batch, &schema).unwrap();
+        assert_eq!(batch.schema(), schema);
+        let middle = batch.column(0).as_struct().column(0).as_struct();
+        let expected = NullBuffer::from(vec![true, false, false]);
+        assert_eq!(middle.nulls(), Some(&expected));
+        assert_eq!(middle.column(0).nulls(), Some(&expected));
+    }
+
+    #[test]
+    fn row_mask_preserves_sliced_child_nulls() {
+        let values = Int32Array::from(vec![Some(1), Some(2), Some(3), None]);
+        let rows = StructArray::new(
+            vec![Field::new("x", ArrowDataType::Int32, true)].into(),
+            vec![Arc::new(values)],
+            Some(vec![true, true, false, true].into()),
+        );
+        let batch =
+            RecordBatch::try_from_iter([("r", Arc::new(rows.slice(1, 3)) as ArrayRef)]).unwrap();
+        let schema = batch.schema();
+        let batch = to_datafusion_batch(batch, &schema).unwrap();
+        assert_eq!(
+            batch.column(0).as_struct().column(0).as_ref(),
+            &Int32Array::from(vec![Some(2), None, None])
+        );
     }
 
     #[test]

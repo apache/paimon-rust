@@ -18,10 +18,12 @@
 #include "bridge.h"
 #include <alibabacloud/oss2/ClientConfiguration.h>
 #include <alibabacloud/oss2/OSSClient.h>
+#include <alibabacloud/oss2/Operation.h>
 #include <alibabacloud/oss2/credentials/CredentialsProvider.h>
 #include <alibabacloud/oss2/io/ByteWriter.h>
 #include <alibabacloud/oss2/models/BucketBasic.h>
 #include <alibabacloud/oss2/models/ObjectBasic.h>
+#include <alibabacloud/oss2/models/ObjectMultipart.h>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -56,8 +58,33 @@ static int32_t sdk_failure(OssCppBridgeError *error, const E &e) noexcept {
                  e.getRequestId().c_str());
 }
 
+static char *copy_string(const std::string &s) {
+  auto out = std::make_unique<char[]>(s.size() + 1);
+  std::memcpy(out.get(), s.c_str(), s.size() + 1);
+  return out.release();
+}
+
+// A replay after a lost response can turn a successful create into a 409.
+// Leave ambiguous publication to the caller, which can identify its snapshot.
+static const oss::OperationOptions *publication_options(bool exclusive) {
+  static const auto once = [] {
+    oss::OperationOptions options;
+    options.retryMaxAttempts = 1;
+    return options;
+  }();
+  return exclusive ? &once : nullptr;
+}
+
+// The SDK can return an empty result for HTTP 200 with an XML error body.
+template <class Outcome>
+static int32_t check_object_result(Outcome &result, OssCppBridgeError *error) {
+  if (!result.has_value())
+    return sdk_failure(error, result.error());
+  return result.value().getETag().empty() ? failure(error, "MissingETag") : 0;
+}
+
 extern "C" {
-uint32_t oss_cpp_bridge_abi_version() { return 2; }
+uint32_t oss_cpp_bridge_abi_version() { return 3; }
 
 void *oss_cpp_bridge_create(const OssCppBridgeConfig *in,
                             OssCppBridgeError *error) {
@@ -170,8 +197,7 @@ int32_t oss_cpp_bridge_list(void *client, const char *bucket,
       const auto &s = value.getNextContinuationToken();
       if (s.empty() || s == token)
         return failure(error, "InvalidContinuationToken");
-      next = std::make_unique<char[]>(s.size() + 1);
-      std::memcpy(next.get(), s.c_str(), s.size() + 1);
+      next.reset(copy_string(s));
     }
     for (const auto &item : value.getContents()) {
       entry(ctx, item.key.data(), item.key.size(), item.size,
@@ -187,4 +213,121 @@ int32_t oss_cpp_bridge_list(void *client, const char *bucket,
 }
 
 void oss_cpp_bridge_free_string(char *s) { delete[] s; }
+
+int32_t oss_cpp_bridge_put(void *client, const char *bucket, const char *key,
+                           const uint8_t *body, size_t len, uint8_t exclusive,
+                           OssCppBridgeError *error) {
+  return guarded(error, [&]() {
+    auto request = oss::models::PutObjectRequest().setBucket(bucket).setKey(key);
+    request.setBody(oss::RequestBody::fromMemory(
+        reinterpret_cast<const char *>(body), len));
+    if (exclusive)
+      request.setForbidOverwrite("true");
+    auto result = static_cast<oss::OSSClient *>(client)->putObject(
+        request, publication_options(exclusive));
+    return result.has_value() ? 0 : sdk_failure(error, result.error());
+  });
+}
+
+int32_t oss_cpp_bridge_initiate(void *client, const char *bucket,
+                                const char *key, uint8_t exclusive,
+                                char **id, OssCppBridgeError *error) {
+  *id = nullptr;
+  return guarded(error, [&]() {
+    auto request = oss::models::InitiateMultipartUploadRequest()
+                       .setBucket(bucket)
+                       .setKey(key);
+    if (exclusive)
+      request.setForbidOverwrite("true");
+    auto result =
+        static_cast<oss::OSSClient *>(client)->initiateMultipartUpload(request);
+    if (!result.has_value())
+      return sdk_failure(error, result.error());
+    *id = copy_string(result.value().getUploadId());
+    return 0;
+  });
+}
+
+int32_t oss_cpp_bridge_upload(void *client, const char *bucket, const char *key,
+                              const char *id, uint32_t number,
+                              const uint8_t *body, size_t len, char **etag,
+                              OssCppBridgeError *error) {
+  *etag = nullptr;
+  return guarded(error, [&]() {
+    auto result = static_cast<oss::OSSClient *>(client)->uploadPart(
+        oss::models::UploadPartRequest()
+            .setBucket(bucket)
+            .setKey(key)
+            .setUploadId(id)
+            .setPartNumber(number)
+            .setBody(oss::RequestBody::fromMemory(
+                reinterpret_cast<const char *>(body), len)));
+    if (!result.has_value())
+      return sdk_failure(error, result.error());
+    *etag = copy_string(result.value().getETag());
+    return 0;
+  });
+}
+
+int32_t oss_cpp_bridge_complete(void *client, const char *bucket,
+                                const char *key, const char *id,
+                                const OssCppBridgePart *parts, size_t count,
+                                uint8_t exclusive, OssCppBridgeError *error) {
+  return guarded(error, [&]() {
+    oss::models::CompleteMultipartUpload complete;
+    complete.parts.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+      complete.parts.push_back(oss::models::Part()
+                                   .setPartNumber(parts[i].number)
+                                   .setETag(parts[i].etag));
+    auto request = oss::models::CompleteMultipartUploadRequest()
+                       .setBucket(bucket)
+                       .setKey(key)
+                       .setUploadId(id)
+                       .setCompleteMultipartUpload(std::move(complete));
+    if (exclusive)
+      request.setForbidOverwrite("true");
+    auto result = static_cast<oss::OSSClient *>(client)->completeMultipartUpload(
+        request, publication_options(exclusive));
+    return check_object_result(result, error);
+  });
+}
+
+int32_t oss_cpp_bridge_abort(void *client, const char *bucket, const char *key,
+                             const char *id, OssCppBridgeError *error) {
+  return guarded(error, [&]() {
+    auto result = static_cast<oss::OSSClient *>(client)->abortMultipartUpload(
+        oss::models::AbortMultipartUploadRequest()
+            .setBucket(bucket)
+            .setKey(key)
+            .setUploadId(id));
+    return result.has_value() ? 0 : sdk_failure(error, result.error());
+  });
+}
+
+int32_t oss_cpp_bridge_delete(void *client, const char *bucket, const char *key,
+                              OssCppBridgeError *error) {
+  return guarded(error, [&]() {
+    auto result = static_cast<oss::OSSClient *>(client)->deleteObject(
+        oss::models::DeleteObjectRequest().setBucket(bucket).setKey(key));
+    return result.has_value() ? 0 : sdk_failure(error, result.error());
+  });
+}
+
+int32_t oss_cpp_bridge_copy(void *client, const char *bucket, const char *from,
+                            const char *to, uint8_t exclusive,
+                            OssCppBridgeError *error) {
+  return guarded(error, [&]() {
+    auto request = oss::models::CopyObjectRequest()
+                       .setBucket(bucket)
+                       .setKey(to)
+                       .setSourceBucket(bucket)
+                       .setSourceKey(from);
+    if (exclusive)
+      request.setForbidOverwrite("true");
+    auto result = static_cast<oss::OSSClient *>(client)->copyObject(
+        request, publication_options(exclusive));
+    return check_object_result(result, error);
+  });
+}
 }

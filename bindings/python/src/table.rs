@@ -26,6 +26,7 @@ use paimon::table::RestTableMetadata;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
@@ -51,6 +52,7 @@ type IndexEntry = (
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     source: TableSource,
+    write_table: PyOnceLock<Arc<paimon::table::Table>>,
     origin: Arc<Origin>,
 }
 
@@ -170,6 +172,7 @@ impl PyTable {
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
         Self {
             source: TableSource::Native(inner),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(Properties::new())),
         }
     }
@@ -177,6 +180,7 @@ impl PyTable {
     pub(crate) fn from_catalog(table: paimon::table::Table, catalog: Py<PaimonCatalog>) -> Self {
         Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Filesystem(catalog)),
         }
     }
@@ -207,6 +211,7 @@ impl PyTable {
         };
         Ok(Self {
             source,
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Rest(catalog, external)),
         })
     }
@@ -214,8 +219,65 @@ impl PyTable {
     fn with_table(&self, table: paimon::table::Table) -> Self {
         Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: self.origin.clone(),
         }
+    }
+
+    // Writers and committers share the same storage and resolved snapshot.
+    pub(crate) fn write_table(&self, py: Python<'_>) -> PyResult<&Arc<paimon::table::Table>> {
+        self.write_table.get_or_try_init(py, || {
+            let inner = self.native()?;
+            let changes = self.boolean_changes(&[
+                "row-tracking.partition-group-on-commit",
+                "data-evolution.row-sidecar.enabled",
+            ])?;
+            if changes.is_empty() {
+                return Ok(inner.clone());
+            }
+            Ok(self
+                .copy_without_time_travel(py, changes)?
+                .native()?
+                .clone())
+        })
+    }
+
+    // Normalize Python spellings only on the view that consumes the flags.
+    fn boolean_changes(&self, keys: &[&str]) -> PyResult<HashMap<String, Option<String>>> {
+        let mut changes = HashMap::new();
+        for &key in keys {
+            if let Some(value) = self.table_schema().options().get(key) {
+                if !matches!(value.as_str(), "true" | "false") {
+                    let enabled = boolean_option(self.native()?, key, false)?;
+                    changes.insert(key.to_owned(), Some(enabled.to_string()));
+                }
+            }
+        }
+        Ok(changes)
+    }
+
+    pub(crate) fn bind_view(
+        &self,
+        py: Python<'_>,
+        branch: Option<&str>,
+        schema_json: Option<&str>,
+    ) -> PyResult<Option<Self>> {
+        // A copied FUSE view must first resolve the target branch's catalog identity.
+        let switched = branch
+            .filter(|name| *name != self.branch())
+            .map(|name| self.copy(py, HashMap::from([("branch".into(), Some(name.into()))])))
+            .transpose()?;
+        let base = switched.as_ref().unwrap_or(self);
+        let resolved = schema_json
+            .map(|schema| base.copy_with_resolved_schema(py, schema, None))
+            .transpose()?
+            .or(switched);
+        let base = resolved.as_ref().unwrap_or(self);
+        let changes = base.boolean_changes(&["query-auth.enabled"])?;
+        if changes.is_empty() {
+            return Ok(resolved);
+        }
+        base.copy_without_time_travel(py, changes).map(Some)
     }
 
     fn state(&self) -> (TableState, Option<TableView>) {
@@ -334,6 +396,7 @@ impl PyTable {
                 .map_err(to_py_err)?;
         Ok(Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(options)),
         })
     }
@@ -371,6 +434,23 @@ impl PyTable {
             (_, Some(snapshot)) => Ok(snapshot.inner.clone()),
             (_, None) => paimon::table::internal::resolve_tag_snapshot(table, snapshot_id).await,
         }
+    }
+}
+
+pub(crate) fn boolean_option(
+    table: &paimon::table::Table,
+    key: &str,
+    default: bool,
+) -> PyResult<bool> {
+    let Some(value) = table.schema().options().get(key) else {
+        return Ok(default);
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(PyValueError::new_err(format!(
+            "Invalid boolean option {key}: {value}"
+        ))),
     }
 }
 
@@ -426,6 +506,7 @@ impl PyTable {
         .map_err(to_py_err)?;
         Ok(Self {
             source: TableSource::Native(Arc::new(table)),
+            write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(options)),
         })
     }
@@ -608,7 +689,7 @@ impl PyTable {
         Ok(crate::file_io::PyFileIO(io.clone()))
     }
 
-    fn location(&self) -> String {
+    pub(crate) fn location(&self) -> String {
         match &self.source {
             TableSource::Native(table) => table.location().to_string(),
             TableSource::Metadata(metadata) => metadata.location.clone(),
@@ -659,19 +740,30 @@ impl PyTable {
         Self::from_state(py, state, catalog)
     }
 
-    /// Bind a writable storage variant or replace a client inherited across fork.
+    /// Reuse the captured table unless the worker's catalog or view changed.
+    #[pyo3(signature = (catalog, *, branch=None, schema_json=None))]
     fn _with_catalog(
         slf: Py<Self>,
         py: Python<'_>,
-        catalog: Py<PaimonCatalog>,
+        catalog: Option<Py<PaimonCatalog>>,
+        branch: Option<&str>,
+        schema_json: Option<&str>,
     ) -> PyResult<Py<Self>> {
         let table = slf.borrow(py);
-        if matches!(table.origin.as_ref(), Origin::Rest(original, _) | Origin::Filesystem(original) if original.is(&catalog))
-        {
-            drop(table);
-            return Ok(slf);
+        let restored = catalog
+            .filter(|catalog| match table.origin.as_ref() {
+                Origin::Rest(original, _) | Origin::Filesystem(original) => !original.is(catalog),
+                Origin::Path(_) => true,
+            })
+            .map(|catalog| Self::from_state(py, table.state(), Some(catalog)))
+            .transpose()?;
+        let base = restored.as_ref().unwrap_or(&table);
+        let view = base.bind_view(py, branch, schema_json)?;
+        drop(table);
+        match view.or(restored) {
+            Some(view) => Py::new(py, view),
+            None => Ok(slf),
         }
-        Py::new(py, Self::from_state(py, table.state(), Some(catalog))?)
     }
 
     /// Full Java TableSchema, including version, schema ID, field IDs and time.
@@ -870,9 +962,10 @@ impl PyTable {
 
     fn new_global_index_build_builder(
         &self,
+        py: Python<'_>,
     ) -> PyResult<crate::index_build::PyGlobalIndexBuildBuilder> {
         Ok(crate::index_build::PyGlobalIndexBuildBuilder::new(
-            Arc::clone(self.native()?),
+            self.write_table(py)?.clone(),
         ))
     }
 
@@ -891,8 +984,8 @@ impl PyTable {
         )
     }
 
-    fn new_batch_write_builder(&self) -> PyResult<PyBatchWriteBuilder> {
-        Ok(PyBatchWriteBuilder::new(Arc::clone(self.native()?)))
+    fn new_batch_write_builder(&self, py: Python<'_>) -> PyResult<PyBatchWriteBuilder> {
+        Ok(PyBatchWriteBuilder::new(self.write_table(py)?.clone()))
     }
 
     fn changelog_manager(&self) -> PyResult<crate::changelog::PyChangelogManager> {
@@ -923,12 +1016,13 @@ impl PyTable {
 
     fn new_postpone_fixed_bucket_write_builder(
         &self,
+        py: Python<'_>,
     ) -> PyResult<PyPostponeFixedBucketWriteBuilder> {
-        PyPostponeFixedBucketWriteBuilder::new(Arc::clone(self.native()?))
+        PyPostponeFixedBucketWriteBuilder::new(self.write_table(py)?.clone())
     }
 
-    fn new_stream_write_builder(&self) -> PyResult<PyStreamWriteBuilder> {
-        Ok(PyStreamWriteBuilder::new(Arc::clone(self.native()?)))
+    fn new_stream_write_builder(&self, py: Python<'_>) -> PyResult<PyStreamWriteBuilder> {
+        Ok(PyStreamWriteBuilder::new(self.write_table(py)?.clone()))
     }
 
     /// Resolve explicit selectors on the current branch, including scan.version tag priority.

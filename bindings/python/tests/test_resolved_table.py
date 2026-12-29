@@ -267,6 +267,21 @@ def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
     assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id() == 2
 
 
+def test_bind_view_switches_branch_before_applying_the_schema(resolved_source):
+    root, schema = resolved_source
+    catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+    table = catalog.get_table("db.t")
+    table.create_tag("base", 1)
+    table.create_branch("dev", "base")
+    schema["options"]["read.batch-size"] = "16"
+    view = table._with_catalog(catalog, branch="dev", schema_json=json.dumps(schema))
+    assert view.branch() == "dev"
+    assert view.schema().options()["read.batch-size"] == "16"
+    assert view.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id() == 2
+    assert table._with_catalog(catalog, branch="main") is table
+
+
 @pytest.mark.parametrize("schema_json", ["{", "{}"])
 def test_catalog_schema_copy_rejects_invalid_json(resolved_source, schema_json):
     root, schema = resolved_source

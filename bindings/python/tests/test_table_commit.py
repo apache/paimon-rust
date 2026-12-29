@@ -17,6 +17,7 @@
 
 import base64
 import json
+import os
 import pickle
 from pathlib import Path
 
@@ -371,14 +372,131 @@ def test_batch_writer_and_commit_are_one_shot(tmp_path):
     assert _rows(table) == []
 
 
-@pytest.mark.parametrize("ignore", ["true", "false", "False"])
+@pytest.mark.parametrize("ignore", ["true", "false", "False", " on ", "off", "0", "yes"])
 def test_batch_empty_commit_honors_option(tmp_path, ignore):
     table = _table(tmp_path, options={"snapshot.ignore-empty-commit": ignore})
     commit = table.new_batch_write_builder().new_commit()
     commit.commit([])
-    assert (table.latest_snapshot() is None) == (ignore.lower() == "true")
+    assert (table.latest_snapshot() is None) == (ignore.strip().lower() in ("true", "on", "yes"))
+    assert table.schema().options()["snapshot.ignore-empty-commit"] == ignore
     with pytest.raises(RuntimeError, match="one-time"):
         commit.commit([])
+
+
+def test_write_options_are_local_to_the_resolved_branch(tmp_path):
+    table = _table(tmp_path)
+    table.create_branch("dev")
+    key = "row-tracking.partition-group-on-commit"
+    view = table.copy({"branch": "dev", key: " off "})
+    worker = pickle.loads(pickle.dumps(view))
+    _append(worker, [1], [10])
+    assert _rows(worker) == [1]
+    assert worker.schema().options()[key] == " off "
+    assert table.latest_snapshot() is None
+    with pytest.raises(ValueError, match=key):
+        worker.copy({key: "invalid"}).new_batch_write_builder()
+
+
+@pytest.mark.parametrize("backend,missing", [
+    ("legacy", False), ("jindo", True), ("cpp", True), ("jindo", False), ("cpp", False)
+])
+@pytest.mark.parametrize("source", ["path", "catalog", "rest"])
+def test_oss_writes_keep_resolved_backend_and_credentials(tmp_path, backend, missing, source):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    library = None
+    if backend != "legacy":
+        env = "PAIMON_JINDO_SDK_LIBRARY" if backend == "jindo" else "OSS_CPP_BRIDGE_LIBRARY"
+        library = str(tmp_path / "missing.so") if missing else os.getenv(env)
+        if not library:
+            pytest.skip(f"Set {env} to test native uploads")
+    uploads = {}
+
+    class Store(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            if "list-type=2" in self.path or "prefix=" in self.path:
+                body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                self.send_response(200)
+            elif self.path.endswith("/snapshot"):
+                body = b'{"code":404,"message":"empty table","resourceType":"SNAPSHOT"}'
+                self.send_response(404)
+            else:
+                body = b"<Error><Code>NoSuchKey</Code></Error>"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            uploads[self.path] = (self.headers.get("x-oss-security-token"), data)
+            self.send_response(200)
+            self.send_header("ETag", '"test"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    schema = _table(tmp_path, options={"write-only": "true"}).schema_json()
+    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1. The
+    # native SDKs use path style, also making the selected backend observable.
+    bucket, host = ("127", "0.0.1") if backend == "legacy" else ("bucket", "127.0.0.1")
+    path = f"oss://{bucket}/db.db/t"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Store) as server:
+        options = {
+            "fs.oss.impl": backend,
+            "fs.oss.endpoint": f"http://{host}:{server.server_port}",
+            "fs.oss.region": "cn-hangzhou",
+            "fs.oss.accessKeyId": "test-id",
+            "fs.oss.accessKeySecret": "test-secret",
+            "fs.oss.securityToken": "test-token",
+        }
+        if backend == "jindo":
+            options["fs.jindo.library.path"] = library
+            options["fs.oss.second.level.domain.enable"] = "true"
+        elif backend == "cpp":
+            options["fs.oss.cpp.library.path"] = library
+            options["fs.oss.cpp.path-style"] = "true"
+        if source == "path":
+            table = pypaimon_rust.Table.from_resolved_schema(path, schema, options=options)
+        elif source == "catalog":
+            catalog = PaimonCatalog(dict(options, warehouse=f"oss://{bucket}"))
+            table = catalog.table_from_resolved_schema("db.t", path, schema)
+        else:
+            response = dict(id="table-id", database="db", name="t", path=path,
+                            schemaId=0, schema=json.loads(schema), isExternal=False)
+            table = pypaimon_rust.Table.from_rest_response(
+                json.dumps(response), database="db", table="t",
+                rest_options={"uri": f"http://127.0.0.1:{server.server_port}", "warehouse": "warehouse",
+                              "data-token.enabled": "true", "token.provider": "bear", "token": "test"},
+                initial_data_token=(options, 4102444800000))
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            for view in (table, pickle.loads(pickle.dumps(table))):
+                if missing:
+                    # A missing SDK must not silently route writes through a second catalog.
+                    expected = "Jindo" if backend == "jindo" else "fs.oss.cpp.library.path"
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_batch_write_builder(), [1], [10])
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_stream_write_builder(), [2], [20], 1)
+                    continue
+                assert _prepare(view.new_batch_write_builder(), [1], [10])
+                assert _prepare(view.new_stream_write_builder(), [2], [20], 1)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(uploads) == (0 if missing else 4)
+    assert all(key.startswith("/bucket/") == (backend != "legacy") for key in uploads)
+    assert all(token == "test-token" and data.startswith(b"PAR1") for token, data in uploads.values())
 
 
 def test_snapshot_lookups_preserve_order_gaps_and_branch(tmp_path):
