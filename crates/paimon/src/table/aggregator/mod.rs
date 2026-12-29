@@ -150,8 +150,14 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Whether `result`, or `retraction_result` when `retraction`, holds the
-    /// exact accumulated value. A sum that left its type does not.
+    /// Tells whether the next groups are merged by a flush, whose result
+    /// later merges with earlier files. `Some(true)` fails when the group
+    /// overflows a checked sum, `Some(false)` only reports it.
+    fn follow_flush(&mut self, _flush: Option<bool>) {}
+
+    /// Whether `result`, or `retraction_result` when `retraction`, has the
+    /// same effect in a later merge as the inputs. After `follow_flush`, a sum
+    /// that left its type on the way does not.
     fn result_is_exact(&self, _retraction: bool) -> bool {
         true
     }
@@ -304,6 +310,9 @@ impl FieldAggregator for IgnoreRetractAgg {
     }
     fn retracts_into_add(&self) -> bool {
         self.0.retracts_into_add()
+    }
+    fn follow_flush(&mut self, flush: Option<bool>) {
+        self.0.follow_flush(flush);
     }
     fn result_is_exact(&self, retraction: bool) -> bool {
         self.0.result_is_exact(retraction)

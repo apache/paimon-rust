@@ -395,6 +395,14 @@ async fn decimal_table_with(precision: u32, options: &[(&str, &str)]) -> Table {
 }
 
 async fn write_decimal(table: &Table, precision: u8, rows: &[(RowKind, i128, i32)]) {
+    try_write_decimal(table, precision, rows).await.unwrap();
+}
+
+async fn try_write_decimal(
+    table: &Table,
+    precision: u8,
+    rows: &[(RowKind, i128, i32)],
+) -> paimon::Result<()> {
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("id", ArrowType::Int32, false),
         Field::new("amount", ArrowType::Decimal128(precision, 0), true),
@@ -420,9 +428,9 @@ async fn write_decimal(table: &Table, precision: u8, rows: &[(RowKind, i128, i32
     .unwrap();
     let builder = table.new_write_builder();
     let mut writer = builder.new_write().unwrap();
-    writer.write_arrow_batch(&batch).await.unwrap();
-    let messages = writer.prepare_commit().await.unwrap();
-    builder.new_commit().commit(messages).await.unwrap();
+    writer.write_arrow_batch(&batch).await?;
+    let messages = writer.prepare_commit().await?;
+    builder.new_commit().commit(messages).await
 }
 
 async fn decimal_amounts(table: &Table) -> Vec<Option<i128>> {
@@ -451,8 +459,8 @@ async fn decimal_amounts(table: &Table) -> Vec<Option<i128>> {
         .collect()
 }
 
-/// A merge that starts with a retraction sums DECIMAL(2, 0) values exactly,
-/// although its partial sums such as 160 do not fit the type.
+/// A flush that starts with a retraction keeps its rows when a partial sum
+/// such as 160 does not fit DECIMAL(2, 0), so nothing is lost.
 #[tokio::test]
 async fn decimal_sum_leaves_its_precision_within_a_commit() {
     let retractions = [
@@ -1389,12 +1397,198 @@ async fn decimal_sum_restarts_in_every_layout() {
             assert_eq!(decimal_amounts(&table).await, vec![Some(-70)], "{case}");
         }
     }
-    // More rows than a flush keeps apart still merge, as without retractions.
-    let mut rows = vec![(Insert, 80, 1), (Insert, 80, 2)];
-    rows.extend((3..=20).map(|seq| (UpdateBefore, 1, seq)));
-    let table = decimal_table_with(2, &[("write-only", "true")]).await;
-    write_decimal(&table, 2, &rows).await;
-    assert_eq!(decimal_amounts(&table).await, vec![Some(-18)]);
+}
+
+/// A retraction of zero before the adds does not hide that the sum overflows
+/// between them.
+#[tokio::test]
+async fn zero_retraction_before_an_overflow() {
+    let rows = [
+        (UpdateBefore, 0, 2),
+        (UpdateAfter, 80, 3),
+        (Insert, 80, 4),
+        (Insert, -70, 5),
+    ];
+    for together in [true, false] {
+        let table = decimal_table_with(2, &[("write-only", "true")]).await;
+        write_decimal(&table, 2, &[(Insert, 0, 1)]).await;
+        if together {
+            write_decimal(&table, 2, &rows).await;
+        } else {
+            for row in rows {
+                write_decimal(&table, 2, &[row]).await;
+            }
+        }
+        assert_eq!(decimal_amounts(&table).await, vec![Some(-70)], "{together}");
+        compact(&table).await;
+        assert_eq!(decimal_amounts(&table).await, vec![Some(-70)], "{together}");
+    }
+
+    // A checked sum fails the write, also when only the value before the
+    // retraction makes it overflow.
+    for (stored, max) in [(0, i64::MAX), (5, i64::MAX)] {
+        let table = table_with(false, &CHECKED_SUM).await;
+        write(&table, &[(Insert, stored, Some(1))], false).await;
+        let rows = vec![
+            (UpdateBefore, stored, Some(2)),
+            (UpdateAfter, max, Some(3)),
+            (Insert, 1, Some(4)),
+            (Insert, -1, Some(5)),
+        ];
+        let error = write_batches(table.clone(), vec![rows]).await.unwrap_err();
+        assert!(error.to_string().contains("overflowed"), "{error}");
+        assert_eq!(amounts(&table).await, vec![Some(stored)]);
+    }
+}
+
+/// A removing DELETE leaves its own value in the sum, so the rows after it can
+/// overflow although their sum alone fits.
+#[tokio::test]
+async fn overflow_after_a_removing_delete() {
+    let rows = [
+        (UpdateBefore, -3, 2),
+        (Delete, 99, 3),
+        (UpdateAfter, 99, 4),
+        (UpdateBefore, 99, 5),
+        (UpdateAfter, 1, 6),
+    ];
+    for together in [true, false] {
+        let table = decimal_table_with(2, &REMOVE_ON_SEQ).await;
+        write_decimal(&table, 2, &[(Insert, -3, 1)]).await;
+        if together {
+            write_decimal(&table, 2, &rows).await;
+        } else {
+            for row in rows {
+                write_decimal(&table, 2, &[row]).await;
+            }
+        }
+        assert_eq!(decimal_amounts(&table).await, vec![Some(-98)], "{together}");
+        compact(&table).await;
+        assert_eq!(decimal_amounts(&table).await, vec![Some(-98)], "{together}");
+    }
+}
+
+/// A flush keeps up to 16 rows of a key whose merged sum would not fit, and
+/// fails with more, instead of storing another amount.
+#[tokio::test]
+async fn overflowing_flush_with_history_is_exact_or_fails() {
+    for retractions in [14, 15] {
+        let mut rows = vec![(Insert, 80, 1), (Insert, 80, 2)];
+        rows.extend((0..retractions).map(|i| (UpdateBefore, 1, 3 + i)));
+        let table = decimal_table_with(2, &[("write-only", "true")]).await;
+        write_decimal(&table, 2, &[(Insert, -80, 0)]).await;
+        let written = try_write_decimal(&table, 2, &rows).await;
+        if retractions == 15 {
+            let error = written.unwrap_err();
+            assert!(error.to_string().contains("further files"), "{error}");
+            assert_eq!(decimal_amounts(&table).await, vec![Some(-80)]);
+            // Smaller commits work, as the message says.
+            for rows in rows.chunks(10) {
+                write_decimal(&table, 2, rows).await;
+            }
+        }
+        let expected = vec![Some(80 - i128::from(retractions))];
+        assert_eq!(decimal_amounts(&table).await, expected);
+        compact(&table).await;
+        assert_eq!(decimal_amounts(&table).await, expected);
+    }
+}
+
+/// Records the data manifests that are opened.
+#[derive(Debug)]
+struct ManifestCounter {
+    operator: opendal::Operator,
+    opened: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+#[async_trait::async_trait]
+impl paimon::io::FileIOProvider for ManifestCounter {
+    async fn create(&self, path: &str) -> paimon::Result<(opendal::Operator, String)> {
+        let name = path.rsplit('/').next().unwrap();
+        if name.starts_with("manifest-") && !name.starts_with("manifest-list-") {
+            self.opened.lock().unwrap().insert(name.to_string());
+        }
+        let relative = path.strip_prefix("memory:/").unwrap();
+        Ok((self.operator.clone(), relative.to_string()))
+    }
+}
+
+/// An append opens the earlier data manifests only when the manifest list
+/// does not rule out that its bucket holds too many files.
+#[tokio::test]
+async fn an_ordinary_append_opens_no_earlier_data_manifest() {
+    let counter = Arc::new(ManifestCounter {
+        operator: opendal::Operator::from_config(opendal::services::MemoryConfig::default())
+            .unwrap(),
+        opened: Default::default(),
+    });
+    let file_io = paimon::io::FileIOBuilder::new("application-storage")
+        .with_provider(counter.clone())
+        .build()
+        .unwrap();
+    let schema = Schema::builder()
+        .primary_key(["id", "amount"])
+        .partition_keys(["id"])
+        .option("bucket", "1")
+        .option("write-only", "true")
+        .option("merge-engine", "partial-update")
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column("amount", DataType::BigInt(BigIntType::with_nullable(false)))
+        .column("seq", DataType::Int(IntType::new()))
+        .build()
+        .unwrap();
+    let path = "memory:/pu-append-manifests";
+    let table = Table::new(
+        file_io.clone(),
+        paimon::catalog::Identifier::new("default", "append_manifests"),
+        path.to_string(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    setup_dirs(&file_io, path).await;
+    persist_table_schema(&file_io, path, table.schema()).await;
+    // Commits one row for each partition and returns the earlier data
+    // manifests that the commit opened.
+    let append = |ids: std::ops::Range<i32>, seq: i32| {
+        let (table, counter) = (table.clone(), counter.clone());
+        async move {
+            let builder = table.new_write_builder();
+            let mut writer = builder.new_write().unwrap();
+            for id in ids {
+                let batch = keyed_batch(id, &[(Insert, i64::from(seq), Some(seq))], true);
+                writer.write_arrow_batch(&batch).await.unwrap();
+            }
+            let messages = writer.prepare_commit().await.unwrap();
+            let earlier = manifests(&table).await;
+            counter.opened.lock().unwrap().clear();
+            builder.new_commit().commit(messages).await.unwrap();
+            let opened = counter.opened.lock().unwrap().clone();
+            opened.intersection(&earlier).count()
+        }
+    };
+    for id in 0..13 {
+        assert_eq!(append(id..id + 1, 1).await, 0, "partition {id}");
+    }
+    for seq in 2..6 {
+        assert_eq!(append(0..1, seq).await, 0, "sequence {seq}");
+    }
+    // 300 more files, all in partitions 1000 to 1299.
+    append(1000..1300, 1).await;
+    assert_eq!(append(2000..2001, 1).await, 0);
+    assert_eq!(append(1000..1001, 2).await, 1);
+}
+
+/// The names of the data manifests that the latest snapshot lists.
+async fn manifests(table: &Table) -> std::collections::HashSet<String> {
+    let directory = format!("{}/manifest", table.location());
+    table
+        .file_io()
+        .list_status(&directory)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|status| status.path.rsplit('/').next().map(str::to_string))
+        .collect()
 }
 
 /// Retractions that clear a value merge into one, however many there are.

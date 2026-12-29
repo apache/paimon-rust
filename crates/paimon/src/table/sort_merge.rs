@@ -180,13 +180,19 @@ struct MergeMode {
 /// group.
 #[derive(Default)]
 struct FlushCheck {
+    /// Whether a checked sum that overflows fails the write, as it does
+    /// without retractions. Otherwise its rows are kept.
+    fail_on_overflow: bool,
     /// The index of the first row that removed the row under
     /// `partial-update.remove-record-on-sequence-group`.
     first_reset: Option<usize>,
     /// The index of the last such row.
     last_reset: Option<usize>,
-    /// Whether an aggregate result does not hold its exact value.
+    /// Whether one row cannot replace the rows.
     inexact: bool,
+    /// Whether a sum left its type after the last removal, or at all when
+    /// nothing removed the row.
+    overflowed: bool,
     /// The index of the first add.
     first_add: Option<usize>,
     /// Whether retractions before the first add found no value to retract
@@ -201,14 +207,15 @@ struct FlushCheck {
 enum FlushMerge {
     /// The group as one row.
     Merged(MergeResult),
-    /// The rows at these indexes removed the row first and last.
-    RemovedAt(usize, usize),
+    /// The rows at these indexes removed the row first and last, and whether
+    /// a sum overflows after the last one.
+    RemovedAt(usize, usize, bool),
     /// A retraction after the add at this index holds a higher sequence.
     RevivesDifferently(usize),
     /// The rows before this add retract what earlier files hold.
     RetractsBefore(usize),
-    /// One row cannot hold the exact result, with the index of the first add.
-    Inexact(Option<usize>),
+    /// One row cannot replace the rows.
+    Inexact,
 }
 
 fn is_add(row: &MergeRow) -> bool {
@@ -885,12 +892,13 @@ impl PartialUpdateMergeFunction {
     ///   or `last_value` applies to the value of the earlier files. They are
     ///   merged separately from the adds after them, or written as they are
     ///   when one retraction cannot replay them.
-    /// - A merged aggregate does not fit its type, such as a sum of
-    ///   retractions beyond a DECIMAL precision. Its rows are written as they
-    ///   are.
+    /// - A running value of a DECIMAL or checked integer sum leaves its type.
+    ///   Where that happens depends on the value in earlier files, so the
+    ///   rows are written as they are. A checked sum that also overflows from
+    ///   the first retracted value fails the write.
     ///
     /// A later read merges these rows as it merges separate commits. Stops
-    /// once there are more than `max` segments.
+    /// once there are more than `max` segments, and the write then fails.
     pub(super) fn flush_segments(
         &self,
         rows: &[MergeRow],
@@ -899,6 +907,14 @@ impl PartialUpdateMergeFunction {
         output_schema: &SchemaRef,
         max: usize,
     ) -> crate::Result<Vec<FlushSegment>> {
+        if rows.iter().all(is_add) || !self.sequence_group_enabled || self.ignore_delete {
+            let merged =
+                self.merge_unreduced(rows, batch_buffer, source_output_col_indices, output_schema)?;
+            return Ok(vec![FlushSegment {
+                len: rows.len(),
+                merged: Some(merged),
+            }]);
+        }
         let mut segments = Vec::new();
         self.split_flush_rows(
             rows,
@@ -906,11 +922,15 @@ impl PartialUpdateMergeFunction {
             source_output_col_indices,
             output_schema,
             max,
+            true,
             &mut segments,
         )?;
         Ok(segments)
     }
 
+    /// `whole_group` is set for all rows of the group, and not for its parts.
+    /// A checked sum that overflows in the whole group fails.
+    #[allow(clippy::too_many_arguments)]
     fn split_flush_rows(
         &self,
         rows: &[MergeRow],
@@ -918,6 +938,7 @@ impl PartialUpdateMergeFunction {
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
         max: usize,
+        whole_group: bool,
         segments: &mut Vec<FlushSegment>,
     ) -> crate::Result<()> {
         let split = |rows: &[MergeRow], segments: &mut Vec<FlushSegment>| {
@@ -927,8 +948,12 @@ impl PartialUpdateMergeFunction {
                 source_output_col_indices,
                 output_schema,
                 max,
+                false,
                 segments,
             )
+        };
+        let keep = |rows: &[MergeRow], segments: &mut Vec<FlushSegment>| {
+            segments.extend(rows.iter().map(|_| FlushSegment::single()));
         };
         if rows.is_empty() || segments.len() > max {
             return Ok(());
@@ -937,27 +962,26 @@ impl PartialUpdateMergeFunction {
             segments.push(FlushSegment::single());
             return Ok(());
         }
-        let merge = |rows: &[MergeRow]| {
-            self.merge_unreduced(rows, batch_buffer, source_output_col_indices, output_schema)
-        };
-        if rows.iter().all(is_add) || !self.sequence_group_enabled || self.ignore_delete {
-            segments.push(FlushSegment {
-                len: rows.len(),
-                merged: Some(merge(rows)?),
-            });
-            return Ok(());
-        }
         match self.merge_flush_group(
             rows,
             batch_buffer,
             source_output_col_indices,
             output_schema,
+            whole_group,
         )? {
             FlushMerge::Merged(result) => segments.push(FlushSegment {
                 len: rows.len(),
                 merged: Some(result),
             }),
-            FlushMerge::RemovedAt(first, last) => {
+            FlushMerge::RemovedAt(first, last, overflows_after) => {
+                // The rows after the last removal add to the value it holds.
+                let after_last = |segments: &mut Vec<FlushSegment>| {
+                    if overflows_after {
+                        keep(&rows[last + 1..], segments);
+                        return Ok(());
+                    }
+                    split(&rows[last + 1..], segments)
+                };
                 // The rows before the last removal can merge into one row,
                 // then the removing DELETE and the rows after it.
                 if first < last {
@@ -972,13 +996,16 @@ impl PartialUpdateMergeFunction {
                             merged: Some(merged),
                         });
                         segments.push(FlushSegment::single());
-                        return split(&rows[last + 1..], segments);
+                        return after_last(segments);
                     }
                 }
-                let removed = first;
-                split(&rows[..removed], segments)?;
+                split(&rows[..first], segments)?;
                 segments.push(FlushSegment::single());
-                split(&rows[removed + 1..], segments)?;
+                if first < last {
+                    split(&rows[first + 1..], segments)?;
+                } else {
+                    after_last(segments)?;
+                }
             }
             FlushMerge::RetractsBefore(first_add) => {
                 split(&rows[..first_add], segments)?;
@@ -989,24 +1016,7 @@ impl PartialUpdateMergeFunction {
                 split(&rows[..=last_add], segments)?;
                 split(&rows[last_add + 1..], segments)?;
             }
-            FlushMerge::Inexact(Some(first_add)) => {
-                // A checked sum that overflows from the first add on fails
-                // the write, rather than every later read.
-                let merged = merge(&rows[first_add..])?;
-                if first_add == 0 && rows.len() > max {
-                    // Too many rows to keep for a DECIMAL sum that overflowed:
-                    // the sum restarts within the flush instead.
-                    segments.push(FlushSegment {
-                        len: rows.len(),
-                        merged: Some(merged),
-                    });
-                } else {
-                    segments.extend(rows.iter().map(|_| FlushSegment::single()));
-                }
-            }
-            FlushMerge::RevivesDifferently(_) | FlushMerge::Inexact(None) => {
-                segments.extend(rows.iter().map(|_| FlushSegment::single()))
-            }
+            FlushMerge::RevivesDifferently(_) | FlushMerge::Inexact => keep(rows, segments),
         }
         Ok(())
     }
@@ -1017,8 +1027,12 @@ impl PartialUpdateMergeFunction {
         batch_buffer: &[BufferedBatch],
         source_output_col_indices: &[usize],
         output_schema: &SchemaRef,
+        whole_group: bool,
     ) -> crate::Result<FlushMerge> {
-        let mut check = FlushCheck::default();
+        let mut check = FlushCheck {
+            fail_on_overflow: whole_group,
+            ..FlushCheck::default()
+        };
         let result = self
             .merge_rows(
                 rows,
@@ -1029,22 +1043,22 @@ impl PartialUpdateMergeFunction {
                 Some(&mut check),
             )
             .and_then(Self::unpicked);
+        if whole_group && result.is_err() {
+            return result.map(FlushMerge::Merged);
+        }
         match check {
             FlushCheck {
                 first_reset: Some(first),
                 last_reset: Some(last),
+                overflowed,
                 ..
-            } => Ok(FlushMerge::RemovedAt(first, last.max(first))),
+            } => Ok(FlushMerge::RemovedAt(first, last, overflowed)),
             FlushCheck {
                 retracted_before: true,
                 first_add: Some(first_add),
                 ..
             } => Ok(FlushMerge::RetractsBefore(first_add)),
-            FlushCheck {
-                inexact: true,
-                first_add,
-                ..
-            } => Ok(FlushMerge::Inexact(first_add)),
+            FlushCheck { inexact: true, .. } => Ok(FlushMerge::Inexact),
             FlushCheck {
                 revives_differently: Some(last_add),
                 ..
@@ -1110,7 +1124,6 @@ impl PartialUpdateMergeFunction {
             return Ok(None);
         }
         let mut check = FlushCheck::default();
-        // A checked sum may overflow only because the DELETEs do not reset it.
         let Ok(result) = self.merge_rows(
             rows,
             batch_buffer,
@@ -1196,6 +1209,7 @@ impl PartialUpdateMergeFunction {
         };
         if let Some(aggregators) = aggregators.as_mut() {
             for aggregator in aggregators.iter_mut().flatten() {
+                aggregator.follow_flush(flush.as_ref().map(|flush| flush.fail_on_overflow));
                 aggregator.reset();
             }
         }
@@ -1579,6 +1593,12 @@ impl PartialUpdateMergeFunction {
                             && !add_at_max[index]
                     });
             flush.first_add = first_add;
+            flush.overflowed = aggregators.as_ref().is_some_and(|aggregators| {
+                aggregators
+                    .iter()
+                    .flatten()
+                    .any(|aggregator| !aggregator.result_is_exact(only_retractions))
+            });
             // One INSERT cannot replay retractions that found no value, so
             // the flush writes them apart from the adds, unless a later
             // removing DELETE retracts the value again.
@@ -1588,14 +1608,7 @@ impl PartialUpdateMergeFunction {
             }
             // Nor can one retraction when an aggregate cannot replay them: a
             // DELETE would also lose the sum's retractions.
-            let inexact = (retraction_lost && !replayable_retractions)
-                || aggregators.as_ref().is_some_and(|aggregators| {
-                    aggregators
-                        .iter()
-                        .flatten()
-                        .any(|aggregator| !aggregator.result_is_exact(only_retractions))
-                });
-            if inexact {
+            if flush.overflowed || (retraction_lost && !replayable_retractions) {
                 flush.inexact = true;
                 return Ok(PickedMerge::Result(MergeResult::Omit));
             }

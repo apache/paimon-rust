@@ -2906,7 +2906,9 @@ impl TableCommit {
     /// `MAX_MERGE_INPUT_STREAMS` sorted runs, so a publication that adds
     /// files to a partial-update bucket fails when the bucket would then hold
     /// more, unless it already did. Every attempt counts the latest snapshot,
-    /// and an overwrite counts only the files it keeps.
+    /// and an overwrite counts only the files it keeps. Data manifests are
+    /// only read when the manifest list does not show that the bucket holds
+    /// few enough files.
     async fn check_merge_fan_in(
         &self,
         latest_snapshot: &Option<Snapshot>,
@@ -2928,13 +2930,46 @@ impl TableCommit {
         if buckets.is_empty() {
             return Ok(());
         }
+        let limit = super::table_read::MAX_MERGE_INPUT_STREAMS;
         let scanned;
-        let base = match base {
-            Some(base) => base,
-            None => {
-                scanned = self
-                    .scan_changed_partition_entries(latest_snapshot, entries)
-                    .await?;
+        let base = match (base, latest_snapshot) {
+            (Some(base), _) => base,
+            (None, None) => &[],
+            (None, Some(snapshot)) => {
+                let manifests = self.snapshot_manager.read_data_manifests(snapshot).await?;
+                let active: i64 = manifests
+                    .iter()
+                    .map(|manifest| manifest.num_added_files() - manifest.num_deleted_files())
+                    .sum();
+                let filter =
+                    self.build_entries_partition_filter(&entries.iter().collect::<Vec<_>>())?;
+                let partition_fields = self.table.schema().partition_fields();
+                let manifests = manifests
+                    .into_iter()
+                    .filter(|manifest| {
+                        filter.as_ref().is_none_or(|filter| {
+                            filter.matches_manifest(manifest, &partition_fields)
+                        }) && match (manifest.min_bucket(), manifest.max_bucket()) {
+                            (Some(min), Some(max)) => buckets
+                                .iter()
+                                .any(|(_, bucket)| (min..=max).contains(bucket)),
+                            _ => true,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let added: i64 = manifests
+                    .iter()
+                    .map(ManifestFileMeta::num_added_files)
+                    .sum();
+                if active.min(added) + entries.len() as i64 <= limit as i64 {
+                    return Ok(());
+                }
+                scanned = super::snapshot_manifest::read_manifest_entries(
+                    &self.snapshot_manager,
+                    &manifests,
+                    filter.as_ref(),
+                )
+                .await?;
                 &scanned
             }
         };
@@ -2964,7 +2999,6 @@ impl TableCommit {
                 .collect::<HashMap<_, _>>()
         };
         let before = runs(base.to_vec());
-        let limit = super::table_read::MAX_MERGE_INPUT_STREAMS;
         for (key, after) in runs(base.iter().chain(entries).cloned().collect()) {
             // A bucket that already held more stays as it was before this check.
             if after > limit && before.get(&key).is_none_or(|before| *before <= limit) {
