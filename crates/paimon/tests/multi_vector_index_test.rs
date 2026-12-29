@@ -636,11 +636,9 @@ async fn planning_rejects_conflicting_legacy_metrics_before_dispatch() {
     }
 }
 
-#[tokio::test]
-async fn raw_worker_uses_metric_from_selected_partition() {
-    use paimon::spec::{Datum, IndexManifest, IntType, PredicateBuilder};
+async fn partitioned_metric_table(path: &str) -> Table {
+    use paimon::spec::IntType;
 
-    let path = "memory:/partitioned-metrics";
     let schema = vector_schema()
         .column("pt", DataType::Int(IntType::new()))
         .partition_keys(["pt"])
@@ -649,56 +647,106 @@ async fn raw_worker_uses_metric_from_selected_partition() {
     let (io, table) = memory_table(path, TableSchema::new(0, &schema));
     setup_dirs(&io, path).await;
     persist_table_schema(&io, path, table.schema()).await;
-    let batch = |pt: i32| {
-        RecordBatch::try_from_iter([
-            ("embedding", metric_batch().column(0).clone()),
-            (
-                "pt",
-                Arc::new(arrow_array::Int32Array::from(vec![pt; 2])) as arrow_array::ArrayRef,
-            ),
-        ])
-        .unwrap()
-    };
-    write_batch(&table, &batch(0)).await;
-    write_batch(&table, &batch(1)).await;
-    let (manifest, mut entries) = legacy_metric_manifest(&table, &batch(1)).await;
-    let search = |pt, start| {
-        let mut query = table.new_vector_search_builder();
-        query
-            .with_vector_column("embedding")
-            .with_query_vector(vec![1.])
-            .with_limit(2)
-            .with_row_range(paimon::table::RowRange::new(start, start + 1))
-            .with_filter(
-                PredicateBuilder::new(table.schema().fields())
-                    .equal("pt", Datum::Int(pt))
-                    .unwrap(),
-            )
-            .with_options(HashMap::from([(
-                "vector-index.search-mode".into(),
-                "full".into(),
-            )]));
-        query
-    };
+    table
+}
+
+fn partition_batch(pt: i32) -> RecordBatch {
+    RecordBatch::try_from_iter([
+        ("embedding", metric_batch().column(0).clone()),
+        (
+            "pt",
+            Arc::new(arrow_array::Int32Array::from(vec![pt; 2])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap()
+}
+
+fn partition_search(
+    table: &Table,
+    pt: Option<i32>,
+    start: i64,
+) -> paimon::table::VectorSearchBuilder<'_> {
+    use paimon::spec::{Datum, PredicateBuilder};
+
+    let mut query = table.new_vector_search_builder();
+    query
+        .with_vector_column("embedding")
+        .with_query_vector(vec![1.])
+        .with_limit(2)
+        .with_row_range(paimon::table::RowRange::new(start, start + 1))
+        .with_options(HashMap::from([(
+            "vector-index.search-mode".into(),
+            "full".into(),
+        )]));
+    if let Some(pt) = pt {
+        query.with_filter(
+            PredicateBuilder::new(table.schema().fields())
+                .equal("pt", Datum::Int(pt))
+                .unwrap(),
+        );
+    }
+    query
+}
+
+async fn assert_raw_scores(
+    query: paimon::table::VectorSearchBuilder<'_>,
+    ids: [u64; 2],
+    scores: [f32; 2],
+) {
+    let plan = query.new_scan().unwrap().plan().await.unwrap();
+    let wire = serde_json::to_vec(&raw_only_plan(&plan)).unwrap();
+    for work in [plan, serde_json::from_slice(&wire).unwrap()] {
+        let result = query.new_read().unwrap().read(work).await.unwrap();
+        let hits = result.row_ids().unwrap();
+        assert_eq!(hits.row_ids, ids);
+        assert_eq!(hits.scores, scores);
+    }
+}
+
+#[tokio::test]
+async fn raw_worker_ignores_empty_partition_router() {
+    let table = partitioned_metric_table("memory:/empty-partition-router").await;
+    write_batch(&table, &partition_batch(1)).await;
+    let batch = partition_batch(2);
+    let nulls = arrow_array::new_null_array(batch.column(0).data_type(), 2);
+    let empty = RecordBatch::try_from_iter([("embedding", nulls), ("pt", batch.column(1).clone())])
+        .unwrap();
+    write_batch(&table, &empty).await;
+    build_centroid(&table, "inner_product").await;
+    assert!(automatic_files(&table)
+        .await
+        .iter()
+        .any(|e| e.index_file.file_size == 0 && e.index_file.file_name.contains("training-model")));
+    write_batch(&table, &batch).await;
+
+    for pt in [None, Some(2)] {
+        assert_raw_scores(partition_search(&table, pt, 4), [5, 4], [8., 2.]).await;
+    }
+}
+
+#[tokio::test]
+async fn raw_worker_uses_metric_from_selected_partition() {
+    use paimon::spec::IndexManifest;
+
+    let table = partitioned_metric_table("memory:/partitioned-metrics").await;
+    write_batch(&table, &partition_batch(0)).await;
+    write_batch(&table, &partition_batch(1)).await;
+    let (manifest, mut entries) = legacy_metric_manifest(&table, &partition_batch(1)).await;
     for _ in 0..2 {
-        IndexManifest::write(&io, &manifest, &entries)
+        IndexManifest::write(table.file_io(), &manifest, &entries)
             .await
             .unwrap();
-        let query = search(1, 4);
-        let plan = query.new_scan().unwrap().plan().await.unwrap();
-        let wire = serde_json::to_vec(&raw_only_plan(&plan)).unwrap();
-        for work in [plan, serde_json::from_slice(&wire).unwrap()] {
-            let result = query.new_read().unwrap().read(work).await.unwrap();
-            let hits = result.row_ids().unwrap();
-            assert_eq!(hits.row_ids, vec![4, 5]);
-            assert_eq!(hits.scores, vec![0.5, 0.02]);
-        }
+        assert_raw_scores(partition_search(&table, Some(1), 4), [4, 5], [0.5, 0.02]).await;
         entries.reverse();
     }
 
     // No local shard can disambiguate the column metric for a new partition.
-    write_batch(&table, &batch(2)).await;
-    let error = search(2, 6).execute().await.err().unwrap();
+    write_batch(&table, &partition_batch(2)).await;
+    let error = partition_search(&table, Some(2), 6)
+        .execute()
+        .await
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("different metrics"), "{error}");
 }
 

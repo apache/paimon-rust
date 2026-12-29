@@ -2524,15 +2524,17 @@ async fn resolve_missing_metric(
 
     let entries = read_vector_index_entries(table).await?;
     let all = vector_candidates(&entries, field_id);
-    let mut selected = Vec::new();
+    let mut candidates = Vec::new();
     if let Some(partition) = filter.and_then(|p| vector_partition_filter(table, p)) {
+        let mut selected = Vec::new();
         for entry in &all {
             if partition.matches_entry(&entry.partition)? {
                 selected.push(*entry);
             }
         }
-        // With no shard in this partition, only an unambiguous column metric is safe.
-        if selected.is_empty()
+        // An empty centroid router does not establish a partition metric.
+        candidates = centroid::plan(&selected)?.0;
+        if candidates.is_empty()
             && super::vector_search_common::find_metric_conflict(table, all.clone(), None)
                 .await?
                 .is_some()
@@ -2543,8 +2545,9 @@ async fn resolve_missing_metric(
             });
         }
     }
-    let candidates = if selected.is_empty() { all } else { selected };
-    let (candidates, _) = centroid::plan(&candidates)?;
+    if candidates.is_empty() {
+        candidates = centroid::plan(&all)?.0;
+    }
     for entry in candidates {
         if let Some(metric) =
             read_persisted_vector_metric(table.file_io(), table.location(), entry).await?
