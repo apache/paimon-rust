@@ -18,6 +18,7 @@
 use pyo3::prelude::*;
 
 mod arrow_input;
+mod batch_shuffle;
 mod blob;
 mod blob_batch;
 mod blob_uri_reader;

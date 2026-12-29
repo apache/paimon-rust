@@ -659,10 +659,39 @@ fn decimal_seed_words(seed: &str) -> crate::Result<Vec<u32>> {
     Ok(words)
 }
 
+#[cfg(feature = "internal-api")]
+impl PythonRandom {
+    pub fn from_decimal_seed(seed: &str) -> crate::Result<Self> {
+        Ok(Self::new(&decimal_seed_words(seed)?))
+    }
+
+    /// CPython's version 2 string seed for distributed workers.
+    pub fn from_string_seed(seed: &str) -> Self {
+        use sha2::{Digest, Sha512};
+        let mut bytes = seed.as_bytes().to_vec();
+        bytes.extend_from_slice(&Sha512::digest(seed.as_bytes()));
+        let words = bytes
+            .rchunks(4)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .fold(0u32, |value, &byte| (value << 8) | u32::from(byte))
+            })
+            .collect::<Vec<_>>();
+        Self::new(&words)
+    }
+
+    /// Replace a uniformly selected slot in a non-empty shuffle buffer.
+    pub fn exchange<T>(&mut self, buffer: &mut [T], incoming: &mut T) {
+        let slot = self.randbelow(buffer.len());
+        std::mem::swap(&mut buffer[slot], incoming);
+    }
+}
+
 /// MT19937 plus CPython's integer-seed and `_randbelow_with_getrandbits`
 /// conventions. Only up to 64 random bits are needed because slice lengths are
 /// Rust `usize` values.
-struct PythonRandom {
+pub struct PythonRandom {
     state: [u32; 624],
     index: usize,
 }
@@ -753,7 +782,7 @@ impl PythonRandom {
         }
     }
 
-    fn shuffle<T>(&mut self, values: &mut [T]) {
+    pub fn shuffle<T>(&mut self, values: &mut [T]) {
         for index in (1..values.len()).rev() {
             let other = self.randbelow(index + 1);
             values.swap(index, other);
