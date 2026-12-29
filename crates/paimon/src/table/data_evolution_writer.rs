@@ -694,12 +694,8 @@ impl DataEvolutionDeleteWriter {
 
         let mut deletes_by_bucket: BTreeMap<(Vec<u8>, i32), BucketDeletePlan> = BTreeMap::new();
         for row_id in &self.row_ids {
-            let file_range = find_delete_owning_file(&file_index, *row_id).ok_or_else(|| {
-                crate::Error::DataInvalid {
-                    message: format!("No file found for _ROW_ID {row_id}"),
-                    source: None,
-                }
-            })?;
+            let file_range = find_delete_owning_file(&file_index, *row_id)
+                .ok_or_else(|| missing_row_id(*row_id))?;
             let local_position = u64::try_from(row_id - file_range.first_row_id).map_err(|_| {
                 crate::Error::DataInvalid {
                     message: format!(
@@ -835,6 +831,13 @@ fn find_owning_file(file_index: &[FileRowRange], row_id: i64) -> Option<(usize, 
     }
 }
 
+fn missing_row_id(row_id: i64) -> crate::Error {
+    crate::Error::DataInvalid {
+        message: format!("No file found for _ROW_ID {row_id} (does not belong to any valid range)"),
+        source: None,
+    }
+}
+
 fn group_matched_rows_by_file(
     matched_batches: &[RecordBatch],
     file_index: &[FileRowRange],
@@ -849,17 +852,14 @@ fn group_matched_rows_by_file(
         for row_idx in 0..batch.num_rows() {
             let row_id = row_id_col.value(row_idx);
             let (file_pos, file_range) =
-                find_owning_file(file_index, row_id).ok_or_else(|| crate::Error::DataInvalid {
-                    message: format!("No file found for _ROW_ID {row_id}"),
-                    source: None,
-                })?;
+                find_owning_file(file_index, row_id).ok_or_else(|| missing_row_id(row_id))?;
 
             let offset = (row_id - file_range.first_row_id) as usize;
             if !seen_updates.insert((file_pos, offset)) {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
-                        "row_offset {offset} has duplicate UPDATE operations; \
-                         this may indicate a many-to-many join in the MERGE source"
+                        "duplicate _ROW_ID {row_id} caused duplicate UPDATE operations at offset {offset}. \
+                         This may indicate a many-to-many join in the MERGE source"
                     ),
                     source: None,
                 });
@@ -1181,10 +1181,7 @@ impl RowIdFileIndex {
     pub(super) fn first_row_id_for(&self, row_id: i64) -> Result<i64> {
         find_owning_file(&self.files, row_id)
             .map(|(_, file)| file.first_row_id)
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: format!("No file found for _ROW_ID {row_id}"),
-                source: None,
-            })
+            .ok_or_else(|| missing_row_id(row_id))
     }
 
     pub(super) fn matched_first_row_ids(&self, batches: &[RecordBatch]) -> Result<HashSet<i64>> {
