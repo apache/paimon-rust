@@ -1965,6 +1965,18 @@ pub struct Plan {
     scan_stats: super::ScanStats,
 }
 
+/// Route mutations against complete file groups, as with Java IndexedSplit.dataSplit().
+/// Reads keep their row selection. The mutation baseline still goes through all
+/// of RowIdPlan's snapshot, file group and deletion-vector checks.
+#[cfg(any(feature = "internal-api", test))]
+pub fn row_id_plan_for_scan(mut plan: Plan) -> crate::Result<super::RowIdPlan> {
+    for split in &mut plan.splits {
+        split.row_ranges = None;
+        split.scores = None;
+    }
+    super::RowIdPlan::from_plan(plan)
+}
+
 impl Plan {
     /// Restore a captured plan from its snapshot and typed splits.
     ///
@@ -2148,6 +2160,28 @@ mod tests {
             split.row_ranges.as_ref().unwrap(),
             cloned.row_ranges.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn routing_drops_only_the_selection_and_keeps_the_captured_metadata() {
+        let selected = split(vec![file("a.parquet", 10, Some(0))], true)
+            .with_selected_row_ranges(vec![RowRange::new(2, 3)])
+            .with_scores(vec![1.0, 2.0])
+            .unwrap();
+        let scan = Plan::from_splits(Some(1), vec![selected]);
+        let routing = row_id_plan_for_scan(scan.clone()).unwrap();
+        assert_eq!(routing.snapshot_id(), Some(1));
+        let full = &routing.plan().splits()[0];
+        assert!(full.row_ranges().is_none());
+        assert!(full.scores().is_none());
+        assert_eq!(full.row_count(), 10);
+        let original = &scan.splits()[0];
+        assert_eq!(original.row_count(), 2);
+        assert_eq!(original.scores().unwrap(), &[1.0, 2.0]);
+        assert!(Arc::ptr_eq(&original.data_files, &full.data_files));
+        assert!(crate::table::RowIdPlan::from_plan(scan).is_err());
+        assert_eq!(routing.groups()[0].0, 0);
+        assert_eq!(routing.groups()[0].1, 9);
     }
 
     #[test]

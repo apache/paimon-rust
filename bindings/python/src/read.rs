@@ -1669,7 +1669,8 @@ impl PyRowIdPlan {
     #[new]
     fn new(plan: &PyPlan) -> PyResult<Self> {
         Ok(Self {
-            inner: paimon::table::RowIdPlan::from_plan(plan.inner.clone()).map_err(to_py_err)?,
+            inner: paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
+                .map_err(to_py_err)?,
         })
     }
 
@@ -2426,12 +2427,16 @@ selected = routing.select(ids)
 assert selected.snapshot_id() == 2 and len(selected) == 2
 assert sum(split.row_count() for split in selected.splits()) == 3
 assert routing.route(pa.array([2], type=pa.int64())).to_pylist() == [2]
-try:
-    RowIdPlan(selected)
-except ValueError as error:
-    assert 'without row selection' in str(error)
-else:
-    raise AssertionError('A read selection must not become a mutation plan')
+
+# Recapturing a partial read routes the entire selected group, without
+# changing the row ranges used for reading or adding other file groups.
+partial = routing.select(pa.array([1], type=pa.int64()))
+recaptured = RowIdPlan(partial)
+assert recaptured.snapshot_id() == partial.snapshot_id() == 2
+assert len(recaptured) == 1
+assert recaptured.route(pa.array([0, 1], type=pa.int64())).to_pylist() == [0, 0]
+assert recaptured.plan().splits()[0].row_ranges() is None
+assert partial.splits()[0].row_ranges() == [(1, 1)]
 
 for operation in [routing.route, routing.route_by_bucket, routing.select]:
     for invalid, error_type in [(pa.array([None], type=pa.int64()), ValueError),
