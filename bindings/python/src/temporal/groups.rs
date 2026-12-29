@@ -161,6 +161,26 @@ impl TemporalWindows {
         Ok(self.indices.to_data().to_pyarrow(py)?.unbind())
     }
 
+    fn aggregate_batch(
+        &self,
+        py: Python<'_>,
+        values: &Bound<'_, PyAny>,
+        aggregations: Vec<(String, String, String)>,
+    ) -> PyResult<Py<PyAny>> {
+        let batch = super::payload(values, self.indices.len())?;
+        let result = py.detach(|| {
+            let mut outputs = Vec::with_capacity(aggregations.len());
+            for (alias, name, op) in aggregations {
+                let column = batch
+                    .column_by_name(&name)
+                    .ok_or_else(|| invalid(format!("Unknown payload column {name}")))?;
+                outputs.push((alias, self.reduce(column, &op)?));
+            }
+            RecordBatch::try_from_iter(outputs).map_err(invalid)
+        })?;
+        Ok(result.to_pyarrow(py)?.unbind())
+    }
+
     fn aggregate(
         &self,
         py: Python<'_>,
