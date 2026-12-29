@@ -122,11 +122,6 @@ impl TableUpsert {
         if keys.is_empty() {
             return Err(invalid("upsert keys must not be empty"));
         }
-        if !CoreOptions::new(table.schema().options()).data_evolution_enabled() {
-            return Err(invalid(
-                "upsert_by_key requires 'data-evolution.enabled' = 'true'.",
-            ));
-        }
         // PyPaimon matches independently within each source partition, even
         // when callers omit partition columns from their upsert keys.
         for partition in table.schema().partition_keys() {
@@ -158,7 +153,7 @@ impl TableUpsert {
         }
         // Reuse the row-ID writer's precondition and column-path checks.
         let _validated_update =
-            super::DataEvolutionWriter::for_row_id(table, update_columns.clone())?;
+            super::DataEvolutionWriter::for_upsert(table, update_columns.clone())?;
         Ok(Self {
             table: table.clone(),
             commit_user,
@@ -563,7 +558,7 @@ impl TableUpsert {
         let mut messages = Vec::new();
         let result: crate::Result<()> = async {
             if !matched_indices.is_empty() {
-                let mut update = super::DataEvolutionWriter::for_row_id(
+                let mut update = super::DataEvolutionWriter::for_upsert(
                     &self.table,
                     self.update_columns.clone(),
                 )?;

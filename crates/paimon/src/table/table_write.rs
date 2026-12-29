@@ -1235,9 +1235,10 @@ impl TableWrite {
                 table_field_count.to_string()
             };
             return Err(crate::Error::WriteSchemaMismatch {
-                message: format!(
-                    "write batch schema field count mismatch: expected {expected_count}, actual {actual_field_count}; first mismatch at index {mismatch_index}: expected {expected_field}, actual {actual_field}"
-                ),
+                message: "write batch schema field count mismatch".into(),
+                source: format!(
+                    "expected {expected_count}, actual {actual_field_count}; first mismatch at index {mismatch_index}: expected {expected_field}, actual {actual_field}"
+                ).into(),
             });
         }
 
@@ -1245,11 +1246,13 @@ impl TableWrite {
             let actual_field = actual_schema.field(index);
             if actual_field.name() != expected_field.name() {
                 return Err(crate::Error::WriteSchemaMismatch {
-                    message: format!(
-                        "write batch schema field name mismatch at index {index}: expected '{}', actual '{}'",
+                    message: format!("write batch schema field name mismatch at index {index}"),
+                    source: format!(
+                        "expected '{}', actual '{}'",
                         expected_field.name(),
                         actual_field.name()
-                    ),
+                    )
+                    .into(),
                 });
             }
         }
@@ -1258,9 +1261,13 @@ impl TableWrite {
             if actual_field.name() != VALUE_KIND_FIELD_NAME {
                 return Err(crate::Error::WriteSchemaMismatch {
                     message: format!(
-                        "write batch schema field name mismatch at index {table_field_count}: expected '{VALUE_KIND_FIELD_NAME}', actual '{}'",
-                        actual_field.name()
+                        "write batch schema field name mismatch at index {table_field_count}"
                     ),
+                    source: format!(
+                        "expected '{VALUE_KIND_FIELD_NAME}', actual '{}'",
+                        actual_field.name()
+                    )
+                    .into(),
                 });
             }
         }
@@ -1289,11 +1296,12 @@ impl TableWrite {
             let (field, column) = normalized
                 .map_err(|error| crate::Error::WriteSchemaMismatch {
                     message: format!(
-                        "write batch schema data type mismatch for field '{}' at index {index}: expected {:?}, actual {:?}: {error}",
+                        "write batch schema data type mismatch for field '{}' at index {index}: expected {:?}, actual {:?}",
                         expected_field.name(),
                         expected_field.data_type(),
                         actual_field.data_type()
                     ),
+                    source: Box::new(error),
                 })?;
             normalized_fields.push(Arc::new(field));
             normalized_columns.push(column);
@@ -1302,11 +1310,12 @@ impl TableWrite {
             let actual_field = actual_schema.field(table_field_count);
             if actual_field.data_type() != &arrow_schema::DataType::Int8 {
                 return Err(crate::Error::WriteSchemaMismatch {
-                    message: format!(
-                        "write batch schema data type mismatch for field '{VALUE_KIND_FIELD_NAME}' at index {table_field_count}: expected {:?}, actual {:?}",
+                    message: format!("write batch schema data type mismatch for field '{VALUE_KIND_FIELD_NAME}' at index {table_field_count}"),
+                    source: format!(
+                        "expected {:?}, actual {:?}",
                         arrow_schema::DataType::Int8,
                         actual_field.data_type()
-                    ),
+                    ).into(),
                 });
             }
             normalized_columns.push(batch.column(table_field_count).clone());
@@ -1319,7 +1328,8 @@ impl TableWrite {
         ));
         RecordBatch::try_new(schema, normalized_columns).map_err(|error| {
             crate::Error::WriteSchemaMismatch {
-                message: format!("Failed to normalize write batch schema: {error}"),
+                message: "Failed to normalize write batch schema".into(),
+                source: Box::new(error),
             }
         })
     }
@@ -2559,10 +2569,8 @@ pub(in crate::table) mod tests {
     }
 
     fn assert_schema_mismatch_contains(error: crate::Error, expected_context: &[&str]) {
-        let message = match error {
-            crate::Error::WriteSchemaMismatch { message } => message,
-            error => panic!("expected WriteSchemaMismatch, got {error:?}"),
-        };
+        assert!(matches!(error, crate::Error::WriteSchemaMismatch { .. }));
+        let message = error.to_string();
         for context in expected_context {
             assert!(
                 message.contains(context),
@@ -2751,6 +2759,7 @@ pub(in crate::table) mod tests {
             .write_arrow_batch(&wrong_type)
             .await
             .unwrap_err();
+        assert!(std::error::Error::source(&error).is_some());
         assert_schema_mismatch_contains(
             error,
             &["data type", "field 'id'", "expected Int32", "actual Int64"],
