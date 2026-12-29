@@ -243,6 +243,22 @@ def test_sequence_row_id_deletes_do_not_require_pyarrow(tmp_path, stream, monkey
         'SELECT id FROM paimon.sequence_deletes.t')).column('id').to_pylist() == [30]
 
 
+@pytest.mark.parametrize("evolution", [False, True])
+def test_upsert_checks_table_before_unsupported_key(tmp_path, evolution):
+    context = SQLContext()
+    context.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    context.sql("CREATE SCHEMA paimon.keys_db")
+    context.sql(f"""CREATE TABLE paimon.keys_db.t (id INT[], value INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = '{str(evolution).lower()}')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("keys_db.t")
+    update = table.new_batch_write_builder().new_update()
+    rows = pa.table({"id": pa.array([[1]], type=pa.list_(pa.int32())), "value": pa.array([2], type=pa.int32())})
+    error, message = ((NotImplementedError, "unsupported upsert key type") if evolution
+                      else (ValueError, "data-evolution.enabled"))
+    with pytest.raises(error, match=message):
+        update.upsert_by_key(rows, ["id"])
+
+
 def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})

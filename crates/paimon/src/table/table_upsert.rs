@@ -137,6 +137,12 @@ impl TableUpsert {
                 )));
             }
         }
+        if update_columns.is_empty() {
+            return Err(invalid("upsert update columns must not be empty"));
+        }
+        // Reuse the row-ID writer's precondition and column-path checks.
+        let _validated_update =
+            super::DataEvolutionWriter::for_upsert(table, update_columns.clone())?;
         let arrow_schema = crate::arrow::build_target_arrow_schema(fields)?;
         for key in &keys {
             let field = arrow_schema
@@ -148,12 +154,6 @@ impl TableUpsert {
                 });
             }
         }
-        if update_columns.is_empty() {
-            return Err(invalid("upsert update columns must not be empty"));
-        }
-        // Reuse the row-ID writer's precondition and column-path checks.
-        let _validated_update =
-            super::DataEvolutionWriter::for_upsert(table, update_columns.clone())?;
         Ok(Self {
             table: table.clone(),
             commit_user,
