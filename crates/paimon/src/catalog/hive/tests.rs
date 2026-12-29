@@ -35,19 +35,57 @@ fn table_location_preserves_root() {
     assert_eq!(table_location("oss://bucket/t/"), "oss://bucket/t");
 }
 
-#[test]
-fn database_location_in_properties() -> Result<()> {
-    let mut opts = options("/warehouse");
-    let property = Some("s3://data/db".to_string());
-    let uri = Some("hdfs://hive/db".to_string());
-    let hive = HiveCatalog::new(opts.clone())?;
-    assert_eq!(hive.location(property.clone(), uri.clone()), uri);
+#[tokio::test]
+async fn database_location_in_properties() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-    opts.set("location-in-properties", "true");
-    let hive = HiveCatalog::new(opts)?;
-    assert_eq!(hive.location(property.clone(), uri.clone()), property);
-    assert_eq!(hive.location(property.clone(), None), property);
-    assert_eq!(hive.location(None, uri.clone()), uri);
+    for (enabled, uri, property, expected) in [
+        ("false", true, true, "hdfs://hive/db"),
+        ("true", true, true, "s3://data/db"),
+        ("true", false, true, "s3://data/db"),
+        ("true", true, false, "hdfs://hive/db"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts = options("/warehouse");
+        let addr = listener.local_addr().unwrap();
+        opts.set("uri", format!("thrift://{addr}"));
+        opts.set("location-in-properties", enabled);
+        let hive = HiveCatalog::new(opts)?;
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Binary protocol CALL header, sequence ID, and string argument.
+            let mut request = [0; 34];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[8..20], b"get_database");
+            assert_eq!(&request[31..33], b"db");
+            let mut reply = request[..24].to_vec();
+            reply[3] = 2; // REPLY
+
+            // get_database_result.success with name (1), locationUri (3) and parameters (4).
+            reply.extend_from_slice(b"\x0c\0\0\x0b\0\x01\0\0\0\x02db");
+            if uri {
+                reply.extend_from_slice(b"\x0b\0\x03\0\0\0\x0ehdfs://hive/db");
+            }
+            if property {
+                reply.extend_from_slice(
+                    b"\x0d\0\x04\x0b\x0b\0\0\0\x01\0\0\0\x0fpaimon_location\0\0\0\x0cs3://data/db",
+                );
+            }
+            reply.extend_from_slice(&[0, 0]);
+            stream.write_all(&reply).await.unwrap();
+        });
+
+        let db = tokio::time::timeout(std::time::Duration::from_secs(5), hive.get_database("db"))
+            .await
+            .unwrap()?;
+        server.await.unwrap();
+        assert_eq!(db.options[DB_LOCATION_PROP], expected);
+        if property {
+            assert_eq!(db.options["paimon_location"], "s3://data/db");
+        }
+    }
     Ok(())
 }
 
