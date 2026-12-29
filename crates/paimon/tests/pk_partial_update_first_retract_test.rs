@@ -1553,6 +1553,35 @@ async fn decimal_overflow_options_in_every_layout() {
     }
 }
 
+/// The two retractions are merged separately from the adds here. Without the
+/// product before them, they would divide 1 by 3.
+#[tokio::test]
+async fn product_retractions_after_the_last_add() {
+    let rows = [
+        (Insert, 7, 2),
+        (Insert, 3, 3),
+        (UpdateBefore, 7, 4),
+        (UpdateBefore, 3, 5),
+    ];
+    for fail in ["false", "true"] {
+        let table = decimal_table_with(
+            2,
+            &[
+                ("write-only", "true"),
+                ("partial-update.remove-record-on-sequence-group", "seq"),
+                ("fields.amount.aggregate-function", "product"),
+                ("fields.amount.product.fail-on-overflow", fail),
+            ],
+        )
+        .await;
+        write_decimal(&table, 2, &[(Insert, 2, 1)]).await;
+        write_decimal(&table, 2, &rows).await;
+        assert_eq!(decimal_amounts(&table).await, vec![Some(2)], "fail={fail}");
+        compact(&table).await;
+        assert_eq!(decimal_amounts(&table).await, vec![Some(2)], "fail={fail}");
+    }
+}
+
 /// A removing DELETE leaves its own value in the sum, so the rows after it can
 /// overflow although their sum alone fits.
 #[tokio::test]

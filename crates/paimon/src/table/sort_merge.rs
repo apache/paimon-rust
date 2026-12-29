@@ -1043,8 +1043,13 @@ impl PartialUpdateMergeFunction {
                 Some(&mut check),
             )
             .and_then(Self::unpicked);
-        if whole_group && result.is_err() {
-            return result.map(FlushMerge::Merged);
+        if result.is_err() {
+            if whole_group {
+                return result.map(FlushMerge::Merged);
+            }
+            // The whole group merged, so a part only fails because it starts
+            // without the value before it, as a product does when it divides.
+            return Ok(FlushMerge::Inexact);
         }
         match check {
             FlushCheck {
