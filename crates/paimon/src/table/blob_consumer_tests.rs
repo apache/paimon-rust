@@ -124,6 +124,65 @@ async fn append_consumer_survives_file_rolls_and_checkpoint_recreation() {
 }
 
 #[tokio::test]
+async fn chunked_validation_failure_preserves_exposed_blob() {
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .column("payload", DataType::Blob(BlobType::new()))
+        .option("data-evolution.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        FileIOBuilder::new("memory").build().unwrap(),
+        Identifier::new("db", "t"),
+        "memory:/consumer-chunked".into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let mut writer = TableWrite::new(&table, "consumer".into()).unwrap();
+    let exposed = Arc::new(Mutex::new(None));
+    let received = exposed.clone();
+    writer
+        .with_blob_consumer(Some(Arc::new(
+            move |_: &str, descriptor: Option<&BlobDescriptor>| {
+                *received.lock().unwrap() = descriptor.cloned();
+                Ok(true)
+            },
+        )))
+        .unwrap();
+    let input = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![Some(1), None])) as ArrayRef,
+        ),
+        ("payload", batch().column(1).clone()),
+    ])
+    .unwrap();
+    let error = writer
+        .write_arrow(&[input.slice(0, 1), input.slice(1, 1)], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("non-null"), "{error}");
+    assert!(writer.prepare_commit().await.is_err());
+    let descriptor = exposed.lock().unwrap().take().unwrap();
+    let io = table.file_io();
+    let bytes = io
+        .new_input(descriptor.uri())
+        .unwrap()
+        .read()
+        .await
+        .unwrap();
+    let start = descriptor.offset() as usize;
+    assert_eq!(
+        &bytes[start..start + descriptor.length() as usize],
+        b"payload"
+    );
+    let files = io.list_status_recursive(table.location()).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(files[0].path.ends_with(".blob"));
+}
+
+#[tokio::test]
 async fn callback_failure_preserves_files_from_previous_prepare() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let table = table("memory:/consumer-failed-checkpoint", false, &[]);
