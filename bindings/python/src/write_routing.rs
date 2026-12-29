@@ -280,9 +280,17 @@ impl PyPostponeBucketPlanner {
     }
 
     fn plan(&mut self, py: Python<'_>, statistics: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let statistics = RecordBatch::from_pyarrow_bound(statistics)?;
-        py.detach(|| self.inner.plan(&statistics))
-            .map_err(to_py_err)?
+        let plan = if statistics.hasattr("__arrow_c_stream__")?
+            && !statistics.hasattr("__arrow_c_array__")?
+        {
+            let batches =
+                arrow::ffi_stream::ArrowArrayStreamReader::from_pyarrow_bound(statistics)?;
+            py.detach(|| self.inner.plan_batches(batches))
+        } else {
+            let statistics = RecordBatch::from_pyarrow_bound(statistics)?;
+            py.detach(|| self.inner.plan(&statistics))
+        };
+        plan.map_err(to_py_err)?
             .to_arrow(&self.schema)
             .map_err(to_py_err)?
             .to_pyarrow(py)
