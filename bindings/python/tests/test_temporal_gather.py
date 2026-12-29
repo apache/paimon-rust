@@ -51,8 +51,13 @@ def test_temporal_payload_batches():
     result = pair.interpolate(values, pa.array([10, 20]), pa.array([15, 30]))
     assert result.to_pydict() == {"a": [3., None], "b": [5., None]}
     windows = TemporalWindows(pa.array([0, 1]), pa.array([2, 2]), 2)
-    batch = windows.aggregate_batch(values, [("x", "b", "mean"), ("y", "a", "first"), ("z", "b", "last")])
-    assert batch.to_pydict() == {"x": [5., 8.], "y": [1, 5], "z": [8., 8.]}
+    batch = windows.aggregate_batch(values, {"x": ("b", "mean"), "a": "first", "z": ("b", "last")})
+    assert batch.schema.names == ["x", "a", "z"]
+    assert batch.to_pydict() == {"x": [5., 8.], "a": [1, 5], "z": [8., 8.]}
+    with pytest.raises(TypeError):
+        windows.aggregate_batch(values, [("x", "b", "mean")])
+    with pytest.raises(ValueError, match="Unknown payload column"):
+        windows.aggregate_batch(values, {"missing": "count"})
 
 
 @pytest.mark.skipif(not hasattr(pa, "uuid"), reason="PyArrow UUID extension required")
@@ -75,7 +80,7 @@ def test_empty_temporal_projection_keeps_target_count():
     pair = TemporalGather(ids, [positions, positions])
     assert pair.interpolate(values, ids, pa.array([7, 9, 10])).num_rows == 3
     windows = TemporalWindows(pa.array([0, 1, -1]), pa.array([1, 2, -1]), 2)
-    assert windows.aggregate_batch(values, []).num_rows == 3
+    assert windows.aggregate_batch(values, {}).num_rows == 3
 
 
 def test_windows_retain_types_and_a_stable_schema():
@@ -84,7 +89,7 @@ def test_windows_retain_types_and_a_stable_schema():
     key = pa.uuid() if hasattr(pa, "uuid") else pa.binary(16)
     field = pa.field("id", key, metadata={b"source": b"device"})
     values = pa.table([pa.array([b"x" * 16], type=key)], schema=pa.schema([field]))
-    ops = [("start", "id", "first"), ("end", "id", "last"), ("n", "id", "count")]
+    ops = {"start": ("id", "first"), "end": ("id", "last"), "n": ("id", "count")}
     full = TemporalWindows(pa.array([0]), pa.array([1]), 1).aggregate_batch(values, ops)
     partial = TemporalWindows(pa.array([0, -1]), pa.array([1, -1]), 1).aggregate_batch(values, ops)
     assert full.schema.equals(partial.schema, check_metadata=True)

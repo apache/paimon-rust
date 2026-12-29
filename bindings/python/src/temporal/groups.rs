@@ -26,6 +26,7 @@ use arrow::record_batch::RecordBatch;
 use arrow_row::{RowConverter, SortField};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyString};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -165,17 +166,27 @@ impl TemporalWindows {
         &self,
         py: Python<'_>,
         values: &Bound<'_, PyAny>,
-        aggregations: Vec<(String, String, String)>,
+        aggregations: &Bound<'_, PyDict>,
     ) -> PyResult<Py<PyAny>> {
         let batch = super::payload(values, self.indices.len())?;
+        let schema = batch.schema();
+        let mut requests = Vec::with_capacity(aggregations.len());
+        for (alias, spec) in aggregations.iter() {
+            let alias = alias.extract::<String>()?;
+            let (name, op) = if spec.is_instance_of::<PyString>() {
+                (alias.clone(), spec.extract::<String>()?)
+            } else {
+                spec.extract::<(String, String)>()?
+            };
+            let index = schema
+                .index_of(&name)
+                .map_err(|_| invalid(format!("Unknown payload column {name}")))?;
+            requests.push((alias, index, op));
+        }
         let result = py.detach(|| {
-            let schema = batch.schema();
-            let mut fields = Vec::with_capacity(aggregations.len());
-            let mut columns = Vec::with_capacity(aggregations.len());
-            for (alias, name, op) in aggregations {
-                let index = schema
-                    .index_of(&name)
-                    .map_err(|_| invalid(format!("Unknown payload column {name}")))?;
+            let mut fields = Vec::with_capacity(requests.len());
+            let mut columns = Vec::with_capacity(requests.len());
+            for (alias, index, op) in requests {
                 let values = self.reduce(batch.column(index), &op)?;
                 // First and last preserve the input logical type, including extensions.
                 let field = match op.as_str() {
