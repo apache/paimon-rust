@@ -600,22 +600,10 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
     }
 
     pub async fn query_prefix(&self, prefix: &[u8]) -> io::Result<RoaringTreemap> {
-        match Self::prefix_successor(prefix) {
+        match prefix_successor(prefix) {
             Some(upper) => self.range_query(prefix, &upper, true, false).await,
             None => self.query_greater_or_equal(prefix).await,
         }
-    }
-
-    fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
-        let mut bound = prefix.to_vec();
-        while let Some(&last) = bound.last() {
-            if last != 0xFF {
-                *bound.last_mut().unwrap() = last + 1;
-                return Some(bound);
-            }
-            bound.pop();
-        }
-        None
     }
 
     /// Between query (inclusive on both ends).
@@ -714,6 +702,20 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         result -= equal;
         Ok(result)
     }
+}
+
+/// Returns the smallest byte string greater than every string with the prefix,
+/// or `None` if there is none.
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bound = prefix.to_vec();
+    while let Some(&last) = bound.last() {
+        if last != 0xFF {
+            *bound.last_mut().unwrap() = last + 1;
+            return Some(bound);
+        }
+        bound.pop();
+    }
+    None
 }
 
 fn null_bitmap_weight(bitmap: &RoaringTreemap) -> usize {
