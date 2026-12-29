@@ -164,3 +164,8 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
     for scan in (text.new_full_text_scan(), vector.new_vector_search_scan()):
         [source] = pickle.loads(pickle.dumps(scan.scan())).splits()
         assert source.data_split().partition() == {"pt": "a"}
+
+    text.with_filter({"method": "equal", "field": "pt", "literals": ["a"]})
+    assert text.new_full_text_scan().scan().splits()
+    with pytest.raises(NotImplementedError, match="non-partition"):
+        text.with_filter({"method": "equal", "field": "id", "literals": [1]})

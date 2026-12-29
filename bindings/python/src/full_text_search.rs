@@ -81,7 +81,17 @@ impl PyFullTextSearchBuilder {
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
-        slf.inner.with_filter(filter);
+        // Java's primary-key full-text search accepts only partition predicates.
+        // Reuse Core's field binding, including mixed and nested predicates.
+        if !slf.table.schema().primary_keys().is_empty() {
+            slf.inner.with_partition_filter(filter).map_err(|_| {
+                pyo3::exceptions::PyNotImplementedError::new_err(
+                    "Primary-key full-text search does not support non-partition filters yet.",
+                )
+            })?;
+        } else {
+            slf.inner.with_filter(filter);
+        }
         Ok(slf)
     }
     fn with_partition_filter<'py>(
