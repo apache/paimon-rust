@@ -59,12 +59,17 @@ impl PyBlobReaderRegistry {
     }
 }
 
+/// Like Java BlobDescriptor.isSerializedDescriptor, this only checks the header.
+/// In particular a headerless v1 value is only decoded in a known descriptor field.
+pub(crate) fn is_serialized_descriptor(value: &[u8]) -> bool {
+    BlobDescriptor::is_blob_descriptor(value)
+        || paimon::spec::VideoFrameDescriptor::is_video_frame_descriptor(value)
+}
+
 #[pymethods]
 impl PyBlobReaderRegistry {
     fn open_blob_descriptor_stream(&self, raw_value: &[u8]) -> PyResult<Option<PyBlobInputStream>> {
-        if !BlobDescriptor::is_blob_descriptor(raw_value)
-            && !paimon::spec::VideoFrameDescriptor::is_video_frame_descriptor(raw_value)
-        {
+        if !is_serialized_descriptor(raw_value) {
             return Ok(None);
         }
 

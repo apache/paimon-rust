@@ -18,14 +18,12 @@
 //! Dictionary-encoded BLOB locations for Arrow consumers and positional reads.
 
 use super::*;
+use crate::blob::is_serialized_descriptor;
 use arrow::array::{
-    ArrayRef, AsArray, BooleanArray, Int64Array, LargeBinaryArray, StringDictionaryBuilder,
-    StructArray,
+    ArrayRef, AsArray, Int64Array, LargeBinaryArray, StringDictionaryBuilder, StructArray,
 };
 use arrow::datatypes::{Field, Int32Type};
-use paimon::spec::{
-    BigIntType, BlobDescriptor, VideoFrameDescriptor, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME,
-};
+use paimon::spec::{BigIntType, BlobDescriptor, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME};
 use paimon::table::RowIdReadIndex;
 use pyo3::exceptions::PyMemoryError;
 
@@ -41,32 +39,35 @@ fn binary_values(column: &ArrayRef) -> PyResult<Box<dyn Iterator<Item = Option<&
     }
 }
 
-/// Recognize ordinary and video-frame descriptor headers without decoding inline bytes.
+/// Stop at the first serialized BLOB or video-frame header without opening the file.
 #[pyfunction]
-pub(crate) fn is_blob_descriptor(py: Python<'_>, column: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+pub(crate) fn contains_blob_descriptor(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
     let column = crate::arrow_input::array_from_pyarrow(column)?;
-    let mask = py.detach(|| -> PyResult<_> {
-        Ok(BooleanArray::from_iter(binary_values(&column)?.map(
-            |value| {
-                value.is_some_and(|raw| {
-                    BlobDescriptor::is_blob_descriptor(raw)
-                        || VideoFrameDescriptor::is_video_frame_descriptor(raw)
-                })
-            },
-        )))
-    })?;
-    Ok(mask.to_data().to_pyarrow(py)?.unbind())
+    py.detach(|| {
+        Ok(binary_values(&column)?
+            .flatten()
+            .any(is_serialized_descriptor))
+    })
 }
 
-/// Decode serialized descriptors to physical file ranges, preserving nulls and order.
+/// Decode physical payload ranges. In mixed columns only tagged bytes are descriptors.
 #[pyfunction]
-pub(crate) fn blob_locations(py: Python<'_>, column: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (column, *, allow_blob_data = false))]
+pub(crate) fn blob_locations(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    allow_blob_data: bool,
+) -> PyResult<Py<PyAny>> {
     let column = crate::arrow_input::array_from_pyarrow(column)?;
     let locations = py.detach(|| -> PyResult<_> {
         let mut locations = Locations::default();
         for value in binary_values(&column)? {
+            let descriptor = value.filter(|raw| !allow_blob_data || is_serialized_descriptor(raw));
             locations.push(
-                value
+                descriptor
                     .map(BlobDescriptor::deserialize_payload)
                     .transpose()
                     .map_err(to_py_err)?,

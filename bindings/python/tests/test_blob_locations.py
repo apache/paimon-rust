@@ -20,7 +20,7 @@ import struct
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.data import VideoFrameDescriptor, blob_locations, is_blob_descriptor
+from pypaimon_rust.data import VideoFrameDescriptor, blob_locations, contains_blob_descriptor
 
 
 def _descriptor(uri, offset, length, version=2):
@@ -36,7 +36,12 @@ def test_locations(kind):
     first = _descriptor(uri, 4, -1)
     old = _descriptor('file:///empty', 7, 0, version=1)
     values = pa.array([b'inline', first, None, frame, old, first, b''], type=kind)
-    assert is_blob_descriptor(values.slice(1)).to_pylist() == [True, False, True, False, True, False]
+    assert contains_blob_descriptor(values.slice(3, 1))
+    assert not contains_blob_descriptor(values.slice(4, 1))
+    assert not contains_blob_descriptor(values.slice(1, 0))
+    mixed = blob_locations(values, allow_blob_data=True)
+    assert mixed.is_valid().to_pylist() == [False, True, False, True, False, True, False]
+    assert mixed[3].as_py() == {'file': uri, 'offset': 0, 'length': 64}
     result = blob_locations(values.slice(1, 5))
     assert result.field('file').dictionary.to_pylist() == [uri, 'file:///empty']
     assert result.to_pylist() == [
@@ -52,9 +57,11 @@ def test_locations(kind):
 
 def test_header_detection_does_not_hide_broken_descriptors():
     values = pa.array([_descriptor('file:///test', 0, 5)[:-1]])
-    assert is_blob_descriptor(values).to_pylist() == [True]
+    assert contains_blob_descriptor(values)
     with pytest.raises(ValueError, match='BlobDescriptor'):
         blob_locations(values)
-    for operation in (is_blob_descriptor, blob_locations):
+    with pytest.raises(ValueError, match='BlobDescriptor'):
+        blob_locations(values, allow_blob_data=True)
+    for operation in (contains_blob_descriptor, blob_locations):
         with pytest.raises(TypeError, match='binary'):
             operation(pa.array([1]))

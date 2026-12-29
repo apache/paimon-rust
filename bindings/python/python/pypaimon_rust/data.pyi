@@ -21,12 +21,16 @@ import pyarrow
 
 from .uri_reader import UriReaderFactory
 
-def is_blob_descriptor(column: pyarrow.Array) -> pyarrow.BooleanArray:
-    """Check for a BLOB or video-frame descriptor header. Null and inline values yield False."""
+def contains_blob_descriptor(column: pyarrow.Array) -> bool:
+    """Whether any binary value has a BLOB or video-frame descriptor header."""
     ...
 
-def blob_locations(column: pyarrow.Array) -> pyarrow.StructArray:
-    """Decode binary descriptors into a dictionary-encoded file, offset and length per row."""
+def blob_locations(column: pyarrow.Array, *, allow_blob_data: bool = False) -> pyarrow.StructArray:
+    """Decode binary descriptors into a dictionary-encoded file, offset and length per row.
+
+    Null inputs have null locations. Set allow_blob_data for mixed columns to leave
+    untagged bytes inline, including legacy v1 values without a descriptor header.
+    """
     ...
 
 class LeRobotVideoSpan:
