@@ -2906,3 +2906,37 @@ def test_file_io_concurrent_no_overwrite(tmp_path, operation):
         other = next(src for src in sources if src != winner)
         io.copy_file(str(other), target, overwrite=True)
         assert (tmp_path / "published").read_bytes() == other.name.encode()
+
+
+def test_export_arrow_stream(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    for splits in [plan, []]:
+        reader = builder.new_read().read_arrow(splits).project({"alias": "id"})
+        with pytest.raises(NotImplementedError):
+            reader.__arrow_c_stream__(object())
+        with pa.RecordBatchReader.from_stream(reader) as stream:
+            assert stream.schema == reader.schema
+            assert stream.read_all()["alias"].to_pylist() == ([1, 2, 3] if splits else [])
+        with pytest.raises(RuntimeError, match="exported"):
+            reader.__arrow_c_stream__()
+    reader = builder.new_read().read_arrow(plan)
+    with pa.RecordBatchReader.from_stream(reader) as stream:
+        reader.close()
+        assert stream.read_all().num_rows == 0
+
+
+def test_export_arrow_stream_renames_by_position(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder().with_include_row_kind(True)
+    for splits in [builder.new_scan().plan(), []]:
+        reader = builder.new_read().read_arrow(splits).project(["rowkind", "id", "id"])
+        with pytest.raises(ValueError, match="one name"):
+            reader.rename_columns(["id"])
+        assert reader.rename_columns(["_row_kind", "id", "id"]) is reader
+        with pa.RecordBatchReader.from_stream(reader) as stream:
+            data = stream.read_all()
+            assert data.column_names == ["_row_kind", "id", "id"]
+            assert data.column(1).equals(data.column(2))
+            assert data.column(1).to_pylist() == ([1, 2, 3] if splits else [])

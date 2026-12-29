@@ -441,9 +441,15 @@ class BlobBatchReader:
         ...
 
 class RecordBatchReader:
+    def __arrow_c_stream__(self, requested_schema: None = None) -> Any:
+        """Transfer the remaining batches once. close() still cancels outstanding reads."""
+        ...
     @property
     def schema(self) -> pyarrow.Schema:
         """Output schema before reading, including projections and empty streams."""
+        ...
+    def rename_columns(self, names: List[str]) -> "RecordBatchReader":
+        """Rename columns in place by position, including duplicate names."""
         ...
     def project(
         self,
