@@ -274,10 +274,10 @@ async fn delete_state_survives_subsequent_retractions() {
 }
 
 #[tokio::test]
-async fn whole_row_delete_keeps_update_before_payload() {
-    // Java PR 11178: after a DELETE, an UPDATE_BEFORE keeps the row removed
-    // and still applies its non-null fields, so they are the baseline of the
-    // restored row.
+async fn whole_row_delete_drops_update_before_payload() {
+    // After a DELETE, an UPDATE_BEFORE keeps the row removed. The next add
+    // starts a new row (Java PR 11711), so the UPDATE_BEFORE fields do not
+    // come back.
     let before = event(
         RowKind::UpdateBefore,
         (Some(9), Some(99)),
@@ -289,7 +289,7 @@ async fn whole_row_delete_keeps_update_before_payload() {
         &[("partial-update.remove-record-on-delete", "true")],
         &[INITIAL, DELETED, before],
         restored,
-        [Some(1), Some(9), Some(99), Some(3), Some(30), Some(9)],
+        [Some(1), None, None, Some(3), Some(30), None],
     )
     .await;
 }
@@ -526,5 +526,81 @@ async fn aggregate_retraction_without_whole_row_delete() {
                 .contains("Aggregate function 'max' does not support retract"),
             "{error}"
         );
+    }
+}
+
+async fn compact(table: &Table) {
+    let builder = table.new_compact_builder();
+    let plan = builder.new_planner().unwrap().plan().await.unwrap();
+    let executor = builder.new_executor().unwrap();
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        results.push(executor.execute(task).await.unwrap());
+    }
+    if !results.is_empty() {
+        builder
+            .new_commit()
+            .unwrap()
+            .commit_compact(results)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn reinsert_after_delete_starts_new_row() {
+    // Java PR 11711: +I(left 10, right 20), -D, +I(left 30) reads left 30 and
+    // a NULL right_value, not the deleted right_value 20.
+    for with_sequence_field in [false, true] {
+        let mut options = vec![("partial-update.remove-record-on-delete", "true")];
+        if with_sequence_field {
+            options.push(("sequence.field", "seq_tie"));
+        }
+        for kind in [RowKind::Insert, RowKind::UpdateAfter] {
+            let events = [
+                event(
+                    RowKind::Insert,
+                    (Some(1), Some(10)),
+                    (Some(1), Some(20)),
+                    Some(1),
+                ),
+                event(
+                    RowKind::Delete,
+                    (Some(1), Some(10)),
+                    (Some(1), Some(20)),
+                    Some(2),
+                ),
+                event(kind, (Some(2), Some(30)), (None, None), Some(3)),
+            ];
+            // 0: no compaction, 1: compact after every commit, 2: compact at the end.
+            for compaction in 0..3 {
+                for boundaries in 0..(1 << (events.len() - 1)) {
+                    // As in Java, the writer merges a DELETE and a later add of one
+                    // commit into an INSERT, so the earlier commit's right_value
+                    // stays when only the DELETE and the add share a commit.
+                    let right = if boundaries == 0b01 {
+                        (Some(1), Some(20))
+                    } else {
+                        (None, None)
+                    };
+                    let expected = [Some(1), Some(2), Some(30), right.0, right.1, Some(3)];
+                    let table = table(&options).await;
+                    let mut start = 0;
+                    for end in 1..=events.len() {
+                        if end == events.len() || boundaries & (1 << (end - 1)) != 0 {
+                            write(&table, &events[start..end]).await;
+                            if compaction == 1 {
+                                compact(&table).await;
+                            }
+                            start = end;
+                        }
+                    }
+                    if compaction == 2 {
+                        compact(&table).await;
+                    }
+                    assert_projections(&table, Some(expected), boundaries).await;
+                }
+            }
+        }
     }
 }

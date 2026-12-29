@@ -222,7 +222,7 @@ async fn partial_update_compaction_keeps_sequence_group_delete_and_payload() {
     compact(&table).await;
     assert!(state(&table).await.is_empty());
     write_batch(&table, &update(None, None, Some(40), 0)).await;
-    assert_eq!(state(&table).await, vec![(None, Some(20), Some(40))]);
+    assert_eq!(state(&table).await, vec![(None, None, Some(40))]);
 }
 
 #[tokio::test]
