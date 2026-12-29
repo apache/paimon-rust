@@ -467,6 +467,31 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
     assert len(server.requests) == 1
 
 
+def test_rest_resolved_schema_keeps_source_identity_and_query_auth(transport, tmp_path):
+    server, catalog = transport
+    source = ("db.one", "t.two$branch_dev")
+    server.body = dict(id="table-id", name=source[1], schemaId=7, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                   partitionKeys=[], primaryKeys=[], options={"query-auth.enabled": " on "}))
+    table = catalog.get_table(source)
+    assert table.schema().options()["query-auth.enabled"] == " on "
+    bound = table._with_catalog(catalog, branch="dev")
+    assert bound.schema().options()["query-auth.enabled"] == "true"
+    assert bound._with_catalog(catalog, branch="dev") is bound
+    assert len(server.requests) == 1
+    schema = json.loads(table.schema_json())
+    schema["options"]["read.batch-size"] = "128"
+    view = catalog.table_from_resolved_schema(source, str(tmp_path), json.dumps(schema), branch="dev")
+    assert view.identifier_parts() == source
+    assert view.uuid() == "table-id"
+    assert view.branch() == "dev"
+    assert view.schema().options()["query-auth.enabled"] == "true"
+    assert view.schema().options()["read.batch-size"] == "128"
+    assert len(server.requests) == 2
+    with pytest.raises(RuntimeError, match="different table location"):
+        catalog.table_from_resolved_schema(source, str(tmp_path / "other"), json.dumps(schema))
+
+
 def test_pickle_keeps_branch_and_requested_database(transport, tmp_path):
     server, catalog = transport
     server.body = dict(id="uuid", name="t$branch_dev", schemaId=7, path=str(tmp_path), isExternal=False,
