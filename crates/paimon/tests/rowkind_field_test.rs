@@ -1019,8 +1019,8 @@ async fn rowkind_field_rejects_value_kind_conflict() {
     )
     .await;
     assert!(
-        matches!(err, paimon::Error::DataInvalid { ref message, .. }
-            if message.contains("_VALUE_KIND")),
+        matches!(err, paimon::Error::WriteSchemaMismatch { .. })
+            && err.to_string().contains("_VALUE_KIND"),
         "got {err:?}"
     );
 }
