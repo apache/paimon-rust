@@ -112,7 +112,13 @@ pub(super) async fn rollback(
         }
         (None, _) => {
             let snapshot = resolve_rollback_target(&table, &target).await?;
-            rollback_to_snapshot(&snapshots, &table.tag_manager(), &snapshot).await?;
+            rollback_to_snapshot(
+                &snapshots,
+                &table.tag_manager(),
+                &table.changelog_manager(),
+                &snapshot,
+            )
+            .await?;
             snapshot.id()
         }
     };

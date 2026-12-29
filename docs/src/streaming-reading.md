@@ -121,7 +121,13 @@ level. Rows in the other levels arrive later as changelog from compaction.
 
 ## Limitations
 
-- Long-lived changelogs are not read. Restoring a checkpoint older than the
-  earliest snapshot fails.
+- Changelog follow-up scans look for a retained changelog at the same ID
+  when a snapshot is missing. This applies after explicit `restore`, when
+  resuming from consumer progress, and when snapshots expire during a scan.
+  Initial `from-snapshot` and `from-timestamp` discovery still uses snapshots only.
+- Independent changelog retention is not supported with `changelog-producer=none`.
+  Append tables that stream overwrites also require snapshots.
+- REST query authorization does not support transporting splits for retained
+  changelogs whose snapshots have expired.
 - `scan.bounded.watermark`, `streaming.read.snapshot.delay`, and
   `streaming-read-overwrite` on primary-key tables are not supported.

@@ -63,19 +63,21 @@ const SNAPSHOT_TIMES: [u64; 3] = [1_700_000_000_000, 1_700_000_001_000, 1_700_00
 
 async fn setup_table_with_snapshot_times() -> (tempfile::TempDir, paimon_datafusion::SQLContext) {
     let (tmp, sql_context) = setup_table_with_snapshots().await;
+    set_snapshot_times(tmp.path());
+    (tmp, sql_context)
+}
+
+fn set_snapshot_times(warehouse: &Path) {
     // Procedure arguments are epoch milliseconds. `$snapshots.commit_time` is
     // a local TIMESTAMP, whose Arrow values include the system timezone offset.
     // Explicit metadata times also keep boundary tests independent of the clock.
     for (index, time_millis) in SNAPSHOT_TIMES.into_iter().enumerate() {
-        let path = tmp
-            .path()
-            .join(format!("test_db.db/t1/snapshot/snapshot-{}", index + 1));
+        let path = warehouse.join(format!("test_db.db/t1/snapshot/snapshot-{}", index + 1));
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         snapshot["timeMillis"] = serde_json::json!(time_millis);
         std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     }
-    (tmp, sql_context)
 }
 
 async fn setup_table_with_watermarks(
@@ -3125,13 +3127,122 @@ async fn test_rollback_to_tag() {
 }
 
 #[tokio::test]
+async fn test_rollback_removes_retained_changelogs_before_snapshot_id_reuse() {
+    for sql in [
+        "CALL sys.rollback_to(table => 'test_db.t1', tag => 'first')",
+        "CALL sys.rollback(table => 'test_db.t1', tag => 'first')",
+    ] {
+        assert_rollback_with_retained_changelogs(sql, &[2]).await;
+    }
+}
+
+#[tokio::test]
+async fn test_rollback_to_timestamp_restores_tagged_snapshot_with_retained_changelogs() {
+    let sql = format!(
+        "CALL sys.rollback_to_timestamp(table => 'test_db.t1', timestamp => {})",
+        SNAPSHOT_TIMES[0]
+    );
+    assert_rollback_with_retained_changelogs(&sql, &[1, 2]).await;
+}
+
+async fn assert_rollback_with_retained_changelogs(sql: &str, expired: &[i64]) {
+    use futures::TryStreamExt;
+    use paimon::table::{Plan, Table};
+
+    async fn rows(table: &Table, plan: Plan) -> Vec<(i32, String)> {
+        let batches: Vec<_> = table
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .to_arrow(plan.splits())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        common::collect_id_name_from_batches_in_order(&batches)
+    }
+
+    let (tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.t1 (id INT, name STRING, PRIMARY KEY (id))
+         WITH ('bucket' = '1', 'changelog-producer' = 'input')",
+    )
+    .await;
+    for id in 1..=3 {
+        exec(
+            &ctx,
+            &format!("INSERT INTO paimon.test_db.t1 VALUES ({id}, 'old')"),
+        )
+        .await;
+    }
+    set_snapshot_times(tmp.path());
+    for (tag, id) in [("first", 1), ("last", 3)] {
+        exec(
+            &ctx,
+            &format!(
+                "CALL sys.create_tag(table => 'test_db.t1', tag => '{tag}', snapshot_id => {id})"
+            ),
+        )
+        .await;
+    }
+    let identifier = Identifier::new("test_db", "t1");
+    let table = catalog.get_table(&identifier).await.unwrap();
+    let snapshots = table.snapshot_manager();
+    let changelogs = table.changelog_manager();
+    for &id in expired {
+        let snapshot = snapshots.get_snapshot(id).await.unwrap();
+        changelogs.commit(id, &snapshot).await.unwrap();
+        snapshots.delete_snapshot(id).await.unwrap();
+    }
+
+    exec(&ctx, sql).await;
+    let table = catalog.get_table(&identifier).await.unwrap();
+    let snapshots = table.snapshot_manager();
+    assert_eq!(snapshots.list_all_ids().await.unwrap(), vec![1], "{sql}");
+    let latest = snapshots.get_latest_snapshot().await.unwrap().unwrap();
+    assert_eq!(latest.id(), 1);
+    assert_eq!(latest.time_millis(), SNAPSHOT_TIMES[0]);
+    let changelogs = table.changelog_manager();
+    assert!(!changelogs.exists(2).await.unwrap(), "{sql}");
+    assert_eq!(changelogs.exists(1).await.unwrap(), expired.contains(&1));
+    let tags = table.tag_manager();
+    assert!(tags.tag_exists("first").await.unwrap());
+    assert!(!tags.tag_exists("last").await.unwrap());
+    assert_eq!(
+        collect_id_name(&ctx, "SELECT id, name FROM paimon.test_db.t1").await,
+        vec![(1, "old".into())]
+    );
+
+    let mut scan = table.new_stream_scan().unwrap();
+    let full = scan.plan().await.unwrap().unwrap();
+    assert_eq!(full.snapshot_id(), Some(1));
+    assert!(!full.splits()[0].is_streaming());
+    assert_eq!(rows(&table, full).await, vec![(1, "old".into())]);
+    assert!(scan.plan().await.unwrap().is_none());
+    assert_eq!(scan.checkpoint(), Some(2));
+
+    exec(&ctx, "INSERT INTO paimon.test_db.t1 VALUES (4, 'new')").await;
+    let next = scan.plan().await.unwrap().unwrap();
+    assert_eq!(next.snapshot_id(), Some(2));
+    assert_eq!(rows(&table, next).await, vec![(4, "new".into())]);
+    assert_eq!(scan.checkpoint(), Some(3));
+}
+
+#[tokio::test]
 async fn test_rollback_to_timestamp() {
     for (timestamp, expected_snapshot) in [
         (SNAPSHOT_TIMES[0], 1),
         (SNAPSHOT_TIMES[1] - 1, 1),
         (SNAPSHOT_TIMES[1], 2),
     ] {
-        let (_tmp, sql_context) = setup_table_with_snapshot_times().await;
+        let (tmp, sql_context) = setup_table_with_snapshot_times().await;
+        let root = tmp.path().join("test_db.db/t1");
+        let changelog = root.join("changelog/changelog-3");
+        std::fs::create_dir_all(root.join("changelog")).unwrap();
+        std::fs::copy(root.join("snapshot/snapshot-3"), &changelog).unwrap();
         exec(
             &sql_context,
             &format!(
@@ -3139,6 +3250,7 @@ async fn test_rollback_to_timestamp() {
             ),
         )
         .await;
+        assert!(!changelog.exists());
 
         let rows = collect_id_name(&sql_context, "SELECT id, name FROM paimon.test_db.t1").await;
         let expected = [(1, "alice".to_string()), (2, "bob".to_string())];

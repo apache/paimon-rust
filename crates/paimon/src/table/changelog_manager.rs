@@ -83,12 +83,21 @@ impl ChangelogManager {
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(None);
         }
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|err| Error::DataInvalid {
+        let snapshot: Snapshot =
+            serde_json::from_slice(&bytes).map_err(|err| Error::DataInvalid {
                 message: format!("Invalid changelog {id}: {err}"),
                 source: Some(Box::new(err)),
-            })
+            })?;
+        if snapshot.id() != id {
+            return Err(Error::DataInvalid {
+                message: format!(
+                    "changelog file id mismatch: in file name is {id}, but file contains snapshot id {}",
+                    snapshot.id()
+                ),
+                source: None,
+            });
+        }
+        Ok(Some(snapshot))
     }
 
     /// Retain listing order and skip files that expired while opening the list.
@@ -113,11 +122,11 @@ impl ChangelogManager {
             .await
     }
 
-    pub(super) async fn delete_after(&self, retained: i64) -> Result<()> {
+    /// Delete changelogs newer than `retained` on this branch, updating LATEST first.
+    pub async fn delete_after(&self, retained: i64) -> Result<()> {
         let ids = self.list_ids().await?;
         let keep = ids.partition_point(|&id| id <= retained);
         if keep < ids.len() {
-            // Rollback publishes the new hint before deleting newer changelogs.
             self.set_latest_hint(Some(ids[..keep].last().copied().unwrap_or(-1)))
                 .await?;
             for &id in ids[keep..].iter().rev() {
@@ -163,5 +172,58 @@ impl ChangelogManager {
 
     pub async fn set_earliest_hint(&self, id: Option<i64>) -> Result<()> {
         self.set_hint("EARLIEST", id).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::FileIOBuilder;
+    use crate::spec::CommitKind;
+
+    fn snapshot(id: i64) -> Snapshot {
+        Snapshot::builder()
+            .version(3)
+            .id(id)
+            .schema_id(0)
+            .base_manifest_list("base".into())
+            .delta_manifest_list("delta".into())
+            .commit_user("test".into())
+            .commit_identifier(0)
+            .commit_kind(CommitKind::APPEND)
+            .time_millis(0)
+            .build()
+    }
+
+    #[tokio::test]
+    async fn delete_after_preserves_retained_ids_and_updates_latest_hint() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let manager = ChangelogManager::new(SnapshotManager::new(io, "memory:/table".into()));
+        let latest = format!("{}/LATEST", manager.directory);
+        manager.delete_after(2).await.unwrap();
+        assert_eq!(manager.snapshots.read_hint(&latest).await, None);
+
+        for id in 1..=4 {
+            manager.commit(id, &snapshot(id)).await.unwrap();
+        }
+        manager.set_latest_hint(Some(4)).await.unwrap();
+        manager.delete_after(2).await.unwrap();
+        assert_eq!(manager.list_ids().await.unwrap(), vec![1, 2]);
+        assert_eq!(manager.snapshots.read_hint(&latest).await, Some(2));
+        manager.delete_after(0).await.unwrap();
+        assert!(manager.list_ids().await.unwrap().is_empty());
+        assert_eq!(manager.snapshots.read_hint(&latest).await, Some(-1));
+    }
+
+    #[tokio::test]
+    async fn get_rejects_mismatched_snapshot_id() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let manager = ChangelogManager::new(SnapshotManager::new(io, "memory:/table".into()));
+        manager.commit(1, &snapshot(2)).await.unwrap();
+        assert!(matches!(
+            manager.get(1).await,
+            Err(Error::DataInvalid { message, source: None })
+                if message == "changelog file id mismatch: in file name is 1, but file contains snapshot id 2"
+        ));
     }
 }
