@@ -1978,6 +1978,44 @@ pub fn row_id_plan_for_scan(mut plan: Plan) -> crate::Result<super::RowIdPlan> {
     super::RowIdPlan::from_plan(plan)
 }
 
+/// Return (first ID, last ID, file count, bytes) without cloning file metadata.
+pub(super) fn merge_file_ranges<'a>(
+    files: impl IntoIterator<Item = &'a DataFileMeta>,
+) -> crate::Result<Vec<(i64, i64, i64, i64)>> {
+    let mut ranges = Vec::new();
+    for file in files {
+        let (start, end) = file
+            .row_id_range()
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "First row id or row count is invalid for file '{}'",
+                    file.file_name
+                ),
+                source: None,
+            })?;
+        ranges.push((start, end, file.file_size));
+    }
+    Ok(merge_ranges(&mut ranges))
+}
+
+// Merge overlapping files transitively. Adjacent ranges remain independently rewritable.
+fn merge_ranges(files: &mut [(i64, i64, i64)]) -> Vec<(i64, i64, i64, i64)> {
+    files.sort_unstable();
+    let mut groups = Vec::new();
+    for &(start, end, bytes) in files.iter() {
+        if let Some((_, last, count, size)) = groups.last_mut() {
+            if start <= *last {
+                *last = end.max(*last);
+                *count += 1;
+                *size += bytes;
+                continue;
+            }
+        }
+        groups.push((start, end, 1, bytes));
+    }
+    groups
+}
+
 impl Plan {
     /// Restore a captured plan from its snapshot and typed splits.
     ///
@@ -2015,6 +2053,16 @@ impl Plan {
     }
     pub fn splits(&self) -> &[DataSplit] {
         &self.splits
+    }
+
+    /// Inclusive bounds of complete physical file groups in ascending row-ID order.
+    /// Use an all-files scan so that overlapping column files stay together.
+    pub fn file_group_ranges(&self) -> crate::Result<Vec<RowRange>> {
+        let groups = merge_file_ranges(self.splits().iter().flat_map(|split| split.data_files()))?;
+        Ok(groups
+            .into_iter()
+            .map(|(start, end, _, _)| RowRange::new(start, end))
+            .collect())
     }
 
     /// Lightweight statistics collected in the same planning pass.
@@ -3432,5 +3480,16 @@ mod tests {
             DataSplit::deserialize_split_v1(&frame),
             Err(crate::Error::DataInvalid { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod file_range_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_and_adjacent_files() {
+        let mut files = [(2, 3, 20), (0, 1, 10), (1, 2, 30), (4, 5, 40)];
+        assert_eq!(merge_ranges(&mut files), vec![(0, 3, 3, 60), (4, 5, 1, 40)]);
     }
 }

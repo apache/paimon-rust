@@ -23,7 +23,8 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
-use super::{invalid, record_batch, row_string_cast::format_row_as_java_cast_string};
+use super::{record_batch, row_string_cast::format_row_as_java_cast_string};
+use crate::table::source::merge_file_ranges;
 use crate::table::SnapshotRead;
 use crate::Result;
 
@@ -56,15 +57,7 @@ pub(super) async fn read(table: &SnapshotRead) -> Result<RecordBatch> {
         let (_, files) = partitions
             .entry(split.partition().to_serialized_bytes())
             .or_insert_with(|| (split.partition(), Vec::new()));
-        for file in split.data_files() {
-            let (start, end) = file.row_id_range().ok_or_else(|| {
-                invalid(format!(
-                    "First row id or row count is invalid for file '{}'",
-                    file.file_name
-                ))
-            })?;
-            files.push((start, end, file.file_size));
-        }
+        files.extend(split.data_files());
     }
 
     let fields = table.schema().partition_fields();
@@ -73,9 +66,9 @@ pub(super) async fn read(table: &SnapshotRead) -> Result<RecordBatch> {
     let mut ends = Vec::new();
     let mut counts = Vec::new();
     let mut sizes = Vec::new();
-    for (partition, mut files) in partitions.into_values() {
+    for (partition, files) in partitions.into_values() {
         let name = format_row_as_java_cast_string(partition, &fields)?;
-        for (start, end, count, size) in merge_ranges(&mut files) {
+        for (start, end, count, size) in merge_file_ranges(files)? {
             names.push(name.clone());
             starts.push(start);
             ends.push(end);
@@ -95,33 +88,4 @@ pub(super) async fn read(table: &SnapshotRead) -> Result<RecordBatch> {
             Arc::new(Int64Array::from(ids)),
         ],
     )
-}
-
-// Merge overlapping files transitively. Adjacent ranges remain independently rewritable.
-fn merge_ranges(files: &mut [(i64, i64, i64)]) -> Vec<(i64, i64, i64, i64)> {
-    files.sort_unstable();
-    let mut groups = Vec::new();
-    for &(start, end, bytes) in files.iter() {
-        if let Some((_, last, count, size)) = groups.last_mut() {
-            if start <= *last {
-                *last = end.max(*last);
-                *count += 1;
-                *size += bytes;
-                continue;
-            }
-        }
-        groups.push((start, end, 1, bytes));
-    }
-    groups
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bridge_and_adjacent_files() {
-        let mut files = [(2, 3, 20), (0, 1, 10), (1, 2, 30), (4, 5, 40)];
-        assert_eq!(merge_ranges(&mut files), vec![(0, 3, 3, 60), (4, 5, 1, 40)]);
-    }
 }

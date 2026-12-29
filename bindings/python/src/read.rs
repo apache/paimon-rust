@@ -1675,6 +1675,12 @@ impl PyPlan {
         }
     }
 
+    fn file_group_ranges(&self, py: Python<'_>) -> PyResult<Vec<(i64, i64)>> {
+        py.detach(|| self.inner.file_group_ranges())
+            .map_err(to_py_err)
+            .map(|ranges| ranges.into_iter().map(|r| (r.from(), r.to())).collect())
+    }
+
     fn splits(&self) -> Vec<PySplit> {
         self.inner
             .splits()
