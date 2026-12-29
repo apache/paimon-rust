@@ -325,8 +325,9 @@ impl TableUpdateByRowId {
             // writer and file index consume the same logical rows.
             .filter(|batch| batch.num_rows() > 0)
             .collect::<Vec<_>>();
-        writer.add_matched_group(batches.clone())?;
-        let first_row_ids = self.index.matched_first_row_ids(&batches)?;
+        writer.add_matched_group(batches)?;
+        let matches = writer.match_rows(&self.index).await?;
+        let first_row_ids = self.index.matched_first_row_ids(&matches);
         // Use the same leaf identities as commit-time conflict detection.
         // Whole ROW and child paths must not produce two versions of one leaf.
         let leaf_ids = super::data_evolution_fields::write_leaf_ids(
@@ -343,7 +344,7 @@ impl TableUpdateByRowId {
                 }
             }
         }
-        let messages = writer.prepare_commit_with_index(&self.index).await?;
+        let messages = writer.prepare_matched(&self.index, matches).await?;
         for id in leaf_ids {
             self.updated.entry(id).or_default().extend(&first_row_ids);
         }

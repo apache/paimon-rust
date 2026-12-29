@@ -40,6 +40,19 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
     selected = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
+    for ids, code in [([0, 9], "PAIMON_ROW_ID_NOT_FOUND"), ([0, 0], "PAIMON_INVALID_ROW_ID"),
+                      ([-1, 0], "PAIMON_INVALID_ROW_ID"), ([9, 9], "PAIMON_INVALID_ROW_ID"),
+                      ([9, -1], "PAIMON_INVALID_ROW_ID"), ([9, 7], "PAIMON_ROW_ID_NOT_FOUND")]:
+        with pytest.raises(ValueError) as exc:
+            update.update_by_arrow_with_row_id(pa.table({"_ROW_ID": ids, "value": pa.array([7, 8], type=pa.int32())}))
+        assert exc.value.paimon_error_code == code
+        if code == "PAIMON_ROW_ID_NOT_FOUND":
+            missing = [i for i in ids if i > 2]
+            assert f"Row IDs not found or deleted: {missing}" in str(exc.value)
+        if code == "PAIMON_ROW_ID_NOT_FOUND" or min(ids) < 0:
+            assert "does not belong to any valid range" in str(exc.value)
+    assert table.new_read_builder().new_scan().plan().snapshot_id() == plan.snapshot_id()
     selected_routing = RowIdPlan(selected)
     physical = selected_routing.plan()
     assert selected.snapshot_id() == physical.snapshot_id() == plan.snapshot_id()

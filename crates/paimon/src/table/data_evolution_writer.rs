@@ -341,19 +341,16 @@ impl DataEvolutionWriter {
         self,
         index: &RowIdFileIndex,
     ) -> Result<Vec<CommitMessage>> {
-        if self.matched_batches.is_empty() {
-            return Ok(Vec::new());
-        }
-        let read_table = rewrite_read_table(&index.read_table);
-        let file_index = &index.files;
-        if file_index.is_empty() {
-            return Err(crate::Error::DataInvalid {
-                message: "No files with row tracking found in target table".to_string(),
-                source: None,
-            });
-        }
+        let matches = self.match_rows(index).await?;
+        self.prepare_matched(index, matches).await
+    }
 
-        // 2. Reject overlapping input tables before checking individual row IDs.
+    pub(super) async fn match_rows(
+        &self,
+        index: &RowIdFileIndex,
+    ) -> Result<HashMap<usize, Vec<MatchedRow>>> {
+        let file_index = &index.files;
+        // Reject overlapping input tables before checking individual row IDs.
         // Python's batch update uses the same order of validation.
         validate_matched_group_disjointness(
             &self.matched_batches,
@@ -361,9 +358,23 @@ impl DataEvolutionWriter {
             file_index,
             &self.update_columns,
         )?;
-        let file_matches = group_matched_rows_by_file(&self.matched_batches, file_index)?;
+        let mut missing = Vec::new();
+        let matches = group_matched_rows_by_file(&self.matched_batches, file_index, &mut missing)?;
+        index.validate_live_rows(&matches, missing).await?;
+        Ok(matches)
+    }
+
+    pub(super) async fn prepare_matched(
+        self,
+        index: &RowIdFileIndex,
+        file_matches: HashMap<usize, Vec<MatchedRow>>,
+    ) -> Result<Vec<CommitMessage>> {
+        if file_matches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_table = rewrite_read_table(&index.read_table);
+        let file_index = &index.files;
         self.validate_partition_values(file_index, &file_matches)?;
-        index.validate_live_rows(&file_matches).await?;
 
         // 3. For each affected file: read original columns, apply updates, write partial files
         let mut writer = DataEvolutionPartialWriter::new(&self.table, self.update_columns.clone())?;
@@ -832,18 +843,19 @@ fn find_owning_file(file_index: &[FileRowRange], row_id: i64) -> Option<(usize, 
 }
 
 fn missing_row_id(row_id: i64) -> crate::Error {
-    crate::Error::DataInvalid {
+    crate::Error::RowIdNotFound {
+        row_ids: vec![row_id],
         message: format!("No file found for _ROW_ID {row_id} (does not belong to any valid range)"),
-        source: None,
     }
 }
 
 fn group_matched_rows_by_file(
     matched_batches: &[RecordBatch],
     file_index: &[FileRowRange],
+    missing: &mut Vec<(usize, usize, i64)>,
 ) -> Result<HashMap<usize, Vec<MatchedRow>>> {
     let mut file_matches: HashMap<usize, Vec<MatchedRow>> = HashMap::new();
-    let mut seen_updates: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen_updates = HashSet::new();
 
     for (batch_idx, batch) in matched_batches.iter().enumerate() {
         let row_id_col = row_id_column(batch)?;
@@ -851,20 +863,27 @@ fn group_matched_rows_by_file(
 
         for row_idx in 0..batch.num_rows() {
             let row_id = row_id_col.value(row_idx);
-            let (file_pos, file_range) =
-                find_owning_file(file_index, row_id).ok_or_else(|| missing_row_id(row_id))?;
-
-            let offset = (row_id - file_range.first_row_id) as usize;
-            if !seen_updates.insert((file_pos, offset)) {
-                return Err(crate::Error::DataInvalid {
+            if row_id < 0 {
+                return Err(crate::Error::InvalidRowId {
                     message: format!(
-                        "duplicate _ROW_ID {row_id} caused duplicate UPDATE operations at offset {offset}. \
-                         This may indicate a many-to-many join in the MERGE source"
+                        "_ROW_ID {row_id} does not belong to any valid range. Values must be non-negative"
                     ),
-                    source: None,
                 });
             }
-
+            if !seen_updates.insert(row_id) {
+                return Err(crate::Error::InvalidRowId {
+                    message: format!(
+                        "duplicate _ROW_ID {row_id} caused duplicate UPDATE operations. \
+                         This may indicate a many-to-many join in the MERGE source"
+                    ),
+                });
+            }
+            // Finish checking the input before reporting snapshot-dependent errors.
+            let Some((file_pos, file_range)) = find_owning_file(file_index, row_id) else {
+                missing.push((batch_idx, row_idx, row_id));
+                continue;
+            };
+            let offset = (row_id - file_range.first_row_id) as usize;
             file_matches.entry(file_pos).or_default().push(MatchedRow {
                 offset,
                 batch_idx,
@@ -882,6 +901,11 @@ fn validate_matched_group_disjointness(
     file_index: &[FileRowRange],
     update_columns: &[String],
 ) -> Result<()> {
+    // A single logical input may span many Arrow batches. Its IDs only need
+    // the lookup in group_matched_rows_by_file.
+    if batch_groups.windows(2).all(|pair| pair[0] == pair[1]) {
+        return Ok(());
+    }
     let mut first_group_by_file = HashMap::new();
     for (batch, group) in batches.iter().zip(batch_groups) {
         let row_ids = row_id_column(batch)?;
@@ -1184,24 +1208,22 @@ impl RowIdFileIndex {
             .ok_or_else(|| missing_row_id(row_id))
     }
 
-    pub(super) fn matched_first_row_ids(&self, batches: &[RecordBatch]) -> Result<HashSet<i64>> {
-        if batches.iter().all(|batch| batch.num_rows() == 0) {
-            return Ok(HashSet::new());
-        }
-        if self.files.is_empty() {
-            return Err(crate::Error::DataInvalid {
-                message: "No files with row tracking found in target table".into(),
-                source: None,
-            });
-        }
-        let matches = group_matched_rows_by_file(batches, &self.files)?;
-        Ok(matches
+    pub(super) fn matched_first_row_ids(
+        &self,
+        matches: &HashMap<usize, Vec<MatchedRow>>,
+    ) -> HashSet<i64> {
+        matches
             .keys()
             .map(|&index| self.files[index].first_row_id)
-            .collect())
+            .collect()
     }
 
-    async fn validate_live_rows(&self, matches: &HashMap<usize, Vec<MatchedRow>>) -> Result<()> {
+    async fn validate_live_rows(
+        &self,
+        matches: &HashMap<usize, Vec<MatchedRow>>,
+        mut missing: Vec<(usize, usize, i64)>,
+    ) -> Result<()> {
+        let missing_file = missing.first().map(|entry| entry.2);
         for (&file_pos, rows) in matches {
             let group = &self.files[file_pos];
             let anchor = data_evolution_anchor_file(&group.files)?;
@@ -1214,14 +1236,28 @@ impl RowIdFileIndex {
             for row in rows {
                 let row_id = group.first_row_id + row.offset as i64;
                 if deletion_vector.is_deleted((row_id - first) as u64) {
-                    return Err(crate::Error::DataInvalid {
-                        message: format!("Cannot update deleted _ROW_ID {row_id}"),
-                        source: None,
-                    });
+                    missing.push((row.batch_idx, row.row_idx, row_id));
                 }
             }
         }
-        Ok(())
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Deletion vectors are visited in file order, not request order.
+        missing.sort_unstable();
+        let message = match missing_file {
+            Some(_) if self.files.is_empty() => {
+                "No files with row tracking found in target table".into()
+            }
+            Some(id) => {
+                format!("No file found for _ROW_ID {id} (does not belong to any valid range)")
+            }
+            None => format!("Cannot update deleted _ROW_ID {}", missing[0].2),
+        };
+        Err(crate::Error::RowIdNotFound {
+            row_ids: missing.into_iter().map(|(_, _, id)| id).collect(),
+            message,
+        })
     }
 }
 
@@ -1364,7 +1400,7 @@ struct FileRowRange {
     files: Vec<DataFileMeta>,
 }
 
-struct MatchedRow {
+pub(super) struct MatchedRow {
     offset: usize,
     batch_idx: usize,
     row_idx: usize,
@@ -2803,7 +2839,7 @@ mod tests {
             vec!["alice", "bob"],
         )];
 
-        let err = group_matched_rows_by_file(&batches, &test_file_index())
+        let err = group_matched_rows_by_file(&batches, &test_file_index(), &mut Vec::new())
             .err()
             .unwrap();
 
@@ -2819,12 +2855,12 @@ mod tests {
             vec!["alice", "ALICE"],
         )];
 
-        let err = group_matched_rows_by_file(&batches, &test_file_index())
+        let err = group_matched_rows_by_file(&batches, &test_file_index(), &mut Vec::new())
             .err()
             .unwrap();
 
         assert!(
-            matches!(err, crate::Error::DataInvalid { message, .. } if message.contains("duplicate UPDATE"))
+            matches!(err, crate::Error::InvalidRowId { message } if message.contains("duplicate UPDATE"))
         );
     }
 
@@ -2835,12 +2871,12 @@ mod tests {
             make_matched_batch(vec![Some(10)], vec!["ALICE"]),
         ];
 
-        let err = group_matched_rows_by_file(&batches, &test_file_index())
+        let err = group_matched_rows_by_file(&batches, &test_file_index(), &mut Vec::new())
             .err()
             .unwrap();
 
         assert!(
-            matches!(err, crate::Error::DataInvalid { message, .. } if message.contains("duplicate UPDATE"))
+            matches!(err, crate::Error::InvalidRowId { message } if message.contains("duplicate UPDATE"))
         );
     }
 
