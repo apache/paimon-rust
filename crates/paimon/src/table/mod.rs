@@ -649,10 +649,10 @@ impl Table {
     }
 
     /// Select the snapshot publisher for this table's catalog.
-    pub fn new_snapshot_commit(&self) -> Arc<dyn SnapshotCommit> {
+    fn new_snapshot_commit(&self, manager: &SnapshotManager) -> Arc<dyn SnapshotCommit> {
         match &self.rest_env {
             Some(env) => env.snapshot_commit(),
-            None => Arc::new(RenamingSnapshotCommit::new(self.snapshot_manager())),
+            None => Arc::new(RenamingSnapshotCommit::new(manager.clone())),
         }
     }
 

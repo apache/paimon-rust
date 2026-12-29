@@ -781,3 +781,27 @@ def test_commit_prepared_snapshot_on_table_branch(tmp_path):
     historical = table.copy({"scan.snapshot-id": "1"})
     with pytest.raises(ValueError, match="historical"):
         historical.commit_snapshot(None, snapshot)
+
+
+def test_prepared_snapshot_requires_existing_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    missing = table.copy_with_resolved_schema(table.schema_json(), branch="missing")
+    with pytest.raises(ValueError, match="Branch 'missing' does not exist"):
+        missing.commit_snapshot(None, table.latest_snapshot())
+    assert not list(tmp_path.rglob("branch-missing"))
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"query-auth.enabled": "true"}, "query-auth.enabled"),
+    ({"type": "format-table"}, "Format Table"),
+    ({"type": "iceberg-table"}, "iceberg-table"),
+])
+def test_prepared_snapshot_requires_writable_file_store(tmp_path, options, reason):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    schema = json.loads(table.schema_json())
+    schema["options"].update(options)
+    view = table.copy_with_resolved_schema(json.dumps(schema))
+    with pytest.raises(NotImplementedError, match=reason):
+        view.commit_snapshot(None, table.latest_snapshot())

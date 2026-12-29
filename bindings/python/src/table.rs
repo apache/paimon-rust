@@ -1029,22 +1029,12 @@ impl PyTable {
         snapshot: &PySnapshot,
         statistics_json: &str,
     ) -> PyResult<bool> {
-        let table = self.native()?;
-        if table.is_time_traveled() || table.schema().core_options().has_time_travel_selector() {
-            return Err(PyValueError::new_err(
-                "Cannot commit through a historical table",
-            ));
-        }
         let statistics: Vec<paimon::spec::PartitionStatistics> =
             crate::catalog::decode(statistics_json)?;
         execute(
             py,
-            table.new_snapshot_commit().commit(
-                base_snapshot_uuid,
-                &snapshot.inner,
-                table.branch(),
-                &statistics,
-            ),
+            self.native()?
+                .commit_snapshot(base_snapshot_uuid, &snapshot.inner, &statistics),
         )
     }
 
