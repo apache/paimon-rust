@@ -20,7 +20,7 @@ import random
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.data import shuffle_batches, shuffle_rows
+from pypaimon_rust.data import rebatch, shuffle_batches, shuffle_rows
 
 
 def shuffled(values, size, seed):
@@ -121,3 +121,26 @@ def test_shuffle_rejects_schema_changes():
     batches = [pa.record_batch({"id": [1]}), pa.record_batch({"id": ["x"]})]
     with pytest.raises(ValueError, match="schemas"):
         list(shuffle_batches(batches, 3, 1))
+
+
+def test_rebatch_preserves_order_slices_and_empty_projection():
+    batch = pa.record_batch({"v": [["a"], None, [], ["b"], ["c"], ["d"]]})
+    for source in [batch, batch.select([])]:
+        result = list(rebatch([source.slice(0, 0), source.slice(0, 3), source.slice(3)], 4))
+        assert [b.num_rows for b in result] == [4, 2]
+        assert pa.Table.from_batches(result).to_pylist() == source.to_pylist()
+    assert list(rebatch([], 1)) == []
+    with pytest.raises(ValueError, match="batch_size"):
+        rebatch([], 0)
+
+
+def test_rebatch_is_lazy_and_propagates_errors():
+    def source():
+        yield pa.record_batch({"k": [1, 2, 3, 4]})
+        raise RuntimeError("upstream")
+
+    stream = rebatch(source(), 2)
+    assert next(stream).column(0).to_pylist() == [1, 2]
+    assert next(stream).column(0).to_pylist() == [3, 4]
+    with pytest.raises(RuntimeError, match="upstream"):
+        next(stream)

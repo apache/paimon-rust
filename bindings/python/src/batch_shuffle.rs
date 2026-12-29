@@ -29,6 +29,89 @@ use pyo3::types::{PyInt, PyIterator};
 use crate::arrow_input::batch_from_pyarrow;
 use crate::error::to_py_err;
 
+/// Rebatch an ordered stream without reading beyond the next output batch.
+/// The caller owns the source and may close it after early termination.
+#[pyclass(module = "pypaimon_rust.data")]
+pub(crate) struct OrderedBatches {
+    source: Py<PyIterator>,
+    size: usize,
+    pending: Option<RecordBatch>,
+    output: VecDeque<RecordBatch>,
+}
+
+#[pyfunction]
+pub(crate) fn rebatch(batches: &Bound<'_, PyAny>, batch_size: usize) -> PyResult<OrderedBatches> {
+    if batch_size == 0 {
+        return Err(PyValueError::new_err("batch_size must be positive"));
+    }
+    Ok(OrderedBatches {
+        source: batches.try_iter()?.unbind(),
+        size: batch_size,
+        pending: None,
+        output: VecDeque::new(),
+    })
+}
+
+#[pymethods]
+impl OrderedBatches {
+    fn __iter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    fn __next__(&mut self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        if self.output.is_empty() {
+            let mut parts: Vec<RecordBatch> = Vec::new();
+            let mut remaining = self.size;
+            while remaining > 0 {
+                let batch = if let Some(batch) = self.pending.take() {
+                    batch
+                } else if let Some(item) = self.source.bind(py).clone().next() {
+                    batch_from_pyarrow(&item?)?
+                } else {
+                    break;
+                };
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                if parts
+                    .first()
+                    .is_some_and(|first| first.schema_ref().fields() != batch.schema_ref().fields())
+                {
+                    return Err(PyValueError::new_err("Input batch schemas differ"));
+                }
+                let take = remaining.min(batch.num_rows());
+                if take < batch.num_rows() {
+                    self.pending = Some(batch.slice(take, batch.num_rows() - take));
+                }
+                parts.push(batch.slice(0, take));
+                remaining -= take;
+            }
+            if parts.len() <= 1 {
+                self.output.extend(parts);
+            } else {
+                py.detach(|| {
+                    let indices = parts
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, batch)| (0..batch.num_rows()).map(move |row| (i, row)))
+                        .collect::<Vec<_>>();
+                    gather(
+                        &parts.iter().collect::<Vec<_>>(),
+                        &indices,
+                        &mut self.output,
+                        None,
+                    )
+                })
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+        }
+        self.output
+            .pop_front()
+            .map(|batch| batch.to_pyarrow(py).map(Bound::unbind))
+            .transpose()
+    }
+}
+
 /// Both iterators share the scan RNG. The caller owns the input and closes it
 /// when abandoning a read, including when conversion of an output row fails.
 struct Input {

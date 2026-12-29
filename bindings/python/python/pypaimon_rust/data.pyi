@@ -23,6 +23,10 @@ from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
 
+def rebatch(batches: Iterable[pyarrow.RecordBatch], batch_size: int) -> Iterator[pyarrow.RecordBatch]:
+    """Preserve row order and emit up to batch_size rows, respecting Arrow offset limits."""
+    ...
+
 def shuffle_batches(
     batches: Iterable[pyarrow.RecordBatch], buffer_size: int, seed: Union[int, str], *,
     batch_size: Optional[int] = None,
