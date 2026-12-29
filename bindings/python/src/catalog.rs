@@ -175,8 +175,11 @@ impl PaimonCatalog {
     }
 
     fn rest_catalog(&self) -> PyResult<&RESTCatalog> {
-        self.as_rest()
-            .ok_or_else(|| PyNotImplementedError::new_err("Expected a REST catalog"))
+        self.as_rest().ok_or_else(|| {
+            PyNotImplementedError::new_err(
+                "Operation not supported by this catalog. A REST catalog is required.",
+            )
+        })
     }
 
     fn rest(&self) -> PyResult<&RESTApi> {

@@ -406,6 +406,8 @@ def test_filesystem_catalog_decodes_only_the_warehouse_uri(tmp_path, monkeypatch
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
+    with pytest.raises(NotImplementedError, match="not supported"):
+        catalog.alter_database("d", [], {"key": "value"})
     assert catalog.get_database("d") == {}
     schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[],
                   partitionKeys=[], options={"bucket": "-1"})
