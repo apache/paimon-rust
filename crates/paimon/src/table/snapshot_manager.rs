@@ -483,23 +483,48 @@ impl SnapshotManager {
     /// safe primitive must use a catalog-provided SnapshotCommit instead.
     pub async fn commit_snapshot(&self, snapshot: &Snapshot) -> crate::Result<bool> {
         let target_path = self.snapshot_path(snapshot.id());
-
-        let json = serde_json::to_string(snapshot).map_err(|e| crate::Error::DataInvalid {
+        let json = serde_json::to_vec(snapshot).map_err(|e| crate::Error::DataInvalid {
             message: format!("failed to serialize snapshot: {e}"),
             source: Some(Box::new(e)),
         })?;
-
-        if !self
-            .file_io
-            .write_atomic_if_not_exists(&target_path, bytes::Bytes::from(json))
-            .await?
-        {
+        // Keep OSS read-back state out of the nested compaction commit future.
+        let published = if target_path.starts_with("oss://") {
+            Box::pin(self.publish_oss_snapshot(&target_path, snapshot, json.into())).await?
+        } else {
+            self.file_io
+                .write_atomic_if_not_exists(&target_path, json.into())
+                .await?
+        };
+        if !published {
             return Ok(false);
         }
 
         // Update LATEST hint (best-effort)
         let _ = self.write_latest_hint(snapshot.id()).await;
         Ok(true)
+    }
+
+    // Match Java RenamingSnapshotCommit. A pre-existing snapshot is a conflict
+    // even when its contents are identical. The conditional PUT decides races.
+    async fn publish_oss_snapshot(
+        &self,
+        path: &str,
+        snapshot: &Snapshot,
+        json: bytes::Bytes,
+    ) -> crate::Result<bool> {
+        if self.file_io.exists_file(path).await? {
+            return Ok(false);
+        }
+        let published = self.file_io.write_atomic_if_not_exists(path, json).await;
+        if matches!(published, Ok(true)) {
+            return Ok(true);
+        }
+        // After a lost response the SDK can report an I/O error or a conflict
+        // with its own retried PUT. Only a different winner permits cleanup.
+        match self.get_snapshot(snapshot.id()).await {
+            Ok(stored) => Ok(stored == *snapshot),
+            Err(read_error) => Err(published.err().unwrap_or(read_error)),
+        }
     }
 
     /// Update the LATEST hint file.

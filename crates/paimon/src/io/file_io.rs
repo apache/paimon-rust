@@ -1114,7 +1114,7 @@ impl FileIO {
                 .try_to_write_atomic(dst, input.read_with_size(size).await?)
                 .await;
         }
-        if !capability.write_with_if_not_exists || !matches!(info.scheme(), "s3" | "oss" | "gcs") {
+        if !capability.write_with_if_not_exists || !supports_conditional_upload(info.scheme()) {
             return Err(Error::IoUnsupported {
                 message: format!(
                     "Storage '{}' cannot conditionally copy to '{dst}'",
@@ -1225,7 +1225,7 @@ impl FileIO {
             // writers can expose incomplete files, and COS ignores conditional
             // puts on buckets that have ever enabled versioning. OSS requires
             // the bucket's default, never-enabled versioning configuration.
-            && matches!(info.scheme(), "memory" | "s3" | "oss" | "gcs")
+            && (info.scheme() == "memory" || supports_conditional_upload(info.scheme()))
         {
             op.write_with(&relative_path, bytes)
                 .if_not_exists(true)
@@ -1624,6 +1624,12 @@ fn status_path(base_path: &str, entry_path: &str) -> String {
     } else {
         format!("{base_path}/{entry_path}")
     }
+}
+
+// Only these object stores enforce create-only writes on both PUT and
+// multipart completion. A check before opening a writer would race.
+fn supports_conditional_upload(scheme: &str) -> bool {
+    matches!(scheme, "s3" | "oss" | "jindo" | "oss-cpp" | "gcs")
 }
 
 fn cache_object_path(namespace: &str, op: &Operator, relative_path: &str) -> String {

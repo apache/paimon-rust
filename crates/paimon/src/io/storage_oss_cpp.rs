@@ -29,6 +29,10 @@ use opendal::{
 use opendal::{OperationContext, Operator, Result};
 use tokio::sync::{OnceCell, Semaphore};
 
+use super::oss_native::{self, Provider};
+
+mod write;
+
 const PREFIX: &str = "fs.oss.cpp.";
 const DEFAULT_CONCURRENCY: usize = 8;
 
@@ -213,38 +217,33 @@ impl Debug for CppService {
 
 impl Service for CppService {
     type Reader = CppReader;
-    type Writer = ();
+    type Writer = oss_native::Writer<LazyClient>;
     type Lister = CppLister;
-    type Deleter = ();
-    type Copier = ();
+    type Deleter = oio::OneShotDeleter<oss_native::Deleter<LazyClient>>;
+    type Copier = oio::OneShotCopier;
     type Composer = ();
 
     fn info(&self) -> ServiceInfo {
         self.info.clone()
     }
     fn capability(&self) -> Capability {
-        Capability {
-            stat: true,
-            read: true,
-            read_with_suffix: true,
-            list: true,
-            list_with_recursive: true,
-            shared: true,
-            ..Default::default()
-        }
+        oss_native::capability()
     }
     async fn stat(&self, _: &OperationContext, path: &str, _: OpStat) -> Result<RpStat> {
+        oss_native::check_key(path)?;
         let path = path.to_string();
         let metadata = self.client.call(move |c| c.stat(&path)).await?;
         Ok(RpStat::new(metadata))
     }
     fn read(&self, _: &OperationContext, path: &str, _: OpRead) -> Result<Self::Reader> {
+        oss_native::check_key(path)?;
         Ok(CppReader {
             client: self.client.clone(),
             path: path.to_string(),
         })
     }
     fn list(&self, _: &OperationContext, path: &str, args: OpList) -> Result<Self::Lister> {
+        oss_native::check_key(path)?;
         Ok(CppLister {
             client: self.client.clone(),
             path: path.to_string(),
@@ -258,19 +257,50 @@ impl Service for CppService {
     async fn create_dir(
         &self,
         _: &OperationContext,
-        _: &str,
+        path: &str,
         _: OpCreateDir,
     ) -> Result<RpCreateDir> {
-        unsupported()
+        oss_native::create_dir(self.client.as_ref(), path).await
     }
-    fn write(&self, _: &OperationContext, _: &str, _: OpWrite) -> Result<Self::Writer> {
-        unsupported()
+    fn write(&self, ctx: &OperationContext, path: &str, args: OpWrite) -> Result<Self::Writer> {
+        oss_native::writer(
+            &self.client,
+            ctx,
+            path,
+            args.if_not_exists(),
+            args.concurrent(),
+        )
     }
     fn delete(&self, _: &OperationContext) -> Result<Self::Deleter> {
-        unsupported()
+        Ok(oio::OneShotDeleter::new(oss_native::Deleter(
+            self.client.clone(),
+        )))
     }
-    fn copy(&self, _: &OperationContext, _: &str, _: &str, _: OpCopy) -> Result<Self::Copier> {
-        unsupported()
+    fn copy(
+        &self,
+        _: &OperationContext,
+        from: &str,
+        to: &str,
+        args: OpCopy,
+    ) -> Result<Self::Copier> {
+        oss_native::check_key(from)?;
+        oss_native::check_key(to)?;
+        let client = self.client.clone();
+        let from = from.to_owned();
+        let to = to.to_owned();
+        Ok(oio::OneShotCopier::new(async move {
+            client
+                .call(move |c| {
+                    // CopyObject doesn't return the size. Resolve it before copying.
+                    let size = match args.source_content_length_hint() {
+                        Some(size) => size,
+                        None => c.stat(&from)?.content_length(),
+                    };
+                    c.copy(&from, &to, args.if_not_exists())?;
+                    Ok(MetadataBuilder::file(size).build())
+                })
+                .await
+        }))
     }
     async fn rename(
         &self,
@@ -279,18 +309,17 @@ impl Service for CppService {
         _: &str,
         _: OpRename,
     ) -> Result<RpRename> {
-        unsupported()
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "OSS C++ rename is not supported",
+        ))
     }
     async fn presign(&self, _: &OperationContext, _: &str, _: OpPresign) -> Result<RpPresign> {
-        unsupported()
+        Err(Error::new(
+            ErrorKind::Unsupported,
+            "OSS C++ presign is not supported",
+        ))
     }
-}
-
-fn unsupported<T>() -> Result<T> {
-    Err(Error::new(
-        ErrorKind::Unsupported,
-        "OSS C++ backend is read-only",
-    ))
 }
 
 struct CppReader {
@@ -366,7 +395,9 @@ fn ensure_process() -> Result<()> {
     }
 }
 
-impl LazyClient {
+impl Provider for LazyClient {
+    type Client = Client;
+
     async fn call<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&Client) -> Result<T> + Send + 'static,
@@ -434,10 +465,15 @@ impl Default for NativeError {
 }
 impl NativeError {
     fn check(&self, status: i32) -> Result<()> {
+        self.check_write(status, false)
+    }
+    fn check_write(&self, status: i32, exclusive: bool) -> Result<()> {
         if status == 0 {
             return Ok(());
         }
+        let code = native_string(self.code.as_ptr());
         let kind = match self.status {
+            409 if exclusive && code == "FileAlreadyExists" => ErrorKind::AlreadyExists,
             404 => ErrorKind::NotFound,
             401 | 403 => ErrorKind::PermissionDenied,
             429 | 503 => ErrorKind::RateLimited,
@@ -448,7 +484,7 @@ impl NativeError {
         // authorization headers or SDK exception text.
         Err(Error::new(kind, "OSS C++ operation failed")
             .with_context("status", self.status.to_string())
-            .with_context("code", native_string(self.code.as_ptr()))
+            .with_context("code", code)
             .with_context("request_id", native_string(self.request_id.as_ptr())))
     }
 }
@@ -499,6 +535,7 @@ struct Api {
     read: Read,
     list: List,
     free_string: FreeString,
+    write: Option<write::WriteApi>,
     _library: Library,
 }
 impl Api {
@@ -516,10 +553,13 @@ impl Api {
             let version = library
                 .get::<unsafe extern "C" fn() -> u32>(b"oss_cpp_bridge_abi_version\0")
                 .map_err(|_| load_error())?;
-            if version() != 2 {
-                return Err(load_error());
-            }
+            let write = match version() {
+                2 => None,
+                3 => Some(write::WriteApi::load(&library).map_err(|_| load_error())?),
+                _ => return Err(load_error()),
+            };
             Ok(Self {
+                write,
                 create: *library
                     .get(b"oss_cpp_bridge_create\0")
                     .map_err(|_| load_error())?,
