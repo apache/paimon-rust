@@ -738,11 +738,11 @@ class FileIO:
         """
         ...
     @overload
-    def read_ranges(self, ranges: pyarrow.StructArray, *, parallelism: Optional[int] = None,
-                    max_retained_amplification: float = 2.0) -> pyarrow.BinaryArray:
+    def read_ranges(self, ranges: pyarrow.StructArray, *,
+                    parallelism: Optional[int] = None) -> pyarrow.BinaryArray:
         """Read (file, offset, length) locations into a contiguous binary array.
         Use dictionary<int32, string> paths and int64 offsets and lengths.
-        The retention limit applies only to the memoryview overload.
+        Negative lengths read through EOF.
         """
         ...
     @overload
