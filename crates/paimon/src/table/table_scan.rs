@@ -2131,6 +2131,8 @@ impl<'a> PaimonTableScan<'a> {
         } else {
             if result.is_split_result() && self.table.schema().primary_keys().is_empty() {
                 Some("Split-based global-index results require a primary-key table")
+            } else if !result.is_split_result() && !self.table.schema().primary_keys().is_empty() {
+                Some("Primary-key scans require split-based global-index results")
             } else if !result.is_split_result() && !options.data_evolution_enabled() {
                 Some("Row-range global-index results require a Data Evolution table")
             } else {
@@ -7466,6 +7468,19 @@ mod tests {
             TableSchema::new(0, &schema),
             None,
         )
+    }
+
+    #[test]
+    fn primary_key_scan_requires_split_results_even_with_data_evolution_option() {
+        let table = pk_stats_gate_table("memory:/pk-index-selection").copy_with_options(
+            HashMap::from([("data-evolution.enabled".into(), "true".into())]),
+        );
+        let result = table
+            .new_read_builder()
+            .new_scan()
+            .with_global_index_result(super::GlobalIndexResult::from_row_ranges(Vec::new()));
+        assert!(matches!(result, Err(crate::Error::Unsupported { message })
+            if message.contains("split-based global-index results")));
     }
 
     fn diff_test_table(table_path: &str) -> Table {
