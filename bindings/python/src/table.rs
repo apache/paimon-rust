@@ -1020,6 +1020,34 @@ impl PyTable {
         Ok(snaps.into_iter().rev().map(PySnapshot::new).collect())
     }
 
+    /// Publish an already prepared snapshot on the table's own branch.
+    #[pyo3(signature = (base_snapshot_uuid, snapshot, statistics_json="[]"))]
+    fn commit_snapshot(
+        &self,
+        py: Python<'_>,
+        base_snapshot_uuid: Option<&str>,
+        snapshot: &PySnapshot,
+        statistics_json: &str,
+    ) -> PyResult<bool> {
+        let table = self.native()?;
+        if table.is_time_traveled() || table.schema().core_options().has_time_travel_selector() {
+            return Err(PyValueError::new_err(
+                "Cannot commit through a historical table",
+            ));
+        }
+        let statistics: Vec<paimon::spec::PartitionStatistics> =
+            crate::catalog::decode(statistics_json)?;
+        execute(
+            py,
+            table.new_snapshot_commit().commit(
+                base_snapshot_uuid,
+                &snapshot.inner,
+                table.branch(),
+                &statistics,
+            ),
+        )
+    }
+
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {
         execute(py, self.native()?.rollback_to(&instant.inner))
     }

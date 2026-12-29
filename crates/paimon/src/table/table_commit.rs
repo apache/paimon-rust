@@ -234,13 +234,7 @@ pub struct TableCommit {
 impl TableCommit {
     pub fn new(table: Table, commit_user: String) -> Self {
         let snapshot_manager = table.snapshot_manager();
-        let snapshot_commit = if let Some(env) = &table.rest_env {
-            env.snapshot_commit()
-        } else {
-            Arc::new(crate::table::snapshot_commit::RenamingSnapshotCommit::new(
-                snapshot_manager.clone(),
-            ))
-        };
+        let snapshot_commit = table.new_snapshot_commit();
         let core_options = CoreOptions::new(table.schema().options());
         let ignore_empty_commit = core_options.snapshot_ignore_empty_commit();
         let total_buckets = core_options.bucket();

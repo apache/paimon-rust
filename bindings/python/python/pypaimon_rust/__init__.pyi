@@ -858,6 +858,10 @@ class Table:
         Calling this from an active asyncio event loop will result in a panic.
         """
         ...
+    def commit_snapshot(self, base_snapshot_uuid: Optional[str], snapshot: Snapshot,
+                        statistics_json: str = "[]") -> bool:
+        """Publish on this table's branch. Return False if another writer won."""
+        ...
     def rollback_to(self, instant: "Instant") -> None:
         """Roll back this branch to a snapshot ID or a tag."""
         ...

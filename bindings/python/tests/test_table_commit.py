@@ -765,3 +765,19 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
     assert file.extra_files == []
     assert context.snapshot.properties() == {'source': 'typed-callback'}
     assert _rows(table) == [1, 2]
+
+
+def test_commit_prepared_snapshot_on_table_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    snapshot = table.latest_snapshot()
+    assert not table.commit_snapshot(None, snapshot)
+    table.create_branch("dev")
+    branch = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t$branch_dev")
+    assert branch.commit_snapshot(None, snapshot)
+    assert not branch.commit_snapshot(None, snapshot)
+    assert branch.latest_snapshot().id() == snapshot.id()
+    assert table.list_snapshot_ids() == [1]
+    historical = table.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.commit_snapshot(None, snapshot)

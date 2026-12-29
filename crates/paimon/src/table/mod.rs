@@ -648,6 +648,14 @@ impl Table {
         SnapshotManager::for_table(self)
     }
 
+    /// Select the snapshot publisher for this table's catalog.
+    pub fn new_snapshot_commit(&self) -> Arc<dyn SnapshotCommit> {
+        match &self.rest_env {
+            Some(env) => env.snapshot_commit(),
+            None => Arc::new(RenamingSnapshotCommit::new(self.snapshot_manager())),
+        }
+    }
+
     pub fn tag_manager(&self) -> TagManager {
         TagManager::for_table(self)
     }
