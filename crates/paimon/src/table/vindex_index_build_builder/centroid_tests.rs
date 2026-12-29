@@ -1163,6 +1163,43 @@ async fn centroid_append_handles_null_coverage_and_refreshes_only_stale_groups()
 }
 
 #[tokio::test]
+async fn concurrent_centroid_build_checks_sources_and_overlap_before_metrics() {
+    let path = "memory:/centroid_concurrent_build";
+    let table = vindex_e2e_table(path, "8");
+    setup_dirs(table.file_io(), path).await;
+    write_vectors(&table, vec![10, 11], vec![vec![10., 0.], vec![11., 0.]]).await;
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .with_options(centroid_options());
+    let staged = builder.build().await.unwrap();
+    builder.execute().await.unwrap();
+    let commit = TableCommit::new(table.clone(), "competing".into());
+    let error = commit.commit(staged).await.unwrap_err();
+    assert!(
+        error.to_string().contains("overlapping row range"),
+        "{error}"
+    );
+
+    let replacement = builder.build().await.unwrap();
+    assert!(replacement
+        .iter()
+        .any(|m| !m.deleted_index_files.is_empty()));
+    table
+        .new_write_builder()
+        .new_commit()
+        .truncate_table()
+        .await
+        .unwrap();
+    let error = commit.commit(replacement).await.unwrap_err();
+    assert!(
+        matches!(error, crate::Error::CommitConflict { .. }),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn centroid_build_replaces_selected_range_files_and_is_queryable() {
     let path = "memory:/centroid_replace";
     let table = vindex_e2e_table(path, "4");

@@ -273,7 +273,6 @@ impl TableCommit {
         }
         let domain = self.direct_index_domain();
         let sorted_runs = domain.validate_added_global_index_overlap(&updates)?;
-        let retained = Self::retire_index_entries(retained, &updates, domain)?;
         self.check_global_index_sources(
             latest_snapshot,
             data_entries,
@@ -281,8 +280,9 @@ impl TableCommit {
             check_from_snapshot,
         )
         .await?;
-        self.validate_vector_metrics(&updates, &retained).await?;
-        let mut merged = Self::add_index_entries(retained, &updates, domain)?;
+        let (mut merged, additions) = Self::prepare_index_entries(retained, &updates, domain)?;
+        self.validate_vector_metrics(&additions, &merged).await?;
+        merged.extend(additions);
         if domain == IndexDomain::GlobalRowIds {
             self.check_sorted_index_coverage(
                 sorted_runs,
@@ -338,15 +338,17 @@ impl TableCommit {
         new_index_entries: &[IndexManifestEntry],
         domain: IndexDomain,
     ) -> Result<Vec<IndexManifestEntry>> {
-        let retained = Self::retire_index_entries(all, new_index_entries, domain)?;
-        Self::add_index_entries(retained, new_index_entries, domain)
+        let (mut retained, additions) =
+            Self::prepare_index_entries(all, new_index_entries, domain)?;
+        retained.extend(additions);
+        Ok(retained)
     }
 
-    fn retire_index_entries(
+    fn prepare_index_entries(
         mut all: Vec<IndexManifestEntry>,
         new_index_entries: &[IndexManifestEntry],
         domain: IndexDomain,
-    ) -> Result<Vec<IndexManifestEntry>> {
+    ) -> Result<(Vec<IndexManifestEntry>, Vec<IndexManifestEntry>)> {
         let deletions = new_index_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Delete)
@@ -430,14 +432,6 @@ impl TableCommit {
             }
         }
 
-        Ok(all)
-    }
-
-    fn add_index_entries(
-        mut all: Vec<IndexManifestEntry>,
-        new_index_entries: &[IndexManifestEntry],
-        domain: IndexDomain,
-    ) -> Result<Vec<IndexManifestEntry>> {
         let additions = new_index_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Add)
@@ -490,8 +484,7 @@ impl TableCommit {
                 }
             }
         }
-        all.extend(additions);
-        Ok(all)
+        Ok((all, additions))
     }
 }
 
