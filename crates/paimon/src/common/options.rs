@@ -61,8 +61,17 @@ impl CatalogOptions {
     /// DLF signing algorithm (default, openapi or openapi-v4).
     pub const DLF_SIGNING_ALGORITHM: &'static str = "dlf.signing-algorithm";
 
-    /// DLF token loader type ("ecs" or "local_file").
+    /// DLF token loader type ("ecs", "local_file" or "assume_role").
     pub const DLF_TOKEN_LOADER: &'static str = "dlf.token-loader";
+
+    /// RAM role whose credentials sign DLF requests.
+    pub const DLF_ROLE_ARN: &'static str = "dlf.role-arn";
+    /// Session name recorded by ActionTrail.
+    pub const DLF_ROLE_SESSION_NAME: &'static str = "dlf.role-session-name";
+    /// External ID required by the target role trust policy.
+    pub const DLF_EXTERNAL_ID: &'static str = "dlf.external-id";
+    /// Override the regional public or VPC STS host inferred from the DLF URI.
+    pub const DLF_STS_ENDPOINT: &'static str = "dlf.sts-endpoint";
 
     /// Path to a local DLF token file.
     pub const DLF_TOKEN_PATH: &'static str = "dlf.token-path";
@@ -128,9 +137,27 @@ impl FuseOptions {
 /// Configuration options container.
 ///
 /// This is a simple key-value store for catalog configuration.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     data: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut options = f.debug_struct("Options");
+        if self.contains(CatalogOptions::TOKEN)
+            || self.contains(CatalogOptions::DLF_ACCESS_KEY_ID)
+            || self.contains(CatalogOptions::DLF_ACCESS_KEY_SECRET)
+            || self.contains(CatalogOptions::DLF_ACCESS_SECURITY_TOKEN)
+            || self.contains(CatalogOptions::DLF_EXTERNAL_ID)
+        {
+            options
+                .field("keys", &self.data.keys())
+                .finish_non_exhaustive()
+        } else {
+            options.field("data", &self.data).finish()
+        }
+    }
 }
 
 impl Options {
@@ -248,6 +275,23 @@ pub(crate) fn parse_memory_size(value: &str) -> Result<i64, ParseMemorySizeError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_options_debug_redacts_credentials() {
+        for key in [
+            CatalogOptions::TOKEN,
+            CatalogOptions::DLF_ACCESS_KEY_ID,
+            CatalogOptions::DLF_ACCESS_KEY_SECRET,
+            CatalogOptions::DLF_ACCESS_SECURITY_TOKEN,
+            CatalogOptions::DLF_EXTERNAL_ID,
+        ] {
+            let mut options = Options::new();
+            options.set(key, "secret-sentinel");
+            let debug = format!("{options:?}");
+            assert!(debug.contains(key));
+            assert!(!debug.contains("secret-sentinel"));
+        }
+    }
 
     #[test]
     fn test_options_basic() {

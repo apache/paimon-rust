@@ -149,6 +149,19 @@ impl RESTApi {
     /// # Errors
     /// Returns an error if required options are missing or if config fetch fails.
     pub async fn new(options: Options, config_required: bool) -> Result<Self> {
+        Self::with_auth_factory(
+            options,
+            config_required,
+            AuthProviderFactory::create_auth_provider,
+        )
+        .await
+    }
+
+    pub(super) async fn with_auth_factory(
+        options: Options,
+        config_required: bool,
+        factory: impl FnOnce(&Options) -> Result<Box<dyn super::AuthProvider>>,
+    ) -> Result<Self> {
         let uri = options
             .get(CatalogOptions::URI)
             .ok_or_else(|| crate::Error::ConfigInvalid {
@@ -161,7 +174,7 @@ impl RESTApi {
             });
         }
 
-        let auth_provider = AuthProviderFactory::create_auth_provider(&options)?;
+        let auth_provider = factory(&options)?;
         let mut base_headers: HashMap<String, String> =
             RESTUtil::extract_prefix_map(&options, Self::HEADER_PREFIX);
         // Create auth function first, before making any requests
@@ -181,20 +194,34 @@ impl RESTApi {
                 .map(|warehouse| (CatalogOptions::WAREHOUSE, warehouse.clone()))
                 .into_iter()
                 .collect();
-            let config_response: ConfigResponse = client
+            let mut config_response: ConfigResponse = client
                 .get(&ResourcePaths::config(), Some(&query_params))
                 .await?;
 
-            // Merge config response with options (client config takes priority)
+            // Worker reconstruction must retain the catalog type. Protect the
+            // destination and identity when the provider requires it.
+            let protect_auth =
+                AuthProviderFactory::protect_auth_options(&options, &config_response);
+            let client_owned = |key: &str| {
+                key == CatalogOptions::METASTORE
+                    || (protect_auth
+                        && (key == CatalogOptions::URI
+                            || key.eq_ignore_ascii_case("header.host")
+                            || AuthProviderFactory::is_auth_option(key)))
+            };
+            config_response.defaults.retain(|key, _| !client_owned(key));
+            config_response
+                .overrides
+                .retain(|key, _| !client_owned(key));
             let merged = config_response.merge_options(&options);
-
-            // Update base headers from merged options and recreate auth function
             base_headers.extend(RESTUtil::extract_prefix_map(&merged, Self::HEADER_PREFIX));
-            // Recreate auth function with updated headers if needed
-            let auth_provider = AuthProviderFactory::create_auth_provider(&merged)?;
-            let rest_auth_function = RESTAuthFunction::new(base_headers, auth_provider);
-
-            client.set_auth_function(rest_auth_function);
+            if AuthProviderFactory::reuse_after_config(&options) {
+                // Keep the session acquired by the config request.
+                client.set_auth_headers(base_headers);
+            } else {
+                let auth_provider = AuthProviderFactory::create_auth_provider(&merged)?;
+                client.set_auth_function(RESTAuthFunction::new(base_headers, auth_provider));
+            }
             // Server config may carry user-agent.* options; header.User-Agent still wins per request.
             client.set_user_agent(&super::user_agent::rest_user_agent(&merged))?;
 

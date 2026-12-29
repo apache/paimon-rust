@@ -27,6 +27,8 @@ import pyarrow
 from . import data as data, datafusion as datafusion
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
+def supports_dlf_assume_role() -> bool: ...
+
 def temporal_interpolate(
     before: pyarrow.Array, after: pyarrow.Array, targets: pyarrow.Array,
     left: pyarrow.Array, right: pyarrow.Array,

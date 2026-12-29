@@ -47,6 +47,27 @@ use paimon::{CatalogOptions, FileSystemCatalog, Table};
 mod mock_server;
 use mock_server::{start_mock_server, RESTServer};
 
+#[tokio::test]
+async fn test_assume_role_catalog_validates_options_before_network() {
+    let mut options = Options::new();
+    options.set("uri", "https://cn-hangzhou-vpc.dlf.aliyuncs.com");
+    options.set("warehouse", "test");
+    options.set("token.provider", "dlf");
+    options.set("dlf.token-loader", "assume_role");
+    options.set("dlf.role-arn", "acs:ram::1234567890123456:role/test");
+    let catalog = RESTCatalog::new(options.clone(), false).await;
+    #[cfg(feature = "storage-oss")]
+    {
+        assert!(!catalog.unwrap().options().contains("dlf.access-key-id"));
+        options.set("dlf.access-key-secret", "never-display");
+        let err = RESTCatalog::new(options, false).await.err().unwrap();
+        assert!(err.to_string().contains("dlf.access-key-id"));
+        assert!(!format!("{err:?}").contains("never-display"));
+    }
+    #[cfg(not(feature = "storage-oss"))]
+    assert!(catalog.err().unwrap().to_string().contains("storage-oss"));
+}
+
 /// Helper struct to hold test resources.
 struct TestContext {
     server: RESTServer,

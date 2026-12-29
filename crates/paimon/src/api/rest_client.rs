@@ -558,6 +558,12 @@ impl HttpClient {
         })
     }
 
+    pub(super) fn set_auth_headers(&mut self, headers: HashMap<String, String>) {
+        if let Some(auth) = &mut self.auth_function {
+            auth.set_base_headers(headers);
+        }
+    }
+
     /// Set the authentication function for this client.
     pub fn set_auth_function(&mut self, auth_function: RESTAuthFunction) {
         self.auth_function = Some(auth_function);

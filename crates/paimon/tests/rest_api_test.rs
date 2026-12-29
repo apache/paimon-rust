@@ -1309,6 +1309,113 @@ async fn test_rename_table() {
 // ==================== Token Loader Tests ====================
 
 #[tokio::test]
+async fn test_server_cannot_enable_assume_role() {
+    let mut config = ConfigResponse::new(HashMap::from([
+        ("prefix".into(), "mock-test".into()),
+        (
+            "dlf.role-arn".into(),
+            "acs:ram::1234567890123456:role/other".into(),
+        ),
+    ]));
+    config
+        .overrides
+        .insert("dlf.token-loader".into(), Some("assume_role".into()));
+    config
+        .overrides
+        .insert("token.provider".into(), Some("dlf".into()));
+    let server = start_mock_server(
+        "test_warehouse".into(),
+        "/tmp/test_warehouse".into(),
+        config,
+        vec!["default".into()],
+    )
+    .await;
+    let mut opts = Options::new();
+    opts.set("uri", server.url().unwrap());
+    opts.set("warehouse", "test_warehouse");
+    opts.set("token.provider", "bear");
+    opts.set("token", "mock-token");
+    let api = RESTApi::new(opts, true).await.unwrap();
+    assert_eq!(api.options().get("token.provider").unwrap(), "bear");
+    assert!(!api.options().contains("dlf.role-arn"));
+    assert_eq!(api.list_databases().await.unwrap(), ["default"]);
+}
+
+#[tokio::test]
+async fn test_config_cannot_change_auth_or_catalog_type_without_role_loader() {
+    let mut config = ConfigResponse::new(HashMap::from([
+        ("prefix".into(), "mock-test".into()),
+        ("dlf.role-arn".into(), "remote-role".into()),
+        ("dlf.role-session-name".into(), "remote-session".into()),
+        (
+            "dlf.access-tracking.extended-info".into(),
+            "test-label".into(),
+        ),
+        (
+            "dlf.oss-endpoint".into(),
+            "oss-cn-hangzhou.aliyuncs.com".into(),
+        ),
+    ]));
+    config.overrides = HashMap::from([
+        ("dlf.external-id".into(), Some("remote-id".into())),
+        ("dlf.sts-endpoint".into(), Some("remote-endpoint".into())),
+        ("metastore".into(), Some("filesystem".into())),
+        ("token.provider".into(), Some("dlf".into())),
+        ("token".into(), None),
+        ("data-token.enabled".into(), Some("true".into())),
+    ]);
+    let server = start_mock_server(
+        "test_warehouse".into(),
+        "/tmp/test_warehouse".into(),
+        config,
+        vec!["default".into()],
+    )
+    .await;
+    let mut opts = Options::new();
+    opts.set("metastore", "rest");
+    opts.set("uri", server.url().unwrap());
+    opts.set("warehouse", "test_warehouse");
+    opts.set("token.provider", "bear");
+    opts.set("token", "mock-token");
+    let api = RESTApi::new(opts, true).await.unwrap();
+    let merged = api.options();
+    for key in [
+        "dlf.role-arn",
+        "dlf.role-session-name",
+        "dlf.external-id",
+        "dlf.sts-endpoint",
+    ] {
+        assert!(!merged.contains(key));
+    }
+    assert_eq!(merged.get("metastore").unwrap(), "rest");
+    assert_eq!(merged.get("token.provider").unwrap(), "bear");
+    assert_eq!(merged.get("token").unwrap(), "mock-token");
+    assert_eq!(
+        merged.get("dlf.oss-endpoint").unwrap(),
+        "oss-cn-hangzhou.aliyuncs.com"
+    );
+    assert_eq!(
+        merged.get("dlf.access-tracking.extended-info").unwrap(),
+        "test-label"
+    );
+    assert_eq!(merged.get("data-token.enabled").unwrap(), "true");
+    assert_eq!(api.list_databases().await.unwrap(), ["default"]);
+}
+
+#[tokio::test]
+async fn test_assume_role_requires_explicit_selection() {
+    let mut opts = Options::new();
+    opts.set("uri", "https://cn-hangzhou-vpc.dlf.aliyuncs.com");
+    opts.set("token.provider", "dlf");
+    opts.set("dlf.role-arn", "acs:ram::1234567890123456:role/test");
+    opts.set("dlf.access-key-id", "caller-id");
+    opts.set("dlf.access-key-secret", "caller-secret");
+    let err = RESTApi::new(opts, false).await.err().unwrap();
+    assert!(err.to_string().contains("dlf.token-loader=assume_role"));
+    assert!(!format!("{err:?}").contains("caller-secret"));
+}
+
+#[tokio::test]
 async fn test_ecs_loader_token() {
     let prefix = "mock-test";
     let mut defaults = HashMap::new();
