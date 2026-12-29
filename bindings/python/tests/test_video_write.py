@@ -266,13 +266,14 @@ def test_table_writer_accepts_video_descriptors_and_reads_lazy_frames(tmp_path, 
         committer.commit(1, messages) if stream else committer.commit(messages)
     finally:
         writer.close()
-    assert factory.opens == factory.closes == 2  # one copy per rolled file
+    assert factory.opens == factory.closes == 1  # One payload spans batches and the row target.
     assert list(tmp_path.rglob('*.video'))
     assert not list(tmp_path.rglob('*.blob'))
     rows = pa.Table.from_batches(context.sql(
         'SELECT id, frame FROM paimon.videos.t ORDER BY id')).to_pydict()
     assert rows['id'] == [0, 1, 2, 3]
     assert rows['frame'][3] is None
+    assert len({VideoFrameDescriptor.deserialize(f).uri for f in rows['frame'][:3]}) == 1
     for encoded, index in zip(rows['frame'], [7, 8, 10]):
         frame = VideoFrameDescriptor.deserialize(encoded)
         assert frame.frame_index == index

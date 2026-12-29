@@ -347,6 +347,9 @@ pub struct paimon_predicate {
     pub inner: *mut c_void,
 }
 
+/// Opaque handle owning a system table read and its table view.
+pub struct paimon_system_read(pub(crate) paimon::table::SystemRead);
+
 /// Opaque handle owning the table and the full-text search configuration.
 pub struct paimon_full_text_search_builder(
     pub(crate) paimon::table::FullTextSearchBuilder<'static>,

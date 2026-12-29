@@ -29,7 +29,10 @@ mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
 pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
+pub use super::blob_resolver::{read_range_views, BlobReadSpan};
+pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
+pub use super::source::row_id_plan_for_scan;
 pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
@@ -72,11 +75,15 @@ impl TableView {
     }
 }
 
-pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
-    let io = table
+pub fn data_file_io(table: &Table) -> &crate::io::FileIO {
+    table
         .object_table()
-        .map_or_else(|| table.file_io(), |object| object.file_io());
-    io.provider_as::<crate::catalog::RESTTokenFileIO>()?
+        .map_or_else(|| table.file_io(), |object| object.file_io())
+}
+
+pub fn cached_table_token(table: &Table) -> Option<crate::catalog::RESTToken> {
+    data_file_io(table)
+        .provider_as::<crate::catalog::RESTTokenFileIO>()?
         .cached_token()
 }
 

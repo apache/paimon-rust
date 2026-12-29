@@ -89,6 +89,19 @@ pub unsafe extern "C" fn paimon_table_export_arrow_schema(
     if let Err(error) = check_non_null((*table).inner, "table.inner") {
         return error;
     }
+    let table = &*((*table).inner as *const Table);
+    let arrow_schema = match paimon::arrow::build_target_arrow_schema(table.schema().fields()) {
+        Ok(schema) => schema,
+        Err(error) => return paimon_error::from_paimon(error),
+    };
+    export_arrow_schema(schema, &arrow_schema)
+}
+
+/// Write an owned schema into an initialized ArrowSchema with a null release callback.
+pub(crate) unsafe fn export_arrow_schema(
+    schema: *mut c_void,
+    arrow_schema: &arrow_schema::Schema,
+) -> *mut paimon_error {
     if let Err(error) = check_non_null(schema, "schema") {
         return error;
     }
@@ -99,12 +112,7 @@ pub unsafe extern "C" fn paimon_table_export_arrow_schema(
             "ArrowSchema output must be empty".into(),
         );
     }
-    let table = &*((*table).inner as *const Table);
-    let schema = match paimon::arrow::build_target_arrow_schema(table.schema().fields()) {
-        Ok(schema) => schema,
-        Err(error) => return paimon_error::from_paimon(error),
-    };
-    match FFI_ArrowSchema::try_from(schema.as_ref()) {
+    match FFI_ArrowSchema::try_from(arrow_schema) {
         Ok(schema) => {
             std::ptr::write(output, schema);
             std::ptr::null_mut()
@@ -623,6 +631,18 @@ pub unsafe extern "C" fn paimon_read_builder_free(rb: *mut paimon_read_builder) 
     }
 }
 
+/// Copy a non-null, null-terminated list of C column names.
+pub(crate) unsafe fn projection_names(
+    mut columns: *const *const c_char,
+) -> Result<Vec<String>, *mut paimon_error> {
+    let mut names = Vec::new();
+    while !(*columns).is_null() {
+        names.push(validate_cstr(*columns, "projection column")?);
+        columns = columns.add(1);
+    }
+    Ok(names)
+}
+
 /// Set column projection for a ReadBuilder.
 ///
 /// The `columns` parameter is a null-terminated array of null-terminated C strings.
@@ -654,20 +674,10 @@ pub unsafe extern "C" fn paimon_read_builder_with_projection(
         return std::ptr::null_mut();
     }
 
-    let mut col_names = Vec::new();
-    let mut ptr = columns;
-    while !(*ptr).is_null() {
-        let c_str = std::ffi::CStr::from_ptr(*ptr);
-        match c_str.to_str() {
-            Ok(s) => col_names.push(s.to_string()),
-            Err(e) => {
-                return paimon_error::from_paimon(paimon::Error::ConfigInvalid {
-                    message: format!("Invalid UTF-8 in column name: {e}"),
-                });
-            }
-        }
-        ptr = ptr.add(1);
-    }
+    let col_names = match projection_names(columns) {
+        Ok(names) => names,
+        Err(error) => return error,
+    };
 
     // Best-effort early validation for obvious typos (columns that cannot match
     // under any case sensitivity). Core `with_projection` performs this
@@ -1142,6 +1152,13 @@ pub unsafe extern "C" fn paimon_table_read_to_arrow(
         }),
         _ => table_read.to_arrow(selected),
     };
+    wrap_read_stream(stream, read_type)
+}
+
+pub(crate) fn wrap_read_stream(
+    stream: paimon::Result<ArrowRecordBatchStream>,
+    read_type: Vec<DataField>,
+) -> paimon_result_record_batch_reader {
     match stream {
         Ok(stream) => {
             let stream = canonicalize_read_stream(stream, read_type);
@@ -1172,7 +1189,7 @@ pub unsafe extern "C" fn paimon_table_read_to_arrow(
 /// ArrowArray and ArrowSchema container structs.
 ///
 /// # Safety
-/// `reader` must be a valid pointer from `paimon_table_read_to_arrow`, or null (returns error).
+/// `reader` must be a live record batch reader, or null (returns error).
 #[no_mangle]
 pub unsafe extern "C" fn paimon_record_batch_reader_next(
     reader: *mut paimon_record_batch_reader,
@@ -1241,8 +1258,7 @@ pub unsafe extern "C" fn paimon_record_batch_reader_next(
 /// Free a paimon_record_batch_reader.
 ///
 /// # Safety
-/// Only call with a reader returned from `paimon_table_read_to_arrow` or
-/// `paimon_vector_search_builder_execute_read`.
+/// A non-null reader must be a live record batch reader owned by the caller.
 #[no_mangle]
 pub unsafe extern "C" fn paimon_record_batch_reader_free(reader: *mut paimon_record_batch_reader) {
     if !reader.is_null() {

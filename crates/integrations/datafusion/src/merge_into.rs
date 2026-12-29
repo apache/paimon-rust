@@ -1117,6 +1117,8 @@ async fn read_cow_target_batches(
 /// Build a partition set from Arrow batches containing partition column values.
 ///
 /// Converts each row's partition columns into serialized `BinaryRow` bytes.
+/// The columns are the source side of `ON` equalities, which NULL never satisfies,
+/// so a row with a NULL value matches no target partition and adds none to the set.
 /// Returns `None` for non-partitioned tables.
 pub(crate) fn build_partition_set_from_batches(
     table: &Table,
@@ -1143,6 +1145,9 @@ pub(crate) fn build_partition_set_from_batches(
                         Ok((datum, field.data_type().clone()))
                     })
                     .collect::<DFResult<_>>()?;
+            if datums.iter().any(|(datum, _)| datum.is_none()) {
+                continue;
+            }
             let refs: Vec<(&Option<paimon::spec::Datum>, &paimon::spec::DataType)> =
                 datums.iter().map(|(d, t)| (d, t)).collect();
             partition_set.insert(datums_to_binary_row(&refs));

@@ -1,0 +1,434 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use bytes::Bytes;
+use paimon::io::{FileIO, FileStatus, FileWrite, PresignedBlob};
+use paimon::spec::BlobDescriptor;
+use paimon_datafusion::runtime::runtime;
+use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::PyMemoryView;
+
+use crate::blob::PyBlobInputStream;
+use crate::blob_batch::PyBlobBatchReader;
+use crate::catalog::execute;
+use crate::error::{to_catalog_py_err, to_py_err};
+
+#[pyclass(name = "FileStatus", module = "pypaimon_rust", frozen)]
+pub(crate) struct PyFileStatus(FileStatus);
+
+#[pymethods]
+impl PyFileStatus {
+    #[getter]
+    fn path(&self) -> &str {
+        &self.0.path
+    }
+
+    #[getter]
+    fn original_path(&self) -> &str {
+        self.path()
+    }
+
+    #[getter]
+    fn base_name(&self) -> &str {
+        self.path()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+    }
+
+    #[getter]
+    fn is_dir(&self) -> bool {
+        self.0.is_dir
+    }
+
+    #[getter]
+    fn r#type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        py.import("pyarrow.fs")?
+            .getattr("FileType")?
+            .getattr(if self.is_dir() { "Directory" } else { "File" })
+    }
+
+    #[getter]
+    fn size(&self) -> Option<u64> {
+        (!self.is_dir()).then_some(self.0.size)
+    }
+
+    #[getter]
+    fn mtime_ns(&self) -> Option<i64> {
+        self.0
+            .last_modified
+            .and_then(|time| time.timestamp_nanos_opt())
+    }
+
+    #[getter]
+    fn mtime(&self) -> Option<f64> {
+        self.mtime_ns().map(|ns| ns as f64 / 1e9)
+    }
+}
+
+/// A clone of the bound FileIO shares its operator, caches and REST provider.
+#[pyclass(name = "FileIO", module = "pypaimon_rust", frozen)]
+pub(crate) struct PyFileIO(pub(crate) FileIO);
+
+#[pymethods]
+impl PyFileIO {
+    /// Open a seekable stream over a serialized BLOB range using this FileIO.
+    fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
+        PyBlobInputStream::new(
+            self.0.clone(),
+            BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?,
+        )
+    }
+
+    /// Fetch BLOB payloads in descriptor order, preserving duplicates.
+    #[pyo3(signature = (descriptors, *, parallelism=None))]
+    fn read_blobs<'py>(
+        &self,
+        py: Python<'py>,
+        descriptors: Vec<Bound<'py, pyo3::types::PyBytes>>,
+        parallelism: Option<usize>,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyBytes>>> {
+        let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
+        if let Some(parallelism) = parallelism {
+            reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
+        }
+        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes().to_vec()).collect();
+        let bodies = py
+            .detach(|| runtime().block_on(reader.read_blobs(&inputs)))
+            .map_err(to_py_err)?;
+        Ok(crate::blob_batch::into_bytes(py, bodies))
+    }
+
+    /// Yield (indices, payloads) as reads complete. Indices refer to the input descriptors.
+    #[pyo3(signature = (descriptors, *, max_buffered_bytes=None, parallelism=None))]
+    fn stream_blobs(
+        &self,
+        py: Python<'_>,
+        descriptors: Vec<Bound<'_, pyo3::types::PyBytes>>,
+        max_buffered_bytes: Option<u64>,
+        parallelism: Option<usize>,
+    ) -> PyResult<PyBlobBatchReader> {
+        let inputs: Vec<_> = descriptors.iter().map(|d| d.as_bytes()).collect();
+        let io = self.0.clone();
+        py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
+    }
+
+    /// Read non-null (path, offset, length) tuples in input order. Adjacent
+    /// members share a buffer unless retaining the gaps would be too costly.
+    #[pyo3(signature = (ranges, *, parallelism=None, max_retained_amplification=2.0))]
+    fn read_ranges<'py>(
+        &self,
+        py: Python<'py>,
+        ranges: Vec<(String, i64, i64)>,
+        parallelism: Option<usize>,
+        max_retained_amplification: f64,
+    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
+        use arrow::array::{Array, UInt8Array};
+        use arrow::pyarrow::ToPyArrow;
+        use pyo3::types::{PyBytes, PySlice};
+        let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
+        if let Some(n) = parallelism {
+            reader = reader.with_parallelism(n).map_err(to_py_err)?;
+        }
+        let count = ranges.len();
+        let ranges = ranges
+            .into_iter()
+            .map(|(uri, offset, len)| BlobDescriptor::new(uri, offset, len.max(-1)))
+            .collect();
+        let spans = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::read_range_views(reader, ranges))
+            })
+            .map_err(to_py_err)?;
+        let empty = PyMemoryView::from(&PyBytes::new(py, &[]))?.into_any();
+        let mut result = vec![empty; count];
+        for span in spans {
+            if max_retained_amplification > 0.0
+                && span.data.len() as f64 > span.selected_bytes as f64 * max_retained_amplification
+            {
+                for (row, range) in span.slices {
+                    result[row] =
+                        PyMemoryView::from(&PyBytes::new(py, &span.data[range]))?.into_any();
+                }
+            } else {
+                // Arrow's C data interface keeps the owner of this Bytes allocation alive.
+                let array = UInt8Array::new(arrow::buffer::Buffer::from(span.data).into(), None);
+                let buffer = array
+                    .to_data()
+                    .to_pyarrow(py)?
+                    .call_method0("buffers")?
+                    .get_item(1)?;
+                let view = PyMemoryView::from(&buffer)?.call_method1("cast", ("B",))?;
+                for (row, range) in span.slices {
+                    result[row] = view.get_item(PySlice::new(
+                        py,
+                        range.start as isize,
+                        range.end as isize,
+                        1,
+                    ))?;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
+        py.detach(|| runtime().block_on(self.0.get_file_or_dir_status(path)))
+            .map(PyFileStatus)
+            .map_err(|e| {
+                if e.is_file_not_found() {
+                    PyFileNotFoundError::new_err(path.to_owned())
+                } else {
+                    to_py_err(e)
+                }
+            })
+    }
+
+    fn list_status(&self, py: Python<'_>, path: &str) -> PyResult<Vec<PyFileStatus>> {
+        let entries = py
+            .detach(|| runtime().block_on(self.0.list_status_verbatim(path)))
+            .map_err(|e| {
+                if e.is_file_not_found() {
+                    PyFileNotFoundError::new_err(path.to_owned())
+                } else {
+                    to_catalog_py_err(e)
+                }
+            })?;
+        Ok(entries.into_iter().map(PyFileStatus).collect())
+    }
+
+    fn exists(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
+        match self.get_file_status(py, path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.is_instance_of::<PyFileNotFoundError>(py) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn new_input_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyBlobInputStream> {
+        if path.ends_with(char::is_whitespace) {
+            return Err(PyValueError::new_err("File path ends with whitespace"));
+        }
+        let status = self.get_file_status(py, path)?.0;
+        if status.is_dir {
+            return Err(pyo3::exceptions::PyIsADirectoryError::new_err(status.path));
+        }
+        Ok(PyBlobInputStream::from_stream(
+            paimon::table::BlobStream::from_file(self.0.clone(), status),
+        ))
+    }
+
+    fn new_output_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyOutputStream> {
+        let output = self.0.new_output(path).map_err(to_py_err)?;
+        let writer = execute(py, output.flushable_writer())?;
+        Ok(PyOutputStream {
+            writer: Mutex::new(Some(writer)),
+            position: 0,
+        })
+    }
+
+    fn mkdirs(&self, py: Python<'_>, path: &str) -> PyResult<bool> {
+        execute(py, self.0.mkdirs(path))?;
+        Ok(true)
+    }
+
+    #[pyo3(signature = (path, recursive=false))]
+    fn delete(&self, py: Python<'_>, path: &str, recursive: bool) -> PyResult<bool> {
+        execute(py, self.0.delete_if_exists(path, recursive))
+    }
+
+    fn try_to_write_atomic(&self, py: Python<'_>, path: &str, content: &str) -> PyResult<bool> {
+        execute(
+            py,
+            self.0
+                .try_to_write_atomic(path, Bytes::copy_from_slice(content.as_bytes())),
+        )
+    }
+
+    fn rename(&self, py: Python<'_>, src: &str, dst: &str) -> PyResult<bool> {
+        execute(py, self.0.rename_if_not_exists(src, dst))
+    }
+
+    #[pyo3(signature = (src, dst, overwrite=false))]
+    /// Conditional OSS copies require a bucket that has never enabled versioning.
+    fn copy_file(&self, py: Python<'_>, src: &str, dst: &str, overwrite: bool) -> PyResult<()> {
+        if overwrite {
+            return execute(py, self.0.copy_file(src, dst));
+        }
+        if !execute(py, self.0.copy_file_if_not_exists(src, dst))? {
+            return Err(PyFileExistsError::new_err(dst.to_owned()));
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (table_root, descriptor, validity, *, endpoint=None))]
+    fn create_blob_presigned_url(
+        &self,
+        py: Python<'_>,
+        table_root: &str,
+        descriptor: &[u8],
+        validity: Duration,
+        endpoint: Option<&str>,
+    ) -> PyResult<String> {
+        let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
+        execute(
+            py,
+            self.0
+                .create_blob_presigned_url(table_root, &descriptor, validity, endpoint),
+        )
+    }
+
+    /// Copy the descriptor range into a private object. Close the result to remove it.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (table_root, descriptor, validity, *, header=b"".as_slice(), content_type="application/octet-stream", staging_prefix=None, endpoint=None))]
+    fn create_temporary_presigned_blob(
+        &self,
+        py: Python<'_>,
+        table_root: &str,
+        descriptor: &[u8],
+        validity: Duration,
+        header: &[u8],
+        content_type: &str,
+        staging_prefix: Option<&str>,
+        endpoint: Option<&str>,
+    ) -> PyResult<PyPresignedBlob> {
+        let descriptor = BlobDescriptor::deserialize_payload(descriptor).map_err(to_py_err)?;
+        let blob = execute(
+            py,
+            self.0.create_temporary_presigned_blob(
+                table_root,
+                &descriptor,
+                validity,
+                header,
+                content_type,
+                staging_prefix,
+                endpoint,
+            ),
+        )?;
+        Ok(PyPresignedBlob {
+            url: blob.url.clone(),
+            blob: Some(blob),
+        })
+    }
+}
+
+#[pyclass(name = "PresignedBlob", module = "pypaimon_rust")]
+pub(crate) struct PyPresignedBlob {
+    #[pyo3(get)]
+    url: String,
+    blob: Option<PresignedBlob>,
+}
+
+#[pymethods]
+impl PyPresignedBlob {
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if let Some(blob) = &self.blob {
+            execute(py, blob.close())?;
+            self.blob = None;
+        }
+        Ok(())
+    }
+}
+
+#[pyclass(module = "pypaimon_rust", name = "OutputStream")]
+struct PyOutputStream {
+    writer: Mutex<Option<Box<dyn FileWrite>>>,
+    position: u64,
+}
+
+impl PyOutputStream {
+    fn writer(&mut self) -> PyResult<&mut Box<dyn FileWrite>> {
+        self.writer
+            .get_mut()
+            .unwrap()
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("I/O operation on closed file."))
+    }
+}
+
+#[pymethods]
+impl PyOutputStream {
+    #[getter]
+    fn closed(&mut self) -> bool {
+        self.writer.get_mut().unwrap().is_none()
+    }
+
+    fn writable(&mut self) -> bool {
+        !self.closed()
+    }
+
+    fn readable(&self) -> bool {
+        false
+    }
+
+    fn seekable(&self) -> bool {
+        false
+    }
+
+    fn tell(&mut self) -> PyResult<u64> {
+        self.writer()?;
+        Ok(self.position)
+    }
+
+    fn write(&mut self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let writer = self.writer()?;
+        // Snapshot mutable buffers before detaching. BufferedWriter also
+        // supplies memoryviews, which PyO3's bytes extractor does not accept.
+        let data = match data.extract::<PyBackedBytes>() {
+            Ok(bytes) => bytes,
+            Err(_) => PyMemoryView::from(data)?
+                .call_method0("tobytes")?
+                .extract()?,
+        };
+        let len = data.len();
+        execute(py, writer.write(Bytes::from_owner(data)))?;
+        self.position += len as u64;
+        Ok(len)
+    }
+
+    fn flush(&mut self, py: Python<'_>) -> PyResult<()> {
+        execute(py, self.writer()?.flush())
+    }
+
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if let Some(mut writer) = self.writer.get_mut().unwrap().take() {
+            execute(py, writer.close())?;
+        }
+        Ok(())
+    }
+
+    fn __enter__(mut slf: PyRefMut<'_, Self>) -> PyResult<PyRefMut<'_, Self>> {
+        slf.writer()?;
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &mut self,
+        py: Python<'_>,
+        _ty: &Bound<'_, PyAny>,
+        _value: &Bound<'_, PyAny>,
+        _tb: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.close(py)
+    }
+}

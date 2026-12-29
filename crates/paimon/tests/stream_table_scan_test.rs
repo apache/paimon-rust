@@ -857,6 +857,10 @@ async fn consumer_progress_overrides_the_startup_mode() {
     for options in [
         &[("scan.mode", "latest")][..],
         &[
+            ("scan.mode", "latest"),
+            ("consumer.ignore-progress", "false"),
+        ][..],
+        &[
             ("scan.mode", "from-snapshot-full"),
             ("scan.snapshot-id", "1"),
         ][..],
@@ -869,6 +873,162 @@ async fn consumer_progress_overrides_the_startup_mode() {
         assert_eq!(plan.snapshot_id(), Some(2), "{options:?}");
         assert!(plan.splits().iter().all(|split| split.is_streaming()));
     }
+}
+
+#[tokio::test]
+async fn ignoring_consumer_progress_uses_scan_mode_unless_explicitly_restored() {
+    let table = table("memory:/stream-ignore-progress", "none").await;
+    for id in 1..=3 {
+        write_batch(&table, &make_batch(vec![id], vec![id * 10])).await;
+    }
+    let consumers = table.consumer_manager();
+    consumers.reset("job", 100).await.unwrap();
+    let selected = with_options(
+        &table,
+        &[
+            ("consumer-id", "job"),
+            ("consumer.ignore-progress", "true"),
+            ("scan.mode", "from-snapshot"),
+            ("scan.snapshot-id", "2"),
+        ],
+    );
+    let mut scan = selected.new_stream_scan().unwrap();
+    let mut restored = scan.clone();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert!(plan.splits()[0].is_streaming());
+    assert_eq!(consumers.get("job").await.unwrap(), Some(100));
+
+    restored.restore(Some(3)).unwrap();
+    assert_eq!(
+        restored.plan().await.unwrap().unwrap().snapshot_id(),
+        Some(3)
+    );
+    restored.restore(None).unwrap();
+    assert_eq!(
+        restored.plan().await.unwrap().unwrap().snapshot_id(),
+        Some(2)
+    );
+
+    scan.notify_checkpoint_complete(scan.checkpoint())
+        .await
+        .unwrap();
+    assert_eq!(consumers.get("job").await.unwrap(), Some(3));
+
+    let mut resumed = with_options(&table, &[("consumer-id", "job")])
+        .new_stream_scan()
+        .unwrap();
+    let plan = resumed.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(3));
+    assert!(plan.splits()[0].is_streaming());
+}
+
+#[tokio::test]
+async fn ignoring_progress_with_consumer_id_still_persists_acknowledgements() {
+    let table = table("memory:/stream-ignore-progress-ack", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    write_batch(&table, &make_batch(vec![2], vec![20])).await;
+    let consumers = table.consumer_manager();
+    consumers.reset("job", 1).await.unwrap();
+    let selected = with_options(
+        &table,
+        &[
+            ("consumer.ignore-progress", "TRUE"),
+            ("scan.mode", "latest-full"),
+        ],
+    );
+    let mut scan = selected.new_stream_scan().unwrap();
+    scan.with_consumer_id("job").unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(2));
+    assert!(!plan.splits()[0].is_streaming());
+    assert_eq!(values(&table, plan).await, vec![(1, 10), (2, 20)]);
+    assert_eq!(consumers.get("job").await.unwrap(), Some(1));
+    scan.notify_checkpoint_complete(scan.checkpoint())
+        .await
+        .unwrap();
+    assert_eq!(consumers.get("job").await.unwrap(), Some(3));
+}
+
+#[tokio::test]
+async fn ignoring_consumer_progress_exposes_invalid_stream_startup_options() {
+    let table = table("memory:/stream-ignore-progress-errors", "none").await;
+    table.consumer_manager().reset("job", 1).await.unwrap();
+    let selected = with_options(
+        &table,
+        &[
+            ("consumer-id", "job"),
+            ("consumer.ignore-progress", "true"),
+            ("scan.tag-name", "t"),
+        ],
+    );
+    let mut scan = selected.new_stream_scan().unwrap();
+    assert!(matches!(
+        scan.plan().await,
+        Err(paimon::Error::DataInvalid { .. })
+    ));
+}
+
+#[tokio::test]
+async fn consumer_ignore_progress_is_parsed_only_when_restoring_consumer_progress() {
+    let table = table("memory:/stream-invalid-ignore-progress", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    let selected = with_options(&table, &[("consumer.ignore-progress", "yes")]);
+    let mut scan = selected.new_stream_scan().unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert!(!plan.splits()[0].is_streaming());
+
+    let configured = with_options(&selected, &[("consumer-id", "job")]);
+    let mut explicit = selected.new_stream_scan().unwrap();
+    explicit.with_consumer_id("job").unwrap();
+    for mut scan in [configured.new_stream_scan().unwrap(), explicit] {
+        // A failed attempt must not mark consumer progress as restored.
+        for _ in 0..2 {
+            assert!(matches!(
+                scan.plan().await,
+                Err(paimon::Error::ConfigInvalid { .. })
+            ));
+        }
+    }
+
+    let mut restored = configured.new_stream_scan().unwrap();
+    restored.restore(Some(1)).unwrap();
+    let plan = restored.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert!(plan.splits()[0].is_streaming());
+}
+
+#[tokio::test]
+async fn ignoring_consumer_progress_skips_a_corrupt_consumer_file() {
+    let table = table("memory:/stream-corrupt-consumer", "none").await;
+    write_batch(&table, &make_batch(vec![1], vec![10])).await;
+    let directory = format!("{}/consumer", table.location());
+    let file_io = table.file_io();
+    file_io.mkdirs(&directory).await.unwrap();
+    file_io
+        .new_output(&format!("{directory}/consumer-job"))
+        .unwrap()
+        .write(bytes::Bytes::from_static(b"{"))
+        .await
+        .unwrap();
+
+    let configured = with_options(&table, &[("consumer-id", "job")]);
+    let disabled = with_options(&configured, &[("consumer.ignore-progress", "false")]);
+    for selected in [&configured, &disabled] {
+        let mut scan = selected.new_stream_scan().unwrap();
+        assert!(matches!(
+            scan.plan().await,
+            Err(paimon::Error::DataInvalid { .. })
+        ));
+    }
+
+    let mut scan = with_options(&configured, &[("consumer.ignore-progress", "true")])
+        .new_stream_scan()
+        .unwrap();
+    let plan = scan.plan().await.unwrap().unwrap();
+    assert_eq!(plan.snapshot_id(), Some(1));
+    assert!(!plan.splits()[0].is_streaming());
 }
 
 #[tokio::test]

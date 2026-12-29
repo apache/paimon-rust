@@ -77,9 +77,10 @@ impl PyTableSchema {
     }
 }
 
-#[pyclass(name = "DataField", module = "pypaimon_rust")]
+#[pyclass(name = "DataField", module = "pypaimon_rust", from_py_object)]
+#[derive(Clone)]
 pub struct PyDataField {
-    inner: DataField,
+    pub(crate) inner: DataField,
 }
 
 impl PyDataField {
@@ -90,6 +91,32 @@ impl PyDataField {
 
 #[pymethods]
 impl PyDataField {
+    #[new]
+    #[pyo3(signature = (id, name, data_type, description=None, default_value=None))]
+    fn py_new(
+        id: i32,
+        name: String,
+        data_type: &Bound<'_, PyAny>,
+        description: Option<String>,
+        default_value: Option<String>,
+    ) -> PyResult<Self> {
+        let typ = pythonize::depythonize(data_type)?;
+        Ok(Self::new(
+            DataField::new(id, name, typ)
+                .with_description(description)
+                .with_default_value(default_value),
+        ))
+    }
+
+    /// Structured schema type, including nested field IDs and nullability.
+    fn data_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, self.inner.data_type())?)
+    }
+
+    fn default_value(&self) -> Option<&str> {
+        self.inner.default_value()
+    }
+
     fn id(&self) -> i32 {
         self.inner.id()
     }

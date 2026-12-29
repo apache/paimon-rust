@@ -126,7 +126,7 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
         assert table.identifier() == main.identifier()
         assert table.uuid() == main.uuid()
         assert table.latest_snapshot().id() == 2
-        assert table.get_schema(0) is not None
+        assert table.schema_manager().schema(0) is not None
         assert table.latest_snapshot(branch="blue").id() == 1
     with pytest.raises(ValueError, match="No schema found"):
         Table.from_path(str(tmp_path / "missing"))
@@ -631,7 +631,7 @@ def test_table_from_path_reads_typed_options_from_python(branch_tables):
     schema["options"].update({"bucket": -1, "snapshot.ignore-empty-commit": False})
     path.write_text(json.dumps(schema))
     table = Table.from_path(main.location())
-    for stored in (table.schema(), table.get_schema(0)):
+    for stored in (table.schema(), table.schema_manager().schema(0)):
         assert stored.options()["bucket"] == "-1"
         assert stored.options()["snapshot.ignore-empty-commit"] == "false"
 
@@ -649,6 +649,22 @@ def test_branch_identity_and_read(branch_tables):
     assert empty.new_read_builder().new_scan().plan().snapshot_id() is None
 
 
+def test_schema_changes_use_branch_head_and_support_path_tables(branch_tables):
+    from pypaimon_rust import Table
+    main, blue, _ = branch_tables
+    changes = json.dumps([dict(action="setOption", key="custom.key", value="v")])
+    manager = Table.from_path(main.location()).schema_manager()
+    assert manager.commit_changes(changes).options()["custom.key"] == "v"
+    assert manager.list_all_ids() == [0, 1]
+    assert blue.schema_manager().list_all_ids() == [0]
+    manager.copy_with_branch("blue").commit_changes(changes)
+    assert blue.schema_manager().list_all_ids() == [0, 1]
+    assert manager.list_all_ids() == [0, 1]
+    historical = main.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.schema_manager().commit_changes(changes)
+
+
 def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())
@@ -656,21 +672,24 @@ def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     schema.update(id=3, comment="blue schema")
     version = root / "branch" / "branch-blue" / "schema" / "schema-3"
     version.write_text(json.dumps(schema))
-    assert main.list_schema_ids() == [0]
-    assert main.get_schema(3) is None
-    assert main.list_schema_ids(branch="blue") == [0, 3]
-    assert main.latest_schema(branch="blue").comment() == "blue schema"
-    assert blue.get_schema(3, branch="main") is None
-    assert [json.loads(s.to_json())["id"] for s in blue.list_schemas()] == [0, 3]
-    assert blue.get_schema(3).comment() == "blue schema"
+    assert main.schema_manager().list_all_ids() == [0]
+    assert main.schema_manager().schema(3) is None
+    assert main.schema_manager().copy_with_branch("blue").list_all_ids() == [0, 3]
+    assert main.schema_manager().copy_with_branch("blue").latest().comment() == "blue schema"
+    assert blue.schema_manager().copy_with_branch("main").schema(3) is None
+    assert [json.loads(s.to_json())["id"] for s in blue.schema_manager().list_all()] == [0, 3]
+    assert blue.schema_manager().schema(3).comment() == "blue schema"
     version.unlink()
-    assert blue.get_schema(3).comment() == "blue schema"
-    assert blue.list_schema_ids() == [0]
+    assert blue.schema_manager().schema(3).comment() == "blue schema"
+    assert blue.schema_manager().list_all_ids() == [0]
     version.with_name("schema-4").write_text("{")
+    assert main.schema_manager().copy_with_branch("blue").earliest_creation_time() == blue.schema_manager().earliest_creation_time()
+    assert blue.schema_manager().list_all(limit=0) == []
+    assert [json.loads(s.to_json())["id"] for s in main.schema_manager().copy_with_branch("blue").list_all(limit=1)] == [0]
     with pytest.raises(ValueError, match="parse schema"):
-        blue.get_schema(4)
+        blue.schema_manager().schema(4)
     with pytest.raises(ValueError):
-        blue.list_schema_ids(branch="blue/")
+        blue.schema_manager().copy_with_branch("blue/").list_all_ids()
 
 
 def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
@@ -1145,7 +1164,7 @@ def test_filesystem_partition_spec_uses_schema_order(tmp_path):
     assert token is None
     table = catalog.get_table("db.t")
     entries = table.new_read_builder().new_scan().list_partition_entries()
-    assert [entry.spec for entry in entries] == [part["spec"] for part in json.loads(rows)]
+    assert [entry.spec for entry in entries] == [part.spec for part in rows]
     assert [list(entry.spec) for entry in entries] == [["z", "a"], ["z", "a"]]
 
 
@@ -1182,12 +1201,12 @@ def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch
     rows, token = catalog.list_partitions_paged("bdb.t", max_results=1)
     # Java's filesystem catalog returns every partition in a single page.
     assert token is None
-    assert sorted(p["spec"]["dt"] for p in json.loads(rows)) == ["blue", "main"]
+    assert sorted(p.spec["dt"] for p in rows) == ["blue", "main"]
     rows, token = catalog.list_partitions_paged("bdb.t$branch_blue")
-    part, = json.loads(rows)
-    assert part["spec"] == {"dt": "blue"}
-    assert part["recordCount"] == part["fileCount"] == 1
-    assert part["lastFileCreationTime"] > 0 and "totalBuckets" in part
+    part, = rows
+    assert part.spec == {"dt": "blue"}
+    assert part.record_count == part.file_count == 1
+    assert part.last_file_creation_time > 0 and isinstance(part.total_buckets, int)
 
 
 def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
@@ -1417,11 +1436,41 @@ def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
     metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
-    assert metas and main.read_manifest(metas[0].file_name)
-    assert main.read_snapshot_entries(snapshot)
+    for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
+        original = read(arg)
+        stripped = read(arg, drop_stats=True)
+        assert original and len(original) == len(stripped)
+        assert any(entry.file.value_stats.null_counts for entry in original)
+        for entry, projected in zip(original, stripped):
+            before, after = entry.file, projected.file
+            assert after.file_name == before.file_name
+            assert after.key_stats.min_values == before.key_stats.min_values
+            assert after.key_stats.max_values == before.key_stats.max_values
+            assert after.value_stats.null_counts == []
+            assert after.value_stats_cols == []
+        assert read(arg)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
         main.read_manifest("../other")
+
+
+def test_drop_stats_keeps_primary_key_bounds(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, v INT, PRIMARY KEY (id) NOT ENFORCED)
+        WITH ('bucket'='1', 'write-only'='true')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (10, 100), (20, 200)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    snapshot = table.latest_snapshot()
+    full = table.read_snapshot_entries(snapshot)[0].file
+    stripped = table.read_snapshot_entries(snapshot, drop_stats=True)[0].file
+    assert full.min_key != full.max_key
+    assert (stripped.min_key, stripped.max_key) == (full.min_key, full.max_key)
+    assert stripped.key_stats.min_values == full.key_stats.min_values
+    assert stripped.key_stats.max_values == full.key_stats.max_values
+    assert stripped.key_stats.null_counts == full.key_stats.null_counts == [0]
+    assert stripped.value_stats.null_counts == []
+    assert stripped.value_stats_cols == []
 
 
 def test_changelog_manager_uses_branch_and_java_hints(branch_tables):

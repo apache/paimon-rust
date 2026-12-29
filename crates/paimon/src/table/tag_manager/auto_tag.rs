@@ -38,11 +38,16 @@ impl AutoTagFormat {
             mode => return Err(format!("Invalid tag.automatic-creation: {mode}")),
         }
 
+        Self::period(options).map(Some)
+    }
+
+    fn period(options: &HashMap<String, String>) -> Result<Self, String> {
+        let option = |key: &str| options.get(key).map(|value| value.to_ascii_lowercase());
         // A custom period takes precedence over both the period and formatter.
         if let Some(duration) = options.get("tag.creation-period-duration") {
             parse_tag_time_retained(duration)
                 .ok_or_else(|| format!("Invalid tag.creation-period-duration: {duration}"))?;
-            return Ok(Some(Self::DateTime("%Y%m%d%H%M")));
+            return Ok(Self::DateTime("%Y%m%d%H%M"));
         }
         let period = option("tag.creation-period");
         let formatter = option("tag.period-formatter");
@@ -60,10 +65,14 @@ impl AutoTagFormat {
             }
             (value, _) => return Err(format!("Invalid tag.creation-period: {value}")),
         };
-        Ok(Some(format))
+        Ok(format)
     }
 
     fn matches(self, name: &str) -> bool {
+        self.parse(name).is_some()
+    }
+
+    fn parse(self, name: &str) -> Option<DateTime> {
         let (pattern, value) = match self {
             // DailyTagPeriodHandler parses only the part before the first space.
             Self::Daily(pattern) => (pattern, name.split(' ').next().unwrap_or_default()),
@@ -71,11 +80,44 @@ impl AutoTagFormat {
         };
         // Java requires fixed-width fields and literal separators.
         DateTime::strptime(pattern, value)
-            .is_ok_and(|dt| dt.year() >= 0 && dt.strftime(pattern).to_string() == value)
+            .ok()
+            .filter(|dt| dt.year() >= 0 && dt.strftime(pattern).to_string() == value)
     }
 }
 
 impl TagManager {
+    /// Java selects the most recent earlier period, including manually named
+    /// tags, even when automatic tag creation is disabled.
+    pub(crate) async fn auto_tag_window(
+        &self,
+        options: &HashMap<String, String>,
+        end: &str,
+    ) -> crate::Result<Option<(crate::spec::Snapshot, crate::spec::Snapshot)>> {
+        let format =
+            AutoTagFormat::period(options).map_err(|message| Error::ConfigInvalid { message })?;
+        let time = format.parse(end).ok_or_else(|| Error::DataInvalid {
+            message: format!("Specified tag '{end}' is not an auto-created tag."),
+            source: None,
+        })?;
+        let Some(after) = self.get_for_scan(end).await? else {
+            return Ok(None);
+        };
+        let previous = self
+            .list_all_names()
+            .await?
+            .into_iter()
+            .filter_map(|name| Some((format.parse(&name)?, name)))
+            .filter(|(t, _)| *t < time)
+            .max();
+        let Some((_, name)) = previous else {
+            return Ok(None);
+        };
+        Ok(self
+            .get_for_scan(&name)
+            .await?
+            .map(|before| (before, after)))
+    }
+
     /// Java TagManager.validateNoAutoTag compares snapshots by ID on this branch.
     pub(super) async fn validate_no_auto_tag(
         &self,

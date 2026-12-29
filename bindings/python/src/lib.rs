@@ -30,6 +30,7 @@ mod consumer;
 mod context;
 mod error;
 mod evolution;
+mod file_io;
 mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
@@ -42,6 +43,7 @@ mod oss_cpp;
 mod output_projection;
 mod predicate;
 mod read;
+mod rows;
 mod schema;
 mod search_plan;
 mod search_task;
@@ -50,6 +52,7 @@ mod system_table;
 mod table;
 mod udf;
 mod update_assignment;
+mod upsert;
 mod variant;
 mod vector_search;
 mod video;
@@ -83,7 +86,7 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<catalog::PaimonCatalog>()?;
+    catalog::register(m)?;
     m.add_class::<catalog_version::PyInstant>()?;
     m.add_class::<catalog_version::PyGetTagResponse>()?;
     m.add_class::<catalog_version::PyTableSnapshot>()?;
@@ -92,6 +95,9 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
     )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<file_io::PyFileIO>()?;
+    m.add_class::<file_io::PyFileStatus>()?;
+    m.add_class::<file_io::PyPresignedBlob>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
     m.add_class::<manifest::PyManifestFile>()?;
@@ -142,6 +148,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableQueryAuthResult>()?;
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
+    m.add_class::<table::PySchemaManager>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
     m.add_class::<changelog::PyChangelogManager>()?;

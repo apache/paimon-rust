@@ -17,10 +17,11 @@
 
 use crate::io::FileIO;
 use crate::resource::ResourceContext;
+use crate::spec::BlobDescriptor;
 use crate::spec::{CoreOptions, DataField, DataFileMeta, DataType};
 use crate::table::data_file_writer::DataFileWriter;
 use crate::Result;
-use arrow_array::RecordBatch;
+use arrow_array::{Array, LargeBinaryArray, RecordBatch};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -42,6 +43,8 @@ struct BlobFieldWriter {
     writer: DataFileWriter,
     field_name: String,
     column_index: usize,
+    video: bool,
+    pending_roll: bool,
 }
 
 struct VectorFieldWriter {
@@ -71,6 +74,9 @@ pub(crate) struct AppendDedicatedFormatFileWriter {
     written_files: Vec<DataFileMeta>,
     target_file_row_num: i64,
     current_group_row_count: i64,
+    video_columns: Vec<usize>,
+    current_video: Vec<Option<BlobDescriptor>>,
+    pending_roll: bool,
 }
 
 impl AppendDedicatedFormatFileWriter {
@@ -115,6 +121,7 @@ impl AppendDedicatedFormatFileWriter {
         let mut vector_arrow_fields = Vec::new();
         let mut vector_table_fields = Vec::new();
         let mut vector_field_names = Vec::new();
+        let mut video_columns = Vec::new();
         let video_fields = CoreOptions::new(format_options).video_frame_fields();
 
         for (idx, field) in write_fields.iter().enumerate() {
@@ -124,7 +131,13 @@ impl AppendDedicatedFormatFileWriter {
                 vector_table_fields.push(field.clone());
                 vector_field_names.push(field.name().to_string());
             } else if dedicated_blob(field, blob_inline_fields) {
+                let video = video_fields.contains(field.name());
+                if video {
+                    video_columns.push(idx);
+                }
                 blob_writers.push(BlobFieldWriter {
+                    video,
+                    pending_roll: false,
                     writer: DataFileWriter::new(
                         file_io.clone(),
                         table_location.clone(),
@@ -135,12 +148,7 @@ impl AppendDedicatedFormatFileWriter {
                         String::new(),
                         0,
                         write_buffer_size,
-                        if video_fields.contains(field.name()) {
-                            "video"
-                        } else {
-                            "blob"
-                        }
-                        .to_string(),
+                        if video { "video" } else { "blob" }.to_string(),
                         vec![field.clone()],
                         format_options.clone(),
                         Some(0),
@@ -148,7 +156,11 @@ impl AppendDedicatedFormatFileWriter {
                         Some(vec![field.name().to_string()]),
                     )?
                     .with_path_factory(paths.clone())
-                    .with_target_file_row_num(target_file_row_num),
+                    .with_target_file_row_num(if video {
+                        i64::MAX
+                    } else {
+                        target_file_row_num
+                    }),
                     field_name: field.name().to_string(),
                     column_index: idx,
                 });
@@ -252,6 +264,9 @@ impl AppendDedicatedFormatFileWriter {
             normal_schema,
             target_file_row_num,
             current_group_row_count: 0,
+            video_columns,
+            current_video: Vec::new(),
+            pending_roll: false,
         })
     }
 
@@ -290,6 +305,67 @@ impl AppendDedicatedFormatFileWriter {
             return Ok(());
         }
 
+        if self.video_columns.is_empty() {
+            return self.write_group(batch).await;
+        }
+
+        // Like Java's DedicatedFormatRollingFileWriter, only change groups when
+        // a physical payload changes. A frame ordinal or batch boundary is immaterial.
+        let columns = self
+            .video_columns
+            .iter()
+            .map(|&i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .ok_or_else(|| crate::Error::DataInvalid {
+                        message: "Video frame descriptors require LargeBinaryArray".into(),
+                        source: None,
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut start = 0;
+        let mut next = Vec::with_capacity(columns.len());
+        for row in 0..batch.num_rows() {
+            next.clear();
+            for column in &columns {
+                next.push(if column.is_null(row) {
+                    None
+                } else {
+                    Some(
+                        crate::spec::VideoFrameDescriptor::deserialize(column.value(row))?
+                            .payload_descriptor()
+                            .clone(),
+                    )
+                });
+            }
+            // Java returns no video group when every video field is null.
+            // Those rows obey the usual row and size limits independently.
+            if next == self.current_video && next.iter().any(Option::is_some) {
+                continue;
+            }
+            if row > start {
+                self.write_group(&batch.slice(start, row - start)).await?;
+            }
+            if self.pending_roll {
+                self.close_group().await?;
+            } else {
+                for (i, writer) in self.blob_writers.iter_mut().filter(|w| w.video).enumerate() {
+                    if writer.pending_roll && self.current_video.get(i) != Some(&next[i]) {
+                        writer.writer.close_current_file().await?;
+                        writer.pending_roll = false;
+                    }
+                }
+            }
+            std::mem::swap(&mut self.current_video, &mut next);
+            start = row;
+        }
+        self.write_group(&batch.slice(start, batch.num_rows() - start))
+            .await
+    }
+
+    async fn write_group(&mut self, batch: &RecordBatch) -> Result<()> {
         // Write normal columns
         if let Some(normal) = &mut self.normal_writer {
             let normal_columns: Vec<Arc<dyn arrow_array::Array>> = self
@@ -302,7 +378,7 @@ impl AppendDedicatedFormatFileWriter {
                     message: format!("Failed to project normal columns: {e}"),
                     source: None,
                 })?;
-            normal.write(&normal_batch).await?;
+            self.pending_roll |= normal.write_deferred(&normal_batch).await?;
         }
 
         // Write each blob column directly — BlobFormatWriter resolves descriptors inline
@@ -320,6 +396,10 @@ impl AppendDedicatedFormatFileWriter {
                     ),
                     source: None,
                 })?;
+            if blob_writer.video {
+                blob_writer.pending_roll |= blob_writer.writer.write_deferred(&blob_batch).await?;
+                continue;
+            }
             // Serialized descriptor size says nothing about the payload size.
             // Java checks the physical Blob bytes after every row.
             for row in 0..blob_batch.num_rows() {
@@ -352,20 +432,25 @@ impl AppendDedicatedFormatFileWriter {
         self.current_group_row_count = self
             .current_group_row_count
             .saturating_add(batch.num_rows() as i64);
-        if self.current_group_row_count >= self.target_file_row_num
-            || self
-                .normal_writer
-                .as_ref()
-                .is_some_and(|writer| !writer.has_open_file())
-        {
+        self.pending_roll |= self.current_group_row_count >= self.target_file_row_num;
+        if self.pending_roll && self.video_columns.is_empty() {
             self.close_group().await?;
         }
         Ok(())
     }
 
+    fn reset_group(&mut self) {
+        self.current_group_row_count = 0;
+        self.current_video.clear();
+        self.pending_roll = false;
+        for blob in &mut self.blob_writers {
+            blob.pending_roll = false;
+        }
+    }
+
     pub(crate) async fn abort(&mut self) {
         self.delete_completed_files().await;
-        self.current_group_row_count = 0;
+        self.reset_group();
         if let Some(normal) = &mut self.normal_writer {
             normal.abort().await;
         }
@@ -420,7 +505,7 @@ impl AppendDedicatedFormatFileWriter {
                 return Err(error);
             }
         }
-        self.current_group_row_count = 0;
+        self.reset_group();
         Ok(())
     }
 }
@@ -431,6 +516,78 @@ mod tests {
     use crate::io::{FileIOBuilder, FileRead};
     use crate::spec::{BlobType, IntType};
     use arrow_array::{ArrayRef, Int32Array, LargeBinaryArray};
+
+    #[tokio::test]
+    async fn rolls_between_payloads_across_batch_boundaries() {
+        use crate::spec::VideoFrameDescriptor;
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        io.new_output("memory:/video")
+            .unwrap()
+            .write("abcdefgh".into())
+            .await
+            .unwrap();
+        let frames: Vec<_> = [(0, 0), (0, 1), (0, 2), (4, 0), (4, 1)]
+            .into_iter()
+            .map(|(offset, index)| {
+                VideoFrameDescriptor::new("memory:/video".into(), offset, 4, index)
+                    .unwrap()
+                    .serialize()
+            })
+            .collect();
+        // Without a payload there is no group to protect from a row-count roll.
+        let video = LargeBinaryArray::from_iter(frames.iter().map(Some).chain([None; 5]));
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from_iter_values(0..10)) as ArrayRef,
+            ),
+            ("v", Arc::new(video) as ArrayRef),
+        ])
+        .unwrap();
+        let fields = vec![
+            DataField::new(0, "id".into(), DataType::Int(IntType::new())),
+            DataField::new(1, "v".into(), DataType::Blob(BlobType::new())),
+        ];
+        for chunk in [1, 2, 5, 10] {
+            let mut writer = AppendDedicatedFormatFileWriter::new(
+                io.clone(),
+                "memory:/table".into(),
+                "".into(),
+                0,
+                0,
+                i64::MAX,
+                2,
+                i64::MAX,
+                "none".into(),
+                0,
+                i64::MAX,
+                "parquet".into(),
+                i64::MAX,
+                None,
+                batch.schema().as_ref(),
+                &fields,
+                &fields,
+                &HashMap::from([("video-frame-field".into(), "v".into())]),
+                &HashSet::new(),
+            )
+            .unwrap();
+            for pos in (0..10).step_by(chunk) {
+                writer
+                    .write(&batch.slice(pos, chunk.min(10 - pos)))
+                    .await
+                    .unwrap();
+            }
+            let files = writer.prepare_commit().await.unwrap();
+            for ext in [".parquet", ".video"] {
+                let counts: Vec<_> = files
+                    .iter()
+                    .filter(|f| f.file_name.ends_with(ext))
+                    .map(|f| f.row_count)
+                    .collect();
+                assert_eq!(counts, [3, 2, 2, 2, 1]);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn failed_blob_close_respects_each_physical_writers_abort_policy() {

@@ -1559,6 +1559,8 @@ pub struct PyRowIdPlan {
     inner: paimon::table::RowIdPlan,
 }
 
+type RowIdPlanPickle = (Py<PyAny>, (Option<i64>, Vec<PySplit>));
+
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
     crate::arrow_input::array_from_pyarrow(value)?
         .as_any()
@@ -1667,12 +1669,37 @@ impl PyRowIdPlan {
     #[new]
     fn new(plan: &PyPlan) -> PyResult<Self> {
         Ok(Self {
-            inner: paimon::table::RowIdPlan::from_plan(plan.inner.clone()).map_err(to_py_err)?,
+            inner: paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
+                .map_err(to_py_err)?,
         })
     }
 
     fn snapshot_id(&self) -> Option<i64> {
         self.inner.snapshot_id()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.groups().len()
+    }
+
+    fn bucket_count(&self) -> usize {
+        self.inner.bucket_count()
+    }
+
+    // Transport the source splits once. Rebuild routing from the captured
+    // metadata, without a catalog lookup or a second copy of every group.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<RowIdPlanPickle> {
+        let plan = slf.borrow().plan();
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (plan.snapshot_id(), plan.splits()),
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (snapshot_id, splits))]
+    fn _restore(snapshot_id: Option<i64>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::new(&PyPlan::new(snapshot_id, splits)?)
     }
 
     fn groups(&self) -> Vec<(i64, i64, PySplit)> {
@@ -1760,6 +1787,15 @@ pub struct PyTableQueryAuthResult {
     column_masking: Option<std::collections::HashMap<String, String>>,
 }
 
+impl From<paimon::api::AuthTableQueryResponse> for PyTableQueryAuthResult {
+    fn from(response: paimon::api::AuthTableQueryResponse) -> Self {
+        Self {
+            filter: response.filter,
+            column_masking: response.column_masking,
+        }
+    }
+}
+
 #[pymethods]
 impl PySplit {
     fn snapshot_id(&self) -> i64 {
@@ -1805,10 +1841,8 @@ impl PySplit {
     fn auth_result(&self) -> PyResult<Option<PyTableQueryAuthResult>> {
         Ok(paimon::table::internal::split_authorization(&self.inner)
             .map_err(to_py_err)?
-            .map(|response| PyTableQueryAuthResult {
-                filter: response.filter.clone(),
-                column_masking: response.column_masking.clone(),
-            }))
+            .cloned()
+            .map(Into::into))
     }
 
     /// Physical data files in split order, with external paths resolved.
@@ -2393,12 +2427,16 @@ selected = routing.select(ids)
 assert selected.snapshot_id() == 2 and len(selected) == 2
 assert sum(split.row_count() for split in selected.splits()) == 3
 assert routing.route(pa.array([2], type=pa.int64())).to_pylist() == [2]
-try:
-    RowIdPlan(selected)
-except ValueError as error:
-    assert 'without row selection' in str(error)
-else:
-    raise AssertionError('A read selection must not become a mutation plan')
+
+# Recapturing a partial read routes the entire selected group, without
+# changing the row ranges used for reading or adding other file groups.
+partial = routing.select(pa.array([1], type=pa.int64()))
+recaptured = RowIdPlan(partial)
+assert recaptured.snapshot_id() == partial.snapshot_id() == 2
+assert len(recaptured) == 1
+assert recaptured.route(pa.array([0, 1], type=pa.int64())).to_pylist() == [0, 0]
+assert recaptured.plan().splits()[0].row_ranges() is None
+assert partial.splits()[0].row_ranges() == [(1, 1)]
 
 for operation in [routing.route, routing.route_by_bucket, routing.select]:
     for invalid, error_type in [(pa.array([None], type=pa.int64()), ValueError),

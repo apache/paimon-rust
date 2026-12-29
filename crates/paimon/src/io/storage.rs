@@ -285,6 +285,18 @@ impl Storage {
     }
 
     pub(crate) fn create<'a>(&self, path: &'a str) -> crate::Result<(Operator, Cow<'a, str>)> {
+        let (op, relative) = self.resolve(path)?;
+        // OpenDAL trims the operator-relative path. Check after removing
+        // the scheme, bucket or Windows drive so we check the actual key.
+        if relative.trim() != relative {
+            return Err(error::Error::ConfigInvalid {
+                message: "Path would lose whitespace during normalization".into(),
+            });
+        }
+        Ok((op, relative))
+    }
+
+    fn resolve<'a>(&self, path: &'a str) -> crate::Result<(Operator, Cow<'a, str>)> {
         match self {
             Storage::CustomFs { op } => {
                 // The custom operator is a *filesystem* operator: paths resolve with the
@@ -437,9 +449,10 @@ impl Storage {
         if let Some(stripped) = path.strip_prefix("memory:/") {
             Ok(stripped)
         } else {
-            path.get(1..).ok_or_else(|| error::Error::ConfigInvalid {
-                message: format!("Invalid memory path: {path}"),
-            })
+            path.strip_prefix('/')
+                .ok_or_else(|| error::Error::ConfigInvalid {
+                    message: format!("Invalid memory path: {path}"),
+                })
         }
     }
 
@@ -482,10 +495,10 @@ impl Storage {
                 message: "Local file storage cannot open a non-file URI".to_string(),
             });
         }
-        path.get(1..)
+        path.strip_prefix('/')
             .map(Cow::Borrowed)
             .ok_or_else(|| error::Error::ConfigInvalid {
-                message: format!("Invalid file path: {path}"),
+                message: format!("Expected an absolute local path: {path}"),
             })
     }
 
@@ -525,6 +538,7 @@ impl Storage {
                         "Invalid {storage_name} url: {path}, should start with {prefix}"
                     ),
                 })?;
+        super::file_io::validate_object_path(path, relative_path)?;
         Ok((bucket, relative_path))
     }
 
@@ -765,6 +779,13 @@ mod fs_relative_path_tests {
     }
 
     #[test]
+    fn relative_paths_never_resolve_under_the_filesystem_root() {
+        for path in ["a", ".", "x/tmp/file", "./tmp/file", "file:tmp/file"] {
+            assert!(Storage::fs_relative_path(path).is_err());
+        }
+    }
+
+    #[test]
     fn file_scheme_is_stripped() {
         assert_eq!(rel("file:/tmp/wh"), "tmp/wh");
         assert_eq!(rel("file://localhost/tmp/wh/pt=a%2Fb"), "tmp/wh/pt=a%2Fb");
@@ -830,6 +851,19 @@ mod fs_relative_path_tests {
 #[cfg(all(test, feature = "storage-memory"))]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "storage-oss")]
+    #[test]
+    fn built_in_object_paths_reject_lossy_normalization() {
+        for path in [
+            "oss://bucket/a//b",
+            "oss://bucket/key ",
+            "oss://bucket/ key",
+        ] {
+            assert!(Storage::bucket_and_relative_path(path, "OSS", &["oss"]).is_err());
+        }
+        assert!(Storage::bucket_and_relative_path("oss://bucket/key /", "OSS", &["oss"]).is_ok());
+    }
 
     #[cfg(all(feature = "storage-oss", not(feature = "storage-oss-cpp")))]
     #[test]

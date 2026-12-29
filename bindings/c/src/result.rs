@@ -97,6 +97,12 @@ pub struct paimon_result_new_read {
 }
 
 #[repr(C)]
+pub struct paimon_result_system_read {
+    pub read: *mut paimon_system_read,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
 pub struct paimon_result_read_builder {
     pub read_builder: *mut paimon_read_builder,
     pub error: *mut paimon_error,

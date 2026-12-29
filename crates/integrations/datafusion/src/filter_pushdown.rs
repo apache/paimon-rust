@@ -192,6 +192,13 @@ impl<'a> FilterTranslator<'a> {
     fn translate(&self, expr: &Expr) -> Option<TranslatedPredicate> {
         match expr {
             Expr::BinaryExpr(binary) => self.translate_binary(binary),
+            // DataFusion rewrites `flag = TRUE` to `flag` and `flag = FALSE` to
+            // `NOT flag`, also in filters this provider has already accepted as
+            // Exact. Those have no residual left, so both forms must translate.
+            Expr::Column(_) => self.exact(self.translate_boolean_column(expr, true)?),
+            Expr::Not(inner) if matches!(inner.as_ref(), Expr::Column(_)) => {
+                self.exact(self.translate_boolean_column(inner.as_ref(), false)?)
+            }
             // Predicate::Not uses Paimon's two-valued predicate semantics, so
             // translating SQL NOT is only safe as Inexact pushdown: DataFusion
             // must keep its residual filter for NULL / three-valued semantics.
@@ -230,6 +237,16 @@ impl<'a> FilterTranslator<'a> {
             Expr::Like(like) => self.translate_like(like),
             _ => None,
         }
+    }
+
+    fn translate_boolean_column(&self, column: &Expr, value: bool) -> Option<Predicate> {
+        let field = self.resolve_field(column)?;
+        if !matches!(field.data_type(), DataType::Boolean(_)) {
+            return None;
+        }
+        self.predicate_builder
+            .equal(field.name(), Datum::Bool(value))
+            .ok()
     }
 
     fn translate_binary(&self, binary: &BinaryExpr) -> Option<TranslatedPredicate> {
@@ -1966,6 +1983,29 @@ mod tests {
                 "Boolean literal ({value}) is not a partition predicate and must not be translated"
             );
         }
+    }
+
+    #[test]
+    fn test_translate_bare_boolean_column() {
+        use paimon::spec::{BooleanType, DataField, DataType, IntType};
+
+        let fields = vec![
+            DataField::new(0, "flag".into(), DataType::Boolean(BooleanType::new())),
+            DataField::new(1, "id".into(), DataType::Int(IntType::new())),
+        ];
+        let flag = || Expr::Column(Column::from_name("flag"));
+
+        for (filter, expected) in [
+            (flag(), "flag = true"),
+            (Expr::Not(Box::new(flag())), "flag = false"),
+        ] {
+            let analysis = analyze_filters(&[filter], &fields, true);
+            assert_eq!(analysis.pushed_predicate.unwrap().to_string(), expected);
+            assert!(!analysis.requires_residual);
+        }
+
+        let id = Expr::Column(Column::from_name("id"));
+        assert!(build_pushed_predicate(&[id], &fields).is_none());
     }
 
     #[test]

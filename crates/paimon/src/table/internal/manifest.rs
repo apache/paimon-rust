@@ -18,8 +18,8 @@
 //! Physical metadata access via the original table's FileIO.
 use super::Table;
 use crate::spec::{
-    CoreOptions, IndexManifest, IndexManifestEntry, Manifest, ManifestEntry, ManifestFileMeta,
-    ManifestList, Snapshot,
+    BinaryTableStats, CoreOptions, IndexManifest, IndexManifestEntry, Manifest, ManifestEntry,
+    ManifestFileMeta, ManifestList, Snapshot,
 };
 use futures::{stream, StreamExt, TryStreamExt};
 
@@ -49,13 +49,24 @@ pub async fn read_manifest(
     table: &Table,
     name: &str,
     size: Option<i64>,
+    drop_stats: bool,
 ) -> crate::Result<Vec<ManifestEntry>> {
-    Manifest::read_with_size(table.file_io(), &path(table, name)?, size).await
+    let mut entries = Manifest::read_with_size(table.file_io(), &path(table, name)?, size).await?;
+    if drop_stats {
+        // Match DataFileMeta.copyWithoutStats. Drop value bounds before buffering
+        // the other manifests, retaining keys and file identity for merging.
+        for entry in &mut entries {
+            entry.file.value_stats = BinaryTableStats::empty();
+            entry.file.value_stats_cols = Some(Vec::new());
+        }
+    }
+    Ok(entries)
 }
 
 pub async fn read_snapshot_entries(
     table: &Table,
     snapshot: &Snapshot,
+    drop_stats: bool,
 ) -> crate::Result<Vec<ManifestEntry>> {
     let (mut base, delta) = futures::try_join!(
         read_manifest_list(
@@ -70,14 +81,13 @@ pub async fn read_snapshot_entries(
         )
     )?;
     base.extend(delta);
-    let entries: Vec<Vec<_>> =
-        stream::iter(base)
-            .map(|meta| async move {
-                read_manifest(table, meta.file_name(), Some(meta.file_size())).await
-            })
-            .buffered(8)
-            .try_collect()
-            .await?;
+    let entries: Vec<Vec<_>> = stream::iter(base)
+        .map(|meta| async move {
+            read_manifest(table, meta.file_name(), Some(meta.file_size()), drop_stats).await
+        })
+        .buffered(8)
+        .try_collect()
+        .await?;
     Ok(super::super::table_scan::merge_manifest_entries(
         entries.into_iter().flatten().collect(),
     ))

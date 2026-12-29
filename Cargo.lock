@@ -5084,10 +5084,15 @@ dependencies = [
  "percent-encoding",
  "pretty_assertions",
  "prost 0.13.5",
+ "quick-xml 0.42.0",
  "rand 0.8.7",
  "regex",
+ "reqsign-aliyun-oss",
+ "reqsign-core",
+ "reqsign-file-read-tokio",
  "reqwest 0.12.28",
  "roaring",
+ "rustix",
  "ryu",
  "security-framework",
  "security-framework-sys",
@@ -5112,6 +5117,7 @@ dependencies = [
  "url",
  "uuid",
  "vortex",
+ "windows-sys 0.61.2",
  "zstd 0.13.3",
 ]
 
@@ -5854,11 +5860,22 @@ dependencies = [
  "paimon-datafusion",
  "paimon-vindex-core",
  "pyo3",
+ "pythonize",
  "roaring",
  "serde",
  "serde_json",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "pythonize"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ec376e1216e0c929a74964ce2020012a1a39f32d80e78aa688721219ea7fb89"
+dependencies = [
+ "pyo3",
+ "serde",
 ]
 
 [[package]]
@@ -6524,9 +6541,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.1",
  "errno",

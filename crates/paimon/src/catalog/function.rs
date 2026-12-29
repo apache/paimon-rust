@@ -172,6 +172,11 @@ pub struct FunctionFileResource {
 }
 
 impl FunctionFileResource {
+    /// Create a resource referenced by a file function.
+    pub fn new(resource_type: String, uri: String) -> Self {
+        Self { resource_type, uri }
+    }
+
     /// Resource type such as `jar`.
     pub fn resource_type(&self) -> &str {
         &self.resource_type

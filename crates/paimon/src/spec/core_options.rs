@@ -134,6 +134,7 @@ const ROWKIND_FIELD_OPTION: &str = "rowkind.field";
 const IGNORE_DELETE_OPTION: &str = "ignore-delete";
 const IGNORE_UPDATE_BEFORE_OPTION: &str = "ignore-update-before";
 const STREAMING_READ_APPEND_OVERWRITE_OPTION: &str = "streaming-read-append-overwrite";
+const CONSUMER_IGNORE_PROGRESS_OPTION: &str = "consumer.ignore-progress";
 pub(super) const IGNORE_DELETE_FALLBACK_KEYS: &[&str] = &[
     "first-row.ignore-delete",
     "deduplicate.ignore-delete",
@@ -648,11 +649,6 @@ impl<'a> CoreOptions<'a> {
                         }
                     }
                 }
-                INCREMENTAL_TO_AUTO_TAG_OPTION => {
-                    return Err(crate::Error::Unsupported {
-                        message: format!("Scan option '{key}' is not supported"),
-                    })
-                }
                 SCAN_FILE_CREATION_TIME | SCAN_CREATION_TIME => {
                     self.parse_i64_option(key)?;
                 }
@@ -676,6 +672,7 @@ impl<'a> CoreOptions<'a> {
             }
             "latest" | "latest-full" | "full" | "latest-delta" => &[],
             "incremental" => &[
+                INCREMENTAL_TO_AUTO_TAG_OPTION,
                 INCREMENTAL_BETWEEN_OPTION,
                 INCREMENTAL_BETWEEN_TIMESTAMP_OPTION,
             ],
@@ -752,10 +749,19 @@ impl<'a> CoreOptions<'a> {
         })
     }
 
+    pub(crate) fn incremental_to_auto_tag(&self) -> Option<&str> {
+        self.options
+            .get(INCREMENTAL_TO_AUTO_TAG_OPTION)
+            .map(String::as_str)
+    }
+
     pub(crate) fn incremental_event_mode(
         &self,
     ) -> crate::Result<crate::table::IncrementalScanMode> {
         use crate::table::IncrementalScanMode;
+        if self.incremental_to_auto_tag().is_some() {
+            return Ok(IncrementalScanMode::Diff);
+        }
         match self.options.get(INCREMENTAL_BETWEEN_SCAN_MODE_OPTION) {
             None => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
@@ -1040,6 +1046,21 @@ impl<'a> CoreOptions<'a> {
         self.options
             .get(STREAMING_READ_APPEND_OVERWRITE_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Whether streaming scans skip persisted consumer progress at startup.
+    /// Disabled by default, as in Java.
+    pub fn consumer_ignore_progress(&self) -> crate::Result<bool> {
+        match self.options.get(CONSUMER_IGNORE_PROGRESS_OPTION) {
+            None => Ok(false),
+            Some(raw) if raw.eq_ignore_ascii_case("true") => Ok(true),
+            Some(raw) if raw.eq_ignore_ascii_case("false") => Ok(false),
+            Some(raw) => Err(crate::Error::ConfigInvalid {
+                message: format!(
+                    "{CONSUMER_IGNORE_PROGRESS_OPTION} must be true or false, got '{raw}'"
+                ),
+            }),
+        }
     }
 
     /// Parallelism for batch incremental Diff pair reads (`diff.parallelism`).
@@ -4351,6 +4372,35 @@ mod tests {
     }
 
     #[test]
+    fn consumer_ignore_progress_defaults_off_and_rejects_invalid_values() {
+        let mut options = HashMap::new();
+        assert!(!CoreOptions::new(&options)
+            .consumer_ignore_progress()
+            .unwrap());
+        for (value, expected) in [
+            ("true", true),
+            ("TRUE", true),
+            ("false", false),
+            ("FALSE", false),
+        ] {
+            options.insert(CONSUMER_IGNORE_PROGRESS_OPTION.into(), value.into());
+            assert_eq!(
+                CoreOptions::new(&options)
+                    .consumer_ignore_progress()
+                    .unwrap(),
+                expected
+            );
+        }
+        for value in ["", "1", "yes", " true "] {
+            options.insert(CONSUMER_IGNORE_PROGRESS_OPTION.into(), value.into());
+            assert!(matches!(
+                CoreOptions::new(&options).consumer_ignore_progress(),
+                Err(crate::Error::ConfigInvalid { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn creation_time_startup_rejects_invalid_and_conflicting_options() {
         for (mode, key, other) in [
             (
@@ -4419,10 +4469,7 @@ mod tests {
         options.insert("incremental-between-timestamp".into(), "1,2".into());
         assert!(CoreOptions::new(&options).validate_scan_options().is_err());
         let mut options = HashMap::from([("incremental-to-auto-tag".into(), "daily".into())]);
-        assert!(matches!(
-            CoreOptions::new(&options).validate_scan_options(),
-            Err(crate::Error::Unsupported { .. })
-        ));
+        CoreOptions::new(&options).validate_scan_options().unwrap();
         for key in ["incremental-between", "incremental-between-timestamp"] {
             options.insert(key.into(), "1,2".into());
             assert!(matches!(CoreOptions::new(&options).validate_scan_options(),

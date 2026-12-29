@@ -65,6 +65,28 @@ print(catalog.list_tables("default"))
 table = catalog.get_table("default.my_table")
 ```
 
+### Shared file access
+
+`table.file_io()` shares the table's storage, caches and REST token provider.
+For a filesystem catalog, `catalog.file_io()` accesses the warehouse.
+Use absolute local paths or `file:/` URIs. Directory listings preserve literal
+local names. File operations reject paths whose surrounding whitespace would
+be lost by the storage backend. Output streams accept bytes-like objects,
+including `bytearray` and `memoryview`.
+On local files, `flush()` makes buffered writes visible to readers. Close the
+stream to finish an object-store upload. Deleting a missing path returns `False`.
+
+`rename(src, dst)` returns `False` on a destination conflict.
+`copy_file(src, dst)` raises `FileExistsError` on conflict unless you pass
+`overwrite=True`. These operations require backend support for conditional
+rename or publication. For conditional copies on OSS, use a bucket that has
+never enabled versioning. OSS ignores the overwrite guard on buckets with
+enabled or suspended versioning.
+
+For `create_temporary_presigned_blob`, a nonempty header must be at least
+100 KiB when the selected range contains data. OSS treats the header as
+the first part of a multipart upload.
+
 ### Object tables
 
 `get_table` returns a read-only `Table` for object tables. Planning captures
@@ -92,6 +114,10 @@ catalog = PaimonCatalog({
     "fs.oss.endpoint": "oss-cn-hangzhou.aliyuncs.com",
 })
 ```
+
+Omit both access key options to use environment credentials, OIDC or an ECS
+RAM role. BLOB URL signing uses the same credential precedence and refreshes
+role credentials when their remaining lifetime is too short for the URL.
 
 ### REST Catalog
 

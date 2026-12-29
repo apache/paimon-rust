@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::api::model::Model;
 use crate::api::rest_api::RESTApi;
 use crate::api::rest_error::RestError;
 use crate::api::{
@@ -32,7 +33,8 @@ use crate::api::{
     PermissionAssignment, PermissionResource, PolicyType,
 };
 use crate::catalog::{
-    list_partitions_from_file_system, Catalog, Database, Identifier, LoadedTable, DB_LOCATION_PROP,
+    list_partitions_from_file_system, Catalog, Database, Function, FunctionChange, Identifier,
+    LoadedTable, DB_LOCATION_PROP,
 };
 use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
@@ -211,6 +213,76 @@ impl RESTCatalog {
                 Ok(PagedList::new(parts, None))
             }
             Err(e) => Err(map_rest_error_for_table(e, identifier)),
+        }
+    }
+
+    /// Resolve each returned name against the requested database, like RESTCatalog.listFunctionDetailsPaged.
+    pub async fn list_function_details_paged(
+        &self,
+        database: &str,
+        max_results: Option<u32>,
+        page_token: Option<&str>,
+        pattern: Option<&str>,
+    ) -> Result<PagedList<Function>> {
+        let page = self
+            .api
+            .list_function_details_paged(database, max_results, page_token, pattern)
+            .await?;
+        let functions = page
+            .elements
+            .into_iter()
+            .map(|mut response| {
+                let name = response.name.take().ok_or_else(|| Error::UnexpectedError {
+                    message: "Missing name in function details".into(),
+                    source: None,
+                })?;
+                Ok(response.into_function(Identifier::new(database, name)))
+            })
+            .collect::<Result<_>>()?;
+        Ok(PagedList::new(functions, page.next_page_token))
+    }
+
+    /// A missing definition is an error even when a missing function can be ignored.
+    pub async fn alter_function(
+        &self,
+        identifier: &Identifier,
+        changes: Vec<FunctionChange>,
+        ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        match self.api.alter_function(identifier, changes).await {
+            Err(Error::RestApi {
+                source: RestError::NoSuchResource { resource_type, .. },
+            }) if ignore_if_not_exists && resource_type.as_deref() != Some("DEFINITION") => Ok(()),
+            result => result,
+        }
+    }
+
+    /// Return the persisted model, including when an existing one is kept.
+    pub async fn create_model(
+        &self,
+        identifier: &Identifier,
+        model: &Model,
+        ignore_if_exists: bool,
+    ) -> Result<Model> {
+        match self.api.create_model(identifier, model).await {
+            Err(Error::RestApi {
+                source: RestError::AlreadyExists { .. },
+            }) if ignore_if_exists => self.api.get_model(identifier).await,
+            result => result,
+        }
+    }
+
+    /// Ignore a missing model only, never a missing database.
+    pub async fn drop_model(
+        &self,
+        identifier: &Identifier,
+        ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        match self.api.drop_model(identifier).await {
+            Err(Error::RestApi {
+                source: RestError::NoSuchResource { resource_type, .. },
+            }) if ignore_if_not_exists && resource_type.as_deref() == Some("MODEL") => Ok(()),
+            result => result,
         }
     }
 
@@ -775,15 +847,7 @@ impl Catalog for RESTCatalog {
             .get_function(identifier)
             .await
             .map_err(|e| map_rest_error_for_function(e, identifier))?;
-        Ok(crate::catalog::Function::new(
-            identifier.clone(),
-            response.input_params,
-            response.return_params,
-            response.deterministic,
-            response.definitions,
-            response.comment,
-            response.options,
-        ))
+        Ok(response.into_function(identifier.clone()))
     }
 
     async fn create_partitions_with_statistics(

@@ -28,23 +28,15 @@ use crate::common::{CatalogOptions, Options};
 use crate::error::{ConfigInvalidSnafu, Error, Result};
 use crate::io::cache::{create_local_cache, LocalCache};
 use crate::io::FileIO;
-use crate::spec::{
-    CoreOptions, Schema, SchemaChange, Snapshot, TableSchema, TableType,
-    INDEX_FILE_IN_DATA_FILE_DIR_OPTION, PRIMARY_KEY_NULLABLE_OPTION, TABLE_TYPE_OPTION,
-};
+use crate::spec::{CoreOptions, Schema, Snapshot, TableSchema, TableType};
 use crate::table::{BranchManager, ObjectTable, SchemaManager, Table};
 use async_trait::async_trait;
-use bytes::Bytes;
 use chrono::TimeZone;
 use opendal::raw::get_basename;
 use snafu::OptionExt;
 
-/// Name of the schema directory under each table path.
-const SCHEMA_DIR: &str = "schema";
-/// Prefix for schema files (under the schema directory).
-const SCHEMA_PREFIX: &str = "schema-";
-
 fn make_path(parent: &str, child: &str) -> String {
+    let parent = parent.strip_suffix('/').unwrap_or(parent);
     format!("{parent}/{child}")
 }
 
@@ -234,19 +226,6 @@ impl FileSystemCatalog {
         )
     }
 
-    /// Path to the schema directory under a table path.
-    fn schema_dir_path(&self, table_path: &str) -> String {
-        make_path(table_path, SCHEMA_DIR)
-    }
-
-    /// Get the schema file path for a given version (table_path/schema/schema-{version}).
-    fn schema_file_path(&self, table_path: &str, schema_id: i64) -> String {
-        make_path(
-            make_path(table_path, SCHEMA_DIR).as_str(),
-            format!("{SCHEMA_PREFIX}{schema_id}").as_str(),
-        )
-    }
-
     /// List directories in the given path.
     async fn list_directories(&self, path: &str) -> Result<Vec<String>> {
         let statuses = self.file_io.list_status(path).await?;
@@ -409,21 +388,11 @@ impl FileSystemCatalog {
 
     /// Publish a complete schema only if another writer hasn't claimed its id.
     async fn save_table_schema(&self, table_path: &str, schema: &TableSchema) -> Result<bool> {
+        let manager = SchemaManager::new(self.file_io.clone(), table_path.to_string());
         self.file_io
-            .mkdirs_for_write(&self.schema_dir_path(table_path))
+            .mkdirs_for_write(&manager.schema_directory())
             .await?;
-        self.publish_schema(&self.schema_file_path(table_path, schema.id()), schema)
-            .await
-    }
-
-    async fn publish_schema(&self, path: &str, schema: &TableSchema) -> Result<bool> {
-        let content = serde_json::to_vec(schema).map_err(|e| Error::DataInvalid {
-            message: format!("Failed to serialize schema: {e}"),
-            source: Some(Box::new(e)),
-        })?;
-        self.file_io
-            .write_atomic_if_not_exists(path, Bytes::from(content))
-            .await
+        manager.publish_schema(schema).await
     }
 
     /// Check if a database exists.
@@ -454,10 +423,12 @@ impl Catalog for FileSystemCatalog {
 
     async fn list_databases(&self) -> Result<Vec<String>> {
         let dirs = self.list_directories(&self.warehouse).await?;
-        Ok(dirs
+        let mut databases: Vec<_> = dirs
             .into_iter()
             .filter_map(|name| name.strip_suffix(DB_SUFFIX).map(|s| s.to_string()))
-            .collect())
+            .collect();
+        databases.sort_unstable();
+        Ok(databases)
     }
 
     async fn create_database(
@@ -570,6 +541,7 @@ impl Catalog for FileSystemCatalog {
                 tables.push(table_name);
             }
         }
+        tables.sort_unstable();
         Ok(tables)
     }
 
@@ -679,58 +651,11 @@ impl Catalog for FileSystemCatalog {
         ignore_if_not_exists: bool,
     ) -> Result<()> {
         identifier.validate()?;
-        let (path, manager) = self.schema_manager(identifier)?;
-        // Match FileSystemSchemaManager.commitChanges. A concurrent change
-        // wins the version, so re-apply against its result before publishing.
-        loop {
-            let Some(current) = manager.latest().await? else {
-                return if ignore_if_not_exists {
-                    Ok(())
-                } else {
-                    Err(Error::TableNotExist {
-                        full_name: identifier.full_name(),
-                    })
-                };
-            };
-            // SchemaManagerUtils compares every SET with the pre-alter schema,
-            // even after a SET or RESET of the same key in this batch.
-            let mut has_option_changes = false;
-            let mut batch = Vec::with_capacity(changes.len());
-            for change in &changes {
-                if let Some((key, value)) = option_change(change) {
-                    if value.is_some_and(|v| unchanged_option(&current, key, v)) {
-                        continue;
-                    }
-                    has_option_changes = true;
-                }
-                batch.push(change.clone());
-            }
-            if batch.is_empty() {
-                return Ok(());
-            }
-            if has_option_changes {
-                let mut snapshots =
-                    crate::table::SnapshotManager::new(self.file_io.clone(), path.clone());
-                let parsed = identifier.parsed_object_name()?;
-                if parsed.branch_or_default() != crate::catalog::DEFAULT_MAIN_BRANCH {
-                    snapshots = snapshots.with_branch(parsed.branch_or_default());
-                }
-                let has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
-                for (key, value) in batch.iter().filter_map(option_change) {
-                    check_alter_option(current.options(), key, value, has_snapshots)?;
-                }
-            }
-            let next = current
-                .apply_changes(batch)
-                .map_err(|e| fill_table_name(e, identifier))?;
-            if (current.highest_field_id() == next.highest_field_id()
-                && current.to_schema() == next.to_schema())
-                || self
-                    .publish_schema(&manager.schema_path(next.id()), &next)
-                    .await?
-            {
-                return Ok(());
-            }
+        let (_, manager) = self.schema_manager(identifier)?;
+        match manager.commit_changes(changes).await {
+            Ok(_) => Ok(()),
+            Err(Error::TableNotExist { .. }) if ignore_if_not_exists => Ok(()),
+            Err(e) => Err(fill_table_name(e, identifier)),
         }
     }
 
@@ -963,131 +888,13 @@ fn local_datetime_to_millis<Tz: TimeZone>(
         .map(|value| value.timestamp_millis())
 }
 
-fn option_change(change: &SchemaChange) -> Option<(&str, Option<&str>)> {
-    match change {
-        SchemaChange::SetOption { key, value } => Some((key, Some(value))),
-        SchemaChange::RemoveOption { key } => Some((key, None)),
-        _ => None,
-    }
-}
-
-// Primary/partition keys are stored in dedicated fields. Replaying those or
-// the default table type must not add an option or publish a new schema.
-fn unchanged_option(schema: &TableSchema, key: &str, value: &str) -> bool {
-    let old = schema.options().get(key).map(String::as_str);
-    if key == TABLE_TYPE_OPTION {
-        return value.eq_ignore_ascii_case(old.unwrap_or(TableType::default().as_str()));
-    }
-    if let Some(old) = old {
-        return value == old;
-    }
-    let keys = match key {
-        "primary-key" => schema.primary_keys(),
-        "partition" => schema.partition_keys(),
-        _ => return false,
-    };
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .eq(keys.iter().map(String::as_str))
-}
-
-/// Mirror SchemaManagerUtils.checkAlterTableOption and checkResetTableOption.
-/// Type and physical file locations can already be in use without a snapshot.
-fn check_alter_option(
-    options: &HashMap<String, String>,
-    key: &str,
-    value: Option<&str>,
-    has_snapshots: bool,
-) -> Result<()> {
-    let old = options.get(key).map(String::as_str);
-    let unsupported = |message: String| Err(Error::Unsupported { message });
-    // Java's template strategy changes how external paths are interpreted.
-    // Switching to or from it is forbidden even before the first snapshot.
-    if key == "data-file.external-paths.strategy" {
-        let template = |strategy: Option<&str>| {
-            strategy.is_some_and(|s| s.eq_ignore_ascii_case("entropy-inject-template"))
-        };
-        if template(old) != template(value) {
-            return unsupported(
-                "Switching to or from entropy-inject-template is not supported.".into(),
-            );
-        }
-    }
-    if key == TABLE_TYPE_OPTION
-        || (matches!(
-            key,
-            INDEX_FILE_IN_DATA_FILE_DIR_OPTION | "data-file.path-directory"
-        ) && (value.is_some() || old.is_some()))
-    {
-        return unsupported(format!("Change '{key}' is not supported yet."));
-    }
-    if !has_snapshots {
-        return Ok(());
-    }
-    let enabled = |s: Option<&str>| s.is_some_and(|s| s.eq_ignore_ascii_case("true"));
-    match key {
-        "bucket-key"
-        | "bucket-function.type"
-        | "bucket-function.provider"
-        | "merge-engine"
-        | "sequence.snapshot-ordering"
-        | "aggregation.remove-record-on-delete"
-        | "partial-update.remove-record-on-sequence-group"
-        | "rowkind.field"
-        | "primary-key"
-        | PRIMARY_KEY_NULLABLE_OPTION
-        | "partition"
-        | "dynamic-bucket.initial-buckets"
-        | "force-lookup"
-        | "row-tracking.enabled"
-        | "data-evolution.enabled"
-        | "blob-field"
-        | "video-frame-field"
-        | "blob-descriptor-field"
-        | "blob-view-field"
-        | "pk-clustering-override" => unsupported(format!("Change '{key}' is not supported yet.")),
-        "bucket" if value.is_none() => unsupported("Cannot reset bucket.".into()),
-        "bucket" if CoreOptions::new(options).bucket() == -1 => {
-            unsupported("Cannot change bucket when it is -1.".into())
-        }
-        "bucket" if value.and_then(|v| v.parse::<i32>().ok()) == Some(-1) => {
-            unsupported("Cannot change bucket to -1.".into())
-        }
-        "deletion-vectors.enabled"
-            if enabled(old) != enabled(value)
-                && !enabled(
-                    options
-                        .get("deletion-vectors.modifiable")
-                        .map(String::as_str),
-                ) =>
-        {
-            unsupported(format!(
-                "Cannot change deletion vectors mode from {} to {}.",
-                enabled(old),
-                enabled(value)
-            ))
-        }
-        "data-evolution.nested-field.enabled" if enabled(old) && !enabled(value) => {
-            unsupported(format!("Cannot disable table option '{key}'."))
-        }
-        "ignore-delete" | "ignore-update-before" | "partial-update.remove-record-on-delete"
-            if enabled(old) && !enabled(value) =>
-        {
-            unsupported(format!("Cannot change {key} from true to false."))
-        }
-        "clustering.columns" if options.contains_key("pk-clustering-override") => unsupported(
-            "Cannot change clustering.columns when pk-clustering-override enabled.".into(),
-        ),
-        _ => Ok(()),
-    }
-}
-
 /// `TableSchema::apply_changes` returns column errors without a table name;
 /// fill in the identifier's full name so the message identifies the table.
 fn fill_table_name(err: Error, identifier: &Identifier) -> Error {
     match err {
+        Error::TableNotExist { .. } => Error::TableNotExist {
+            full_name: identifier.full_name(),
+        },
         Error::ColumnNotExist { column, .. } => Error::ColumnNotExist {
             full_name: identifier.full_name(),
             column,
@@ -1108,6 +915,8 @@ fn fill_table_name(err: Error, identifier: &Identifier) -> Error {
 #[cfg(not(windows))]
 mod tests {
     use super::*;
+    use crate::table::schema_manager::check_alter_option;
+    use bytes::Bytes;
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -1212,6 +1021,16 @@ mod tests {
         ] {
             assert_invalid_warehouse(warehouse);
         }
+    }
+
+    #[test]
+    fn warehouse_separator_is_not_part_of_the_object_key() {
+        assert_eq!(make_path("oss://bucket/", "db.db"), "oss://bucket/db.db");
+        assert_eq!(
+            make_path("oss://bucket/wh/", "db.db"),
+            "oss://bucket/wh/db.db"
+        );
+        assert_eq!(make_path("file:///", "db.db"), "file:///db.db");
     }
 
     #[test]
@@ -3982,14 +3801,15 @@ mod tests {
             .unwrap();
         let id = Identifier::new("db", "generated");
         let table_path = catalog.table_path(&id);
+        let manager = SchemaManager::new(catalog.file_io.clone(), table_path);
         catalog
             .file_io
-            .mkdirs(&catalog.schema_dir_path(&table_path))
+            .mkdirs(&manager.schema_directory())
             .await
             .unwrap();
         catalog
             .file_io
-            .new_output(&catalog.schema_file_path(&table_path, 0))
+            .new_output(&manager.schema_path(0))
             .unwrap()
             .write(Bytes::from_static(include_bytes!(
                 "../../tests/fixtures/generated_column_schema.json"
@@ -3997,7 +3817,6 @@ mod tests {
             .await
             .unwrap();
         let original = catalog.get_table(&id).await.unwrap();
-        let manager = SchemaManager::new(catalog.file_io.clone(), table_path);
         assert_eq!(
             original.schema().fields()[1].generation_expression(),
             Some("YEAR(event_time)")

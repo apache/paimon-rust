@@ -941,6 +941,17 @@ impl PartialUpdateMergeFunction {
             saw_add = true;
             initialized = true;
             if !self.sequence_group_enabled {
+                if meet_delete {
+                    // Java PR 11711: the DELETE removed the record, so this row
+                    // starts a new one instead of keeping the deleted values in
+                    // its null fields.
+                    selected_by_col.fill(None);
+                    if let Some(aggregators) = aggregators.as_mut() {
+                        for aggregator in aggregators.iter_mut().flatten() {
+                            aggregator.reset();
+                        }
+                    }
+                }
                 current_delete_row = false;
                 meet_delete = false;
             }
@@ -5091,7 +5102,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_partial_update_delete_value_is_baseline_for_later_sparse_insert() {
+    async fn test_partial_update_delete_value_is_dropped_by_later_sparse_insert() {
         let schema = make_schema();
         let stream = stream_from_batches(vec![make_batch_with_kind(
             &schema,
@@ -5125,15 +5136,7 @@ mod tests {
         .unwrap();
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].num_rows(), 1);
-        assert_eq!(
-            output[0]
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap()
-                .value(0),
-            "from-delete"
-        );
+        assert!(output[0].column(1).is_null(0));
     }
 
     #[tokio::test]

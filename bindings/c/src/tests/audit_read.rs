@@ -19,7 +19,7 @@ use super::*;
 use crate::audit_read::*;
 use arrow_array::{Int64Array, Int8Array};
 
-fn audit_table(sequence: bool) -> Table {
+fn pk_table(sequence: bool, producer: &str) -> Table {
     let path = format!("memory:/ffi_audit_{sequence}");
     let io = memory_file_io();
     setup_table_dirs(&io, &path);
@@ -28,19 +28,21 @@ fn audit_table(sequence: bool) -> Table {
         .column("name", DataType::VarChar(VarCharType::string_type()))
         .primary_key(["id"])
         .option("bucket", "1")
+        .option("changelog-producer", producer)
         .option("write-only", "true")
         .option("table-read.sequence-number.enabled", sequence.to_string())
         .build()
         .unwrap();
-    let table = Table::new(
+    Table::new(
         io,
         Identifier::new("default", "audit"),
         path,
         TableSchema::new(0, &schema),
         None,
-    );
-    write_data_rust(&table, &[make_batch(vec![1, 2], vec!["old", "keep"])]);
-    let batch = make_batch(vec![1, 3], vec!["deleted", "added"]);
+    )
+}
+
+fn with_kinds(batch: RecordBatch, kinds: Vec<i8>) -> RecordBatch {
     let mut fields = batch.schema().fields().to_vec();
     fields.push(Arc::new(ArrowField::new(
         "_VALUE_KIND",
@@ -48,11 +50,15 @@ fn audit_table(sequence: bool) -> Table {
         false,
     )));
     let mut columns = batch.columns().to_vec();
-    columns.push(Arc::new(Int8Array::from(vec![3, 0])));
-    write_data_rust(
-        &table,
-        &[RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()],
-    );
+    columns.push(Arc::new(Int8Array::from(kinds)));
+    RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap()
+}
+
+fn audit_table(sequence: bool) -> Table {
+    let table = pk_table(sequence, "none");
+    write_data_rust(&table, &[make_batch(vec![1, 2], vec!["old", "keep"])]);
+    let batch = make_batch(vec![1, 3], vec!["deleted", "added"]);
+    write_data_rust(&table, &[with_kinds(batch, vec![3, 0])]);
     table
 }
 
@@ -417,6 +423,200 @@ fn current_audit_reports_null_arguments_and_accepts_empty_tables() {
         assert!(batches(result.reader).is_empty());
         paimon_table_read_free(read);
         paimon_plan_free(plan.plan);
+        paimon_read_builder_free(builder);
+        unwrap_table(table);
+    }
+}
+
+#[test]
+fn streaming_audit_executes_only_imported_delta_and_changelog_events() {
+    use paimon::IncrementalScanMode::{Changelog, Delta};
+
+    let table = pk_table(true, "input");
+    write_data_rust(&table, &[make_batch(vec![1, 2], vec!["old", "gone"])]);
+    let changes = make_batch(vec![1, 1, 2, 3], vec!["old", "new", "gone", "added"]);
+    write_data_rust(&table, &[with_kinds(changes, vec![1, 2, 3, 0])]);
+    let audit = paimon::table::AuditLogTable::new(table.clone());
+    for (mode, name) in [(Delta, c"delta"), (Changelog, c"changelog")] {
+        let plan = crate::runtime()
+            .block_on(audit.new_incremental_scan(mode, 1, 2).plan())
+            .unwrap();
+        let splits = plan.data_splits();
+        assert_eq!(splits.len(), 1);
+        let encoded = splits[0].serialize().unwrap();
+        let output = unsafe {
+            let imported = paimon_plan_from_split_bytes(encoded.as_ptr(), encoded.len());
+            assert!(imported.error.is_null());
+            drop(encoded);
+            let handle = wrap_table(table.clone());
+            let builder = paimon_table_new_read_builder(handle).read_builder;
+            let projection = [c"name".as_ptr(), ptr::null()];
+            assert!(paimon_read_builder_with_projection(builder, projection.as_ptr()).is_null());
+            let read = paimon_read_builder_new_read(builder).read;
+            let result = paimon_table_read_to_streaming_audit_log_arrow(
+                read,
+                imported.plan,
+                0,
+                usize::MAX,
+                name.as_ptr(),
+            );
+            assert!(result.error.is_null(), "{}", error_message(result.error));
+            paimon_plan_free(imported.plan);
+            paimon_table_read_free(read);
+            paimon_read_builder_free(builder);
+            unwrap_table(handle);
+            batches(result.reader)
+        };
+        let mut rows = Vec::new();
+        for batch in &output {
+            assert_eq!(
+                batch
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().as_str())
+                    .collect::<Vec<_>>(),
+                ["rowkind", "_SEQUENCE_NUMBER", "name"]
+            );
+            let kinds = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let seq = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let names = batch
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                rows.push((seq.value(i), kinds.value(i), names.value(i)));
+            }
+        }
+        rows.sort_unstable();
+        let mut expected = vec![(3, "+U", "new"), (4, "-D", "gone"), (5, "+I", "added")];
+        if mode == Changelog {
+            expected.insert(0, (2, "-U", "old"));
+        }
+        assert_eq!(rows, expected, "{mode:?}");
+    }
+}
+
+#[test]
+fn streaming_audit_reads_append_only_delta_system_columns_and_empty_ranges() {
+    let path = "memory:/ffi_audit_delta";
+    let io = memory_file_io();
+    setup_table_dirs(&io, path);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("name", DataType::VarChar(VarCharType::string_type()))
+        .option("source.split.target-size", "1")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        io,
+        Identifier::new("default", "delta"),
+        path.into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    write_data_rust(&table, &[make_batch(vec![1], vec!["old"])]);
+    write_data_rust(&table, &[make_batch(vec![2, 3], vec!["a", "b"])]);
+    write_data_rust(&table, &[make_batch(vec![4], vec!["c"])]);
+    let option = paimon_option {
+        key: c"incremental-between".as_ptr(),
+        value: c"1,3".as_ptr(),
+    };
+    unsafe {
+        let handle = wrap_table(table);
+        let builder = paimon_table_new_read_builder_with_options(handle, &option, 1).read_builder;
+        assert!(paimon_read_builder_with_projection(builder, [ptr::null()].as_ptr()).is_null());
+        let scan = paimon_read_builder_new_scan(builder).scan;
+        let plan = paimon_table_scan_plan(scan);
+        assert!(plan.error.is_null());
+        assert_eq!(paimon_plan_num_splits(plan.plan), 2);
+        let read = paimon_read_builder_new_read(builder).read;
+        let execute = |offset, length| {
+            let result = paimon_table_read_to_streaming_audit_log_arrow(
+                read,
+                plan.plan,
+                offset,
+                length,
+                c"delta".as_ptr(),
+            );
+            assert!(result.error.is_null(), "{}", error_message(result.error));
+            result.reader
+        };
+        assert!(batches(execute(0, 0)).is_empty());
+        assert!(batches(execute(usize::MAX, 1)).is_empty());
+        paimon_record_batch_reader_free(execute(0, 1));
+        let first = batches(execute(0, 1));
+        let second = batches(execute(1, usize::MAX));
+        let mut counts = [&first, &second]
+            .map(|batches| batches.iter().map(RecordBatch::num_rows).sum::<usize>());
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2]);
+        for batch in first.iter().chain(&second) {
+            assert_eq!(batch.num_columns(), 1);
+            assert_eq!(batch.schema().field(0).name(), "rowkind");
+            let kinds = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert!(kinds.iter().all(|kind| kind == Some("+I")));
+        }
+        assert!(paimon_read_builder_with_index_score(builder, c"score".as_ptr()).is_null());
+        let scored = paimon_read_builder_new_read(builder).read;
+        let result = paimon_table_read_to_streaming_audit_log_arrow(
+            scored,
+            plan.plan,
+            0,
+            1,
+            c"delta".as_ptr(),
+        );
+        assert!(result.reader.is_null());
+        assert!(!result.error.is_null());
+        assert!(error_message(result.error).contains("index scores"));
+        paimon_error_free(result.error);
+        paimon_table_read_free(scored);
+        paimon_table_read_free(read);
+        paimon_plan_free(plan.plan);
+        paimon_table_scan_free(scan);
+        paimon_read_builder_free(builder);
+        unwrap_table(handle);
+    }
+}
+
+#[test]
+fn streaming_audit_rejects_unresolved_modes_and_current_state_splits() {
+    unsafe {
+        let table = wrap_table(audit_table(false));
+        let builder = paimon_table_new_read_builder(table).read_builder;
+        let plan = paimon_read_builder_plan_audit(builder).plan;
+        let read = paimon_read_builder_new_read(builder).read;
+        let delta = c"delta".as_ptr();
+        for (read, plan, mode, expected) in [
+            (ptr::null_mut(), plan, delta, "read"),
+            (read, ptr::null_mut(), delta, "plan"),
+            (read, plan, ptr::null(), "mode"),
+            (read, plan, c"auto".as_ptr(), "resolved"),
+            (read, plan, c"diff".as_ptr(), "resolved"),
+            (read, plan, c"unknown".as_ptr(), "resolved"),
+            (read, plan, delta, "streaming DataSplits"),
+        ] {
+            let result = paimon_table_read_to_streaming_audit_log_arrow(read, plan, 0, 1, mode);
+            assert!(result.reader.is_null());
+            assert!(!result.error.is_null());
+            assert!(error_message(result.error).contains(expected));
+            paimon_error_free(result.error);
+        }
+        paimon_table_read_free(read);
+        paimon_plan_free(plan);
         paimon_read_builder_free(builder);
         unwrap_table(table);
     }
