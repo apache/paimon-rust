@@ -48,6 +48,7 @@ use crate::predicate::dict_to_table_predicate;
 use crate::snapshot::PySnapshot;
 
 pub(crate) mod blob_descriptors;
+mod plan_distribution;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -1746,10 +1747,8 @@ impl PyPlan {
 
     fn split_by_size(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Self>> {
         py.detach(|| {
-            self.inner
-                .split_by_size(count)
+            plan_distribution::split_by_size(&self.inner, count)
                 .map(|plans| plans.into_iter().map(Self::from).collect())
-                .map_err(to_py_err)
         })
     }
 
@@ -1758,7 +1757,7 @@ impl PyPlan {
             self.inner
                 .splits()
                 .iter()
-                .map(DataSplit::estimated_size)
+                .map(plan_distribution::estimated_size)
                 .fold(0, u64::saturating_add)
         })
     }

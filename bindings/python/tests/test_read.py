@@ -460,6 +460,8 @@ def test_index_captured_row_id_selections():
         assert [s.serialize() for s in repeated[::-2]] == [s.serialize() for s in (splits * 5)[::-2]]
         assert repeated[:0].snapshot_id() == plan.snapshot_id()
         assert repeated[:0].split_by_size(2) == []
+        assert repeated[:0].estimated_size() == 0
+        assert len(repeated.split_by_size(len(repeated) + 1)) == len(repeated)
         with pytest.raises(IndexError):
             repeated[len(repeated)]
         with pytest.raises(ValueError, match="positive"):
