@@ -127,12 +127,13 @@ impl HiveCatalog {
                     parsed.table()
                 )
             });
-        let mut builder = FileIO::from_path(&path)?.with_props(self.options.to_map().iter());
+        let path = path.trim_end_matches('/');
+        let mut builder = FileIO::from_path(path)?.with_props(self.options.to_map().iter());
         if let Some(cache) = &self.cache {
             builder = builder.with_local_cache(cache.clone());
         }
         let io = builder.build()?;
-        let mut manager = SchemaManager::new(io.clone(), path.clone());
+        let mut manager = SchemaManager::new(io.clone(), path.to_owned());
         if parsed.branch_or_default() != super::DEFAULT_MAIN_BRANCH {
             manager = manager.with_branch(parsed.branch_or_default());
         }
@@ -147,7 +148,7 @@ impl HiveCatalog {
         Table::from_resolved_schema(
             io,
             Identifier::new(id.database(), parsed.table()),
-            path,
+            path.to_owned(),
             schema.as_ref().clone(),
             parsed.branch_or_default(),
         )
