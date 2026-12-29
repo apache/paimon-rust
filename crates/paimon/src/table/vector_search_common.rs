@@ -19,6 +19,7 @@
 
 use crate::io::{FileIO, InputFile};
 use crate::spec::{CoreOptions, DataField, IndexManifestEntry, Predicate, ROW_ID_FIELD_NAME};
+use crate::table::global_index_types::builtin_vector_index_type;
 use crate::table::index_file_path::IndexFileLocation;
 use crate::table::pk_vector_position_read::{PKEY_VECTOR_POSITION_COLUMN, SEARCH_SCORE_COLUMN};
 use crate::table::read_builder::resolve_projected_fields;
@@ -64,6 +65,7 @@ impl IndexVectorSemantics {
 pub(super) async fn find_metric_conflict<'a>(
     table: &Table,
     mut entries: Vec<&'a IndexManifestEntry>,
+    mut expected: Option<VectorSearchMetric>,
 ) -> crate::Result<Option<&'a IndexManifestEntry>> {
     use super::centroid_index::{self, Descriptor};
     use std::collections::HashSet;
@@ -83,10 +85,9 @@ pub(super) async fn find_metric_conflict<'a>(
                 || routers.contains(entry.index_file.file_name.as_str())
         });
     }
-    if entries.len() < 2 {
+    if entries.is_empty() || (expected.is_none() && entries.len() == 1) {
         return Ok(None);
     }
-    let mut expected = None;
     let options = table.schema().core_options();
     let concurrency = options
         .global_index_thread_num()?
@@ -132,8 +133,7 @@ pub(super) async fn read_index_vector_metric(
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<MetricType>> {
     if entry.index_file.global_index_meta.is_none()
-        || super::global_index_types::builtin_vector_index_type(&entry.index_file.index_type)
-            .is_none()
+        || builtin_vector_index_type(&entry.index_file.index_type).is_none()
     {
         return Ok(None);
     }
@@ -165,7 +165,7 @@ pub(super) async fn read_index_vector_semantics(
     entry: &IndexManifestEntry,
 ) -> crate::Result<Option<IndexVectorSemantics>> {
     if entry.index_file.global_index_meta.is_none()
-        || !is_vindex_index_type(&entry.index_file.index_type)
+        || builtin_vector_index_type(&entry.index_file.index_type).is_none()
     {
         return Ok(None);
     }

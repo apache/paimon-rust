@@ -47,13 +47,14 @@ async fn metric_table(path: &str, batches: usize) -> Table {
     table
 }
 
-async fn append_metric_batch(table: &Table) {
+fn metric_batch() -> RecordBatch {
     let array =
         ListArray::from_iter_primitive::<Float32Type, _, _>([2., 8.].map(|v| Some(vec![Some(v)])));
-    let batch =
-        RecordBatch::try_from_iter([("embedding", Arc::new(array) as arrow_array::ArrayRef)])
-            .unwrap();
-    write_batch(table, &batch).await;
+    RecordBatch::try_from_iter([("embedding", Arc::new(array) as arrow_array::ArrayRef)]).unwrap()
+}
+
+async fn append_metric_batch(table: &Table) {
+    write_batch(table, &metric_batch()).await;
 }
 
 fn metric_builder<'a>(
@@ -806,7 +807,6 @@ fn auto_schema(id: i64, kind: &str, metric: &str) -> TableSchema {
 
 #[tokio::test]
 async fn automatic_maintenance_preserves_manual_vector_index() {
-    use paimon::spec::IndexManifest;
     for centroid in [false, true] {
         let path = "memory:/auto-and-manual";
         let (io, table) = memory_table(path, auto_schema(0, "ivf-sq", "l2"));
@@ -821,19 +821,9 @@ async fn automatic_maintenance_preserves_manual_vector_index() {
                 .await
                 .unwrap();
         }
-        let manager = table.snapshot_manager();
-        let indexes = || async {
-            let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
-            IndexManifest::read(
-                table.file_io(),
-                &manager.manifest_path(snapshot.index_manifest().unwrap()),
-            )
-            .await
-            .unwrap()
-        };
-        let before = indexes().await;
+        let before = automatic_files(&table).await;
         append_metric_batch(&table).await;
-        let after = indexes().await;
+        let after = automatic_files(&table).await;
         let manual = before
             .iter()
             .filter(|e| e.index_file.index_type == "ivf-flat")
@@ -867,36 +857,24 @@ async fn automatic_maintenance_preserves_manual_vector_index() {
 
 #[tokio::test]
 async fn switching_automatic_type_preserves_manual_centroids() {
-    use paimon::spec::IndexManifest;
     let path = "memory:/auto-switch-centroid";
     let (io, table) = memory_table(path, auto_schema(0, "ivf-flat", "l2"));
     setup_dirs(&io, path).await;
     persist_table_schema(&io, path, table.schema()).await;
     append_metric_batch(&table).await;
     build_centroid(&table, "l2").await;
-    let manager = table.snapshot_manager();
-    let indexes = || async {
-        let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
-        IndexManifest::read(
-            &io,
-            &manager.manifest_path(snapshot.index_manifest().unwrap()),
-        )
-        .await
-        .unwrap()
-    };
-    let before = indexes().await;
+    let before = automatic_files(&table).await;
     assert!(before.len() > 1);
     let schema = auto_schema(1, "ivf-sq", "l2");
     persist_table_schema(&io, path, &schema).await;
     let changed = table.copy_with_resolved_schema(schema, "main").unwrap();
     append_metric_batch(&changed).await;
-    let after = indexes().await;
+    let after = automatic_files(&table).await;
     assert!(before.iter().all(|e| after.contains(e)));
     assert!(after.iter().any(|e| e.index_file.index_type == "ivf-sq"));
 }
 
-#[tokio::test]
-async fn automatic_maintenance_replaces_mixed_case_legacy_index() {
+async fn automatic_flat_table(legacy: bool) -> (Table, String) {
     use paimon::spec::IndexManifest;
     let path = "memory:/auto-legacy";
     let (io, table) = memory_table(path, auto_schema(0, "ivf-flat", "inner_product"));
@@ -907,21 +885,111 @@ async fn automatic_maintenance_replaces_mixed_case_legacy_index() {
     let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
     let manifest = manager.manifest_path(snapshot.index_manifest().unwrap());
     let mut entries = IndexManifest::read(&io, &manifest).await.unwrap();
-    entries[0].index_file.index_type = "Ivf-Flat".into();
+    let file = &mut entries[0].index_file;
+    file.index_type = "Ivf-Flat".into();
+    if legacy {
+        // DEIX v1 stored the scan snapshot ID without a schema ID.
+        let meta = file.global_index_meta.as_mut().unwrap();
+        let source = meta.source_meta.as_mut().unwrap();
+        source[4..8].copy_from_slice(&1i32.to_be_bytes());
+        source.truncate(16);
+        meta.index_meta = Some(b"{}".to_vec());
+    }
     IndexManifest::write(&io, &manifest, &entries)
         .await
         .unwrap();
-    let schema = auto_schema(1, "ivf-sq", "l2");
-    persist_table_schema(&io, path, &schema).await;
-    let changed = table.copy_with_resolved_schema(schema, "main").unwrap();
-    append_metric_batch(&changed).await;
+    (table, entries[0].index_file.file_name.clone())
+}
+
+async fn automatic_files(table: &Table) -> Vec<paimon::spec::IndexManifestEntry> {
+    let manager = table.snapshot_manager();
     let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
-    let entries = IndexManifest::read(
-        &io,
+    paimon::spec::IndexManifest::read(
+        table.file_io(),
         &manager.manifest_path(snapshot.index_manifest().unwrap()),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn automatic_maintenance_reuses_mixed_case_shard() {
+    let (table, original) = automatic_flat_table(false).await;
+    append_metric_batch(&table).await;
+    let entries = automatic_files(&table).await;
     assert_eq!(entries.len(), 2);
-    assert!(entries.iter().all(|e| e.index_file.index_type == "ivf-sq"));
+    assert!(entries.iter().any(|e| e.index_file.file_name == original));
+}
+
+async fn switch_to_sq(table: &Table, metric: &str) -> Table {
+    let schema = auto_schema(1, "ivf-sq", metric);
+    persist_table_schema(table.file_io(), table.location(), &schema).await;
+    table.copy_with_resolved_schema(schema, "main").unwrap()
+}
+
+#[tokio::test]
+async fn automatic_maintenance_replaces_mixed_case_legacy_index() {
+    for legacy in [false, true] {
+        let (table, _) = automatic_flat_table(legacy).await;
+        let changed = switch_to_sq(&table, "l2").await;
+        append_metric_batch(&changed).await;
+        let entries = automatic_files(&changed).await;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.index_file.index_type == "ivf-sq"));
+        let hits = changed
+            .new_vector_search_builder()
+            .with_vector_column("embedding")
+            .with_query_vector(vec![1.])
+            .with_limit(4)
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(hits.row_ids().unwrap().row_ids, vec![0, 2, 1, 3]);
+    }
+}
+
+async fn expired_source_table() -> (Table, String) {
+    let (table, original) = automatic_flat_table(true).await;
+    let manager = table.snapshot_manager();
+    table
+        .file_io()
+        .delete_file(&manager.snapshot_path(1))
+        .await
+        .unwrap();
+    (table, original)
+}
+
+#[tokio::test]
+async fn compatible_switch_preserves_unknown_legacy_shard() {
+    let (table, original) = expired_source_table().await;
+    let changed = switch_to_sq(&table, "inner_product").await;
+    append_metric_batch(&changed).await;
+    let entries = automatic_files(&changed).await;
+    assert!(entries.iter().any(|e| e.index_file.file_name == original));
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.index_file.index_type == "ivf-sq")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_legacy_switch_fails_before_append() {
+    let (table, original) = expired_source_table().await;
+    let manager = table.snapshot_manager();
+    let before = manager.get_latest_snapshot_id().await.unwrap();
+    let changed = switch_to_sq(&table, "l2").await;
+    let builder = changed.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&metric_batch()).await.unwrap();
+    let messages = writer.prepare_commit().await.unwrap();
+    let error = builder.new_commit().commit(messages).await.unwrap_err();
+    assert_eq!(manager.get_latest_snapshot_id().await.unwrap(), before);
+    assert!(error.to_string().contains("metric"), "{error}");
+    assert_eq!(
+        automatic_files(&table).await[0].index_file.file_name,
+        original
+    );
 }

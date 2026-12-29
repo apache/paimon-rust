@@ -139,7 +139,7 @@ impl TableCommit {
             }
         }
         for (id, files) in columns {
-            if let Some(entry) = find_metric_conflict(&self.table, files).await? {
+            if let Some(entry) = find_metric_conflict(&self.table, files, None).await? {
                 let message =
                     format!("Cannot merge vector indexes with different metrics on field {id}");
                 return Err(if updates.contains(entry) {
@@ -268,6 +268,9 @@ impl TableCommit {
         let (mut merged, additions) = Self::prepare_index_entries(retained, &updates, domain)?;
         self.validate_vector_metrics(&additions, &merged).await?;
         merged.extend(additions);
+        if self.data_evolution_enabled && data_entries.iter().any(|e| *e.kind() == FileKind::Add) {
+            self.check_automatic_vector_switch(&merged).await?;
+        }
         if domain == IndexDomain::GlobalRowIds {
             self.check_sorted_index_coverage(
                 sorted_runs,

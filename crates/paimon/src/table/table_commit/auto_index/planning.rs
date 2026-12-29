@@ -29,8 +29,9 @@ use crate::table::global_index_types::{builtin_vector_index_type, global_index_i
 use crate::table::index_build::full_text::{full_text_config, native_full_text_options};
 use crate::table::source::exclude_row_ranges;
 use crate::table::universal_compaction::{Run, UniversalCompaction};
-use crate::table::vector_search_common::read_index_vector_semantics;
+use crate::table::vector_search_common::{find_metric_conflict, read_index_vector_semantics};
 use crate::table::{merge_row_ranges, RowRange};
+use crate::vindex::pkvector::metric::VectorSearchMetric;
 use futures::future::try_join_all;
 use std::collections::BTreeMap;
 
@@ -90,6 +91,120 @@ fn partition_key(bytes: &[u8]) -> Vec<u8> {
         vec![]
     } else {
         bytes.to_vec()
+    }
+}
+
+// Automatic maintenance owns only range shards declared on the original field.
+async fn previous_automatic_index(
+    table: &Table,
+    entry: &IndexManifestEntry,
+    previous_types: &mut HashMap<(i64, i64), Option<String>>,
+) -> Result<bool> {
+    let file = &entry.index_file;
+    if crate::table::centroid_index::Descriptor::is_wrapped(file) {
+        return Ok(false);
+    }
+    let meta = file.global_index_meta.as_ref().unwrap();
+    let Some(bytes) = meta.source_meta.as_deref() else {
+        return Ok(false);
+    };
+    if !DataEvolutionIndexSourceMeta::is_data_evolution_meta(Some(bytes)) {
+        return Ok(false);
+    }
+    let source = DataEvolutionIndexSourceMeta::deserialize(bytes)?;
+    let id = source.source_schema_id();
+    let scan = if id < 0 { source.scan_snapshot_id() } else { 0 };
+    if let std::collections::hash_map::Entry::Vacant(slot) = previous_types.entry((id, scan)) {
+        // DEIX v1 only recorded the scan snapshot. Never guess after expiration.
+        let schema_id = if id < 0 {
+            table
+                .snapshot_manager()
+                .try_get_snapshot(scan)
+                .await?
+                .map(|s| s.schema_id())
+        } else {
+            Some(id)
+        };
+        let schema = match schema_id {
+            Some(id) if id != table.schema().id() => {
+                table.schema_manager().schema_if_exists(id).await?
+            }
+            _ => None,
+        };
+        let previous = match schema {
+            Some(schema) => crate::table::global_index_options::declarations(&schema)?
+                .into_iter()
+                .find(|d| {
+                    crate::table::find_field_id_by_name(schema.fields(), &d.column)
+                        == Some(meta.index_field_id)
+                })
+                .map(|d| d.index_type),
+            None => None,
+        };
+        slot.insert(previous);
+    }
+    Ok(
+        previous_types[&(id, scan)].as_deref()
+            == Some(global_index_identity_type(&file.index_type)),
+    )
+}
+
+// Maintenance runs after publication. Check incompatible surviving indexes before
+// publishing an append, while the caller can still safely retry it.
+impl TableCommit {
+    pub(in crate::table::table_commit) async fn check_automatic_vector_switch(
+        &self,
+        indexes: &[IndexManifestEntry],
+    ) -> Result<()> {
+        let table = &self.table;
+        let core = table.schema().core_options();
+        if indexes.is_empty() || !core.vector_index_enabled() || core.write_only()? {
+            return Ok(());
+        }
+        for definition in definitions(table)? {
+            if !crate::vindex::is_vindex_index_type(&definition.index_type) {
+                continue;
+            }
+            let field = crate::table::global_index_build_common::vector::find_index_field(
+                table,
+                &definition.column,
+            )?;
+            let mut previous_types = HashMap::new();
+            let mut retained = Vec::new();
+            for entry in indexes {
+                let file = &entry.index_file;
+                if file
+                    .global_index_meta
+                    .as_ref()
+                    .is_some_and(|m| m.index_field_id == field.id())
+                    && builtin_vector_index_type(&file.index_type)
+                        .is_some_and(|kind| kind != definition.index_type)
+                    && !previous_automatic_index(table, entry, &mut previous_types).await?
+                {
+                    retained.push(entry);
+                }
+            }
+            if retained.is_empty() {
+                continue;
+            }
+            let options = crate::vindex::VindexVectorIndexOptions::new(
+                table.schema().options(),
+                &definition.options,
+                &definition.index_type,
+                field,
+            )?;
+            let expected = VectorSearchMetric::parse(&options.native_options["metric"])?;
+            if let Some(entry) = find_metric_conflict(table, retained, Some(expected)).await? {
+                return Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Cannot change automatic vector metric on '{}' while retaining index '{}'",
+                        definition.column, entry.index_file.index_type
+                    ),
+                    source: None,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -173,9 +288,7 @@ async fn plan_impl(
             &definition.index_type,
             fields[0],
         )?;
-        crate::vindex::pkvector::metric::VectorSearchMetric::parse(
-            &options.native_options["metric"],
-        )?;
+        VectorSearchMetric::parse(&options.native_options["metric"])?;
         Some(options)
     } else {
         None
@@ -256,35 +369,7 @@ async fn plan_impl(
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         let kind = global_index_identity_type(&entry.index_file.index_type);
         if kind != definition.index_type {
-            // Automatic maintenance only builds range shards.
-            if crate::table::centroid_index::Descriptor::is_wrapped(&entry.index_file) {
-                continue;
-            }
-            // Retire a previous automatic definition, never a separate manual index.
-            let Some(bytes) = meta.source_meta.as_deref() else {
-                continue;
-            };
-            if !DataEvolutionIndexSourceMeta::is_data_evolution_meta(Some(bytes)) {
-                continue;
-            }
-            let id = DataEvolutionIndexSourceMeta::deserialize(bytes)?.source_schema_id();
-            if id < 0 || id == table.schema().id() {
-                continue;
-            }
-            if let std::collections::hash_map::Entry::Vacant(slot) = previous_types.entry(id) {
-                let previous = match table.schema_manager().schema_if_exists(id).await? {
-                    Some(schema) => crate::table::global_index_options::declarations(&schema)?
-                        .into_iter()
-                        .find(|d| {
-                            crate::table::find_field_id_by_name(schema.fields(), &d.column)
-                                == Some(field_id)
-                        })
-                        .map(|d| d.index_type),
-                    None => None,
-                };
-                slot.insert(previous);
-            }
-            if previous_types[&id].as_deref() == Some(kind) {
+            if previous_automatic_index(table, entry, &mut previous_types).await? {
                 replaced.insert(index_file_key(entry));
             }
             continue;

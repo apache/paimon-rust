@@ -139,7 +139,7 @@ pub(super) async fn global_search_splits(
     // Validate before dispatch so workers need only their assigned shards.
     if !full_text
         && selected.len() > 1
-        && super::vector_search_common::find_metric_conflict(table, selected)
+        && super::vector_search_common::find_metric_conflict(table, selected, None)
             .await?
             .is_some()
     {
