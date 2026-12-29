@@ -21,7 +21,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use hive_metastore::{model::Table as HiveTable, Client};
+use hive_metastore::{
+    model::{Database as HiveDatabase, Table as HiveTable},
+    Client,
+};
 
 use super::{Catalog, Database, Identifier, DB_LOCATION_PROP, DB_SUFFIX};
 use crate::io::cache::{create_local_cache, LocalCache};
@@ -116,6 +119,22 @@ impl HiveCatalog {
             .or(default.filter(|s| !s.is_empty()))
     }
 
+    fn resolve_database(&self, name: &str, db: HiveDatabase) -> Database {
+        let mut props: HashMap<_, _> = db.parameters.into_iter().collect();
+        if let Some(location) =
+            self.location(props.get("paimon_location").cloned(), db.location_uri)
+        {
+            props.insert(DB_LOCATION_PROP.into(), location);
+        }
+        if let Some(owner) = db.owner_name {
+            props.insert("owner".into(), owner);
+        }
+        if let Some(description) = &db.description {
+            props.insert("comment".into(), description.clone());
+        }
+        Database::new(name.into(), props, db.description)
+    }
+
     pub(crate) fn table_file_io(&self, path: &str) -> Result<FileIO> {
         let mut builder = FileIO::from_path(path)?.with_props(self.options.to_map().iter());
         if let Some(cache) = &self.cache {
@@ -187,17 +206,7 @@ impl Catalog for HiveCatalog {
             .get_database(name)
             .await
             .map_err(|e| database_error(name, e))?;
-        let mut props: HashMap<_, _> = db.parameters.into_iter().collect();
-        if let Some(location) = db.location_uri {
-            props.insert(DB_LOCATION_PROP.into(), location);
-        }
-        if let Some(owner) = db.owner_name {
-            props.insert("owner".into(), owner);
-        }
-        if let Some(description) = &db.description {
-            props.insert("comment".into(), description.clone());
-        }
-        Ok(Database::new(name.into(), props, db.description))
+        Ok(self.resolve_database(name, db))
     }
 
     async fn list_tables(&self, database: &str) -> Result<Vec<String>> {

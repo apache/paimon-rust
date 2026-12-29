@@ -35,6 +35,29 @@ fn table_location_preserves_root() {
     assert_eq!(table_location("oss://bucket/t/"), "oss://bucket/t");
 }
 
+#[test]
+fn database_location_in_properties() -> Result<()> {
+    let mut opts = options("/warehouse");
+    let mut db = HiveDatabase::default();
+    db.location_uri = Some("hdfs://hive/db".into());
+    db.parameters
+        .insert("paimon_location".into(), "s3://data/db".into());
+
+    let location = |opts: &Options, db: &HiveDatabase| -> Result<_> {
+        let resolved = HiveCatalog::new(opts.clone())?.resolve_database("db", db.clone());
+        Ok(resolved.options[DB_LOCATION_PROP].clone())
+    };
+    assert_eq!(location(&opts, &db)?, "hdfs://hive/db");
+    opts.set("location-in-properties", "true");
+    assert_eq!(location(&opts, &db)?, "s3://data/db");
+    db.location_uri = None;
+    assert_eq!(location(&opts, &db)?, "s3://data/db");
+    db.parameters.clear();
+    db.location_uri = Some("hdfs://hive/db".into());
+    assert_eq!(location(&opts, &db)?, "hdfs://hive/db");
+    Ok(())
+}
+
 #[tokio::test]
 async fn factory_and_read_only_ddl() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
