@@ -24,7 +24,7 @@ use arrow::array::{Array, ArrayData, ArrayRef, Int64Array, PrimitiveArray};
 use arrow::compute::{concat_batches, take, TakeOptions};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Int64Type};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
@@ -409,7 +409,11 @@ impl TemporalGather {
             return Err(invalid("As-of reads require one endpoint"));
         };
         let batch = payload(values, self.ids.len())?;
-        let result = py.detach(|| project(&batch, |column| gather_column(column, indices)))?;
+        let result = py.detach(|| {
+            project(&batch, indices.len(), |column| {
+                gather_column(column, indices)
+            })
+        })?;
         Ok(result.to_pyarrow(py)?.unbind())
     }
 
@@ -432,7 +436,7 @@ impl TemporalGather {
                 gather_column(&times, &self.positions[1])?,
                 targets,
             )?;
-            project(&batch, |column| {
+            project(&batch, left.len(), |column| {
                 axis.interpolate(
                     &gather_column(column, left)?,
                     &gather_column(column, right)?,
@@ -456,6 +460,7 @@ impl TemporalGather {
 
 fn project(
     batch: &RecordBatch,
+    rows: usize,
     transform: impl Fn(&ArrayRef) -> PyResult<ArrayRef>,
 ) -> PyResult<RecordBatch> {
     let schema = batch.schema();
@@ -477,7 +482,17 @@ fn project(
         })
         .collect::<Vec<_>>();
     let schema = arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone());
-    RecordBatch::try_new(Arc::new(schema), columns).map_err(invalid)
+    output_batch(schema, columns, rows)
+}
+
+// The target axis determines cardinality even when the payload has no columns.
+fn output_batch(
+    schema: arrow::datatypes::Schema,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> PyResult<RecordBatch> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(Arc::new(schema), columns, &options).map_err(invalid)
 }
 
 fn endpoint_array(py: Python<'_>, arrays: &[Int64Array], endpoint: usize) -> PyResult<Py<PyAny>> {

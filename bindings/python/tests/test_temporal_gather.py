@@ -62,3 +62,34 @@ def test_asof_retains_extension_metadata():
     result = TemporalGather(ids, [pa.array([0, -1])]).take(values)
     assert result.column(0).type == pa.uuid()
     assert result.column(0).null_count == 1
+
+
+def test_empty_temporal_projection_keeps_target_count():
+    from pypaimon_rust import TemporalWindows
+
+    ids = pa.array([7, 9])
+    values = pa.table({"v": [1, 2]}).select([])
+    positions = pa.array([0, 1, -1])
+    single = TemporalGather(ids, [positions])
+    assert single.take(values).num_rows == 3
+    pair = TemporalGather(ids, [positions, positions])
+    assert pair.interpolate(values, ids, pa.array([7, 9, 10])).num_rows == 3
+    windows = TemporalWindows(pa.array([0, 1, -1]), pa.array([1, 2, -1]), 2)
+    assert windows.aggregate_batch(values, []).num_rows == 3
+
+
+def test_windows_retain_types_and_a_stable_schema():
+    from pypaimon_rust import TemporalWindows
+
+    key = pa.uuid() if hasattr(pa, "uuid") else pa.binary(16)
+    field = pa.field("id", key, metadata={b"source": b"device"})
+    values = pa.table([pa.array([b"x" * 16], type=key)], schema=pa.schema([field]))
+    ops = [("start", "id", "first"), ("end", "id", "last"), ("n", "id", "count")]
+    full = TemporalWindows(pa.array([0]), pa.array([1]), 1).aggregate_batch(values, ops)
+    partial = TemporalWindows(pa.array([0, -1]), pa.array([1, -1]), 1).aggregate_batch(values, ops)
+    assert full.schema.equals(partial.schema, check_metadata=True)
+    for name in ("start", "end"):
+        assert partial.schema.field(name).type == key
+        assert partial.schema.field(name).metadata == field.metadata
+        assert partial.column(name).null_count == 1
+    assert partial.column("n").to_pylist() == [1, 0]

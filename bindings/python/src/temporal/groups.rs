@@ -20,7 +20,7 @@ use arrow::array::{
     make_array, Array, ArrayData, ArrayRef, Decimal128Array, Float64Array, Int64Array,
 };
 use arrow::compute::{cast, take};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, Field, Schema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use arrow_row::{RowConverter, SortField};
@@ -169,14 +169,27 @@ impl TemporalWindows {
     ) -> PyResult<Py<PyAny>> {
         let batch = super::payload(values, self.indices.len())?;
         let result = py.detach(|| {
-            let mut outputs = Vec::with_capacity(aggregations.len());
+            let schema = batch.schema();
+            let mut fields = Vec::with_capacity(aggregations.len());
+            let mut columns = Vec::with_capacity(aggregations.len());
             for (alias, name, op) in aggregations {
-                let column = batch
-                    .column_by_name(&name)
-                    .ok_or_else(|| invalid(format!("Unknown payload column {name}")))?;
-                outputs.push((alias, self.reduce(column, &op)?));
+                let index = schema
+                    .index_of(&name)
+                    .map_err(|_| invalid(format!("Unknown payload column {name}")))?;
+                let values = self.reduce(batch.column(index), &op)?;
+                // First and last preserve the input logical type, including extensions.
+                let field = match op.as_str() {
+                    "first" | "last" => schema
+                        .field(index)
+                        .clone()
+                        .with_name(alias)
+                        .with_nullable(true),
+                    _ => Field::new(alias, values.data_type().clone(), op != "count"),
+                };
+                fields.push(field);
+                columns.push(values);
             }
-            RecordBatch::try_from_iter(outputs).map_err(invalid)
+            super::output_batch(Schema::new(fields), columns, self.ranges.len())
         })?;
         Ok(result.to_pyarrow(py)?.unbind())
     }
