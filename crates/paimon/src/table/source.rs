@@ -566,7 +566,7 @@ struct ColumnUpdateSelection {
 /// Reference: [org.apache.paimon.table.source.DataSplit](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataSplit {
-    // A PK auto-tag diff is indivisible within a bucket. Only the native
+    // A PK tag diff is indivisible within a bucket. Only the native
     // transport can carry both states, never silently serialize just the end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) diff_before: Option<Arc<Vec<DataSplit>>>,

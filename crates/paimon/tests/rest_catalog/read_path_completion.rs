@@ -1532,6 +1532,29 @@ async fn transported_creation_time_keeps_snapshot_after_earliest_advances() {
 }
 
 #[tokio::test]
+async fn tag_diff_rejects_restricted_query_authorization() {
+    for (name, schema) in [
+        ("tag_diff_append", people as fn(&[(&str, &str)]) -> Schema),
+        ("tag_diff_pk", pk_people),
+    ] {
+        let g = written(name, schema, vec![people_rows(1..=1), people_rows(2..=2)]).await;
+        let writer = writer_table(&g).await;
+        for (tag, id) in [("A", 1), ("B", 2)] {
+            let snapshot = writer.snapshot_manager().get_snapshot(id).await.unwrap();
+            writer.tag_manager().create(tag, &snapshot).await.unwrap();
+        }
+        g.set_rules(&[int_leaf(0, "id", "EQUAL", 2)], &[]);
+        let diff = g.table.copy_with_options(HashMap::from([(
+            "incremental-between".into(),
+            "A,B".into(),
+        )]));
+        let scan = diff.new_read_builder().new_scan();
+        assert_refused(scan.plan().await.unwrap_err());
+        assert_refused(scan.plan_files().await.unwrap_err());
+    }
+}
+
+#[tokio::test]
 async fn transported_tag_range_can_end_before_the_pinned_snapshot() {
     let g = written(
         "tag_range",

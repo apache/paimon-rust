@@ -329,6 +329,14 @@ async fn pk_full_text_prefilters_first_row_sources_without_deletion_vectors() {
     assert_eq!(result.positions().unwrap()[0].row_position, 1);
 }
 
+async fn tag_diff(table: &Table) -> Table {
+    for (id, name) in [(1, "before"), (2, "after")] {
+        let snapshot = table.snapshot_manager().get_snapshot(id).await.unwrap();
+        table.tag_manager().create(name, &snapshot).await.unwrap();
+    }
+    table.copy_with_options([("incremental-between".into(), "before,after".into())].into())
+}
+
 #[tokio::test]
 async fn pk_full_text_uses_the_original_batch_selection() {
     use std::collections::HashMap;
@@ -383,6 +391,9 @@ async fn pk_full_text_uses_the_original_batch_selection() {
     assert!(empty.splits().is_empty());
     let future = view("scan.file-creation-time-millis", &i64::MAX.to_string());
     assert!(scan(&future).await.unwrap().splits().is_empty());
+
+    let result = scan(&tag_diff(&table).await).await;
+    assert!(matches!(result, Err(paimon::Error::Unsupported { .. })));
 }
 
 #[tokio::test]
@@ -677,6 +688,22 @@ fn vector_index_batch(ids: Vec<i32>, values: Vec<Option<[f32; 2]>>) -> RecordBat
 async fn write_vector_range(table: &Table, ids: std::ops::Range<i32>) {
     let vectors = ids.clone().map(|id| Some([id as f32, 0.])).collect();
     write_batch(table, &vector_index_batch(ids.collect(), vectors)).await;
+}
+
+#[tokio::test]
+async fn pk_vector_rejects_tag_diff_before_reopening_expired_snapshots() -> paimon::Result<()> {
+    let table = vector_table_for_indexes(&[]).await;
+    write_vector_range(&table, 0..2).await;
+    let commit = table.new_write_builder().new_commit();
+    commit.truncate_table().await?;
+    let diff = tag_diff(&table).await;
+    write_vector_range(&table, 2..3).await;
+    table.snapshot_manager().delete_snapshot(2).await?;
+    let mut search = diff.new_vector_search_builder();
+    let scan = search.with_vector_column("embedding").new_scan()?;
+    let result = scan.plan().await;
+    assert!(matches!(result, Err(paimon::Error::Unsupported { .. })));
+    Ok(())
 }
 
 #[tokio::test]
