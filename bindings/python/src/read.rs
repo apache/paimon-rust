@@ -1585,14 +1585,14 @@ impl PyPlan {
 
     /// Top-level fields whose masks can change output nullability.
     /// Reading the plan still requires the usual split authorization.
-    fn masked_columns(&self) -> PyResult<std::collections::HashSet<String>> {
+    fn masked_columns(&self) -> PyResult<std::collections::HashSet<&str>> {
         let mut names = std::collections::HashSet::new();
         for split in self.inner.splits() {
             if let Some(masks) = paimon::table::internal::split_authorization(split)
                 .map_err(to_py_err)?
                 .and_then(|auth| auth.column_masking.as_ref())
             {
-                names.extend(masks.keys().cloned());
+                names.extend(masks.keys().map(String::as_str));
             }
         }
         Ok(names)
@@ -1663,16 +1663,18 @@ impl PyRowIdReadIndex {
 
     /// Return IDs in the Arrow representation used by select and take_indices.
     fn row_ids_at(&self, py: Python<'_>, positions: Vec<u64>) -> PyResult<Py<PyAny>> {
-        let ids = positions
-            .into_iter()
-            .map(|i| {
-                self.inner.row_id_at(i).ok_or_else(|| {
-                    pyo3::exceptions::PyIndexError::new_err(format!(
-                        "No unique row ID at position {i}"
-                    ))
+        let ids = py.detach(|| {
+            positions
+                .into_iter()
+                .map(|i| {
+                    self.inner.row_id_at(i).ok_or_else(|| {
+                        pyo3::exceptions::PyIndexError::new_err(format!(
+                            "No unique row ID at position {i}"
+                        ))
+                    })
                 })
-            })
-            .collect::<PyResult<Int64Array>>()?;
+                .collect::<PyResult<Int64Array>>()
+        })?;
         ids.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
@@ -1718,9 +1720,9 @@ impl PyRowIdReadIndex {
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        let splits = py.detach(|| self.inner.select(ids.values()));
-        // This index is built from independent splits with no scan snapshot.
-        Ok(paimon::table::Plan::from_splits(None, splits).into())
+        Ok(py
+            .detach(|| paimon::table::Plan::new(self.inner.select(ids.values())))
+            .into())
     }
 }
 
