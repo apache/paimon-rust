@@ -26,8 +26,25 @@ struct DiffEndpoints {
 }
 
 enum Window {
-    Ids(i64, i64),
+    Ids(i64, i64, IncrementalScanMode),
     Diff(Box<DiffEndpoints>),
+}
+
+// Auto-tag periods can run counter to snapshot IDs. Only explicit tag pairs
+// require increasing IDs, but both forms respect a captured head.
+fn tag_diff_window(head: Option<&Snapshot>, before: Snapshot, after: Snapshot) -> Option<Window> {
+    let after = match head {
+        Some(head) if before.id() > head.id() => return None,
+        Some(head) if after.id() > head.id() => head.clone(),
+        _ => after,
+    };
+    if before.id() == after.id() {
+        return None;
+    }
+    Some(Window::Diff(Box::new(DiffEndpoints {
+        before: Some(before),
+        after,
+    })))
 }
 
 /// Java IncrementalDeltaStartingScanner.betweenTimestamps. Resolve both bounds
@@ -71,6 +88,7 @@ async fn timestamp_snapshot_range(
     Ok(Some(Window::Ids(
         before.map_or(earliest.id() - 1, |s| s.id()),
         after.id(),
+        mode,
     )))
 }
 
@@ -81,8 +99,8 @@ async fn snapshot_or_tag_range(
     head: Option<&Snapshot>,
     start: &str,
     end: &str,
-    mode: IncrementalScanMode,
 ) -> crate::Result<Option<Window>> {
+    let options = table.schema().core_options();
     let tags = table.tag_manager();
     let invalid = |message| crate::Error::DataInvalid {
         message,
@@ -92,21 +110,17 @@ async fn snapshot_or_tag_range(
         .get_for_scan(start)
         .await?
         .zip(tags.get_for_scan(end).await?);
-    let (start_id, end_id) = match tag_pair {
+    let (start_id, end_id, mode) = match tag_pair {
         Some((from, to)) => {
-            if !table
-                .schema()
-                .core_options()
-                .incremental_between_tag_to_snapshot()?
-            {
+            let mode = options.incremental_between_scan_mode()?;
+            if !options.incremental_between_tag_to_snapshot()? {
                 if to.id() < from.id() {
                     return Err(invalid(format!("Tag end {end} with snapshot id {} should be >= tag start {start} with snapshot id {}", to.id(), from.id())));
                 }
-                let evolution = table.schema().core_options().data_evolution_enabled();
                 if to.id() == from.id() {
                     // Java Snapshot.equals ignores legacy logOffsets but
                     // retains operation and refresh progress.
-                    if evolution
+                    if options.data_evolution_enabled()
                         && (!to.has_same_read_metadata(&from)
                             || to.operation() != from.operation()
                             || to.refresh_state() != from.refresh_state())
@@ -117,27 +131,14 @@ async fn snapshot_or_tag_range(
                     }
                     return Ok(None);
                 }
-                if evolution {
-                    let after = match head {
-                        Some(head) if from.id() > head.id() => return Ok(None),
-                        Some(head) if to.id() > head.id() => head.clone(),
-                        _ => to,
-                    };
-                    return Ok(Some(Window::Diff(Box::new(DiffEndpoints {
-                        before: Some(from),
-                        after,
-                    }))));
-                }
-                return Err(crate::Error::Unsupported {
-                    message: "Incremental diff between tags needs before/after splits. Set incremental-between-tag-to-snapshot=true to read events.".into(),
-                });
+                return Ok(tag_diff_window(head, from, to));
             }
             if mode == IncrementalScanMode::Diff {
                 return Err(crate::Error::Unsupported {
                     message: "Unsupported incremental scan mode DIFF for tag event ranges".into(),
                 });
             }
-            (from.id(), to.id())
+            (from.id(), to.id(), mode)
         }
         None => {
             let (Ok(from), Ok(to)) = (start.parse::<i64>(), end.parse::<i64>()) else {
@@ -150,10 +151,11 @@ async fn snapshot_or_tag_range(
                     "Ending snapshotId should >= starting snapshotId {to}. [{from}]"
                 )));
             }
+            let mode = options.incremental_event_mode()?;
             if from == to {
                 return Ok(None);
             }
-            (from, to)
+            (from, to, mode)
         }
     };
     let manager = table.snapshot_manager();
@@ -171,7 +173,7 @@ async fn snapshot_or_tag_range(
         Some(head) => end_id.min(head.id()),
         None => end_id,
     };
-    Ok(Some(Window::Ids(start_id, end_id)))
+    Ok(Some(Window::Ids(start_id, end_id, mode)))
 }
 
 /// Batch incremental scan mode.
@@ -443,7 +445,6 @@ impl<'a> IncrementalScan<'a> {
                 latest.map(|id| Self::new(table, scan, IncrementalScanMode::Delta, id - 1, id))
             );
         }
-        let mode = options.incremental_event_mode()?;
         let range = if let Some(end) = options.incremental_to_auto_tag() {
             let Some((before, after)) = table
                 .tag_manager()
@@ -452,23 +453,11 @@ impl<'a> IncrementalScan<'a> {
             else {
                 return Ok(None);
             };
-            // Period order is independent of snapshot IDs. Only a captured
-            // head can truncate the comparison of two fixed tags.
-            let after = match head {
-                Some(head) if before.id() > head.id() => return Ok(None),
-                Some(head) if after.id() > head.id() => head.clone(),
-                _ => after,
-            };
-            if before.id() == after.id() {
-                return Ok(None);
-            }
-            Some(Window::Diff(Box::new(DiffEndpoints {
-                before: Some(before),
-                after,
-            })))
+            tag_diff_window(head, before, after)
         } else if let Some((start, end)) = options.incremental_between()? {
-            snapshot_or_tag_range(table, head, start, end, mode).await?
+            snapshot_or_tag_range(table, head, start, end).await?
         } else if let Some((start, end)) = options.incremental_timestamp_window()? {
+            let mode = options.incremental_event_mode()?;
             let latest = match head {
                 Some(head) => head.clone(),
                 None => {
@@ -483,7 +472,7 @@ impl<'a> IncrementalScan<'a> {
             None
         };
         Ok(range.map(|window| match window {
-            Window::Ids(start, end) => Self::new(table, scan, mode, start, end),
+            Window::Ids(start, end, mode) => Self::new(table, scan, mode, start, end),
             Window::Diff(endpoints) => {
                 let mut result = Self::new(
                     table,
@@ -864,6 +853,11 @@ impl<'a> IncrementalScan<'a> {
             return Err(crate::Error::Unsupported {
                 message: "Batch incremental Diff only supports merge-engine=deduplicate in Phase 1"
                     .to_string(),
+            });
+        }
+        if core_options.pk_clustering_override() {
+            return Err(crate::Error::Unsupported {
+                message: "Primary-key DIFF requires primary-key order and does not support pk-clustering-override".into(),
             });
         }
         let (before_plan, after_plan) = self.scan.plan_snapshot_diff(before, after).await?;

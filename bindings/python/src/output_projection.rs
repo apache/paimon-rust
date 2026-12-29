@@ -99,12 +99,8 @@ pub(crate) fn project_schema(
 pub(crate) fn project_batch(
     batch: &RecordBatch,
     columns: &[(String, Vec<String>)],
-    output: &mut Option<SchemaRef>,
+    schema: &SchemaRef,
 ) -> Result<RecordBatch, ArrowError> {
-    let schema = match output {
-        Some(schema) => schema,
-        None => output.insert(project_schema(&batch.schema(), columns)?),
-    };
     let mut arrays = Vec::with_capacity(columns.len());
     for (_, path) in columns {
         let mut array = batch

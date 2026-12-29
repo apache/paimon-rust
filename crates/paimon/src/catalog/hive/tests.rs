@@ -29,6 +29,66 @@ fn options(path: &str) -> Options {
     options
 }
 
+#[test]
+fn table_location_preserves_root() {
+    assert_eq!(table_location("/"), "/");
+    assert_eq!(table_location("oss://bucket/t/"), "oss://bucket/t");
+}
+
+#[tokio::test]
+async fn database_location_in_properties() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    for (enabled, uri, property, expected) in [
+        ("false", true, true, "hdfs://hive/db"),
+        ("true", true, true, "s3://data/db"),
+        ("true", false, true, "s3://data/db"),
+        ("true", true, false, "hdfs://hive/db"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut opts = options("/warehouse");
+        let addr = listener.local_addr().unwrap();
+        opts.set("uri", format!("thrift://{addr}"));
+        opts.set("location-in-properties", enabled);
+        let hive = HiveCatalog::new(opts)?;
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // Binary protocol CALL header, sequence ID, and string argument.
+            let mut request = [0; 34];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[8..20], b"get_database");
+            assert_eq!(&request[31..33], b"db");
+            let mut reply = request[..24].to_vec();
+            reply[3] = 2; // REPLY
+
+            // get_database_result.success with name (1), locationUri (3) and parameters (4).
+            reply.extend_from_slice(b"\x0c\0\0\x0b\0\x01\0\0\0\x02db");
+            if uri {
+                reply.extend_from_slice(b"\x0b\0\x03\0\0\0\x0ehdfs://hive/db");
+            }
+            if property {
+                reply.extend_from_slice(
+                    b"\x0d\0\x04\x0b\x0b\0\0\0\x01\0\0\0\x0fpaimon_location\0\0\0\x0cs3://data/db",
+                );
+            }
+            reply.extend_from_slice(&[0, 0]);
+            stream.write_all(&reply).await.unwrap();
+        });
+
+        let db = tokio::time::timeout(std::time::Duration::from_secs(5), hive.get_database("db"))
+            .await
+            .unwrap()?;
+        server.await.unwrap();
+        assert_eq!(db.options[DB_LOCATION_PROP], expected);
+        if property {
+            assert_eq!(db.options["paimon_location"], "s3://data/db");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn factory_and_read_only_ddl() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -92,11 +152,19 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     ));
     hms.sd.output_format = "org.apache.paimon.hive.mapred.PaimonOutputFormat".into();
     let view = hive.open_table(&id, hms.clone()).await?;
+    assert!(!view.hive_external);
+    hms.table_type = "EXTERNAL_TABLE".into();
     assert_eq!(view.location(), table.location());
     assert_batch(&view, &batch).await?;
 
     let branch = Identifier::new("db", "t$branch_dev");
-    hms.sd.location = Some(table.location().into());
+    hms.sd.location = Some(format!("{}/", table.location()));
+    let view = hive.open_table(&id, hms.clone()).await?;
+    assert_eq!(
+        view.snapshot_manager().snapshot_dir(),
+        table.snapshot_manager().snapshot_dir()
+    );
+    assert_batch(&view, &batch).await?;
     hms.parameters
         .insert("paimon_location".into(), "unused".into());
     fs.alter_table(
@@ -117,12 +185,14 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     opts.set("location-in-properties", "true");
     opts.set("local-cache.enabled", "true");
     hms.parameters
-        .insert("paimon_location".into(), table.location().into());
+        .insert("paimon_location".into(), format!("{}//", table.location()));
     hms.sd.location = Some("unused".into());
     let hive = HiveCatalog::new(opts)?;
     let cached = hive.open_table(&id, hms).await?;
     assert_eq!(cached.location(), table.location());
     assert!(cached.file_io().has_local_cache());
+    assert!(cached.hive_external);
+    assert_batch(&cached, &batch).await?;
     Ok(())
 }
 

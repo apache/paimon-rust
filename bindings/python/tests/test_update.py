@@ -68,7 +68,10 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         reader = shard.arrow_reader()
         if stream:
             reader.project({'key': 'id', 'value': 'value'})
+        schema = reader.schema
+        assert schema.names == ['key' if stream else 'id', 'value']
         for batch in reader:
+            assert batch.schema.equals(schema, check_metadata=True)
             seen.extend(batch.column('key' if stream else 'id').to_pylist())
             values = [value + 100 for value in batch.column('value').to_pylist()]
             shard.update_by_arrow_batch(pa.record_batch(

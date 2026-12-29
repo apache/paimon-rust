@@ -79,6 +79,9 @@ pub use oss_presign::PresignedBlob;
 #[cfg(feature = "storage-oss")]
 use storage_oss::*;
 
+#[cfg(any(feature = "storage-jindo", feature = "storage-oss-cpp"))]
+mod oss_native;
+
 #[cfg(feature = "storage-jindo")]
 mod storage_jindo;
 #[cfg(feature = "storage-jindo")]

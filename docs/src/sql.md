@@ -625,6 +625,49 @@ Like ordinary BLOB reads, `paimon.blob-as-descriptor = true` makes resolved Blob
 View columns return serialized BLOB descriptors instead of loading the BLOB
 bytes.
 
+### Selecting nested ROW fields
+
+`SQLContext` can push named fields from a `STRUCT` (Paimon `ROW`) in the
+SELECT list into a Paimon scan. For example, Parquet can skip `bio` and
+`address.city` in this query.
+
+```sql
+CREATE TABLE paimon.my_db.profiles (
+    id BIGINT,
+    user_info STRUCT<age INT, bio STRING, address STRUCT<city STRING, zip INT>>
+);
+
+EXPLAIN SELECT id, user_info.age + 1 AS next_age, user_info.address.zip
+FROM paimon.my_db.profiles;
+```
+
+The physical plan shows
+`PushedNestedProjection=[user_info.age, user_info.address.zip]` on
+`PaimonTableScan`. Paths follow table field order. Repeated references share
+a read and retain their SELECT positions and aliases. Field names are
+case-sensitive. For example, `r."a.b"` selects one field and `r.a.b`
+selects a field inside `a`. A NULL parent yields NULL for its children.
+
+Selecting `user_info.address` keeps that entire subtree. Selecting
+`user_info` or using it in a scan or residual filter keeps the entire
+column. The optimizer also traces filtered values through projections,
+joins, windows, aggregates and `UNNEST`. For example, a `HAVING` filter on
+`MAX(user_info.age)` keeps `user_info` complete. Other ROW columns and
+shared-shredding MAP keys can still be pruned independently.
+
+Only static ROW paths are eligible. The rule does not traverse MAP values or
+ARRAY elements, or push down nested predicates or statistics. Scans with
+query authorization or aggregation merges keep the original ROW inputs.
+ROW columns used as primary keys, sequence fields or sequence-group
+ordering fields also stay complete. The same applies to paths whose
+field comments could be mistaken for VARIANT extraction metadata.
+
+When a projected child was added after a file was written, the reader
+returns NULL for the missing child. It may read a sibling to preserve
+the parent's validity. This distinction matters for `partial-update`,
+where a non-NULL ROW replaces an older value even if the requested child
+is NULL.
+
 ### Selecting keys from a shared-shredding MAP
 
 For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
@@ -3883,6 +3926,14 @@ bound schema, including schema-only column renames. `execute()` performs both
 stages directly and returns `GlobalIndexResult`, including scores and the
 captured read context.
 
+On primary-key tables, full-text search supports `fast` mode only. The scan
+prunes partitions and checks index coverage against all active files in each
+selected bucket. The reader evaluates `with_filter()` on the predicate columns
+of covered files, so those columns need no scalar index. Only matching,
+visible rows compete for Top-K. BM25 scores use the original index corpus.
+The filter requires compacted first-row data or deletion vectors with
+merge-on-read disabled. Unindexed files do not contribute hits.
+
 For Data Evolution, full-text and scalar `fast`, `full`, and `detail` modes
 control coverage. In `fast` mode, term prefilters keep hits proved by compatible
 shards when the index contains shards built with different analyzer options.
@@ -4173,6 +4224,8 @@ Columns:
 | `changelog_record_count` | BIGINT | Changelog record count |
 | `watermark` | BIGINT | Watermark |
 | `next_row_id` | BIGINT | Next row id |
+| `operation` | STRING | Logical operation recorded by the writer, such as `WRITE` or `MERGE`. NULL when absent. |
+| `writer_version` | STRING | Engine version recorded by the writer. NULL when absent. |
 
 ### $consumers
 
@@ -4586,8 +4639,8 @@ Field-scoped options used by these functions:
 - `fields.<field>.list-agg-delimiter` and `fields.<field>.distinct` for
   `listagg`; `fields.<field>.distinct` also applies to `collect`.
 - `fields.<field>.sum.fail-on-overflow` / `fields.<field>.product.fail-on-overflow`
-  reject integer overflow instead of wrapping. Floating-point addition is
-  unaffected; Decimal overflow still yields NULL as in Java.
+  reject overflow. By default integers wrap and a Decimal result that exceeds
+  the declared precision becomes NULL. Floating-point fields are unaffected.
 - `fields.<field>.ts-field` selects the key-time field for
   `merge_map_with_keytime` (defaults to the last ROW field).
 - `fields.<field>.nested-key`, `fields.<field>.nested-sequence-field`,

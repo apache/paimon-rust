@@ -30,13 +30,13 @@ use datafusion_ffi::catalog_provider::FFI_CatalogProvider;
 use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use paimon::api::rest_api::RESTApi;
 use paimon::api::PagedList;
-use paimon::catalog::{FileSystemCatalog, Identifier, ParsedObjectName, RESTCatalog};
+use paimon::catalog::{FileSystemCatalog, HiveCatalog, Identifier, ParsedObjectName, RESTCatalog};
 use paimon::spec::{Schema, SchemaChange};
 use paimon::table::{RESTEnv, RestTableMetadata};
 use paimon::{Catalog, CatalogFactory, Options};
 use paimon_datafusion::runtime::runtime;
 use paimon_datafusion::PaimonCatalogProvider;
-use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyCapsule;
 use serde::{de::DeserializeOwned, Serialize};
@@ -118,6 +118,10 @@ impl PaimonCatalog {
             .as_any()
             .and_then(|catalog| catalog.downcast_ref::<FileSystemCatalog>())
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
+    }
+
+    pub(crate) fn as_hive(&self) -> Option<&HiveCatalog> {
+        self.catalog.as_any()?.downcast_ref::<HiveCatalog>()
     }
 
     fn as_rest(&self) -> Option<&RESTCatalog> {
@@ -342,15 +346,28 @@ impl PaimonCatalog {
         PyTable::from_rest(py, slf, metadata, None)
     }
 
-    /// Restore a filesystem table in a worker without loading a newer schema.
+    /// Restore the captured schema with the catalog's storage and snapshot owner.
     #[pyo3(signature = (identifier, location, schema_json, *, branch=None))]
     fn table_from_resolved_schema(
         slf: Py<Self>,
+        py: Python<'_>,
         identifier: PyIdentifier,
         location: String,
         schema_json: &str,
         branch: Option<&str>,
     ) -> PyResult<PyTable> {
+        if slf.get().as_rest().is_some() || slf.get().as_hive().is_some() {
+            // A FUSE mount may belong to a different source branch. Load the
+            // source first, then switch branches before applying the view.
+            let table = Self::get_table(slf, py, identifier)?;
+            if table.location() != location {
+                return Err(PyRuntimeError::new_err(
+                    "Native catalog resolved a different table location",
+                ));
+            }
+            let view = table.bind_view(py, branch, Some(schema_json))?;
+            return Ok(view.unwrap_or(table));
+        }
         let catalog = slf.get().filesystem()?;
         let (id, branch) = resolved_table_identifier(&identifier.0, branch)?;
         let table = catalog

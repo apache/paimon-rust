@@ -15,13 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Current-state audit and binlog views share the audit scan and its merge semantics.
+//! Current-state log views and split-local streaming binlog packing.
 
-use super::{arrow_error, SystemRead};
+use super::{arrow_error, invalid, SystemRead};
 use crate::spec::{ArrayType, DataField, DataType, ROW_KIND_FIELD_ID, SEQUENCE_NUMBER_FIELD_ID};
 use crate::table::{ArrowRecordBatchStream, AuditLogRead, AuditLogTable, Table};
 use crate::Result;
-use arrow_array::{ListArray, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, ListArray, RecordBatch, RecordBatchOptions, StringArray, UInt32Array};
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType as ArrowType, SchemaRef};
 use futures::TryStreamExt;
@@ -46,7 +46,7 @@ fn is_data_field(field: &DataField) -> bool {
     !matches!(field.id(), ROW_KIND_FIELD_ID | SEQUENCE_NUMBER_FIELD_ID)
 }
 
-fn wrap_data_fields(fields: &mut [DataField]) -> Result<()> {
+pub(in crate::table) fn wrap_data_fields(fields: &mut [DataField]) -> Result<()> {
     for field in fields {
         if is_data_field(field) {
             let element = field.data_type().copy_with_nullable(true)?;
@@ -125,19 +125,86 @@ pub(in crate::table) fn binlog_stream(
     Ok(Box::pin(stream.and_then(move |batch| {
         let schema = schema.clone();
         async move {
-            let mut columns = batch.columns().to_vec();
             let offsets = OffsetBuffer::from_lengths(std::iter::repeat_n(1, batch.num_rows()));
-            for (field, column) in schema.fields().iter().zip(&mut columns) {
-                let ArrowType::List(element) = field.data_type() else {
-                    continue;
-                };
-                *column = Arc::new(
-                    ListArray::try_new(element.clone(), offsets.clone(), column.clone(), None)
-                        .map_err(arrow_error)?,
-                );
-            }
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-            RecordBatch::try_new_with_options(schema, columns, &options).map_err(arrow_error)
+            binlog_batch(&batch, schema, offsets)
         }
     })))
+}
+
+// Java PackChangelogReader consumes the next row after -U, regardless of
+// its kind or key. Only the end of this split can complete a lone -U.
+pub(in crate::table) fn pack_binlog_split(
+    mut stream: ArrowRecordBatchStream,
+    schema: SchemaRef,
+) -> ArrowRecordBatchStream {
+    Box::pin(async_stream::try_stream! {
+        let mut pending: Option<RecordBatch> = None;
+        while let Some(mut batch) = stream.try_next().await? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            if let Some(before) = pending.take() {
+                // Only copy the two boundary rows, not the entire next batch.
+                let pair = arrow_select::concat::concat_batches(
+                    &batch.schema(), &[before, batch.slice(0, 1)],
+                ).map_err(arrow_error)?;
+                yield binlog_batch(&pair, schema.clone(), OffsetBuffer::from_lengths([2]))?;
+                batch = batch.slice(1, batch.num_rows() - 1);
+            }
+            let kinds = batch.column(0).as_any().downcast_ref::<StringArray>()
+                .ok_or_else(|| invalid("Expected UTF-8 audit rowkind"))?;
+            let mut offsets = Vec::with_capacity(batch.num_rows() + 1);
+            offsets.push(0);
+            let mut row = 0;
+            while row < batch.num_rows() {
+                let before = kinds.value(row) == "-U";
+                if before && row + 1 == batch.num_rows() {
+                    // A slice would pin all input buffers until the next batch.
+                    pending = Some(arrow_select::take::take_record_batch(
+                        &batch, &UInt32Array::from(vec![row as u32]),
+                    ).map_err(arrow_error)?);
+                    break;
+                }
+                row += if before { 2 } else { 1 };
+                offsets.push(i32::try_from(row).map_err(|_| invalid("Binlog list offset overflow"))?);
+            }
+            if row > 0 {
+                yield binlog_batch(&batch.slice(0, row), schema.clone(), OffsetBuffer::new(offsets.into()))?;
+            }
+        }
+        if let Some(last) = pending {
+            yield binlog_batch(&last, schema, OffsetBuffer::from_lengths([1]))?;
+        }
+    })
+}
+
+fn binlog_batch(
+    batch: &RecordBatch,
+    schema: SchemaRef,
+    offsets: OffsetBuffer<i32>,
+) -> Result<RecordBatch> {
+    let rows = offsets.len() - 1;
+    let mut columns = batch.columns().to_vec();
+    for (field, column) in schema.fields().iter().zip(&mut columns) {
+        if let ArrowType::List(element) = field.data_type() {
+            *column = Arc::new(
+                ListArray::try_new(element.clone(), offsets.clone(), column.clone(), None)
+                    .map_err(arrow_error)?,
+            );
+        } else if rows != batch.num_rows() {
+            // The last image supplies rowkind and the first supplies the sequence.
+            let rowkind = field.name() == crate::spec::ROW_KIND_FIELD_NAME;
+            let indices = UInt32Array::from_iter_values(offsets.windows(2).map(|range| {
+                if rowkind {
+                    (range[1] - 1) as u32
+                } else {
+                    range[0] as u32
+                }
+            }));
+            *column =
+                arrow_select::take::take(column.as_ref(), &indices, None).map_err(arrow_error)?;
+        }
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(schema, columns, &options).map_err(arrow_error)
 }

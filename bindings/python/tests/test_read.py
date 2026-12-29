@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, RowIdReadIndex, Split, TableType
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdReadIndex, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -443,29 +443,62 @@ def test_index_captured_row_id_selections():
         ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
             VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
+        request = table.new_read_builder().with_row_ranges(pa.array([1, 3, 0, 3, 2]).slice(1))
+        stream = request.new_read().read_arrow(request.new_scan().plan())
+        assert pa.Table.from_batches(stream, schema=stream.schema).column("id").to_pylist() == [1, 3, 4]
+        assert not table.new_read_builder().with_row_ranges(pa.array([], type=pa.int64())).new_scan().plan()
+        with pytest.raises(ValueError, match="null"):
+            table.new_read_builder().with_row_ranges(pa.array([0, None]))
+        with pytest.raises(TypeError, match="Int64Array"):
+            table.new_read_builder().with_row_ranges(pa.array([1], type=pa.int32()))
         builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
-        splits = builder.new_scan().plan().splits()
-        index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
+        plan = builder.new_scan().plan()
+        splits = plan.splits()
+        index = pickle.loads(pickle.dumps(RowIdReadIndex(plan)))
+        assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
         assert index.position_count() == 3
-        assert index.row_ids_at([2, 1, 0, 1]) == [3, 2, 0, 2]
+        ids = index.row_ids_at([2, 1, 0, 1])
+        assert ids.equals(pa.array([3, 2, 0, 2]))
+        assert index.row_ids_at([]).equals(pa.array([], type=pa.int64()))
+        assert len(index.select(ids)) == len(splits)
         with pytest.raises(IndexError):
             index.row_ids_at([3])
         assert 2 in index and 1 not in index
-        assert index.select(pa.array([], type=pa.int64())) == []
-        assert index.select(pa.array([1, 4])) == []
+        assert index.select(pa.array([9, 2, 0, 2]).slice(1), exact=True)
+        with pytest.raises(KeyError, match="outside.*1"):
+            index.select(pa.array([0, 1, 8]), exact=True)
+        with pytest.raises(KeyError, match="outside.*-1"):
+            index.select(pa.array([-1]), exact=True)
+        assert not index.select(pa.array([], type=pa.int64()), exact=True)
+        assert not index.select(pa.array([], type=pa.int64()))
+        assert index.select(pa.array([1, 4])).splits() == []
         with pytest.raises(ValueError, match="null"):
             index.select(pa.array([1, None]))
 
         selected = index.select(pa.array([2, 3, 1, 0, 3]).slice(1))
-        rows = pa.Table.from_batches(builder.new_read().read(selected))
+        assert selected.snapshot_id() is None
+        restored = pickle.loads(pickle.dumps(selected))
+        assert [s.row_ranges() for s in restored.splits()] == [s.row_ranges() for s in selected.splits()]
+        reader = builder.new_read().read_arrow(selected)
+        rows = pa.Table.from_batches(reader, schema=reader.schema)
         assert rows.column("id").to_pylist() == [1, 4]
         assert len(index.select(pa.array([2]))) == 1
 
         overlap = RowIdReadIndex(splits * 2)
         assert overlap.position_count() is None
+        assert len(overlap.select(pa.array([3]))) == 2
         with pytest.raises(IndexError):
             overlap.row_ids_at([0])
         assert RowIdReadIndex([]).position_count() == 0
+
+        # A deletion vector makes the physical row count an unsafe position index.
+        cls, (raw,) = splits[0].__reduce__()
+        payload = json.loads(raw)
+        payload["data_deletion_files"] = [
+            {"path": "dv/idx-0", "offset": 4, "length": 20, "cardinality": 1}
+        ] + [None] * (len(payload["data_files"]) - 1)
+        deleted = RowIdReadIndex(Plan(plan.snapshot_id(), [cls(json.dumps(payload).encode())]))
+        assert pickle.loads(pickle.dumps(deleted)).position_count() is None
 
 
 def test_row_id_take_indices():
@@ -481,7 +514,6 @@ def test_row_id_take_indices():
         take(pa.array([4, 4]), pa.array([4]))
     with pytest.raises(RuntimeError, match="Null"):
         take(found, pa.array([4, None]))
-        assert len(overlap.select(pa.array([3]))) == 2
 
 
 def test_with_row_ranges():
@@ -702,7 +734,8 @@ def test_output_projection_is_applied_after_filtering():
         read = builder.new_read()
         source = read.read_arrow(splits)
         reader = source.project(columns={"a": "id", "again": "id"})
-        assert reader is source and reader.schema is None
+        assert reader is source and reader.schema == schema
+        assert reader.schema.field("a").metadata == reader.schema.field("again").metadata
         batch = next(reader)
         assert batch.schema == reader.schema == schema
         assert batch.to_pylist() == [{"a": 1, "again": 1}]
@@ -719,6 +752,25 @@ def test_output_projection_is_applied_after_filtering():
         other.project({"alias": "name"}).close()
         assert other.read_next_batch() is None
         assert read.read(splits)[0].schema.names == ["id", "name"]
+
+
+@pytest.mark.parametrize("row_kind", [False, True])
+def test_table_reader_schema_precedes_batches_and_survives_empty_plans(tmp_path, row_kind):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder().with_include_row_kind(row_kind)
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    reader = read.read_arrow(plan)
+    schema = reader.schema
+    assert schema.names == (["rowkind"] if row_kind else []) + ["id", "name"]
+    assert schema.field("id").metadata[b"PARQUET:field_id"] == b"0"
+    assert next(reader).schema.equals(schema, check_metadata=True)
+    reader.close()
+    for empty in (read.read_arrow([]), builder.with_limit(0).new_read().read_arrow(plan)):
+        assert empty.schema.equals(schema, check_metadata=True)
+        empty.project(["name", "name"])
+        assert empty.schema.names == ["name", "name"]
+        assert list(empty) == []
 
 
 def test_output_projection_nested_row_and_map(tmp_path):
@@ -742,6 +794,7 @@ def test_output_projection_nested_row_and_map(tmp_path):
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
     reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    assert reader.schema == pa.schema([("v", pa.int32())])
     batch = next(reader)
     assert batch.schema == pa.schema([("v", pa.int32())])
     assert batch.column(0).to_pylist() == [3, None, None]
@@ -1465,16 +1518,19 @@ def test_preload_managed_blob_descriptors(tmp_path):
     data = read.preload_blob_descriptors(index, 4096)
     assert data.column_names == ["payload", "caption", "_ROW_ID"]
     assert data["caption"].to_pylist() == ["third", "last", "first", "second"]
-    assert data["_ROW_ID"].to_pylist() == index.row_ids_at(range(4))
+    assert data["_ROW_ID"].combine_chunks().equals(index.row_ids_at(range(4)))
     locations = data["payload"].chunk(0)
     assert pa.types.is_dictionary(locations.field("file").type)
     assert len(locations.field("file").dictionary) == 2
     assert locations[3].as_py() is None
     restored = pickle.loads(pickle.dumps(data))
-    refs = restored.take([1, 0, 2, 1])["payload"].to_pylist()
-    ranges = [(r["file"], r["offset"], r["length"]) for r in refs]
-    assert [bytes(b) for b in table.file_io().read_ranges(ranges, parallelism=2)] == [
-        b"d", b"c", b"a", b"d"]
+    refs = restored["payload"].chunk(0).take([2, 1, 3, 0, 2, 1])
+    io = table.file_io()
+    assert io.read_blobs(refs.slice(1), parallelism=2) == [b"d", None, b"c", b"a", b"d"]
+    assert io.read_blobs(refs.slice(2, 1)) == [None]
+    assert io.read_blobs(refs.slice(0, 0)) == []
+    with pytest.raises(TypeError, match="BLOB locations"):
+        io.read_blobs(pa.array([{"file": "a"}]))
     assert read.preload_blob_descriptors(index, data.nbytes).equals(data)
     with pytest.raises(MemoryError, match="descriptor_cache_max_bytes"):
         read.preload_blob_descriptors(index, data.nbytes - 1)
@@ -2850,3 +2906,37 @@ def test_file_io_concurrent_no_overwrite(tmp_path, operation):
         other = next(src for src in sources if src != winner)
         io.copy_file(str(other), target, overwrite=True)
         assert (tmp_path / "published").read_bytes() == other.name.encode()
+
+
+def test_export_arrow_stream(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    for splits in [plan, []]:
+        reader = builder.new_read().read_arrow(splits).project({"alias": "id"})
+        with pytest.raises(NotImplementedError):
+            reader.__arrow_c_stream__(object())
+        with pa.RecordBatchReader.from_stream(reader) as stream:
+            assert stream.schema == reader.schema
+            assert stream.read_all()["alias"].to_pylist() == ([1, 2, 3] if splits else [])
+        with pytest.raises(RuntimeError, match="exported"):
+            reader.__arrow_c_stream__()
+    reader = builder.new_read().read_arrow(plan)
+    with pa.RecordBatchReader.from_stream(reader) as stream:
+        reader.close()
+        assert stream.read_all().num_rows == 0
+
+
+def test_export_arrow_stream_renames_by_position(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder().with_include_row_kind(True)
+    for splits in [builder.new_scan().plan(), []]:
+        reader = builder.new_read().read_arrow(splits).project(["rowkind", "id", "id"])
+        with pytest.raises(ValueError, match="one name"):
+            reader.rename_columns(["id"])
+        assert reader.rename_columns(["_row_kind", "id", "id"]) is reader
+        with pa.RecordBatchReader.from_stream(reader) as stream:
+            data = stream.read_all()
+            assert data.column_names == ["_row_kind", "id", "id"]
+            assert data.column(1).equals(data.column(2))
+            assert data.column(1).to_pylist() == ([1, 2, 3] if splits else [])

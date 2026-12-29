@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Mirrors Java [SnapshotsTable](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/system/SnapshotsTable.java).
+//! Mirrors Java [SnapshotsTable](https://github.com/apache/paimon/blob/release-2.1/paimon-core/src/main/java/org/apache/paimon/table/system/SnapshotsTable.java).
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -49,6 +49,7 @@ pub(super) fn snapshots_schema() -> SchemaRef {
                 Field::new("changelog_record_count", DataType::Int64, true),
                 Field::new("watermark", DataType::Int64, true),
                 Field::new("next_row_id", DataType::Int64, true),
+                Field::new("operation", DataType::Utf8, true),
                 Field::new("writer_version", DataType::Utf8, true),
             ]))
         })
@@ -83,7 +84,7 @@ pub(super) async fn read(
     let mut changelog_record_counts: Vec<Option<i64>> = Vec::with_capacity(n);
     let mut watermarks: Vec<Option<i64>> = Vec::with_capacity(n);
     let mut next_row_ids: Vec<Option<i64>> = Vec::with_capacity(n);
-
+    let mut operations = Vec::with_capacity(n);
     let mut writer_versions = Vec::with_capacity(n);
     for snap in &snapshots {
         snapshot_ids.push(snap.id());
@@ -100,6 +101,7 @@ pub(super) async fn read(
         changelog_record_counts.push(snap.changelog_record_count());
         watermarks.push(snap.watermark());
         next_row_ids.push(snap.next_row_id());
+        operations.push(snap.operation());
         writer_versions.push(snap.writer_version());
     }
 
@@ -121,6 +123,7 @@ pub(super) async fn read(
             Arc::new(Int64Array::from(changelog_record_counts)),
             Arc::new(Int64Array::from(watermarks)),
             Arc::new(Int64Array::from(next_row_ids)),
+            Arc::new(StringArray::from(operations)),
             Arc::new(StringArray::from(writer_versions)),
         ],
     )?;
@@ -569,6 +572,51 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         (0..col.len()).map(|i| col.value(i)).collect()
+    }
+
+    #[tokio::test]
+    async fn snapshots_preserve_operation_and_writer_version() -> Result<()> {
+        use crate::spec::PredicateBuilder;
+        use arrow_array::cast::AsArray;
+
+        let table = table_with_snapshots("snapshot_operation", &[1], &[]).await;
+        let snapshot = Snapshot::builder()
+            .version(3)
+            .id(2)
+            .schema_id(0)
+            .base_manifest_list("manifest-list-base-2".into())
+            .delta_manifest_list("manifest-list-delta-2".into())
+            .commit_user("test-user".into())
+            .commit_identifier(2)
+            .commit_kind(crate::spec::CommitKind::APPEND)
+            .time_millis(1_700_000_002_000)
+            .operation(Some("WRITE".into()))
+            .writer_version(Some("java-2.1.0".into()))
+            .build();
+        table.snapshot_manager().commit_snapshot(&snapshot).await?;
+
+        let mut read = table.new_system_read("snapshots")?;
+        let fields = read.read_type();
+        assert_eq!((fields[14].id(), fields[14].name()), (14, "operation"));
+        assert_eq!((fields[15].id(), fields[15].name()), (15, "writer_version"));
+        assert!(read.schema().field(14).is_nullable());
+        read.with_projection(&["writer_version", "operation", "commit_kind"])?;
+        let batch = read.read().await?;
+        assert_eq!(
+            batch.column(0).as_string::<i32>(),
+            &StringArray::from(vec![None, Some("java-2.1.0")])
+        );
+        assert_eq!(
+            batch.column(1).as_string::<i32>(),
+            &StringArray::from(vec![None, Some("WRITE")])
+        );
+        assert_eq!(batch.column(2).as_string::<i32>().value(1), "APPEND");
+
+        let predicates = PredicateBuilder::new(read.full_row_type().fields());
+        read.with_projection(&["snapshot_id"])?;
+        read.with_filter(predicates.equal("operation", Datum::String("WRITE".into()))?)?;
+        assert_eq!(batch_snapshot_ids(&read.read().await?), vec![2]);
+        Ok(())
     }
 
     #[tokio::test]

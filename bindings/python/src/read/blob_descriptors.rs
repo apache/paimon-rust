@@ -15,14 +15,82 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Bounded metadata reads for repeated positional access to one managed BLOB.
+//! Dictionary-encoded BLOB locations for Arrow consumers and positional reads.
 
 use super::*;
-use arrow::array::{ArrayRef, Int64Array, LargeBinaryArray, StringDictionaryBuilder, StructArray};
+use crate::blob::is_serialized_descriptor;
+use arrow::array::{
+    ArrayRef, AsArray, Int64Array, LargeBinaryArray, StringDictionaryBuilder, StructArray,
+};
 use arrow::datatypes::{Field, Int32Type};
 use paimon::spec::{BigIntType, BlobDescriptor, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME};
 use paimon::table::RowIdReadIndex;
 use pyo3::exceptions::PyMemoryError;
+
+pub(crate) fn binary_values(
+    column: &ArrayRef,
+) -> PyResult<Box<dyn Iterator<Item = Option<&[u8]>> + '_>> {
+    if let Some(array) = column.as_binary_opt::<i32>() {
+        Ok(Box::new(array.iter()))
+    } else if let Some(array) = column.as_binary_opt::<i64>() {
+        Ok(Box::new(array.iter()))
+    } else {
+        Err(PyTypeError::new_err(
+            "Expected a binary or large_binary array",
+        ))
+    }
+}
+
+/// Stop at the first serialized BLOB or video-frame header without opening the file.
+#[pyfunction]
+pub(crate) fn contains_blob_descriptor(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    let column = crate::arrow_input::array_from_pyarrow(column)?;
+    py.detach(|| {
+        Ok(binary_values(&column)?
+            .flatten()
+            .any(is_serialized_descriptor))
+    })
+}
+
+/// Decode every non-null descriptor, including legacy values without a magic header.
+#[pyfunction]
+pub(crate) fn deserialize_blob_descriptors(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    locations(py, column, |_| true)
+}
+
+/// Extract only tagged BLOB and video-frame ranges from a mixed column.
+#[pyfunction]
+pub(crate) fn blob_locations(py: Python<'_>, column: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    locations(py, column, is_serialized_descriptor)
+}
+
+fn locations(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    is_descriptor: fn(&[u8]) -> bool,
+) -> PyResult<Py<PyAny>> {
+    let column = crate::arrow_input::array_from_pyarrow(column)?;
+    let locations = py.detach(|| -> PyResult<_> {
+        let mut locations = Locations::default();
+        for value in binary_values(&column)? {
+            locations.push(
+                value
+                    .filter(|raw| is_descriptor(raw))
+                    .map(BlobDescriptor::deserialize_payload)
+                    .transpose()
+                    .map_err(to_py_err)?,
+            )?;
+        }
+        Ok(locations.finish())
+    })?;
+    Ok(locations.to_data().to_pyarrow(py)?.unbind())
+}
 
 fn unsupported() -> PyErr {
     PyValueError::new_err(
@@ -199,23 +267,12 @@ impl Locations {
                     "Descriptor order differs from index positions",
                 ));
             }
-            let (offset, length) = if let Some(value) = value {
-                let desc = BlobDescriptor::deserialize(value).map_err(to_py_err)?;
-                let key = self
-                    .files
-                    .append(desc.uri())
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                if key == self.paths {
-                    self.paths += 1;
-                    self.path_bytes += desc.uri().len() + size_of::<i32>();
-                }
-                (desc.offset(), desc.length())
-            } else {
-                self.files.append_null();
-                (0, 0)
-            };
-            self.offsets.push(offset);
-            self.lengths.push(length);
+            self.push(
+                value
+                    .map(BlobDescriptor::deserialize)
+                    .transpose()
+                    .map_err(to_py_err)?,
+            )?;
             // Charge a dictionary key, offset and length per row. The final
             // Arrow byte count also includes any validity buffers.
             const LOCATION_BYTES: usize = size_of::<i32>() + 2 * size_of::<i64>();
@@ -223,6 +280,26 @@ impl Locations {
                 return Err(over_budget());
             }
         }
+        Ok(())
+    }
+
+    fn push(&mut self, descriptor: Option<BlobDescriptor>) -> PyResult<()> {
+        let (offset, length) = if let Some(desc) = descriptor {
+            let key = self
+                .files
+                .append(desc.uri())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            if key == self.paths {
+                self.paths += 1;
+                self.path_bytes += desc.uri().len() + size_of::<i32>();
+            }
+            (desc.offset(), desc.length())
+        } else {
+            self.files.append_null();
+            (0, 0)
+        };
+        self.offsets.push(offset);
+        self.lengths.push(length);
         Ok(())
     }
 

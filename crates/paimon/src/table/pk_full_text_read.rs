@@ -20,9 +20,10 @@
 //! physical positions. GlobalIndexResult materializes the selected rows later.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 
-use crate::deletion_vector::DeletionVector;
+use super::pk_search_filter::{bucket_deletion_vectors, residual_row_ranges_by_file};
+use crate::arrow::format::FilePredicates;
 use crate::io::FileIO;
 use crate::spec::BinaryRow;
 use crate::table::data_file_reader::DataFileReader;
@@ -259,11 +260,12 @@ pub(crate) struct PrimaryKeyFullTextRouteResult<'a> {
 /// and their later materialization, as Java PrimaryKeyScoredResult does.
 ///
 /// The planning + FAST-mode guard live in the caller (`FullTextSearchBuilder`);
-/// this type searches a prepared plan. Its data reader loads deletion vectors;
-/// projected user columns are read later by GlobalIndexResult.
+/// this type searches a prepared plan. Its reader loads deletion vectors and
+/// any predicate columns. GlobalIndexResult reads the final projection later.
 pub(crate) struct PrimaryKeyFullTextRead {
     file_io: FileIO,
-    materialize_reader: DataFileReader,
+    reader: DataFileReader,
+    residual: Option<FilePredicates>,
     table_path: String,
     index_file_in_data_file_dir: bool,
 }
@@ -271,16 +273,22 @@ pub(crate) struct PrimaryKeyFullTextRead {
 impl PrimaryKeyFullTextRead {
     pub(crate) fn new(
         file_io: FileIO,
-        materialize_reader: DataFileReader,
+        reader: DataFileReader,
         table_path: String,
         index_file_in_data_file_dir: bool,
     ) -> Self {
         Self {
             file_io,
-            materialize_reader,
+            reader,
+            residual: None,
             table_path,
             index_file_in_data_file_dir,
         }
+    }
+
+    pub(super) fn with_filter(mut self, residual: FilePredicates) -> Self {
+        self.residual = (!residual.predicates.is_empty()).then_some(residual);
+        self
     }
 
     /// Search every planned bucket and fuse the hits by score into the global
@@ -316,23 +324,40 @@ impl PrimaryKeyFullTextRead {
         // between the search and materialization phases, mirroring the vector path).
         let mut candidates: Vec<PrimaryKeyFullTextCandidate> = Vec::new();
         for (split_index, split) in plan.splits.iter().enumerate() {
-            let dv_factory = self
-                .materialize_reader
-                .build_split_dv_factory(&split.data_split)
-                .await?;
-            let mut dvs: HashMap<String, DeletionVector> = HashMap::new();
-            for file in split.data_split.data_files() {
-                if let Some(dv) =
-                    DataFileReader::deletion_vector_for_file(dv_factory.as_ref(), &file.file_name)
-                {
-                    dvs.insert(file.file_name.clone(), (*dv).clone());
-                }
+            if split.current_payloads.is_empty() {
+                continue;
             }
+            let data = &split.data_split;
+            let dvs = bucket_deletion_vectors(
+                &self.reader,
+                data,
+                data.data_files().iter().map(|file| file.file_name.as_str()),
+            )
+            .await?;
+            let ranges = if let Some(residual) = &self.residual {
+                // The split constructor verifies that covered and uncovered
+                // files partition the active set. FAST never reads uncovered rows.
+                let mut covered: HashSet<_> = data
+                    .data_files()
+                    .iter()
+                    .map(|file| file.file_name.as_str())
+                    .collect();
+                for name in &split.uncovered_data_files {
+                    covered.remove(name.as_str());
+                }
+                Some(
+                    residual_row_ranges_by_file(&self.reader, data, &covered, residual, None)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let mut hits = search_bucket(
                 split,
                 query,
                 limit,
                 &dvs,
+                ranges.as_ref(),
                 &self.file_io,
                 &self.table_path,
                 self.index_file_in_data_file_dir,
@@ -520,7 +545,7 @@ mod read_tests {
             );
             let route = self.search_route(plan, query, limit).await?;
             crate::table::GlobalIndexResult::from_full_text_primary_key(
-                Arc::new(table),
+                Arc::new(crate::table::SnapshotRead::new(table)),
                 route.snapshot_id,
                 route.candidates,
                 route.splits,

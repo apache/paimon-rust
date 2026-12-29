@@ -29,12 +29,15 @@ use opendal::{Buffer, Builder, BytesRange, Capability, ErrorKind, Metadata, Meta
 use opendal::{Error as OpendalError, OperationContext, Operator, Result as OpendalResult};
 use tokio::sync::{OnceCell, Semaphore};
 
+use super::oss_native::{self, Provider};
 use crate::error::{Error, JINDO_FORK_ERROR};
 use crate::io::user_agent::{
     DLF_ACCESS_TRACKING_EXTENDED_INFO, OSS_USER_AGENT_EXTENDED, OSS_USER_AGENT_FEATURES,
     OSS_USER_AGENT_MODULE, USER_AGENT_EXTENDED, USER_AGENT_FEATURES, USER_AGENT_MODULE,
 };
 use crate::Result;
+
+mod write;
 
 const OSS_IMPL: &str = "fs.oss.impl";
 const JINDO_IMPL: &str = "jindo";
@@ -49,8 +52,10 @@ const JDO_LIST_ITERATIVE: &str = "JDO_LIST_OPTS_IS_ITERATIVE";
 const JDO_LIST_MARKER: &str = "JDO_LIST_OPTS_MARKER";
 
 const JDO_FILE_NOT_FOUND_ERROR: i32 = 3001;
+const JDO_FILE_ALREADY_EXISTS_ERROR: i32 = 4111;
 const JDO_REST_HTTP_403_ERROR: i32 = 6403;
 const JDO_REST_HTTP_404_ERROR: i32 = 6404;
+const JDO_REST_HTTP_409_ERROR: i32 = 6409;
 const JDO_REST_HTTP_503_ERROR: i32 = 6503;
 const JINDO_EXCEPTION_BUFFER_SIZE: usize = 1024;
 type JdoPtr = *mut c_void;
@@ -298,10 +303,10 @@ impl Debug for JindoService {
 
 impl Service for JindoService {
     type Reader = JindoReader;
-    type Writer = ();
+    type Writer = oss_native::Writer<LazyJindoClient>;
     type Lister = JindoLister;
-    type Deleter = ();
-    type Copier = ();
+    type Deleter = oio::OneShotDeleter<JindoDeleter>;
+    type Copier = oio::OneShotCopier;
     type Composer = ();
 
     fn info(&self) -> ServiceInfo {
@@ -310,23 +315,18 @@ impl Service for JindoService {
 
     fn capability(&self) -> Capability {
         Capability {
-            stat: true,
-            read: true,
-            read_with_suffix: true,
-            list: true,
-            list_with_recursive: true,
-            shared: true,
-            ..Default::default()
+            delete_with_recursive: true,
+            ..oss_native::capability()
         }
     }
 
     async fn create_dir(
         &self,
         _ctx: &OperationContext,
-        _path: &str,
+        path: &str,
         _args: OpCreateDir,
     ) -> OpendalResult<RpCreateDir> {
-        unsupported("create_dir")
+        oss_native::create_dir(self.client.as_ref(), path).await
     }
 
     async fn stat(
@@ -335,6 +335,7 @@ impl Service for JindoService {
         path: &str,
         _args: OpStat,
     ) -> OpendalResult<RpStat> {
+        oss_native::check_key(path)?;
         let client = self.client.get().await?;
         let path = path.to_string();
         let file_only = self.file_only_stat;
@@ -355,6 +356,7 @@ impl Service for JindoService {
         path: &str,
         _args: OpRead,
     ) -> OpendalResult<Self::Reader> {
+        oss_native::check_key(path)?;
         Ok(JindoReader {
             client: Arc::clone(&self.client),
             path: path.to_string(),
@@ -363,15 +365,21 @@ impl Service for JindoService {
 
     fn write(
         &self,
-        _ctx: &OperationContext,
-        _path: &str,
-        _args: OpWrite,
+        ctx: &OperationContext,
+        path: &str,
+        args: OpWrite,
     ) -> OpendalResult<Self::Writer> {
-        unsupported("write")
+        oss_native::writer(
+            &self.client,
+            ctx,
+            path,
+            args.if_not_exists(),
+            args.concurrent(),
+        )
     }
 
     fn delete(&self, _ctx: &OperationContext) -> OpendalResult<Self::Deleter> {
-        unsupported("delete")
+        Ok(oio::OneShotDeleter::new(JindoDeleter(self.client.clone())))
     }
 
     fn list(
@@ -380,24 +388,54 @@ impl Service for JindoService {
         path: &str,
         args: OpList,
     ) -> OpendalResult<Self::Lister> {
-        Ok(JindoLister {
-            client: Arc::clone(&self.client),
-            path: path.to_string(),
-            recursive: args.recursive(),
-            entries: Vec::new().into_iter(),
-            marker: None,
-            finished: false,
-        })
+        oss_native::check_key(path)?;
+        Ok(JindoLister::new(&self.client, path, args.recursive()))
     }
 
     fn copy(
         &self,
-        _ctx: &OperationContext,
-        _from: &str,
-        _to: &str,
-        _args: OpCopy,
+        ctx: &OperationContext,
+        from: &str,
+        to: &str,
+        args: OpCopy,
     ) -> OpendalResult<Self::Copier> {
-        unsupported("copy")
+        // Jindo's C CopyObject result exposes no ETag, even for a 200
+        // containing an XML error. Follow Java FileIO.copyFile and stream
+        // through the same checked writer as regular uploads.
+        use oio::Write;
+        oss_native::check_key(from)?;
+        let mut writer = oss_native::writer(&self.client, ctx, to, args.if_not_exists(), 1)?;
+        let client = self.client.clone();
+        let from = from.to_owned();
+        Ok(oio::OneShotCopier::new(async move {
+            let size = match args.source_content_length_hint() {
+                Some(size) => size,
+                None => {
+                    let key = from.clone();
+                    client
+                        .call(move |c| c.stat_file(&key))
+                        .await?
+                        .content_length()
+                }
+            };
+            let mut offset = 0;
+            while offset < size {
+                let len = (size - offset).min(8 * 1024 * 1024);
+                let key = from.clone();
+                let bytes = client
+                    .call(move |c| c.read(&key, (offset..offset + len).into()))
+                    .await?;
+                if bytes.len() as u64 != len {
+                    return Err(OpendalError::new(
+                        ErrorKind::Unexpected,
+                        "Short Jindo copy read",
+                    ));
+                }
+                writer.write(bytes.into()).await?;
+                offset += len;
+            }
+            writer.close().await
+        }))
     }
 
     async fn rename(
@@ -435,12 +473,11 @@ impl oio::Read for JindoReader {
     }
 
     async fn read(&self, range: BytesRange) -> OpendalResult<(RpRead, Buffer)> {
-        let client = self.client.get().await?;
         let path = self.path.clone();
-        let buffer = run_blocking_with_gate(Arc::clone(&self.client.read_gate), move || {
-            client.read(&path, range)
-        })
-        .await?;
+        let buffer = self
+            .client
+            .call(move |client| client.read(&path, range))
+            .await?;
         Ok((RpRead::default(), Buffer::from(buffer)))
     }
 }
@@ -452,6 +489,46 @@ struct JindoLister {
     entries: std::vec::IntoIter<oio::Entry>,
     marker: Option<String>,
     finished: bool,
+}
+
+impl JindoLister {
+    fn new(client: &Arc<LazyJindoClient>, path: &str, recursive: bool) -> Self {
+        Self {
+            client: client.clone(),
+            path: path.to_string(),
+            recursive,
+            entries: Vec::new().into_iter(),
+            marker: None,
+            finished: false,
+        }
+    }
+}
+
+struct JindoDeleter(Arc<LazyJindoClient>);
+
+impl oio::OneShotDelete for JindoDeleter {
+    async fn delete_once(&self, path: String, args: OpDelete) -> OpendalResult<()> {
+        use oio::List;
+        oss_native::check_key(&path)?;
+        let deleter = oss_native::Deleter(self.0.clone());
+        if args.recursive() && path.ends_with('/') && path != "/" {
+            // listDir omits the directory itself, even when it has a marker.
+            // Delete that marker last, after all pages have succeeded.
+            let mut list = JindoLister::new(&self.0, &path, true);
+            while let Some(entry) = list.next().await? {
+                if !entry.path().starts_with(&path) {
+                    return Err(OpendalError::new(
+                        ErrorKind::Unexpected,
+                        "Jindo listed an object outside the requested directory",
+                    ));
+                }
+                deleter
+                    .delete_once(entry.path().to_owned(), OpDelete::default())
+                    .await?;
+            }
+        }
+        deleter.delete_once(path, OpDelete::default()).await
+    }
 }
 
 impl oio::List for JindoLister {
@@ -484,17 +561,17 @@ struct LazyJindoClient {
     config: JindoStorageConfig,
     bucket: String,
     client: OnceCell<Arc<JindoClient>>,
-    read_gate: Arc<Semaphore>,
+    request_gate: Arc<Semaphore>,
 }
 
 impl LazyJindoClient {
     fn new(config: JindoStorageConfig, bucket: String) -> Self {
-        let read_gate = Arc::new(Semaphore::new(config.max_concurrent_reads));
+        let request_gate = Arc::new(Semaphore::new(config.max_concurrent_reads));
         Self {
             config,
             bucket,
             client: OnceCell::new(),
-            read_gate,
+            request_gate,
         }
     }
 
@@ -516,6 +593,18 @@ impl LazyJindoClient {
     }
 }
 
+impl Provider for LazyJindoClient {
+    type Client = JindoClient;
+
+    async fn call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&JindoClient) -> OpendalResult<T> + Send + 'static,
+    ) -> OpendalResult<T> {
+        let client = self.get().await?;
+        run_blocking_with_gate(self.request_gate.clone(), move || f(&client)).await
+    }
+}
+
 async fn run_blocking<T: Send + 'static>(
     call: impl FnOnce() -> OpendalResult<T> + Send + 'static,
 ) -> OpendalResult<T> {
@@ -529,7 +618,7 @@ async fn run_blocking_with_gate<T: Send + 'static>(
     call: impl FnOnce() -> OpendalResult<T> + Send + 'static,
 ) -> OpendalResult<T> {
     let permit = gate.acquire_owned().await.map_err(|source| {
-        OpendalError::new(ErrorKind::Unexpected, "Jindo read gate closed").set_source(source)
+        OpendalError::new(ErrorKind::Unexpected, "Jindo request gate closed").set_source(source)
     })?;
     run_blocking(move || {
         // Keep the permit inside the blocking closure. Dropping an async
@@ -653,6 +742,7 @@ struct JindoApi {
     list_objects: ListObjects,
     free_list_objects_result: FreeListObjectsResult,
     get_object: GetObject,
+    write: Option<write::WriteApi>,
     _library: Library,
 }
 
@@ -746,6 +836,8 @@ impl JindoApi {
             list_objects: load!("jdo_listObjects", ListObjects),
             free_list_objects_result: load!("jdo_freeListObjectsResult", FreeListObjectsResult),
             get_object: load!("jdo_getObject", GetObject),
+            // Keep older installations usable for reads.
+            write: unsafe { write::WriteApi::load(&library) },
             _library: library,
         };
         Ok(api)
@@ -989,7 +1081,7 @@ impl JindoClient {
             })
         })();
         let code = unsafe { (self.api.handle_error_code)(handle) };
-        let error = self.handle_error(handle);
+        let error = self.handle_error(handle, false);
         unsafe { (self.api.free_handle)(handle) };
         if first_page && code == JDO_FILE_NOT_FOUND_ERROR {
             self.verify_list_prefix(&path)?;
@@ -1160,6 +1252,14 @@ impl JindoClient {
     }
 
     fn with_handle<T>(&self, call: impl FnOnce(JdoPtr) -> OpendalResult<T>) -> OpendalResult<T> {
+        self.with_condition(false, call)
+    }
+
+    fn with_condition<T>(
+        &self,
+        exclusive: bool,
+        call: impl FnOnce(JdoPtr) -> OpendalResult<T>,
+    ) -> OpendalResult<T> {
         if self.pid != std::process::id() {
             return Err(OpendalError::new(ErrorKind::Unsupported, JINDO_FORK_ERROR));
         }
@@ -1171,13 +1271,13 @@ impl JindoClient {
             ));
         }
         let value = call(handle);
-        let error = self.handle_error(handle);
+        let error = self.handle_error(handle, exclusive);
         unsafe { (self.api.free_handle)(handle) };
         error?;
         value
     }
 
-    fn handle_error(&self, handle: JdoPtr) -> OpendalResult<()> {
+    fn handle_error(&self, handle: JdoPtr, exclusive: bool) -> OpendalResult<()> {
         let code = unsafe { (self.api.handle_error_code)(handle) };
         if code == 0 {
             return Ok(());
@@ -1191,6 +1291,14 @@ impl JindoClient {
             }
         };
         let kind = match code {
+            // Jindo wraps REST errors in text. Other 409s (e.g. a bucket
+            // conflict) must never be reported as losing a snapshot race.
+            JDO_REST_HTTP_409_ERROR
+                if exclusive && message.contains("<Code>FileAlreadyExists</Code>") =>
+            {
+                ErrorKind::AlreadyExists
+            }
+            JDO_FILE_ALREADY_EXISTS_ERROR if exclusive => ErrorKind::AlreadyExists,
             JDO_FILE_NOT_FOUND_ERROR | JDO_REST_HTTP_404_ERROR => ErrorKind::NotFound,
             JDO_REST_HTTP_403_ERROR => ErrorKind::PermissionDenied,
             JDO_REST_HTTP_503_ERROR => ErrorKind::RateLimited,
@@ -1504,7 +1612,7 @@ mod tests {
         assert!(!config.properties.contains_key(JINDO_MAX_CONCURRENT_READS));
 
         let client = LazyJindoClient::new(config, "bucket".to_string());
-        assert_eq!(client.read_gate.available_permits(), 6);
+        assert_eq!(client.request_gate.available_permits(), 6);
 
         for invalid in ["0", "-1", "invalid", "18446744073709551615"] {
             assert!(jindo_config_parse(HashMap::from([(
@@ -1709,8 +1817,8 @@ mod tests {
         assert_eq!(library_candidates(Some(path)), vec![path]);
     }
 
-    #[test]
-    fn test_build_does_not_load_sdk() {
+    #[tokio::test]
+    async fn test_build_does_not_load_sdk() {
         let config = JindoStorageConfig {
             library_path: Some(PathBuf::from("/missing/libjindosdk_c.so")),
             user: DEFAULT_JINDO_USER.to_string(),
@@ -1719,6 +1827,31 @@ mod tests {
         };
         let operator = jindo_config_build(&config, "bucket").unwrap();
         assert!(operator.info().capability().list);
+        assert!(operator.info().capability().write_with_if_not_exists);
+        // Never send a write through another service when Jindo is missing.
+        assert_eq!(
+            operator.write("key", "data").await.unwrap_err().kind(),
+            ErrorKind::ConfigInvalid
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires pyjindosdk"]
+    async fn test_real_sdk_writes() {
+        oss_native::tests::check_writes(
+            "jindo",
+            HashMap::from([
+                (
+                    JINDO_LIBRARY_PATH.to_owned(),
+                    std::env::var("PAIMON_JINDO_SDK_LIBRARY").unwrap(),
+                ),
+                ("fs.oss.second.level.domain.enable".into(), "true".into()),
+            ]),
+        )
+        .await;
+        // Drain both the metadata and data clients before the test process
+        // starts tearing down the SDK's global C++ state.
+        assert!(wait_for_jindo_teardown());
     }
 
     #[test]

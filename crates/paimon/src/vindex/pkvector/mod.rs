@@ -36,11 +36,7 @@ pub(crate) fn data_invalid(message: impl Into<String>) -> crate::Error {
     }
 }
 
-/// Per-file physical row ranges, matching Java `rowRangesByFile`.
-/// Missing entries impose no restriction; an empty list excludes the file.
-/// Non-empty lists contain sorted, merged, inclusive ranges. Engine-planned
-/// ranges stay compact, and residual predicates produce the same representation.
-pub(crate) type RowRangesByFile = std::collections::HashMap<String, Vec<crate::table::RowRange>>;
+pub(crate) use crate::table::pk_search_filter::RowRangesByFile;
 
 /// Test a physical position against sorted, non-overlapping ranges without
 /// expanding them, as in Java's PK vector readers.

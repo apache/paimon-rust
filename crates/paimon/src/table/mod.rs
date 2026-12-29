@@ -134,6 +134,7 @@ mod pk_full_text_scan;
 mod pk_index_maintenance;
 mod pk_index_options;
 mod pk_index_schema;
+pub(crate) mod pk_search_filter;
 mod pk_search_position;
 mod pk_search_ranker;
 mod pk_sorted_index_scan;
@@ -343,6 +344,7 @@ pub struct Table {
     // resolved table has no catalog and keeps the serialized view values.
     filesystem_catalog: Option<Arc<FileSystemCatalog>>,
     external_rest_uuid: Option<String>,
+    pub(crate) hive_external: bool,
     /// True for a time-traveled or captured read view. Scans and row matching
     /// use its selected snapshot. Writers retain its schema; commits publish
     /// against latest state.
@@ -379,6 +381,7 @@ impl Table {
             object_table: None,
             filesystem_catalog: None,
             external_rest_uuid: None,
+            hive_external: false,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
@@ -449,6 +452,7 @@ impl Table {
             object_table: None,
             filesystem_catalog: None,
             external_rest_uuid: None,
+            hive_external: false,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),
@@ -872,6 +876,7 @@ impl Table {
             object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
+            hive_external: self.hive_external,
             time_traveled: self.time_traveled,
             applied_dynamic_option_keys,
             travel_snapshot: if selector_changed {
@@ -1313,6 +1318,7 @@ impl Table {
             object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
+            hive_external: self.hive_external,
             time_traveled: false,
             travel_snapshot: None,
             applied_dynamic_option_keys: HashSet::new(),

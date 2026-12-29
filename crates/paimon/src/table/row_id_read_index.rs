@@ -80,6 +80,13 @@ impl RowIdReadIndex {
             .collect::<Option<Vec<_>>>();
         intervals.sort_unstable();
         let disjoint = intervals.windows(2).all(|pair| pair[0].1 < pair[1].0);
+        let restricted = splits.iter().any(|split| {
+            split.has_query_auth_rules()
+                || split.scores().is_some()
+                || split
+                    .data_deletion_files()
+                    .is_some_and(|files| files.iter().any(Option::is_some))
+        });
         let mut last = i64::MIN;
         let max_ends = intervals
             .iter()
@@ -92,7 +99,11 @@ impl RowIdReadIndex {
             splits,
             intervals,
             max_ends,
-            positions: if disjoint { positions } else { None },
+            positions: if disjoint && !restricted {
+                positions
+            } else {
+                None
+            },
         }
     }
 
@@ -101,8 +112,8 @@ impl RowIdReadIndex {
         &self.splits
     }
 
-    /// Number of distinct positions if ranges from separate splits do not overlap.
-    /// Readers with residual filters or deletions still need to read the visible IDs.
+    /// Positions are available for disjoint ranges without deletions, scores or authorization rules.
+    /// Readers with residual predicates still need to read the visible IDs.
     pub fn position_count(&self) -> Option<u64> {
         let positions = self.positions.as_ref()?;
         Some(positions.last().map_or(0, |&(end, _)| end))
@@ -118,18 +129,37 @@ impl RowIdReadIndex {
     }
 
     pub fn contains(&self, id: i64) -> bool {
+        self.first_match(id).is_some()
+    }
+
+    fn first_match(&self, id: i64) -> Option<usize> {
+        // The first interval whose prefix reaches id also ends at or after id.
         let i = self.max_ends.partition_point(|&end| end < id);
-        self.intervals
-            .get(i)
-            .is_some_and(|&(start, _, _)| start <= id)
+        (self.intervals.get(i)?.0 <= id).then_some(i)
     }
 
     /// Intersect the requested IDs with each existing selection. Read a
     /// repeated ID once per split and retain the captured split order.
     pub fn select(&self, row_ids: &[i64]) -> Vec<DataSplit> {
+        self.select_impl(row_ids, false)
+            .expect("intersection ignores missing IDs")
+    }
+
+    /// Select all requested row IDs or return the first ID outside the captured
+    /// ranges. Visibility after deletion and residual filtering is checked at read time.
+    pub fn select_exact(&self, row_ids: &[i64]) -> Result<Vec<DataSplit>, i64> {
+        self.select_impl(row_ids, true)
+    }
+
+    fn select_impl(&self, row_ids: &[i64], exact: bool) -> Result<Vec<DataSplit>, i64> {
         let mut selected: BTreeMap<usize, Vec<RowRange>> = BTreeMap::new();
         for &id in row_ids {
-            let left = self.max_ends.partition_point(|&end| end < id);
+            let Some(left) = self.first_match(id) else {
+                if exact {
+                    return Err(id);
+                }
+                continue;
+            };
             for &(start, end, index) in &self.intervals[left..] {
                 if start > id {
                     break;
@@ -142,14 +172,14 @@ impl RowIdReadIndex {
                 }
             }
         }
-        selected
+        Ok(selected
             .into_iter()
             .map(|(index, ranges)| {
                 self.splits[index]
                     .clone()
                     .with_selected_row_ranges(merge_row_ranges(ranges))
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -242,6 +272,11 @@ mod tests {
         assert!(index.contains(10));
         assert_eq!(index.select(&[10]).len(), 1);
         assert_eq!(index.select(&[3, 3]).len(), 2);
+        assert_eq!(index.select_exact(&[3, 3]).unwrap().len(), 2);
+        assert_eq!(
+            index.select_exact(&[3, i64::MAX, -1]).unwrap_err(),
+            i64::MAX
+        );
     }
 
     #[test]

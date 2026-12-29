@@ -258,7 +258,7 @@ finish, with the original input indices.
 ```python
 from contextlib import closing
 
-with closing(table.stream_blobs(descriptors)) as batches:
+with closing(table.file_io().stream_blobs(descriptors)) as batches:
     for indices, images in batches:
         for i, image in zip(indices, images):
             process(i, image)
@@ -267,6 +267,17 @@ with closing(table.stream_blobs(descriptors)) as batches:
 `max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
 Oversized payloads run alone. Open-ended ranges share one size lookup per URI.
 After `fork()`, create a new reader in the child process.
+
+For an Arrow binary column, pass it directly to `table.file_io().read_blobs(column)`.
+Tagged BLOB and video-frame descriptors are fetched from storage. Inline bytes
+and nulls are returned unchanged. Pass a list of arrays to coalesce reads across
+columns and receive one flat list in column order.
+
+Use `data.blob_locations(column)` for scheduling by file and offset. Inline bytes
+and nulls have no location. For a known descriptor column, including legacy v0/v1
+descriptors without headers, use `data.deserialize_blob_descriptors(column)`.
+Both return Arrow structs with a dictionary-encoded file, offset and length that
+`FileIO.read_blobs()` can consume directly.
 
 ### Scan statistics
 
@@ -655,9 +666,17 @@ catalog configuration again. A valid data token can be reused until refresh.
 Treat pickles as sensitive because they can contain credentials. Only load
 pickles from trusted sources.
 
-For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
-schema_json, branch=None)` restores the captured schema using that catalog's
-FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
+Use the same resolved table for reads, writes and commits. OSS write builders
+reuse the table's storage backend and credentials, including Jindo and OSS C++.
+Install a write-capable JindoSDK or the ABI v3 C++ bridge on each worker that
+uses it. Set `fs.oss.impl=legacy` to select OpenDAL's built-in OSS service.
+
+`catalog.table_from_resolved_schema(identifier, location, schema_json, branch=None)`
+restores a captured schema. Filesystem catalogs reuse their FileIO directly.
+REST and Hive catalogs load the source table, verify its location and resolve
+the requested branch before applying the schema.
+
+Catalog DDL, pagination, partitions, snapshots, permissions, policies,
 functions and persistent SQL views delegate to core. See the
 [Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
 and the JSON parameters of the Java REST objects.

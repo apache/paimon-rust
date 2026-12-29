@@ -26,6 +26,8 @@ mod mask_output;
 mod rules;
 
 use crate::api::AuthTableQueryResponse;
+#[cfg(feature = "internal-api")]
+pub(crate) use rules::mask_schema;
 pub(crate) use rules::{filter_batch, mask_batch, mask_inputs, ColumnMask, Rules};
 
 /// The server's answer for one user on one table; `session` ties it to the

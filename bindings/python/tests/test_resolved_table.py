@@ -51,12 +51,20 @@ def _read(table, predicate=None):
     return plan.snapshot_id(), pa.Table.from_batches(batches).to_pylist() if batches else []
 
 
-@pytest.mark.parametrize("source", ["catalog", "path", "schema"])
+@pytest.mark.parametrize("source", ["catalog", "hive", "path", "schema"])
 def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, source):
     root, schema = resolved_source
     if source == "catalog":
         catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
         table = catalog.get_table("db.t")
+    elif source == "hive":
+        catalog = PaimonCatalog({
+            "metastore": "hive",
+            "uri": "thrift://127.0.0.1:9083",
+            "warehouse": str(root.parent.parent),
+            "local-cache.enabled": "true",
+        })
+        table = Table.from_path(str(root))._with_catalog(catalog)
     elif source == "path":
         table = Table.from_path(str(root))
     else:
@@ -257,6 +265,21 @@ def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
     assert branch.new_read_builder().new_scan().plan().snapshot_id() == 1
     assert branch.copy_with_resolved_schema(json.dumps(schema)).branch() == "dev"
     assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id() == 2
+
+
+def test_bind_view_switches_branch_before_applying_the_schema(resolved_source):
+    root, schema = resolved_source
+    catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+    table = catalog.get_table("db.t")
+    table.create_tag("base", 1)
+    table.create_branch("dev", "base")
+    schema["options"]["read.batch-size"] = "16"
+    view = table._with_catalog(catalog, branch="dev", schema_json=json.dumps(schema))
+    assert view.branch() == "dev"
+    assert view.schema().options()["read.batch-size"] == "16"
+    assert view.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id() == 2
+    assert table._with_catalog(catalog, branch="main") is table
 
 
 @pytest.mark.parametrize("schema_json", ["{", "{}"])

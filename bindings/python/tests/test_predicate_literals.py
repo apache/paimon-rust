@@ -61,6 +61,11 @@ def test_array_and_arrow_timestamp_filters(tmp_path):
     assert select("arrayContainsAll", [None]) == []
     for index in range(3):
         assert select("equal", [data["ts"][index]], "ts") == [index + 1]
+    assert select("notIn", [pa.scalar(1), pa.scalar(None, pa.int32())], "id") == []
+    with pytest.raises(ValueError):
+        select("notIn", ["invalid", None], "id")
+    with pytest.raises(ValueError, match="must be a list"):
+        select("notIn", (1, 2), "id")
     with pytest.raises(ValueError, match="timezone"):
         select("equal", [pa.scalar(1, pa.timestamp("ns", "UTC"))], "ts")
     with pytest.raises(ValueError, match="ARRAY"):

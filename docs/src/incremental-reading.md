@@ -83,6 +83,26 @@ records by comparing the before and after images. If table option
 `table-read.sequence-number.enabled=true` is set, `_SEQUENCE_NUMBER` follows
 `rowkind`.
 
+## Compare Two Tags
+
+Set `incremental-between=before_release,after_release` to compare two tags with
+`new_scan().plan()` and `to_arrow(plan.splits())`. By default, DIFF uses the tags'
+snapshot metadata even if the original snapshot files have expired. Equal
+snapshots yield an empty plan. Reversed bounds are invalid.
+
+- Append returns rows from newly added files still present at the end.
+- Primary-key DIFF returns final values for inserts and updates, omitting deletes
+  and reverted changes. The [restrictions below](#diff-restrictions) apply.
+  `$audit_log` and standalone primary-key vector or full-text scans reject tag DIFF.
+- Data Evolution returns new or changed rows by row ID. It may read intermediate
+  snapshots when shared files cannot establish row-ID stability.
+
+For non-empty tag DIFF windows, `plan_files()` and `list_partitions()` describe
+the full end snapshot. Set `incremental-between-tag-to-snapshot=true` to read
+retained snapshot events instead. The `incremental-between-scan-mode=diff`
+option is redundant for tag DIFF and invalid for tag events. With snapshot IDs
+or timestamps, this option requires Data Evolution.
+
 ## Diff Restrictions
 
 `Diff` currently:
@@ -99,5 +119,6 @@ records by comparing the before and after images. If table option
 - uses table option `diff.parallelism` to control concurrent
   partition-and-bucket comparisons (default: `4`, minimum: `1`).
 
-The start snapshot must still exist because `Diff` reads both endpoint states.
+Files must be sorted by primary key. `pk-clustering-override=true` is unsupported.
+For snapshot-ID comparisons, both endpoint snapshot files must still exist.
 An equal start and end snapshot produces an empty result.
