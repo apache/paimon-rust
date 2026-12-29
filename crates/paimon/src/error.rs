@@ -57,7 +57,7 @@ pub enum Error {
     },
     /// A row was absent from the selected snapshot or removed by a deletion vector.
     #[snafu(display("{}", message))]
-    RowIdNotFound { row_id: i64, message: String },
+    RowIdNotFound { row_ids: Vec<i64>, message: String },
     /// Invalid input independent of the target snapshot (negative or duplicate IDs).
     #[snafu(display("{}", message))]
     InvalidRowId { message: String },

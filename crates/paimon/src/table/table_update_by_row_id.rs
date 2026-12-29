@@ -326,7 +326,7 @@ impl TableUpdateByRowId {
             .filter(|batch| batch.num_rows() > 0)
             .collect::<Vec<_>>();
         writer.add_matched_group(batches)?;
-        let matches = writer.match_rows(&self.index)?;
+        let matches = writer.match_rows(&self.index).await?;
         let first_row_ids = self.index.matched_first_row_ids(&matches);
         // Use the same leaf identities as commit-time conflict detection.
         // Whole ROW and child paths must not produce two versions of one leaf.

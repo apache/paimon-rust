@@ -232,12 +232,9 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
-        paimon::Error::RowIdNotFound { row_id, message } => Python::attach(|py| {
-            let error = PyValueError::new_err(message);
-            error.value(py).setattr("row_id", row_id)?;
-            Ok::<_, PyErr>(error)
-        })
-        .unwrap_or_else(|error| error),
+        paimon::Error::RowIdNotFound { row_ids, .. } => {
+            PyValueError::new_err(format!("Row IDs not found or deleted: {row_ids:?}"))
+        }
         paimon::Error::CommitConflict { .. } => PyRuntimeError::new_err(err.to_string()),
         paimon::Error::DataInvalid {
             message,
