@@ -647,7 +647,9 @@ class ConsumerManager:
 class IndexedLookup:
     """Lookup plans share the validated index and pinned snapshot."""
     def snapshot(self) -> Snapshot: ...
-    def plan(self, keys: Sequence[Union[int, str]]) -> Plan: ...
+    def plan(self, keys: Union[pyarrow.Array, Sequence[Union[int, str]]]) -> Plan:
+        """Arrow inputs must match the key type and contain no nulls."""
+        ...
 
 class TableType(Enum):
     TABLE = "table"
