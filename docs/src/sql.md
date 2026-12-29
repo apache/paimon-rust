@@ -4637,8 +4637,8 @@ Field-scoped options used by these functions:
 - `fields.<field>.list-agg-delimiter` and `fields.<field>.distinct` for
   `listagg`; `fields.<field>.distinct` also applies to `collect`.
 - `fields.<field>.sum.fail-on-overflow` / `fields.<field>.product.fail-on-overflow`
-  reject integer overflow instead of wrapping. Floating-point addition is
-  unaffected; Decimal overflow still yields NULL as in Java.
+  reject overflow. By default integers wrap and a Decimal result that exceeds
+  the declared precision becomes NULL. Floating-point fields are unaffected.
 - `fields.<field>.ts-field` selects the key-time field for
   `merge_map_with_keytime` (defaults to the last ROW field).
 - `fields.<field>.nested-key`, `fields.<field>.nested-sequence-field`,
