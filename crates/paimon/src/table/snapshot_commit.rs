@@ -68,6 +68,7 @@ impl Table {
             });
         }
 
+        let snapshots = self.snapshot_manager();
         if let Some(env) = self.rest_env() {
             // A resolved schema can select another branch without reloading its UUID.
             if env.identifier().parsed_object_name()?.branch_or_default() != self.branch() {
@@ -77,11 +78,29 @@ impl Table {
                     source: None,
                 });
             }
-        } else if !self.is_main_branch() {
-            self.latest_filesystem_schema_id().await?;
+        } else {
+            // As in FileStoreCommitImpl, publish only the next ID. Expiration
+            // can leave an older file name available for atomic creation.
+            let head = snapshots.get_latest_snapshot_id().await?.unwrap_or(0);
+            if head.checked_add(1) != Some(snapshot.id()) {
+                return Ok(false);
+            }
+            let schema_id = snapshot.schema_id();
+            let path = self.schema_manager().schema_path(schema_id);
+            if !self.file_io().exists_file(&path).await? {
+                // Distinguish an absent branch from a missing schema version.
+                self.latest_filesystem_schema_id().await?;
+                return Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Branch '{}' does not contain schema {schema_id}.",
+                        self.branch()
+                    ),
+                    source: None,
+                });
+            }
         }
 
-        self.new_snapshot_commit(&self.snapshot_manager())
+        self.new_snapshot_commit(&snapshots)
             .commit(base_snapshot_uuid, snapshot, self.branch(), statistics)
             .await
     }
