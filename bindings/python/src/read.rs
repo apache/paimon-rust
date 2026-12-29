@@ -1539,11 +1539,6 @@ impl PyPlan {
         }
     }
 
-    /// Keep complete file groups for mutation routing, preserving the original scan.
-    fn without_row_selection(&self) -> Self {
-        self.inner.clone().without_row_selection().into()
-    }
-
     fn splits(&self) -> Vec<PySplit> {
         self.inner
             .splits()
@@ -1674,7 +1669,8 @@ impl PyRowIdPlan {
     #[new]
     fn new(plan: &PyPlan) -> PyResult<Self> {
         Ok(Self {
-            inner: paimon::table::RowIdPlan::from_plan(plan.inner.clone()).map_err(to_py_err)?,
+            inner: paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
+                .map_err(to_py_err)?,
         })
     }
 

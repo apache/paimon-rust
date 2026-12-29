@@ -31,6 +31,7 @@ pub use split_output::{split_output_requirements, SplitOutputRequirements};
 pub use super::blob_resolver::batch::{stream_blobs, BlobBatchStream};
 pub use super::blob_resolver::{read_range_views, BlobReadSpan};
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
+pub use super::source::row_id_plan_for_scan;
 pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,

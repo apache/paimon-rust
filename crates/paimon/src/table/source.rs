@@ -1965,6 +1965,18 @@ pub struct Plan {
     scan_stats: super::ScanStats,
 }
 
+/// Route mutations against complete file groups, as with Java IndexedSplit.dataSplit().
+/// Reads keep their row selection. The mutation baseline still goes through all
+/// of RowIdPlan's snapshot, file group and deletion-vector checks.
+#[cfg(any(feature = "internal-api", test))]
+pub fn row_id_plan_for_scan(mut plan: Plan) -> crate::Result<super::RowIdPlan> {
+    for split in &mut plan.splits {
+        split.row_ranges = None;
+        split.scores = None;
+    }
+    super::RowIdPlan::from_plan(plan)
+}
+
 impl Plan {
     /// Restore a captured plan from its snapshot and typed splits.
     ///
@@ -2002,18 +2014,6 @@ impl Plan {
     }
     pub fn splits(&self) -> &[DataSplit] {
         &self.splits
-    }
-
-    /// Retain the physical file groups of a scan for row-ID mutation routing.
-    ///
-    /// A row selection limits the read, not the files owned by an update.
-    /// Keep the captured snapshot, file order, deletion vectors and authorization.
-    pub fn without_row_selection(mut self) -> Self {
-        for split in &mut self.splits {
-            split.row_ranges = None;
-            split.scores = None;
-        }
-        self
     }
 
     /// Lightweight statistics collected in the same planning pass.
@@ -2169,9 +2169,9 @@ mod tests {
             .with_scores(vec![1.0, 2.0])
             .unwrap();
         let scan = Plan::from_splits(Some(1), vec![selected]);
-        let routing = scan.clone().without_row_selection();
+        let routing = row_id_plan_for_scan(scan.clone()).unwrap();
         assert_eq!(routing.snapshot_id(), Some(1));
-        let full = &routing.splits()[0];
+        let full = &routing.plan().splits()[0];
         assert!(full.row_ranges().is_none());
         assert!(full.scores().is_none());
         assert_eq!(full.row_count(), 10);
@@ -2180,7 +2180,8 @@ mod tests {
         assert_eq!(original.scores().unwrap(), &[1.0, 2.0]);
         assert!(Arc::ptr_eq(&original.data_files, &full.data_files));
         assert!(crate::table::RowIdPlan::from_plan(scan).is_err());
-        assert!(crate::table::RowIdPlan::from_plan(routing).is_ok());
+        assert_eq!(routing.groups()[0].0, 0);
+        assert_eq!(routing.groups()[0].1, 9);
     }
 
     #[test]
