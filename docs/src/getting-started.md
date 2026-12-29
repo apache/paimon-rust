@@ -380,6 +380,20 @@ options.set(CatalogOptions::WAREHOUSE, "my_warehouse");
 let catalog = CatalogFactory::create(options).await?;
 ```
 
+Enable the `hive` feature to read Paimon tables registered in a Hive Metastore over plain Thrift.
+Use `location-in-properties=true` when Hive stores the path in `paimon_location`.
+Use `table$branch_dev` to read the `dev` branch. Primary/fallback scans are unsupported.
+Hive cannot resolve BLOB views. Set `blob-view.resolve.enabled=false` on the table to read references.
+Hive catalog DDL is unsupported. Use read-only storage credentials to prevent writes through returned tables.
+
+```rust
+let mut options = Options::new();
+options.set("metastore", "hive");
+options.set("uri", "thrift://hms:9083");
+options.set("warehouse", "/path/to/warehouse");
+let catalog = CatalogFactory::create(options).await?;
+```
+
 For a DLF REST catalog on ECS, RAM-role credentials can be rotated automatically:
 
 ```rust

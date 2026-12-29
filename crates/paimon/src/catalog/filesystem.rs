@@ -53,7 +53,7 @@ fn is_local_file_warehouse(warehouse: &str) -> bool {
     }
 }
 
-fn resolve_warehouse(warehouse: &str) -> Result<String> {
+pub(super) fn resolve_warehouse(warehouse: &str) -> Result<String> {
     let path = Path::new(warehouse);
     if path.is_absolute() {
         return Ok(warehouse.to_owned());

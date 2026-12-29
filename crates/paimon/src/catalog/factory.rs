@@ -48,12 +48,14 @@ use crate::error::{ConfigInvalidSnafu, Result};
 /// Supported catalog types.
 const METASTORE_FILESYSTEM: &str = "filesystem";
 const METASTORE_REST: &str = "rest";
+const METASTORE_HIVE: &str = "hive";
 
 /// Factory for creating Paimon catalogs.
 ///
 /// The factory determines the catalog type based on the `metastore` option:
 /// - `"filesystem"` (default): Creates a [`FileSystemCatalog`]
 /// - `"rest"`: Creates a [`RESTCatalog`]
+/// - `"hive"`: Reads Paimon tables registered in Hive (requires the `hive` feature)
 ///
 /// # Example
 ///
@@ -89,23 +91,32 @@ impl CatalogFactory {
             .unwrap_or(METASTORE_FILESYSTEM);
 
         match metastore {
-            METASTORE_FILESYSTEM => Self::create_filesystem_catalog(options).await,
+            METASTORE_FILESYSTEM => Self::create_blocking(options, FileSystemCatalog::new).await,
             METASTORE_REST => Self::create_rest_catalog(options).await,
+            #[cfg(feature = "hive")]
+            METASTORE_HIVE => Self::create_blocking(options, super::HiveCatalog::new).await,
+            #[cfg(not(feature = "hive"))]
+            METASTORE_HIVE => ConfigInvalidSnafu {
+                message: "Hive catalog requires the 'hive' feature",
+            }.fail(),
             _ => ConfigInvalidSnafu {
                 message: format!(
-                    "Unknown metastore type: '{metastore}'. Available types: {METASTORE_FILESYSTEM}, {METASTORE_REST}"
+                    "Unknown metastore type: '{metastore}'. Available types: {METASTORE_FILESYSTEM}, {METASTORE_REST}, {METASTORE_HIVE}"
                 ),
             }
             .fail(),
         }
     }
 
-    /// Create a filesystem catalog.
-    async fn create_filesystem_catalog(options: Options) -> Result<Arc<dyn Catalog>> {
-        let catalog = tokio::task::spawn_blocking(move || FileSystemCatalog::new(options))
+    // Initializing the shared local cache can block on a file lock.
+    async fn create_blocking<C: Catalog + 'static>(
+        options: Options,
+        create: fn(Options) -> Result<C>,
+    ) -> Result<Arc<dyn Catalog>> {
+        let catalog = tokio::task::spawn_blocking(move || create(options))
             .await
             .map_err(|error| crate::Error::UnexpectedError {
-                message: "Filesystem catalog initialization task failed".into(),
+                message: "Catalog initialization task failed".into(),
                 source: Some(Box::new(error)),
             })??;
         Ok(Arc::new(catalog))

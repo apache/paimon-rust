@@ -269,6 +269,7 @@ heapless@0.8.0		X										X
 heck@0.5.0		X										X							
 hermit-abi@0.5.2		X										X							
 hex@0.4.3		X										X							
+hive_metastore@0.4.0		X																	
 hmac@0.12.1		X										X							
 hmac@0.13.0		X										X							
 htmlescape@0.3.1		X										X		X					
