@@ -640,7 +640,7 @@ with a dot, matching Java `AbstractFileStoreTable.uuid()`.
 
 Use `catalog.options()` to obtain the effective settings, including defaults and
 overrides returned by a REST server. If a client already has these settings,
-`PaimonCatalog.from_resolved_options(settings)` opens the catalog without a second
+`PaimonCatalog(settings, config_required=False)` opens the catalog without a second
 configuration request. The settings can contain credentials. Keep them out of logs.
 
 Use `catalog.list_partitions_paged(identifier)` for partition metadata, including

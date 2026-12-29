@@ -466,7 +466,6 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
         assert isinstance(resolved, Table)
         assert resolved.identifier_parts() == identifier
         assert resolved.uuid() == "u/+~"
-        assert resolved.uses_catalog_branches() == (not external)
         assert resolved.is_external() is external
         assert resolved.location() == str(tmp_path)
         schema = json.loads(resolved.schema_json())

@@ -122,7 +122,7 @@ def test_effective_options_reopen_the_same_catalog(catalog):
     assert native.supports_version_management()
     assert native.options() == native.rest_options()
     assert native.options()["prefix"] == "test"
-    restored = PaimonCatalog.from_resolved_options(native.options())
+    restored = PaimonCatalog(native.options(), config_required=False)
     assert restored.list_branches("db.t") == ["dev", "release"]
     assert requests == [("GET", "/v1/test/databases/db/tables/t/branches", None)]
 

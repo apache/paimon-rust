@@ -310,20 +310,13 @@ impl PaimonCatalog {
     // merged options, without another config request or inherited runtime handles.
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Properties,))> {
         Ok((
-            slf.get_type().getattr("from_resolved_options")?.unbind(),
+            slf.get_type().getattr("_from_options")?.unbind(),
             (slf.get().options.clone(),),
         ))
     }
 
-    // Pickles from earlier wheels reference this name.
     #[staticmethod]
     fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
-        Self::from_resolved_options(py, options)
-    }
-
-    /// Open an existing catalog context without negotiating its configuration again.
-    #[staticmethod]
-    fn from_resolved_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
         Self::new(py, options, false)
     }
 

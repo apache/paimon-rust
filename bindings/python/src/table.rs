@@ -737,11 +737,6 @@ impl PyTable {
         }
     }
 
-    /// Managed REST tables use the catalog branch endpoints.
-    fn uses_catalog_branches(&self) -> bool {
-        matches!(self.origin.as_ref(), Origin::Rest(_, false))
-    }
-
     /// Whether the catalog registered this table at an external location.
     fn is_external(&self) -> bool {
         matches!(self.origin.as_ref(), Origin::Rest(_, true))
