@@ -447,7 +447,10 @@ def test_index_captured_row_id_selections():
         splits = builder.new_scan().plan().splits()
         index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
         assert index.position_count() == 3
-        assert index.row_ids_at([2, 1, 0, 1]) == [3, 2, 0, 2]
+        ids = index.row_ids_at([2, 1, 0, 1])
+        assert ids.equals(pa.array([3, 2, 0, 2]))
+        assert index.row_ids_at([]).equals(pa.array([], type=pa.int64()))
+        assert len(index.select(ids)) == len(splits)
         with pytest.raises(IndexError):
             index.row_ids_at([3])
         assert 2 in index and 1 not in index
@@ -1469,7 +1472,7 @@ def test_preload_managed_blob_descriptors(tmp_path):
     data = read.preload_blob_descriptors(index, 4096)
     assert data.column_names == ["payload", "caption", "_ROW_ID"]
     assert data["caption"].to_pylist() == ["third", "last", "first", "second"]
-    assert data["_ROW_ID"].to_pylist() == index.row_ids_at(range(4))
+    assert data["_ROW_ID"].combine_chunks().equals(index.row_ids_at(range(4)))
     locations = data["payload"].chunk(0)
     assert pa.types.is_dictionary(locations.field("file").type)
     assert len(locations.field("file").dictionary) == 2

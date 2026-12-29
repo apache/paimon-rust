@@ -1661,8 +1661,9 @@ impl PyRowIdReadIndex {
         self.inner.position_count()
     }
 
-    fn row_ids_at(&self, positions: Vec<u64>) -> PyResult<Vec<i64>> {
-        positions
+    /// Return IDs in the Arrow representation used by select and take_indices.
+    fn row_ids_at(&self, py: Python<'_>, positions: Vec<u64>) -> PyResult<Py<PyAny>> {
+        let ids = positions
             .into_iter()
             .map(|i| {
                 self.inner.row_id_at(i).ok_or_else(|| {
@@ -1671,7 +1672,8 @@ impl PyRowIdReadIndex {
                     ))
                 })
             })
-            .collect()
+            .collect::<PyResult<Int64Array>>()?;
+        ids.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
     /// Map a request into a returned batch, independent of split and read order.
