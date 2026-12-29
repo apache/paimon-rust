@@ -121,6 +121,19 @@ pub struct paimon_result_table_scan {
 }
 
 #[repr(C)]
+pub struct paimon_result_diff_plan {
+    pub plan: *mut paimon_diff_plan,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
+pub struct paimon_result_diff_pair {
+    pub before: paimon_bytes_array,
+    pub after: paimon_bytes_array,
+    pub error: *mut paimon_error,
+}
+
+#[repr(C)]
 pub struct paimon_result_plan {
     pub plan: *mut paimon_plan,
     pub error: *mut paimon_error,
