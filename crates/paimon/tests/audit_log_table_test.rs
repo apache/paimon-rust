@@ -987,3 +987,113 @@ async fn audit_log_rejects_invalid_incremental_plan_at_consumption() {
         "the direct incremental reader must validate plans too: {err:?}"
     );
 }
+
+#[tokio::test]
+async fn streaming_binlog_pairs_in_physical_order_and_stops_at_split_boundaries() {
+    let path = "memory:/audit_log/streaming_binlog";
+    let (io, table) = memory_table(path, pk_schema(&[("changelog-producer", "input")]));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    // Java consumes the row after -U even if its kind or key differs. The
+    // final -U in the first split must not consume the next split's +U.
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![1, 2, 3], vec![10, 20, 30], vec![1, 3, 1]),
+    )
+    .await;
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![3, 4], vec![31, 40], vec![2, 0]),
+    )
+    .await;
+    let plan = table
+        .new_read_builder()
+        .new_incremental_scan(IncrementalScanMode::Changelog, 0, 2)
+        .plan()
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 2);
+    for size in ["1", "2", "16"] {
+        let table = table.copy_with_options([("read.batch-size".into(), size.into())].into());
+        let mut builder = table.new_read_builder();
+        builder.with_projection(&["value"]).unwrap();
+        let read = builder.new_read().unwrap();
+        let mut stream = read.to_streaming_binlog_arrow(&plan).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            assert_eq!(batch.num_columns(), 2);
+            let kinds = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let values = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow_array::ListArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                let items = values.value(row);
+                let ints = items.as_any().downcast_ref::<Int32Array>().unwrap();
+                rows.push((kinds.value(row).to_owned(), ints.values().to_vec()));
+            }
+        }
+        assert_eq!(
+            rows,
+            [
+                ("-D".into(), vec![10, 20]),
+                ("-U".into(), vec![30]),
+                ("+U".into(), vec![31]),
+                ("+I".into(), vec![40]),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn streaming_binlog_rejects_partial_physical_inputs() {
+    let path = "memory:/audit_log/partial_binlog";
+    let (io, table) = memory_table(path, pk_schema(&[("changelog-producer", "input")]));
+    setup_dirs(&io, path).await;
+    persist_table_schema(&io, path, table.schema()).await;
+    write_batch(
+        &table,
+        &make_batch_with_kinds(vec![1, 1], vec![10, 20], vec![1, 2]),
+    )
+    .await;
+    let builder = table.new_read_builder();
+    let mode = IncrementalScanMode::Changelog;
+    let plan = builder
+        .new_incremental_scan(mode, 0, 1)
+        .plan()
+        .await
+        .unwrap();
+    let split = plan.data_splits().remove(0);
+    let partial = || {
+        paimon::DataSplit::builder()
+            .with_snapshot(split.snapshot_id())
+            .with_partition(split.partition().clone())
+            .with_bucket(split.bucket())
+            .with_bucket_path(split.bucket_path().into())
+            .with_data_files(split.data_files().to_vec())
+            .with_streaming(true)
+    };
+    for input in [
+        partial().with_row_ranges(vec![paimon::RowRange::new(0, 0)]),
+        partial().with_data_deletion_files(vec![Some(paimon::DeletionFile::new(
+            "dv".into(),
+            0,
+            10,
+            Some(1),
+        ))]),
+    ] {
+        let plan =
+            IncrementalPlan::try_new(mode, vec![IncrementalSplit::Data(input.build().unwrap())])
+                .unwrap();
+        let read = builder.new_read().unwrap();
+        assert!(matches!(
+            read.to_streaming_binlog_arrow(&plan),
+            Err(paimon::Error::DataInvalid { .. })
+        ));
+    }
+}
