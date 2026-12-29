@@ -254,7 +254,10 @@ impl DataFileReader {
     /// `_SEQUENCE_NUMBER` stored by the writer. A COMPACT file already
     /// materializes the winning snapshot id per row, so its physical sequences
     /// must survive. Only primary-key KV files carry `_VALUE_KIND`; append-only,
-    /// data-evolution and row-tracking files must never activate this override.
+    /// data-evolution and row-tracking files have no `_VALUE_KIND` and remain
+    /// unaffected, while dynamic `row-tracking.enabled` or
+    /// `data-evolution.enabled` overrides cannot skip the stamp on a physical
+    /// KV file.
     fn snapshot_sequence_for_file(
         &self,
         file_meta: &DataFileMeta,
@@ -262,8 +265,6 @@ impl DataFileReader {
         options: &crate::spec::CoreOptions,
     ) -> crate::Result<Option<i64>> {
         if !options.snapshot_sequence_ordering()?
-            || options.row_tracking_enabled()
-            || options.data_evolution_enabled()
             || !data_schema_fields
                 .iter()
                 .any(|field| field.id() == crate::spec::VALUE_KIND_FIELD_ID)
@@ -671,7 +672,10 @@ impl DataFileReader {
             .iter()
             .any(|field| field.name() == ROW_ID_FIELD_NAME);
         let options = crate::spec::CoreOptions::new(&self.table_options);
-        let row_tracking_enabled = options.row_tracking_enabled();
+        let is_kv_file = data_schema_fields
+            .iter()
+            .any(|field| field.id() == crate::spec::VALUE_KIND_FIELD_ID);
+        let row_tracking_enabled = options.row_tracking_enabled() && !is_kv_file;
         let snapshot_sequence =
             self.snapshot_sequence_for_file(&file_meta, &data_schema_fields, &options)?;
         // An APPEND file's logical `_SEQUENCE_NUMBER` is the file-level stamp,
@@ -3116,8 +3120,9 @@ mod row_tests {
             .unwrap();
         assert_eq!(sequence_of(&batches), vec![0, 1]);
 
-        // Row-tracking tables are never treated as KV files either, even if a
-        // physical `_VALUE_KIND` column is present and the source is missing.
+        // A real row-tracking file (no `_VALUE_KIND`) is never treated as a KV
+        // file, even when `sequence.snapshot-ordering` is set and `file_source`
+        // is missing.
         let row_tracking_reader = DataFileReader::new(
             file_io.clone(),
             SchemaManager::new(file_io.clone(), table_path.to_string()),
@@ -3127,9 +3132,9 @@ mod row_tests {
                 field(1, "value", DataType::Int(IntType::new())),
             ],
             {
-                let physical_fields = physical_fields.clone();
+                let plain_fields = plain_fields.clone();
                 move |_| {
-                    let mut fields = physical_fields.clone();
+                    let mut fields = plain_fields.clone();
                     fields.push(field(
                         crate::spec::ROW_ID_FIELD_ID,
                         crate::spec::ROW_ID_FIELD_NAME,
@@ -3145,7 +3150,7 @@ mod row_tests {
             ("sequence.snapshot-ordering".to_string(), "true".to_string()),
             ("row-tracking.enabled".to_string(), "true".to_string()),
         ])));
-        let mut row_tracking_file = missing_source.clone();
+        let mut row_tracking_file = data_file(plain_name, plain_size, 2, schema_id);
         row_tracking_file.file_source = None;
         let row_tracking_split = make_split(row_tracking_file.clone());
         let batches = row_tracking_reader
@@ -3161,6 +3166,47 @@ mod row_tests {
             .await
             .unwrap();
         assert_eq!(sequence_of(&batches), vec![0, 1]);
+
+        // Dynamic `row-tracking.enabled` / `data-evolution.enabled` options
+        // must not bypass the snapshot stamp on a physical KV file.
+        for dynamic_option in ["row-tracking.enabled", "data-evolution.enabled"] {
+            let kv_reader = DataFileReader::new(
+                file_io.clone(),
+                SchemaManager::new(file_io.clone(), table_path.to_string()),
+                schema_id,
+                vec![
+                    field(0, "id", DataType::Int(IntType::new())),
+                    field(1, "value", DataType::Int(IntType::new())),
+                ],
+                {
+                    let physical_fields = physical_fields.clone();
+                    move |_| Ok(physical_fields.clone())
+                },
+                vec![sequence_field.clone()],
+                Vec::new(),
+            )
+            .with_table_options(Arc::new(HashMap::from([
+                ("sequence.snapshot-ordering".to_string(), "true".to_string()),
+                (dynamic_option.to_string(), "true".to_string()),
+            ])));
+            let batches = kv_reader
+                .read_single_file_stream_local(
+                    &split,
+                    split.data_files()[0].clone(),
+                    None,
+                    None,
+                    vec![0, 1],
+                )
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                sequence_of(&batches),
+                vec![1, 1],
+                "dynamic {dynamic_option}=true must not skip KV snapshot stamp"
+            );
+        }
     }
 }
 

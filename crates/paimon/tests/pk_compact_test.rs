@@ -1199,3 +1199,83 @@ async fn snapshot_ordering_dynamic_override_cannot_corrupt_normal_or_ordered_com
     assert_eq!(rows(&ordered).await, vec![(1, 20), (7, 70), (8, 80)]);
     assert_eq!(sequences(&ordered).await, vec![(1, 2), (7, 1), (8, 1)]);
 }
+
+#[tokio::test]
+async fn snapshot_ordering_dynamic_row_tracking_or_data_evolution_cannot_skip_stamp() {
+    let ordered = table(&[("sequence.snapshot-ordering", "true")]).await;
+    let plain = Table::new(
+        ordered.file_io().clone(),
+        ordered.identifier().clone(),
+        ordered.location().to_string(),
+        pk_schema(&[]),
+        None,
+    );
+
+    // Snapshot 1 gives key 1 physical sequence 3; snapshot 2 gives key 1
+    // physical sequence 0. Snapshot ordering must keep (1, 20).
+    commit_java_stamped(
+        &plain,
+        &ordered,
+        &make_batch(vec![7, 8, 9, 1], vec![70, 80, 90, 10]),
+        1,
+    )
+    .await;
+    commit_java_stamped(&plain, &ordered, &make_batch(vec![1], vec![20]), 2).await;
+    assert_eq!(
+        rows(&ordered).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    // Dynamic `row-tracking.enabled=true` on a PK table must still honor the
+    // physical KV layout and apply the snapshot stamp.
+    let row_tracking_view = ordered.copy_with_options(std::collections::HashMap::from([(
+        "row-tracking.enabled".to_string(),
+        "true".to_string(),
+    )]));
+    assert_eq!(
+        rows(&row_tracking_view).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+    assert_eq!(
+        sequences(&row_tracking_view).await,
+        vec![(1, 2), (7, 1), (8, 1), (9, 1)]
+    );
+
+    // Even when reading existing PK splits through a view with dynamic
+    // `data-evolution.enabled=true`, the physical KV layout must still apply
+    // the snapshot stamp rather than returning stale rows.
+    let data_evolution_view = ordered.copy_with_options(std::collections::HashMap::from([(
+        "data-evolution.enabled".to_string(),
+        "true".to_string(),
+    )]));
+    let plan = ordered.new_read_builder().new_scan().plan().await.unwrap();
+    let batches: Vec<RecordBatch> = data_evolution_view
+        .new_read_builder()
+        .new_read()
+        .unwrap()
+        .to_arrow(plan.splits())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut got: Vec<(i32, i32)> = batches
+        .iter()
+        .flat_map(|batch| {
+            let ids = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            let vals = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            (0..batch.num_rows())
+                .map(|i| (ids.value(i), vals.value(i)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    got.sort_unstable();
+    assert_eq!(got, vec![(1, 20), (7, 70), (8, 80), (9, 90)]);
+}
