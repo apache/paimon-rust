@@ -168,8 +168,8 @@ class RowIdReadIndex:
     def row_ids_at(self, positions: Sequence[int]) -> pyarrow.Int64Array:
         """Resolve positions in input order, including repeats, for select() and take_indices()."""
         ...
-    def select(self, row_ids: pyarrow.Int64Array) -> Plan:
-        """Select a plan for TableRead. Use plan.splits() for individual splits.
+    def select(self, row_ids: pyarrow.Int64Array, *, exact: bool = False) -> Plan:
+        """Intersect with the indexed ranges. With exact=True, raise KeyError for the first missing ID.
 
         The index retains the original file selections. It has no scan snapshot ID.
         """

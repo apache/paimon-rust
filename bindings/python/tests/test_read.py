@@ -454,6 +454,12 @@ def test_index_captured_row_id_selections():
         with pytest.raises(IndexError):
             index.row_ids_at([3])
         assert 2 in index and 1 not in index
+        assert index.select(pa.array([9, 2, 0, 2]).slice(1), exact=True)
+        with pytest.raises(KeyError, match="outside.*1"):
+            index.select(pa.array([0, 1, 8]), exact=True)
+        with pytest.raises(KeyError, match="outside.*-1"):
+            index.select(pa.array([-1]), exact=True)
+        assert not index.select(pa.array([], type=pa.int64()), exact=True)
         assert not index.select(pa.array([], type=pa.int64()))
         assert index.select(pa.array([1, 4])).splits() == []
         with pytest.raises(ValueError, match="null"):
