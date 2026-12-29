@@ -57,8 +57,8 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert len(groups) == 2
     with pytest.raises(IndexError):
         routing.for_group(len(routing))
-    for i, (start, end, split) in enumerate(groups):
-        worker = pickle.loads(pickle.dumps(routing.for_group(i)))
+    workers = [pickle.loads(pickle.dumps(routing.for_group(i))) for i in range(len(routing))]
+    for worker, (start, end, split) in zip(workers, groups):
         assert len(worker) == worker.bucket_count() == 1
         assert worker.snapshot_id() == plan.snapshot_id()
         assert worker.plan().splits()[0].serialize() == split.serialize()
@@ -69,9 +69,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
                if stream else table.new_batch_write_builder())
     messages, seen = [], []
     # Include an empty worker after the table has advanced beyond the plan.
-    for splits in [[group[2]] for group in groups] + [[]]:
-        snapshot_id, worker_splits = pickle.loads(pickle.dumps((plan.snapshot_id(), splits)))
-        worker_plan = Plan(snapshot_id, worker_splits)
+    for worker_plan in [worker.plan() for worker in workers] + [Plan(plan.snapshot_id(), [])]:
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1)
         reader = shard.arrow_reader()
