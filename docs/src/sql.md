@@ -625,6 +625,49 @@ Like ordinary BLOB reads, `paimon.blob-as-descriptor = true` makes resolved Blob
 View columns return serialized BLOB descriptors instead of loading the BLOB
 bytes.
 
+### Selecting nested ROW fields
+
+`SQLContext` can push named fields from a `STRUCT` (Paimon `ROW`) in the
+SELECT list into a Paimon scan. For example, Parquet can skip `bio` and
+`address.city` in this query.
+
+```sql
+CREATE TABLE paimon.my_db.profiles (
+    id BIGINT,
+    user_info STRUCT<age INT, bio STRING, address STRUCT<city STRING, zip INT>>
+);
+
+EXPLAIN SELECT id, user_info.age + 1 AS next_age, user_info.address.zip
+FROM paimon.my_db.profiles;
+```
+
+The physical plan shows
+`PushedNestedProjection=[user_info.age, user_info.address.zip]` on
+`PaimonTableScan`. Paths follow table field order. Repeated references share
+a read and retain their SELECT positions and aliases. Field names are
+case-sensitive. For example, `r."a.b"` selects one field and `r.a.b`
+selects a field inside `a`. A NULL parent yields NULL for its children.
+
+Selecting `user_info.address` keeps that entire subtree. Selecting
+`user_info` or using it in a scan or residual filter keeps the entire
+column. The optimizer also traces filtered values through projections,
+joins, windows, aggregates and `UNNEST`. For example, a `HAVING` filter on
+`MAX(user_info.age)` keeps `user_info` complete. Other ROW columns and
+shared-shredding MAP keys can still be pruned independently.
+
+Only static ROW paths are eligible. The rule does not traverse MAP values or
+ARRAY elements, or push down nested predicates or statistics. Scans with
+query authorization or aggregation merges keep the original ROW inputs.
+ROW columns used as primary keys, sequence fields or sequence-group
+ordering fields also stay complete. The same applies to paths whose
+field comments could be mistaken for VARIANT extraction metadata.
+
+When a projected child was added after a file was written, the reader
+returns NULL for the missing child. It may read a sibling to preserve
+the parent's validity. This distinction matters for `partial-update`,
+where a non-NULL ROW replaces an older value even if the requested child
+is NULL.
+
 ### Selecting keys from a shared-shredding MAP
 
 For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
