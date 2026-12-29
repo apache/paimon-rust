@@ -2984,3 +2984,21 @@ def test_export_arrow_stream_renames_by_position(tmp_path):
             assert data.column_names == ["_row_kind", "id", "id"]
             assert data.column(1).equals(data.column(2))
             assert data.column(1).to_pylist() == ([1, 2, 3] if splits else [])
+
+
+def test_plan_summary_uses_only_selected_splits(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    plan = table.new_read_builder().new_scan().plan()
+    summary = plan.summary()
+    assert summary.file_count == summary.split_count == 1
+    assert summary.estimated_row_count == summary.estimated_merged_row_count == 3
+    assert summary.total_file_size == plan[0].total_size()
+    assert summary.split_size_p50 == summary.split_size_p95 == summary.total_file_size
+    assert summary.level_histogram == {0: 1}
+    assert summary.deletion_file_count == summary.splits_with_deletion_vectors == 0
+    assert summary.splits_raw_convertible == 1
+    assert not summary.has_auth
+    empty = plan[:0].summary()
+    assert empty.split_count == empty.total_file_size == empty.split_size_p95 == 0
+    assert empty.estimated_merged_row_count is None
+    assert not empty.level_histogram

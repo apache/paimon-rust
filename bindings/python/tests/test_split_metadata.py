@@ -36,6 +36,9 @@ def test_java_split_exposes_query_auth_result():
     assert auth.column_masking == {"𐀀": "supplementary", "\ue000": "bmp"}
     with pytest.raises(AttributeError):
         auth.filter = []
+    summary = Plan(split.snapshot_id(), [split]).summary()
+    assert summary.has_auth
+    assert summary.estimated_merged_row_count is None
     auth.column_masking.clear()
     assert split.auth_result().column_masking == auth.column_masking
 

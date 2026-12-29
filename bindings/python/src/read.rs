@@ -49,6 +49,7 @@ use crate::snapshot::PySnapshot;
 
 pub(crate) mod blob_descriptors;
 mod plan_distribution;
+pub(crate) mod plan_summary;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -1814,6 +1815,12 @@ impl PyPlan {
             plan_distribution::split_by_size(&self.inner, count)
                 .map(|plans| plans.into_iter().map(Self::from).collect())
         })
+    }
+
+    /// Summarize the current slice without exporting individual splits or files.
+    fn summary(&self, py: Python<'_>) -> PyResult<plan_summary::PyPlanSummary> {
+        py.detach(|| plan_summary::PyPlanSummary::from_splits(self.inner.splits()))
+            .map_err(to_py_err)
     }
 
     fn estimated_size(&self, py: Python<'_>) -> u64 {
