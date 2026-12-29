@@ -721,6 +721,15 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert empty.list_snapshots() == []
 
 
+def test_snapshot_limit_applies_before_loading_files(branch_tables):
+    main, _, _ = branch_tables
+    # A file outside the requested range must never be deserialized.
+    (Path(main.location()) / "snapshot" / "snapshot-4").write_text("invalid")
+    assert [s.id() for s in main.list_snapshots(ascending=True, limit=2)] == [1, 2]
+    with pytest.raises(ValueError):
+        main.list_snapshots(limit=1)
+
+
 def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
     main, blue, empty = branch_tables
     assert main.snapshot_for_scan({}) is None

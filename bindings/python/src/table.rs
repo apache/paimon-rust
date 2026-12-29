@@ -1026,21 +1026,11 @@ impl PyTable {
         limit: Option<usize>,
     ) -> PyResult<Vec<PySnapshot>> {
         let sm = self.snapshot_manager(branch)?;
-        if limit == Some(0) {
-            return Ok(Vec::new());
-        }
-        let mut ids = execute(py, sm.list_all_ids())?;
-        if !ascending {
-            ids.reverse();
-        }
-        if let Some(limit) = limit {
-            ids.truncate(limit);
-        }
-        Ok(execute(py, sm.snapshots_by_id(ids, 4))?
-            .into_iter()
-            .flatten()
-            .map(PySnapshot::new)
-            .collect())
+        let snapshots = execute(
+            py,
+            paimon::table::internal::list_snapshots(&sm, ascending, limit),
+        )?;
+        Ok(snapshots.into_iter().map(PySnapshot::new).collect())
     }
 
     fn rollback_to(&self, py: Python<'_>, instant: &PyInstant) -> PyResult<()> {

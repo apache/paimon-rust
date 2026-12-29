@@ -542,7 +542,7 @@ impl Table {
         )
     }
 
-    /// Resolve a manifest file against this table's physical layout, like
+    /// Resolve a data file from a manifest entry against this table's layout, like
     /// Java DataFilePathFactory.toPath(DataFileMeta).
     pub fn data_file_path(&self, entry: &crate::spec::ManifestEntry) -> Result<String> {
         let file = entry.file();
