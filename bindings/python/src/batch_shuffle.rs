@@ -222,7 +222,7 @@ impl ShuffledBatches {
 
 // Interleave directly from source buffers. A selected variable-width column
 // can exceed Arrow's 32-bit offset limit even when each input fits separately.
-fn gather(
+pub(crate) fn gather(
     batches: &[&RecordBatch],
     indices: &[(usize, usize)],
     target: &mut impl Extend<RecordBatch>,

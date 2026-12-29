@@ -485,6 +485,12 @@ class RecordBatchReader:
         ...
 
 class TableRead:
+    def read_row_ids(self, index: RowIdReadIndex, row_ids: pyarrow.Int64Array, *,
+                     exact: bool = False, parallelism: Optional[int] = None) -> RecordBatchReader:
+        """Collect rows in request order, including duplicates. Project _ROW_ID.
+        exact=True checks membership before reading. Missing rows always fail.
+        """
+        ...
     def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:
         """Cache projected scalars and one managed BLOB as a nullable struct of file, offset and length.
         File paths are dictionary encoded. Raises MemoryError if projected metadata exceeds max_bytes.
