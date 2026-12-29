@@ -1835,6 +1835,20 @@ impl PyPlan {
         })
     }
 
+    /// A non-binding limit can be shared across workers without an exact count.
+    fn row_count_upper_bound(&self, py: Python<'_>) -> Option<i64> {
+        py.detach(|| {
+            self.inner.splits().iter().try_fold(0i64, |sum, split| {
+                let rows = split.merged_row_count().or_else(|| {
+                    // Merging and authorization can discard rows. A missing file
+                    // count, on the other hand, cannot be treated as zero.
+                    split.row_counts_known().then(|| split.row_count())
+                })?;
+                sum.checked_add(rows)
+            })
+        })
+    }
+
     fn file_paths(&self, py: Python<'_>) -> Vec<String> {
         py.detach(|| {
             self.inner

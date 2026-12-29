@@ -30,6 +30,9 @@ from pypaimon_rust.datafusion import SQLContext
 def test_java_split_exposes_query_auth_result():
     fixture = Path(__file__).resolve().parents[3] / "crates/paimon/src/table/goldens/split_v1_query_auth.bin"
     split = Split.deserialize(fixture.read_bytes())
+    plan = Plan(split.snapshot_id(), [split])
+    assert plan.merged_row_count() is None
+    assert plan.row_count_upper_bound() == split.row_count()
     auth = split.auth_result()
     assert isinstance(auth, TableQueryAuthResult)
     assert auth.filter == ["row甲🙂\x00"]
@@ -53,6 +56,13 @@ def _format_table(root, partitions=(), options=None):
         "timeMillis": 1,
     }
     return Table.from_resolved_schema(str(root), json.dumps(schema))
+
+
+def test_format_plan_has_no_physical_row_bound(tmp_path):
+    pq.write_table(pa.table({"id": [1, 2]}), tmp_path / "data.parquet")
+    plan = _format_table(tmp_path).new_read_builder().new_scan().plan()
+    assert len(plan) == 1
+    assert plan.row_count_upper_bound() is None
 
 
 def test_format_split_keeps_the_planned_partition_and_file(tmp_path):
