@@ -653,24 +653,27 @@ async fn add_nullable_y(catalog: &paimon::FileSystemCatalog) {
         .unwrap();
 }
 
-#[tokio::test]
-async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
-    use arrow_array::{BooleanArray, Int32Array, StructArray};
-    use arrow_schema::DataType as ArrowType;
-    use paimon::spec::{BigIntType, DataField, DataType, IntType, RowType, Schema};
+async fn check_required_child_after_schema_evolution(b: arrow_array::ArrayRef) {
+    use arrow_array::{Array, BooleanArray, Int32Array, StructArray};
+    use arrow_schema::Field;
+    use paimon::spec::{DataType, IntType, Schema};
 
     let (_tmp, catalog) = common::create_test_env();
     let ctx = common::create_sql_context(catalog.clone()).await;
-    // SQL DDL makes every nested field nullable. Write r OPTIONAL, b REQUIRED, x OPTIONAL.
-    let x = DataField::new(3, "x".into(), DataType::BigInt(BigIntType::new()));
-    let b = DataField::new(
-        2,
-        "b".into(),
-        DataType::Row(RowType::with_nullable(false, vec![x])),
+    // SQL DDL makes every nested field nullable. Write r OPTIONAL and b REQUIRED.
+    // Only the middle parent is NULL. The last child is present even when
+    // it is zero, an empty collection, or a ROW whose only field is NULL.
+    let r = StructArray::new(
+        vec![Field::new("b", b.data_type().clone(), false)].into(),
+        vec![b.clone()],
+        Some(vec![true, false, true].into()),
     );
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
-        .column("r", DataType::Row(RowType::new(vec![b])))
+        .column(
+            "r",
+            paimon::arrow::arrow_to_paimon_type(r.data_type(), true).unwrap(),
+        )
         .option("file.format", "parquet")
         .build()
         .unwrap();
@@ -682,19 +685,6 @@ async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
     catalog.create_table(&id, schema, false).await.unwrap();
     let table = catalog.get_table(&id).await.unwrap();
     let schema = paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
-    let ArrowType::Struct(r_fields) = schema.field(1).data_type() else {
-        unreachable!()
-    };
-    let ArrowType::Struct(b_fields) = r_fields[0].data_type() else {
-        unreachable!()
-    };
-    let x = Int64Array::from(vec![Some(7), None, None]);
-    let b = StructArray::new(b_fields.clone(), vec![Arc::new(x)], None);
-    let r = StructArray::new(
-        r_fields.clone(),
-        vec![Arc::new(b)],
-        Some(vec![true, false, true].into()),
-    );
     let batch = RecordBatch::try_new(
         schema,
         vec![Arc::new(Int32Array::from(vec![1, 2, 3])), Arc::new(r)],
@@ -708,6 +698,21 @@ async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
         .commit(write.prepare_commit().await.unwrap())
         .await
         .unwrap();
+
+    // With no schema change a filter may evaluate get_field in the decoder.
+    for enabled in [false, true] {
+        common::exec(
+            &ctx,
+            &format!("SET datafusion.optimizer.enable_leaf_expression_pushdown = {enabled}"),
+        )
+        .await;
+        let (plan, rows) = query(&ctx, "SELECT id FROM paimon.default.t WHERE r.b IS NULL").await;
+        assert_eq!(
+            rows.column(0).as_ref(),
+            &Int32Array::from(vec![2]),
+            "{plan}"
+        );
+    }
     add_nullable_y(&catalog).await;
 
     // Projecting b now matches the old file, bypassing the normal ROW evolution path.
@@ -717,6 +722,9 @@ async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
     )
     .await;
     assert!(plan.contains("PushedNestedProjection=[r.b]"), "{plan}");
+    for i in [0, 2] {
+        assert_eq!(rows.column(0).slice(i, 1).as_ref(), b.slice(i, 1).as_ref());
+    }
     assert!(rows.column(0).is_null(1));
     assert_eq!(
         rows.column(1).as_ref(),
@@ -733,6 +741,50 @@ async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
     .await;
     assert!(!plan.contains("PushedNestedProjection"), "{plan}");
     assert_eq!(rows.column(0).as_ref(), &Int32Array::from(vec![2]));
+}
+
+#[tokio::test]
+async fn required_child_row_inherits_parent_nulls_after_schema_evolution() {
+    let x = Int64Array::from(vec![Some(7), None, None]);
+    let b = arrow_array::StructArray::try_from(vec![("x", Arc::new(x) as arrow_array::ArrayRef)])
+        .unwrap();
+    check_required_child_after_schema_evolution(Arc::new(b)).await;
+}
+
+#[tokio::test]
+async fn required_primitive_inherits_parent_nulls_after_schema_evolution() {
+    let b = Int64Array::from(vec![7, 0, 0]);
+    check_required_child_after_schema_evolution(Arc::new(b)).await;
+}
+
+#[tokio::test]
+async fn required_array_inherits_parent_nulls_after_schema_evolution() {
+    use arrow_schema::{DataType, Field};
+    use datafusion::arrow::buffer::OffsetBuffer;
+
+    let b = arrow_array::ListArray::new(
+        Arc::new(Field::new("element", DataType::Int64, true)),
+        OffsetBuffer::from_lengths([1, 0, 0]),
+        Arc::new(Int64Array::from(vec![7])),
+        None,
+    );
+    check_required_child_after_schema_evolution(Arc::new(b)).await;
+}
+
+#[tokio::test]
+async fn required_map_inherits_parent_nulls_after_schema_evolution() {
+    use arrow_array::builder::{Int64Builder, MapBuilder};
+    use arrow_schema::{DataType, Field};
+
+    let mut b = MapBuilder::new(None, Int64Builder::new(), Int64Builder::new())
+        .with_keys_field(Field::new("key", DataType::Int64, false))
+        .with_values_field(Field::new("value", DataType::Int64, true));
+    b.keys().append_value(1);
+    b.values().append_value(7);
+    for _ in 0..3 {
+        b.append(true).unwrap();
+    }
+    check_required_child_after_schema_evolution(Arc::new(b.finish())).await;
 }
 
 #[tokio::test]
