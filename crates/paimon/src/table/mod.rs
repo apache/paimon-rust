@@ -1009,10 +1009,12 @@ impl Table {
         };
         // Java AbstractFileStoreTable.copyWithLatestSchema overlays the current
         // options on the latest schema, including defaults absent from this view.
+        // Persisted immutable options on the latest schema always take precedence
+        // over conflicting options carried by this handle.
         let mut options = schema.options().clone();
         options.extend(self.schema.options().clone());
         Ok(Self {
-            schema: schema.copy_with_replaced_options(options),
+            schema: schema.copy_with_replaced_dynamic_options(options),
             ..self.clone()
         })
     }
@@ -1356,6 +1358,39 @@ impl Table {
         time_travel::resolve_snapshot(self).await
     }
 
+    /// Ensure a primary-key table handle's `sequence.snapshot-ordering` matches
+    /// the persisted schema for the snapshot being planned.
+    ///
+    /// Dynamic copies preserve this immutable option, while callers may still
+    /// supply an external schema via `copy_with_resolved_schema`, `Table::new`,
+    /// or `from_resolved_schema`. Validating against the cached persisted
+    /// schema before planning rejects a mismatched handle before it can affect
+    /// reads or compaction.
+    pub(crate) async fn ensure_snapshot_ordering_matches_persisted_schema(
+        &self,
+        schema_id: i64,
+    ) -> Result<()> {
+        if self.schema.primary_keys().is_empty() {
+            return Ok(());
+        }
+        let effective = self.schema.core_options().snapshot_sequence_ordering()?;
+        let Some(persisted_schema) = self.schema_manager.schema_if_exists(schema_id).await? else {
+            return Ok(());
+        };
+        let persisted = persisted_schema
+            .core_options()
+            .snapshot_sequence_ordering()?;
+        if effective != persisted {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Table handle 'sequence.snapshot-ordering' = {effective} does not match persisted schema value {persisted}"
+                ),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
     /// A changed selector needs to be resolved again. Removing it releases the
     /// snapshot but keeps the historical schema and its authorization boundary.
     pub(crate) fn ensure_read_snapshot_current(&self) -> Result<()> {
@@ -1488,5 +1523,184 @@ mod tests {
             copied.schema().options().get("scan.snapshot-id"),
             Some(&"3".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn resolved_and_latest_schema_copies_validate_and_preserve_snapshot_ordering() {
+        let file_io = FileIOBuilder::new("memory").build().unwrap();
+        let location = "memory:/immutable_schema_copies";
+
+        // 1. Snapshot-ordered table persisted on disk.
+        let ordered_schema = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .option("sequence.snapshot-ordering", "true")
+                .option("write-only", "true")
+                .build()
+                .unwrap(),
+        );
+        let ordered = Table::new(
+            file_io.clone(),
+            Identifier::new("default", "ordered"),
+            format!("{location}/ordered"),
+            ordered_schema.clone(),
+            None,
+        );
+        file_io
+            .new_output(&ordered.schema_manager().schema_path(0))
+            .unwrap()
+            .write(serde_json::to_vec(&ordered_schema).unwrap().into())
+            .await
+            .unwrap();
+
+        let mut flipped_to_false = ordered_schema.options().clone();
+        flipped_to_false.insert("sequence.snapshot-ordering".into(), "false".into());
+        flipped_to_false.insert("write-only".into(), "false".into());
+        let resolved_false = ordered
+            .copy_with_resolved_schema(
+                ordered_schema.copy_with_replaced_options(flipped_to_false.clone()),
+                "main",
+            )
+            .unwrap();
+        let err = resolved_false
+            .ensure_snapshot_ordering_matches_persisted_schema(0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+            "expected DataInvalid on mismatched resolved schema, got: {err:?}"
+        );
+
+        // `copy_with_latest_schema` restores the persisted immutable option
+        // while keeping mutable runtime options.
+        let refreshed = resolved_false.copy_with_latest_schema().await.unwrap();
+        assert!(refreshed
+            .schema()
+            .core_options()
+            .snapshot_sequence_ordering()
+            .unwrap());
+        assert_eq!(
+            refreshed
+                .schema()
+                .options()
+                .get("write-only")
+                .map(String::as_str),
+            Some("false")
+        );
+        refreshed
+            .ensure_snapshot_ordering_matches_persisted_schema(0)
+            .await
+            .unwrap();
+
+        let forged_false = Table::new(
+            file_io.clone(),
+            ordered.identifier().clone(),
+            ordered.location().to_string(),
+            ordered_schema.copy_with_replaced_options(flipped_to_false),
+            None,
+        );
+        let refreshed = forged_false.copy_with_latest_schema().await.unwrap();
+        assert!(refreshed
+            .schema()
+            .core_options()
+            .snapshot_sequence_ordering()
+            .unwrap());
+        assert_eq!(
+            refreshed
+                .schema()
+                .options()
+                .get("write-only")
+                .map(String::as_str),
+            Some("false")
+        );
+
+        // 2. Normal table persisted on disk without snapshot ordering.
+        let normal_schema = TableSchema::new(
+            0,
+            &Schema::builder()
+                .column("id", DataType::Int(IntType::new()))
+                .primary_key(["id"])
+                .build()
+                .unwrap(),
+        );
+        let normal = Table::new(
+            file_io.clone(),
+            Identifier::new("default", "normal"),
+            format!("{location}/normal"),
+            normal_schema.clone(),
+            None,
+        );
+        file_io
+            .new_output(&normal.schema_manager().schema_path(0))
+            .unwrap()
+            .write(serde_json::to_vec(&normal_schema).unwrap().into())
+            .await
+            .unwrap();
+
+        let mut flipped_to_true = normal_schema.options().clone();
+        flipped_to_true.insert("sequence.snapshot-ordering".into(), "true".into());
+        let resolved_true = normal
+            .copy_with_resolved_schema(
+                normal_schema.copy_with_replaced_options(flipped_to_true.clone()),
+                "main",
+            )
+            .unwrap();
+        let err = resolved_true
+            .ensure_snapshot_ordering_matches_persisted_schema(0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+            "expected DataInvalid on mismatched resolved schema, got: {err:?}"
+        );
+        let refreshed = resolved_true.copy_with_latest_schema().await.unwrap();
+        assert!(!refreshed
+            .schema()
+            .core_options()
+            .snapshot_sequence_ordering()
+            .unwrap());
+        refreshed
+            .ensure_snapshot_ordering_matches_persisted_schema(0)
+            .await
+            .unwrap();
+
+        let forged_true = Table::new(
+            file_io,
+            normal.identifier().clone(),
+            normal.location().to_string(),
+            normal_schema.copy_with_replaced_options(flipped_to_true),
+            None,
+        );
+        let refreshed = forged_true.copy_with_latest_schema().await.unwrap();
+        assert!(!refreshed
+            .schema()
+            .core_options()
+            .snapshot_sequence_ordering()
+            .unwrap());
+
+        // Dynamic option helper explicitly rejects flipping `sequence.snapshot-ordering`.
+        #[cfg(feature = "internal-api")]
+        {
+            let err = super::internal::copy_schema_with_options(
+                &ordered_schema,
+                HashMap::from([("sequence.snapshot-ordering".into(), Some("false".into()))]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, crate::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+                "expected DataInvalid when dynamically flipping sequence.snapshot-ordering, got: {err:?}"
+            );
+            let err = super::internal::copy_schema_with_options(
+                &normal_schema,
+                HashMap::from([("sequence.snapshot-ordering".into(), Some("true".into()))]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, crate::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+                "expected DataInvalid when dynamically enabling sequence.snapshot-ordering, got: {err:?}"
+            );
+        }
     }
 }

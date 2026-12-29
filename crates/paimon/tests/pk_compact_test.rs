@@ -1117,8 +1117,8 @@ async fn snapshot_ordering_dynamic_override_cannot_corrupt_normal_or_ordered_com
     );
 
     // 2. Even if a caller bypasses `copy_with_options` (e.g. via
-    //    `copy_with_replaced_options` with the same schema_id), commit_compact
-    //    must reject the persisted-schema mismatch before publishing.
+    //    `copy_with_replaced_options` with the same schema_id), both planning
+    //    and commit_compact must reject the persisted-schema mismatch.
     let mut mismatched_options = normal.schema().options().clone();
     mismatched_options.insert("sequence.snapshot-ordering".to_string(), "true".to_string());
     let mismatched = Table::new(
@@ -1133,17 +1133,20 @@ async fn snapshot_ordering_dynamic_override_cannot_corrupt_normal_or_ordered_com
     assert_eq!(mismatched.schema().id(), normal.schema().id());
     write_batch(&normal, &make_batch(vec![1], vec![25])).await;
     let bad_compact = mismatched.new_compact_builder();
-    let bad_plan = bad_compact.new_planner().unwrap().plan().await.unwrap();
-    let bad_results = execute(&mismatched, &bad_plan).await;
-    let err = bad_compact
+    let plan_err = bad_compact.new_planner().unwrap().plan().await.unwrap_err();
+    assert!(
+        matches!(plan_err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+        "expected DataInvalid when planning compaction on mismatched handle, got: {plan_err}"
+    );
+    let commit_err = mismatched
+        .new_write_builder()
         .new_commit()
-        .unwrap()
-        .commit_compact(bad_results)
+        .truncate_table()
         .await
         .unwrap_err();
     assert!(
-        matches!(err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
-        "expected DataInvalid on persisted schema mismatch, got: {err}"
+        matches!(commit_err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+        "expected DataInvalid on persisted schema mismatch at commit, got: {commit_err}"
     );
     assert_eq!(
         rows(&normal).await,
@@ -1278,4 +1281,128 @@ async fn snapshot_ordering_dynamic_row_tracking_or_data_evolution_cannot_skip_st
         .collect();
     got.sort_unstable();
     assert_eq!(got, vec![(1, 20), (7, 70), (8, 80), (9, 90)]);
+}
+
+#[tokio::test]
+async fn snapshot_ordering_mismatched_handles_fail_before_read_and_restore_on_latest_schema() {
+    // 1. Normal table: flipping `sequence.snapshot-ordering` to true via
+    //    same-ID `copy_with_resolved_schema` or `Table::new` is rejected before
+    //    reading, and `copy_with_latest_schema` restores the persisted setting.
+    let normal = table(&[]).await;
+    let mut writer_b = normal.new_write_builder().new_write().unwrap();
+    writer_b
+        .write_arrow_batch(&make_batch(vec![7, 8, 1], vec![70, 80, 20]))
+        .await
+        .unwrap();
+    let pending_b = writer_b.prepare_commit().await.unwrap();
+    write_batch(&normal, &make_batch(vec![9], vec![90])).await;
+    write_batch(&normal, &make_batch(vec![1], vec![10])).await;
+    normal
+        .new_write_builder()
+        .new_commit()
+        .commit(pending_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(&normal).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    let mut flipped_true = normal.schema().options().clone();
+    flipped_true.insert("sequence.snapshot-ordering".to_string(), "true".to_string());
+    let resolved_normal = normal
+        .copy_with_resolved_schema(
+            normal
+                .schema()
+                .copy_with_replaced_options(flipped_true.clone()),
+            "main",
+        )
+        .unwrap();
+    let forged_normal = Table::new(
+        normal.file_io().clone(),
+        normal.identifier().clone(),
+        normal.location().to_string(),
+        normal.schema().copy_with_replaced_options(flipped_true),
+        None,
+    );
+    for mismatched in [&resolved_normal, &forged_normal] {
+        let err = mismatched
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+            "expected DataInvalid before reading mismatched normal handle, got: {err:?}"
+        );
+        let refreshed = mismatched.copy_with_latest_schema().await.unwrap();
+        assert_eq!(
+            rows(&refreshed).await,
+            vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+        );
+    }
+
+    // 2. Snapshot-ordered table: flipping `sequence.snapshot-ordering` to false
+    //    via same-ID `copy_with_resolved_schema` or `Table::new` is rejected
+    //    before reading, and `copy_with_latest_schema` restores the persisted
+    //    setting and returns (1, 20) instead of stale (1, 10).
+    let ordered = table(&[("sequence.snapshot-ordering", "true")]).await;
+    let plain = Table::new(
+        ordered.file_io().clone(),
+        ordered.identifier().clone(),
+        ordered.location().to_string(),
+        pk_schema(&[]),
+        None,
+    );
+    commit_java_stamped(
+        &plain,
+        &ordered,
+        &make_batch(vec![7, 8, 9, 1], vec![70, 80, 90, 10]),
+        1,
+    )
+    .await;
+    commit_java_stamped(&plain, &ordered, &make_batch(vec![1], vec![20]), 2).await;
+    assert_eq!(
+        rows(&ordered).await,
+        vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+    );
+
+    let mut flipped_false = ordered.schema().options().clone();
+    flipped_false.insert(
+        "sequence.snapshot-ordering".to_string(),
+        "false".to_string(),
+    );
+    let resolved_ordered = ordered
+        .copy_with_resolved_schema(
+            ordered
+                .schema()
+                .copy_with_replaced_options(flipped_false.clone()),
+            "main",
+        )
+        .unwrap();
+    let forged_ordered = Table::new(
+        ordered.file_io().clone(),
+        ordered.identifier().clone(),
+        ordered.location().to_string(),
+        ordered.schema().copy_with_replaced_options(flipped_false),
+        None,
+    );
+    for mismatched in [&resolved_ordered, &forged_ordered] {
+        let err = mismatched
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, paimon::Error::DataInvalid { ref message, .. } if message.contains("sequence.snapshot-ordering")),
+            "expected DataInvalid before reading mismatched ordered handle, got: {err:?}"
+        );
+        let refreshed = mismatched.copy_with_latest_schema().await.unwrap();
+        assert_eq!(
+            rows(&refreshed).await,
+            vec![(1, 20), (7, 70), (8, 80), (9, 90)]
+        );
+    }
 }
