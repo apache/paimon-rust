@@ -1334,6 +1334,16 @@ impl PyTableRead {
             owned = extract_splits(splits)?;
             owned.as_slice()
         };
+        self.read_splits(py, splits, parallelism, ordered)
+    }
+
+    fn read_splits(
+        &self,
+        py: Python<'_>,
+        splits: &[DataSplit],
+        parallelism: Option<usize>,
+        ordered: bool,
+    ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         py.detach(|| {
             let builder = self.builder(&self.table)?;
             // Validate config (e.g. projection) before the empty-splits fast
@@ -1383,6 +1393,60 @@ impl PyTableRead {
         max_bytes: usize,
     ) -> PyResult<Py<PyAny>> {
         blob_descriptors::preload(py, self, &index.inner, max_bytes)
+    }
+
+    /// Gather selected rows in request order. Repeated IDs share the physical read.
+    #[pyo3(signature = (index, row_ids, *, parallelism=None))]
+    fn read_row_ids(
+        &self,
+        py: Python<'_>,
+        index: &PyRowIdReadIndex,
+        row_ids: &Bound<'_, PyAny>,
+        parallelism: Option<usize>,
+    ) -> PyResult<PyRecordBatchReader> {
+        let requested = row_id_array(row_ids)?;
+        let splits = index.selection(py, &requested, true)?;
+        let (schema, stream) = self.read_splits(py, &splits, parallelism, true)?;
+        let column = schema.index_of("_ROW_ID").map_err(|_| {
+            PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")
+        })?;
+        let batches = py.detach(|| -> PyResult<Vec<RecordBatch>> {
+            let input = runtime()
+                .block_on(stream.try_collect::<Vec<_>>())
+                .map_err(to_py_err)?;
+            let ids = input
+                .iter()
+                .map(|data| {
+                    data.column(column)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .ok_or_else(|| PyValueError::new_err("Expected int64 _ROW_ID"))
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let indices = row_id_positions(
+                &requested,
+                ids.iter().enumerate().flat_map(|(batch, ids)| {
+                    ids.iter()
+                        .enumerate()
+                        .map(move |(row, id)| (id, (batch, row)))
+                }),
+            )?;
+            let mut out = Vec::new();
+            if !indices.is_empty() {
+                crate::batch_shuffle::gather(
+                    &input.iter().collect::<Vec<_>>(),
+                    &indices,
+                    &mut out,
+                    None,
+                )
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
+            Ok(out)
+        })?;
+        Ok(PyRecordBatchReader::from_py_stream(
+            schema,
+            Box::pin(futures::stream::iter(batches.into_iter().map(Ok))),
+        ))
     }
 
     /// Stream PyArrow RecordBatches with a shared row limit.
@@ -1792,6 +1856,28 @@ pub struct PyRowIdPlan {
     inner: paimon::table::RowIdPlan,
 }
 
+fn row_id_positions<T: Copy>(
+    requested: &Int64Array,
+    found: impl Iterator<Item = (Option<i64>, T)>,
+) -> PyResult<Vec<T>> {
+    let mut positions = HashMap::with_capacity(found.size_hint().0);
+    for (id, position) in found {
+        let id = id.ok_or_else(|| PyRuntimeError::new_err("Null row id in row selection"))?;
+        if positions.insert(id, position).is_some() {
+            return Err(PyRuntimeError::new_err(format!("Duplicate row id {id}")));
+        }
+    }
+    requested
+        .values()
+        .iter()
+        .map(|id| {
+            positions.get(id).copied().ok_or_else(|| {
+                PyRuntimeError::new_err(format!("Row id {id} disappeared from the read result"))
+            })
+        })
+        .collect()
+}
+
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
     crate::arrow_input::array_from_pyarrow(value)?
         .as_any()
@@ -1868,24 +1954,11 @@ impl PyRowIdReadIndex {
             return Err(PyRuntimeError::new_err("Null row id in row selection"));
         }
         let indices = py.detach(|| -> PyResult<Int64Array> {
-            let mut positions = HashMap::with_capacity(found.len());
-            for (i, &id) in found.values().iter().enumerate() {
-                if positions.insert(id, i as i64).is_some() {
-                    return Err(PyRuntimeError::new_err(format!("Duplicate row id {id}")));
-                }
-            }
-            requested
-                .values()
-                .iter()
-                .map(|id| {
-                    positions.get(id).copied().ok_or_else(|| {
-                        PyRuntimeError::new_err(format!(
-                            "Row id {id} disappeared from the read result"
-                        ))
-                    })
-                })
-                .collect::<PyResult<Vec<_>>>()
-                .map(Int64Array::from)
+            row_id_positions(
+                &requested,
+                found.iter().enumerate().map(|(i, id)| (id, i as i64)),
+            )
+            .map(Int64Array::from)
         })?;
         indices.to_data().to_pyarrow(py).map(Bound::unbind)
     }
@@ -1893,22 +1966,26 @@ impl PyRowIdReadIndex {
     /// Intersect with the captured ranges, or reject the first missing ID for an exact lookup.
     #[pyo3(signature = (row_ids, *, exact=false))]
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>, exact: bool) -> PyResult<PyPlan> {
-        let ids = row_id_array(row_ids)?;
+        let splits = self.selection(py, &row_id_array(row_ids)?, exact)?;
+        Ok(paimon::table::Plan::new(splits).into())
+    }
+}
+
+impl PyRowIdReadIndex {
+    fn selection(&self, py: Python<'_>, ids: &Int64Array, exact: bool) -> PyResult<Vec<DataSplit>> {
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        let splits = py
-            .detach(|| {
-                if exact {
-                    self.inner.select_exact(ids.values())
-                } else {
-                    Ok(self.inner.select(ids.values()))
-                }
-            })
-            .map_err(|id| {
-                pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
-            })?;
-        Ok(paimon::table::Plan::new(splits).into())
+        py.detach(|| {
+            if exact {
+                self.inner.select_exact(ids.values())
+            } else {
+                Ok(self.inner.select(ids.values()))
+            }
+        })
+        .map_err(|id| {
+            pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
+        })
     }
 }
 
