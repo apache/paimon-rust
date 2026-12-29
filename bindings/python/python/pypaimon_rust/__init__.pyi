@@ -1488,15 +1488,16 @@ class PostponeBucketPlanner:
     """Pure per-partition statistics and bucket-count inference.
 
     Statistics contain partition columns in schema order followed by
-    row_count: int64 and data_size: int64, interpreted positionally. Combine
-    statistics for each input partition before calling plan(). Input batches
-    are never retained. Known bucket counts are preserved.
+    row_count: int64 and data_size: int64, interpreted positionally. Pass
+    all worker batches to plan() together. Input batches are never retained.
+    Known bucket counts are preserved.
     """
     def __init__(self, schema: TableSchema,
                  known_plan: Optional[pyarrow.RecordBatch] = None) -> None: ...
     def current_plan(self) -> pyarrow.RecordBatch: ...
     def input_statistics(self, batch: Union[pyarrow.RecordBatch, pyarrow.Table]) -> pyarrow.RecordBatch: ...
-    def plan(self, statistics: pyarrow.RecordBatch) -> pyarrow.RecordBatch: ...
+    def plan(self, statistics: Union[pyarrow.RecordBatch, pyarrow.Table,
+                                     pyarrow.RecordBatchReader]) -> pyarrow.RecordBatch: ...
 
 class PostponeFixedBucketWriteBuilder:
     """Real-bucket batch writes for a bucket=-2 primary-key table.

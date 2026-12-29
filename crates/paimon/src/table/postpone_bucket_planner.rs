@@ -38,8 +38,7 @@ pub const POSTPONE_STATISTICS_DATA_SIZE_FIELD: &str = "data_size";
 type PartitionStatistics = HashMap<Vec<u8>, (u128, u128)>;
 
 /// Owns schema and bucket counts without a table, runtime or retained input batches.
-/// Workers can collect statistics independently and the caller can concatenate
-/// them before planning. Existing partition layouts always take precedence.
+/// Workers can stream statistics independently for a single planning pass. Existing partition layouts always take precedence.
 pub struct PostponeBucketPlanner {
     fields: Vec<DataField>,
     partition_fields: Vec<DataField>,
@@ -139,6 +138,26 @@ impl PostponeBucketPlanner {
     /// Aggregate worker statistics before inferring each new partition once.
     /// A rejected batch leaves all existing and inferred counts unchanged.
     pub fn plan(&mut self, statistics: &RecordBatch) -> Result<PostponeBucketPlan> {
+        self.plan_batches(std::iter::once(Ok(statistics.clone())))
+    }
+
+    /// Sum all worker contributions before inferring a new partition's bucket count.
+    /// A failed input stream leaves the planner unchanged.
+    pub fn plan_batches(
+        &mut self,
+        batches: impl IntoIterator<Item = std::result::Result<RecordBatch, arrow_schema::ArrowError>>,
+    ) -> Result<PostponeBucketPlan> {
+        let mut totals = PartitionStatistics::new();
+        for batch in batches {
+            let batch =
+                batch.map_err(|e| data_invalid(format!("Reading postpone statistics: {e}")))?;
+            self.add_batch(&batch, &mut totals)?;
+        }
+        self.apply_statistics(totals);
+        Ok(self.current_plan())
+    }
+
+    fn add_batch(&self, statistics: &RecordBatch, totals: &mut PartitionStatistics) -> Result<()> {
         let expected = self.statistics_schema()?;
         if statistics.num_columns() != expected.fields().len()
             || !expected
@@ -170,7 +189,6 @@ impl PostponeBucketPlanner {
             &(0..self.partition_fields.len()).collect::<Vec<_>>(),
             &self.partition_fields,
         )?;
-        let mut totals = PartitionStatistics::new();
         for (row, partition) in partitions.into_iter().enumerate() {
             if rows.is_null(row)
                 || bytes.is_null(row)
@@ -181,15 +199,14 @@ impl PostponeBucketPlanner {
             }
             if self.known.total_buckets(&partition).is_none() {
                 add_statistics(
-                    &mut totals,
+                    totals,
                     partition,
                     rows.value(row) as u128,
                     bytes.value(row) as u128,
                 )?;
             }
         }
-        self.apply_statistics(totals);
-        Ok(self.current_plan())
+        Ok(())
     }
 
     fn statistics_schema(&self) -> Result<Arc<Schema>> {
@@ -832,10 +849,17 @@ mod tests {
                 vec![None, None, None],
             ))
             .unwrap();
-        let merged =
-            arrow_select::concat::concat_batches(&worker.schema(), [&worker, &worker, &worker])
-                .unwrap();
-        let first = planner.plan(&merged).unwrap();
+        let failed = planner.plan_batches([
+            Ok(worker.clone()),
+            Err(arrow_schema::ArrowError::ComputeError(
+                "failed worker".into(),
+            )),
+        ]);
+        assert!(failed.is_err());
+        assert!(counts(&schema, &planner.current_plan()).is_empty());
+        let first = planner
+            .plan_batches((0..3).map(|_| Ok(worker.clone())))
+            .unwrap();
         assert_eq!(
             counts(&schema, &first),
             HashMap::from([(Some("p".into()), 4), (None, 2)])

@@ -78,3 +78,14 @@ def test_postpone_statistics_aggregate_across_chunks(tmp_path):
     assert stats.equals(planner.input_statistics(batch))
     assert stats.column(1).to_pylist() == [3]
     assert planner.input_statistics(table.slice(0, 0)).num_rows == 0
+
+
+def test_plan_streams_partial_statistics_before_inferring_buckets(tmp_path):
+    schema = _table(tmp_path, -2).schema()
+    planner = PostponeBucketPlanner(schema)
+    batch, _ = _input()
+    partials = [planner.input_statistics(batch.slice(0, 1)), planner.input_statistics(batch.slice(1))]
+    expected = planner.plan(planner.input_statistics(batch))
+    table = pa.Table.from_batches(partials)
+    for source in [table, table.to_reader()]:
+        assert PostponeBucketPlanner(schema).plan(source).equals(expected)
