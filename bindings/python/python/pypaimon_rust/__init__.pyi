@@ -189,6 +189,9 @@ class RowIdPlan:
     def groups(self) -> List[Tuple[int, int, Split]]:
         """Inclusive row-ID bounds and all physical files of each logical group."""
         ...
+    def for_group(self, index: int) -> "RowIdPlan":
+        """Return one complete group by its zero-based position in row-ID order."""
+        ...
     def plan(self) -> Plan: ...
     def route(self, row_ids: pyarrow.Int64Array) -> pyarrow.Int64Array:
         """Return each row's owning file-group first row ID, preserving input order."""
