@@ -264,7 +264,7 @@ def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     writer.write_arrow(pa.record_batch([[1, 2], ["ignored", "ignored"], ["old", "old"]], schema=schema))
     assert writer.with_write_type(["id", "pt"]) is writer
     for columns in [["name", "pt"], ["pt", "id"]]:
-        with pytest.raises(ValueError, match="before any write"):
+        with pytest.raises(RuntimeError, match="before any write"):
             writer.with_write_type(columns)
     writer.write_arrow(pa.record_batch(
         [pa.array([3, 4], type=pa.int32()), pa.array(["old", "new"])], names=["id", "pt"]))
@@ -274,7 +274,7 @@ def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     if streaming:
         assert writer.prepare_commit(True, 8) == []
     assert writer.with_write_type(["id", "pt"]) is writer
-    with pytest.raises(ValueError, match="before any write"):
+    with pytest.raises(RuntimeError, match="before any write"):
         writer.with_write_type(["name", "pt"])
     writer.close()
     with pytest.raises(RuntimeError, match="closed"):
@@ -305,7 +305,7 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
         assert writer.with_write_type(["name"]) is writer
         writer.write_row({"id": object(), "name": "accepted", "op": "+I"})
         assert writer.with_write_type(["name"]) is writer
-        with pytest.raises(ValueError, match="before any write"):
+        with pytest.raises(RuntimeError, match="before any write"):
             writer.with_write_type(["id", "op"])
         messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
         commit = builder.new_commit()

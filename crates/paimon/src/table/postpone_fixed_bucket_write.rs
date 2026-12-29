@@ -78,12 +78,10 @@ impl PostponeFixedBucketTableWrite {
         Ok(self)
     }
 
-    fn ensure_configurable(&self, method: &str) -> Result<()> {
+    fn ensure_configurable(&self, method: &'static str) -> Result<()> {
         self.ensure_writable()?;
         if self.check_from_snapshot.is_some() {
-            return Err(data_invalid(format!(
-                "{method} must be called before any write operation"
-            )));
+            return Err(crate::Error::WriterAlreadyStarted { method });
         }
         Ok(())
     }

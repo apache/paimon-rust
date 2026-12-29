@@ -58,6 +58,12 @@ pub enum Error {
     /// A proposed publication conflicts with current table or index metadata.
     #[snafu(display("{}", message))]
     CommitConflict { message: String },
+    /// Configuration that can only be changed before the first effective write.
+    #[snafu(display("{} must be called before any write operation", method))]
+    WriterAlreadyStarted { method: &'static str },
+    /// A batch cannot be normalized to the selected write schema.
+    #[snafu(display("{}", message))]
+    WriteSchemaMismatch { message: String },
     #[snafu(whatever, display("Paimon data invalid for {}: {:?}", message, source))]
     DataInvalid {
         message: String,

@@ -122,6 +122,11 @@ impl TableUpsert {
         if keys.is_empty() {
             return Err(invalid("upsert keys must not be empty"));
         }
+        if !CoreOptions::new(table.schema().options()).data_evolution_enabled() {
+            return Err(invalid(
+                "upsert_by_key requires 'data-evolution.enabled' = 'true'.",
+            ));
+        }
         // PyPaimon matches independently within each source partition, even
         // when callers omit partition columns from their upsert keys.
         for partition in table.schema().partition_keys() {
@@ -187,8 +192,23 @@ impl TableUpsert {
                 ))
             })?;
         }
+        // All supplied names have been checked for uniqueness above.
         for key in &self.keys {
-            unique_column_index(&input_schema, key)?;
+            if input_schema.index_of(key).is_err() {
+                let partitions = self.table.schema().partition_keys();
+                if partitions.contains(key) {
+                    let missing = partitions
+                        .iter()
+                        .filter(|name| input_schema.index_of(name).is_err())
+                        .collect::<Vec<_>>();
+                    return Err(invalid(format!(
+                        "Input data is missing partition key columns: {missing:?}"
+                    )));
+                }
+                return Err(invalid(format!(
+                    "upsert_key '{key}' is not in input data columns"
+                )));
+            }
         }
         let mut columns = Vec::with_capacity(target.fields().len());
         let mut fields = Vec::new();

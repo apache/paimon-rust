@@ -231,6 +231,10 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
     let exception = match err {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
+        paimon::Error::WriterAlreadyStarted { .. } => PyRuntimeError::new_err(err.to_string()),
+        paimon::Error::WriteSchemaMismatch { message, .. } => PyValueError::new_err(format!(
+            "Input schema isn't consistent with table schema and write cols. {message}"
+        )),
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
         paimon::Error::CommitConflict { .. } => PyRuntimeError::new_err(err.to_string()),
         paimon::Error::DataInvalid {

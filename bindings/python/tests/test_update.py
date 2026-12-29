@@ -39,6 +39,9 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
+    with pytest.raises(ValueError, match="upsert_key 'id' is not in input data"):
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
+            pa.table({"value": pa.array([7], type=pa.int32())}), ['id'])
     selected = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
     selected_routing = RowIdPlan(selected)
     physical = selected_routing.plan()
