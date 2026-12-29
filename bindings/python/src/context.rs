@@ -393,7 +393,7 @@ impl PySQLContext {
         let schema = pyarrow_compatible_schema(&schema).unwrap_or(schema);
         let stream = stream.map(|batch| query_result_batch(&batch.map_err(df_to_py_err)?));
         Ok(PyRecordBatchReader::from_py_stream(
-            Some(schema),
+            schema,
             Box::pin(stream),
         ))
     }
