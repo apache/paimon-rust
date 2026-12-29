@@ -600,7 +600,18 @@ impl SQLContext {
                 ))
                 .await?
             };
-            binary_changed || regex_changed || lateral_changed || compat_changed || max_pt_changed
+            // EXPLAIN is handled later, once its SQL functions are expanded.
+            let columns_changed =
+                matches!(
+                    &statements[0],
+                    Statement::Insert(_) | Statement::Prepare { .. }
+                ) && Box::pin(self.fill_insert_columns(&mut statements[0], options)).await?;
+            binary_changed
+                || regex_changed
+                || lateral_changed
+                || compat_changed
+                || max_pt_changed
+                || columns_changed
         };
         // Native index builds can run deep read pipelines. Dispatch CALL before
         // entering the large DDL and query executor's stack frame.
@@ -1042,7 +1053,7 @@ impl SQLContext {
                     .catalog
                     .default_schema
                     .clone();
-                let expanded = crate::sql_function::expand_statement(
+                let mut expanded = crate::sql_function::expand_statement(
                     &self.ctx.state(),
                     statement,
                     &self.catalogs,
@@ -1050,6 +1061,7 @@ impl SQLContext {
                     &current_database,
                 )
                 .await?;
+                Box::pin(self.fill_insert_columns(&mut expanded, options)).await?;
                 let sql = expanded.to_string();
                 if statement_insert(&expanded).is_some_and(sparse_insert_needs_planning) {
                     return Box::pin(self.insert_with_columns(
@@ -1072,6 +1084,64 @@ impl SQLContext {
             }
             _ => crate::read_files::sql(&self.ctx, sql, options).await,
         }
+    }
+
+    /// List the persisted columns of a positional INSERT into a data-evolution
+    /// table, so DataFusion does not count the virtual `_ROW_ID`. Returns
+    /// whether the statement changed.
+    async fn fill_insert_columns(
+        &self,
+        statement: &mut Statement,
+        options: SQLOptions,
+    ) -> DFResult<bool> {
+        let Some(insert) = statement_insert_mut(statement) else {
+            return Ok(false);
+        };
+        // INSERT OVERWRITE ... PARTITION has its own handler, which already
+        // works on the persisted columns.
+        if !insert.columns.is_empty()
+            || !insert.after_columns.is_empty()
+            || insert.partitioned.is_some()
+        {
+            return Ok(false);
+        }
+        let (TableObject::TableName(name), Some(source)) = (&insert.table, &insert.source) else {
+            return Ok(false);
+        };
+        let name =
+            object_name_to_table_reference(name.clone(), self.ctx.enable_ident_normalization())?;
+        // The planner reports a target that cannot be resolved.
+        let Ok(provider) = self.ctx.table_provider(name).await else {
+            return Ok(false);
+        };
+        let Some(provider) = provider.downcast_ref::<PaimonTableProvider>() else {
+            return Ok(false);
+        };
+        let schema = provider.table().schema();
+        if !schema.core_options().data_evolution_enabled() {
+            return Ok(false);
+        }
+        // `SELECT *` from another data-evolution table also returns `_ROW_ID`.
+        // It lines up with the target's own `_ROW_ID` and is not written, so
+        // keep the positional mapping for such a source.
+        if !matches!(source.body.as_ref(), SetExpr::Values(_)) {
+            let source = crate::read_files::sql(&self.ctx, &source.to_string(), options).await;
+            if source.is_ok_and(|source| {
+                source
+                    .schema()
+                    .fields()
+                    .last()
+                    .is_some_and(|field| field.name() == ROW_ID_FIELD_NAME)
+            }) {
+                return Ok(false);
+            }
+        }
+        insert.columns = schema
+            .fields()
+            .iter()
+            .map(|field| ObjectName::from(vec![Ident::with_quote('"', field.name())]))
+            .collect();
+        Ok(true)
     }
 
     async fn insert_with_columns(
@@ -1227,7 +1297,7 @@ impl SQLContext {
                 .await;
             }
         }
-        let expanded = crate::sql_function::expand_sql(
+        let mut expanded = crate::sql_function::expand_sql(
             &self.ctx.state(),
             &rewritten_sql,
             &self.catalogs,
@@ -1235,6 +1305,13 @@ impl SQLContext {
             &current_database,
         )
         .await?;
+        if let Ok((mut statements, _)) = parse_sql_statements(&expanded) {
+            if statements.len() == 1
+                && Box::pin(self.fill_insert_columns(&mut statements[0], sql_options)).await?
+            {
+                expanded = statements[0].to_string();
+            }
+        }
         crate::read_files::sql(&self.ctx, &expanded, sql_options).await
     }
 
@@ -4324,6 +4401,19 @@ fn statement_insert(statement: &Statement) -> Option<&Insert> {
     let inner = match statement {
         Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
             statement.as_ref()
+        }
+        statement => statement,
+    };
+    match inner {
+        Statement::Insert(insert) => Some(insert),
+        _ => None,
+    }
+}
+
+fn statement_insert_mut(statement: &mut Statement) -> Option<&mut Insert> {
+    let inner = match statement {
+        Statement::Prepare { statement, .. } | Statement::Explain { statement, .. } => {
+            statement.as_mut()
         }
         statement => statement,
     };

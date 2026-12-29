@@ -1496,9 +1496,10 @@ expressions. Native planner restrictions also apply, including `UPDATE SET *`,
 `INSERT *`, `OUTPUT`, and action-level `WHERE` predicates. After declaring a
 table alias, use that alias in column references.
 
-`SQLContext` expands positional MERGE inserts to persisted column names for
-data-evolution tables, excluding the virtual `_ROW_ID`. When using a raw
-DataFusion `SessionContext`, list the insert columns explicitly for these tables.
+`SQLContext` expands positional `INSERT` statements and MERGE inserts to
+persisted column names for data-evolution tables, excluding the virtual
+`_ROW_ID`. When using a raw DataFusion `SessionContext`, list the insert columns
+explicitly for these tables.
 
 ### TRUNCATE TABLE
 

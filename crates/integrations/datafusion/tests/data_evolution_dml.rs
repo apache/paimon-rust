@@ -240,3 +240,193 @@ async fn update_uses_full_coverage_only_for_the_target_scan() {
         [(1, 10), (2, 20), (3, 2), (4, 40)]
     );
 }
+
+const DATA_EVOLUTION: &str =
+    "WITH ('row-tracking.enabled'='true', 'data-evolution.enabled'='true')";
+
+/// A data-evolution table `t (id, value)` and a source `src` with rows (1, 10) and (2, 20).
+async fn setup_positional_insert() -> (tempfile::TempDir, SQLContext) {
+    let (tmp, ctx) = setup_sql_context().await;
+    for sql in [
+        &format!("CREATE TABLE paimon.test_db.t (id INT, value INT) {DATA_EVOLUTION}"),
+        "CREATE TABLE paimon.test_db.src (id INT, value INT)",
+        "INSERT INTO paimon.test_db.src VALUES (1, 10), (2, 20)",
+    ] {
+        exec(&ctx, sql).await;
+    }
+    (tmp, ctx)
+}
+
+async fn plan_error(ctx: &SQLContext, sql: &str) -> String {
+    match ctx.sql(sql).await {
+        Ok(_) => panic!("{sql} should fail"),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn insert_without_columns_ignores_the_virtual_row_id() {
+    let (_tmp, ctx) = setup_positional_insert().await;
+    for (sql, expected) in [
+        (
+            "INSERT INTO paimon.test_db.t VALUES (1, 11), (2, 22)",
+            vec![(1, 11), (2, 22)],
+        ),
+        (
+            "INSERT INTO paimon.test_db.t SELECT * FROM paimon.test_db.src",
+            vec![(1, 10), (2, 20)],
+        ),
+        (
+            "INSERT INTO paimon.test_db.t SELECT value, id FROM paimon.test_db.src",
+            vec![(10, 1), (20, 2)],
+        ),
+        (
+            "INSERT INTO paimon.test_db.t WITH s AS (SELECT 3 AS a, 30 AS b) SELECT * FROM s",
+            vec![(3, 30)],
+        ),
+        (
+            "INSERT INTO paimon.test_db.t SELECT * FROM paimon.test_db.src VERSION AS OF 1",
+            vec![(1, 10), (2, 20)],
+        ),
+        (
+            "EXPLAIN ANALYZE INSERT INTO paimon.test_db.t VALUES (4, 40)",
+            vec![(4, 40)],
+        ),
+        // Explicit column lists, in another order and partial.
+        (
+            "INSERT INTO paimon.test_db.t (value, id) VALUES (50, 5)",
+            vec![(5, 50)],
+        ),
+    ] {
+        exec(&ctx, sql).await;
+        assert_eq!(collect_id_value(&ctx, ALL_ROWS).await, expected, "{sql}");
+        exec(&ctx, "TRUNCATE TABLE paimon.test_db.t").await;
+    }
+
+    exec(
+        &ctx,
+        "PREPARE add_row AS INSERT INTO paimon.test_db.t VALUES ($1, $2)",
+    )
+    .await;
+    exec(&ctx, "EXECUTE add_row(6, 60)").await;
+    assert_eq!(collect_id_value(&ctx, ALL_ROWS).await, [(6, 60)]);
+
+    exec(&ctx, "INSERT INTO paimon.test_db.t (id) VALUES (7)").await;
+    let nulls = "SELECT id FROM paimon.test_db.t WHERE id = 7 AND value IS NULL";
+    assert_eq!(common::row_count(&ctx, nulls).await, 1);
+}
+
+#[tokio::test]
+async fn insert_without_columns_checks_the_value_count() {
+    let (_tmp, ctx) = setup_positional_insert().await;
+    for insert in ["INSERT INTO", "INSERT OVERWRITE"] {
+        for (source, message) in [
+            ("VALUES (1)", "got 1 values in row 0 but expected 2"),
+            ("VALUES (1, 2, 3)", "got 3 values in row 0 but expected 2"),
+            ("SELECT 1", "Column count doesn't match insert query!"),
+            ("SELECT 1, 2, 3", "Column count doesn't match insert query!"),
+        ] {
+            let sql = format!("{insert} paimon.test_db.t {source}");
+            let error = plan_error(&ctx, &sql).await;
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+    }
+    assert!(collect_id_value(&ctx, ALL_ROWS).await.is_empty());
+}
+
+#[tokio::test]
+async fn insert_without_columns_reads_from_a_data_evolution_table() {
+    let (_tmp, ctx) = setup_positional_insert().await;
+    exec(
+        &ctx,
+        &format!("CREATE TABLE paimon.test_db.de_src (id INT, value INT) {DATA_EVOLUTION}"),
+    )
+    .await;
+    exec(
+        &ctx,
+        &format!("CREATE TABLE paimon.test_db.narrow (id INT) {DATA_EVOLUTION}"),
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.de_src (id, value) VALUES (1, 10), (2, 20)",
+    )
+    .await;
+
+    // The wildcard also returns the source's `_ROW_ID`, which must not be written.
+    for source in [
+        "SELECT * FROM paimon.test_db.de_src",
+        "SELECT * FROM (SELECT * FROM paimon.test_db.de_src WHERE id > 0) s",
+        "SELECT * FROM paimon.test_db.de_src VERSION AS OF 1",
+        "SELECT id, value FROM paimon.test_db.de_src",
+    ] {
+        exec(&ctx, &format!("INSERT OVERWRITE paimon.test_db.t {source}")).await;
+        assert_eq!(
+            collect_id_value(&ctx, ALL_ROWS).await,
+            [(1, 10), (2, 20)],
+            "{source}"
+        );
+    }
+
+    // `id, _ROW_ID` has as many columns as the target, but is not `id, value`.
+    let error = plan_error(
+        &ctx,
+        "INSERT INTO paimon.test_db.t SELECT * FROM paimon.test_db.narrow",
+    )
+    .await;
+    assert!(error.contains("Column count doesn't match"), "{error}");
+}
+
+#[tokio::test]
+async fn insert_overwrite_without_columns_on_partitioned_table() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    exec(
+        &ctx,
+        &format!(
+            "CREATE TABLE paimon.test_db.t (id INT, value INT, pt INT)
+             PARTITIONED BY (pt) {DATA_EVOLUTION}"
+        ),
+    )
+    .await;
+    let partition = |pt: i32| format!("{ALL_ROWS} WHERE pt = {pt}");
+
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t VALUES (1, 10, 1), (2, 20, 2)",
+    )
+    .await;
+    // Dynamic partition overwrite replaces only the partitions in the source.
+    exec(
+        &ctx,
+        "INSERT OVERWRITE paimon.test_db.t VALUES (3, 30, 1), (4, 40, 1)",
+    )
+    .await;
+    assert_eq!(
+        collect_id_value(&ctx, &partition(1)).await,
+        [(3, 30), (4, 40)]
+    );
+    assert_eq!(collect_id_value(&ctx, &partition(2)).await, [(2, 20)]);
+
+    // Static partition columns are not part of the source.
+    exec(
+        &ctx,
+        "INSERT OVERWRITE paimon.test_db.t PARTITION (pt = 2) VALUES (5, 50)",
+    )
+    .await;
+    exec(
+        &ctx,
+        "INSERT OVERWRITE paimon.test_db.t PARTITION (pt = 1) SELECT 6, 60",
+    )
+    .await;
+    assert_eq!(collect_id_value(&ctx, &partition(1)).await, [(6, 60)]);
+    assert_eq!(collect_id_value(&ctx, &partition(2)).await, [(5, 50)]);
+    let error = plan_error(
+        &ctx,
+        "INSERT OVERWRITE paimon.test_db.t PARTITION (pt = 2) VALUES (5, 50, 2)",
+    )
+    .await;
+    assert!(
+        error.contains("expected 2 non-partition columns"),
+        "{error}"
+    );
+}
