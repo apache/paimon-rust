@@ -747,6 +747,15 @@ class FileIO:
         to 512 MiB. Oversized payloads run alone.
         """
         ...
+    @overload
+    def read_ranges(self, ranges: pyarrow.StructArray, *,
+                    parallelism: Optional[int] = None) -> pyarrow.BinaryArray:
+        """Read (file, offset, length) locations into a contiguous binary array.
+        Use dictionary<int32, string> paths and int64 offsets and lengths.
+        Negative lengths read through EOF.
+        """
+        ...
+    @overload
     def read_ranges(self, ranges: Sequence[Tuple[str, int, int]], *,
                     parallelism: Optional[int] = None,
                     max_retained_amplification: float = 2.0) -> List[memoryview]: ...

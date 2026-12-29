@@ -344,6 +344,18 @@ def test_blob_locations_keep_input_positions_and_read_errors(tmp_path):
             mask=pa.array([offset is None for offset in offsets]))
 
     refs = locations([0, None, 4, 2, 4, 6], [1, None, -1, 0, 2, -1])
+    payloads = io.read_ranges(refs.slice(1), parallelism=2)
+    assert payloads.equals(pa.array([None, b'ef', b'', b'ef', b''], type=pa.binary()))
+    assert io.read_ranges(refs.slice(0, 0)).equals(pa.array([], type=pa.binary()))
+    with pytest.raises(ValueError, match="offset must be non-negative"):
+        io.read_ranges(locations([-1], [1]))
+    for length in (-2, -1, 0):
+        views = io.read_ranges([(str(path), 4, length)])
+        assert io.read_ranges(locations([4], [length])).to_pylist() == [bytes(views[0])]
+    with pytest.raises(TypeError, match="only to tuple ranges"):
+        io.read_ranges(refs, max_retained_amplification=1.0)
+    with pytest.raises(ValueError, match="length must be"):
+        io.read_blobs(locations([4], [-2]))
     assert io.read_blobs(refs.slice(1), parallelism=2) == [None, b'ef', b'', b'ef', b'']
     assert io.read_blobs(refs.slice(1, 1)) == [None]
     for inputs in (locations([None, -1], [None, 1]), [_file_descriptor(path), _file_descriptor(path, -1, 1)]):
