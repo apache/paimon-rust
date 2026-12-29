@@ -82,6 +82,28 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert blue.latest_snapshot().id() == 1
 
 
+def test_system_filter_arrow_literals(branch_tables):
+    main, _, _ = branch_tables
+
+    def select(predicate):
+        reader = main.new_system_read("snapshots").with_projection(["snapshot_id"])
+        return reader.with_filter(predicate).read().column(0).to_pylist()
+
+    first = {"method": "equal", "field": "snapshot_id", "literals": [pa.scalar(1)]}
+    assert select(first) == [1]
+    assert select({"method": "notIn", "field": "commit_time", "literals": ["invalid", None]}) == []
+    aware = pa.scalar(0, pa.timestamp("ms", "UTC"))
+    local = main.new_system_read("snapshots").with_projection(["commit_time"]).read().column(0)[0]
+    local_ids = select({"method": "equal", "field": "commit_time", "literals": [local]})
+    assert local_ids
+    for values in ([aware, local], [local, aware]):
+        assert select({"method": "in", "field": "commit_time", "literals": values}) == local_ids
+    other = {"method": "equal", "field": "commit_time", "literals": [aware]}
+    assert select({"method": "or", "children": [first, other]}) == [1]
+    assert select({"method": "notIn", "field": "snapshot_id",
+                   "literals": [pa.scalar(None, pa.int64()), 1]}) == []
+
+
 def test_aggregation_fields_matches_sql(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

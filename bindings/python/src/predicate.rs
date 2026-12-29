@@ -22,10 +22,11 @@ use paimon::spec::{
 };
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTzInfoAccess;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDateTime, PyDict, PyInt, PyList, PyString, PyTime, PyTzInfo,
 };
+use pyo3::types::{PyType, PyTzInfoAccess};
 
 /// Convert a single Python literal into a typed [`Datum`] driven by the target
 /// [`DataType`].
@@ -327,6 +328,27 @@ fn decimal_coefficient(unscaled: i256, precision: u32, scale: u32) -> PyResult<D
     }
 }
 
+static ARROW_SCALAR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static TIMESTAMP_SCALAR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+fn is_arrow_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.hasattr("as_py")?
+        && value.is_instance(ARROW_SCALAR.import(value.py(), "pyarrow", "Scalar")?)?)
+}
+
+fn is_timestamp_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    value.is_instance(TIMESTAMP_SCALAR.import(value.py(), "pyarrow", "TimestampScalar")?)
+}
+
+fn is_zoned(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Ok(dt) = value.cast::<PyDateTime>() {
+        return Ok(dt.get_tzinfo().is_some());
+    }
+    Ok(!value.is_none()
+        && is_timestamp_scalar(value)?
+        && !value.getattr("type")?.getattr("tz")?.is_none())
+}
+
 /// Predicate literals are values to compare, not values to store in the column.
 /// Java Decimal.compareTo permits a different precision and scale. Keep the
 /// strict column conversion above for partition writes and other stored values.
@@ -348,7 +370,7 @@ fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<D
             let ticks = paimon::table::internal::parse_timestamp_text(text.to_str()?, &unit, zoned)
                 .ok_or_else(|| PyValueError::new_err("invalid timestamp literal for field"))?;
             (ticks, unit)
-        } else if value.is_instance(&value.py().import("pyarrow")?.getattr("TimestampScalar")?)? {
+        } else if is_timestamp_scalar(value)? {
             let ty = value.getattr("type")?;
             if ty.getattr("tz")?.is_none() == zoned {
                 return Err(PyValueError::new_err(
@@ -509,10 +531,31 @@ const METHOD_NOT_SUPPORTED: &[&str] = &["not"];
 ///   comparison literals outside IN/NOT IN, empty/missing `children`, non-dict children, or non-list
 ///   `literals`/`children`.
 /// - `NotImplementedError` for unsupported operators or unsupported literal types.
-pub(crate) fn dict_to_predicate(
+fn dict_to_predicate(
     node: &Bound<'_, PyDict>,
     fields: &[DataField],
     case_sensitive: bool,
+) -> PyResult<Predicate> {
+    parse_predicate(node, fields, PredicateSource::Table { case_sensitive })
+}
+
+pub(crate) fn dict_to_system_predicate(
+    node: &Bound<'_, PyDict>,
+    fields: &[DataField],
+) -> PyResult<Predicate> {
+    parse_predicate(node, fields, PredicateSource::System)
+}
+
+#[derive(Clone, Copy)]
+enum PredicateSource {
+    Table { case_sensitive: bool },
+    System,
+}
+
+fn parse_predicate(
+    node: &Bound<'_, PyDict>,
+    fields: &[DataField],
+    source: PredicateSource,
 ) -> PyResult<Predicate> {
     let method: String = node
         .get_item("method")?
@@ -546,7 +589,7 @@ pub(crate) fn dict_to_predicate(
                     .cast::<PyDict>()
                     .map_err(|_| PyValueError::new_err("each child must be a dict"))?;
                 // Unsupported child propagates → no partial pushdown.
-                preds.push(dict_to_predicate(child_dict, fields, case_sensitive)?);
+                preds.push(parse_predicate(child_dict, fields, source)?);
             }
             Ok(if method == "and" {
                 Predicate::and(preds)
@@ -557,7 +600,7 @@ pub(crate) fn dict_to_predicate(
         m if METHOD_NOT_SUPPORTED.contains(&m) => Err(PyNotImplementedError::new_err(format!(
             "predicate operator '{m}' is not supported for Rust pushdown"
         ))),
-        _ => leaf_to_predicate(&method, node, fields, case_sensitive),
+        _ => leaf_to_predicate(&method, node, fields, source),
     }
 }
 
@@ -576,12 +619,16 @@ fn leaf_to_predicate(
     method: &str,
     node: &Bound<'_, PyDict>,
     fields: &[DataField],
-    case_sensitive: bool,
+    source: PredicateSource,
 ) -> PyResult<Predicate> {
     let field_name: String = node
         .get_item("field")?
         .ok_or_else(|| PyValueError::new_err(format!("'{method}' leaf requires 'field'")))?
         .extract()?;
+    let case_sensitive = match source {
+        PredicateSource::Table { case_sensitive } => case_sensitive,
+        PredicateSource::System => true,
+    };
     let pb = PredicateBuilder::new_with_case_sensitive(fields, case_sensitive);
     let field = if let Some(path) = node.get_item("nested_path")? {
         let path = path.extract::<Vec<String>>()?;
@@ -592,7 +639,6 @@ fn leaf_to_predicate(
     }
     .map_err(to_py_err)?;
     let data_type = field.data_type().clone();
-    let literals_obj = node.get_item("literals")?;
     let literal_type = match method {
         "arrayContains" | "arraysOverlap" | "arrayContainsAll" => {
             let DataType::Array(array) = &data_type else {
@@ -605,26 +651,53 @@ fn leaf_to_predicate(
         _ => &data_type,
     };
 
-    // Convert literals (DataType-driven), wrapping NotImplemented type messages
-    // with field context.
-    let to_nullable_datums = |obj: Option<Bound<'_, PyAny>>| -> PyResult<Vec<Option<Datum>>> {
-        let mut out = Vec::new();
-        if let Some(obj) = obj {
-            let list = obj
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("'literals' must be a list"))?;
-            for item in list.iter() {
-                if item.is_none() {
-                    out.push(None);
+    // Normalize Arrow scalars once, before converting to the field's type.
+    // Keep TimestampScalar intact so sub-microsecond ticks are not truncated.
+    let system = matches!(source, PredicateSource::System);
+    let mut literals_obj = Vec::new();
+    if let Some(values) = node.get_item("literals")? {
+        let values = values
+            .cast::<PyList>()
+            .map_err(|_| PyValueError::new_err("'literals' must be a list"))?;
+        literals_obj.reserve(values.len());
+        for value in values.iter() {
+            let value = if is_arrow_scalar(&value)? {
+                if !value.getattr("is_valid")?.is_truthy()? {
+                    node.py().None().into_bound(node.py())
+                } else if is_timestamp_scalar(&value)? {
+                    value
+                } else {
+                    value.call_method0("as_py")?
+                }
+            } else {
+                value
+            };
+            // Only system tables short-circuit before parsing other literals.
+            if system && method == "notIn" && value.is_none() {
+                return Ok(Predicate::AlwaysFalse);
+            }
+            if system && matches!(literal_type, DataType::Timestamp(_)) && is_zoned(&value)? {
+                if matches!(method, "in" | "notIn") {
                     continue;
                 }
-                out.push(Some(
-                    predicate_datum(&item, literal_type)
-                        .map_err(|e| with_field_context(e, &field_name, &data_type))?,
-                ));
+                return Ok(Predicate::AlwaysFalse);
             }
+            literals_obj.push(value);
         }
-        Ok(out)
+    }
+
+    let to_nullable_datums = |items: Vec<Bound<'_, PyAny>>| -> PyResult<Vec<Option<Datum>>> {
+        items
+            .into_iter()
+            .map(|item| {
+                if item.is_none() {
+                    return Ok(None);
+                }
+                predicate_datum(&item, literal_type)
+                    .map(Some)
+                    .map_err(|e| with_field_context(e, &field_name, &data_type))
+            })
+            .collect()
     };
     let to_datums = |obj| -> PyResult<Vec<Datum>> {
         to_nullable_datums(obj)?
@@ -691,15 +764,15 @@ fn leaf_to_predicate(
         "greaterThan" => pb.greater_than(&field, one(to_datums(literals_obj)?)?),
         "greaterOrEqual" => pb.greater_or_equal(&field, one(to_datums(literals_obj)?)?),
         "isNaN" => {
-            ensure_no_literals(method, literals_obj)?;
+            ensure_no_literals(method, node.get_item("literals")?)?;
             pb.is_nan(&field)
         }
         "isNull" => {
-            ensure_no_literals(method, literals_obj)?;
+            ensure_no_literals(method, node.get_item("literals")?)?;
             pb.is_null(&field)
         }
         "isNotNull" => {
-            ensure_no_literals(method, literals_obj)?;
+            ensure_no_literals(method, node.get_item("literals")?)?;
             pb.is_not_null(&field)
         }
         "in" => pb.is_in_with_nulls(&field, to_nullable_datums(literals_obj)?),

@@ -63,10 +63,9 @@ impl PySystemRead {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = crate::predicate::dict_to_predicate(
+        let predicate = crate::predicate::dict_to_system_predicate(
             predicate,
             slf.inner.full_row_type().fields(),
-            true,
         )?;
         slf.inner.with_filter(predicate).map_err(to_py_err)?;
         Ok(slf)
