@@ -107,6 +107,32 @@ fn filter_uses_unprojected_system_columns_and_results_outlive_handles() {
 }
 
 #[test]
+fn snapshots_filter_on_unprojected_operation() {
+    unsafe {
+        let table = wrap_table(history());
+        let result = paimon_table_new_system_read(table, c"snapshots".as_ptr(), ptr::null());
+        paimon_table_free(table);
+        assert!(result.error.is_null());
+        let read = result.read;
+        let columns = [
+            c"writer_version".as_ptr(),
+            c"snapshot_id".as_ptr(),
+            ptr::null(),
+        ];
+        assert!(paimon_system_read_with_projection(read, columns.as_ptr()).is_null());
+        let filter = cr#"{"kind":"LEAF","transform":{"name":"FIELD_REF","fieldRef":{"index":14,"name":"operation","type":"STRING"}},"function":"IS_NULL","literals":[]}"#;
+        assert!(paimon_system_read_with_filter_json(read, filter.as_ptr()).is_null());
+        let result = paimon_system_read_to_arrow(read);
+        paimon_system_read_free(read);
+        assert!(result.error.is_null(), "{}", error_message(result.error));
+        let batch = one_batch(result.reader);
+        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.schema().field(0).name(), "writer_version");
+        assert_eq!(batch.schema().field(1).name(), "snapshot_id");
+    }
+}
+
+#[test]
 fn files_snapshot_pin_and_zero_column_projection_preserve_counts() {
     unsafe {
         let table = wrap_table(history());

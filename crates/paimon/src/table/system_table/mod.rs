@@ -114,13 +114,8 @@ impl SystemRead {
                 .iter()
                 .enumerate()
                 .map(|(index, field)| {
-                    let id = if name == "snapshots" && field.name() == "writer_version" {
-                        15
-                    } else {
-                        index as i32
-                    };
                     Ok(DataField::new(
-                        id,
+                        index as i32,
                         field.name().clone(),
                         crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
                     ))
