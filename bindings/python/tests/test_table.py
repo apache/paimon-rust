@@ -1637,9 +1637,9 @@ def test_row_ranges_use_selected_snapshot_without_opening_data(tmp_path):
     builder.new_commit().commit(messages)
     bucket = Path(table.location()) / "bucket-0"
     bucket.rename(bucket.with_name("hidden"))
-    assert table.new_read_builder().new_scan().plan_all().file_group_ranges() == [(0, 1), (2, 2)]
+    assert table.new_read_builder().new_scan().file_group_ranges() == [(0, 1), (2, 2)]
     pinned = table.new_read_builder().with_snapshot(snapshot)
-    assert pinned.new_scan().plan_all().file_group_ranges() == [(0, 1)]
+    assert pinned.new_scan().file_group_ranges() == [(0, 1)]
     read = table.new_system_read("row_ranges")
     assert read.with_projection(["start_row_id", "end_row_id", "file_count", "snapshot_id"]).read().to_pydict() == {
         "start_row_id": [0, 2], "end_row_id": [1, 2], "file_count": [2, 1], "snapshot_id": [3, 3]

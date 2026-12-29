@@ -2055,16 +2055,6 @@ impl Plan {
         &self.splits
     }
 
-    /// Inclusive bounds of complete physical file groups in ascending row-ID order.
-    /// Use an all-files scan so that overlapping column files stay together.
-    pub fn file_group_ranges(&self) -> crate::Result<Vec<RowRange>> {
-        let groups = merge_file_ranges(self.splits().iter().flat_map(|split| split.data_files()))?;
-        Ok(groups
-            .into_iter()
-            .map(|(start, end, _, _)| RowRange::new(start, end))
-            .collect())
-    }
-
     /// Lightweight statistics collected in the same planning pass.
     pub fn stats(&self) -> &super::ScanStats {
         &self.scan_stats

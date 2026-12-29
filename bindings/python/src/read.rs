@@ -1050,6 +1050,15 @@ impl PyTableScan {
         })
     }
 
+    fn file_group_ranges(&self, py: Python<'_>) -> PyResult<Vec<(i64, i64)>> {
+        py.detach(|| {
+            let ranges = runtime()
+                .block_on(self.file_scan()?.file_group_ranges())
+                .map_err(to_py_err)?;
+            Ok(ranges.into_iter().map(|r| (r.from(), r.to())).collect())
+        })
+    }
+
     /// Return one entry per selected partition before projection and LIMIT.
     fn list_partition_entries(
         &self,
@@ -1673,12 +1682,6 @@ impl PyPlan {
         PyScanStats {
             inner: self.inner.stats().clone(),
         }
-    }
-
-    fn file_group_ranges(&self, py: Python<'_>) -> PyResult<Vec<(i64, i64)>> {
-        py.detach(|| self.inner.file_group_ranges())
-            .map_err(to_py_err)
-            .map(|ranges| ranges.into_iter().map(|r| (r.from(), r.to())).collect())
     }
 
     fn splits(&self) -> Vec<PySplit> {

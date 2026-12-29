@@ -19,7 +19,7 @@
 
 use super::{
     read_all_manifest_entries, BucketSelector, CoreOptions, ManifestEntry, ManifestListSource,
-    PaimonTableScan, ScanSplitSelection, ScanStats, TableScan, TableScanKind,
+    PaimonTableScan, RowRange, ScanSplitSelection, ScanStats, TableScan, TableScanKind,
 };
 use std::collections::HashMap;
 
@@ -94,6 +94,18 @@ impl<'a> TableScan<'a> {
             .await?;
         scan.check_planned_files().await?;
         Ok(plan)
+    }
+
+    /// Inclusive bounds of overlapping row-tracked files in row-ID order.
+    /// Apply file filters before split packing, projection, row selection and LIMIT.
+    pub async fn file_group_ranges(&self) -> crate::Result<Vec<RowRange>> {
+        let plan = self.plan_files().await?;
+        let groups =
+            crate::table::source::merge_file_ranges(plan.files().iter().map(|entry| entry.file()))?;
+        Ok(groups
+            .into_iter()
+            .map(|(start, end, _, _)| RowRange::new(start, end))
+            .collect())
     }
 
     pub(super) async fn authorized_file_scan(
