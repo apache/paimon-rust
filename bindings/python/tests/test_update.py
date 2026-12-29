@@ -55,6 +55,15 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
     groups = routing.groups()
     assert len(groups) == 2
+    with pytest.raises(IndexError):
+        routing.for_group(len(routing))
+    for i, (start, end, split) in enumerate(groups):
+        worker = pickle.loads(pickle.dumps(routing.for_group(i)))
+        assert len(worker) == worker.bucket_count() == 1
+        assert worker.snapshot_id() == plan.snapshot_id()
+        assert worker.plan().splits()[0].serialize() == split.serialize()
+        assert worker.route(pa.array([end])).to_pylist() == [start]
+        assert worker.route_by_bucket(pa.array([end])).to_pylist() == [start]
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')
     builder = (table.new_stream_write_builder().with_commit_user('planned-shards')
                if stream else table.new_batch_write_builder())

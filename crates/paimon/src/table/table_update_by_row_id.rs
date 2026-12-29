@@ -136,6 +136,17 @@ impl RowIdPlan {
         &self.groups
     }
 
+    /// Isolate one complete group for a worker without re-planning or re-grouping its files.
+    pub fn for_group(&self, index: usize) -> Option<Self> {
+        let group = self.groups.get(index)?;
+        Some(Self {
+            plan: Plan::from_splits(self.snapshot_id(), vec![group.2.clone()]),
+            groups: vec![group.clone()],
+            bucket_first_row_ids: vec![group.0],
+            bucket_count: 1,
+        })
+    }
+
     /// The first group in each partition/bucket is its routing representative.
     pub fn bucket_count(&self) -> usize {
         self.bucket_count

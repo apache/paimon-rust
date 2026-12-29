@@ -1871,6 +1871,13 @@ impl PyRowIdPlan {
             .collect()
     }
 
+    fn for_group(&self, index: usize) -> PyResult<Self> {
+        let inner = self.inner.for_group(index).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")
+        })?;
+        Ok(Self { inner })
+    }
+
     fn plan(&self) -> PyPlan {
         self.inner.plan().clone().into()
     }
