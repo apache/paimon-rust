@@ -56,7 +56,7 @@ pub enum Error {
         current_row_count: Option<i64>,
     },
     /// A row was absent from the selected snapshot or removed by a deletion vector.
-    #[snafu(display("{}", message))]
+    #[snafu(display("{message}. Row IDs not found or deleted: {row_ids:?}"))]
     RowIdNotFound { row_ids: Vec<i64>, message: String },
     /// Invalid input independent of the target snapshot (negative or duplicate IDs).
     #[snafu(display("{}", message))]

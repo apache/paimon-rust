@@ -865,7 +865,9 @@ fn group_matched_rows_by_file(
             let row_id = row_id_col.value(row_idx);
             if row_id < 0 {
                 return Err(crate::Error::InvalidRowId {
-                    message: "_ROW_ID values must be non-negative".into(),
+                    message: format!(
+                        "_ROW_ID {row_id} does not belong to any valid range. Values must be non-negative"
+                    ),
                 });
             }
             if !seen_updates.insert(row_id) {

@@ -49,7 +49,9 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         assert exc.value.paimon_error_code == code
         if code == "PAIMON_ROW_ID_NOT_FOUND":
             missing = [i for i in ids if i > 2]
-            assert str(exc.value) == f"Row IDs not found or deleted: {missing}"
+            assert f"Row IDs not found or deleted: {missing}" in str(exc.value)
+        if code == "PAIMON_ROW_ID_NOT_FOUND" or min(ids) < 0:
+            assert "does not belong to any valid range" in str(exc.value)
     assert table.new_read_builder().new_scan().plan().snapshot_id() == plan.snapshot_id()
     selected_routing = RowIdPlan(selected)
     physical = selected_routing.plan()
