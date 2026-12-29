@@ -18,7 +18,7 @@
 use crate::global_index_result::PyGlobalIndexResult;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::SchemaRef;
@@ -1273,7 +1273,7 @@ impl PyTableRead {
         splits: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         ordered: bool,
-    ) -> PyResult<ArrowRecordBatchStream> {
+    ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         let plan;
         let owned;
         let splits = if let Ok(value) = splits.cast::<PyPlan>() {
@@ -1316,11 +1316,8 @@ impl PyTableRead {
             let splits = runtime()
                 .block_on(read.authorize_splits(splits))
                 .map_err(to_py_err)?;
-            if self.include_row_kind {
-                read.to_arrow_with_row_kind(&splits).map_err(to_py_err)
-            } else {
-                read.to_arrow(&splits).map_err(to_py_err)
-            }
+            paimon::table::internal::read_arrow(&read, &splits, self.include_row_kind)
+                .map_err(to_py_err)
         })
     }
 }
@@ -1368,7 +1365,7 @@ impl PyTableRead {
         parallelism: Option<usize>,
         ordered: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
-        let stream = self.read_stream(py, splits, parallelism, ordered)?;
+        let (_, stream) = self.read_stream(py, splits, parallelism, ordered)?;
         let rt = runtime();
         let batches = py.detach(|| {
             rt.block_on(stream.try_collect::<Vec<_>>())
@@ -1383,23 +1380,23 @@ impl PyTableRead {
 
 #[pyclass(name = "RecordBatchReader", module = "pypaimon_rust")]
 pub struct PyRecordBatchReader {
-    schema: OnceLock<SchemaRef>,
+    schema: SchemaRef,
     stream: Mutex<Option<BoxStream<'static, PyResult<RecordBatch>>>>,
     closed: AtomicBool,
     close_notify: Notify,
 }
 
 impl PyRecordBatchReader {
-    pub(crate) fn from_stream(stream: ArrowRecordBatchStream) -> Self {
-        Self::from_py_stream(None, Box::pin(stream.map_err(to_py_err)))
+    pub(crate) fn from_stream((schema, stream): (SchemaRef, ArrowRecordBatchStream)) -> Self {
+        Self::from_py_stream(schema, Box::pin(stream.map_err(to_py_err)))
     }
 
     pub(crate) fn from_py_stream(
-        schema: Option<SchemaRef>,
+        schema: SchemaRef,
         stream: BoxStream<'static, PyResult<RecordBatch>>,
     ) -> Self {
         Self {
-            schema: schema.map(OnceLock::from).unwrap_or_default(),
+            schema,
             stream: Mutex::new(Some(stream)),
             closed: AtomicBool::new(false),
             close_notify: Notify::new(),
@@ -1434,10 +1431,7 @@ impl PyRecordBatchReader {
     fn next_batch(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         let batch = py.detach(|| self.next_record_batch())?;
         batch
-            .map(|batch| {
-                self.schema.get_or_init(|| batch.schema());
-                Ok(batch.to_pyarrow(py)?.unbind())
-            })
+            .map(|batch| Ok(batch.to_pyarrow(py)?.unbind()))
             .transpose()
     }
 
@@ -1461,12 +1455,7 @@ impl PyRecordBatchReader {
     ) -> PyResult<PyRefMut<'py, Self>> {
         let columns = projection_columns(columns)?;
         let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
-        let schema = slf
-            .schema
-            .get()
-            .map(|input| project_schema(input, &columns))
-            .transpose()
-            .map_err(error)?;
+        let schema = project_schema(&slf.schema, &columns).map_err(error)?;
         let stream = slf
             .stream
             .get_mut()
@@ -1474,21 +1463,18 @@ impl PyRecordBatchReader {
         let source = stream
             .take()
             .ok_or_else(|| PyRuntimeError::new_err("Reader is closed"))?;
-        let mut output = schema.clone();
+        let output = schema.clone();
         *stream = Some(Box::pin(source.and_then(move |batch| {
-            futures::future::ready(project_batch(&batch, &columns, &mut output).map_err(error))
+            futures::future::ready(project_batch(&batch, &columns, &output).map_err(error))
         })));
-        slf.schema = schema.map(OnceLock::from).unwrap_or_default();
+        slf.schema = schema;
         Ok(slf)
     }
 
-    /// SQL exposes the schema up front. Other readers learn it from their first batch.
+    /// Output schema, available even for an empty stream.
     #[getter]
-    fn schema(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.schema
-            .get()
-            .map(|schema| Ok(schema.to_pyarrow(py)?.unbind()))
-            .transpose()
+    fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        Ok(self.schema.to_pyarrow(py)?.unbind())
     }
 
     fn read_next_batch(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
@@ -1646,17 +1632,21 @@ impl PyRowIdReadIndex {
         self.inner.position_count()
     }
 
-    fn row_ids_at(&self, positions: Vec<u64>) -> PyResult<Vec<i64>> {
-        positions
-            .into_iter()
-            .map(|i| {
-                self.inner.row_id_at(i).ok_or_else(|| {
-                    pyo3::exceptions::PyIndexError::new_err(format!(
-                        "No unique row ID at position {i}"
-                    ))
+    /// Return IDs in the Arrow representation used by select and take_indices.
+    fn row_ids_at(&self, py: Python<'_>, positions: Vec<u64>) -> PyResult<Py<PyAny>> {
+        let ids = py.detach(|| {
+            positions
+                .into_iter()
+                .map(|i| {
+                    self.inner.row_id_at(i).ok_or_else(|| {
+                        pyo3::exceptions::PyIndexError::new_err(format!(
+                            "No unique row ID at position {i}"
+                        ))
+                    })
                 })
-            })
-            .collect()
+                .collect::<PyResult<Int64Array>>()
+        })?;
+        ids.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
     /// Map a request into a returned batch, independent of split and read order.
@@ -1695,16 +1685,15 @@ impl PyRowIdReadIndex {
         indices.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
-    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<PySplit>> {
+    /// Preserve the narrowed splits in a plan that TableRead consumes directly.
+    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
         let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
         Ok(py
-            .detach(|| self.inner.select(ids.values()))
-            .into_iter()
-            .map(|inner| PySplit { inner })
-            .collect())
+            .detach(|| paimon::table::Plan::new(self.inner.select(ids.values())))
+            .into())
     }
 }
 
@@ -2860,7 +2849,10 @@ assert reference() is None
                     })
                 }))
             }));
-            let reader = PyRecordBatchReader::from_stream(stream);
+            let reader = PyRecordBatchReader::from_stream((
+                Arc::new(arrow::datatypes::Schema::empty()),
+                stream,
+            ));
             assert!(weak.upgrade().is_some());
 
             let result = reader.next_record_batch();
@@ -2881,7 +2873,10 @@ assert reference() is None
             }
             Poll::<Option<paimon::Result<RecordBatch>>>::Pending
         }));
-        let reader = Arc::new(PyRecordBatchReader::from_stream(stream));
+        let reader = Arc::new(PyRecordBatchReader::from_stream((
+            Arc::new(arrow::datatypes::Schema::empty()),
+            stream,
+        )));
         let worker_reader = Arc::clone(&reader);
         let (result_tx, result_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {

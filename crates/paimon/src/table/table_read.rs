@@ -2517,7 +2517,7 @@ fn prepend_insert_row_kind(
     })
 }
 
-fn row_kind_field() -> DataField {
+pub(super) fn row_kind_field() -> DataField {
     DataField::new(
         ROW_KIND_FIELD_ID,
         ROW_KIND_FIELD_NAME.to_string(),
@@ -4035,6 +4035,14 @@ pub(super) mod tests {
             for row_kind in [false, true] {
                 let read = TableRead::new(&table, projected.clone(), predicates.clone())
                     .with_limit(Some(1));
+                #[cfg(feature = "internal-api")]
+                let (schema, stream) = crate::table::internal::read_arrow(
+                    &read,
+                    std::slice::from_ref(&split),
+                    row_kind,
+                )
+                .unwrap();
+                #[cfg(not(feature = "internal-api"))]
                 let stream = if row_kind {
                     read.to_arrow_with_row_kind(std::slice::from_ref(&split))
                 } else {
@@ -4052,6 +4060,11 @@ pub(super) mod tests {
                 if row_kind {
                     expected.insert(0, row_kind_field());
                 }
+                #[cfg(feature = "internal-api")]
+                assert_eq!(
+                    schema,
+                    crate::arrow::build_target_arrow_schema(&expected).unwrap()
+                );
                 for batch in batches {
                     assert_eq!(
                         batch.schema(),

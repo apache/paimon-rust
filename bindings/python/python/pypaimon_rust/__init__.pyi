@@ -165,8 +165,15 @@ class RowIdReadIndex:
     def __init__(self, splits: Sequence[Split]) -> None: ...
     def __contains__(self, row_id: int) -> bool: ...
     def position_count(self) -> Optional[int]: ...
-    def row_ids_at(self, positions: Sequence[int]) -> List[int]: ...
-    def select(self, row_ids: pyarrow.Int64Array) -> List[Split]: ...
+    def row_ids_at(self, positions: Sequence[int]) -> pyarrow.Int64Array:
+        """Resolve positions in input order, including repeats, for select() and take_indices()."""
+        ...
+    def select(self, row_ids: pyarrow.Int64Array) -> Plan:
+        """Select a plan for TableRead. Use plan.splits() for individual splits.
+
+        The index retains the original file selections. It has no scan snapshot ID.
+        """
+        ...
     @staticmethod
     def take_indices(found: pyarrow.Int64Array, requested: pyarrow.Int64Array) -> pyarrow.Int64Array:
         """Arrow take indices in request order. Returned row IDs must be unique and cover the request."""
@@ -435,8 +442,8 @@ class BlobBatchReader:
 
 class RecordBatchReader:
     @property
-    def schema(self) -> Optional[pyarrow.Schema]:
-        """SQL output schema, or None until the first batch for table and shard reads."""
+    def schema(self) -> pyarrow.Schema:
+        """Output schema before reading, including projections and empty streams."""
         ...
     def project(
         self,
