@@ -73,11 +73,10 @@ enum SumState {
     },
 }
 
-/// The exact sum of a merge that starts with a retraction, or of a write
-/// buffer group. Its partial sums may leave the field type, and even `i256`,
-/// although the merged result fits, so they are kept unbounded (Java keeps a
-/// `BigDecimal`) and the field type is only checked when the result is
-/// materialized.
+/// The exact sum of a merge that starts with a retraction. Its partial sums
+/// may leave the field type, and even `i256`, although the merged result
+/// fits, so they are kept unbounded (Java keeps a `BigDecimal`) and the field
+/// type is only checked when the result is materialized.
 #[derive(Debug, Clone)]
 enum ExactSum {
     Empty,
@@ -105,9 +104,11 @@ pub(crate) struct SumAgg {
     field_name: String,
     state: SumState,
     fail_on_overflow: bool,
-    /// Set by `start_empty` or `keep_exact` for the types whose partial sums
-    /// can leave the field type, see `sums_exactly`.
+    /// Set by `start_empty` for the types whose partial sums can leave the
+    /// field type, see `sums_exactly`.
     exact: Option<ExactSum>,
+    /// Whether a partial DECIMAL sum left the precision and became NULL.
+    overflowed: bool,
 }
 
 impl SumAgg {
@@ -140,6 +141,7 @@ impl SumAgg {
             state,
             fail_on_overflow,
             exact: None,
+            overflowed: false,
         })
     }
 
@@ -220,6 +222,7 @@ impl FieldAggregator for SumAgg {
 
     fn reset(&mut self) {
         self.exact = None;
+        self.overflowed = false;
         match &mut self.state {
             SumState::I8(acc) => *acc = None,
             SumState::I16(acc) => *acc = None,
@@ -314,6 +317,7 @@ impl FieldAggregator for SumAgg {
                     Some(prev) => prev.checked_add(v),
                 };
                 *acc = next.filter(|value| decimal_fits_precision(*value, *precision));
+                self.overflowed |= acc.is_none();
             }
         }
         Ok(())
@@ -382,6 +386,7 @@ impl FieldAggregator for SumAgg {
                     .unwrap_or(i256::ZERO)
                     .checked_sub(value)
                     .filter(|result| decimal_fits_precision(*result, *precision));
+                self.overflowed |= acc.is_none();
             }
         }
         Ok(())
@@ -440,10 +445,8 @@ impl FieldAggregator for SumAgg {
         true
     }
 
-    fn keep_exact(&mut self) {
-        if self.sums_exactly() {
-            self.exact = Some(ExactSum::Empty);
-        }
+    fn retracts_into_add(&self) -> bool {
+        true
     }
 
     fn result_is_exact(&self, retraction: bool) -> bool {
@@ -451,7 +454,7 @@ impl FieldAggregator for SumAgg {
             Some(sum @ ExactSum::Value(_)) => self
                 .exact_result(sum, retraction)
                 .is_ok_and(|result| result.is_valid(0)),
-            _ => true,
+            _ => !self.overflowed,
         }
     }
 

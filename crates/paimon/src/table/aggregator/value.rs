@@ -60,6 +60,9 @@ struct PickValueAgg {
     /// observed yet for the current group. Keeping the input array avoids a
     /// one-row slice for every row of the group; `result` slices once.
     winner: Option<(ArrayRef, usize)>,
+    /// The input that last cleared the winner by a retraction. Retracting it
+    /// again clears the winner again.
+    cleared_by: Option<ArrayRef>,
 }
 
 impl PickValueAgg {
@@ -69,12 +72,19 @@ impl PickValueAgg {
             arrow_type: paimon_type_to_arrow(data_type)?,
             initialized: false,
             winner: None,
+            cleared_by: None,
         })
     }
 
     fn reset(&mut self) {
         self.initialized = false;
         self.winner = None;
+        self.cleared_by = None;
+    }
+
+    fn clear(&mut self, array: &dyn Array, row_idx: usize) {
+        self.winner = None;
+        self.cleared_by = Some(array.slice(row_idx, 1));
     }
 
     fn winner_is_null(&self) -> Option<bool> {
@@ -194,12 +204,12 @@ macro_rules! pick_agg {
             fn retract(&mut self, array: &dyn Array, row_idx: usize) -> crate::Result<()> {
                 match self.0.policy {
                     PickPolicy::Last => {
-                        self.0.winner = None;
+                        self.0.clear(array, row_idx);
                         Ok(())
                     }
                     PickPolicy::LastNonNull => {
                         if !array.is_null(row_idx) {
-                            self.0.winner = None;
+                            self.0.clear(array, row_idx);
                         }
                         Ok(())
                     }
@@ -215,6 +225,25 @@ macro_rules! pick_agg {
             }
             fn result(&self) -> crate::Result<ArrayRef> {
                 Ok(self.0.result())
+            }
+            fn retraction_result(&self) -> crate::Result<ArrayRef> {
+                Ok(match &self.0.cleared_by {
+                    Some(cell) => cell.clone(),
+                    None => self.0.result(),
+                })
+            }
+            fn retraction_discards(&self, array: &dyn Array, row_idx: usize) -> bool {
+                match self.0.policy {
+                    PickPolicy::Last => true,
+                    PickPolicy::LastNonNull => !array.is_null(row_idx),
+                    PickPolicy::First | PickPolicy::FirstNonNull => false,
+                }
+            }
+            fn replays_retraction(&self) -> bool {
+                // Many clears are one clear. A value that a NULL retraction
+                // of last_non_null_value left in place would be cleared by
+                // retracting it.
+                self.0.winner_is_null() != Some(false)
             }
         }
     };

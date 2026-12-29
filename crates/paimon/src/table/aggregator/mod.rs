@@ -137,14 +137,19 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
         false
     }
 
-    /// Keep the exact value of this merge even when a partial result leaves
-    /// the field type, so that `result_is_exact` can tell. Called after
-    /// `reset`.
-    fn keep_exact(&mut self) {}
+    /// Whether adding the result of retractions and later adds has the same
+    /// effect as replaying them one by one.
+    fn retracts_into_add(&self) -> bool {
+        false
+    }
+
+    /// Whether retracting this cell discards every value before it.
+    fn retraction_discards(&self, _array: &dyn Array, _row_idx: usize) -> bool {
+        false
+    }
 
     /// Whether `result`, or `retraction_result` when `retraction`, holds the
-    /// exact accumulated value, which a sum that does not fit its type does
-    /// not.
+    /// exact accumulated value. A sum that left its type does not.
     fn result_is_exact(&self, _retraction: bool) -> bool {
         true
     }
@@ -292,10 +297,11 @@ impl FieldAggregator for IgnoreRetractAgg {
         self.0.start_empty(nullable)
     }
     fn replays_retraction(&self) -> bool {
-        self.0.replays_retraction()
+        // Retractions change nothing, however many there are.
+        true
     }
-    fn keep_exact(&mut self) {
-        self.0.keep_exact()
+    fn retracts_into_add(&self) -> bool {
+        self.0.retracts_into_add()
     }
     fn result_is_exact(&self, retraction: bool) -> bool {
         self.0.result_is_exact(retraction)

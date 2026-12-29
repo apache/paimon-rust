@@ -555,7 +555,8 @@ async fn retractions_without_replayable_state_are_not_compacted() {
             write(&table, &[(UpdateBefore, 2, Some(2))], false).await;
             write(&table, &[(UpdateBefore, 3, Some(3))], false).await;
             if compacted {
-                // Refusing the rewrite keeps the inputs, like main does.
+                // Refusing the rewrite of product keeps the inputs, like main
+                // does. One retraction replays last_non_null_value.
                 let _ = try_compact(&table).await;
             }
             write(&table, &[late], false).await;
@@ -1337,6 +1338,108 @@ async fn a_split_part_keeps_its_leading_retraction() {
             assert_eq!(amounts_and_others(&table).await, expected, "{case}");
             try_compact(&table).await.unwrap();
             assert_eq!(amounts_and_others(&table).await, expected, "{case}");
+        }
+    }
+}
+
+const CHECKED_SUM: [(&str, &str); 3] = [
+    ("bucket", "1"),
+    ("write-only", "true"),
+    ("fields.amount.sum.fail-on-overflow", "true"),
+];
+
+/// A checked sum that overflows within a flush fails the write, so it cannot
+/// make the table unreadable.
+#[tokio::test]
+async fn checked_sum_overflow_of_inserts_fails_the_write() {
+    let inserts = [(Insert, i64::MAX, Some(2)), (Insert, 1, Some(3))];
+    let cases: [Vec<Row>; 3] = [
+        inserts.to_vec(),
+        [&inserts[..], &[(UpdateBefore, 1, Some(4))]].concat(),
+        [&[(UpdateBefore, 0, Some(1))], &inserts[..]].concat(),
+    ];
+    for rows in cases {
+        let table = table_with(false, &CHECKED_SUM).await;
+        let error = write_batches(table.clone(), vec![rows.clone()])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("overflowed"), "{error}");
+        assert_eq!(amounts(&table).await, vec![], "{rows:?}");
+    }
+}
+
+/// A DECIMAL sum restarts after a partial sum that leaves the precision, in
+/// one flush as in one commit per row.
+#[tokio::test]
+async fn decimal_sum_restarts_in_every_layout() {
+    for last in [(Insert, -70, 3), (UpdateBefore, 70, 3)] {
+        let rows = [(Insert, 80, 1), (Insert, 80, 2), last];
+        for together in [true, false] {
+            let table = decimal_table_with(2, &[("write-only", "true")]).await;
+            if together {
+                write_decimal(&table, 2, &rows).await;
+            } else {
+                for row in rows {
+                    write_decimal(&table, 2, &[row]).await;
+                }
+            }
+            let case = format!("{last:?}, together={together}");
+            assert_eq!(decimal_amounts(&table).await, vec![Some(-70)], "{case}");
+            compact(&table).await;
+            assert_eq!(decimal_amounts(&table).await, vec![Some(-70)], "{case}");
+        }
+    }
+    // More rows than a flush keeps apart still merge, as without retractions.
+    let mut rows = vec![(Insert, 80, 1), (Insert, 80, 2)];
+    rows.extend((3..=20).map(|seq| (UpdateBefore, 1, seq)));
+    let table = decimal_table_with(2, &[("write-only", "true")]).await;
+    write_decimal(&table, 2, &rows).await;
+    assert_eq!(decimal_amounts(&table).await, vec![Some(-18)]);
+}
+
+/// Retractions that clear a value merge into one, however many there are.
+#[tokio::test]
+async fn many_clearing_retractions_in_one_flush() {
+    for function in ["last_value", "last_non_null_value"] {
+        for remove in [false, true] {
+            for reinserts in [false, true] {
+                let mut options = CHECKED_SUM[..2].to_vec();
+                options.push(("fields.amount.aggregate-function", function));
+                if remove {
+                    options.push(("partial-update.remove-record-on-sequence-group", "seq"));
+                }
+                let mut rows: Vec<Row> = Vec::new();
+                for seq in 2..=18 {
+                    if remove && reinserts {
+                        rows.push((Insert, 7, Some(seq)));
+                    }
+                    rows.push((Delete, i64::from(seq), Some(seq)));
+                }
+                // An earlier row that is older, and one that is newer.
+                for stored in [1, 100] {
+                    let case = format!("{function}, {remove}, {reinserts}, stored={stored}");
+                    let mut reads = Vec::new();
+                    for together in [true, false] {
+                        let table = table_with(false, &options).await;
+                        write(&table, &[(Insert, 90, Some(stored))], false).await;
+                        if together {
+                            write(&table, &rows, false).await;
+                            assert!(file_count(table.clone()).await <= 3, "{case}");
+                        } else {
+                            for row in &rows {
+                                write(&table, &[*row], false).await;
+                            }
+                        }
+                        let before = amounts(&table).await;
+                        write(&table, &[(Insert, 45, Some(101))], false).await;
+                        assert_eq!(amounts(&table).await, vec![Some(45)], "{case}");
+                        try_compact(&table).await.unwrap();
+                        assert_eq!(amounts(&table).await, vec![Some(45)], "{case}");
+                        reads.push(before);
+                    }
+                    assert_eq!(reads[0], reads[1], "{case}");
+                }
+            }
         }
     }
 }

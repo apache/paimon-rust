@@ -187,9 +187,11 @@ struct FlushCheck {
     last_reset: Option<usize>,
     /// Whether an aggregate result does not hold its exact value.
     inexact: bool,
-    /// The index of the first add when retractions before it found no value
-    /// to retract from, see the flush check in `merge_rows`.
-    retracted_before: Option<usize>,
+    /// The index of the first add.
+    first_add: Option<usize>,
+    /// Whether retractions before the first add found no value to retract
+    /// from, see the flush check in `merge_rows`.
+    retracted_before: bool,
     /// Whether the merged row would revive a removed row differently from
     /// its adds, with the index of the last add.
     revives_differently: Option<usize>,
@@ -205,8 +207,12 @@ enum FlushMerge {
     RevivesDifferently(usize),
     /// The rows before this add retract what earlier files hold.
     RetractsBefore(usize),
-    /// One row cannot hold the exact result.
-    Inexact,
+    /// One row cannot hold the exact result, with the index of the first add.
+    Inexact(Option<usize>),
+}
+
+fn is_add(row: &MergeRow) -> bool {
+    RowKind::from_value(row.value_kind).is_ok_and(|kind| kind.is_add())
 }
 
 /// Consecutive rows of a write buffer group written as one row.
@@ -862,8 +868,9 @@ impl PartialUpdateMergeFunction {
     }
 
     /// Splits a key group of the write buffer into the rows written as one
-    /// row each, in order. One row cannot say how the whole group combines
-    /// with earlier files in three cases:
+    /// row each, in order. A group without retractions is always one row, and
+    /// so is any group outside sequence groups. Otherwise one row cannot say
+    /// how the whole group combines with earlier files in four cases:
     ///
     /// - A DELETE removed the row under
     ///   `partial-update.remove-record-on-sequence-group`. Whether it resets
@@ -874,6 +881,10 @@ impl PartialUpdateMergeFunction {
     ///   add. Whether an add revives a removed row then depends on the
     ///   earlier sequence, so the retractions after the last add are merged
     ///   separately.
+    /// - The group starts with retractions that an aggregate such as product
+    ///   or `last_value` applies to the value of the earlier files. They are
+    ///   merged separately from the adds after them, or written as they are
+    ///   when one retraction cannot replay them.
     /// - A merged aggregate does not fit its type, such as a sum of
     ///   retractions beyond a DECIMAL precision. Its rows are written as they
     ///   are.
@@ -926,6 +937,16 @@ impl PartialUpdateMergeFunction {
             segments.push(FlushSegment::single());
             return Ok(());
         }
+        let merge = |rows: &[MergeRow]| {
+            self.merge_unreduced(rows, batch_buffer, source_output_col_indices, output_schema)
+        };
+        if rows.iter().all(is_add) || !self.sequence_group_enabled || self.ignore_delete {
+            segments.push(FlushSegment {
+                len: rows.len(),
+                merged: Some(merge(rows)?),
+            });
+            return Ok(());
+        }
         match self.merge_flush_group(
             rows,
             batch_buffer,
@@ -941,7 +962,7 @@ impl PartialUpdateMergeFunction {
                 // then the removing DELETE and the rows after it.
                 if first < last {
                     if let Some(merged) = self.merge_before_last_removal(
-                        &rows[..last],
+                        &rows[..=last],
                         batch_buffer,
                         source_output_col_indices,
                         output_schema,
@@ -960,7 +981,7 @@ impl PartialUpdateMergeFunction {
                 split(&rows[removed + 1..], segments)?;
             }
             FlushMerge::RetractsBefore(first_add) => {
-                segments.extend(rows[..first_add].iter().map(|_| FlushSegment::single()));
+                split(&rows[..first_add], segments)?;
                 split(&rows[first_add..], segments)?;
             }
             // The retractions after the last add merge without it.
@@ -968,7 +989,22 @@ impl PartialUpdateMergeFunction {
                 split(&rows[..=last_add], segments)?;
                 split(&rows[last_add + 1..], segments)?;
             }
-            FlushMerge::RevivesDifferently(_) | FlushMerge::Inexact => {
+            FlushMerge::Inexact(Some(first_add)) => {
+                // A checked sum that overflows from the first add on fails
+                // the write, rather than every later read.
+                let merged = merge(&rows[first_add..])?;
+                if first_add == 0 && rows.len() > max {
+                    // Too many rows to keep for a DECIMAL sum that overflowed:
+                    // the sum restarts within the flush instead.
+                    segments.push(FlushSegment {
+                        len: rows.len(),
+                        merged: Some(merged),
+                    });
+                } else {
+                    segments.extend(rows.iter().map(|_| FlushSegment::single()));
+                }
+            }
+            FlushMerge::RevivesDifferently(_) | FlushMerge::Inexact(None) => {
                 segments.extend(rows.iter().map(|_| FlushSegment::single()))
             }
         }
@@ -1000,10 +1036,15 @@ impl PartialUpdateMergeFunction {
                 ..
             } => Ok(FlushMerge::RemovedAt(first, last.max(first))),
             FlushCheck {
-                retracted_before: Some(first_add),
+                retracted_before: true,
+                first_add: Some(first_add),
                 ..
             } => Ok(FlushMerge::RetractsBefore(first_add)),
-            FlushCheck { inexact: true, .. } => Ok(FlushMerge::Inexact),
+            FlushCheck {
+                inexact: true,
+                first_add,
+                ..
+            } => Ok(FlushMerge::Inexact(first_add)),
             FlushCheck {
                 revives_differently: Some(last_add),
                 ..
@@ -1020,9 +1061,11 @@ impl PartialUpdateMergeFunction {
     /// newer, and that DELETE removes the row whatever the rows before it did,
     /// or newer, and then every DELETE before it is older than the row too, so
     /// it only retracts. The merged row says the same when one row can hold
-    /// the result: every aggregate is a sum, whose additions and retractions
-    /// combine in any order, and one sequence group removes the row. Returns
-    /// `None` otherwise.
+    /// the result: one sequence group removes the row, and either the rows
+    /// only retract and one retraction replays them, or every aggregate is a
+    /// sum, whose additions and retractions combine in any order, or discards
+    /// its value when the last DELETE retracts it, as `last_value` does.
+    /// Returns `None` otherwise.
     fn merge_before_last_removal(
         &self,
         rows: &[MergeRow],
@@ -1040,23 +1083,35 @@ impl PartialUpdateMergeFunction {
                     .any(|field| self.sequence_group_partial_delete.contains(field))
             })
             .count();
-        let only_sums = match &self.aggregators {
-            Some(aggregators) => aggregators
+        let Some((removal, rows)) = rows.split_last() else {
+            return Ok(None);
+        };
+        let one_group = self.sequence_groups.len() == 1;
+        let only_retractions = !rows.iter().any(is_add);
+        let mergeable = match &self.aggregators {
+            Some(aggregators) if !only_retractions => aggregators
                 .lock()
                 .map_err(|e| Error::UnexpectedError {
                     message: format!("PartialUpdateMergeFunction aggregator mutex poisoned: {e}"),
                     source: None,
                 })?
                 .iter()
-                .flatten()
-                .all(|aggregator| aggregator.name() == "sum"),
-            None => true,
+                .enumerate()
+                .filter_map(|(index, aggregator)| Some((index, aggregator.as_ref()?)))
+                .all(|(index, aggregator)| {
+                    let source = batch_buffer[removal.batch_idx]
+                        .column_for_output(index, source_output_col_indices);
+                    aggregator.retracts_into_add()
+                        || (one_group && aggregator.retraction_discards(source, removal.row_idx))
+                }),
+            _ => true,
         };
-        if removing_groups != 1 || !only_sums || rows.len() < 2 {
+        if removing_groups != 1 || !mergeable || rows.len() < 2 {
             return Ok(None);
         }
         let mut check = FlushCheck::default();
-        let result = self.merge_rows(
+        // A checked sum may overflow only because the DELETEs do not reset it.
+        let Ok(result) = self.merge_rows(
             rows,
             batch_buffer,
             source_output_col_indices,
@@ -1066,7 +1121,9 @@ impl PartialUpdateMergeFunction {
                 ..MergeMode::default()
             },
             Some(&mut check),
-        )?;
+        ) else {
+            return Ok(None);
+        };
         if check.first_reset.is_some() || check.inexact || check.revives_differently.is_some() {
             return Ok(None);
         }
@@ -1140,11 +1197,6 @@ impl PartialUpdateMergeFunction {
         if let Some(aggregators) = aggregators.as_mut() {
             for aggregator in aggregators.iter_mut().flatten() {
                 aggregator.reset();
-                // A write buffer group is split where one row cannot hold
-                // the exact result, so its partial sums may leave the type.
-                if flush.is_some() {
-                    aggregator.keep_exact();
-                }
             }
         }
         let mut saw_add = false;
@@ -1295,7 +1347,7 @@ impl PartialUpdateMergeFunction {
                                     .column_for_output(index, source_output_col_indices);
                                 aggregator.retract(source, row.row_idx)?;
                                 replayable_retractions &= aggregator.replays_retraction();
-                                retraction_lost |= seeded_empty && !aggregator.replays_retraction();
+                                retraction_lost |= seeded_empty && !aggregator.retracts_into_add();
                             } else if advance {
                                 selected_by_col[index] = None;
                             }
@@ -1439,8 +1491,8 @@ impl PartialUpdateMergeFunction {
             // would remove the row when a later merge replays this result
             // with partial-update.remove-record-on-sequence-group, so keep
             // the retraction an UPDATE_BEFORE. Other aggregates, such as
-            // product or last_non_null_value, stay a DELETE, which compaction
-            // leaves in its source files.
+            // product, stay a DELETE, which compaction leaves in its source
+            // files.
             RowKind::UpdateBefore
         } else {
             RowKind::Delete
@@ -1508,14 +1560,17 @@ impl PartialUpdateMergeFunction {
                             && group_sequence_rows[index].is_some()
                             && !add_at_max[index]
                     });
-            // One merged row cannot replay retractions that found no value,
-            // so the flush keeps them as they are. Without an add, a DELETE
-            // would also lose the sum's retractions.
-            if retraction_lost && first_add.is_some() {
-                flush.retracted_before = first_add;
+            flush.first_add = first_add;
+            // One INSERT cannot replay retractions that found no value, so
+            // the flush writes them apart from the adds, unless a later
+            // removing DELETE retracts the value again.
+            if retraction_lost && first_add.is_some() && !no_removal {
+                flush.retracted_before = true;
                 return Ok(PickedMerge::Result(MergeResult::Omit));
             }
-            let inexact = retraction_lost
+            // Nor can one retraction when an aggregate cannot replay them: a
+            // DELETE would also lose the sum's retractions.
+            let inexact = (retraction_lost && !replayable_retractions)
                 || aggregators.as_ref().is_some_and(|aggregators| {
                     aggregators
                         .iter()
