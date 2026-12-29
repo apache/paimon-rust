@@ -133,35 +133,7 @@ impl PostponeBucketPlanner {
     /// and `data_size`. Partition names may equal either statistics name.
     /// Only the supplied columns contribute to Java BinaryRow sizing.
     pub fn input_statistics(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        self.input_statistics_batches(std::slice::from_ref(batch))
-    }
-
-    /// Accumulate a chunked input into one row per partition before encoding it.
-    pub fn input_statistics_batches(&self, batches: &[RecordBatch]) -> Result<RecordBatch> {
-        let mut stats = PartitionStatistics::new();
-        for batch in batches {
-            self.collect_input(batch, &mut stats)?;
-        }
-        let mut entries = stats.into_iter().collect::<Vec<_>>();
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let partitions = entries
-            .iter()
-            .map(|(partition, _)| partition.as_slice())
-            .collect::<Vec<_>>();
-        let mut columns = serialized_partition_columns(&self.partition_fields, &partitions)?;
-        for component in [0, 1] {
-            let values = entries
-                .iter()
-                .map(|(_, (rows, bytes))| {
-                    i64::try_from(if component == 0 { *rows } else { *bytes }).map_err(|_| {
-                        data_invalid("Postpone input statistics exceed Int64 capacity")
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            columns.push(Arc::new(Int64Array::from(values)));
-        }
-        RecordBatch::try_new(self.statistics_schema()?, columns)
-            .map_err(|error| data_invalid(error.to_string()))
+        postpone_input_statistics(self, std::slice::from_ref(batch))
     }
 
     /// Aggregate worker statistics before inferring each new partition once.
@@ -361,6 +333,36 @@ impl PostponeBucketPlanner {
             self.known.insert(partition, count);
         }
     }
+}
+
+/// Accumulate a chunked input into one row per partition before encoding it.
+pub fn postpone_input_statistics(
+    planner: &PostponeBucketPlanner,
+    batches: &[RecordBatch],
+) -> Result<RecordBatch> {
+    let mut stats = PartitionStatistics::new();
+    for batch in batches {
+        planner.collect_input(batch, &mut stats)?;
+    }
+    let mut entries = stats.into_iter().collect::<Vec<_>>();
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let partitions = entries
+        .iter()
+        .map(|(partition, _)| partition.as_slice())
+        .collect::<Vec<_>>();
+    let mut columns = serialized_partition_columns(&planner.partition_fields, &partitions)?;
+    for component in [0, 1] {
+        let values = entries
+            .iter()
+            .map(|(_, (rows, bytes))| {
+                i64::try_from(if component == 0 { *rows } else { *bytes })
+                    .map_err(|_| data_invalid("Postpone input statistics exceed Int64 capacity"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        columns.push(Arc::new(Int64Array::from(values)));
+    }
+    RecordBatch::try_new(planner.statistics_schema()?, columns)
+        .map_err(|error| data_invalid(error.to_string()))
 }
 
 fn add_statistics(
@@ -775,7 +777,7 @@ mod tests {
         );
         let stats = planner.input_statistics(&batch).unwrap();
         let chunks = [batch.slice(0, 1), batch.slice(1, 0), batch.slice(1, 3)];
-        assert_eq!(planner.input_statistics_batches(&chunks).unwrap(), stats);
+        assert_eq!(postpone_input_statistics(&planner, &chunks).unwrap(), stats);
         let pts = stats
             .column(0)
             .as_any()

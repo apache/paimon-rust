@@ -269,7 +269,7 @@ impl PyPostponeBucketPlanner {
 
     fn input_statistics(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let batches = routing_batches(batch)?;
-        py.detach(|| self.inner.input_statistics_batches(&batches))
+        py.detach(|| paimon::table::internal::postpone_input_statistics(&self.inner, &batches))
             .map_err(to_py_err)?
             .to_pyarrow(py)
             .map(Bound::unbind)
