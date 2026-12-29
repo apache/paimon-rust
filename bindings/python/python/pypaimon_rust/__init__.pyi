@@ -533,8 +533,13 @@ class ReadBuilder:
         rows. Query authorization rejects selectors on masked partition fields.
         """
         ...
-    def with_row_ranges(self, ranges: Sequence[tuple[int, int]]) -> "ReadBuilder":
-        """Set Data Evolution row ranges. Empty selects no rows; format tables are unsupported."""
+    def with_row_ranges(
+        self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array
+    ) -> "ReadBuilder":
+        """Set inclusive ranges or flat Data Evolution row IDs. Empty selects no rows.
+
+        Flat IDs are sorted and merged, ignoring duplicates. Format tables are unsupported.
+        """
         ...
     def new_scan(self) -> TableScan: ...
     def new_stream_scan(self) -> StreamTableScan:

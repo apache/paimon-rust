@@ -465,22 +465,47 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// Set inclusive row ID ranges for Data Evolution scan planning.
-    /// Planned splits carry the ranges used by readers.
-    fn with_row_ranges(
-        mut slf: PyRefMut<'_, Self>,
-        ranges: Vec<(i64, i64)>,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        let mut row_ranges = Vec::with_capacity(ranges.len());
-        for (from, to) in ranges {
-            if from > to {
-                return Err(PyValueError::new_err(format!(
-                    "row range start {from} exceeds end {to}"
-                )));
+    /// Set inclusive ranges, accepting flat Arrow row IDs as a compact input.
+    fn with_row_ranges<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        py: Python<'py>,
+        ranges: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let ranges = if ranges.hasattr("__arrow_c_array__")? {
+            let ids = row_id_array(ranges)?;
+            if ids.null_count() != 0 {
+                return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
             }
-            row_ranges.push(RowRange::new(from, to));
-        }
-        slf.row_ranges = Some(row_ranges);
+            // Java Range.toRanges sorts IDs and folds duplicates and adjacent runs.
+            // Avoid allocating a singleton RowRange per ID for dense selections.
+            py.detach(|| {
+                let mut sorted;
+                let mut values: &[i64] = ids.values();
+                if !values.is_sorted() {
+                    sorted = values.to_vec();
+                    sorted.sort_unstable();
+                    values = &sorted;
+                }
+                values
+                    .chunk_by(|a, b| *b <= a.saturating_add(1))
+                    .map(|run| RowRange::new(run[0], run[run.len() - 1]))
+                    .collect()
+            })
+        } else {
+            ranges
+                .extract::<Vec<(i64, i64)>>()?
+                .into_iter()
+                .map(|(from, to)| {
+                    if from > to {
+                        return Err(PyValueError::new_err(format!(
+                            "row range start {from} exceeds end {to}"
+                        )));
+                    }
+                    Ok(RowRange::new(from, to))
+                })
+                .collect::<PyResult<_>>()?
+        };
+        slf.row_ranges = Some(ranges);
         Ok(slf)
     }
 

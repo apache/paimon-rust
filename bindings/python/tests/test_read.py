@@ -443,6 +443,14 @@ def test_index_captured_row_id_selections():
         ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
             VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
+        request = table.new_read_builder().with_row_ranges(pa.array([1, 3, 0, 3, 2]).slice(1))
+        stream = request.new_read().read_arrow(request.new_scan().plan())
+        assert pa.Table.from_batches(stream, schema=stream.schema).column("id").to_pylist() == [1, 3, 4]
+        assert not table.new_read_builder().with_row_ranges(pa.array([], type=pa.int64())).new_scan().plan()
+        with pytest.raises(ValueError, match="null"):
+            table.new_read_builder().with_row_ranges(pa.array([0, None]))
+        with pytest.raises(TypeError, match="Int64Array"):
+            table.new_read_builder().with_row_ranges(pa.array([1], type=pa.int32()))
         builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
         splits = builder.new_scan().plan().splits()
         index = pickle.loads(pickle.dumps(RowIdReadIndex(splits)))
