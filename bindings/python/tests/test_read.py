@@ -451,18 +451,23 @@ def test_index_captured_row_id_selections():
         with pytest.raises(IndexError):
             index.row_ids_at([3])
         assert 2 in index and 1 not in index
-        assert index.select(pa.array([], type=pa.int64())) == []
-        assert index.select(pa.array([1, 4])) == []
+        assert not index.select(pa.array([], type=pa.int64()))
+        assert index.select(pa.array([1, 4])).splits() == []
         with pytest.raises(ValueError, match="null"):
             index.select(pa.array([1, None]))
 
         selected = index.select(pa.array([2, 3, 1, 0, 3]).slice(1))
+        assert selected.snapshot_id() is None
+        assert selected.masked_columns() == set()
+        restored = pickle.loads(pickle.dumps(selected))
+        assert [s.row_ranges() for s in restored.splits()] == [s.row_ranges() for s in selected.splits()]
         rows = pa.Table.from_batches(builder.new_read().read(selected))
         assert rows.column("id").to_pylist() == [1, 4]
         assert len(index.select(pa.array([2]))) == 1
 
         overlap = RowIdReadIndex(splits * 2)
         assert overlap.position_count() is None
+        assert len(overlap.select(pa.array([3]))) == 2
         with pytest.raises(IndexError):
             overlap.row_ids_at([0])
         assert RowIdReadIndex([]).position_count() == 0
@@ -481,7 +486,6 @@ def test_row_id_take_indices():
         take(pa.array([4, 4]), pa.array([4]))
     with pytest.raises(RuntimeError, match="Null"):
         take(found, pa.array([4, None]))
-        assert len(overlap.select(pa.array([3]))) == 2
 
 
 def test_with_row_ranges():

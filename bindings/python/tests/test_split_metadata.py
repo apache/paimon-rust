@@ -32,6 +32,8 @@ def test_java_split_exposes_query_auth_result():
     split = Split.deserialize(fixture.read_bytes())
     auth = split.auth_result()
     assert isinstance(auth, TableQueryAuthResult)
+    assert Plan(None, [split, split]).masked_columns() == set(auth.column_masking)
+    assert Plan(None, []).masked_columns() == set()
     assert auth.filter == ["row甲🙂\x00"]
     assert auth.column_masking == {"𐀀": "supplementary", "\ue000": "bmp"}
     with pytest.raises(AttributeError):

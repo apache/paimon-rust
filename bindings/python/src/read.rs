@@ -1583,6 +1583,21 @@ impl PyPlan {
         }
     }
 
+    /// Top-level fields whose masks can change output nullability.
+    /// Reading the plan still requires the usual split authorization.
+    fn masked_columns(&self) -> PyResult<std::collections::HashSet<String>> {
+        let mut names = std::collections::HashSet::new();
+        for split in self.inner.splits() {
+            if let Some(masks) = paimon::table::internal::split_authorization(split)
+                .map_err(to_py_err)?
+                .and_then(|auth| auth.column_masking.as_ref())
+            {
+                names.extend(masks.keys().cloned());
+            }
+        }
+        Ok(names)
+    }
+
     fn splits(&self) -> Vec<PySplit> {
         self.inner
             .splits()
@@ -1695,16 +1710,15 @@ impl PyRowIdReadIndex {
         indices.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
-    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<PySplit>> {
+    /// Preserve the narrowed splits in a plan that TableRead consumes directly.
+    fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
         let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        Ok(py
-            .detach(|| self.inner.select(ids.values()))
-            .into_iter()
-            .map(|inner| PySplit { inner })
-            .collect())
+        let splits = py.detach(|| self.inner.select(ids.values()));
+        // This index is built from independent splits with no scan snapshot.
+        Ok(paimon::table::Plan::from_splits(None, splits).into())
     }
 }
 
