@@ -1467,17 +1467,53 @@ def test_physical_manifest_readers(branch_tables):
         main.read_manifest("../other")
 
 
-def test_manifest_data_file_path(tmp_path):
+def test_manifest_data_file_paths(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("""CREATE TABLE paimon.default.t (id INT, pt STRING) PARTITIONED BY (pt)
         WITH ('bucket'='-1', 'data-file.path-directory'='data')""")
-    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b')")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b'), (2, 'plain')")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (3, 'a/b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    assert table.data_file_paths([]) == []
+    first, second, third = table.read_snapshot_entries(table.latest_snapshot())
+    entries = [second, first, third, first]
+    paths = table.data_file_paths(entries)
+    assert len(paths) == len(entries)
+    assert paths[1] == paths[3]
+    assert sum("/data/pt=a%2Fb/bucket-0/" in path for path in paths[:3]) == 2
+    assert sum("/data/pt=plain/bucket-0/" in path for path in paths[:3]) == 1
+    for entry, path in zip(entries, paths):
+        assert path.endswith("/" + entry.file.file_name)
+        assert table.file_io().exists(path)
+
+
+def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT, PRIMARY KEY (id)) WITH ('bucket'='2')")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1), (2), (3), (4)")
+    table = PaimonCatalog({"warehouse": tmp_path.as_uri()}).get_table("default.t")
+    entries = table.read_snapshot_entries(table.latest_snapshot())
+    assert {entry.bucket for entry in entries} == {0, 1}
+    paths = table.data_file_paths(entries)
+    assert len(paths) == len(entries)
+    for entry, path in zip(entries, paths):
+        assert path.startswith("file:/") and not path.startswith("file:///")
+        assert path.endswith(f"/bucket-{entry.bucket}/{entry.file.file_name}")
+
+
+def test_manifest_data_file_paths_preserve_external_paths(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    external = (tmp_path / "elsewhere").as_uri()
+    ctx.sql(f"""CREATE TABLE paimon.default.t (id INT) WITH ('bucket'='-1',
+        'data-file.external-paths'='{external}', 'data-file.external-paths.strategy'='round-robin')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
     entry, = table.read_snapshot_entries(table.latest_snapshot())
-    path = table.data_file_path(entry)
-    assert path.endswith("/data/pt=a%2Fb/bucket-0/" + entry.file.file_name)
-    assert table.file_io().exists(path)
+    assert entry.file.external_path is not None
+    assert table.data_file_paths([entry]) == [entry.file.external_path]
 
 
 def test_drop_stats_keeps_primary_key_bounds(tmp_path):

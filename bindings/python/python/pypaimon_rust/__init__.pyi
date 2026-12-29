@@ -786,8 +786,8 @@ class Table:
     def read_manifest(self, name: str, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
         ...
-    def data_file_path(self, entry: "ManifestEntry") -> str:
-        """Resolve the physical data file, including partition and external paths."""
+    def data_file_paths(self, entries: Sequence["ManifestEntry"]) -> List[str]:
+        """Resolve physical data paths in entry order, preserving external paths and duplicates."""
         ...
     def read_snapshot_entries(self, snapshot: Snapshot, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""

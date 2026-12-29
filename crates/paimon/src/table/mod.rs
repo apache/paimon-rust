@@ -319,10 +319,7 @@ pub use write_builder::WriteBuilder;
 
 use crate::catalog::{validate_branch_name, FileSystemCatalog, Identifier, DEFAULT_MAIN_BRANCH};
 use crate::io::FileIO;
-use crate::spec::{
-    bucket_path, bucket_path_under, scan_selectors, BinaryRow, CoreOptions, DataField,
-    PartitionComputer, Snapshot, TableSchema,
-};
+use crate::spec::{scan_selectors, CoreOptions, DataField, Snapshot, TableSchema};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -539,39 +536,6 @@ impl Table {
         crate::spec::data_file_path(
             self.location(),
             self.schema().core_options().data_file_path_directory(),
-        )
-    }
-
-    /// Resolve a data file from a manifest entry against this table's layout, like
-    /// Java DataFilePathFactory.toPath(DataFileMeta).
-    pub fn data_file_path(&self, entry: &crate::spec::ManifestEntry) -> Result<String> {
-        let file = entry.file();
-        if let Some(path) = &file.external_path {
-            return Ok(path.clone());
-        }
-        let bucket = self.data_file_bucket_path(entry.partition(), entry.bucket())?;
-        Ok(file.data_file_path(&bucket))
-    }
-
-    fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
-        let partition_keys = self.schema().partition_keys();
-        let data_location = self.data_file_location();
-        if partition_keys.is_empty() {
-            // Unpartitioned buckets sit directly under the data location.
-            return Ok(bucket_path_under(&data_location, "", bucket));
-        }
-        let options = self.schema().core_options();
-        let computer = PartitionComputer::new(
-            partition_keys,
-            self.schema().fields(),
-            options.partition_default_name(),
-            options.legacy_partition_name(),
-        )?;
-        bucket_path(
-            &data_location,
-            Some(&computer),
-            &BinaryRow::from_serialized_bytes(partition)?,
-            bucket,
         )
     }
 

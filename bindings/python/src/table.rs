@@ -31,6 +31,7 @@ use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
+use crate::commit_callback::PyManifestEntry;
 use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -734,7 +735,7 @@ impl PyTable {
         py: Python<'_>,
         name: &str,
         drop_stats: bool,
-    ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+    ) -> PyResult<Vec<PyManifestEntry>> {
         Ok(execute(
             py,
             paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
@@ -744,9 +745,13 @@ impl PyTable {
         .collect())
     }
 
-    fn data_file_path(&self, entry: &crate::commit_callback::PyManifestEntry) -> PyResult<String> {
-        self.native()?
-            .data_file_path(&entry.inner)
+    fn data_file_paths(
+        &self,
+        py: Python<'_>,
+        entries: Vec<Py<PyManifestEntry>>,
+    ) -> PyResult<Vec<String>> {
+        let table = self.native()?;
+        py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
             .map_err(to_py_err)
     }
 
@@ -756,7 +761,7 @@ impl PyTable {
         py: Python<'_>,
         snapshot: &PySnapshot,
         drop_stats: bool,
-    ) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+    ) -> PyResult<Vec<PyManifestEntry>> {
         Ok(execute(
             py,
             paimon::table::internal::read_snapshot_entries(
