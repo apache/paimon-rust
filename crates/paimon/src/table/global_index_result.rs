@@ -130,7 +130,7 @@ impl GlobalIndexResult {
     }
 
     pub(super) fn from_full_text_primary_key(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         snapshot_id: i64,
         candidates: Vec<super::pk_full_text_read::PrimaryKeyFullTextCandidate>,
         source_splits: &[super::pk_full_text_scan::PrimaryKeyFullTextSearchSplit],
@@ -168,11 +168,16 @@ impl GlobalIndexResult {
             })
             .collect();
         let splits = build_indexed_splits(candidates, source_splits, metric)?;
-        Self::from_indexed_splits(table, snapshot_id, positions, splits)
+        Self::from_indexed_splits(
+            Arc::new(super::SnapshotRead::new(table)),
+            snapshot_id,
+            positions,
+            splits,
+        )
     }
 
     fn from_indexed_splits(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         snapshot_id: i64,
         positions: Vec<PrimaryKeySearchPosition>,
         splits: Vec<PkVectorIndexedSplit>,
@@ -194,7 +199,7 @@ impl GlobalIndexResult {
             },
             snapshot_id: (snapshot_id != 0).then_some(snapshot_id),
             read_context: Some(IndexReadContext {
-                table: Arc::new(super::SnapshotRead::new(table)),
+                table,
                 vector_column: None,
             }),
         })
@@ -205,7 +210,7 @@ impl GlobalIndexResult {
         self.snapshot_id
     }
 
-    /// Snapshot from which the scored row IDs were selected.
+    /// Captured read context for scored rows, when available.
     pub fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
         self.source_read()?.selection.as_ref()
     }

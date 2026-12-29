@@ -19,6 +19,316 @@ use super::*;
 use paimon::spec::{should_read_pk_index_source, IndexManifest, PrimaryKeyIndexSourceMeta};
 use std::collections::HashSet;
 
+async fn full_text_table() -> Table {
+    use arrow_array::ArrayRef;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id", "pt"])
+        .partition_keys(["pt"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .option("target-file-row-num", "2")
+        .option("read.batch-size", "1")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+        ),
+        (
+            "pt",
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2])) as ArrayRef,
+        ),
+        (
+            "value",
+            Arc::new(Int32Array::from(vec![
+                Some(10),
+                Some(10),
+                None,
+                Some(20),
+                Some(20),
+            ])) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec![
+                "alpha alpha alpha",
+                "beta",
+                "alpha",
+                "alpha beta gamma",
+                "alpha",
+            ])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+
+    table
+}
+
+fn alpha_search(table: &Table) -> paimon::table::FullTextSearchBuilder<'_> {
+    let mut builder = table.new_full_text_search_builder();
+    builder
+        .with_query("text", r#"{"match":{"query":"alpha"}}"#)
+        .with_limit(1);
+    builder
+}
+
+async fn full_text_ids(stream: paimon::table::ArrowRecordBatchStream) -> Vec<i32> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_before_top_k_across_files() {
+    use paimon::spec::Predicate;
+    use paimon::table::SearchScanSplit;
+
+    let table = full_text_table().await;
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let pt = predicates.equal("pt", Datum::Int(1)).unwrap();
+    let value = predicates.equal("value", Datum::Int(20)).unwrap();
+    let baseline = alpha_search(&table)
+        .with_filter(pt.clone())
+        .with_limit(3)
+        .execute()
+        .await
+        .unwrap();
+    let hits = baseline.positions().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert!(hits[0].score > hits[2].score);
+    assert_ne!(hits[0].data_file_name, hits[2].data_file_name);
+    assert_eq!(hits[2].row_position, 1);
+
+    let mut filtered = alpha_search(&table);
+    filtered.with_filter(pt).with_filter(value);
+    let selected = filtered.new_scan().unwrap().scan().await.unwrap();
+    let [SearchScanSplit::PrimaryKey {
+        data_split,
+        payloads,
+        ..
+    }] = selected.splits()
+    else {
+        panic!("only the selected partition should remain");
+    };
+    // The first file fails the predicate, but the index spans both files.
+    assert_eq!(data_split.data_files().len(), 2);
+    assert_eq!(payloads.len(), 1);
+    let result = filtered.execute().await.unwrap();
+    let [hit] = result.positions().unwrap() else {
+        panic!("expected one hit")
+    };
+    assert_eq!(hit.data_file_name, hits[2].data_file_name);
+    assert_eq!(hit.row_position, hits[2].row_position);
+    assert_eq!(hit.score, hits[2].score);
+    assert_eq!(
+        full_text_ids(filtered.execute_read().await.unwrap()).await,
+        vec![4]
+    );
+
+    let empty = alpha_search(&table)
+        .with_filter(predicates.equal("value", Datum::Int(99)).unwrap())
+        .execute()
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.snapshot_id(), selected.snapshot_id());
+
+    // A mixed disjunction must restore the partition field for row evaluation.
+    let mixed = Predicate::or(vec![
+        predicates.equal("pt", Datum::Int(2)).unwrap(),
+        predicates.equal("value", Datum::Int(10)).unwrap(),
+    ]);
+    let stream = alpha_search(&table)
+        .with_filter(mixed)
+        .with_limit(10)
+        .execute_read()
+        .await
+        .unwrap();
+    let mut ids = full_text_ids(stream).await;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 5]);
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_reused_plans_at_their_original_snapshot() {
+    use arrow_array::{ArrayRef, Int8Array};
+    use std::sync::Arc;
+
+    let table = full_text_table().await;
+    let plan = alpha_search(&table)
+        .new_scan()
+        .unwrap()
+        .scan()
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 2);
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let mut filtered = alpha_search(&table);
+    filtered
+        .with_filter(predicates.equal("pt", Datum::Int(1)).unwrap())
+        .with_filter(predicates.equal("value", Datum::Int(20)).unwrap())
+        .with_limit(10);
+    let selected = filtered.new_scan().unwrap().scan().await.unwrap();
+    // The old winner changes value and the only previous match is deleted.
+    let changes = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 4])) as ArrayRef),
+        ("pt", Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef),
+        (
+            "value",
+            Arc::new(Int32Array::from(vec![20, 20])) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha", "alpha"])) as ArrayRef,
+        ),
+        (
+            "_VALUE_KIND",
+            Arc::new(Int8Array::from(vec![0, 3])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &changes).await;
+    compact(&table).await;
+    assert!(indexes(&table)
+        .await
+        .iter()
+        .any(|entry| entry.index_file.index_type == "DELETION_VECTORS"));
+    assert_eq!(
+        full_text_ids(filtered.execute_read().await.unwrap()).await,
+        vec![1]
+    );
+
+    let reader = filtered.new_read().unwrap();
+    for old in [plan, selected] {
+        let old_id = old.snapshot_id();
+        let old = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+        let reused = reader.read(old).await.unwrap();
+        assert_eq!(reused.snapshot_id(), old_id);
+        let stream = reused
+            .new_read_builder()
+            .with_projection(&["id"])
+            .read()
+            .await
+            .unwrap();
+        assert_eq!(full_text_ids(stream).await, vec![4]);
+        assert_eq!(
+            reused
+                .read_snapshot()
+                .and_then(|read| read.snapshot())
+                .map(|snapshot| snapshot.id()),
+            old_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_only_the_files_covered_by_fast_search() {
+    use paimon::table::{DataSplit, FullTextScanPlan, SearchScanSplit};
+
+    let table = full_text_table().await;
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let mut search = alpha_search(&table);
+    search.with_filter(predicates.equal("pt", Datum::Int(1)).unwrap());
+    let plan = search.new_scan().unwrap().scan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    let [SearchScanSplit::PrimaryKey {
+        data_split,
+        uncovered_data_files,
+        ..
+    }] = splits.as_mut_slice()
+    else {
+        panic!("expected one bucket");
+    };
+    // A missing uncovered file must never be opened for the scalar predicate.
+    let mut files = data_split.data_files().to_vec();
+    let mut missing = files[0].clone();
+    missing.file_name = "uncovered.parquet".into();
+    uncovered_data_files.push(missing.file_name.clone());
+    files.push(missing);
+    *data_split = DataSplit::builder()
+        .with_snapshot(data_split.snapshot_id())
+        .with_partition(data_split.partition().clone())
+        .with_bucket(data_split.bucket())
+        .with_bucket_path(data_split.bucket_path().to_string())
+        .with_data_files(files)
+        .build()
+        .unwrap();
+    let plan = FullTextScanPlan::new(plan.snapshot().cloned(), splits).unwrap();
+    let result = search
+        .with_filter(predicates.equal("value", Datum::Int(20)).unwrap())
+        .new_read()
+        .unwrap()
+        .read(plan)
+        .await
+        .unwrap();
+    assert_eq!(
+        full_text_ids(result.new_read_builder().read().await.unwrap()).await,
+        vec![4]
+    );
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_first_row_sources_without_deletion_vectors() {
+    use arrow_array::ArrayRef;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("merge-engine", "first-row")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha alpha", "alpha"])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("id", Datum::Int(2))
+        .unwrap();
+    let result = alpha_search(&table)
+        .with_filter(filter)
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result.positions().unwrap()[0].row_position, 1);
+}
+
 #[tokio::test]
 async fn pk_full_text_uses_the_original_batch_selection() {
     use std::collections::HashMap;

@@ -65,7 +65,24 @@ impl PlanContext {
             );
             !data.is_empty()
         });
-        if has_row_filter
+        let primary_key_field_id =
+            resolves_to_pk_full_text_path(&core, column, !table.schema().primary_keys().is_empty())
+                .then_some(field.id());
+        if has_row_filter && primary_key_field_id.is_some() {
+            // A physical position must already represent a materialized row.
+            // First-row compaction also provides this without deletion vectors.
+            let materialized = if core.deletion_vectors_enabled() {
+                !core.deletion_vectors_merge_on_read()
+            } else {
+                core.merge_engine()? == crate::spec::MergeEngine::FirstRow
+            };
+            if !materialized {
+                return Err(crate::Error::DataInvalid {
+                    message: "Primary-key full-text pre-filter requires first-row or deletion vectors without merge-on-read".into(),
+                    source: None,
+                });
+            }
+        } else if has_row_filter
             && !core.data_evolution_enabled()
             && (!table.schema().primary_keys().is_empty() || !core.row_tracking_enabled())
         {
@@ -73,9 +90,6 @@ impl PlanContext {
                 message: "Full-text row filters require a row-tracked append table".into(),
             });
         }
-        let primary_key_field_id =
-            resolves_to_pk_full_text_path(&core, column, !table.schema().primary_keys().is_empty())
-                .then_some(field.id());
         if config
             .row_range
             .as_ref()
@@ -213,7 +227,7 @@ impl FullTextScan {
         let (partition_filter, _) = bind_filters(&self.table, self.context.filter.as_ref())?;
         if let Some(field_id) = self.context.primary_key_field_id {
             let (plan, snapshot) =
-                PrimaryKeyFullTextScan::new(&self.table, field_id, self.context.filter.clone())
+                PrimaryKeyFullTextScan::new(&self.table, field_id, partition_filter)
                     .plan()
                     .await?;
             let splits = plan

@@ -314,27 +314,21 @@ async fn build_bucket_dv_map(
     reader: &DataFileReader,
     split: &PkVectorSearchSplit,
 ) -> crate::Result<HashMap<String, Arc<DeletionVector>>> {
-    let factory = reader.build_split_dv_factory(&split.data_split).await?;
-    let mut names: Vec<&str> = split
+    let active = split
         .active_files
         .iter()
-        .map(|f| f.file_name.as_str())
-        .collect();
-    for segment in &split.ann_segments {
-        for source in segment.source_meta.source_files() {
-            names.push(source.file_name());
-        }
-    }
-    let mut dvs = HashMap::new();
-    for name in names {
-        if dvs.contains_key(name) {
-            continue;
-        }
-        if let Some(dv) = DataFileReader::deletion_vector_for_file(factory.as_ref(), name) {
-            dvs.insert(name.to_string(), dv);
-        }
-    }
-    Ok(dvs)
+        .map(|file| file.file_name.as_str());
+    let indexed = split
+        .ann_segments
+        .iter()
+        .flat_map(|segment| segment.source_meta.source_files())
+        .map(|source| source.file_name());
+    super::pk_search_filter::bucket_deletion_vectors(
+        reader,
+        &split.data_split,
+        active.chain(indexed),
+    )
+    .await
 }
 
 /// Read orchestrator for the PK-table vector search path. Mirrors Java

@@ -134,6 +134,7 @@ mod pk_full_text_scan;
 mod pk_index_maintenance;
 mod pk_index_options;
 mod pk_index_schema;
+pub(crate) mod pk_search_filter;
 mod pk_search_position;
 mod pk_search_ranker;
 mod pk_sorted_index_scan;
