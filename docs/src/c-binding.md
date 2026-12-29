@@ -632,6 +632,46 @@ the same projection rules as current-state audit reads, including system-only
 projections. Index score projection is unsupported. Apply residual predicates
 and the final limit in the caller.
 
+## Streaming Binlog Reads
+
+Use `paimon_table_read_to_streaming_binlog_arrow(read, plan, offset, length, mode)`
+to pack events from complete streaming DataSplits. Use the same base-table
+read, split import, resolved `"delta"` or `"changelog"` mode and ownership
+rules as in [Streaming Audit Reads](#streaming-audit-reads). For example,
+the worker above can replace the audit call with
+
+```c
+paimon_result_record_batch_reader result =
+    paimon_table_read_to_streaming_binlog_arrow(
+        read, imported.plan, 0, 1, mode);
+```
+
+Each projected user column is a list. Following Java 2.1.0
+`PackChangelogReader`, a `-U` consumes the next physical row in the same
+split, even across files or Arrow batches. The reader preserves adjacency
+without matching keys or checking the next kind. A final `-U` stays a
+singleton. Other unpaired rows are also singletons, including a null value
+as `[null]`. Only the stored events are available, so Delta cannot recover
+before images already merged by the writer.
+
+| Input rows in one split (kind, sequence, value) | `rowkind` | `_SEQUENCE_NUMBER` | `value` |
+| --- | --- | --- | --- |
+| `(-U, 2, a)`, `(+U, 3, b)` | `+U` | 2 | `[a, b]` |
+| `(-U, 4, b)`, `(+U, 5, null)` | `+U` | 4 | `[b, null]` |
+| `(-D, 6, c)` | `-D` | 6 | `[c]` |
+
+The last image supplies scalar `rowkind`. When enabled, the first image
+supplies scalar `_SEQUENCE_NUMBER`. An empty projection retains only the
+system fields. Use an unfiltered read and apply filters and limits to packed
+output. A filter or physical row range could remove one image and pair
+unrelated rows. Filtered reads, physical row ranges, deletion vectors and
+index score projections are rejected. Plan without an input limit.
+
+The current-state `binlog` system read still wraps each value in a singleton.
+To inspect the list schema before reading, open that system read on the base
+table without incremental options and use
+`paimon_system_read_export_arrow_schema` with the corresponding projection.
+
 ## Projection and Predicates
 
 Projection uses a null-terminated array of column names:

@@ -507,7 +507,7 @@ fn streaming_audit_executes_only_imported_delta_and_changelog_events() {
 }
 
 #[test]
-fn streaming_audit_reads_append_only_delta_system_columns_and_empty_ranges() {
+fn streaming_logs_read_append_only_delta_system_columns_and_empty_ranges() {
     let path = "memory:/ffi_audit_delta";
     let io = memory_file_io();
     setup_table_dirs(&io, path);
@@ -570,6 +570,23 @@ fn streaming_audit_reads_append_only_delta_system_columns_and_empty_ranges() {
                 .unwrap();
             assert!(kinds.iter().all(|kind| kind == Some("+I")));
         }
+        let binlog = |read, offset| {
+            paimon_table_read_to_streaming_binlog_arrow(
+                read,
+                plan.plan,
+                offset,
+                usize::MAX,
+                c"delta".as_ptr(),
+            )
+        };
+        let result = binlog(read, usize::MAX);
+        assert!(result.error.is_null());
+        assert!(batches(result.reader).is_empty());
+        let result = binlog(read, 0);
+        assert!(result.error.is_null());
+        let output = batches(result.reader);
+        assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+        assert!(output.iter().all(|batch| batch.num_columns() == 1));
         assert!(paimon_read_builder_with_index_score(builder, c"score".as_ptr()).is_null());
         let scored = paimon_read_builder_new_read(builder).read;
         let result = paimon_table_read_to_streaming_audit_log_arrow(
@@ -584,6 +601,16 @@ fn streaming_audit_reads_append_only_delta_system_columns_and_empty_ranges() {
         assert!(error_message(result.error).contains("index scores"));
         paimon_error_free(result.error);
         paimon_table_read_free(scored);
+        assert!(paimon_read_builder_with_index_score(builder, ptr::null()).is_null());
+        let predicate = build_predicate_equal(handle, "id", 2);
+        assert!(paimon_read_builder_with_filter(builder, predicate).is_null());
+        let filtered = paimon_read_builder_new_read(builder).read;
+        let result = binlog(filtered, 0);
+        assert!(result.reader.is_null());
+        assert!(!result.error.is_null());
+        assert!(error_message(result.error).contains("after binlog pairing"));
+        paimon_error_free(result.error);
+        paimon_table_read_free(filtered);
         paimon_table_read_free(read);
         paimon_plan_free(plan.plan);
         paimon_table_scan_free(scan);
@@ -593,7 +620,7 @@ fn streaming_audit_reads_append_only_delta_system_columns_and_empty_ranges() {
 }
 
 #[test]
-fn streaming_audit_rejects_unresolved_modes_and_current_state_splits() {
+fn streaming_logs_reject_unresolved_modes_and_current_state_splits() {
     unsafe {
         let table = wrap_table(audit_table(false));
         let builder = paimon_table_new_read_builder(table).read_builder;
@@ -609,15 +636,134 @@ fn streaming_audit_rejects_unresolved_modes_and_current_state_splits() {
             (read, plan, c"unknown".as_ptr(), "resolved"),
             (read, plan, delta, "streaming DataSplits"),
         ] {
-            let result = paimon_table_read_to_streaming_audit_log_arrow(read, plan, 0, 1, mode);
-            assert!(result.reader.is_null());
-            assert!(!result.error.is_null());
-            assert!(error_message(result.error).contains(expected));
-            paimon_error_free(result.error);
+            for result in [
+                paimon_table_read_to_streaming_audit_log_arrow(read, plan, 0, 1, mode),
+                paimon_table_read_to_streaming_binlog_arrow(read, plan, 0, 1, mode),
+            ] {
+                assert!(result.reader.is_null());
+                assert!(!result.error.is_null());
+                assert!(error_message(result.error).contains(expected));
+                paimon_error_free(result.error);
+            }
         }
         paimon_table_read_free(read);
         paimon_plan_free(plan);
         paimon_read_builder_free(builder);
         unwrap_table(table);
     }
+}
+
+#[test]
+fn streaming_binlog_packs_imported_updates_and_keeps_first_sequence() {
+    use arrow_array::ListArray;
+
+    let table =
+        pk_table(true, "input").copy_with_options([("read.batch-size".into(), "1".into())].into());
+    let changes = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2, 3])) as ArrayRef,
+        ),
+        (
+            "name",
+            Arc::new(StringArray::from(vec![
+                Some("old"),
+                Some("new"),
+                Some("new"),
+                None,
+                Some("gone"),
+                None,
+            ])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_data_rust(&table, &[with_kinds(changes, vec![1, 2, 1, 2, 3, 0])]);
+    let plan = crate::runtime()
+        .block_on(
+            table
+                .new_read_builder()
+                .new_incremental_scan(paimon::IncrementalScanMode::Changelog, 0, 1)
+                .plan(),
+        )
+        .unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    let bytes = plan.data_splits()[0].serialize_split_v1().unwrap();
+    let (output, system) = unsafe {
+        let imported = paimon_plan_from_split_bytes(bytes.as_ptr(), bytes.len());
+        assert!(imported.error.is_null());
+        drop(bytes);
+        let handle = wrap_table(table);
+        let builder = paimon_table_new_read_builder(handle).read_builder;
+        let execute = |projection: &[*const std::ffi::c_char]| {
+            assert!(paimon_read_builder_with_projection(builder, projection.as_ptr()).is_null());
+            let read = paimon_read_builder_new_read(builder);
+            assert!(read.error.is_null());
+            let result = paimon_table_read_to_streaming_binlog_arrow(
+                read.read,
+                imported.plan,
+                0,
+                usize::MAX,
+                c"changelog".as_ptr(),
+            );
+            assert!(result.error.is_null(), "{}", error_message(result.error));
+            paimon_table_read_free(read.read);
+            result.reader
+        };
+        let cancelled = execute(&[c"name".as_ptr(), ptr::null()]);
+        let first = paimon_record_batch_reader_next(cancelled);
+        assert!(first.error.is_null());
+        assert!(!first.batch.array.is_null());
+        paimon_record_batch_reader_free(cancelled);
+        paimon_arrow_batch_free(first.batch);
+        let projected = execute(&[c"name".as_ptr(), ptr::null()]);
+        let system = execute(&[ptr::null()]);
+        paimon_plan_free(imported.plan);
+        paimon_read_builder_free(builder);
+        unwrap_table(handle);
+        (batches(projected), batches(system))
+    };
+    let mut rows = Vec::new();
+    for batch in &output {
+        assert_eq!(batch.num_columns(), 3);
+        assert_eq!(batch.schema().field(2).name(), "name");
+        let kinds = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let seq = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let names = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        for i in 0..batch.num_rows() {
+            assert!(names.is_valid(i));
+            let items = names.value(i);
+            let values = items.as_any().downcast_ref::<StringArray>().unwrap();
+            rows.push((
+                kinds.value(i),
+                seq.value(i),
+                values
+                    .iter()
+                    .map(|v| v.map(str::to_owned))
+                    .collect::<Vec<_>>(),
+            ));
+        }
+    }
+    assert_eq!(
+        rows,
+        [
+            ("+U", 0, vec![Some("old".into()), Some("new".into())]),
+            ("+U", 2, vec![Some("new".into()), None]),
+            ("-D", 4, vec![Some("gone".into())]),
+            ("+I", 5, vec![None]),
+        ]
+    );
+    assert_eq!(system.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+    assert!(system.iter().all(|batch| batch.num_columns() == 2));
 }
