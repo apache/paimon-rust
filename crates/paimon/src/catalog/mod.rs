@@ -313,7 +313,7 @@ use crate::table::{ObjectTable, Table};
 pub enum LoadedTable {
     /// A constructed Paimon table (boxed: far larger than the other variant).
     Paimon(Box<Table>),
-    /// A native read-only object table.
+    /// A native object table for listing files and uploading objects.
     Object(ObjectTable),
     /// A table that needs a registered external engine.
     External(ExternalTableMetadata),

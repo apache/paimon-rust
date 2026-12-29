@@ -3195,6 +3195,48 @@ async fn test_load_table_constructs_native_object_table() {
 }
 
 #[tokio::test]
+async fn managed_object_table_upload_uses_catalog_location() {
+    use paimon::catalog::LoadedTable;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = setup_catalog(vec!["default"]).await;
+    let schema = Schema::builder()
+        .option("type", "object-table")
+        .build()
+        .unwrap();
+    ctx.server
+        .add_table_with_schema("default", "objects", schema, dir.path().to_str().unwrap());
+    ctx.server.set_table_external("default", "objects", false);
+    let id = Identifier::new("default", "objects");
+    let LoadedTable::Object(objects) = ctx.catalog.load_table(&id).await.unwrap() else {
+        panic!("expected an object table");
+    };
+    objects
+        .write_object("step/model.bin", bytes::Bytes::from_static(b"weights"))
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("step/model.bin")).unwrap(),
+        b"weights"
+    );
+    let entries = objects.list_objects().await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].path(), "step/model.bin");
+    assert_eq!(entries[0].length(), 7);
+
+    // Generic file-store metadata writes must remain disabled.
+    let table = ctx.catalog.get_table(&id).await.unwrap();
+    let output = table
+        .file_io()
+        .new_output(&format!("{}/snapshot/x", table.location()))
+        .unwrap();
+    assert!(matches!(
+        output.writer().await,
+        Err(paimon::Error::Unsupported { .. })
+    ));
+}
+
+#[tokio::test]
 async fn test_load_table_fails_closed_on_query_auth() {
     let ctx = setup_catalog(vec!["default"]).await;
     let schema = Schema::builder()

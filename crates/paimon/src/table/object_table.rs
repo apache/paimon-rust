@@ -18,12 +18,13 @@
 use std::sync::Arc;
 
 use crate::catalog::Identifier;
-use crate::io::{FileIO, FileIOProvider};
+use crate::io::{FileIO, FileIOProvider, FileWrite};
 use crate::spec::{
     BigIntType, CoreOptions, DataField, DataType, Schema, TableSchema, TableType, VarCharType,
     PATH_OPTION,
 };
 use crate::{Error, Result};
+use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
@@ -64,7 +65,8 @@ impl ObjectEntry {
     }
 }
 
-/// Read-only view over the files below a configured object location.
+/// Access to files below a configured object location. Object writes do not
+/// create Paimon snapshots or change the file-store metadata.
 #[derive(Debug, Clone)]
 pub struct ObjectTable {
     file_io: FileIO,
@@ -238,6 +240,41 @@ impl ObjectTable {
         ]
     }
 
+    /// Upload a complete object. Existing objects may be overwritten.
+    /// See [`Self::new_writer`] for path requirements and streaming uploads.
+    pub async fn write_object(&self, path: &str, data: Bytes) -> Result<()> {
+        let mut writer = self.new_writer(path).await?;
+        writer.write(data).await?;
+        writer.close().await
+    }
+
+    /// Open a streaming upload under this table's location. Call `close` to
+    /// finish the upload. Existing objects may be overwritten.
+    ///
+    /// Use a slash-separated relative key, e.g. `step_1/rank_0.bin`. Empty
+    /// components, dot segments, and the catalog's schema directory are reserved.
+    pub async fn new_writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
+        // Filesystem catalogs can store the table schema alongside its objects.
+        let first = path.split('/').next().unwrap_or_default();
+        if first.contains(':')
+            || first.eq_ignore_ascii_case("schema")
+            || path.contains(['\\', '\0'])
+            || path.trim() != path
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(Error::ConfigInvalid {
+                message: format!("Invalid relative object path: {path:?}"),
+            });
+        }
+
+        let root = self.location.strip_suffix('/').unwrap_or(&self.location);
+        let full_path = format!("{root}/{path}");
+        if let Some((parent, _)) = full_path.rsplit_once('/') {
+            self.file_io.mkdirs_for_write(parent).await?;
+        }
+        self.file_io.new_output(&full_path)?.writer().await
+    }
+
     /// Recursively list all files under the object location.
     pub async fn list_objects(&self) -> Result<Vec<ObjectEntry>> {
         self.list_objects_with_limit(None).await
@@ -332,8 +369,6 @@ fn object_entry_from_status(
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-
     use super::*;
 
     #[test]
@@ -348,12 +383,6 @@ mod tests {
         let location = "memory:/objects/";
         let file_io = FileIO::from_path(location).unwrap().build().unwrap();
         let name = "视频 %2F#1?.txt";
-        file_io
-            .new_output(&format!("{location}nested/{name}"))
-            .unwrap()
-            .write(Bytes::from_static(b"x"))
-            .await
-            .unwrap();
         let schema = Schema::builder()
             .option("type", "object-table")
             .option(PATH_OPTION, location)
@@ -366,10 +395,57 @@ mod tests {
         )
         .unwrap();
 
+        table
+            .write_object(&format!("nested/{name}"), Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+
         let entries = table.list_objects().await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path(), format!("nested/{name}"));
         assert_eq!(entries[0].name(), name);
+    }
+
+    #[tokio::test]
+    async fn reject_invalid_upload_paths_before_writing() {
+        let location = "memory:/objects";
+        let schema = Schema::builder()
+            .option("type", "object-table")
+            .option(PATH_OPTION, location)
+            .build()
+            .unwrap();
+        let table = ObjectTable::try_new(
+            FileIO::from_path(location).unwrap().build().unwrap(),
+            Identifier::new("db", "objects"),
+            &TableSchema::new(0, &schema),
+        )
+        .unwrap();
+        for path in [
+            "",
+            "/",
+            "/abs",
+            "a/",
+            "a//b",
+            ".",
+            "..",
+            "a/./b",
+            "a/../b",
+            r"a\..\b",
+            "C:/file",
+            "oss://another/key",
+            "file:/tmp/key",
+            "schema/schema-0",
+            "key ",
+            "a\0b",
+        ] {
+            assert!(
+                matches!(
+                    table.new_writer(path).await,
+                    Err(Error::ConfigInvalid { .. })
+                ),
+                "{path:?}"
+            );
+        }
     }
 
     #[tokio::test]

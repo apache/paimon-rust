@@ -599,6 +599,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn object_table_uploads_share_token_refresh() {
+        use crate::spec::{Schema, TableSchema, PATH_OPTION};
+        use crate::table::ObjectTable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let location = dir.path().to_str().unwrap();
+        let (options, api, requests, server) = token_api().await;
+        let identifier = Identifier::new("database", "table");
+        let provider = Arc::new(RESTTokenFileIO::new(
+            identifier.clone(),
+            location.into(),
+            options.clone(),
+            api,
+            None,
+            file_io_cache(&options),
+        ));
+        let schema = Schema::builder()
+            .option("type", "object-table")
+            .option(PATH_OPTION, location)
+            .build()
+            .unwrap();
+        let table = ObjectTable::try_new(
+            provider.build_file_io().await.unwrap(),
+            identifier,
+            &TableSchema::new(0, &schema),
+        )
+        .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // The initial token is already inside the refresh window.
+        let mut uploads = tokio::task::JoinSet::new();
+        for rank in 0..8u8 {
+            let table = table.clone();
+            uploads.spawn(async move {
+                let mut writer = table.new_writer(&format!("step/rank_{rank}")).await?;
+                writer.write(Bytes::from_static(b"part")).await?;
+                writer.write(Bytes::from(vec![rank])).await?;
+                writer.close().await
+            });
+        }
+        while let Some(result) = uploads.join_next().await {
+            result.unwrap().unwrap();
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        for rank in 0..8u8 {
+            let data = std::fs::read(dir.path().join(format!("step/rank_{rank}"))).unwrap();
+            assert_eq!(data, [b'p', b'a', b'r', b't', rank]);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn test_file_io_refreshes_expiring_token() {
         let table_directory = tempfile::tempdir().unwrap();
         let file_path = table_directory.path().join("data");

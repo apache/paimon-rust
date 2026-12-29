@@ -600,6 +600,32 @@ let tables = catalog.list_tables("my_db").await?;
 let table = catalog.get_table(&identifier).await?;
 ```
 
+### Upload files to an object table
+
+Use `load_table` to access an existing writable object table. Pass a relative
+object key under the table location. The table's FileIO handles storage access.
+
+```rust
+use bytes::Bytes;
+use paimon::catalog::{Catalog, Identifier, LoadedTable};
+
+let id = Identifier::new("my_db", "checkpoints");
+let LoadedTable::Object(objects) = catalog.load_table(&id).await? else {
+    panic!("expected an object table");
+};
+
+let mut writer = objects.new_writer("step_1/rank_0.bin").await?;
+writer.write(Bytes::from_static(b"first chunk")).await?;
+writer.write(Bytes::from_static(b"second chunk")).await?;
+writer.close().await?;
+
+objects.write_object("step_1/notes.txt", Bytes::from_static(b"example")).await?;
+```
+
+Each upload writes one object and may replace an existing key. Use distinct keys
+for concurrent writers. Uploads do not create a Paimon snapshot or publish a
+group of files atomically. A writer uses the credentials resolved when it opens.
+
 ### Generated-column metadata
 
 A Java-created table stores each generated column's SQL expression in the
