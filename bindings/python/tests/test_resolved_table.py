@@ -51,12 +51,20 @@ def _read(table, predicate=None):
     return plan.snapshot_id(), pa.Table.from_batches(batches).to_pylist() if batches else []
 
 
-@pytest.mark.parametrize("source", ["catalog", "path", "schema"])
+@pytest.mark.parametrize("source", ["catalog", "hive", "path", "schema"])
 def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, source):
     root, schema = resolved_source
     if source == "catalog":
         catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
         table = catalog.get_table("db.t")
+    elif source == "hive":
+        catalog = PaimonCatalog({
+            "metastore": "hive",
+            "uri": "thrift://127.0.0.1:9083",
+            "warehouse": str(root.parent.parent),
+            "local-cache.enabled": "true",
+        })
+        table = Table.from_path(str(root))._with_catalog(catalog)
     elif source == "path":
         table = Table.from_path(str(root))
     else:

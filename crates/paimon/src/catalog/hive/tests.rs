@@ -29,6 +29,12 @@ fn options(path: &str) -> Options {
     options
 }
 
+#[test]
+fn table_location_preserves_root() {
+    assert_eq!(table_location("/"), "/");
+    assert_eq!(table_location("oss://bucket/t/"), "oss://bucket/t");
+}
+
 #[tokio::test]
 async fn factory_and_read_only_ddl() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
@@ -92,6 +98,8 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     ));
     hms.sd.output_format = "org.apache.paimon.hive.mapred.PaimonOutputFormat".into();
     let view = hive.open_table(&id, hms.clone()).await?;
+    assert!(!view.hive_external);
+    hms.table_type = "EXTERNAL_TABLE".into();
     assert_eq!(view.location(), table.location());
     assert_batch(&view, &batch).await?;
 
@@ -129,6 +137,7 @@ async fn registered_table_reads_paimon_files_and_branches() -> Result<()> {
     let cached = hive.open_table(&id, hms).await?;
     assert_eq!(cached.location(), table.location());
     assert!(cached.file_io().has_local_cache());
+    assert!(cached.hive_external);
     assert_batch(&cached, &batch).await?;
     Ok(())
 }
