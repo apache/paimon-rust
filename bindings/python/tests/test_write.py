@@ -79,9 +79,12 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
     schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
                   primaryKeys=["id"], partitionKeys=[], options={"bucket": "1", "merge-engine": "sparse-update"})
     catalog.create_table("db.t", json.dumps(schema))
-    value = catalog.get_table("db.t").schema()
-    assert [field.name() for field in value.data_file_fields()] == ["id", "v", "_SPARSE_UPDATE"]
-    assert [field.name() for field in value.fields()] == ["id", "v"]
+    table = catalog.get_table("db.t")
+    layout = table._file_layout(0)
+    assert layout["keys"] == ["id"]
+    assert layout["values"] == ["id", "v", "_SPARSE_UPDATE"]
+    assert [field["name"] for field in layout["fields"]] == layout["values"]
+    assert [field.name() for field in table.schema().fields()] == ["id", "v"]
 
 
 @pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])

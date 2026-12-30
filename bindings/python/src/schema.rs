@@ -60,15 +60,6 @@ impl PyTableSchema {
             .collect()
     }
 
-    /// Physical value fields for a file with implicit write columns.
-    fn data_file_fields(&self) -> Vec<PyDataField> {
-        self.inner
-            .data_file_fields(None)
-            .into_iter()
-            .map(PyDataField::new)
-            .collect()
-    }
-
     fn partition_keys(&self) -> Vec<String> {
         self.inner.partition_keys().to_vec()
     }

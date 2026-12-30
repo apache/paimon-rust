@@ -23,7 +23,10 @@
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
 mod manifest;
-pub use manifest::{read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries};
+pub use manifest::{
+    file_layout, read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries,
+    FileLayout,
+};
 
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};

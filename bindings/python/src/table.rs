@@ -939,6 +939,15 @@ impl PyTable {
         .collect())
     }
 
+    /// Resolve the key and value layout once per file schema for metadata readers.
+    fn _file_layout<'py>(&self, py: Python<'py>, schema_id: i64) -> PyResult<Bound<'py, PyAny>> {
+        let layout = execute(
+            py,
+            paimon::table::internal::file_layout(self.native()?, schema_id),
+        )?;
+        Ok(pythonize::pythonize(py, &layout)?)
+    }
+
     fn data_file_paths(
         &self,
         py: Python<'_>,

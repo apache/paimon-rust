@@ -197,13 +197,6 @@ impl TableSchema {
                 .filter_map(|name| self.fields.iter().find(|f| f.name() == name).cloned())
                 .collect();
         }
-        if !self.primary_keys.is_empty()
-            && is_sparse_update_option(self.options.get(MERGE_ENGINE_OPTION))
-        {
-            let mut fields = self.fields.clone();
-            fields.push(sparse_update_data_field());
-            return fields;
-        }
         let options = CoreOptions::new(&self.options);
         if !options.data_evolution_enabled()
             || !options.data_evolution_write_cols_optimization_enabled()
@@ -1779,17 +1772,6 @@ pub(crate) const SPARSE_UPDATE_FIELD_NAME: &str = "_SPARSE_UPDATE";
 pub(crate) const SPARSE_UPDATE_FIELD_ID: i32 = i32::MAX - 6;
 
 pub const ROW_KIND_FIELD_NAME: &str = "rowkind";
-
-pub(crate) fn sparse_update_data_field() -> DataField {
-    DataField::new(
-        SPARSE_UPDATE_FIELD_ID,
-        SPARSE_UPDATE_FIELD_NAME.into(),
-        DataType::VarBinary(
-            crate::spec::VarBinaryType::try_new(false, crate::spec::VarBinaryType::MAX_LENGTH)
-                .unwrap(),
-        ),
-    )
-}
 
 /// A row's global id. Nullable: a data file lacking `first_row_id` yields nulls.
 pub(crate) fn row_id_data_field() -> DataField {

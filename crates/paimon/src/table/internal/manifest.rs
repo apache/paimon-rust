@@ -23,6 +23,39 @@ use crate::spec::{
 };
 use futures::{stream, StreamExt, TryStreamExt};
 
+/// Column names are ordered as stored in the manifest's binary statistics.
+/// Explicit value_stats_cols and write_cols can also reference dedicated fields.
+#[derive(serde::Serialize)]
+pub struct FileLayout {
+    fields: Vec<crate::spec::DataField>,
+    keys: Vec<String>,
+    values: Vec<String>,
+}
+
+pub async fn file_layout(table: &Table, schema_id: i64) -> crate::Result<FileLayout> {
+    let historical;
+    let schema = if table.schema().id() == schema_id {
+        table.schema()
+    } else {
+        historical = table.schema_manager().schema(schema_id).await?;
+        historical.as_ref()
+    };
+    let mut fields = schema.fields().to_vec();
+    let mut values = schema.data_file_fields(None);
+    if !schema.primary_keys().is_empty()
+        && schema.core_options().merge_engine()? == crate::spec::MergeEngine::SparseUpdate
+    {
+        let metadata = super::super::sparse_update::storage_field();
+        fields.push(metadata.clone());
+        values.push(metadata);
+    }
+    Ok(FileLayout {
+        fields,
+        keys: schema.trimmed_primary_keys(),
+        values: values.iter().map(|field| field.name().to_owned()).collect(),
+    })
+}
+
 fn path(table: &Table, name: &str) -> crate::Result<String> {
     CoreOptions::new(table.schema().options()).ensure_read_authorized()?;
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
