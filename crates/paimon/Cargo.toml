@@ -74,7 +74,7 @@ storage-azdls = [
 ]
 storage-obs = ["dep:opendal-http-transport-reqwest", "dep:opendal-service-obs"]
 storage-gcs = ["dep:opendal-http-transport-reqwest", "dep:opendal-service-gcs"]
-storage-hdfs = ["dep:opendal-service-hdfs-native"]
+storage-hdfs = ["dep:opendal-service-hdfs-native", "dep:quick-xml"]
 storage-jindo = ["storage-oss"]
 storage-oss-cpp = ["storage-oss"]
 

@@ -50,8 +50,25 @@ Available storage features:
 | `storage-azdls`  | Azure Data Lake Storage Gen2 |
 | `storage-obs`    | Huawei Cloud OBS |
 | `storage-gcs`    | Google Cloud Storage |
-| `storage-hdfs`   | HDFS             |
+| `storage-hdfs`   | HDFS and ViewFS  |
 | `storage-all`    | All of the above |
+
+### HDFS and ViewFS
+
+The `storage-hdfs` feature resolves `hdfs:///path` using `fs.defaultFS`.
+For an HA nameservice, supply `dfs.ha.namenodes.<service>` and the corresponding
+`dfs.namenode.rpc-address.<service>.<node>` settings. FileIO reads `core-site.xml`
+and `hdfs-site.xml` from `$HADOOP_HOME/conf`, `$HADOOP_HOME/etc/hadoop`,
+`HADOOP_CONF_DIR`, and `hadoop-conf-dir` in increasing priority.
+PyPaimon's `hdfs.conf-dir` is also accepted. Explicit Hadoop settings,
+including `hadoop.` overrides such as `hadoop.fs.defaultFS`, override
+the XML values.
+
+For example, `fs.viewfs.mounttable.prod.link./events=hdfs://ns1/warehouse`
+maps `viewfs://prod/events/day=1` to `hdfs://ns1/warehouse/day=1`.
+The longest matching mount wins. Set `fs.viewfs.mounttable.prod.linkFallback`
+to an HDFS URI to route unmatched paths. Listings retain the ViewFS URI.
+Only HDFS targets are supported. A rename must stay within one physical root.
 
 ## Reusing a storage backend
 
