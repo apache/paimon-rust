@@ -358,6 +358,41 @@ async fn local_blob_writers_flush_without_a_consumer() {
 }
 
 #[tokio::test]
+async fn open_ended_http_reference_reads_one_response_to_eof() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let app = axum::Router::new().route(
+        "/source",
+        axum::routing::get(move || {
+            let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    "xxfirst"
+                } else {
+                    "xxsecond"
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}/source", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let output = Arc::new(Mutex::new(OutputState::default()));
+    let mut writer = writer(BlobFieldKind::Scalar, &output).with_copy_buffer_size(2);
+    writer.file_io = Some(FileIOBuilder::new("memory").build().unwrap());
+    let descriptor = BlobDescriptor::new(uri, 2, -1).serialize();
+    let length = writer.write_scalar(&descriptor).await.unwrap();
+    server.abort();
+
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(length, 5);
+    let output = output.lock().unwrap();
+    assert_eq!(&output.bytes[4..9], b"first");
+    assert_eq!(output.writes, [4, 2, 2, 1, 8, 4]);
+}
+
+#[tokio::test]
 async fn copy_buffer_bounds_inline_and_descriptor_payload_chunks() {
     let io = FileIOBuilder::new("memory").build().unwrap();
     let source = "memory:/blob-consumer-copy-source";
