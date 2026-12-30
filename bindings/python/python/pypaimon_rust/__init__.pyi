@@ -616,6 +616,13 @@ class TableRead:
         File paths are dictionary encoded. Raises MemoryError if projected metadata exceeds max_bytes.
         """
         ...
+    def read_plans(self, plans: Sequence[Plan], *, parallelism: int | None = None) -> List[RecordBatchReader]:
+        """Return one reader per plan in input order, with a separate limit per plan.
+
+        Compatible primary-key lookups can share reads of the same file.
+        Set parallelism to a positive split worker count per reader.
+        """
+        ...
     def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.

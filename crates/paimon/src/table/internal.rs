@@ -35,6 +35,7 @@ pub use super::chunk_shuffle::PythonRandom;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
+pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
@@ -298,6 +299,14 @@ pub fn new_system_read_with_catalog_location(
     catalog_location: &str,
 ) -> crate::Result<SystemRead> {
     SystemRead::new(table.clone(), name, Some(catalog_location))
+}
+
+/// Compare the roots retained by a writer and committer using Java Path
+/// resolution, preserving URI authorities and literal path characters.
+pub fn same_table_location(left: &str, right: &str) -> bool {
+    left == right
+        || crate::spec::data_file_path(left, Some("."))
+            == crate::spec::data_file_path(right, Some("."))
 }
 
 /// Final location of a staged Format Table file. Ordinary manifest messages
