@@ -38,26 +38,6 @@ fn invalid(message: impl Into<String>) -> crate::Error {
     }
 }
 
-/// Validate Python builder settings without opening a writer or selecting a snapshot.
-pub fn normalize_update_columns(
-    schema: &crate::spec::TableSchema,
-    mut columns: Vec<String>,
-) -> crate::Result<Option<Vec<String>>> {
-    let fields = schema.fields();
-    let mut seen = HashSet::new();
-    let names = fields
-        .iter()
-        .map(|field| field.name())
-        .collect::<HashSet<_>>();
-    for name in &columns {
-        if !names.contains(name.as_str()) {
-            return Err(invalid(format!("Column {name} is not in table schema.")));
-        }
-    }
-    columns.retain(|name| seen.insert(name.clone()));
-    Ok((columns.len() != fields.len()).then_some(columns))
-}
-
 /// Configured update operations for one table and commit user.
 ///
 /// Like PyPaimon's batch and stream update objects, this object can prepare
@@ -172,8 +152,25 @@ impl TableUpdate {
     /// Select columns to update when a key or row ID matches. Duplicate names
     /// are removed in first-occurrence order, as in PyPaimon.
     pub fn with_update_type(&mut self, update_cols: Vec<String>) -> crate::Result<&mut Self> {
-        self.update_cols = normalize_update_columns(self.target.schema(), update_cols)?;
+        let fields = self.target.schema().fields();
+        let names: HashSet<_> = fields.iter().map(|field| field.name()).collect();
+        let mut seen = HashSet::new();
+        let mut columns = Vec::new();
+        for name in update_cols {
+            if !names.contains(name.as_str()) {
+                return Err(invalid(format!("Column {name} is not in table schema.")));
+            }
+            if seen.insert(name.clone()) {
+                columns.push(name);
+            }
+        }
+        self.update_cols = (columns.len() != fields.len()).then_some(columns);
         Ok(self)
+    }
+
+    /// The configured projection. A full projection uses the default column selection.
+    pub fn update_columns(&self) -> Option<&[String]> {
+        self.update_cols.as_deref()
     }
 
     fn all_fields(&self) -> Vec<String> {

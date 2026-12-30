@@ -20,6 +20,7 @@
 use crate::spec::{ManifestEntry, Snapshot};
 use crate::Result;
 use async_trait::async_trait;
+use std::sync::Arc;
 
 /// The committed snapshot and its data-file delta, after row tracking assignment.
 ///
@@ -42,4 +43,10 @@ pub struct CommitCallbackContext {
 #[async_trait]
 pub trait CommitCallback: Send + Sync {
     async fn call(&self, context: &CommitCallbackContext) -> Result<()>;
+
+    /// Callbacks that retain a notification can share it without cloning its file delta.
+    /// The default keeps the borrowed callback contract for synchronous consumers.
+    async fn call_shared(&self, context: &Arc<CommitCallbackContext>) -> Result<()> {
+        self.call(context).await
+    }
 }

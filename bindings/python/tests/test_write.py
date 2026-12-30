@@ -67,15 +67,24 @@ def test_import_commit_file_rows():
                 partition, 3, files, index, total_buckets=None, check_from_snapshot=None)
 
 
-def test_write_input_layout_tracks_routing_and_delete_fields(tmp_path):
+def test_writer_schema_tracks_projection_and_delete_fields(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.wdb")
     ctx.sql("CREATE TABLE paimon.wdb.t (id INT, seq BIGINT, op STRING, PRIMARY KEY (id)) "
             "WITH ('bucket' = '2', 'sequence.field' = 'seq', 'rowkind.field' = 'op')")
     table = _get_table(str(tmp_path))
-    assert table._write_input_layout() == (["id", "op"], ["id", "seq"])
-    assert table.copy({"ignore-delete": "true"})._write_input_layout() == (["id", "op"], [])
+    for ignored in (False, True):
+        target = table.copy({"ignore-delete": "true"}) if ignored else table
+        for builder in (target.new_batch_write_builder(), target.new_stream_write_builder()):
+            writer = builder.new_write()
+            try:
+                schema = writer.input_schema()
+                assert schema.names == ["id", "seq", "op"]
+                assert schema.field("id").nullable == ignored
+                assert schema.field("op").nullable
+            finally:
+                writer.close()
 
 
 @pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
@@ -282,11 +291,14 @@ def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     table = _get_table(str(tmp_path))
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
+    assert writer.with_write_type(["id"]) is writer
+    assert writer.input_schema().names == ["id", "pt"]
     assert writer.with_write_type(["id", "pt"]) is writer
     empty = pa.record_batch(
         [pa.array([], type=pa.int32()), pa.array([], type=pa.string())], names=["id", "pt"])
     writer.write_arrow(empty)
     assert writer.with_write_type(["name", "pt"]) is writer
+    assert writer.input_schema().names == ["name", "pt"]
     assert writer.with_write_type(["id", "pt"]) is writer
     for columns in [[], ["missing"], ["id", "id"]]:
         with pytest.raises(ValueError):
@@ -327,6 +339,7 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
     schema = pa.schema([("id", pa.int32()), ("name", pa.string()), ("op", pa.string())])
     try:
         writer.with_write_type(["id"])
+        assert writer.input_schema().names == ["id", "op"]
         with pytest.raises(ValueError, match="Row kind cannot be null"):
             writer.write_row({"id": object(), "op": None})
         writer.write_row({"id": object(), "op": "-D"})
@@ -334,6 +347,7 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
             writer.write_row({"id": object(), "op": "+I"}, kind=3)
         writer.write_arrow(pa.record_batch([[1], ["ignored"], ["-D"]], schema=schema))
         assert writer.with_write_type(["name"]) is writer
+        assert writer.input_schema().names == ["name", "op"]
         writer.write_row({"id": object(), "name": "accepted", "op": "+I"})
         assert writer.with_write_type(["name"]) is writer
         with pytest.raises(RuntimeError, match="before any write"):

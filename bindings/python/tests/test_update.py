@@ -64,7 +64,8 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert selected_routing.groups()[0][:2] == (0, 1)
     with pytest.raises(ValueError, match="without row selection"):
         table.new_batch_write_builder().new_update().with_plan(selected)
-    routing = pickle.loads(pickle.dumps(RowIdPlan(plan)))
+    captured = RowIdPlan(plan)
+    routing = pickle.loads(pickle.dumps(captured))
     assert routing.snapshot_id() == plan.snapshot_id()
     assert len(routing) == 2
     assert routing.bucket_count() == 1
@@ -83,9 +84,27 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     groups = routing.groups()
     assert len(groups) == 2
     assert routing.first_row_ids() == [0, 2]
-    head, captured, stats = table.new_read_builder()._capture_row_id_plan()
-    assert head.id() == captured.snapshot_id() == plan.snapshot_id()
-    assert stats.to_dict() == plan.stats().to_dict()
+    from copy import copy
+    head = plan.snapshot()
+    assert head.id() == plan.snapshot_id()
+    assert plan[:1].snapshot().id() == head.id()
+    # A local view keeps the snapshot. Workers transport the snapshot ID and
+    # counters with their splits, while the pinned table carries the read head.
+    assert captured.group_plan(1, 2).snapshot().id() == head.id()
+    group_plan = routing.group_plan(1, 2)
+    assert group_plan.snapshot() is None
+    assert group_plan.snapshot_id() == head.id()
+    assert group_plan.stats().final_files == 1
+    assert group_plan.stats().manifest_entries_read == plan.stats().manifest_entries_read
+    assert table.new_read_builder().new_scan().plan().snapshot().id() == head.id()
+    for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
+        configured = builder.new_update().with_update_type(['value', 'value'])
+        assert configured.update_columns == ['value']
+        with pytest.raises(ValueError, match='missing'):
+            configured.with_update_type(['missing'])
+        bound = copy(configured).with_update_type(['value', 'id'])
+        assert bound.update_columns is None
+        assert configured.update_columns == ['value']
     worker = pickle.loads(pickle.dumps(captured.for_groups(1, 2)))
     assert worker.snapshot_id() == head.id()
     assert worker.first_row_ids() == [2]

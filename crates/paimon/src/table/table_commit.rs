@@ -291,13 +291,16 @@ impl TableCommit {
         snapshot: Snapshot,
         commit_entries: Vec<ManifestEntry>,
     ) -> Result<()> {
-        let context = CommitCallbackContext {
+        if self.commit_callbacks.is_empty() {
+            return Ok(());
+        }
+        let context = Arc::new(CommitCallbackContext {
             identifier: snapshot.commit_identifier(),
             snapshot,
             commit_entries,
-        };
+        });
         for callback in &self.commit_callbacks {
-            callback.call(&context).await?;
+            callback.call_shared(&context).await?;
         }
         Ok(())
     }

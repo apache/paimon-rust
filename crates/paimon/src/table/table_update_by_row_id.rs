@@ -181,7 +181,7 @@ impl RowIdPlan {
     pub fn for_group(&self, index: usize) -> Option<Self> {
         let group = self.groups.get(index)?;
         Some(Self {
-            plan: Plan::from_splits(self.snapshot_id(), vec![group.2.clone()]),
+            plan: self.plan.with_splits(vec![group.2.clone()]),
             groups: vec![group.clone()],
             bucket_first_row_ids: vec![group.0],
             bucket_count: 1,
@@ -193,7 +193,7 @@ impl RowIdPlan {
     pub fn for_groups(&self, range: std::ops::Range<usize>) -> Option<Self> {
         let groups = self.groups.get(range)?;
         let splits = groups.iter().map(|group| group.2.clone()).collect();
-        let plan = Plan::from_splits(self.snapshot_id(), splits);
+        let plan = self.plan.with_splits(splits);
         Some(Self::ordered(plan, groups.to_vec()))
     }
 
@@ -274,7 +274,7 @@ impl RowIdPlan {
                     .with_selected_row_ranges(super::source::merge_row_ranges(ranges))
             })
             .collect();
-        self.plan.clone().map_splits(|_| Ok(splits))
+        Ok(self.plan.with_splits(splits))
     }
 
     fn visit_groups(

@@ -1863,11 +1863,10 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
-        self.plan_all_and_snapshot().await.map(|(plan, _)| plan)
-    }
-
-    pub(super) async fn plan_all_and_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
-        self.plan_all_with_snapshot(SplitConsumer::TableRead).await
+        let (plan, snapshot) = self
+            .plan_all_with_snapshot(SplitConsumer::TableRead)
+            .await?;
+        Ok(plan.with_snapshot(snapshot))
     }
 
     async fn plan_all_with_snapshot(
@@ -1883,11 +1882,27 @@ impl<'a> TableScan<'a> {
                     .selected_bucket = Some(bucket);
             }
         }
-        let source = source.authorize_all_files().await?.with_scan_all_files();
-        match &source.0 {
+        let mut source = source.authorize_all_files().await?.with_scan_all_files();
+        match &mut source.0 {
             TableScanKind::Paimon(scan) => {
                 scan.validate_global_index_result()?;
-                Box::pin(scan.plan_authorized_with_snapshot(consumer)).await
+                // Incremental plans identify the last event. Pin the scan head
+                // separately so a worker can reproduce the same window.
+                let incremental = matches!(consumer, SplitConsumer::TableRead)
+                    && !scan.full_scan
+                    && scan.table.schema().core_options().has_incremental_scan();
+                if incremental && scan.read_snapshot().is_none() {
+                    let (head, _) = scan.batch_snapshot().await?;
+                    scan.snapshot = Some(super::ReadSnapshot::new(head.as_ref()));
+                }
+                let (plan, snapshot) =
+                    Box::pin(scan.plan_authorized_with_snapshot(consumer)).await?;
+                let snapshot = if incremental {
+                    scan.read_snapshot().and_then(|s| s.snapshot().cloned())
+                } else {
+                    snapshot
+                };
+                Ok((plan, snapshot))
             }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
             TableScanKind::Object { .. } => Err(unsupported_object_scan("snapshot planning")),
@@ -2406,8 +2421,8 @@ impl<'a> PaimonTableScan<'a> {
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     async fn plan(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
         let scan = self.authorized_scan().await?;
-        let (plan, _) = scan.plan_authorized_with_snapshot(consumer).await?;
-        self.attach_index_scores(plan)
+        let (plan, snapshot) = scan.plan_authorized_with_snapshot(consumer).await?;
+        self.attach_index_scores(plan.with_snapshot(snapshot))
     }
 
     fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
@@ -9227,6 +9242,10 @@ mod tests {
         let plan = builder.new_scan().plan().await.unwrap();
         assert!(plan.splits().is_empty());
         assert_eq!(plan.snapshot_id(), Some(1));
+        assert_eq!(plan.snapshot().unwrap().id(), 1);
+        let plan = builder.new_scan().plan_all().await.unwrap();
+        assert!(plan.splits().is_empty());
+        assert_eq!(plan.snapshot().unwrap().id(), 1);
         let plan = builder.new_scan().plan().await.unwrap();
         let scan_stats = plan.stats().clone();
         assert!(plan.splits().is_empty());

@@ -640,6 +640,7 @@ fn arrow_upsert_batches<'py>(
         .collect()
 }
 
+#[derive(Clone)]
 struct UpdateContext {
     inner: TableUpdate,
     planned: bool,
@@ -1067,6 +1068,15 @@ impl WriteState {
         result.map_err(to_callback_error)
     }
 
+    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let schema = match self.writer_mut()? {
+            WriteTarget::Table(writer) => writer.input_schema(),
+            WriteTarget::PostponeFixed(writer) => writer.input_schema(),
+        }
+        .map_err(to_py_err)?;
+        Ok(schema.to_pyarrow(py)?.unbind())
+    }
+
     fn with_write_type(&mut self, columns: Vec<String>) -> PyResult<()> {
         self.writer_mut()?
             .with_write_type(columns)
@@ -1399,6 +1409,18 @@ impl PyStreamTableUpdate {
             .new_shard_updator(py, shard_num, total_shard_count, read_type, projection)
     }
 
+    /// Copy the configured updater before binding operation-specific inputs.
+    fn __copy__(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+        }
+    }
+
+    #[getter]
+    fn update_columns(&self) -> Option<Vec<String>> {
+        self.context.inner.update_columns().map(<[String]>::to_vec)
+    }
+
     fn with_update_type<'py>(
         mut slf: PyRefMut<'py, Self>,
         update_cols: Vec<String>,
@@ -1545,6 +1567,18 @@ impl PyBatchTableUpdate {
             .new_shard_updator(py, shard_num, total_shard_count, read_type, projection)
     }
 
+    /// Copy the configured updater before binding operation-specific inputs.
+    fn __copy__(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+        }
+    }
+
+    #[getter]
+    fn update_columns(&self) -> Option<Vec<String>> {
+        self.context.inner.update_columns().map(<[String]>::to_vec)
+    }
+
     fn with_update_type<'py>(
         mut slf: PyRefMut<'py, Self>,
         update_cols: Vec<String>,
@@ -1602,6 +1636,11 @@ impl PyBatchTableWrite {
         let py = slf.py();
         slf.state.with_blob_consumer(callback, py)?;
         Ok(slf)
+    }
+
+    /// Arrow schema required by the current projection, including routing fields.
+    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.state.input_schema(py)
     }
 
     fn with_write_type(
@@ -1681,6 +1720,11 @@ impl PyStreamTableWrite {
         Ok(slf)
     }
 
+    /// Arrow schema required by the current projection, including routing fields.
+    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.state.input_schema(py)
+    }
+
     fn with_write_type(
         mut slf: PyRefMut<'_, Self>,
         columns: Vec<String>,
@@ -1727,7 +1771,6 @@ impl PyStreamTableWrite {
 
 /// Transport only: publication and retry notification belong to Rust core.
 struct PythonCommitCallback {
-    snapshot_id_only: bool,
     // One Python reference shared by the core hook and the GC-visible wrapper.
     callback: Mutex<Option<Py<PyAny>>>,
 }
@@ -1735,6 +1778,10 @@ struct PythonCommitCallback {
 #[async_trait::async_trait]
 impl CommitCallback for PythonCommitCallback {
     async fn call(&self, context: &CommitCallbackContext) -> paimon::Result<()> {
+        self.call_shared(&Arc::new(context.clone())).await
+    }
+
+    async fn call_shared(&self, context: &Arc<CommitCallbackContext>) -> paimon::Result<()> {
         // Suspend the runtime context so Python can call Native again, for
         // example to read the snapshot which triggered this callback.
         tokio::task::block_in_place(|| {
@@ -1748,13 +1795,9 @@ impl CommitCallback for PythonCommitCallback {
                 let Some(callback) = callback else {
                     return Ok(());
                 };
-                if self.snapshot_id_only {
-                    callback.bind(py).call1((context.snapshot.id(),))?;
-                } else {
-                    callback
-                        .bind(py)
-                        .call1((PyCommitCallbackContext::new(context.clone()),))?;
-                }
+                callback
+                    .bind(py)
+                    .call1((PyCommitCallbackContext::new(Arc::clone(context)),))?;
                 Ok(())
             })
         })
@@ -1809,17 +1852,11 @@ impl CommitContext {
             .map_err(to_py_err)
     }
 
-    fn add_commit_callback(
-        &mut self,
-        py: Python<'_>,
-        callback: Py<PyAny>,
-        snapshot_id_only: bool,
-    ) -> PyResult<()> {
+    fn add_commit_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
         if !callback.bind(py).is_callable() {
             return Err(PyTypeError::new_err("Commit callback must be callable"));
         }
         let callback = Arc::new(PythonCommitCallback {
-            snapshot_id_only,
             callback: Mutex::new(Some(callback)),
         });
         self.inner
@@ -1892,12 +1929,6 @@ pub struct PyRowIdRewritePlan {
 
 #[pymethods]
 impl PyBatchTableCommit {
-    /// Report the exact published snapshot to a coordinator without copying
-    /// the snapshot or any of the manifest entries across the Python boundary.
-    fn _add_snapshot_id_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
-        self.context.add_commit_callback(py, callback, true)
-    }
-
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         self.context.traverse_callbacks(visit)
     }
@@ -1908,7 +1939,7 @@ impl PyBatchTableCommit {
 
     /// Register an idempotent callback receiving the committed core context.
     fn add_commit_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
-        self.context.add_commit_callback(py, callback, false)
+        self.context.add_commit_callback(py, callback)
     }
 
     /// Release callback references; callback resources belong to the caller.
@@ -2045,7 +2076,7 @@ impl PyStreamTableCommit {
 
     /// Register an idempotent callback receiving the committed core context.
     fn add_commit_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
-        self.context.add_commit_callback(py, callback, false)
+        self.context.add_commit_callback(py, callback)
     }
 
     /// Release callback references; callback resources belong to the caller.

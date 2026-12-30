@@ -36,7 +36,6 @@ pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
 pub use super::table_read::index_batch::read_plans;
-pub use super::table_update::normalize_update_columns;
 pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
@@ -226,30 +225,6 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
         .authorize_all_files()
         .await?;
     Ok(())
-}
-
-/// A mutation coordinator must distribute the exact head selected by the scan.
-/// Incremental plans do not carry a single head, so bind their window first.
-pub async fn capture_row_id_scan(
-    table: &Table,
-    snapshot: Option<super::ReadSnapshot>,
-) -> crate::Result<(super::Plan, Option<crate::spec::Snapshot>)> {
-    let options = table.schema().core_options();
-    options.validate_scan_options()?;
-    let mut builder = table.new_read_builder();
-    let head = match snapshot {
-        None if options.has_incremental_scan() => Some(super::ReadSnapshot::new(
-            resolve_snapshot(table).await?.as_ref(),
-        )),
-        other => other,
-    };
-    if let Some(head) = head {
-        builder.with_snapshot(head.clone());
-        let plan = builder.new_scan().plan_all().await?;
-        Ok((plan, head.snapshot().cloned()))
-    } else {
-        builder.new_scan().plan_all_and_snapshot().await
-    }
 }
 
 /// Distributed bucket joins require a verified physical layout.

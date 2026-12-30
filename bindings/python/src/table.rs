@@ -871,34 +871,6 @@ impl PyTable {
         PyTableSchema::new(self.table_schema().clone())
     }
 
-    fn _normalize_update_columns(&self, columns: Vec<String>) -> PyResult<Option<Vec<String>>> {
-        paimon::table::internal::normalize_update_columns(self.table_schema(), columns)
-            .map_err(to_py_err)
-    }
-
-    /// Columns used for routing/events and the optional set whose nullability
-    /// Pandas must enforce before the writer can filter row kinds.
-    fn _write_input_layout(&self) -> PyResult<(Vec<String>, Option<Vec<String>>)> {
-        let schema = self.table_schema();
-        let options = schema.core_options();
-        let mut routing = schema.write_routing_columns();
-        if let Some(field) = options.rowkind_field() {
-            routing.push(field.to_owned());
-        }
-        let required = if !schema.primary_keys().is_empty()
-            && options.rowkind_field().is_some()
-            && (options.ignore_delete() || options.ignore_update_before())
-        {
-            // Defer top-level validation of ignored events to the writer.
-            Some(Vec::new())
-        } else {
-            schema
-                .delete_required_fields()
-                .map_err(crate::error::to_py_err)?
-        };
-        Ok((routing, required))
-    }
-
     /// Refresh this branch's schema, retaining the current options and FileIO.
     fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
         let table = execute(py, self.native()?.copy_with_latest_schema())?;
