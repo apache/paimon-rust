@@ -320,6 +320,28 @@ def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
         scan.with_global_index_result(selected)._plan_for_bucket_join(3)
 
 
+def test_split_bounds_follow_plan_order_and_ignore_unusable_stats(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    plan = table.new_read_builder().new_scan().plan()
+    assert plan.split_bounds(table, "id") == [(1, 3)]
+    assert plan.split_bounds(table, "name") == [("a", "c")]
+    with pytest.raises(ValueError, match="Unknown range column"):
+        plan.split_bounds(table, "missing")
+
+
+def test_split_bounds_skip_non_key_merge_values(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT PRIMARY KEY, v INT) WITH ('bucket'='1')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 10), (2, 20)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    plan = table.new_read_builder().new_scan().plan()
+    assert plan.split_bounds(table, "id") == [(1, 2)]
+    assert plan.split_bounds(table, "v") == [None]
+
+
 def _make_variant_table_with_data(warehouse):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": warehouse})

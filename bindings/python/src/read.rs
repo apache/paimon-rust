@@ -1872,6 +1872,40 @@ impl PyPlan {
         })
     }
 
+    /// Conservative manifest bounds in split order, with unknown pairs left absent.
+    fn split_bounds<'py>(
+        &self,
+        py: Python<'py>,
+        table: &crate::table::PyTable,
+        column: &str,
+    ) -> PyResult<Vec<Option<Bound<'py, pyo3::types::PyTuple>>>> {
+        let table = table.native()?;
+        let pairs = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::split_bounds(
+                    table,
+                    &self.inner,
+                    column,
+                ))
+            })
+            .map_err(to_py_err)?;
+        pairs
+            .into_iter()
+            .map(|pair| {
+                let Some((lo, hi)) = pair else {
+                    return Ok(None);
+                };
+                match (
+                    plan_summary::bound_value(py, lo)?,
+                    plan_summary::bound_value(py, hi)?,
+                ) {
+                    (Some(lo), Some(hi)) => Ok(Some(pyo3::types::PyTuple::new(py, [lo, hi])?)),
+                    _ => Ok(None),
+                }
+            })
+            .collect()
+    }
+
     /// Summarize the current slice without exporting individual splits or files.
     fn summary(&self, py: Python<'_>) -> PyResult<plan_summary::PyPlanSummary> {
         py.detach(|| plan_summary::PyPlanSummary::from_splits(self.inner.splits()))

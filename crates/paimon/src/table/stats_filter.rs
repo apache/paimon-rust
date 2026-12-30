@@ -280,6 +280,86 @@ pub(super) fn data_file_matches_predicates(
     )
 }
 
+/// Conservative bounds over the already planned files. Resolve the field by ID
+/// in each writer schema, just as for cross-schema predicate pruning.
+#[cfg(feature = "internal-api")]
+pub async fn split_bounds(
+    table: &Table,
+    plan: &super::Plan,
+    column: &str,
+) -> crate::Result<Vec<Option<(Datum, Datum)>>> {
+    let schema = table.schema();
+    let index = schema
+        .fields()
+        .iter()
+        .position(|f| f.name() == column)
+        .ok_or_else(|| crate::Error::DataInvalid {
+            message: format!("Unknown range column '{column}'"),
+            source: None,
+        })?;
+    let ty = schema.fields()[index].data_type();
+    // A merge engine can produce non-key values outside the stored bounds.
+    if !schema.primary_keys().is_empty() && !schema.primary_keys().iter().any(|k| k == column) {
+        return Ok(vec![None; plan.splits().len()]);
+    }
+    let mut cache = HashMap::new();
+    let mut result = Vec::with_capacity(plan.splits().len());
+    for split in plan.splits() {
+        let mut bounds: Option<(Datum, Datum)> = None;
+        if !split.has_query_auth_rules() {
+            for file in split.data_files() {
+                let resolved = resolve_stats_schema(table, file.schema_id, &mut cache).await;
+                let Some((lo, hi)) = resolved.and_then(|s| file_bounds(file, &s, index, ty)) else {
+                    bounds = None;
+                    break;
+                };
+                match &mut bounds {
+                    Some((min, max)) => {
+                        if lo < *min {
+                            *min = lo;
+                        }
+                        if hi > *max {
+                            *max = hi;
+                        }
+                    }
+                    None => bounds = Some((lo, hi)),
+                }
+            }
+        }
+        result.push(bounds);
+    }
+    Ok(result)
+}
+
+#[cfg(feature = "internal-api")]
+fn file_bounds(
+    file: &DataFileMeta,
+    schema: &ResolvedStatsSchema,
+    index: usize,
+    ty: &DataType,
+) -> Option<(Datum, Datum)> {
+    let old = schema.field_mapping[index]?;
+    let field = schema.file_fields.get(old)?;
+    if field.data_type() != ty {
+        return None;
+    }
+    let bounds = |stats: FileStatsRows| {
+        let lo = stats.min_value(old, ty)?;
+        let hi = stats.max_value(old, ty)?;
+        (lo <= hi).then_some((lo, hi))
+    };
+    if schema.key_fields.iter().any(|key| key == field.name()) {
+        if let Some(pair) = bounds(FileStatsRows::from_key_stats(
+            file,
+            &schema.file_fields,
+            &schema.key_fields,
+        )) {
+            return Some(pair);
+        }
+    }
+    bounds(FileStatsRows::from_data_file(file, &schema.file_fields))
+}
+
 async fn resolve_stats_schema(
     table: &Table,
     file_schema_id: i64,
