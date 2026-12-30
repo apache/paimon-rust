@@ -39,6 +39,7 @@ pub use super::global_index_build_plan::index_build_source;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
+pub use super::stats_filter::split_min_max;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
 use super::{
@@ -231,12 +232,57 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
-/// Distributed bucket joins require a verified physical layout.
-pub async fn plan_for_bucket_join(
-    scan: super::TableScan<'_>,
-    expected: i32,
-) -> crate::Result<super::Plan> {
-    scan.plan_for_bucket_join(expected).await
+impl super::Plan {
+    /// Regroup complete splits without re-planning or changing the captured read.
+    pub async fn group_by_bucket(
+        &self,
+        table: &Table,
+    ) -> crate::Result<std::collections::HashMap<i32, Self>> {
+        use std::collections::HashMap;
+
+        let options = table.schema().core_options();
+        if options.query_auth_enabled() {
+            // A projection may be readable even when inspecting the layout is not.
+            table
+                .new_read_builder()
+                .new_scan()
+                .authorize_all_files()
+                .await?;
+            if self
+                .splits()
+                .iter()
+                .any(super::DataSplit::has_query_auth_rules)
+            {
+                return Err(super::query_auth::unsupported(
+                    "Bucket grouping requires unrestricted splits",
+                ));
+            }
+        }
+        let expected = options.bucket();
+        if expected <= 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket grouping requires a fixed positive bucket count".into(),
+                source: None,
+            });
+        }
+        if !self.splits().is_empty() && self.snapshot_bucket_count != Some(expected) {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Expected a snapshot with {expected} buckets (rescale in progress or split-based input)"),
+                source: None,
+            });
+        }
+        let mut buckets: HashMap<i32, Vec<_>> = HashMap::new();
+        for split in self.splits() {
+            buckets
+                .entry(split.bucket())
+                .or_default()
+                .push(split.clone());
+        }
+        Ok(buckets
+            .into_iter()
+            .map(|(bucket, splits)| (bucket, self.with_splits(splits)))
+            .collect())
+    }
 }
 
 /// Open a table stream and describe its output without polling any batches.

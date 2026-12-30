@@ -69,6 +69,15 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     captured = RowIdPlan(plan)
     routing = pickle.loads(pickle.dumps(captured))
     assert routing.snapshot_id() == plan.snapshot_id()
+    # Branch creation shares the source location and schema. Even an empty
+    # worker plan must retain its branch after crossing a process boundary.
+    table.create_branch("other")
+    other = table.copy({"branch": "other"})
+    for worker in (routing.for_group(0), routing.for_groups(1, 1), routing.group_plan(0, 1)):
+        restored = pickle.loads(pickle.dumps(worker))
+        with pytest.raises(ValueError, match="different table, branch or schema"):
+            other.new_batch_write_builder().new_update().with_plan(restored)
+        table.new_batch_write_builder().new_update().with_plan(restored)
     assert len(routing) == 2
     assert routing.bucket_count() == 1
     assert plan.stats().manifest_entries_read > 0

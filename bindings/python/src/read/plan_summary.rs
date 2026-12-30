@@ -114,3 +114,66 @@ impl PyPlanSummary {
         Ok(summary)
     }
 }
+
+/// Keep the Arrow reader's scalar types. A bound that cannot be represented
+/// exactly by a Python scalar must not narrow a worker's input.
+pub(super) fn bound_value(
+    py: Python<'_>,
+    datum: paimon::spec::Datum,
+) -> PyResult<Option<Bound<'_, PyAny>>> {
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
+    use paimon::spec::Datum;
+    use pyo3::types::PyBytes;
+    use pyo3::IntoPyObjectExt;
+    let decimal = |value: String| py.import("decimal")?.getattr("Decimal")?.call1((value,));
+    let value = match datum {
+        Datum::Bool(v) => v.into_bound_py_any(py)?,
+        Datum::TinyInt(v) => v.into_bound_py_any(py)?,
+        Datum::SmallInt(v) => v.into_bound_py_any(py)?,
+        Datum::Int(v) => v.into_bound_py_any(py)?,
+        Datum::Long(v) => v.into_bound_py_any(py)?,
+        Datum::String(v) => v.into_bound_py_any(py)?,
+        Datum::Bytes(v) => PyBytes::new(py, &v).into_any(),
+        Datum::Decimal {
+            unscaled, scale, ..
+        } => decimal(format!("{unscaled}e-{scale}"))?,
+        Datum::Decimal256 {
+            unscaled, scale, ..
+        } => decimal(format!("{unscaled}e-{scale}"))?,
+        Datum::Date(days) => {
+            let Some(day) = NaiveDate::from_epoch_days(days) else {
+                return Ok(None);
+            };
+            if !(1..=9999).contains(&day.year()) {
+                return Ok(None);
+            }
+            day.into_bound_py_any(py)?
+        }
+        Datum::Time(ms) if ms >= 0 => {
+            let Some(time) = NaiveTime::from_num_seconds_from_midnight_opt(
+                ms as u32 / 1000,
+                ms as u32 % 1000 * 1_000_000,
+            ) else {
+                return Ok(None);
+            };
+            time.into_bound_py_any(py)?
+        }
+        Datum::Timestamp { millis, nanos } if nanos % 1000 == 0 => {
+            let Some(micros) = millis
+                .checked_mul(1000)
+                .and_then(|us| us.checked_add(i64::from(nanos / 1000)))
+            else {
+                return Ok(None);
+            };
+            let Some(timestamp) = DateTime::from_timestamp_micros(micros) else {
+                return Ok(None);
+            };
+            if !(1..=9999).contains(&timestamp.year()) {
+                return Ok(None);
+            }
+            timestamp.naive_utc().into_bound_py_any(py)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(value))
+}

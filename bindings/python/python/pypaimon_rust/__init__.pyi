@@ -219,6 +219,10 @@ class Plan:
     """A captured scan. Slices and worker plans retain the original planning
     counters and snapshot, with output totals for the selected splits.
     """
+
+    def split_min_max(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
+        """Return (min, max) in split order, or None for unknown values. Requires a live scan plan."""
+        ...
     def snapshot(self) -> Optional["Snapshot"]: ...
     def summary(self) -> PlanSummary: ...
     def __init__(self, snapshot_id: Optional[int], splits: Iterable[Split]) -> None:
@@ -234,6 +238,9 @@ class Plan:
     def __getitem__(self, index: int) -> Split: ...
     @overload
     def __getitem__(self, index: slice) -> "Plan": ...
+    def group_by_bucket(self) -> Dict[int, "Plan"]:
+        """Group complete splits of a live fixed-bucket snapshot plan by bucket ID."""
+        ...
     def split_by_size(self, count: int) -> List["Plan"]:
         """Balance whole splits across at most count workers using estimated bytes."""
         ...
@@ -270,7 +277,11 @@ class RowIdReadIndex:
         ...
 
 class RowIdPlan:
-    """Route integer Arrow arrays or chunks within one captured file index."""
+    """Route integer Arrow arrays or chunks within one captured file index.
+
+    Worker plans retain the source table, branch and schema of a row-tracked
+    scan. Updates reject a plan captured from a different source.
+    """
     def __init__(self, plan: Plan) -> None:
         """Route the full file groups of a scan without changing its read selection."""
         ...
@@ -584,9 +595,6 @@ class TableScan:
         ranges of shuffled chunks. Row-position sharding is a separate API."""
         ...
     def plan(self) -> Plan: ...
-    def _plan_for_bucket_join(self, bucket_count: int) -> Plan:
-        """Check the bucket count of every input file before grouping a snapshot scan."""
-        ...
     def plan_all(self) -> Plan:
         """Split Plan including L0 and all matching data-evolution column files.
         Retains scan filters and limits. Requires unrestricted query authorization."""
