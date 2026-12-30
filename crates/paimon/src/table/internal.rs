@@ -30,6 +30,7 @@ pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
 pub use super::blob_resolver::batch::{read_blob_descriptors, stream_blobs, BlobBatchStream};
 pub use super::blob_resolver::{read_range_views, BlobReadSpan};
+pub use super::branch_manager::create_branch;
 pub use super::chunk_shuffle::PythonRandom;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
@@ -223,6 +224,14 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
         .authorize_all_files()
         .await?;
     Ok(())
+}
+
+/// Distributed bucket joins require a verified physical layout.
+pub async fn plan_for_bucket_join(
+    scan: super::TableScan<'_>,
+    expected: i32,
+) -> crate::Result<super::Plan> {
+    scan.plan_for_bucket_join(expected).await
 }
 
 /// Distributed MERGE uses the same physical-row scan as the local writer.

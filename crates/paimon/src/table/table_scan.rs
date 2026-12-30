@@ -974,20 +974,31 @@ impl LimitPushdownAccumulator {
 type PartitionDataFileGroups = IndexMap<(Vec<u8>, i32), (i32, Vec<DataFileMeta>)>;
 type BucketDataFileGroup = ((Vec<u8>, i32), (i32, Vec<DataFileMeta>));
 
-fn group_data_files_by_partition_bucket(entries: Vec<ManifestEntry>) -> Vec<BucketDataFileGroup> {
+fn group_data_files_by_partition_bucket(
+    entries: Vec<ManifestEntry>,
+    expected_bucket_count: Option<i32>,
+) -> crate::Result<Vec<BucketDataFileGroup>> {
     // Preserve the first occurrence of each pair across partitions. Nesting by
     // partition moves later buckets ahead of intervening groups and changes
     // the physical row positions used by append slices and shards.
     let mut groups = PartitionDataFileGroups::new();
     for entry in entries {
         let (partition, bucket, total_buckets, file) = entry.into_parts();
+        if let Some(expected) = expected_bucket_count {
+            if expected != total_buckets {
+                return Err(crate::Error::DataInvalid {
+                    message: format!("Bucket join requires bucket count {expected}, but found {total_buckets} (rescale in progress)"),
+                    source: None,
+                });
+            }
+        }
         groups
             .entry((partition, bucket))
             .or_insert_with(|| (total_buckets, Vec::new()))
             .1
             .push(file);
     }
-    groups.into_iter().collect()
+    Ok(groups.into_iter().collect())
 }
 
 #[derive(Clone, Copy)]
@@ -1571,6 +1582,7 @@ impl<'a> TableScan<'a> {
                     });
                 }
                 scan.split_selection = Some(Box::new(ScanSplitSelection {
+                    expected_bucket_count: None,
                     mode: Some(ScanSplitMode::ChunkShuffle(config)),
                     shard: scan.shard(),
                     bucket_filter: scan.bucket_filter().cloned(),
@@ -1644,6 +1656,7 @@ impl<'a> TableScan<'a> {
                     Some(selection) => selection.shard = Some((index, count)),
                     None => {
                         scan.split_selection = Some(Box::new(ScanSplitSelection {
+                            expected_bucket_count: None,
                             mode: None,
                             shard: Some((index, count)),
                             bucket_filter: None,
@@ -1723,6 +1736,7 @@ impl<'a> TableScan<'a> {
                     });
                 }
                 scan.split_selection = Some(Box::new(ScanSplitSelection {
+                    expected_bucket_count: None,
                     mode: Some(ScanSplitMode::RowPosition(selection)),
                     shard: None,
                     bucket_filter: scan.bucket_filter().cloned(),
@@ -1759,6 +1773,54 @@ impl<'a> TableScan<'a> {
 
     pub async fn plan(&self) -> crate::Result<Plan> {
         self.plan_for(SplitConsumer::TableRead).await
+    }
+
+    /// Check the layout while grouping manifest entries. Keep the ordinary
+    /// read projection and L0 selection, unlike plan_all.
+    #[cfg(feature = "internal-api")]
+    pub(super) async fn plan_for_bucket_join(mut self, expected: i32) -> crate::Result<Plan> {
+        let TableScanKind::Paimon(scan) = &mut self.0 else {
+            return Err(crate::Error::Unsupported {
+                message: "Bucket join requires a Paimon table".into(),
+            });
+        };
+        if expected <= 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket join requires a positive bucket count".into(),
+                source: None,
+            });
+        }
+        if !scan.full_scan && scan.table.schema().core_options().has_incremental_scan() {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket join requires a snapshot scan".into(),
+                source: None,
+            });
+        }
+        if scan
+            .global_index_result()
+            .is_some_and(GlobalIndexResult::is_split_result)
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket join cannot validate split-based index results".into(),
+                source: None,
+            });
+        }
+        scan.split_selection
+            .get_or_insert_with(Default::default)
+            .expected_bucket_count = Some(expected);
+        if scan.table.schema().core_options().query_auth_enabled() {
+            // A partial projection cannot establish a whole-table grant.
+            // Authorize layout inspection separately from the projected read.
+            if scan.projected_read_field_ids.is_none() {
+                return self.authorize_all_files().await?.plan().await;
+            }
+            scan.table
+                .new_read_builder()
+                .new_scan()
+                .authorize_all_files()
+                .await?;
+        }
+        self.plan().await
     }
 
     async fn plan_for(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
@@ -2038,6 +2100,7 @@ enum ScanSplitMode {
 
 #[derive(Debug, Clone, Default)]
 struct ScanSplitSelection {
+    expected_bucket_count: Option<i32>,
     mode: Option<ScanSplitMode>,
     shard: Option<(usize, usize)>,
     bucket_filter: Option<BucketFilter>,
@@ -3792,7 +3855,11 @@ impl<'a> PaimonTableScan<'a> {
         }
 
         // Group by (partition, bucket), decomposing entries to avoid cloning partition.
-        let groups = group_data_files_by_partition_bucket(entries);
+        let expected = self
+            .split_selection
+            .as_deref()
+            .and_then(|s| s.expected_bucket_count);
+        let groups = group_data_files_by_partition_bucket(entries, expected)?;
         let mut stats_schema_cache = HashMap::new();
 
         let snapshot_id = snapshot.id();
@@ -4555,6 +4622,24 @@ mod tests {
     }
 
     #[test]
+    fn bucket_join_checks_every_file_before_grouping() {
+        let entry = |count| {
+            ManifestEntry::new(
+                FileKind::Add,
+                vec![],
+                0,
+                count,
+                make_evo_file("f", 1, 1, 1, None),
+                2,
+            )
+        };
+        let mixed = || vec![entry(2), entry(4)];
+        assert!(group_data_files_by_partition_bucket(mixed(), None).is_ok());
+        assert!(group_data_files_by_partition_bucket(vec![entry(2)], Some(2)).is_ok());
+        assert!(group_data_files_by_partition_bucket(mixed(), Some(2)).is_err());
+    }
+
+    #[test]
     fn test_partition_bucket_groups_preserve_manifest_order() {
         let entry = |partition: &[u8], bucket: i32, name: &str| {
             ManifestEntry::new(
@@ -4566,12 +4651,16 @@ mod tests {
                 2,
             )
         };
-        let groups = group_data_files_by_partition_bucket(vec![
-            entry(b"b", 1, "b-1.parquet"),
-            entry(b"a", 0, "a.parquet"),
-            entry(b"b", 0, "b-0.parquet"),
-            entry(b"b", 1, "b-1-next.parquet"),
-        ]);
+        let groups = group_data_files_by_partition_bucket(
+            vec![
+                entry(b"b", 1, "b-1.parquet"),
+                entry(b"a", 0, "a.parquet"),
+                entry(b"b", 0, "b-0.parquet"),
+                entry(b"b", 1, "b-1-next.parquet"),
+            ],
+            None,
+        )
+        .unwrap();
 
         let ordered = groups
             .iter()

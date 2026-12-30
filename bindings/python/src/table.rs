@@ -20,7 +20,6 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
-use paimon::io::FileIO;
 use paimon::spec::{TableSchema, TableType};
 use paimon::table::internal::{cached_table_token, TableView};
 use paimon::table::RestTableMetadata;
@@ -34,7 +33,6 @@ use pyo3::types::PyDict;
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
-use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
@@ -390,6 +388,42 @@ impl PyTable {
         }
     }
 
+    // Managed REST tables use the same catalog (including its credentials) on workers.
+    fn branch_catalog(&self) -> PyResult<Option<&PaimonCatalog>> {
+        match self.origin.as_ref() {
+            Origin::Rest(catalog, false) => {
+                let kind = self
+                    .table_schema()
+                    .core_options()
+                    .table_type()
+                    .map_err(to_py_err)?;
+                if !matches!(kind, TableType::Table | TableType::MaterializedTable) {
+                    return Err(PyNotImplementedError::new_err(format!(
+                        "{kind} does not support branches"
+                    )));
+                }
+                Ok(Some(catalog.get()))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn require_branch_head(&self) -> PyResult<()> {
+        let table = self.native()?;
+        if table.is_time_traveled() || table.schema().core_options().has_time_travel_selector() {
+            return Err(PyValueError::new_err(
+                "Cannot operate on the branch head through a historical table",
+            ));
+        }
+        Ok(())
+    }
+
+    fn branch_identifier(&self) -> PyResult<Identifier> {
+        self.table_id()
+            .with_branch(self.branch())
+            .map_err(to_py_err)
+    }
+
     fn table_id(&self) -> &Identifier {
         match &self.source {
             TableSource::Native(table) => table.identifier(),
@@ -404,16 +438,6 @@ impl PyTable {
         }
     }
 
-    fn path_file_io(location: &str, options: &Properties) -> PyResult<FileIO> {
-        FileIO::from_path(location)
-            .and_then(|builder| {
-                builder
-                    .with_props(complete_storage_options(options.clone()))
-                    .build()
-            })
-            .map_err(to_py_err)
-    }
-
     fn from_path_schema(
         id: Identifier,
         location: String,
@@ -421,8 +445,10 @@ impl PyTable {
         branch: String,
         options: Properties,
     ) -> PyResult<Self> {
-        let file_io =
-            Self::path_file_io(Self::resolved_file_io_path(&schema, &location), &options)?;
+        let file_io = crate::file_io::path_file_io(
+            Self::resolved_file_io_path(&schema, &location),
+            &options,
+        )?;
         let table =
             paimon::table::Table::from_resolved_schema(file_io, id, location, schema, branch)
                 .map_err(to_py_err)?;
@@ -548,13 +574,13 @@ impl PyTable {
             .map(crate::read::extract_options)
             .transpose()?
             .unwrap_or_default();
-        let file_io = Self::path_file_io(&location, &options)?;
+        let file_io = crate::file_io::path_file_io(&location, &options)?;
         let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
         let schema = execute(py, schemas.latest())?
             .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
         let io_path = Self::resolved_file_io_path(&schema, &location);
         let file_io = if io_path != location {
-            Self::path_file_io(io_path, &options)?
+            crate::file_io::path_file_io(io_path, &options)?
         } else {
             file_io
         };
@@ -1316,16 +1342,57 @@ impl PyTable {
         execute(py, manager.rename(source, target))
     }
 
-    #[pyo3(signature = (name, from_tag=None))]
-    fn create_branch(&self, py: Python<'_>, name: &str, from_tag: Option<&str>) -> PyResult<()> {
-        // Preserve PyPaimon's diagnostic for a blank branch name.
+    #[pyo3(signature = (name, from_tag=None, *, ignore_if_exists=false))]
+    fn create_branch(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        from_tag: Option<&str>,
+        ignore_if_exists: bool,
+    ) -> PyResult<()> {
         if name.trim().is_empty() {
             return Err(PyValueError::new_err("Branch name is blank."));
         }
-        execute(py, self.native()?.create_branch(name, from_tag))
+        if from_tag.is_none() {
+            self.require_branch_head()?;
+        }
+        if let Some(owner) = self.branch_catalog()? {
+            paimon::table::BranchManager::validate_branch_name(name).map_err(to_py_err)?;
+            let id = self.branch_identifier()?;
+            return execute(py, async {
+                if ignore_if_exists
+                    && owner
+                        .catalog
+                        .list_branches(&id)
+                        .await?
+                        .iter()
+                        .any(|s| s == name)
+                {
+                    return Ok(());
+                }
+                match owner.catalog.create_branch(&id, name, from_tag).await {
+                    Err(paimon::Error::BranchAlreadyExist { .. }) if ignore_if_exists => Ok(()),
+                    result => result,
+                }
+            });
+        }
+        execute(
+            py,
+            paimon::table::internal::create_branch(
+                self.native()?,
+                name,
+                from_tag,
+                ignore_if_exists,
+            ),
+        )
     }
 
     pub(crate) fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
+        if self.branch_catalog()?.is_some() {
+            return Err(PyNotImplementedError::new_err(
+                "Only the filesystem catalog supports rename_branch.",
+            ));
+        }
         let branches = self
             .native()?
             .filesystem_branch_manager()
@@ -1334,6 +1401,9 @@ impl PyTable {
     }
 
     fn list_branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        if let Some(owner) = self.branch_catalog()? {
+            return execute(py, owner.catalog.list_branches(&self.branch_identifier()?));
+        }
         let branches = self
             .native()?
             .filesystem_branch_manager()
@@ -1342,6 +1412,9 @@ impl PyTable {
     }
 
     fn branch_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        if self.branch_catalog()?.is_some() {
+            return Ok(self.list_branches(py)?.iter().any(|s| s == name));
+        }
         let branches = self
             .native()?
             .filesystem_branch_manager()
@@ -1350,10 +1423,31 @@ impl PyTable {
     }
 
     fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        if let Some(owner) = self.branch_catalog()? {
+            paimon::table::BranchManager::ensure_branch_deletable(
+                self.table_schema().options(),
+                name,
+            )
+            .map_err(to_py_err)?;
+            return execute(
+                py,
+                owner.catalog.drop_branch(&self.branch_identifier()?, name),
+            );
+        }
         execute(py, self.native()?.drop_branch(name))
     }
 
     fn fast_forward(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        self.require_branch_head()?;
+        if let Some(owner) = self.branch_catalog()? {
+            paimon::table::BranchManager::validate_existing_branch_name(name).map_err(to_py_err)?;
+            if name == self.branch() {
+                return Err(PyValueError::new_err(format!(
+                    "Cannot fast-forward from the current branch '{name}'"
+                )));
+            }
+            return owner.fast_forward_table(py, &self.branch_identifier()?, name);
+        }
         execute(py, self.native()?.fast_forward_from_filesystem(name))
     }
 
