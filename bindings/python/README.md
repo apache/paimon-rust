@@ -179,6 +179,12 @@ scan = read_builder.new_scan()
 plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
+# Inspect planned files without loading their key or value statistics.
+for split in plan.splits():
+    print(split.bucket(), split.partition(), split.estimated_size())
+    for file in split.files():
+        print(file.path, file.file_size, file.row_count, file.schema_id)
+
 # Stream batches instead of collecting them all.
 reader = read_builder.new_read().read_arrow(plan.splits())
 try:
@@ -301,6 +307,11 @@ Combined incremental scans expose
 the same API for their selected Delta or Changelog window. Snapshot metadata is
 available from `plan.snapshot_id()`.
 
+`plan.splits()` returns a fresh list. A slice such as `plan[:2]` returns another
+plan. Slices, `plan.split_by_size(n)` tasks and row-ID selections retain the
+original snapshot and scan counters, including manifest entries read. Output
+split, file and byte totals reflect each selection, including empty selections.
+
 ### Data Evolution snapshot differences
 
 `builder.new_incremental_scan(1, 5, "diff").plan()` selects rows inserted or
@@ -356,13 +367,12 @@ To reuse a coordinator's captured plan, configure `with_plan` before creating
 the updater. Core balances only those supplied groups and keeps their snapshot;
 it reauthorizes the worker without scanning data manifests. If the coordinator
 has already assigned complete file groups to this worker, use `(0, 1)`.
-Transport the snapshot ID together with the picklable splits, then reconstruct
-`Plan` in the worker:
+Use `routing.group_plan(start, end)` to assign complete groups in row-ID
+order. Send the resulting plan to the worker directly. The group range includes
+`start` and excludes `end`.
 
 ```python
-from pypaimon_rust import Plan
-
-worker_plan = Plan(captured_snapshot_id, assigned_complete_splits)
+worker_plan = routing.group_plan(start, end)
 update = table.new_batch_write_builder().new_update().with_update_type(["result"])
 shard = update.with_plan(worker_plan).new_shard_updator(0, 1)
 ```
@@ -620,11 +630,22 @@ use schema-compatible Python values; `None` or the default partition name means
 null. Batch writers permit one `prepare_commit()` call; reusable stream writers
 use `prepare_commit(wait_compaction, commit_identifier)`.
 
-The Java v14 body has no version header, table identity, commit user, or overwrite
-mode. `CommitMessage.deserialize(body, version=14)` decodes it without a table
-or builder. Submit decoded messages to their originating table; commit identity
-and overwrite mode come from the configured committer. Messages returned directly
-by local writers retain their table and commit-user checks.
+`CommitMessage.written_files()` returns the file name, row count and size of
+each new data file. `added_index_count()` and `deleted_index_count()` count
+the index changes in the data increment. These operations avoid copying full
+file metadata for connector summaries.
+
+Prepared file-store messages expose `partition_fields()` for the binary partition
+row and `bucket_path()` for the data directory. File increments and commit
+callbacks include the primary-key fields used to decode file bounds. Pickling a
+prepared message preserves these types, path rules, table identity and overwrite
+mode without retaining the table or catalog. Format Table messages also retain
+the staging user's identity.
+
+The Java v14 body has no version header, table identity, field types, commit user
+or overwrite mode. `CommitMessage.deserialize(body, version=14)` decodes it
+without a table or builder. Submit decoded messages to their originating table.
+Commit identity and overwrite mode come from the configured committer.
 Only v14 is supported. `abort(messages)` deletes newly written files for an
 explicitly abandoned write, matching Java. Call it only for messages known to be
 uncommitted that will never be submitted. A commit exception does not prove failure:

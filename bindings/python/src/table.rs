@@ -35,7 +35,7 @@ use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
-use crate::read::PyReadBuilder;
+use crate::read::{read_row_ranges, PyReadBuilder, PySplit};
 use crate::schema::PyTableSchema;
 use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
@@ -930,13 +930,12 @@ impl PyTable {
         name: &str,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
-        )?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        let table = self.native()?;
+        execute(py, async {
+            let entries =
+                paimon::table::internal::read_manifest(table, name, None, drop_stats).await?;
+            crate::commit_callback::manifest_entries(table, entries).await
+        })
     }
 
     fn data_file_paths(
@@ -949,6 +948,35 @@ impl PyTable {
             .map_err(to_py_err)
     }
 
+    /// Intersect the split with inclusive row ranges and half-open file slices.
+    /// The result is an ordinary Split, ready to read, count or serialize.
+    #[pyo3(signature = (split, *, row_ranges=None, file_slices=HashMap::new()))]
+    fn select_split(
+        &self,
+        py: Python<'_>,
+        split: &PySplit,
+        row_ranges: Option<Vec<(i64, i64)>>,
+        file_slices: HashMap<String, (i64, i64)>,
+    ) -> PyResult<PySplit> {
+        let table = self.native()?;
+        let ranges = row_ranges.map(read_row_ranges).transpose()?;
+        let split = split.inner.clone();
+        let inner = py
+            .detach(|| paimon::table::internal::select_split(table, split, ranges, &file_slices))
+            .map_err(to_py_err)?;
+        Ok(PySplit { inner })
+    }
+
+    #[pyo3(signature = (partition, bucket, *, relative=false))]
+    fn bucket_path(&self, partition: &[u8], bucket: i32, relative: bool) -> PyResult<String> {
+        paimon::table::internal::bucket_path(self.native()?, partition, bucket, relative)
+            .map_err(to_py_err)
+    }
+
+    fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
+        paimon::table::internal::partition_spec(self.native()?, partition).map_err(to_py_err)
+    }
+
     #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
@@ -956,17 +984,13 @@ impl PyTable {
         snapshot: &PySnapshot,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_snapshot_entries(
-                self.native()?,
-                &snapshot.inner,
-                drop_stats,
-            ),
-        )?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        let table = self.native()?;
+        execute(py, async {
+            let entries =
+                paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
+                    .await?;
+            crate::commit_callback::manifest_entries(table, entries).await
+        })
     }
 
     fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {

@@ -199,6 +199,9 @@ impl<'a> VectorSearchBuilder<'a> {
                 .ok_or_else(|| crate::Error::ConfigInvalid {
                     message: "Vector column must be set via with_vector_column()".to_string(),
                 })?;
+        if config.max_sim {
+            super::vector_read::embedding_list_type(&self.table, column, true)?;
+        }
         VectorScan::new(
             &self.table,
             column,

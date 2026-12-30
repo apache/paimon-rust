@@ -29,6 +29,15 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
 
+pub(crate) fn decode_bitmap(mut bytes: &[u8]) -> PyResult<roaring::RoaringTreemap> {
+    let bitmap = roaring::RoaringTreemap::deserialize_from(&mut bytes)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if !bytes.is_empty() {
+        return Err(PyValueError::new_err("Trailing bytes after row-ID bitmap"));
+    }
+    Ok(bitmap)
+}
+
 type ResultPickle = (Py<PyAny>, (Py<PyBytes>,));
 
 #[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust")]
@@ -72,7 +81,14 @@ impl PyGlobalIndexResult {
     }
 
     #[staticmethod]
-    fn from_scored_row_ids(scores: HashMap<u64, f32>) -> Self {
+    fn from_bitmap(bitmap: &[u8]) -> PyResult<Self> {
+        GlobalIndexResult::from_bitmap(&decode_bitmap(bitmap)?)
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
+
+    #[staticmethod]
+    pub(crate) fn from_scored_row_ids(scores: HashMap<u64, f32>) -> Self {
         Self {
             inner: GlobalIndexResult::from_scored_row_ids(
                 paimon::vector_search::ScoredRowIds::from_scored_map(scores),
@@ -210,6 +226,16 @@ impl PyGlobalIndexResult {
     }
     fn __len__(&self) -> usize {
         self.inner.len()
+    }
+    fn top_k(&self, py: Python<'_>, k: usize) -> PyResult<Self> {
+        py.detach(|| self.inner.top_k(k))
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
+    fn offset(&self, py: Python<'_>, offset: i64) -> PyResult<Self> {
+        py.detach(|| self.inner.offset(offset))
+            .map(Self::new)
+            .map_err(to_py_err)
     }
     fn row_ids(&self) -> PyResult<HashMap<u64, f32>> {
         let hits = self.inner.row_ids().map_err(to_py_err)?;
