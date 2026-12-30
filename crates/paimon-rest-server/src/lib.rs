@@ -26,6 +26,7 @@
 //! Because both the server and the client point at the *same* local warehouse,
 //! the client writes data files directly while the server only persists the
 //! snapshot metadata it receives on the commit endpoint.
+//! Views live in memory for the lifetime of this test server.
 //!
 //! # Example
 //! ```no_run
@@ -35,7 +36,7 @@
 //! # Ok(()) }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -49,14 +50,16 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Mutex;
 
 use paimon::api::{
-    AlterDatabaseRequest, AlterTableRequest, AuditRESTResponse, ConfigResponse, CreateTableRequest,
-    ErrorResponse, GetDatabaseResponse, GetTableResponse, GetTableSnapshotResponse,
-    ListDatabasesResponse, ListPartitionsResponse, ListTablesResponse, RESTUtil,
-    RenameTableRequest, ResourcePaths, TableSnapshot,
+    AlterDatabaseRequest, AlterTableRequest, AlterViewRequest, AuditRESTResponse, ConfigResponse,
+    CreateTableRequest, CreateViewRequest, ErrorResponse, GetDatabaseResponse, GetTableResponse,
+    GetTableSnapshotResponse, GetViewResponse, ListDatabasesResponse, ListPartitionsResponse,
+    ListTablesResponse, ListViewsResponse, RESTUtil, RenameTableRequest, ResourcePaths,
+    TableSnapshot,
 };
-use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier};
+use paimon::catalog::{list_partitions_from_file_system, Catalog, Identifier, ViewSchema};
 use paimon::common::{CatalogOptions, Options};
 use paimon::spec::{Snapshot, TableType};
 use paimon::{Error, FileSystemCatalog};
@@ -69,6 +72,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct AppState {
     catalog: FileSystemCatalog,
     config: ConfigResponse,
+    // Hold this lock across table and view name checks so they share a namespace.
+    views: Mutex<BTreeMap<Identifier, ViewSchema>>,
 }
 
 /// A running FileSystemCatalog-backed REST catalog server.
@@ -110,7 +115,11 @@ impl FsRestCatalogServer {
         defaults.insert(CatalogOptions::WAREHOUSE.to_string(), warehouse);
         let config = ConfigResponse::new(defaults);
 
-        let state = Arc::new(AppState { catalog, config });
+        let state = Arc::new(AppState {
+            catalog,
+            config,
+            views: Mutex::default(),
+        });
         let app = build_router(prefix, state);
 
         let listener = tokio::net::TcpListener::bind((host, port)).await?;
@@ -171,6 +180,15 @@ fn build_router(prefix: &str, state: Arc<AppState>) -> Router {
         )
         .route(&format!("{base}/tables/rename"), post(rename_table))
         .route(
+            &format!("{base}/databases/:db/views"),
+            get(list_views).post(create_view),
+        )
+        .route(
+            &format!("{base}/databases/:db/views/:view"),
+            get(get_view).post(alter_view).delete(drop_view),
+        )
+        .route(&format!("{base}/views/rename"), post(rename_view))
+        .route(
             &format!("{base}/databases/:db/tables/:table/commit"),
             post(commit),
         )
@@ -228,6 +246,26 @@ fn error_response(e: Error) -> Response {
             StatusCode::NOT_FOUND,
             Some(RESOURCE_TYPE_TABLE.to_string()),
             Some(full_name.clone()),
+        ),
+        Error::ViewNotExist { full_name } => (
+            StatusCode::NOT_FOUND,
+            Some("VIEW".into()),
+            Some(full_name.clone()),
+        ),
+        Error::ViewAlreadyExist { full_name } => (
+            StatusCode::CONFLICT,
+            Some("VIEW".into()),
+            Some(full_name.clone()),
+        ),
+        Error::DialectNotExist { dialect, .. } => (
+            StatusCode::NOT_FOUND,
+            Some("DIALECT".into()),
+            Some(dialect.clone()),
+        ),
+        Error::DialectAlreadyExist { dialect, .. } => (
+            StatusCode::CONFLICT,
+            Some("DIALECT".into()),
+            Some(dialect.clone()),
         ),
         Error::DatabaseAlreadyExist { database } => (
             StatusCode::CONFLICT,
@@ -405,8 +443,12 @@ async fn drop_database(path: RestPath, Extension(state): Extension<Arc<AppState>
     // The client (`RESTCatalog::drop_database`) already enforces the non-cascade
     // "database must be empty" check before issuing the DELETE, so the server
     // force-drops with cascade=true.
+    let mut views = state.views.lock().await;
     match state.catalog.drop_database(&db, false, true).await {
-        Ok(()) => ok_empty(),
+        Ok(()) => {
+            views.retain(|id, _| id.database() != db);
+            ok_empty()
+        }
         Err(e) => error_response(e),
     }
 }
@@ -433,6 +475,12 @@ async fn create_table(
 ) -> Response {
     // Trust the path's database; take the table name from the request body.
     let identifier = Identifier::new(path.get("db"), request.identifier.object().to_string());
+    let views = state.views.lock().await;
+    if views.contains_key(&identifier) {
+        return error_response(Error::TableAlreadyExist {
+            full_name: identifier.full_name(),
+        });
+    }
     match state
         .catalog
         .create_table(&identifier, request.schema, false)
@@ -507,6 +555,12 @@ async fn rename_table(
     Extension(state): Extension<Arc<AppState>>,
     Json(request): Json<RenameTableRequest>,
 ) -> Response {
+    let views = state.views.lock().await;
+    if views.contains_key(&request.destination) {
+        return error_response(Error::TableAlreadyExist {
+            full_name: request.destination.full_name(),
+        });
+    }
     match state
         .catalog
         .rename_table(&request.source, &request.destination, false)
@@ -515,6 +569,128 @@ async fn rename_table(
         Ok(()) => ok_empty(),
         Err(e) => error_response(e),
     }
+}
+
+// Views are held by the test server because FileSystemCatalog has no view storage.
+async fn check_view_target(
+    catalog: &FileSystemCatalog,
+    views: &BTreeMap<Identifier, ViewSchema>,
+    id: &Identifier,
+) -> paimon::Result<()> {
+    if views.contains_key(id)
+        || catalog
+            .list_tables(id.database())
+            .await?
+            .iter()
+            .any(|name| name == id.object())
+    {
+        return Err(Error::ViewAlreadyExist {
+            full_name: id.full_name(),
+        });
+    }
+    Ok(())
+}
+
+fn missing_view(id: &Identifier) -> Response {
+    error_response(Error::ViewNotExist {
+        full_name: id.full_name(),
+    })
+}
+
+async fn create_view(
+    path: RestPath,
+    Extension(state): Extension<Arc<AppState>>,
+    Json(request): Json<CreateViewRequest>,
+) -> Response {
+    let id = Identifier::new(path.get("db"), request.identifier.object());
+    let mut views = state.views.lock().await;
+    if let Err(e) = check_view_target(&state.catalog, &views, &id).await {
+        return error_response(e);
+    }
+    views.insert(id, request.schema);
+    ok_empty()
+}
+
+async fn list_views(path: RestPath, Extension(state): Extension<Arc<AppState>>) -> Response {
+    let db = path.get("db");
+    let views = state.views.lock().await;
+    if let Err(e) = state.catalog.get_database(&db).await {
+        return error_response(e);
+    }
+    let names = views
+        .keys()
+        .filter(|id| id.database() == db)
+        .map(|id| id.object().to_string())
+        .collect();
+    Json(ListViewsResponse {
+        views: Some(names),
+        next_page_token: None,
+    })
+    .into_response()
+}
+
+async fn get_view(path: RestPath, Extension(state): Extension<Arc<AppState>>) -> Response {
+    let id = Identifier::new(path.get("db"), path.get("view"));
+    let views = state.views.lock().await;
+    let Some(schema) = views.get(&id) else {
+        return missing_view(&id);
+    };
+    Json(GetViewResponse {
+        // Java RESTCatalog overlays the audit owner on the schema's options.
+        audit: AuditRESTResponse {
+            owner: schema.options().get("owner").cloned(),
+            ..empty_audit()
+        },
+        id: None,
+        name: Some(id.object().to_string()),
+        schema: schema.clone(),
+    })
+    .into_response()
+}
+
+async fn alter_view(
+    path: RestPath,
+    Extension(state): Extension<Arc<AppState>>,
+    Json(request): Json<AlterViewRequest>,
+) -> Response {
+    let id = Identifier::new(path.get("db"), path.get("view"));
+    let mut views = state.views.lock().await;
+    let Some(schema) = views.get_mut(&id) else {
+        return missing_view(&id);
+    };
+    match schema.clone().with_changes(&id, request.changes) {
+        Ok(updated) => {
+            *schema = updated;
+            ok_empty()
+        }
+        Err(e) => error_response(e),
+    }
+}
+
+async fn rename_view(
+    Extension(state): Extension<Arc<AppState>>,
+    Json(request): Json<RenameTableRequest>,
+) -> Response {
+    let mut views = state.views.lock().await;
+    if !views.contains_key(&request.source) {
+        return missing_view(&request.source);
+    }
+    if let Err(e) = check_view_target(&state.catalog, &views, &request.destination).await {
+        return error_response(e);
+    }
+    let schema = views
+        .remove(&request.source)
+        .expect("source view was checked under the same lock");
+    views.insert(request.destination, schema);
+    ok_empty()
+}
+
+async fn drop_view(path: RestPath, Extension(state): Extension<Arc<AppState>>) -> Response {
+    let id = Identifier::new(path.get("db"), path.get("view"));
+    if state.views.lock().await.remove(&id).is_none() {
+        return missing_view(&id);
+    }
+    ok_empty()
 }
 
 /// Request body posted by the client's `RESTSnapshotCommit` (see
