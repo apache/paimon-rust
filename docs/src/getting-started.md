@@ -625,7 +625,13 @@ creating a catalog. A limit of `0` disables that cache.
 | --- | --- | --- |
 | `cache.global-index-metadata.max-size` | `32 MiB` | Limit global index footers and directories, FM partition metadata and R-tree branch pages. |
 | `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks, Bitmap/multivalue dictionary blocks and Roaring bitmaps, and R-tree leaf pages and row-ID bitmaps. |
-| `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Limit manifest bytes, parsed Parquet and ROW metadata and decoded BLOB indexes. |
+
+The file-format cache can reuse manifest lists, manifests and index manifests
+with immutable UUID names on static remote storage backends. This reuses
+raw bytes within a catalog. Each scan still resolves its own snapshot and
+applies its own filters. Local files, in-memory storage, dynamic providers
+and backends with an explicit block cache keep their existing read policy.
 
 The caches grow on demand. The default budgets add up to 224 MiB per
 catalog. Any index family can use the full capacity of either index cache.
@@ -634,10 +640,17 @@ Bitmap and multivalue queries load matching Roaring bitmaps on demand.
 These bitmaps share the content LRU with their dictionary blocks.
 BLOB payloads are read on demand and stay outside the metadata cache.
 
+When a Parquet row selection reads an entire immutable file in its
+512 KiB footer request, the file-format metadata cache can also retain
+those bytes within the same budget. This requires a storage namespace.
+Whole-file bytes use only capacity left over by metadata. They are
+evicted before parsed footers, even when the file was read recently.
+Partial reads keep their original ranges, even on a cache miss.
+
 Entries match by storage location, immutable file path and file size.
 When a provider supplies no storage namespace, the in-memory caches use
 the full path and size of each immutable data or index file. The local
-block cache stays disabled for that provider. Parquet entries also
+block cache stays disabled for that provider. Parsed Parquet entries also
 include the page index policies. Cache hits can skip a storage request,
 so use a separate catalog for readers with different access permissions.
 

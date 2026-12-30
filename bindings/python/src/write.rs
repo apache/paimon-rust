@@ -18,8 +18,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, Int64Array};
-use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
@@ -30,7 +28,7 @@ use paimon::table::{
     COMMIT_MESSAGE_SERIALIZER_VERSION,
 };
 use paimon_datafusion::runtime::runtime;
-use pyo3::exceptions::{PyModuleNotFoundError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyType};
 use pyo3::{PyTraverseError, PyVisit};
@@ -48,90 +46,34 @@ use crate::table::boolean_option;
 type PartitionSpec = HashMap<String, Option<Datum>>;
 pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
 
-fn delete_row_id_arrays(row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>> {
-    let py = row_ids.py();
-    let pa = match py.import("pyarrow") {
-        Ok(pa) => pa,
-        // Plain sequence deletes do not require the optional PyArrow package.
-        // Preserve errors from a broken installation or its dependencies.
-        Err(error)
-            if error.is_instance_of::<PyModuleNotFoundError>(py)
-                && error
-                    .value(py)
-                    .getattr("name")?
-                    .extract::<Option<String>>()?
-                    .as_deref()
-                    == Some("pyarrow") =>
-        {
-            return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
-        }
-        Err(error) => return Err(error),
-    };
-    let is_array = row_ids.is_instance(&pa.getattr("Array")?)?;
-    let is_chunked = row_ids.is_instance(&pa.getattr("ChunkedArray")?)?;
-    if !is_array && !is_chunked {
-        return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
-    }
-    // Check the declared type even when a ChunkedArray contains no chunks.
-    if !ArrowDataType::from_pyarrow_bound(&row_ids.getattr("type")?)?.is_integer() {
-        return Err(PyTypeError::new_err(
-            "_ROW_ID input must be an integer Arrow array",
-        ));
-    }
-    let arrays = if is_array {
-        vec![crate::arrow_input::array_from_pyarrow(row_ids)?]
-    } else {
-        row_ids
-            .getattr("chunks")?
-            .try_iter()?
-            .map(|chunk| crate::arrow_input::array_from_pyarrow(&chunk?))
-            .collect::<PyResult<Vec<_>>>()?
-    };
-    py.detach(|| {
-        arrays
-            .into_iter()
-            .map(|array| {
-                if array.null_count() != 0 {
-                    return Err(PyValueError::new_err("_ROW_ID must not be null"));
-                }
-                let converted = cast_with_options(
-                    array.as_ref(),
-                    &ArrowDataType::Int64,
-                    &CastOptions {
-                        safe: false,
-                        ..Default::default()
-                    },
-                )
-                .map_err(|error| {
-                    PyValueError::new_err(format!(
-                        "_ROW_ID cannot be represented as Int64: {error}"
-                    ))
-                })?;
-                Ok(converted
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("cast to Int64 returned an Int64Array")
-                    .clone())
-            })
-            .collect()
-    })
-}
-
 /// Shared implementation state; public builders keep batch and stream contracts separate.
 struct WriteContext {
     table: Arc<Table>,
-    commit_user: String,
+    commit_user: std::sync::OnceLock<String>,
     restore_snapshot_id: Option<i64>,
 }
 
 impl WriteContext {
     fn new(table: Arc<Table>) -> Self {
-        let commit_user = table.new_write_builder().commit_user().to_string();
         Self {
             table,
-            commit_user,
+            commit_user: Default::default(),
             restore_snapshot_id: None,
         }
+    }
+
+    fn commit_user(&self) -> &str {
+        self.commit_user
+            .get_or_init(|| self.table.new_write_builder().commit_user().to_owned())
+    }
+
+    fn set_commit_user(&mut self, user: String) -> PyResult<()> {
+        self.table
+            .new_write_builder()
+            .with_commit_user(user.clone())
+            .map_err(to_py_err)?;
+        self.commit_user = user.into();
+        Ok(())
     }
 
     fn with_restore_snapshot(&mut self, snapshot_id: i64) -> PyResult<()> {
@@ -147,7 +89,7 @@ impl WriteContext {
         let builder = self
             .table
             .new_write_builder()
-            .with_commit_user(self.commit_user.clone())
+            .with_commit_user(self.commit_user().to_owned())
             .map_err(to_py_err)?;
         let builder = if overwrite {
             builder.with_overwrite()
@@ -163,7 +105,7 @@ impl WriteContext {
                 builder.new_write().map_err(to_py_err)?,
             )))),
             table: Arc::clone(&self.table),
-            commit_user: self.commit_user.clone(),
+            commit_user: self.commit_user().to_owned(),
             blob_consumers: Vec::new(),
             uri_references: None,
         })
@@ -236,12 +178,7 @@ impl PyBatchWriteBuilder {
         mut slf: PyRefMut<'_, Self>,
         commit_user: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.context
-            .table
-            .new_write_builder()
-            .with_commit_user(commit_user.clone())
-            .map_err(to_py_err)?;
-        slf.context.commit_user = commit_user;
+        slf.context.set_commit_user(commit_user)?;
         Ok(slf)
     }
 
@@ -293,7 +230,7 @@ impl PyBatchWriteBuilder {
             && boolean_option(table, "dynamic-partition-overwrite", true)?
             && !table.schema().partition_keys().is_empty();
         Ok(PyBatchTableCommit {
-            context: CommitContext::new(table, &self.context.commit_user, ignore_empty)?,
+            context: CommitContext::new(table, self.context.commit_user(), ignore_empty)?,
             overwrite: self.static_partition.is_some(),
             static_partition: if dynamic {
                 None
@@ -322,19 +259,14 @@ impl PyStreamWriteBuilder {
 #[pymethods]
 impl PyStreamWriteBuilder {
     fn commit_user(&self) -> &str {
-        &self.context.commit_user
+        self.context.commit_user()
     }
 
     fn with_commit_user(
         mut slf: PyRefMut<'_, Self>,
         commit_user: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.context
-            .table
-            .new_write_builder()
-            .with_commit_user(commit_user.clone())
-            .map_err(to_py_err)?;
-        slf.context.commit_user = commit_user;
+        slf.context.set_commit_user(commit_user)?;
         Ok(slf)
     }
 
@@ -360,7 +292,7 @@ impl PyStreamWriteBuilder {
 
     fn new_commit(&self) -> PyResult<PyStreamTableCommit> {
         Ok(PyStreamTableCommit {
-            context: CommitContext::new(&self.context.table, &self.context.commit_user, false)?,
+            context: CommitContext::new(&self.context.table, self.context.commit_user(), false)?,
         })
     }
 }
@@ -500,13 +432,7 @@ impl PyPostponeFixedBucketWriteBuilder {
         mut slf: PyRefMut<'_, Self>,
         commit_user: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.batch
-            .context
-            .table
-            .new_write_builder()
-            .with_commit_user(commit_user.clone())
-            .map_err(to_py_err)?;
-        slf.batch.context.commit_user = commit_user;
+        slf.batch.context.set_commit_user(commit_user)?;
         Ok(slf)
     }
 
@@ -541,7 +467,7 @@ impl PyPostponeFixedBucketWriteBuilder {
             .table
             .new_postpone_fixed_bucket_write_builder()
             .map_err(to_py_err)?
-            .with_commit_user(context.commit_user.clone())
+            .with_commit_user(context.commit_user().to_owned())
             .map_err(to_py_err)?;
         if let Some(plan) = &self.plan {
             builder = builder.with_bucket_plan(plan.clone());
@@ -555,7 +481,7 @@ impl PyPostponeFixedBucketWriteBuilder {
                     builder.new_write().map_err(to_py_err)?,
                 )))),
                 table: Arc::clone(&context.table),
-                commit_user: context.commit_user.clone(),
+                commit_user: context.commit_user().to_owned(),
                 blob_consumers: Vec::new(),
                 uri_references: None,
             },
@@ -682,16 +608,39 @@ pub(crate) fn routing_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBa
 
 /// Preserve each batch's supplied fields; core owns matching, deduplication
 /// and the distinction between missing columns and explicit NULL values.
-fn arrow_upsert_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
+fn upsert_batches(
+    schema: &paimon::spec::TableSchema,
+    input: &Bound<'_, PyAny>,
+    keys: &[String],
+) -> PyResult<Vec<RecordBatch>> {
     if input.hasattr("to_batches")? {
         return arrow_table_batches(input);
     }
-    input
-        .try_iter()?
+    let mut items = input.try_iter()?;
+    let first = items
+        .next()
+        .transpose()?
+        .ok_or_else(|| PyValueError::new_err("rows must not be empty."))?;
+    let rows = std::iter::once(Ok(first.clone())).chain(items);
+    if first.is_instance_of::<PyDict>() {
+        let rows = rows
+            .map(|row| row?.cast_into::<PyDict>().map_err(Into::into))
+            .collect::<PyResult<Vec<_>>>()?;
+        crate::row_input::upsert_batches(schema, &rows, keys)
+    } else {
+        arrow_upsert_batches(rows)
+    }
+}
+
+fn arrow_upsert_batches<'py>(
+    batches: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
+) -> PyResult<Vec<RecordBatch>> {
+    batches
         .map(|batch| crate::arrow_input::write_batch_from_pyarrow(&batch?))
         .collect()
 }
 
+#[derive(Clone)]
 struct UpdateContext {
     inner: TableUpdate,
     planned: bool,
@@ -701,6 +650,18 @@ struct UpdateContext {
 }
 
 impl UpdateContext {
+    fn with_plan(&mut self, plan: &Bound<'_, PyAny>) -> PyResult<()> {
+        if let Ok(routing) = plan.extract::<PyRef<crate::read::PyRowIdPlan>>() {
+            self.inner.with_row_id_plan(routing.inner.clone())
+        } else {
+            let plan = plan.extract::<PyRef<crate::read::PyPlan>>()?;
+            self.inner.with_plan(plan.inner.clone())
+        }
+        .map_err(to_py_err)?;
+        self.planned = true;
+        Ok(())
+    }
+
     // Reject a mismatched operation before consuming a Python input iterator
     // or converting callbacks. Core independently enforces the same contract.
     fn ensure_unplanned(&self) -> PyResult<()> {
@@ -728,13 +689,13 @@ impl UpdateContext {
             inner: context
                 .table
                 .new_write_builder()
-                .with_commit_user(context.commit_user.clone())
+                .with_commit_user(context.commit_user().to_owned())
                 .map_err(to_py_err)?
                 .new_update()
                 .map_err(to_py_err)?,
             table: context.table.clone(),
             table_location: context.table.location().to_string(),
-            commit_user: context.commit_user.clone(),
+            commit_user: context.commit_user().to_owned(),
         })
     }
 
@@ -890,14 +851,39 @@ impl UpdateContext {
         shard: usize,
         count: usize,
         read_type: Option<&str>,
+        projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
-        let read_type = read_type
-            .map(|json| {
-                serde_json::from_str::<RowType>(json)
-                    .map(|row| row.fields().to_vec())
-                    .map_err(|e| PyValueError::new_err(format!("invalid Paimon read type: {e}")))
-            })
-            .transpose()?;
+        let read_type = if let Some(names) = projection {
+            if read_type.is_some() {
+                return Err(PyValueError::new_err(
+                    "Specify either projection or read_type",
+                ));
+            }
+            let fields = self.table.schema().fields_with_read_metadata();
+            let fields: HashMap<_, _> = fields.iter().map(|f| (f.name(), f)).collect();
+            let mut columns = Vec::with_capacity(names.len());
+            for name in names {
+                let field = fields.get(name.as_str()).ok_or_else(|| {
+                    PyValueError::new_err(format!("Unknown projection field '{name}'"))
+                })?;
+                let ty = field
+                    .data_type()
+                    .copy_with_nullable(true)
+                    .map_err(to_py_err)?;
+                columns.push((*field).clone().with_data_type(ty));
+            }
+            Some(columns)
+        } else {
+            read_type
+                .map(|json| {
+                    serde_json::from_str::<RowType>(json)
+                        .map(|row| row.fields().to_vec())
+                        .map_err(|e| {
+                            PyValueError::new_err(format!("invalid Paimon read type: {e}"))
+                        })
+                })
+                .transpose()?
+        };
         let inner = py
             .detach(|| runtime().block_on(self.inner.new_shard_updater(shard, count, read_type)))
             .map_err(to_py_err)?;
@@ -914,7 +900,7 @@ impl UpdateContext {
             .map_err(to_py_err)?;
         Ok(PyTableUpdateByRowId {
             inner,
-            table_location: self.table_location.clone(),
+            table: self.table.clone(),
             commit_user: self.commit_user.clone(),
         })
     }
@@ -926,14 +912,7 @@ impl UpdateContext {
         keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let batches = if !data.hasattr("to_batches")?
-            && !data.is_empty()?
-            && data.get_item(0)?.is_instance_of::<PyDict>()
-        {
-            crate::upsert::batches(self.table.schema(), &data.extract::<Vec<_>>()?, &keys)?
-        } else {
-            arrow_upsert_batches(data)?
-        };
+        let batches = upsert_batches(self.table.schema(), data, &keys)?;
         let messages = py
             .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
             .map_err(to_callback_error)?;
@@ -968,7 +947,7 @@ impl UpdateContext {
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let arrays = delete_row_id_arrays(row_ids)?;
+        let arrays = crate::arrow_input::row_id_chunks(row_ids, true)?;
         let messages = py
             .detach(|| {
                 runtime().block_on(
@@ -1087,6 +1066,15 @@ impl WriteState {
 
     fn write_result(&self, result: paimon::Result<()>) -> PyResult<()> {
         result.map_err(to_callback_error)
+    }
+
+    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let schema = match self.writer_mut()? {
+            WriteTarget::Table(writer) => writer.input_schema(),
+            WriteTarget::PostponeFixed(writer) => writer.input_schema(),
+        }
+        .map_err(to_py_err)?;
+        Ok(schema.to_pyarrow(py)?.unbind())
     }
 
     fn with_write_type(&mut self, columns: Vec<String>) -> PyResult<()> {
@@ -1241,8 +1229,26 @@ pub struct PyBatchTableUpdate {
 #[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust")]
 pub struct PyTableUpdateByRowId {
     inner: TableUpdateByRowId,
-    table_location: String,
+    table: Arc<Table>,
     commit_user: String,
+}
+
+impl PyTableUpdateByRowId {
+    fn stage(
+        &mut self,
+        py: Python<'_>,
+        batches: Vec<RecordBatch>,
+        column_names: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let messages = py
+            .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
+            .map_err(to_callback_error)?;
+        Ok(wrap_messages(
+            messages,
+            self.table.location(),
+            &self.commit_user,
+        ))
+    }
 }
 
 #[pymethods]
@@ -1263,22 +1269,33 @@ impl PyTableUpdateByRowId {
         data: &Bound<'_, PyAny>,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let batches = arrow_table_batches(data)?;
-        let messages = py
-            .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
-            .map_err(to_callback_error)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        self.stage(py, arrow_table_batches(data)?, column_names)
+    }
+
+    fn update_rows_columns(
+        &mut self,
+        py: Python<'_>,
+        rows: Vec<Bound<'_, PyDict>>,
+        row_ids_by_row: Vec<Vec<i64>>,
+        column_names: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let batch = crate::row_input::update_batch(
+            self.table.schema(),
+            rows,
+            row_ids_by_row,
+            &column_names,
+        )?;
+        match batch {
+            Some(batch) => self.stage(py, vec![batch], column_names),
+            None => Ok(Vec::new()),
+        }
     }
 
     #[getter]
     fn commit_messages(&self) -> Vec<PyCommitMessage> {
         wrap_messages(
             self.inner.commit_messages().to_vec(),
-            &self.table_location,
+            self.table.location(),
             &self.commit_user,
         )
     }
@@ -1314,13 +1331,9 @@ impl PyStreamTableUpdate {
 
     fn with_plan<'py>(
         mut slf: PyRefMut<'py, Self>,
-        plan: &crate::read::PyPlan,
+        plan: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.context
-            .inner
-            .with_plan(plan.inner.clone())
-            .map_err(to_py_err)?;
-        slf.context.planned = true;
+        slf.context.with_plan(plan)?;
         Ok(slf)
     }
 
@@ -1383,16 +1396,29 @@ impl PyStreamTableUpdate {
         self.context.new_update_by_row_id(py)
     }
 
-    #[pyo3(signature = (shard_num, total_shard_count, *, read_type=None))]
+    #[pyo3(signature = (shard_num, total_shard_count, *, read_type=None, projection=None))]
     fn new_shard_updator(
         &self,
         py: Python<'_>,
         shard_num: usize,
         total_shard_count: usize,
         read_type: Option<&str>,
+        projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         self.context
-            .new_shard_updator(py, shard_num, total_shard_count, read_type)
+            .new_shard_updator(py, shard_num, total_shard_count, read_type, projection)
+    }
+
+    /// Copy the configured updater before binding operation-specific inputs.
+    fn __copy__(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+        }
+    }
+
+    #[getter]
+    fn update_columns(&self) -> Option<Vec<String>> {
+        self.context.inner.update_columns().map(<[String]>::to_vec)
     }
 
     fn with_update_type<'py>(
@@ -1458,13 +1484,9 @@ impl PyBatchTableUpdate {
 
     fn with_plan<'py>(
         mut slf: PyRefMut<'py, Self>,
-        plan: &crate::read::PyPlan,
+        plan: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.context
-            .inner
-            .with_plan(plan.inner.clone())
-            .map_err(to_py_err)?;
-        slf.context.planned = true;
+        slf.context.with_plan(plan)?;
         Ok(slf)
     }
 
@@ -1532,16 +1554,29 @@ impl PyBatchTableUpdate {
         self.context.new_update_by_row_id(py)
     }
 
-    #[pyo3(signature = (shard_num, total_shard_count, *, read_type=None))]
+    #[pyo3(signature = (shard_num, total_shard_count, *, read_type=None, projection=None))]
     fn new_shard_updator(
         &self,
         py: Python<'_>,
         shard_num: usize,
         total_shard_count: usize,
         read_type: Option<&str>,
+        projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         self.context
-            .new_shard_updator(py, shard_num, total_shard_count, read_type)
+            .new_shard_updator(py, shard_num, total_shard_count, read_type, projection)
+    }
+
+    /// Copy the configured updater before binding operation-specific inputs.
+    fn __copy__(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+        }
+    }
+
+    #[getter]
+    fn update_columns(&self) -> Option<Vec<String>> {
+        self.context.inner.update_columns().map(<[String]>::to_vec)
     }
 
     fn with_update_type<'py>(
@@ -1601,6 +1636,11 @@ impl PyBatchTableWrite {
         let py = slf.py();
         slf.state.with_blob_consumer(callback, py)?;
         Ok(slf)
+    }
+
+    /// Arrow schema required by the current projection, including routing fields.
+    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.state.input_schema(py)
     }
 
     fn with_write_type(
@@ -1680,6 +1720,11 @@ impl PyStreamTableWrite {
         Ok(slf)
     }
 
+    /// Arrow schema required by the current projection, including routing fields.
+    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.state.input_schema(py)
+    }
+
     fn with_write_type(
         mut slf: PyRefMut<'_, Self>,
         columns: Vec<String>,
@@ -1733,6 +1778,10 @@ struct PythonCommitCallback {
 #[async_trait::async_trait]
 impl CommitCallback for PythonCommitCallback {
     async fn call(&self, context: &CommitCallbackContext) -> paimon::Result<()> {
+        self.call_shared(&Arc::new(context.clone())).await
+    }
+
+    async fn call_shared(&self, context: &Arc<CommitCallbackContext>) -> paimon::Result<()> {
         // Suspend the runtime context so Python can call Native again, for
         // example to read the snapshot which triggered this callback.
         tokio::task::block_in_place(|| {
@@ -1748,7 +1797,7 @@ impl CommitCallback for PythonCommitCallback {
                 };
                 callback
                     .bind(py)
-                    .call1((PyCommitCallbackContext::new(context.clone()),))?;
+                    .call1((PyCommitCallbackContext::new(Arc::clone(context)),))?;
                 Ok(())
             })
         })
@@ -2155,6 +2204,7 @@ impl PyCommitMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Array, Int64Array};
     use paimon::catalog::Identifier;
     use paimon::io::FileIOBuilder;
     use paimon::spec::{BigIntType, IntType, Schema, TableSchema, VarCharType};
@@ -2228,7 +2278,8 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let arrays = delete_row_id_arrays(&case.get_item(0).unwrap()).unwrap();
+                let arrays =
+                    crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true).unwrap();
                 let values: Vec<i64> = arrays
                     .iter()
                     .flat_map(|array| array.values().iter().copied())
@@ -2251,7 +2302,8 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let error = delete_row_id_arrays(&case.get_item(0).unwrap()).unwrap_err();
+                let error = crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true)
+                    .unwrap_err();
                 let kind: String = case.get_item(1).unwrap().extract().unwrap();
                 assert!(
                     match kind.as_str() {
@@ -3262,7 +3314,7 @@ batches = source.to_batches()
             let batches = locals.get_item("batches").unwrap().unwrap();
             for imported in [
                 arrow_table_batches(&table).unwrap(),
-                arrow_upsert_batches(&batches).unwrap(),
+                arrow_upsert_batches(batches.try_iter().unwrap()).unwrap(),
             ] {
                 assert_eq!(imported.len(), 1);
                 let batch = &imported[0];
@@ -3700,6 +3752,13 @@ impl PyCommitMessage {
             && PyCompactIncrement::empty(&self.inner)
     }
 
+    /// Filter opaque worker messages in one call, retaining the original
+    /// Python wrappers and their table identity on the coordinator.
+    #[staticmethod]
+    fn _non_empty_mask(messages: Vec<PyRef<'_, Self>>) -> Vec<bool> {
+        messages.iter().map(|message| !message.is_empty()).collect()
+    }
+
     /// Export the Java `CommitMessageSerializer` v14 body (no version header).
     fn serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = self.inner.serialize().map_err(to_py_err)?;
@@ -3710,9 +3769,8 @@ impl PyCommitMessage {
     #[staticmethod]
     #[pyo3(signature = (data, *, version=COMMIT_MESSAGE_SERIALIZER_VERSION))]
     fn deserialize(data: &Bound<'_, PyBytes>, version: i32) -> PyResult<Self> {
-        Ok(Self {
-            inner: CommitMessage::deserialize(version, data.as_bytes()).map_err(to_py_err)?,
-            origin: None,
-        })
+        CommitMessage::deserialize(version, data.as_bytes())
+            .map(Self::new)
+            .map_err(to_py_err)
     }
 }

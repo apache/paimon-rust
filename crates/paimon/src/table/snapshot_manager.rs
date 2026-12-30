@@ -723,7 +723,7 @@ impl SnapshotManager {
         let Some((first, latest)) = self.history_bounds().await? else {
             return Ok(None);
         };
-        self.search_earlier_or_equal(first.id(), latest, first, timestamp_millis, |id| id)
+        self.search_earlier_or_equal(first.id(), latest, first, None, timestamp_millis, |id| id)
             .await
     }
 
@@ -736,6 +736,24 @@ impl SnapshotManager {
         let last = ids.len() as i64 - 1;
         self.earlier_or_equal_by(0, last, timestamp_millis, |i| ids[i as usize])
             .await
+    }
+
+    /// Search retained IDs using the captured head even if its file has expired.
+    pub(super) async fn earlier_or_equal_in_with_latest(
+        &self,
+        ids: &[i64],
+        latest: &Snapshot,
+        timestamp_millis: i64,
+    ) -> crate::Result<Option<Snapshot>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let last = ids.len() as i64 - 1;
+        let first = self.snapshot_or_latest(ids[0], Some(latest)).await?;
+        self.search_earlier_or_equal(0, last, first, Some(latest), timestamp_millis, |i| {
+            ids[i as usize]
+        })
+        .await
     }
 
     /// Search either a contiguous range of snapshot IDs or a list with gaps.
@@ -751,8 +769,19 @@ impl SnapshotManager {
         }
 
         let first = self.get_snapshot(id_at(lo)).await?;
-        self.search_earlier_or_equal(lo, hi, first, timestamp_millis, id_at)
+        self.search_earlier_or_equal(lo, hi, first, None, timestamp_millis, id_at)
             .await
+    }
+
+    async fn snapshot_or_latest(
+        &self,
+        id: i64,
+        latest: Option<&Snapshot>,
+    ) -> crate::Result<Snapshot> {
+        match latest {
+            Some(snapshot) if snapshot.id() == id => Ok(snapshot.clone()),
+            _ => self.get_snapshot(id).await,
+        }
     }
 
     async fn search_earlier_or_equal(
@@ -760,6 +789,7 @@ impl SnapshotManager {
         mut lo: i64,
         mut hi: i64,
         first: Snapshot,
+        latest: Option<&Snapshot>,
         timestamp_millis: i64,
         id_at: impl Fn(i64) -> i64,
     ) -> crate::Result<Option<Snapshot>> {
@@ -770,7 +800,7 @@ impl SnapshotManager {
         let mut result: Option<Snapshot> = None;
         while lo <= hi {
             let mid = lo + (hi - lo) / 2;
-            let snapshot = self.get_snapshot(id_at(mid)).await?;
+            let snapshot = self.snapshot_or_latest(id_at(mid), latest).await?;
             let commit_time = snapshot.time_millis() as i64;
             if commit_time > timestamp_millis {
                 hi = mid - 1;

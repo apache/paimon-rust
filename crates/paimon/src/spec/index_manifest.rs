@@ -165,8 +165,7 @@ impl IndexManifest {
         only_add: bool,
         need_dv_ranges: bool,
     ) -> Result<Vec<IndexManifestEntry>> {
-        let input_file = file_io.new_input(path)?;
-        let content = input_file.read().await?;
+        let content = crate::spec::Manifest::read_bytes(file_io, path, None).await?;
         Self::read_from_bytes_projected(&content, only_add, need_dv_ranges)
             .map_err(|err| with_manifest_path(path, err))
     }
@@ -199,8 +198,7 @@ impl IndexManifest {
     where
         F: FnMut(&crate::spec::avro::IndexManifestEntryCandidate<'_>) -> Result<bool>,
     {
-        let input_file = file_io.new_input(path)?;
-        let content = input_file.read().await?;
+        let content = crate::spec::Manifest::read_bytes(file_io, path, None).await?;
         Self::read_from_bytes_filtered(&content, only_add, dv_mode, keep)
             .map_err(|err| with_manifest_path(path, err))
     }

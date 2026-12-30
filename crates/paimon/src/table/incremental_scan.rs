@@ -56,8 +56,15 @@ async fn timestamp_snapshot_range(
     end: i64,
     mode: IncrementalScanMode,
 ) -> crate::Result<Option<Window>> {
-    let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
-        return Ok(None);
+    // A captured first snapshot is the entire DIFF history even after its file expires.
+    let diff_at_first_snapshot = mode == IncrementalScanMode::Diff && latest.id() == 1;
+    let earliest = if diff_at_first_snapshot {
+        latest.clone()
+    } else {
+        let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
+            return Ok(None);
+        };
+        earliest
     };
     if end < start {
         return Err(crate::Error::DataInvalid {
@@ -70,13 +77,23 @@ async fn timestamp_snapshot_range(
     }
     // Fast-forward can leave a prefix of old snapshots on disk. Search the
     // same retained history for both bounds, including ties at EARLIEST.
-    let ids = manager.retained_ids(earliest.id(), latest.id()).await?;
-    let before = manager.earlier_or_equal_in(&ids, start).await?;
-    let after = manager
-        .earlier_or_equal_in(&ids, end)
-        .await?
-        .unwrap_or(latest);
+    let mut ids = if diff_at_first_snapshot {
+        vec![latest.id()]
+    } else {
+        manager.retained_ids(earliest.id(), latest.id()).await?
+    };
     if mode == IncrementalScanMode::Diff {
+        // Keep the captured head in the search even if its file has expired.
+        if ids.last() != Some(&latest.id()) {
+            ids.push(latest.id());
+        }
+        let before = manager
+            .earlier_or_equal_in_with_latest(&ids, &latest, start)
+            .await?;
+        let after = manager
+            .earlier_or_equal_in_with_latest(&ids, &latest, end)
+            .await?
+            .unwrap_or(latest);
         // IncrementalDiffStartingScanner.betweenTimestamps uses the earliest
         // retained state as the baseline once the first snapshot has expired.
         let before = before.or((earliest.id() != 1).then_some(earliest));
@@ -85,6 +102,11 @@ async fn timestamp_snapshot_range(
             after,
         }))));
     }
+    let before = manager.earlier_or_equal_in(&ids, start).await?;
+    let after = manager
+        .earlier_or_equal_in(&ids, end)
+        .await?
+        .unwrap_or(latest);
     Ok(Some(Window::Ids(
         before.map_or(earliest.id() - 1, |s| s.id()),
         after.id(),
@@ -165,7 +187,12 @@ async fn snapshot_or_tag_range(
     let Some(earliest) = manager.earliest_snapshot_id().await? else {
         return Ok(None);
     };
-    if start_id < earliest - 1 || end_id > latest {
+    let min_start = if mode == IncrementalScanMode::Diff {
+        earliest
+    } else {
+        earliest - 1
+    };
+    if start_id < min_start || end_id > latest {
         return Err(invalid(format!("The specified scan snapshotId range [{start_id}, {end_id}] is out of available snapshotId range [{earliest}, {latest}].")));
     }
     let end_id = match head {
@@ -173,6 +200,24 @@ async fn snapshot_or_tag_range(
         Some(head) => end_id.min(head.id()),
         None => end_id,
     };
+    if mode == IncrementalScanMode::Diff {
+        let before = match head {
+            Some(head) if head.id() == start_id => head.clone(),
+            _ => manager.get_snapshot(start_id).await?,
+        };
+        let after = if end_id == start_id {
+            before.clone()
+        } else {
+            match head {
+                Some(head) if head.id() == end_id => head.clone(),
+                _ => manager.get_snapshot(end_id).await?,
+            }
+        };
+        return Ok(Some(Window::Diff(Box::new(DiffEndpoints {
+            before: Some(before),
+            after,
+        }))));
+    }
     Ok(Some(Window::Ids(start_id, end_id, mode)))
 }
 
@@ -674,9 +719,9 @@ impl<'a> IncrementalScan<'a> {
         self.plan_combined().await
     }
 
-    pub(super) fn diff_snapshots(&self) -> Option<(&Snapshot, &Snapshot)> {
+    pub(super) fn diff_endpoints(&self) -> Option<(Option<&Snapshot>, &Snapshot)> {
         let endpoints = self.diff_endpoints.as_ref()?;
-        Some((endpoints.before.as_ref()?, &endpoints.after))
+        Some((endpoints.before.as_ref(), &endpoints.after))
     }
 
     pub(super) fn is_de_diff(&self) -> bool {
@@ -830,6 +875,7 @@ impl<'a> IncrementalScan<'a> {
             .snapshot_manager
             .get_snapshot(self.end_inclusive)
             .await?;
+        self.validate_pk_diff_options()?;
         let pairs = self.plan_pk_pairs(&before, &after).await?;
         IncrementalPlan::try_new(
             mode,
@@ -840,11 +886,7 @@ impl<'a> IncrementalScan<'a> {
         )
     }
 
-    pub(super) async fn plan_pk_pairs(
-        &self,
-        before: &Snapshot,
-        after: &Snapshot,
-    ) -> crate::Result<Vec<(Vec<DataSplit>, Vec<DataSplit>)>> {
+    pub(super) fn validate_pk_diff_options(&self) -> crate::Result<()> {
         if self.table.schema().primary_keys().is_empty() {
             return Err(crate::Error::Unsupported {
                 message: "Batch incremental Diff requires a table with primary keys".to_string(),
@@ -862,6 +904,14 @@ impl<'a> IncrementalScan<'a> {
                 message: "Primary-key DIFF requires primary-key order and does not support pk-clustering-override".into(),
             });
         }
+        Ok(())
+    }
+
+    pub(super) async fn plan_pk_pairs(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+    ) -> crate::Result<Vec<(Vec<DataSplit>, Vec<DataSplit>)>> {
         let (before_plan, after_plan) = self.scan.plan_snapshot_diff(before, after).await?;
         use std::collections::BTreeMap;
         type PBKey = (Vec<u8>, i32);

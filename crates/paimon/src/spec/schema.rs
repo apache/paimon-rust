@@ -1088,6 +1088,32 @@ impl TableSchema {
         self.time_millis
     }
 
+    /// Extra columns required for partition and bucket routing of partial writes.
+    pub fn write_routing_columns(&self) -> Vec<String> {
+        let mut names = self.partition_keys.clone();
+        if self.core_options().bucket() > 1 {
+            names.extend(self.bucket_keys());
+        }
+        names
+    }
+
+    /// A deduplicating DELETE can omit non-key values except on cross-partition tables.
+    pub fn delete_required_fields(&self) -> crate::Result<Option<Vec<String>>> {
+        let options = self.core_options();
+        if self.primary_keys.is_empty()
+            || options.merge_engine()? != MergeEngine::Deduplicate
+            || self
+                .partition_keys
+                .iter()
+                .any(|key| !self.primary_keys.contains(key))
+        {
+            return Ok(None);
+        }
+        let mut fields = self.primary_keys.clone();
+        fields.extend(options.sequence_fields().into_iter().map(str::to_owned));
+        Ok(Some(fields))
+    }
+
     /// Compute the effective bucket key columns.
     ///
     /// Priority: explicit `bucket-key` option > primary keys > all non-partition fields.
