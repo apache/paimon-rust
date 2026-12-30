@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod blob_column;
+
+use blob_column::BlobColumn;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -140,19 +143,31 @@ fn read_blob_arrays<'py>(
     py: Python<'py>,
     reader: paimon::table::BlobReader,
     arrays: &[ArrayRef],
+    descriptor_columns: &[usize],
 ) -> PyResult<Bound<'py, PyList>> {
+    if descriptor_columns.iter().any(|&i| i >= arrays.len()) {
+        return Err(PyValueError::new_err("BLOB column index out of bounds"));
+    }
+    let columns = py.detach(|| {
+        arrays
+            .iter()
+            .map(BlobColumn::new)
+            .collect::<PyResult<Vec<_>>>()
+    })?;
     let (bodies, inline) = py.detach(|| -> PyResult<_> {
-        let count = arrays.iter().map(|a| a.len()).sum();
+        let count = columns.iter().map(|c| c.values.len()).sum();
         let mut ranges = Vec::with_capacity(count);
         let mut inline = vec![None; count];
-        for array in arrays {
+        for (i, column) in columns.iter().enumerate() {
+            let array = &column.values;
+            let declared = descriptor_columns.contains(&i);
             if let Some(rows) = array.as_struct_opt() {
                 append_blob_locations(rows, BlobDescriptor::new, &mut ranges)?;
                 continue;
             }
             for value in binary_values(array)? {
                 let range = match value {
-                    Some(raw) if is_serialized_descriptor(raw) => {
+                    Some(raw) if declared || is_serialized_descriptor(raw) => {
                         Some(BlobDescriptor::deserialize_payload(raw).map_err(to_py_err)?)
                     }
                     Some(raw) if BlobViewStruct::is_blob_view_struct(raw) => {
@@ -178,13 +193,18 @@ fn read_blob_arrays<'py>(
             .map_err(to_py_err)?;
         Ok((bodies, inline))
     })?;
-    PyList::new(
-        py,
-        inline.into_iter().enumerate().map(|(index, raw)| {
-            raw.or_else(|| bodies.get(index)?.as_deref())
-                .map(|bytes| PyBytes::new(py, bytes))
-        }),
-    )
+    let mut values = inline.into_iter().enumerate().map(|(index, raw)| {
+        raw.or_else(|| bodies.get(index)?.as_deref())
+            .map(|bytes| PyBytes::new(py, bytes))
+    });
+    if columns.iter().all(BlobColumn::is_flat) {
+        return PyList::new(py, values);
+    }
+    let out = PyList::empty(py);
+    for column in &columns {
+        column.append(&out, &mut values)?;
+    }
+    Ok(out)
 }
 
 /// A clone of the bound FileIO shares its operator, caches and REST provider.
@@ -225,19 +245,26 @@ impl PyFileIO {
     }
 
     /// Read serialized descriptors, mixed binary columns or decoded Arrow locations in input order.
-    #[pyo3(signature = (descriptors, *, parallelism=None))]
+    #[pyo3(signature = (descriptors, *, parallelism=None, descriptor_columns=None))]
     fn read_blobs<'py>(
         &self,
         py: Python<'py>,
         descriptors: &Bound<'py, PyAny>,
         parallelism: Option<usize>,
+        descriptor_columns: Option<Vec<usize>>,
     ) -> PyResult<Bound<'py, PyList>> {
+        let descriptor_columns = descriptor_columns.unwrap_or_default();
         let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
         if let Some(parallelism) = parallelism {
             reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
         }
         if descriptors.hasattr("__arrow_c_array__")? {
-            return read_blob_arrays(py, reader, &[array_from_pyarrow(descriptors)?]);
+            return read_blob_arrays(
+                py,
+                reader,
+                &[array_from_pyarrow(descriptors)?],
+                &descriptor_columns,
+            );
         }
         let items = descriptors.extract::<Vec<Bound<'_, PyAny>>>()?;
         if let Some(first) = items.first() {
@@ -246,7 +273,7 @@ impl PyFileIO {
                     .iter()
                     .map(array_from_pyarrow)
                     .collect::<PyResult<Vec<_>>>()?;
-                return read_blob_arrays(py, reader, &arrays);
+                return read_blob_arrays(py, reader, &arrays, &descriptor_columns);
             }
         }
         let inputs = items

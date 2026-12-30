@@ -861,11 +861,13 @@ class FileIO:
     def open_blob(self, descriptor: bytes) -> BinaryIO: ...
     @overload
     def read_blobs(self, descriptors: Union[pyarrow.Array, Sequence[pyarrow.Array]], *,
-                   parallelism: Optional[int] = None) -> List[Optional[bytes]]:
-        """Read binary BLOB columns or decoded location structs in input order.
+                   parallelism: Optional[int] = None,
+                   descriptor_columns: Optional[Sequence[int]] = None) -> List[Any]:
+        """Read binary BLOBs, decoded locations, ARRAYs and MAPs in column order.
 
-        Binary columns resolve tagged descriptors and preserve inline data and nulls.
-        Multiple arrays are read together and returned as one flat list.
+        Each input row yields one item. MAPs retain ordered (key, value) pairs.
+        Binary leaves can mix inline data and tagged descriptors. Specify the
+        zero-based indices of descriptor-only columns for headerless encodings.
         """
         ...
     @overload
