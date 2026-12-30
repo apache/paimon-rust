@@ -349,3 +349,57 @@ pub(crate) fn gather(
     target.extend([batch]);
     Ok(())
 }
+
+type WindowSelection = (Vec<i64>, Vec<(Vec<Option<usize>>, Vec<bool>)>);
+
+/// Stable unique IDs and inverse positions for (group start, group length, anchor)
+/// windows. The row-ID buffer is borrowed, even for a small batch in a large dataset.
+#[pyfunction]
+pub(crate) fn window_indices(
+    py: Python<'_>,
+    row_ids: &Bound<'_, PyAny>,
+    windows: Vec<(usize, usize, usize)>,
+    offsets: Vec<i64>,
+    constant_pad: bool,
+) -> PyResult<WindowSelection> {
+    use arrow::array::{Array, Int64Array};
+    let ids = crate::arrow_input::array_from_pyarrow(row_ids)?;
+    let ids = ids
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .filter(|x| x.null_count() == 0)
+        .ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err("Expected non-null int64 row IDs")
+        })?;
+    py.detach(|| {
+        let mut ids_out = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        let mut plans = Vec::with_capacity(windows.len());
+        for (start, len, anchor) in windows {
+            if anchor >= len || start > ids.len() || len > ids.len() - start {
+                return Err(pyo3::exceptions::PyIndexError::new_err(
+                    "Invalid window anchor or group",
+                ));
+            }
+            let mut indices = Vec::with_capacity(offsets.len());
+            let mut padding = Vec::with_capacity(offsets.len());
+            for &delta in &offsets {
+                let pos = (anchor as i64).saturating_add(delta);
+                let clipped = pos.clamp(0, len as i64 - 1);
+                let padded = pos != clipped;
+                padding.push(padded);
+                indices.push(if padded && constant_pad {
+                    None
+                } else {
+                    let id = ids.value(start + clipped as usize);
+                    Some(*positions.entry(id).or_insert_with(|| {
+                        ids_out.push(id);
+                        ids_out.len() - 1
+                    }))
+                });
+            }
+            plans.push((indices, padding));
+        }
+        Ok((ids_out, plans))
+    })
+}

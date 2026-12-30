@@ -15,13 +15,19 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, TypeVar, Union
+from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, List, Tuple, TypeVar, Union
 
 import pyarrow
 
 from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
+
+def window_indices(row_ids: pyarrow.Int64Array, windows: Sequence[Tuple[int, int, int]],
+                   offsets: Sequence[int], constant_pad: bool
+                   ) -> Tuple[List[int], List[Tuple[List[Optional[int]], List[bool]]]]:
+    """Return unique row IDs and per-window inverse positions with padding flags."""
+    ...
 
 def rebatch(batches: Iterable[pyarrow.RecordBatch], batch_size: int) -> Iterator[pyarrow.RecordBatch]:
     """Preserve row order and emit up to batch_size rows, respecting Arrow offset limits."""
