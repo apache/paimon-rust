@@ -239,7 +239,9 @@ class RowIdReadIndex:
         ...
     @staticmethod
     def take_indices(found: pyarrow.Int64Array, requested: pyarrow.Int64Array) -> pyarrow.Int64Array:
-        """Arrow take indices in request order. Returned row IDs must be unique and cover the request."""
+        """Return positions in request order. Found IDs must be unique.
+        Raise KeyError listing missing IDs once in first-request order.
+        """
         ...
 
 class RowIdPlan:
@@ -542,7 +544,7 @@ class TableRead:
     def read_row_ids(self, index: RowIdReadIndex, row_ids: pyarrow.Int64Array, *,
                      parallelism: Optional[int] = None) -> RecordBatchReader:
         """Materialize rows in request order, including duplicates. Project _ROW_ID.
-        Raise KeyError listing absent, deleted and filtered IDs in first-request order.
+        Reject IDs outside the index before reading. Missing rows raise KeyError.
         """
         ...
     def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:

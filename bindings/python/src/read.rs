@@ -1406,9 +1406,8 @@ impl PyTableRead {
         parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
-        // Check membership after filtering and deletion vectors, so one error
-        // reports all missing IDs in request order.
-        let splits = index.selection(py, &requested, false)?;
+        // A dataset lookup must reject out-of-range IDs before opening any file.
+        let splits = index.selection(py, &requested, true)?;
         let (schema, stream) = self.read_splits(py, &splits, parallelism, true)?;
         let column = schema.index_of("_ROW_ID").map_err(|_| {
             PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")
