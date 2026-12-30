@@ -35,7 +35,7 @@ use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
 use crate::context::complete_storage_options;
-use crate::error::{to_catalog_py_err, to_py_err};
+use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
 use crate::schema::PyTableSchema;
@@ -204,7 +204,7 @@ impl PyTable {
         if let Some(jdbc) = owner.as_jdbc() {
             let table = jdbc
                 .table_from_resolved_schema(id, location, schema, branch)
-                .map_err(to_catalog_py_err)?;
+                .map_err(crate::error::to_catalog_py_err)?;
             return Ok(Self::from_catalog(table, catalog));
         }
         let table = if let Some(hive) = owner.as_hive() {
@@ -216,7 +216,7 @@ impl PyTable {
             owner
                 .filesystem()?
                 .table_from_resolved_schema(id, location, schema, branch)
-                .map_err(to_catalog_py_err)?
+                .map_err(crate::error::to_catalog_py_err)?
         };
         Ok(Self::from_catalog(table, catalog))
     }
