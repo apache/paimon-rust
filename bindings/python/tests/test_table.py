@@ -1586,6 +1586,11 @@ def test_manifest_data_file_paths(tmp_path):
     for entry, path in zip(entries, paths):
         assert path.endswith("/" + entry.file.file_name)
         assert table.file_io().exists(path)
+        parent = table.bucket_path(entry.partition, entry.bucket)
+        assert parent == path.rsplit("/", 1)[0]
+        relative = table.bucket_path(entry.partition, entry.bucket, relative=True)
+        assert parent == table.location() + "/" + relative
+        assert table.partition_spec(entry.partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
 
 
 def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
@@ -1601,6 +1606,9 @@ def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
     for entry, path in zip(entries, paths):
         assert path.startswith("file:/") and not path.startswith("file:///")
         assert path.endswith(f"/bucket-{entry.bucket}/{entry.file.file_name}")
+        assert table.bucket_path(entry.partition, entry.bucket) == path.rsplit("/", 1)[0]
+        assert table.bucket_path(entry.partition, entry.bucket, relative=True) == f"bucket-{entry.bucket}"
+        assert table.partition_spec(entry.partition) == []
 
 
 def test_manifest_data_file_paths_preserve_external_paths(tmp_path):

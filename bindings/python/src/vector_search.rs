@@ -349,21 +349,45 @@ pub struct PyVectorScanPlan {
 #[pymethods]
 impl PyVectorScanPlan {
     #[new]
-    #[pyo3(signature = (splits, snapshot=None, *, scalar_prefilter_ranges=None))]
+    #[pyo3(signature = (splits, snapshot=None, *, scalar_prefilter_ranges=None, raw_split_prefilters=None))]
     fn new(
         splits: &Bound<'_, PyAny>,
         snapshot: Option<PyRef<'_, PySnapshot>>,
         scalar_prefilter_ranges: Option<Vec<(i64, i64)>>,
+        raw_split_prefilters: Option<Vec<Vec<(i64, i64)>>>,
     ) -> PyResult<Self> {
         let inner = VectorScanPlan::new(
             snapshot.map(|snapshot| snapshot.inner.clone()),
             vector_splits_from_python(splits)?,
         )
         .map_err(to_py_err)?;
-        let ranges = crate::search_plan::ranges(scalar_prefilter_ranges.unwrap_or_default())?;
-        Ok(Self {
-            inner: inner.with_scalar_prefilter_ranges(ranges),
-        })
+        let inner = match (scalar_prefilter_ranges, raw_split_prefilters) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "Specify either plan or raw split prefilters",
+                ));
+            }
+            (Some(ranges), None) => {
+                inner.with_scalar_prefilter_ranges(crate::search_plan::ranges(ranges)?)
+            }
+            (None, Some(per_split)) => {
+                let ranges = per_split
+                    .into_iter()
+                    .map(crate::search_plan::ranges)
+                    .collect::<PyResult<_>>()?;
+                inner.with_raw_split_prefilters(ranges).map_err(to_py_err)?
+            }
+            (None, None) => inner,
+        };
+        Ok(Self { inner })
+    }
+
+    fn raw_split_prefilters(&self) -> Vec<Vec<(i64, i64)>> {
+        self.inner
+            .raw_split_prefilters()
+            .iter()
+            .map(|ranges| crate::search_plan::range_values(ranges))
+            .collect()
     }
 
     fn scalar_prefilter_ranges(&self) -> Vec<(i64, i64)> {

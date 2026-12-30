@@ -637,6 +637,30 @@ impl SplitPartitions {
     }
 }
 
+/// Resolve the bucket of a serialized partition without reconstructing a manifest entry.
+pub fn bucket_path(
+    table: &Table,
+    partition: &[u8],
+    bucket: i32,
+    relative: bool,
+) -> crate::Result<String> {
+    if !relative {
+        let path = table.data_file_bucket_path(partition, bucket)?;
+        return Ok(super::data_file_path_factory::java_file_path(&path));
+    }
+    let schema = table.schema();
+    let path = match SplitPartitions::new(schema)?.0 {
+        Some(computer) => computer
+            .generate_partition_path(&crate::spec::BinaryRow::from_serialized_bytes(partition)?)?,
+        None => String::new(),
+    };
+    Ok(crate::spec::relative_bucket_path(
+        &path,
+        bucket,
+        schema.core_options().data_file_path_directory(),
+    ))
+}
+
 /// Java split frames carry the binary row without partition field names or types.
 pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> {
     if split.partition().arity() == 0 {

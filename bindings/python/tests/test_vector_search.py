@@ -1208,6 +1208,23 @@ def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
     assert rows.column('id').to_pylist() == [10, 30]
 
 
+def test_raw_split_prefilters_follow_edited_sources(table):
+    from pypaimon_rust import RawVectorSearchSplit
+
+    snapshot = table.latest_snapshot()
+    first = RawVectorSearchSplit([(2, 3), (0, 1)])
+    second = RawVectorSearchSplit([(1, 2)])
+    plan = VectorScanPlan([first, second], snapshot, scalar_prefilter_ranges=[(0, 2)])
+    assert plan.raw_split_prefilters() == [[(0, 2)], [(1, 2)]]
+    edited = VectorScanPlan([second, first], snapshot, raw_split_prefilters=[[], [(0, 2), (6, 7)]])
+    assert edited.scalar_prefilter_ranges() == [(0, 0)]
+    assert edited.raw_split_prefilters() == [[], [(0, 0)]]
+    with pytest.raises(ValueError, match="either"):
+        VectorScanPlan([], scalar_prefilter_ranges=[], raw_split_prefilters=[])
+    with pytest.raises(ValueError, match="one prefilter list"):
+        VectorScanPlan([first], snapshot, raw_split_prefilters=[])
+
+
 def test_shared_result_selection_and_explicit_prefilter_ranges():
     hits = [GlobalIndexResult.from_scored_row_ids({7: 0.5, 1: 0.75, 4: 1.0}),
             GlobalIndexResult.from_scored_row_ids({1: 0.5, 4: 1.0})]

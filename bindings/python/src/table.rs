@@ -949,6 +949,19 @@ impl PyTable {
             .map_err(to_py_err)
     }
 
+    #[pyo3(signature = (partition, bucket, *, relative=false))]
+    fn bucket_path(&self, partition: &[u8], bucket: i32, relative: bool) -> PyResult<String> {
+        paimon::table::internal::bucket_path(self.native()?, partition, bucket, relative)
+            .map_err(to_py_err)
+    }
+
+    fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
+        let row = paimon::spec::BinaryRow::from_serialized_bytes(partition).map_err(to_py_err)?;
+        paimon::table::internal::SplitPartitions::new(self.native()?.schema())
+            .and_then(|partitions| partitions.values(&row))
+            .map_err(to_py_err)
+    }
+
     #[pyo3(signature = (snapshot, *, drop_stats=false))]
     fn read_snapshot_entries(
         &self,
