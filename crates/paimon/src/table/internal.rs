@@ -371,26 +371,13 @@ pub async fn validate_read_snapshot(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
-/// Resolve the specified scan selectors with the loaded table's metadata managers.
-/// An empty selector set leaves the choice of a default snapshot to the caller.
-pub async fn snapshot_for_scan(
-    table: &Table,
-    selectors: &std::collections::HashMap<String, String>,
-) -> crate::Result<Option<crate::spec::Snapshot>> {
-    let options = crate::spec::CoreOptions::new(selectors);
+/// Resolve the table's read snapshot with the same creation-time rule as a batch scan.
+pub async fn resolve_snapshot(table: &Table) -> crate::Result<Option<crate::spec::Snapshot>> {
+    let options = table.schema().core_options();
     options.validate_scan_options()?;
-    let snapshots = table.snapshot_manager();
-    if options.scan_creation_time_millis()?.is_some()
-        || options.scan_file_creation_time_millis()?.is_some()
-    {
-        let head = snapshots.get_latest_snapshot().await?;
-        return Ok(
-            super::time_travel::apply_creation_time(table, options, head)
-                .await?
-                .0,
-        );
-    }
-    super::time_travel::travel_to_snapshot(&snapshots, &table.tag_manager(), selectors).await
+    let selected = table.resolve_read_snapshot().await?;
+    let (snapshot, _) = super::time_travel::apply_creation_time(table, options, selected).await?;
+    Ok(snapshot)
 }
 
 /// Validate a branch override before resolving snapshot paths. Keep the shared

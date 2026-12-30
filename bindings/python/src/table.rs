@@ -1120,14 +1120,10 @@ impl PyTable {
         Ok(PyStreamWriteBuilder::new(self.write_table(py)?.clone()))
     }
 
-    /// Resolve explicit selectors on the current branch, including scan.version tag priority.
-    fn snapshot_for_scan(
-        &self,
-        py: Python<'_>,
-        selectors: HashMap<String, String>,
-    ) -> PyResult<Option<PySnapshot>> {
-        let lookup = paimon::table::internal::snapshot_for_scan(self.native()?, &selectors);
-        Ok(execute(py, lookup)?.map(PySnapshot::new))
+    /// Resolve the snapshot for this table's batch read, including time travel.
+    fn resolve_snapshot(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
+        let snapshot = paimon::table::internal::resolve_snapshot(self.native()?);
+        Ok(execute(py, snapshot)?.map(PySnapshot::new))
     }
 
     // ---------------- #285: observability ----------------
