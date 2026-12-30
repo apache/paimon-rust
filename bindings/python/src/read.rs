@@ -133,6 +133,42 @@ pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSpli
     Ok(out)
 }
 
+#[pyclass(name = "IndexedLookupPlan", module = "pypaimon_rust")]
+pub struct PyIndexedLookupPlan {
+    inner: paimon::table::internal::IndexedLookupPlan,
+}
+
+#[pymethods]
+impl PyIndexedLookupPlan {
+    fn snapshot(&self) -> PySnapshot {
+        PySnapshot::new(self.inner.snapshot().clone())
+    }
+
+    fn open(&self, table: &crate::table::PyTable) -> PyResult<PyIndexedLookup> {
+        let table = table.native()?;
+        Ok(PyIndexedLookup {
+            inner: self.inner.open(table).map_err(to_py_err)?,
+            table: Arc::clone(table),
+        })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Py<PyBytes>,))> {
+        let bytes = serde_json::to_vec(&slf.borrow().inner)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (PyBytes::new(slf.py(), &bytes).unbind(),),
+        ))
+    }
+
+    #[staticmethod]
+    fn _restore(state: &[u8]) -> PyResult<Self> {
+        let inner =
+            serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+}
+
 #[pyclass(name = "IndexedLookup", module = "pypaimon_rust")]
 pub struct PyIndexedLookup {
     inner: paimon::table::IndexedLookup,
@@ -343,6 +379,19 @@ impl PyReadBuilder {
             None => ReadSnapshot::new(None),
         });
         Ok(slf)
+    }
+
+    /// Validate coverage and freshness once before distributing lookup work.
+    fn plan_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookupPlan> {
+        self.ensure_snapshot_only()?;
+        let future = paimon::table::internal::IndexedLookupPlan::capture(
+            &self.table,
+            key,
+            self.snapshot.as_ref(),
+        );
+        Ok(PyIndexedLookupPlan {
+            inner: crate::catalog::execute(py, future)?,
+        })
     }
 
     /// Validate and plan exact scalar lookups against the same captured head.

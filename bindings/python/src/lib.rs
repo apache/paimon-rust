@@ -100,6 +100,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<file_io::PyFileIO>()?;
     m.add_class::<file_io::PyFileStatus>()?;
     m.add_class::<file_io::PyPresignedBlob>()?;
+    m.add_class::<read::PyIndexedLookupPlan>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
     m.add_class::<manifest::PyManifestFile>()?;

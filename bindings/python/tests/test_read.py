@@ -3031,12 +3031,19 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
         table.new_read_builder().new_indexed_lookup(key)
     table.new_global_index_build_builder().with_index_type(kind).with_index_column(key).execute()
     lookup = table.new_read_builder().new_indexed_lookup(key)
+    import pickle
+    captured = table.new_read_builder().plan_indexed_lookup(key)
+    payload = pickle.dumps(captured)
+    assert captured.snapshot().id() == lookup.snapshot().id()
     pinned = lookup.snapshot().id()
     assert not lookup.plan([]).splits()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
     ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
     with pytest.raises(ValueError, match="incomplete"):
         table.new_read_builder().new_indexed_lookup(key)
+    worker_lookup = pickle.loads(payload).open(table)
+    assert worker_lookup.snapshot().id() == pinned
+    assert worker_lookup.plan([needle]).file_paths() == lookup.plan([needle]).file_paths()
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
     assert restored.plan([needle]).snapshot_id() == pinned
     dtype = pa.int32() if key == "id" else pa.string()

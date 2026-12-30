@@ -47,8 +47,19 @@ pub struct IndexedLookup {
     required: Vec<RowRange>,
 }
 
-impl IndexedLookup {
-    pub(super) async fn new(
+/// Validated index manifest selection for one table snapshot. Contains no readers or grants.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct IndexedLookupPlan {
+    location: String,
+    branch: String,
+    snapshot: crate::spec::Snapshot,
+    field: DataField,
+    entries: Vec<crate::spec::IndexManifestEntry>,
+    required: Vec<RowRange>,
+}
+
+impl IndexedLookupPlan {
+    pub async fn capture(
         table: &Table,
         key: &str,
         head: Option<&super::ReadSnapshot>,
@@ -170,8 +181,34 @@ impl IndexedLookup {
         {
             return Err(invalid("Lookup key index is stale"));
         }
+        Ok(Self {
+            location: table.location().to_owned(),
+            branch: table.branch().to_owned(),
+            snapshot,
+            field: field.clone(),
+            entries,
+            required,
+        })
+    }
+
+    pub fn snapshot(&self) -> &crate::spec::Snapshot {
+        &self.snapshot
+    }
+
+    pub fn open(&self, table: &Table) -> Result<IndexedLookup> {
+        let schema = table.schema();
+        let core = schema.core_options();
+        core.ensure_read_authorized()?;
+        if self.location != table.location()
+            || self.branch != table.branch()
+            || !schema.fields().contains(&self.field)
+            || !core.global_index_enabled()
+        {
+            return Err(invalid("Lookup plan requires the original table and key"));
+        }
+        let entries = &self.entries;
         let resolved =
-            GlobalIndexScanner::read_defaults(schema.options(), &entries, schema.fields())?;
+            GlobalIndexScanner::read_defaults(schema.options(), entries, schema.fields())?;
         let options = CoreOptions::new(&resolved);
         let scanner = GlobalIndexScanner::create_with_fm_options(
             table.file_io(),
@@ -179,19 +216,31 @@ impl IndexedLookup {
             options.global_index_thread_num()?,
             options.btree_index_fallback_scan_max_size()?,
             options.bitmap_index_fallback_scan_max_size()?,
-            &entries,
+            entries,
             schema.fields(),
             Default::default(),
         )?
-        .ok_or_else(missing)?
-        .with_field_options(schema.options(), &entries)?;
-        Ok(Self {
+        .ok_or_else(|| invalid("A complete single-column BTree or Bitmap index is required"))?
+        .with_field_options(schema.options(), entries)?;
+        Ok(IndexedLookup {
             table: table.clone(),
-            snapshot,
-            field: field.clone(),
+            snapshot: self.snapshot.clone(),
+            field: self.field.clone(),
             scanner,
-            required,
+            required: self.required.clone(),
         })
+    }
+}
+
+impl IndexedLookup {
+    pub(super) async fn new(
+        table: &Table,
+        key: &str,
+        head: Option<&super::ReadSnapshot>,
+    ) -> Result<Self> {
+        IndexedLookupPlan::capture(table, key, head)
+            .await?
+            .open(table)
     }
 
     pub fn snapshot(&self) -> &crate::spec::Snapshot {
