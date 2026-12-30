@@ -114,7 +114,17 @@ impl RowRange {
     }
 
     pub fn count(&self) -> i64 {
-        self.to - self.from + 1
+        self.checked_count().unwrap_or(i64::MAX)
+    }
+
+    fn checked_count(&self) -> Option<i64> {
+        self.to.checked_sub(self.from)?.checked_add(1)
+    }
+
+    fn total_count(ranges: &[Self]) -> Option<i64> {
+        ranges.iter().try_fold(0i64, |total, range| {
+            total.checked_add(range.checked_count()?)
+        })
     }
 
     /// Check overlap with an inclusive file range `[file_start, file_end]`.
@@ -927,21 +937,32 @@ impl DataSplit {
     /// [`Self::row_counts_known`] before presenting it as one.
     pub fn row_count(&self) -> i64 {
         if let Some(ranges) = &self.row_ranges {
-            return ranges.iter().map(RowRange::count).sum();
+            return RowRange::total_count(ranges).unwrap_or(i64::MAX);
         }
         self.data_files
             .iter()
             .filter(|f| f.row_count_known())
-            .map(|f| f.row_count)
-            .sum()
+            .fold(0i64, |sum, file| sum.saturating_add(file.row_count))
     }
 
-    /// Whether every data file in this split carries a real row count.
+    /// Whether every file has a real row count and the total fits in an i64.
     ///
     /// False for splits planned without a manifest (`type=format-table`), where
     /// the only honest answer about row counts is "unknown".
     pub fn row_counts_known(&self) -> bool {
-        self.object_location.is_none() && self.data_files.iter().all(DataFileMeta::row_count_known)
+        if self.object_location.is_some() {
+            return false;
+        }
+        if let Some(ranges) = &self.row_ranges {
+            return RowRange::total_count(ranges).is_some();
+        }
+        self.data_files
+            .iter()
+            .try_fold(0i64, |sum, file| {
+                file.row_count_known().then_some(())?;
+                sum.checked_add(file.row_count)
+            })
+            .is_some()
     }
 
     /// Returns the merged row count if it can be computed.
@@ -1004,7 +1025,7 @@ impl DataSplit {
             {
                 return None;
             }
-            return Some(ranges.iter().map(RowRange::count).sum());
+            return RowRange::total_count(ranges);
         }
         if !self.row_counts_known() {
             return None;
@@ -2410,6 +2431,22 @@ mod tests {
         assert_eq!(filtered.merged_row_count(), None);
         // The physical count stays, as Java's `rowCount` does.
         assert_eq!(filtered.row_count(), 10);
+    }
+
+    #[test]
+    fn split_counts_do_not_wrap_before_plan_aggregation() {
+        let oversized = split(vec![file("a", i64::MAX, None), file("b", 1, None)], true);
+        let indexed = split(vec![file("a", 1, None)], true)
+            .with_selected_row_ranges(vec![RowRange::new(0, i64::MAX)]);
+        let disjoint = split(vec![file("a", 1, None)], true).with_selected_row_ranges(vec![
+            RowRange::new(0, i64::MAX - 1),
+            RowRange::new(i64::MAX, i64::MAX),
+        ]);
+        for split in [oversized, indexed, disjoint] {
+            assert!(!split.row_counts_known());
+            assert_eq!(split.merged_row_count(), None);
+            assert_eq!(split.row_count(), i64::MAX);
+        }
     }
 
     /// A placeholder row count must surface as "unknown", not as a number.
