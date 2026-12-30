@@ -1121,34 +1121,6 @@ impl PyTableScan {
         })
     }
 
-    /// Plan once and resolve conservative manifest bounds against this scan's schema.
-    fn plan_with_bounds<'py>(
-        &self,
-        py: Python<'py>,
-        column: &str,
-    ) -> PyResult<(PyPlan, PySplitBounds<'py>)> {
-        let plan = self.plan(py)?;
-        let pairs = py
-            .detach(|| {
-                runtime().block_on(paimon::table::internal::split_bounds(
-                    &self.table,
-                    &plan.inner,
-                    column,
-                ))
-            })
-            .map_err(to_py_err)?;
-        let bounds = pairs
-            .into_iter()
-            .map(|pair| {
-                let Some((lo, hi)) = pair else {
-                    return Ok(None);
-                };
-                Ok(plan_summary::bound_value(py, lo)?.zip(plan_summary::bound_value(py, hi)?))
-            })
-            .collect::<PyResult<_>>()?;
-        Ok((plan, bounds))
-    }
-
     fn plan(&self, py: Python<'_>) -> PyResult<PyPlan> {
         py.detach(|| {
             runtime().block_on(async {
@@ -1915,6 +1887,32 @@ impl PyPlan {
             plan_distribution::split_by_size(&self.inner, count)
                 .map(|plans| plans.into_iter().map(|part| self.derived(part)).collect())
         })
+    }
+
+    /// Resolve inclusive per-split bounds without rescanning or exporting file metadata.
+    fn split_bounds<'py>(&self, py: Python<'py>, column: &str) -> PyResult<PySplitBounds<'py>> {
+        let table = self
+            .table
+            .as_deref()
+            .ok_or_else(|| PyValueError::new_err("split_bounds requires a live scan plan"))?;
+        let pairs = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::split_bounds(
+                    table,
+                    &self.inner,
+                    column,
+                ))
+            })
+            .map_err(to_py_err)?;
+        pairs
+            .into_iter()
+            .map(|pair| {
+                let Some((lo, hi)) = pair else {
+                    return Ok(None);
+                };
+                Ok(plan_summary::bound_value(py, lo)?.zip(plan_summary::bound_value(py, hi)?))
+            })
+            .collect()
     }
 
     /// Summarize the current slice without exporting individual splits or files.

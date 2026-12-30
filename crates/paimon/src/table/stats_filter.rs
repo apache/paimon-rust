@@ -305,30 +305,39 @@ pub async fn split_bounds(
     let mut cache = HashMap::new();
     let mut result = Vec::with_capacity(plan.splits().len());
     for split in plan.splits() {
-        let mut bounds: Option<(Datum, Datum)> = None;
-        if !split.has_query_auth_rules() {
-            for file in split.data_files() {
-                let resolved = resolve_stats_schema(table, file.schema_id, &mut cache).await;
-                let Some((lo, hi)) = resolved.and_then(|s| file_bounds(file, &s, index, ty)) else {
-                    bounds = None;
-                    break;
-                };
-                match &mut bounds {
-                    Some((min, max)) => {
-                        if lo < *min {
-                            *min = lo;
-                        }
-                        if hi > *max {
-                            *max = hi;
-                        }
-                    }
-                    None => bounds = Some((lo, hi)),
-                }
-            }
-        }
-        result.push(bounds);
+        result.push(split.column_bounds(table, index, ty, &mut cache).await);
     }
     Ok(result)
+}
+
+#[cfg(any(feature = "internal-api", test))]
+impl super::DataSplit {
+    // Like DataSplit.minValue/maxValue, but a range used for pruning must
+    // cover every file. A missing file statistic invalidates both endpoints.
+    async fn column_bounds(
+        &self,
+        table: &Table,
+        index: usize,
+        ty: &DataType,
+        cache: &mut HashMap<i64, Option<Arc<ResolvedStatsSchema>>>,
+    ) -> Option<(Datum, Datum)> {
+        if self.has_query_auth_rules() {
+            return None;
+        }
+        let mut bounds: Option<(Datum, Datum)> = None;
+        for file in self.data_files() {
+            let schema = resolve_stats_schema(table, file.schema_id, cache).await?;
+            let (lo, hi) = file_bounds(file, &schema, index, ty)?;
+            bounds = Some(match bounds {
+                None => (lo, hi),
+                Some((min, max)) => (
+                    if lo < min { lo } else { min },
+                    if hi > max { hi } else { max },
+                ),
+            });
+        }
+        bounds
+    }
 }
 
 #[cfg(any(feature = "internal-api", test))]
