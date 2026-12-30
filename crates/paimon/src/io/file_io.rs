@@ -2378,11 +2378,19 @@ impl InputFile {
         if size.is_some_and(|len| len > cache.max_bytes() as u64) {
             return load().await;
         }
-        // A dynamic provider may change the resolved namespace between calls.
-        // Keep its normal read path instead of resolving a second time on a miss.
-        let FileSource::Static { cache_path, .. } = &self.source else {
+        // Providers can change namespaces between reads. Local reads must
+        // observe deletion, and an explicit block cache owns its own read policy.
+        let FileSource::Static {
+            cache_path,
+            local_fs: false,
+            ..
+        } = &self.source
+        else {
             return load().await;
         };
+        if self.cache.is_some() {
+            return load().await;
+        }
         let file = self.file_format_metadata_cache.scoped_key(cache_path);
         let key_bytes = file.capacity();
         let bytes = cache
