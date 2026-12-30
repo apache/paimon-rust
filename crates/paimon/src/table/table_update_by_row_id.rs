@@ -163,10 +163,12 @@ impl RowIdPlan {
     /// deletion vectors and row existence are checked by the eventual reader
     /// or mutation, which must authorize independently.
     pub fn route(&self, row_ids: &Int64Array) -> crate::Result<Int64Array> {
-        let groups = self.group_indices(row_ids)?;
-        Ok(Int64Array::from_iter_values(
-            groups.into_iter().map(|index| self.groups[index].0),
-        ))
+        self.route_chunks(std::slice::from_ref(row_ids))
+    }
+
+    /// Route Arrow chunks into one ordered result without concatenating the inputs.
+    pub fn route_chunks(&self, chunks: &[Int64Array]) -> crate::Result<Int64Array> {
+        self.owners(chunks, |index| self.groups[index].0)
     }
 
     /// Route each row ID to a stable representative of its partition/bucket.
@@ -176,12 +178,22 @@ impl RowIdPlan {
     /// rows for one partition/bucket to the same worker, including rows from
     /// different normal-file groups sharing that bucket's index file.
     pub fn route_by_bucket(&self, row_ids: &Int64Array) -> crate::Result<Int64Array> {
-        let groups = self.group_indices(row_ids)?;
-        Ok(Int64Array::from_iter_values(
-            groups
-                .into_iter()
-                .map(|index| self.bucket_first_row_ids[index]),
-        ))
+        self.route_by_bucket_chunks(std::slice::from_ref(row_ids))
+    }
+
+    /// Route all chunks using the same captured partition and bucket owners.
+    pub fn route_by_bucket_chunks(&self, chunks: &[Int64Array]) -> crate::Result<Int64Array> {
+        self.owners(chunks, |index| self.bucket_first_row_ids[index])
+    }
+
+    fn owners(
+        &self,
+        chunks: &[Int64Array],
+        owner: impl Fn(usize) -> i64,
+    ) -> crate::Result<Int64Array> {
+        let mut ids = Vec::with_capacity(chunks.iter().map(Int64Array::len).sum());
+        self.visit_groups(chunks, |index, _| ids.push(owner(index)))?;
+        Ok(Int64Array::from(ids))
     }
 
     /// Select row IDs for reading from the captured snapshot.
@@ -191,14 +203,18 @@ impl RowIdPlan {
     /// narrowed; input duplicates and order do not duplicate or reorder rows.
     /// The returned plan is a read selection, not a complete mutation plan.
     pub fn select(&self, row_ids: &Int64Array) -> crate::Result<Plan> {
-        let groups = self.group_indices(row_ids)?;
+        self.select_chunks(std::slice::from_ref(row_ids))
+    }
+
+    /// Merge selections across chunks before narrowing each captured split.
+    pub fn select_chunks(&self, chunks: &[Int64Array]) -> crate::Result<Plan> {
         let mut selections: BTreeMap<usize, Vec<RowRange>> = BTreeMap::new();
-        for (index, row_id) in groups.into_iter().zip(row_ids.values()) {
+        self.visit_groups(chunks, |index, row_id| {
             selections
                 .entry(index)
                 .or_default()
-                .push(RowRange::new(*row_id, *row_id));
-        }
+                .push(RowRange::new(row_id, row_id));
+        })?;
         let splits = selections
             .into_iter()
             .map(|(index, ranges)| {
@@ -211,25 +227,31 @@ impl RowIdPlan {
         self.plan.clone().map_splits(|_| Ok(splits))
     }
 
-    fn group_indices(&self, row_ids: &Int64Array) -> crate::Result<Vec<usize>> {
-        if row_ids.null_count() != 0 {
-            return Err(invalid("_ROW_ID must not be null"));
-        }
-        row_ids
-            .values()
-            .iter()
-            .map(|row_id| {
-                let position = self.groups.partition_point(|(first, _, _)| first <= row_id);
-                position
+    fn visit_groups(
+        &self,
+        chunks: &[Int64Array],
+        mut visit: impl FnMut(usize, i64),
+    ) -> crate::Result<()> {
+        for chunk in chunks {
+            if chunk.null_count() != 0 {
+                return Err(invalid("_ROW_ID must not be null"));
+            }
+            for &row_id in chunk.values() {
+                let position = self
+                    .groups
+                    .partition_point(|(first, _, _)| *first <= row_id);
+                let index = position
                     .checked_sub(1)
-                    .filter(|index| *row_id >= 0 && *row_id <= self.groups[*index].1)
+                    .filter(|index| row_id >= 0 && row_id <= self.groups[*index].1)
                     .ok_or_else(|| {
                         invalid(format!(
                             "_ROW_ID {row_id} does not belong to any valid range in the captured plan"
                         ))
-                    })
-            })
-            .collect()
+                    })?;
+                visit(index, row_id);
+            }
+        }
+        Ok(())
     }
 }
 

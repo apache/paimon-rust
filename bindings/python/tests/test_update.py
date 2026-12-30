@@ -69,6 +69,17 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert len(routing) == 2
     assert routing.bucket_count() == 1
     assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
+    ids = pa.chunked_array([[99, 2, 1], [], [0, 1, 2]], type=pa.uint32()).slice(1)
+    assert routing.route(ids).to_pylist() == [2, 0, 0, 0, 2]
+    assert routing.route_by_bucket(ids).to_pylist() == [0] * 5
+    assert [split.row_ranges() for split in routing.select(ids).splits()] == [[(0, 1)], [(2, 2)]]
+    for operation in [routing.route, routing.route_by_bucket, routing.select]:
+        assert len(operation(pa.chunked_array([], type=pa.int16()))) == 0
+        for invalid, error in [([0], TypeError), (pa.chunked_array([], type=pa.float64()), TypeError),
+                               (pa.chunked_array([[0], [None]], type=pa.int16()), ValueError),
+                               (pa.chunked_array([[1], [2 ** 63]], type=pa.uint64()), pa.ArrowInvalid)]:
+            with pytest.raises(error):
+                operation(invalid)
     groups = routing.groups()
     assert len(groups) == 2
     with pytest.raises(IndexError):

@@ -18,8 +18,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, Int64Array};
-use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
@@ -30,7 +28,7 @@ use paimon::table::{
     COMMIT_MESSAGE_SERIALIZER_VERSION,
 };
 use paimon_datafusion::runtime::runtime;
-use pyo3::exceptions::{PyModuleNotFoundError, PyRuntimeError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyString, PyType};
 use pyo3::{PyTraverseError, PyVisit};
@@ -47,78 +45,6 @@ use crate::table::boolean_option;
 
 type PartitionSpec = HashMap<String, Option<Datum>>;
 pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
-
-fn delete_row_id_arrays(row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>> {
-    let py = row_ids.py();
-    let pa = match py.import("pyarrow") {
-        Ok(pa) => pa,
-        // Plain sequence deletes do not require the optional PyArrow package.
-        // Preserve errors from a broken installation or its dependencies.
-        Err(error)
-            if error.is_instance_of::<PyModuleNotFoundError>(py)
-                && error
-                    .value(py)
-                    .getattr("name")?
-                    .extract::<Option<String>>()?
-                    .as_deref()
-                    == Some("pyarrow") =>
-        {
-            return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
-        }
-        Err(error) => return Err(error),
-    };
-    let is_array = row_ids.is_instance(&pa.getattr("Array")?)?;
-    let is_chunked = row_ids.is_instance(&pa.getattr("ChunkedArray")?)?;
-    if !is_array && !is_chunked {
-        return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
-    }
-    // Check the declared type even when a ChunkedArray contains no chunks.
-    if !ArrowDataType::from_pyarrow_bound(&row_ids.getattr("type")?)?.is_integer() {
-        return Err(PyTypeError::new_err(
-            "_ROW_ID input must be an integer Arrow array",
-        ));
-    }
-    let arrays = if is_array {
-        vec![crate::arrow_input::array_from_pyarrow(row_ids)?]
-    } else {
-        row_ids
-            .getattr("chunks")?
-            .try_iter()?
-            .map(|chunk| crate::arrow_input::array_from_pyarrow(&chunk?))
-            .collect::<PyResult<Vec<_>>>()?
-    };
-    if arrays.iter().any(|array| array.null_count() != 0) {
-        return Err(PyValueError::new_err("_ROW_ID must not be null"));
-    }
-    let converted = py.detach(|| {
-        arrays
-            .into_iter()
-            .map(|array| {
-                let converted = cast_with_options(
-                    array.as_ref(),
-                    &ArrowDataType::Int64,
-                    &CastOptions {
-                        safe: false,
-                        ..Default::default()
-                    },
-                )?;
-                Ok(converted
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .expect("cast to Int64 returned an Int64Array")
-                    .clone())
-            })
-            .collect::<Result<Vec<_>, arrow::error::ArrowError>>()
-    });
-    match converted {
-        Ok(arrays) => Ok(arrays),
-        // Preserve the safe PyArrow cast error exposed by PyPaimon.
-        Err(error) => Err(PyErr::from_value(
-            pa.getattr("ArrowInvalid")?
-                .call1((format!("_ROW_ID cannot be represented as Int64: {error}"),))?,
-        )),
-    }
-}
 
 /// Shared implementation state; public builders keep batch and stream contracts separate.
 struct WriteContext {
@@ -975,7 +901,7 @@ impl UpdateContext {
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let arrays = delete_row_id_arrays(row_ids)?;
+        let arrays = crate::arrow_input::row_id_chunks(row_ids, true)?;
         let messages = py
             .detach(|| {
                 runtime().block_on(
@@ -2190,6 +2116,7 @@ impl PyCommitMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{Array, Int64Array};
     use paimon::catalog::Identifier;
     use paimon::io::FileIOBuilder;
     use paimon::spec::{BigIntType, IntType, Schema, TableSchema, VarCharType};
@@ -2263,7 +2190,8 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let arrays = delete_row_id_arrays(&case.get_item(0).unwrap()).unwrap();
+                let arrays =
+                    crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true).unwrap();
                 let values: Vec<i64> = arrays
                     .iter()
                     .flat_map(|array| array.values().iter().copied())
@@ -2286,7 +2214,8 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let error = delete_row_id_arrays(&case.get_item(0).unwrap()).unwrap_err();
+                let error = crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true)
+                    .unwrap_err();
                 let kind: String = case.get_item(1).unwrap().extract().unwrap();
                 assert!(
                     match kind.as_str() {

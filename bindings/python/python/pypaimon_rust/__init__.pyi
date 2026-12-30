@@ -245,6 +245,7 @@ class RowIdReadIndex:
         ...
 
 class RowIdPlan:
+    """Route integer Arrow arrays or chunks within one captured file index."""
     def __init__(self, plan: Plan) -> None:
         """Route the full file groups of a scan without changing its read selection."""
         ...
@@ -258,17 +259,17 @@ class RowIdPlan:
         """Return one complete group by its zero-based position in row-ID order."""
         ...
     def plan(self) -> Plan: ...
-    def route(self, row_ids: pyarrow.Int64Array) -> pyarrow.Int64Array:
+    def route(self, row_ids: Union[pyarrow.Array, pyarrow.ChunkedArray]) -> pyarrow.Int64Array:
         """Return each row's owning file-group first row ID, preserving input order."""
         ...
-    def route_by_bucket(self, row_ids: pyarrow.Int64Array) -> pyarrow.Int64Array:
+    def route_by_bucket(self, row_ids: Union[pyarrow.Array, pyarrow.ChunkedArray]) -> pyarrow.Int64Array:
         """Return one opaque routing ID per captured partition/bucket.
 
         IDs are stable within this plan. Multiple file groups in the same
         partition/bucket share an ID so one worker can publish their DV index.
         """
         ...
-    def select(self, row_ids: pyarrow.Int64Array) -> Plan:
+    def select(self, row_ids: Union[pyarrow.Array, pyarrow.ChunkedArray]) -> Plan:
         """Build a read-only plan with sorted, deduplicated row selections.
 
         Complete file groups, deletion metadata, grants, paths and the captured

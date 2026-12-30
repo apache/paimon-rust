@@ -2091,26 +2091,26 @@ impl PyRowIdPlan {
 
     /// Return the owning file group's first row ID in input order.
     fn route(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = row_id_array(row_ids)?;
+        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
         let groups = py
-            .detach(|| self.inner.route(&row_ids))
+            .detach(|| self.inner.route_chunks(&row_ids))
             .map_err(to_py_err)?;
         groups.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
     /// Return one routing ID per captured partition/bucket, preserving order.
     fn route_by_bucket(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = row_id_array(row_ids)?;
+        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
         let groups = py
-            .detach(|| self.inner.route_by_bucket(&row_ids))
+            .detach(|| self.inner.route_by_bucket_chunks(&row_ids))
             .map_err(to_py_err)?;
         groups.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
     /// Select rows for reading while retaining complete groups and their grants.
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
-        let row_ids = row_id_array(row_ids)?;
-        py.detach(|| self.inner.select(&row_ids))
+        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
+        py.detach(|| self.inner.select_chunks(&row_ids))
             .map(Into::into)
             .map_err(to_py_err)
     }
@@ -2809,7 +2809,7 @@ for operation in [routing.route, routing.route_by_bucket, routing.select]:
     for invalid, error_type in [(pa.array([None], type=pa.int64()), ValueError),
                                 (pa.array([-1], type=pa.int64()), ValueError),
                                 (pa.array([3], type=pa.int64()), ValueError),
-                                (pa.array([0], type=pa.int32()), TypeError)]:
+                                (pa.array([0.5]), TypeError)]:
         try:
             operation(invalid)
         except error_type:
