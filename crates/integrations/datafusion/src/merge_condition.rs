@@ -302,8 +302,184 @@ fn parse_condition(sql: &str, inputs: &mut MergeInputs<'_>) -> paimon::Result<Sq
     Ok(expression)
 }
 
-/// Bind Ray join keys and report dependencies before remapping.
-pub fn bind_merge_condition(
+/// Column dependencies of one ordered MERGE clause. Functions are opaque to the
+/// planner, so it never evaluates user code or materializes assignment values.
+#[derive(Default)]
+pub struct MergeClause {
+    pub condition: Option<String>,
+    pub delete: bool,
+    pub outputs: Vec<String>,
+    pub target_columns: Vec<String>,
+    pub source_columns: Vec<String>,
+    pub has_function: bool,
+}
+
+/// Projections for independent matched joins and the insert anti-join.
+/// Column order follows the input schemas, except for first-assignment order
+/// in the update output. Conditions use the field names after joining.
+pub struct MergePlan {
+    pub update_columns: Vec<String>,
+    pub update_target: Vec<String>,
+    pub update_source: Vec<String>,
+    pub delete_target: Vec<String>,
+    pub delete_source: Vec<String>,
+    pub insert_source: Vec<String>,
+    pub source_projection: Vec<String>,
+    pub matched_conditions: Vec<Option<String>>,
+    pub insert_conditions: Vec<Option<String>>,
+    pub has_delete: bool,
+}
+
+#[derive(Clone, Default)]
+struct Inputs {
+    target: BTreeSet<String>,
+    source: BTreeSet<String>,
+}
+
+impl Inputs {
+    fn conditions(
+        &mut self,
+        clauses: &[MergeClause],
+        keys: &HashMap<String, String>,
+        target: &[String],
+        source: &[String],
+        matched: bool,
+    ) -> paimon::Result<Vec<Option<String>>> {
+        let mut conditions = Vec::with_capacity(clauses.len());
+        for clause in clauses {
+            let Some(sql) = &clause.condition else {
+                conditions.push(None);
+                continue;
+            };
+            let (sql, columns) = plan_condition(sql, keys)?;
+            for column in columns {
+                let (alias, name) = column.split_at(2);
+                if alias == "t." && !matched {
+                    return Err(invalid(format!("WhenNotMatched cannot reference {column}")));
+                }
+                let (fields, needed) = if alias == "t." {
+                    (target, &mut self.target)
+                } else {
+                    (source, &mut self.source)
+                };
+                if !fields.iter().any(|field| field == name) && !needed.contains(name) {
+                    return Err(invalid(format!("unknown column {column}")));
+                }
+                needed.insert(name.to_owned());
+            }
+            conditions.push(Some(sql));
+        }
+        Ok(conditions)
+    }
+
+    fn assignments(&mut self, clause: &MergeClause, target: &[String], source: &[String]) {
+        self.target.extend(clause.target_columns.iter().cloned());
+        self.source.extend(clause.source_columns.iter().cloned());
+        if clause.has_function {
+            self.target.extend(target.iter().cloned());
+            self.source.extend(source.iter().cloned());
+        }
+    }
+
+    fn target_projection(&self, columns: &[String], self_merge: bool) -> Vec<String> {
+        std::iter::once("_ROW_ID".to_string())
+            .chain(
+                columns
+                    .iter()
+                    .filter(|name| {
+                        name.as_str() != "_ROW_ID"
+                            && (self.target.contains(*name)
+                                || (self_merge && self.source.contains(*name)))
+                    })
+                    .cloned(),
+            )
+            .collect()
+    }
+}
+
+impl MergePlan {
+    /// Plan once before reading either input. A missing source denotes a
+    /// self-merge on row ID, with one scan serving both SQL aliases.
+    pub fn new(
+        target: &[String],
+        source: Option<&[String]>,
+        on: &[(String, String)],
+        matched: &[MergeClause],
+        inserts: &[MergeClause],
+        read_columns: &[String],
+    ) -> paimon::Result<Self> {
+        let self_merge = source.is_none();
+        let source = source.unwrap_or(target);
+        let keys = on.iter().map(|(t, s)| (s.clone(), t.clone())).collect();
+        let mut update = Inputs {
+            target: on.iter().map(|(t, _)| t.clone()).collect(),
+            source: on.iter().map(|(_, s)| s.clone()).collect(),
+        };
+        let mut insert = Inputs {
+            source: update.source.clone(),
+            ..Default::default()
+        };
+        let matched_conditions = update.conditions(matched, &keys, target, source, true)?;
+        let insert_conditions =
+            insert.conditions(inserts, &HashMap::new(), target, source, false)?;
+        // DELETE must check preceding UPDATE conditions, but never reads SET values.
+        let delete = update.clone();
+        let mut update_columns = Vec::new();
+        let mut assigned = HashMap::new();
+        let mut updates = 0;
+        for clause in matched.iter().filter(|c| !c.delete) {
+            updates += 1;
+            for name in &clause.outputs {
+                let count = assigned.entry(name).or_insert(0);
+                if *count == 0 {
+                    update_columns.push(name.clone());
+                }
+                *count += 1;
+            }
+            if self_merge && !read_columns.is_empty() {
+                update.assignments(clause, read_columns, &[]);
+            } else {
+                update.assignments(clause, target, source);
+            }
+        }
+        // Keep the original value when only some UPDATEs assign a column.
+        for (name, count) in assigned {
+            if count < updates {
+                update.target.insert(name.clone());
+            }
+        }
+        for clause in inserts {
+            insert.assignments(clause, &[], source);
+        }
+        let project = |inputs: &Inputs| {
+            source
+                .iter()
+                .filter(|name| inputs.source.contains(*name))
+                .cloned()
+                .collect()
+        };
+        let source_projection = source
+            .iter()
+            .filter(|name| update.source.contains(*name) || insert.source.contains(*name))
+            .cloned()
+            .collect();
+        Ok(Self {
+            update_columns,
+            update_target: update.target_projection(target, self_merge),
+            update_source: project(&update),
+            delete_target: delete.target_projection(target, self_merge),
+            delete_source: project(&delete),
+            insert_source: project(&insert),
+            source_projection,
+            matched_conditions,
+            insert_conditions,
+            has_delete: matched.iter().any(|c| c.delete),
+        })
+    }
+}
+
+// Bind coalesced join keys after recording the original dependencies.
+fn plan_condition(
     sql: &str,
     keys: &HashMap<String, String>,
 ) -> paimon::Result<(String, Vec<String>)> {
@@ -483,7 +659,7 @@ mod tests {
     #[test]
     fn bind_only_column_references() {
         let keys = std::collections::HashMap::from([("id".to_string(), "key".to_string())]);
-        let (sql, columns) = super::bind_merge_condition(
+        let (sql, columns) = super::plan_condition(
             r#"s.id = "t.key" AND s."Text" = 's.id' /* t.absent */"#,
             &keys,
         )
@@ -494,10 +670,10 @@ mod tests {
             r#""t.key" = "t.key" AND "s.Text" = 's.id' /* t.absent */"#
         );
         let escaped = "/* 城市 */\ns.\"a\"\"\"\"b\" = 'a\x27\x27\x27\x27b'";
-        let (sql, columns) = bind_merge_condition(escaped, &keys).unwrap();
+        let (sql, columns) = plan_condition(escaped, &keys).unwrap();
         assert_eq!(columns, ["s.a\"\"b"]);
         assert_eq!(sql, escaped.replace("s.\"", "\"s."));
-        assert!(super::bind_merge_condition("s.id > 0; SELECT 1", &keys).is_err());
+        assert!(super::plan_condition("s.id > 0; SELECT 1", &keys).is_err());
     }
 
     #[tokio::test]
@@ -511,7 +687,7 @@ mod tests {
             r#"EXISTS (SELECT 1 FROM (SELECT 1 AS "s.id") AS x WHERE "s.id" = 2)"#,
             r#"EXISTS (WITH x("s.id") AS (VALUES (1)) SELECT 1 FROM x WHERE "s.id" = 2)"#,
         ] {
-            let (bound, columns) = bind_merge_condition(sql, &keys).unwrap();
+            let (bound, columns) = plan_condition(sql, &keys).unwrap();
             assert!(columns.is_empty(), "{bound}");
             let condition = compile_merge_condition(bound, input.schema()).await.unwrap();
             assert!(condition.source_columns.is_empty(), "{sql}");
@@ -538,9 +714,9 @@ mod tests {
             .unwrap();
         assert_eq!(result.iter().collect::<Vec<_>>(), [Some(true), Some(false)]);
         let keys = HashMap::from([("id".into(), "key".into())]);
-        let (_, columns) = bind_merge_condition(sql, &keys).unwrap();
+        let (_, columns) = plan_condition(sql, &keys).unwrap();
         assert_eq!(columns, ["t.id"]);
-        let (_, columns) = bind_merge_condition(
+        let (_, columns) = plan_condition(
             "EXISTS (SELECT 1 FROM (VALUES (1)) AS x(s) WHERE s.id = 2)",
             &keys,
         )

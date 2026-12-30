@@ -309,6 +309,38 @@ class WhenNotMatched:
         self, assignments: Mapping[str, MergeAssignment], condition: Optional[str] = None,
     ) -> None: ...
 
+class MergePlan:
+    """Plan projected scans and coalesced join conditions for distributed MERGE.
+
+    on maps target to source keys. Pass source_columns=None for a self-merge
+    on row ID. read_columns limits the input of self-merge callbacks.
+    """
+    def __init__(
+        self, target_columns: Sequence[str], source_columns: Optional[Sequence[str]],
+        on: Mapping[str, str], when_matched: Sequence[WhenMatched],
+        when_not_matched: Sequence[WhenNotMatched], read_columns: Sequence[str] = (),
+    ) -> None: ...
+    @property
+    def update_columns(self) -> List[str]: ...
+    @property
+    def update_target(self) -> List[str]: ...
+    @property
+    def update_source(self) -> List[str]: ...
+    @property
+    def delete_target(self) -> List[str]: ...
+    @property
+    def delete_source(self) -> List[str]: ...
+    @property
+    def insert_source(self) -> List[str]: ...
+    @property
+    def source_projection(self) -> List[str]: ...
+    @property
+    def matched_conditions(self) -> List[Optional[str]]: ...
+    @property
+    def insert_conditions(self) -> List[Optional[str]]: ...
+    @property
+    def has_delete(self) -> bool: ...
+
 class MergeBatchExecution:
     """Evaluate ordered MERGE actions over already joined Arrow batches.
 
@@ -319,8 +351,6 @@ class MergeBatchExecution:
     output contains ``_ROW_ID`` and the requested target columns; delete output
     contains only ``_ROW_ID``. Insert output uses the target schema.
     """
-    @staticmethod
-    def _bind_condition(sql: str, source_keys: Optional[Dict[str, str]] = None) -> Tuple[str, List[str]]: ...
     @staticmethod
     def for_updates(
         input_schema: pyarrow.Schema, update_schema: pyarrow.Schema,

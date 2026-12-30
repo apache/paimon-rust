@@ -27,40 +27,72 @@ from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
 
-def test_merge_condition_preserves_literals_and_binds_join_key():
-    from pypaimon_rust import MergeBatchExecution
+def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched, WhenNotMatched
 
-    sql, columns = MergeBatchExecution._bind_condition(
-        "s.id = t.key AND s.val = 's.id' /* t.absent */", {"id": "key"}
+    plan = MergePlan(
+        ["id", "a", "b", "limit", "large"], ["key", "flag", "val", "new", "unused"],
+        {"id": "key"},
+        [WhenMatched.update({"b": A.source_column("val")}, "s.key > t.limit AND s.flag = 's.key' /* t.absent */"),
+         WhenMatched.delete("s.flag = 'delete'"),
+         WhenMatched.update({"a": A.literal(0)})],
+        [WhenNotMatched({"a": A.source_column("new")}, "s.key > 0")],
     )
-    assert columns == ["s.id", "s.val", "t.key"]
-    assert sql == '"t.key" = "t.key" AND "s.val" = \'s.id\' /* t.absent */'
+    assert plan.has_delete
+    assert plan.update_columns == ["b", "a"]
+    assert plan.update_target == ["_ROW_ID", "id", "a", "b", "limit"]
+    assert plan.update_source == ["key", "flag", "val"]
+    assert plan.delete_target == ["_ROW_ID", "id", "limit"]
+    assert plan.delete_source == ["key", "flag"]
+    assert plan.insert_source == ["key", "new"]
+    assert plan.source_projection == ["key", "flag", "val", "new"]
+    assert plan.matched_conditions == [
+        '"t.id" > "t.limit" AND "s.flag" = \'s.key\' /* t.absent */', '"s.flag" = \'delete\'', None,
+    ]
+    assert plan.insert_conditions == ['"s.key" > 0']
+
+
+def test_merge_plan_self_scan_combines_aliases_without_calling_functions():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched
+
+    def callback(_):
+        pytest.fail("planning must not evaluate SET expressions")
+
+    fields = ["a", "b", "input", "flag", "large"]
+    matched = [WhenMatched.update({"b": A.function(callback), "a": A.source_column("b")},
+                                  "s.flag AND t._ROW_ID > 0"), WhenMatched.delete()]
+    plan = MergePlan(fields, None, {"_ROW_ID": "_ROW_ID"}, matched, [], ["input"])
+    assert plan.update_target == ["_ROW_ID", "b", "input", "flag"]
+    assert plan.delete_target == ["_ROW_ID", "flag"]
+    assert MergePlan(fields, None, {"_ROW_ID": "_ROW_ID"}, matched, []).update_target == ["_ROW_ID"] + fields
 
 
 def test_merge_nested_inputs_and_escaped_literals():
-    from pypaimon_rust import MergeBatchExecution, WhenMatched
+    from pypaimon_rust import MergeBatchExecution, MergePlan, WhenMatched
 
     rows = pa.table({"t._ROW_ID": [11, 22], "t.addr": [{"city": 1}, {"city": 2}],
                      "s.arr": [[1], [2]], "t.text": ["a'b", "a''b"]})
     for sql, column in [('t.addr.city = 2', 't.addr'), ('"t.addr".city = 2', 't.addr'),
                         ('s.arr[1] = 2', 's.arr'), ("t.text = 'a''''b'", 't.text')]:
-        bound, names = MergeBatchExecution._bind_condition(sql)
-        assert names == [column]
-        for condition in (sql, bound):
+        plan = MergePlan(["id", "addr", "text"], ["key", "arr"], {"id": "key"},
+                         [WhenMatched.delete(sql)], [])
+        assert plan.delete_target == ["_ROW_ID", "id"] + ([column[2:]] if column.startswith("t.") else [])
+        assert plan.delete_source == (["key", "arr"] if column == "s.arr" else ["key"])
+        for condition in (sql, plan.matched_conditions[0]):
             delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(condition)])
             assert delete.execute(rows)["_ROW_ID"].to_pylist() == [22]
 
 
 @pytest.mark.parametrize("alias", ["s", "t"])
 def test_merge_subquery_alias_does_not_capture_outer_rows(alias):
-    from pypaimon_rust import MergeBatchExecution, WhenMatched
+    from pypaimon_rust import MergeBatchExecution, MergePlan, WhenMatched
 
-    rows = pa.table({"t._ROW_ID": [11, 22], "t.id": [2, 1], "s.id": [1, 2]})
+    rows = pa.table({"t._ROW_ID": [11, 22], "t.key": [2, 1]})
     sql = f"EXISTS (SELECT 1 FROM (VALUES (1)) AS {alias}(id) WHERE {alias}.id = 2)"
-    delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
+    plan = MergePlan(["key"], ["id"], {"key": "id"}, [WhenMatched.delete(sql)], [])
+    assert plan.matched_conditions == [sql]
+    delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(plan.matched_conditions[0])])
     assert delete.execute(rows).num_rows == 0
-    _, columns = MergeBatchExecution._bind_condition(sql, {"id": "key"})
-    assert columns == []
 
 
 def test_read_arrow_schema_preserves_declared_nullability():

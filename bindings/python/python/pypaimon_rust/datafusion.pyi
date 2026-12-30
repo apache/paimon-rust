@@ -69,6 +69,7 @@ from . import (
     ManifestEntry as ManifestEntry,
     MergeAssignment as MergeAssignment,
     MergeBatchExecution as MergeBatchExecution,
+    MergePlan as MergePlan,
     PaimonCatalog as PaimonCatalog,
     PartitionStat as PartitionStat,
     Plan as Plan,
