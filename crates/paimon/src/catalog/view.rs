@@ -24,8 +24,8 @@ use crate::spec::DataField;
 use super::Identifier;
 
 /// Ordered changes to a persistent view, matching Java ViewChange.
-#[cfg(feature = "jdbc")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase")]
 pub enum ViewChange {
     SetOption { key: String, value: String },
     RemoveOption { key: String },
@@ -88,8 +88,16 @@ pub struct ViewSchema {
 }
 
 impl ViewSchema {
-    #[cfg(feature = "jdbc")]
-    pub(super) fn apply_changes(&mut self, changes: Vec<ViewChange>) -> crate::Result<()> {
+    /// Apply an ordered batch to an owned schema. A failed batch returns no partial schema.
+    pub fn with_changes(
+        mut self,
+        identifier: &Identifier,
+        changes: Vec<ViewChange>,
+    ) -> crate::Result<Self> {
+        let missing_dialect = |dialect: String| crate::Error::DialectNotExist {
+            full_name: identifier.full_name(),
+            dialect,
+        };
         for change in changes {
             match change {
                 ViewChange::SetOption { key, value } => {
@@ -101,8 +109,9 @@ impl ViewSchema {
                 ViewChange::UpdateComment { comment } => self.comment = comment,
                 ViewChange::AddDialect { dialect, query } => {
                     if self.dialects.contains_key(&dialect) {
-                        return Err(crate::Error::ConfigInvalid {
-                            message: format!("View dialect '{dialect}' already exists"),
+                        return Err(crate::Error::DialectAlreadyExist {
+                            full_name: identifier.full_name(),
+                            dialect,
                         });
                     }
                     self.dialects.insert(dialect, query);
@@ -111,16 +120,16 @@ impl ViewSchema {
                     *self
                         .dialects
                         .get_mut(&dialect)
-                        .ok_or_else(|| missing_dialect(&dialect))? = query;
+                        .ok_or_else(|| missing_dialect(dialect))? = query;
                 }
                 ViewChange::DropDialect { dialect } => {
                     self.dialects
                         .remove(&dialect)
-                        .ok_or_else(|| missing_dialect(&dialect))?;
+                        .ok_or_else(|| missing_dialect(dialect))?;
                 }
             }
         }
-        Ok(())
+        Ok(self)
     }
 
     /// Create a persistent view schema.
@@ -166,12 +175,5 @@ impl ViewSchema {
     /// View options.
     pub fn options(&self) -> &HashMap<String, String> {
         &self.options
-    }
-}
-
-#[cfg(feature = "jdbc")]
-fn missing_dialect(dialect: &str) -> crate::Error {
-    crate::Error::ConfigInvalid {
-        message: format!("View dialect '{dialect}' does not exist"),
     }
 }

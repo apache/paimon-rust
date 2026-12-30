@@ -223,6 +223,11 @@ impl ResourcePaths {
         )
     }
 
+    /// Rename a persistent view across databases.
+    pub fn rename_view(&self) -> String {
+        format!("{}/{}/rename", self.base_path, Self::VIEWS)
+    }
+
     /// List functions across databases.
     pub fn global_functions(&self) -> String {
         format!("{}/{}", self.base_path, Self::FUNCTIONS)

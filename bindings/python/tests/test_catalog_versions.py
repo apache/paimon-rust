@@ -487,8 +487,25 @@ def test_jdbc_catalog_round_trip(tmp_path):
     assert reloaded.list_partitions_paged("d.t", -1, "ignored")[1] is None
     catalog.create_view("d.v", json.dumps(dict(fields=fields, query="SELECT id FROM d.t")))
     assert reloaded.list_views_paged("d", 1) == (["v"], None)
-    assert json.loads(reloaded.get_view("d.v"))["schema"]["query"] == "SELECT id FROM d.t"
-    reloaded.drop_view("d.v")
+    catalog.alter_view("d.v", json.dumps([
+        dict(action="updateComment", comment="active"),
+        dict(action="addDialect", dialect="spark", query="SELECT 1"),
+        dict(action="updateDialect", dialect="spark", query="SELECT 2"),
+    ]))
+    with pytest.raises(CatalogError) as duplicate:
+        catalog.alter_view("d.v", json.dumps([
+            dict(action="updateComment", comment=None),
+            dict(action="addDialect", dialect="spark", query="SELECT 3"),
+        ]), ignore_if_not_exists=True)
+    assert (duplicate.value.code, duplicate.value.resource_type, duplicate.value.resource_name) == (
+        409, "DIALECT", "spark"
+    )
+    catalog.rename_view("d.v", "d.renamed")
+    stored = json.loads(reloaded.get_view("d.renamed"))["schema"]
+    assert stored["query"] == "SELECT id FROM d.t"
+    assert stored["comment"] == "active"
+    assert stored["dialects"] == {"spark": "SELECT 2"}
+    reloaded.drop_view("d.renamed")
     reloaded.drop_table("d.t")
     with pytest.raises(CatalogError) as missing:
         table.schema_manager().commit_changes(change)
@@ -1085,8 +1102,28 @@ def test_view_ddl_preserves_catalog_errors(transport, status):
     assert (error.code, error.resource_type, error.resource_name) == (status, "VIEW", "db.v")
     if status == 404:
         catalog.drop_view("db.v", ignore_if_not_exists=True)
+        catalog.alter_view("db.v", "[]", ignore_if_not_exists=True)
+        catalog.rename_view("db.v", "other.v2", ignore_if_not_exists=True)
+        with pytest.raises(CatalogError) as missing:
+            catalog.rename_view("db.v", "other.v2")
+        assert missing.value.resource_name == "db.v"
     else:
         catalog.create_view("db.v", schema, ignore_if_exists=True)
+        with pytest.raises(CatalogError) as conflict:
+            catalog.rename_view("db.v", "other.v2", ignore_if_not_exists=True)
+        assert conflict.value.resource_name == "other.v2"
+
+
+@pytest.mark.parametrize("status,action", [(404, "updateDialect"), (409, "addDialect")])
+def test_view_alter_never_ignores_dialect_errors(transport, status, action):
+    server, catalog = transport
+    server.status = status
+    server.body = dict(resourceType="DIALECT", resourceName="spark", message="dialect error")
+    changes = [dict(action=action, dialect="spark", query="SELECT 1")]
+    with pytest.raises(CatalogError) as caught:
+        catalog.alter_view("db.v", json.dumps(changes), ignore_if_not_exists=True)
+    error = caught.value
+    assert (error.code, error.resource_type, error.resource_name) == (status, "DIALECT", "spark")
 
 
 def test_persistent_view_lifecycle(transport):

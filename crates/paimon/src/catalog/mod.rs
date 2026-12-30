@@ -764,6 +764,31 @@ pub trait Catalog: Send + Sync {
         })
     }
 
+    /// Apply option, comment and SQL dialect changes in order.
+    /// `ignore_if_not_exists` applies only to the view, never to missing dialects.
+    async fn alter_view(
+        &self,
+        _identifier: &Identifier,
+        _changes: Vec<ViewChange>,
+        _ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        Err(Error::Unsupported {
+            message: "Catalog does not support altering views".to_string(),
+        })
+    }
+
+    /// Rename a persistent view, optionally moving it into another database.
+    async fn rename_view(
+        &self,
+        _source: &Identifier,
+        _destination: &Identifier,
+        _ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        Err(Error::Unsupported {
+            message: "Catalog does not support renaming views".to_string(),
+        })
+    }
+
     /// Drop a persistent view.
     ///
     /// # Errors

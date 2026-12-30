@@ -174,6 +174,10 @@ pub enum Error {
     ViewAlreadyExist { full_name: String },
     #[snafu(display("View {} does not exist.", full_name))]
     ViewNotExist { full_name: String },
+    #[snafu(display("Dialect {} already exists in view {}.", dialect, full_name))]
+    DialectAlreadyExist { full_name: String, dialect: String },
+    #[snafu(display("Dialect {} does not exist in view {}.", dialect, full_name))]
+    DialectNotExist { full_name: String, dialect: String },
     #[snafu(display("Function {} does not exist.", full_name))]
     FunctionNotExist { full_name: String },
     #[snafu(display("Function {} already exists.", full_name))]

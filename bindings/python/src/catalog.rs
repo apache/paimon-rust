@@ -889,6 +889,36 @@ impl PaimonCatalog {
         )
     }
 
+    #[pyo3(signature = (identifier, changes_json, ignore_if_not_exists=false))]
+    fn alter_view(
+        &self,
+        py: Python<'_>,
+        identifier: PyIdentifier,
+        changes_json: &str,
+        ignore_if_not_exists: bool,
+    ) -> PyResult<()> {
+        execute(
+            py,
+            self.catalog
+                .alter_view(&identifier.0, decode(changes_json)?, ignore_if_not_exists),
+        )
+    }
+
+    #[pyo3(signature = (source, target, ignore_if_not_exists=false))]
+    fn rename_view(
+        &self,
+        py: Python<'_>,
+        source: PyIdentifier,
+        target: PyIdentifier,
+        ignore_if_not_exists: bool,
+    ) -> PyResult<()> {
+        execute(
+            py,
+            self.catalog
+                .rename_view(&source.0, &target.0, ignore_if_not_exists),
+        )
+    }
+
     fn list_views(&self, py: Python<'_>, database_name: &str) -> PyResult<Vec<String>> {
         execute(py, self.catalog.list_views(database_name))
     }

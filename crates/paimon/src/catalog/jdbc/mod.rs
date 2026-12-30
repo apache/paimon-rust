@@ -783,26 +783,8 @@ impl Catalog for JdbcCatalog {
     async fn list_views(&self, db: &str) -> Result<Vec<String>> {
         Ok(self.list_views_paged(db, None, None, None).await?.elements)
     }
-}
 
-fn view_error(error: serde_json::Error) -> Error {
-    Error::DataInvalid {
-        message: "Invalid JDBC view schema".into(),
-        source: Some(Box::new(error)),
-    }
-}
-
-impl JdbcCatalog {
-    async fn view_schema(&self, conn: &mut AnyConnection, id: &Identifier) -> Result<ViewSchema> {
-        let row = self.object_query(
-            "SELECT view_schema FROM paimon_views WHERE catalog_key=? AND database_name=? AND view_name=?", id)
-            .fetch_optional(conn).await?
-            .ok_or_else(|| Error::ViewNotExist { full_name: id.full_name() })?;
-        serde_json::from_str(&row.try_get::<String, _>(0)?).map_err(view_error)
-    }
-
-    /// Apply option, comment and dialect changes as a single update.
-    pub async fn alter_view(
+    async fn alter_view(
         &self,
         id: &Identifier,
         changes: Vec<ViewChange>,
@@ -810,11 +792,11 @@ impl JdbcCatalog {
     ) -> Result<()> {
         check_object(id)?;
         let mut write = self.write(&[id]).await?;
-        let mut schema = match self.view_schema(&mut write.tx, id).await {
+        let schema = match self.view_schema(&mut write.tx, id).await {
             Err(Error::ViewNotExist { .. }) if ignore => return Ok(()),
             result => result?,
         };
-        schema.apply_changes(changes)?;
+        let schema = schema.with_changes(id, changes)?;
         sqlx::query(self.dialect.sql(
             "UPDATE paimon_views SET view_schema=?
             WHERE catalog_key=? AND database_name=? AND view_name=?",
@@ -828,13 +810,7 @@ impl JdbcCatalog {
         write.commit().await
     }
 
-    /// Rename a view, optionally moving it into another database.
-    pub async fn rename_view(
-        &self,
-        from: &Identifier,
-        to: &Identifier,
-        ignore: bool,
-    ) -> Result<()> {
+    async fn rename_view(&self, from: &Identifier, to: &Identifier, ignore: bool) -> Result<()> {
         check_object(from)?;
         check_object(to)?;
         let mut write = self.write(&[from, to]).await?;
@@ -871,6 +847,23 @@ impl JdbcCatalog {
             return missing();
         }
         write.commit().await
+    }
+}
+
+fn view_error(error: serde_json::Error) -> Error {
+    Error::DataInvalid {
+        message: "Invalid JDBC view schema".into(),
+        source: Some(Box::new(error)),
+    }
+}
+
+impl JdbcCatalog {
+    async fn view_schema(&self, conn: &mut AnyConnection, id: &Identifier) -> Result<ViewSchema> {
+        let row = self.object_query(
+            "SELECT view_schema FROM paimon_views WHERE catalog_key=? AND database_name=? AND view_name=?", id)
+            .fetch_optional(conn).await?
+            .ok_or_else(|| Error::ViewNotExist { full_name: id.full_name() })?;
+        serde_json::from_str(&row.try_get::<String, _>(0)?).map_err(view_error)
     }
 
     /// Fetch view definitions for a page of names, ignoring concurrent drops.

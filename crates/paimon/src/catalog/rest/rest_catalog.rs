@@ -34,7 +34,7 @@ use crate::api::{
 };
 use crate::catalog::{
     list_partitions_from_file_system, Catalog, Database, Function, FunctionChange, Identifier,
-    LoadedTable, DB_LOCATION_PROP, TABLE_DEFAULT_OPTION_PREFIX,
+    LoadedTable, ViewChange, DB_LOCATION_PROP, TABLE_DEFAULT_OPTION_PREFIX,
 };
 use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
@@ -796,6 +796,45 @@ impl Catalog for RESTCatalog {
         ))
     }
 
+    async fn alter_view(
+        &self,
+        identifier: &Identifier,
+        changes: Vec<ViewChange>,
+        ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        let result = self
+            .api
+            .alter_view(identifier, changes)
+            .await
+            .map_err(|error| map_rest_error_for_alter_view(error, identifier));
+        ignore_error_if(result, |error| {
+            ignore_if_not_exists && matches!(error, Error::ViewNotExist { .. })
+        })
+    }
+
+    async fn rename_view(
+        &self,
+        source: &Identifier,
+        destination: &Identifier,
+        ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        let result = self
+            .api
+            .rename_view(source, destination)
+            .await
+            .map_err(|error| match error {
+                Error::RestApi {
+                    source: RestError::AlreadyExists { .. },
+                } => Error::ViewAlreadyExist {
+                    full_name: destination.full_name(),
+                },
+                other => map_rest_error_for_view(other, source),
+            });
+        ignore_error_if(result, |error| {
+            ignore_if_not_exists && matches!(error, Error::ViewNotExist { .. })
+        })
+    }
+
     async fn drop_view(&self, identifier: &Identifier, ignore_if_not_exists: bool) -> Result<()> {
         let result = self
             .api
@@ -1293,6 +1332,30 @@ fn map_rest_error_for_create_view(err: Error, identifier: &Identifier) -> Error 
     }
 }
 
+/// A missing dialect is an error even when the caller ignores missing views.
+fn map_rest_error_for_alter_view(err: Error, identifier: &Identifier) -> Error {
+    match err {
+        Error::RestApi {
+            source: RestError::AlreadyExists { resource_name, .. },
+        } => Error::DialectAlreadyExist {
+            full_name: identifier.full_name(),
+            dialect: resource_name.unwrap_or_default(),
+        },
+        Error::RestApi {
+            source:
+                RestError::NoSuchResource {
+                    resource_type: Some(kind),
+                    resource_name,
+                    ..
+                },
+        } if kind.eq_ignore_ascii_case("DIALECT") => Error::DialectNotExist {
+            full_name: identifier.full_name(),
+            dialect: resource_name.unwrap_or_default(),
+        },
+        other => map_rest_error_for_view(other, identifier),
+    }
+}
+
 /// Map a REST API error to a catalog-level view error.
 fn map_rest_error_for_view(err: Error, identifier: &Identifier) -> Error {
     match err {
@@ -1371,6 +1434,74 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn catalog_forwards_java_view_changes_and_rename() {
+        use axum::http::{StatusCode, Uri};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::{json, Value};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/v1/config",
+                get(|| async { Json(json!({"defaults": {"prefix": "tenant"}, "overrides": {}})) }),
+            )
+            .route(
+                "/v1/tenant/*path",
+                post(move |uri: Uri, Json(body): Json<Value>| async move {
+                    tx.send((uri.path().to_string(), body)).unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut options = Options::new();
+        options.set(CatalogOptions::METASTORE, "rest");
+        options.set(CatalogOptions::URI, format!("http://{address}"));
+        options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
+        options.set(CatalogOptions::TOKEN, "test-token");
+        let catalog = crate::CatalogFactory::create(options).await.unwrap();
+        let source = Identifier::new("db", "v+1");
+        let destination = Identifier::new("other", "v2");
+        let changes = json!([
+            {"action": "setOption", "key": "x", "value": "1"},
+            {"action": "removeOption", "key": "y"},
+            {"action": "updateComment", "comment": null},
+            {"action": "addDialect", "dialect": "spark", "query": "SELECT 2"},
+            {"action": "updateDialect", "dialect": "spark", "query": "SELECT 3"},
+            {"action": "dropDialect", "dialect": "spark"}
+        ]);
+        catalog
+            .alter_view(
+                &source,
+                serde_json::from_value(changes.clone()).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let (path, body) = rx.try_recv().unwrap();
+        assert_eq!(path, "/v1/tenant/databases/db/views/v%2B1");
+        assert_eq!(body, json!({"changes": changes}));
+
+        catalog
+            .rename_view(&source, &destination, false)
+            .await
+            .unwrap();
+        let (path, body) = rx.try_recv().unwrap();
+        assert_eq!(path, "/v1/tenant/views/rename");
+        assert_eq!(
+            body,
+            json!({
+                "source": {"database": "db", "object": "v+1"},
+                "destination": {"database": "other", "object": "v2"}
+            })
+        );
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn create_table_applies_merged_rest_defaults_before_sending() {

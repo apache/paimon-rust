@@ -384,7 +384,10 @@ async fn views_share_table_names_and_keep_java_json() {
             false,
         )
         .await;
-    assert!(failed.is_err());
+    assert!(matches!(
+        failed,
+        Err(Error::DialectNotExist { full_name, dialect }) if full_name == "other.v" && dialect == "missing"
+    ));
     let details = catalog
         .list_view_details_paged("other", None, None, None)
         .await

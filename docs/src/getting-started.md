@@ -386,6 +386,12 @@ For example, `options.set("table-default.file.format", "parquet")` sets
 REST uses the catalog settings after merging the client and server configuration.
 Changing these defaults leaves existing tables unchanged.
 
+JDBC and REST catalogs support `Catalog::alter_view` and `Catalog::rename_view`.
+Pass an ordered list of `paimon::catalog::ViewChange` values to change options,
+set or clear a comment, or add, update or drop SQL dialects. The
+`ignore_if_not_exists` flag only ignores a missing source view. A missing dialect
+or a name already in use still causes an error.
+
 Enable the `jdbc` feature to share a JDBC catalog with Java Paimon.
 Rust connects to SQLite, MySQL or PostgreSQL through native drivers. No JVM is required.
 
