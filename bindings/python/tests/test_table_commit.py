@@ -879,6 +879,27 @@ def test_commit_callback_bridge_preserves_error_and_publication(tmp_path, stream
     commit.close()
 
 
+def test_snapshot_id_callback_and_pinned_mutation_plan(tmp_path):
+    table = _table(tmp_path, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    empty = table.new_read_builder().with_snapshot(None)
+    builder = table.new_batch_write_builder()
+    commit = builder.new_commit()
+    ids = []
+    commit._add_snapshot_id_callback(ids.append)
+    commit.commit(_prepare(builder, [1, 2], [10, 20]))
+    commit.close()
+    assert ids == [1]
+    head, plan, _ = empty._capture_row_id_plan()
+    assert head is None and plan.snapshot_id() is None and len(plan) == 0
+    captured = table.new_read_builder().with_snapshot(table.latest_snapshot())
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(_prepare(builder, [3], [30]))
+    head, plan, _ = captured._capture_row_id_plan()
+    assert head.id() == plan.snapshot_id() == 1
+    assert plan.first_row_ids() == [0]
+
+
 def test_commit_callback_rejects_non_callable_before_publication(tmp_path):
     table = _table(tmp_path)
     commit = table.new_batch_write_builder().new_commit()

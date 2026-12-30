@@ -41,6 +41,34 @@ pub struct RowIdPlan {
     bucket_count: usize,
 }
 
+// group_by_normal_row_id keeps the normal files first, followed by the
+// dedicated files overlapping the anchor. Dedicated files may span groups.
+fn complete_group(split: &DataSplit) -> Option<(i64, i64)> {
+    let files = split.data_files();
+    let anchor = files.first()?;
+    if !super::source::is_data_evolution_normal_file(anchor)
+        || split.raw_convertible() != (files.len() == 1)
+    {
+        return None;
+    }
+    let (first, last) = anchor.row_id_range()?;
+    let mut dedicated = false;
+    for file in &files[1..] {
+        let range = file.row_id_range()?;
+        if super::source::is_data_evolution_normal_file(file) {
+            if dedicated || range != (first, last) {
+                return None;
+            }
+        } else {
+            dedicated = true;
+            if range.0 > last || range.1 < first {
+                return None;
+            }
+        }
+    }
+    Some((first, last))
+}
+
 impl RowIdPlan {
     pub fn from_plan(plan: Plan) -> crate::Result<Self> {
         // Staged files are readable, but cannot establish a conflict baseline.
@@ -77,6 +105,13 @@ impl RowIdPlan {
                     ));
                 }
             }
+            // A worker receives one already grouped split per anchor. Check the
+            // serialized metadata before reusing it, without copying and sorting
+            // the file list or rebuilding the deletion-vector mapping.
+            if let Some((first, last)) = complete_group(split) {
+                groups.push((first, last, split.clone()));
+                continue;
+            }
             let file_groups = group_by_normal_row_id(split.data_files().to_vec());
             if file_groups.is_empty() {
                 return Err(invalid("A row-ID split requires a normal anchor file"));
@@ -105,10 +140,16 @@ impl RowIdPlan {
                 ));
             }
         }
-        groups.sort_by_key(|(first, _, _)| *first);
+        if !groups.is_sorted_by_key(|group| group.0) {
+            groups.sort_by_key(|group| group.0);
+        }
         if groups.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
             return Err(invalid("A row-ID plan contains overlapping file groups"));
         }
+        Ok(Self::ordered(plan, groups))
+    }
+
+    fn ordered(plan: Plan, groups: Vec<(i64, i64, DataSplit)>) -> Self {
         let mut buckets = HashMap::new();
         let bucket_first_row_ids = groups
             .iter()
@@ -120,12 +161,12 @@ impl RowIdPlan {
                     .or_insert(*first)
             })
             .collect();
-        Ok(Self {
+        Self {
             plan,
             groups,
             bucket_first_row_ids,
             bucket_count: buckets.len(),
-        })
+        }
     }
 
     pub fn snapshot_id(&self) -> Option<i64> {
@@ -145,6 +186,15 @@ impl RowIdPlan {
             bucket_first_row_ids: vec![group.0],
             bucket_count: 1,
         })
+    }
+
+    /// Slice complete groups for one worker. Bucket representatives are local
+    /// to the selected groups, and the original snapshot and grants travel with them.
+    pub fn for_groups(&self, range: std::ops::Range<usize>) -> Option<Self> {
+        let groups = self.groups.get(range)?;
+        let splits = groups.iter().map(|group| group.2.clone()).collect();
+        let plan = Plan::from_splits(self.snapshot_id(), splits);
+        Some(Self::ordered(plan, groups.to_vec()))
     }
 
     /// The first group in each partition/bucket is its routing representative.

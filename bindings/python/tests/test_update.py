@@ -83,6 +83,16 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     groups = routing.groups()
     assert len(groups) == 2
     assert routing.first_row_ids() == [0, 2]
+    head, captured, stats = table.new_read_builder()._capture_row_id_plan()
+    assert head.id() == captured.snapshot_id() == plan.snapshot_id()
+    assert stats.to_dict() == plan.stats().to_dict()
+    worker = pickle.loads(pickle.dumps(captured.for_groups(1, 2)))
+    assert worker.snapshot_id() == head.id()
+    assert worker.first_row_ids() == [2]
+    assert worker.route_by_bucket(pa.array([2])).to_pylist() == [2]
+    assert len(captured.for_groups(2, 2)) == 0
+    with pytest.raises(IndexError):
+        captured.for_groups(0, 3)
     assert len(routing.group_plan(1, 2)) == 1
     assert len(routing.group_plan(2, 2)) == 0
     with pytest.raises(IndexError):

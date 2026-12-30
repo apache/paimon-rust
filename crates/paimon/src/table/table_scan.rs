@@ -1863,9 +1863,11 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
-        self.plan_all_with_snapshot(SplitConsumer::TableRead)
-            .await
-            .map(|(plan, _)| plan)
+        self.plan_all_and_snapshot().await.map(|(plan, _)| plan)
+    }
+
+    pub(super) async fn plan_all_and_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+        self.plan_all_with_snapshot(SplitConsumer::TableRead).await
     }
 
     async fn plan_all_with_snapshot(

@@ -871,6 +871,11 @@ impl PyTable {
         PyTableSchema::new(self.table_schema().clone())
     }
 
+    fn _normalize_update_columns(&self, columns: Vec<String>) -> PyResult<Option<Vec<String>>> {
+        paimon::table::internal::normalize_update_columns(self.table_schema(), columns)
+            .map_err(to_py_err)
+    }
+
     /// Columns used for routing/events and the optional set whose nullability
     /// Pandas must enforce before the writer can filter row kinds.
     fn _write_input_layout(&self) -> PyResult<(Vec<String>, Option<Vec<String>>)> {

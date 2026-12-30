@@ -343,6 +343,40 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
+    /// Pin the selected view before planning, including an explicitly empty head.
+    /// Keep incremental scan options bounded by that same head on every worker.
+    fn _capture_row_id_plan(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(Option<PySnapshot>, PyRowIdPlan, PyScanStats)> {
+        self.ensure_snapshot_only()?;
+        py.detach(|| {
+            runtime().block_on(async {
+                let (plan, snapshot) = paimon::table::internal::capture_row_id_scan(
+                    &self.table,
+                    self.snapshot.clone(),
+                )
+                .await
+                .map_err(to_py_err)?;
+                let plan = SplitPartitions::new(self.table.schema())
+                    .and_then(|partitions| partitions.capture_plan(plan))
+                    .map_err(to_py_err)?;
+                let stats = PyScanStats {
+                    inner: plan.stats().clone(),
+                };
+                let routing =
+                    paimon::table::internal::row_id_plan_for_scan(plan).map_err(to_py_err)?;
+                Ok((
+                    snapshot.map(PySnapshot::new),
+                    PyRowIdPlan {
+                        inner: Arc::new(routing),
+                    },
+                    stats,
+                ))
+            })
+        })
+    }
+
     /// Validate and plan exact scalar lookups against the same captured head.
     fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
         self.ensure_snapshot_only()?;
@@ -2107,6 +2141,16 @@ impl PyRowIdPlan {
         })?;
         let splits = groups.iter().map(|group| group.2.clone()).collect();
         Ok(paimon::table::Plan::from_splits(self.inner.snapshot_id(), splits).into())
+    }
+
+    /// Return a worker's routing index without the rest of the driver's plan.
+    fn for_groups(&self, start: usize, end: usize) -> PyResult<Self> {
+        let inner = self.inner.for_groups(start..end).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err("Row-ID group range out of bounds")
+        })?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     /// Resolve a legacy split by identity and return the original captured group.

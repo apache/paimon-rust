@@ -49,18 +49,31 @@ pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
 /// Shared implementation state; public builders keep batch and stream contracts separate.
 struct WriteContext {
     table: Arc<Table>,
-    commit_user: String,
+    commit_user: std::sync::OnceLock<String>,
     restore_snapshot_id: Option<i64>,
 }
 
 impl WriteContext {
     fn new(table: Arc<Table>) -> Self {
-        let commit_user = table.new_write_builder().commit_user().to_string();
         Self {
             table,
-            commit_user,
+            commit_user: Default::default(),
             restore_snapshot_id: None,
         }
+    }
+
+    fn commit_user(&self) -> &str {
+        self.commit_user
+            .get_or_init(|| self.table.new_write_builder().commit_user().to_owned())
+    }
+
+    fn set_commit_user(&mut self, user: String) -> PyResult<()> {
+        self.table
+            .new_write_builder()
+            .with_commit_user(user.clone())
+            .map_err(to_py_err)?;
+        self.commit_user = user.into();
+        Ok(())
     }
 
     fn with_restore_snapshot(&mut self, snapshot_id: i64) -> PyResult<()> {
@@ -76,7 +89,7 @@ impl WriteContext {
         let builder = self
             .table
             .new_write_builder()
-            .with_commit_user(self.commit_user.clone())
+            .with_commit_user(self.commit_user().to_owned())
             .map_err(to_py_err)?;
         let builder = if overwrite {
             builder.with_overwrite()
@@ -92,7 +105,7 @@ impl WriteContext {
                 builder.new_write().map_err(to_py_err)?,
             )))),
             table: Arc::clone(&self.table),
-            commit_user: self.commit_user.clone(),
+            commit_user: self.commit_user().to_owned(),
             blob_consumers: Vec::new(),
             uri_references: None,
         })
@@ -165,12 +178,7 @@ impl PyBatchWriteBuilder {
         mut slf: PyRefMut<'_, Self>,
         commit_user: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.context
-            .table
-            .new_write_builder()
-            .with_commit_user(commit_user.clone())
-            .map_err(to_py_err)?;
-        slf.context.commit_user = commit_user;
+        slf.context.set_commit_user(commit_user)?;
         Ok(slf)
     }
 
@@ -222,7 +230,7 @@ impl PyBatchWriteBuilder {
             && boolean_option(table, "dynamic-partition-overwrite", true)?
             && !table.schema().partition_keys().is_empty();
         Ok(PyBatchTableCommit {
-            context: CommitContext::new(table, &self.context.commit_user, ignore_empty)?,
+            context: CommitContext::new(table, self.context.commit_user(), ignore_empty)?,
             overwrite: self.static_partition.is_some(),
             static_partition: if dynamic {
                 None
@@ -251,19 +259,14 @@ impl PyStreamWriteBuilder {
 #[pymethods]
 impl PyStreamWriteBuilder {
     fn commit_user(&self) -> &str {
-        &self.context.commit_user
+        self.context.commit_user()
     }
 
     fn with_commit_user(
         mut slf: PyRefMut<'_, Self>,
         commit_user: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.context
-            .table
-            .new_write_builder()
-            .with_commit_user(commit_user.clone())
-            .map_err(to_py_err)?;
-        slf.context.commit_user = commit_user;
+        slf.context.set_commit_user(commit_user)?;
         Ok(slf)
     }
 
@@ -289,7 +292,7 @@ impl PyStreamWriteBuilder {
 
     fn new_commit(&self) -> PyResult<PyStreamTableCommit> {
         Ok(PyStreamTableCommit {
-            context: CommitContext::new(&self.context.table, &self.context.commit_user, false)?,
+            context: CommitContext::new(&self.context.table, self.context.commit_user(), false)?,
         })
     }
 }
@@ -429,13 +432,7 @@ impl PyPostponeFixedBucketWriteBuilder {
         mut slf: PyRefMut<'_, Self>,
         commit_user: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.batch
-            .context
-            .table
-            .new_write_builder()
-            .with_commit_user(commit_user.clone())
-            .map_err(to_py_err)?;
-        slf.batch.context.commit_user = commit_user;
+        slf.batch.context.set_commit_user(commit_user)?;
         Ok(slf)
     }
 
@@ -470,7 +467,7 @@ impl PyPostponeFixedBucketWriteBuilder {
             .table
             .new_postpone_fixed_bucket_write_builder()
             .map_err(to_py_err)?
-            .with_commit_user(context.commit_user.clone())
+            .with_commit_user(context.commit_user().to_owned())
             .map_err(to_py_err)?;
         if let Some(plan) = &self.plan {
             builder = builder.with_bucket_plan(plan.clone());
@@ -484,7 +481,7 @@ impl PyPostponeFixedBucketWriteBuilder {
                     builder.new_write().map_err(to_py_err)?,
                 )))),
                 table: Arc::clone(&context.table),
-                commit_user: context.commit_user.clone(),
+                commit_user: context.commit_user().to_owned(),
                 blob_consumers: Vec::new(),
                 uri_references: None,
             },
@@ -691,13 +688,13 @@ impl UpdateContext {
             inner: context
                 .table
                 .new_write_builder()
-                .with_commit_user(context.commit_user.clone())
+                .with_commit_user(context.commit_user().to_owned())
                 .map_err(to_py_err)?
                 .new_update()
                 .map_err(to_py_err)?,
             table: context.table.clone(),
             table_location: context.table.location().to_string(),
-            commit_user: context.commit_user.clone(),
+            commit_user: context.commit_user().to_owned(),
         })
     }
 
@@ -1730,6 +1727,7 @@ impl PyStreamTableWrite {
 
 /// Transport only: publication and retry notification belong to Rust core.
 struct PythonCommitCallback {
+    snapshot_id_only: bool,
     // One Python reference shared by the core hook and the GC-visible wrapper.
     callback: Mutex<Option<Py<PyAny>>>,
 }
@@ -1750,9 +1748,13 @@ impl CommitCallback for PythonCommitCallback {
                 let Some(callback) = callback else {
                     return Ok(());
                 };
-                callback
-                    .bind(py)
-                    .call1((PyCommitCallbackContext::new(context.clone()),))?;
+                if self.snapshot_id_only {
+                    callback.bind(py).call1((context.snapshot.id(),))?;
+                } else {
+                    callback
+                        .bind(py)
+                        .call1((PyCommitCallbackContext::new(context.clone()),))?;
+                }
                 Ok(())
             })
         })
@@ -1807,11 +1809,17 @@ impl CommitContext {
             .map_err(to_py_err)
     }
 
-    fn add_commit_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
+    fn add_commit_callback(
+        &mut self,
+        py: Python<'_>,
+        callback: Py<PyAny>,
+        snapshot_id_only: bool,
+    ) -> PyResult<()> {
         if !callback.bind(py).is_callable() {
             return Err(PyTypeError::new_err("Commit callback must be callable"));
         }
         let callback = Arc::new(PythonCommitCallback {
+            snapshot_id_only,
             callback: Mutex::new(Some(callback)),
         });
         self.inner
@@ -1884,6 +1892,12 @@ pub struct PyRowIdRewritePlan {
 
 #[pymethods]
 impl PyBatchTableCommit {
+    /// Report the exact published snapshot to a coordinator without copying
+    /// the snapshot or any of the manifest entries across the Python boundary.
+    fn _add_snapshot_id_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
+        self.context.add_commit_callback(py, callback, true)
+    }
+
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         self.context.traverse_callbacks(visit)
     }
@@ -1894,7 +1908,7 @@ impl PyBatchTableCommit {
 
     /// Register an idempotent callback receiving the committed core context.
     fn add_commit_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
-        self.context.add_commit_callback(py, callback)
+        self.context.add_commit_callback(py, callback, false)
     }
 
     /// Release callback references; callback resources belong to the caller.
@@ -2031,7 +2045,7 @@ impl PyStreamTableCommit {
 
     /// Register an idempotent callback receiving the committed core context.
     fn add_commit_callback(&mut self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
-        self.context.add_commit_callback(py, callback)
+        self.context.add_commit_callback(py, callback, false)
     }
 
     /// Release callback references; callback resources belong to the caller.
