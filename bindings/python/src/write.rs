@@ -3695,6 +3695,14 @@ impl PyCompactIncrement {
     }
 }
 
+/// Connector statistics without copying a file's keys, statistics or indexes.
+#[pyclass(name = "WrittenFile", module = "pypaimon_rust", frozen, get_all)]
+pub struct PyWrittenFile {
+    file_name: String,
+    row_count: i64,
+    file_size: i64,
+}
+
 type MessagePickle = (Py<PyAny>, (Py<PyBytes>, Py<PyBytes>, bool));
 
 #[pymethods]
@@ -3751,6 +3759,26 @@ impl PyCommitMessage {
 
     fn check_from_snapshot(&self) -> Option<i64> {
         self.inner.check_from_snapshot
+    }
+
+    fn written_files(&self) -> Vec<PyWrittenFile> {
+        self.inner
+            .new_files
+            .iter()
+            .map(|file| PyWrittenFile {
+                file_name: file.file_name.clone(),
+                row_count: file.row_count,
+                file_size: file.file_size,
+            })
+            .collect()
+    }
+
+    fn added_index_count(&self) -> usize {
+        self.inner.new_index_files.len()
+    }
+
+    fn deleted_index_count(&self) -> usize {
+        self.inner.deleted_index_files.len()
     }
 
     fn new_files_increment(slf: &Bound<'_, Self>) -> PyDataIncrement {

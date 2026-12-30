@@ -620,6 +620,11 @@ use schema-compatible Python values; `None` or the default partition name means
 null. Batch writers permit one `prepare_commit()` call; reusable stream writers
 use `prepare_commit(wait_compaction, commit_identifier)`.
 
+`CommitMessage.written_files()` returns the file name, row count and size of
+each new data file. `added_index_count()` and `deleted_index_count()` count
+the index changes in the data increment. These operations avoid copying full
+file metadata for connector summaries.
+
 Prepared file-store messages expose `partition_fields()` for the binary partition
 row and `bucket_path()` for the data directory. File increments and commit
 callbacks include the primary-key fields used to decode file bounds. Pickling a

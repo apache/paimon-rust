@@ -274,6 +274,9 @@ def test_commit_increment_views_retain_java_index_metadata():
         "AAAAAAABAAAAAAAAAAc=")
     message = CommitMessage.deserialize(body)
     assert message.total_buckets() == 5
+    assert message.written_files() == []
+    assert message.added_index_count() == 1
+    assert message.deleted_index_count() == 0
     assert message.compact_increment().is_empty()
     data = message.new_files_increment()
     assert isinstance(data, pypaimon_rust.DataIncrement)
@@ -655,6 +658,9 @@ def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_pa
         assert (pt["name"], pt["type"]) == ("pt", "STRING NOT NULL")
         assert current.bucket_path().endswith("/data/pt=a%2Fb%25/bucket-0")
         file, = current.new_files_increment().new_files()
+        written, = current.written_files()
+        assert (written.file_name, written.row_count, written.file_size) == (file.file_name, 2, file.file_size)
+        assert current.added_index_count() == current.deleted_index_count() == 0
         key, = file.key_stats.fields
         assert (key["name"], key["type"]) == ("id", "INT NOT NULL")
         assert file.min_key != file.max_key
