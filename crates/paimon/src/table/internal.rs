@@ -820,6 +820,8 @@ fn check_immutable_options(
                 "Cannot change bucket number".to_string(),
             "video-frame-field" | "data-file.path-directory" | "index-file-in-data-file-dir" =>
                 format!("Cannot change immutable option {key}"),
+            "sequence.snapshot-ordering" if enabled(current.get(key)) != enabled(value.as_ref()) =>
+                format!("Cannot change immutable option {key}"),
             "partial-update.remove-record-on-delete" if enabled(current.get(key)) != enabled(value.as_ref()) =>
                 format!("Option '{key}' cannot be changed by dynamic options, please use ALTER TABLE instead."),
             _ => continue,

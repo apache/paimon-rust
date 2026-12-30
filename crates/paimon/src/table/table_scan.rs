@@ -3660,6 +3660,9 @@ impl<'a> PaimonTableScan<'a> {
         data_evolution_read_field_ids: Option<&HashSet<i32>>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
+        self.table
+            .ensure_snapshot_ordering_matches_persisted_schema(snapshot.schema_id())
+            .await?;
         scan_stats.limit = self.limit;
         if matches!(self.limit, Some(0)) {
             scan_stats.record_split_planning(0, true);
