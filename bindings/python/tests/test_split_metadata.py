@@ -140,14 +140,15 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     paths = list(Path(table.location()).rglob("*.parquet"))
     assert split.snapshot_id() == plan.snapshot_id()
     assert split.row_ranges() is split.scores() is split.auth_result() is None
-    assert [f.file_size for f in split.data_files()] == [f.file_size for f in split.files()]
+    assert [(f.file_size, f.row_count, f.schema_id) for f in split.data_files()] == [
+        (f.file_size, f.row_count, f.schema_id) for f in split.files()]
     assert split.partition_bytes() == Split.deserialize(split.serialize()).partition_bytes()
     assert len(paths) == len(split.files()) == 2
     assert {file.path: file.file_size for file in split.files()} == {
         str(path): path.stat().st_size for path in paths
     }
     assert split.total_size() == sum(path.stat().st_size for path in paths)
-    assert split.total_size() == plan.stats().planned_data_file_bytes
+    assert split.estimated_size() == split.total_size() == plan.stats().planned_data_file_bytes
     assert list(split.partition().items()) == [("dt", "a/b"), ("hr", "7")]
     [restored] = Plan(plan.snapshot_id(), [pickle.loads(pickle.dumps(split))]).splits()
     assert restored.partition() == split.partition()
@@ -269,6 +270,11 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
         selected = pickle.loads(pickle.dumps(result)).data_splits()
         assert selected
         for split in selected:
+            assert split.scores()
+            assert Split.deserialize(split.serialize()).scores() == split.scores()
+            unscored = Split.deserialize(split.serialize(include_scores=False))
+            assert unscored.scores() is None
+            assert unscored.row_ranges() == split.row_ranges()
             assert [field["name"] for field in split.partition_fields()] == ["pt"]
             assert [field["name"] for field in split.data_files()[0].key_stats.fields] == ["id"]
 

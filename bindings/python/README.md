@@ -179,6 +179,12 @@ scan = read_builder.new_scan()
 plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
+# Inspect planned files without loading their key or value statistics.
+for split in plan.splits():
+    print(split.bucket(), split.partition(), split.estimated_size())
+    for file in split.files():
+        print(file.path, file.file_size, file.row_count, file.schema_id)
+
 # Stream batches instead of collecting them all.
 reader = read_builder.new_read().read_arrow(plan.splits())
 try:

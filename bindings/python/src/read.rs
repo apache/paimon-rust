@@ -2154,6 +2154,38 @@ impl PyRowIdPlan {
         self.for_group(index)
     }
 
+    /// Match physical files, then return the captured group with its original policy.
+    fn for_split(&self, split: &PySplit) -> PyResult<Self> {
+        let split = &split.inner;
+        let names: std::collections::HashSet<_> = split
+            .data_files()
+            .iter()
+            .map(|file| &file.file_name)
+            .collect();
+        let mut matches = self
+            .inner
+            .groups()
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, group))| {
+                group.bucket() == split.bucket()
+                    && group.partition() == split.partition()
+                    && group.data_files().len() == names.len()
+                    && group
+                        .data_files()
+                        .iter()
+                        .all(|file| names.contains(&file.file_name))
+            });
+        match (matches.next(), matches.next()) {
+            (Some((index, _)), None) if names.len() == split.data_files().len() => {
+                self.for_group(index)
+            }
+            _ => Err(PyValueError::new_err(
+                "Split is not a complete captured row-ID group",
+            )),
+        }
+    }
+
     fn for_group(&self, index: usize) -> PyResult<Self> {
         let inner = self.inner.for_group(index).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")
@@ -2197,6 +2229,8 @@ impl PyRowIdPlan {
 pub struct PySplitFile {
     path: String,
     file_size: i64,
+    row_count: i64,
+    schema_id: i64,
 }
 
 #[pyclass(name = "Split", module = "pypaimon_rust")]
@@ -2310,6 +2344,8 @@ impl PySplit {
             .map(|file| PySplitFile {
                 path: self.inner.data_file_path(file),
                 file_size: file.file_size,
+                row_count: file.row_count,
+                schema_id: file.schema_id,
             })
             .collect()
     }
@@ -2317,6 +2353,11 @@ impl PySplit {
     /// Sum of known data file sizes in bytes, including whole files for row selections.
     fn total_size(&self) -> u64 {
         self.inner.total_size()
+    }
+
+    /// Estimate selected bytes using the same policy as Plan.split_by_size.
+    fn estimated_size(&self) -> u64 {
+        plan_distribution::estimated_size(&self.inner)
     }
 
     /// Named partition values in key order, or an empty dict for unpartitioned splits.
@@ -2349,8 +2390,21 @@ impl PySplit {
 
     /// Serialize to Java SplitSerializer v1, using IndexedSplit for row ranges.
     /// Preserves the streaming flag for physical change-event reads.
-    fn serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self.inner.serialize_split_v1().map_err(to_py_err)?;
+    #[pyo3(signature = (*, include_scores=true))]
+    fn serialize<'py>(
+        &self,
+        py: Python<'py>,
+        include_scores: bool,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let scores = if include_scores {
+            self.inner.scores()
+        } else {
+            None
+        };
+        let bytes = self
+            .inner
+            .serialize_split_v1_with_scores(scores)
+            .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
 

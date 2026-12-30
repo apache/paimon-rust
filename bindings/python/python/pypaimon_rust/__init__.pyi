@@ -111,6 +111,10 @@ class SplitFile:
     def path(self) -> str: ...
     @property
     def file_size(self) -> int: ...
+    @property
+    def row_count(self) -> int: ...
+    @property
+    def schema_id(self) -> int: ...
 
 class TableQueryAuthResult:
     @property
@@ -150,6 +154,9 @@ class Split:
     def total_size(self) -> int:
         """Sum of known data file sizes in bytes, including whole files for row selections."""
         ...
+    def estimated_size(self) -> int:
+        """Estimate bytes for selected rows, as in Plan.split_by_size()."""
+        ...
     def partition(self) -> Dict[str, str]:
         """Partition spec in key order, or {} for unpartitioned splits.
 
@@ -163,7 +170,7 @@ class Split:
     def is_streaming(self) -> bool: ...
     # Java SplitSerializer v1 binary: DataSplit v8/v9, or IndexedSplit with
     # selected row ranges and optional aligned scores.
-    def serialize(self) -> bytes: ...
+    def serialize(self, *, include_scores: bool = True) -> bytes: ...
 
 class PlanSummary:
     def to_dict(self) -> Dict[str, Any]:
@@ -268,6 +275,9 @@ class RowIdPlan:
         ...
     def for_first_row_id(self, first_row_id: int) -> "RowIdPlan":
         """Return the complete group identified by a key from route()."""
+        ...
+    def for_split(self, split: Split) -> "RowIdPlan":
+        """Find the captured group with the same partition, bucket and complete file set."""
         ...
     def for_group(self, index: int) -> "RowIdPlan":
         """Return one complete group by its zero-based position in row-ID order."""

@@ -62,6 +62,8 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert selected.splits()[0].row_ranges() == [(1, 1)]
     assert physical.splits()[0].row_ranges() is None
     assert selected_routing.groups()[0][:2] == (0, 1)
+    assert selected.estimated_size() == sum(s.estimated_size() for s in selected.splits())
+    assert 0 < selected.estimated_size() < physical.estimated_size()
     with pytest.raises(ValueError, match="without row selection"):
         table.new_batch_write_builder().new_update().with_plan(selected)
     routing = pickle.loads(pickle.dumps(RowIdPlan(plan)))
@@ -73,6 +75,8 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert len(groups) == 2
     with pytest.raises(IndexError):
         routing.for_group(len(routing))
+    with pytest.raises(ValueError, match="complete captured"):
+        routing.for_group(0).for_split(groups[1][2])
     for invalid in (-1, 1, 3):
         with pytest.raises(KeyError):
             routing.for_first_row_id(invalid)
@@ -80,6 +84,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     workers = [pickle.loads(pickle.dumps(routing.for_first_row_id(key))) for key in keys]
     for index, (worker, (start, end, split)) in enumerate(zip(workers, groups)):
         assert routing.for_group(index).groups()[0][:2] == (start, end)
+        assert routing.for_split(pickle.loads(pickle.dumps(split))).groups()[0][:2] == (start, end)
         assert len(worker) == worker.bucket_count() == 1
         assert worker.snapshot_id() == plan.snapshot_id()
         assert worker.plan().splits()[0].serialize() == split.serialize()
