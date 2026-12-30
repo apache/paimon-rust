@@ -86,6 +86,7 @@ from . import (
     RowIdPlan as RowIdPlan,
     RowIdReadIndex as RowIdReadIndex,
     ScanStats as ScanStats,
+    ScoredRowIds as ScoredRowIds,
     ShardTableUpdator as ShardTableUpdator,
     Snapshot as Snapshot,
     Split as Split,

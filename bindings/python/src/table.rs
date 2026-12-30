@@ -35,7 +35,7 @@ use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
-use crate::read::PyReadBuilder;
+use crate::read::{read_row_ranges, PyReadBuilder, PySplit};
 use crate::schema::PyTableSchema;
 use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
@@ -947,6 +947,35 @@ impl PyTable {
         let table = self.native()?;
         py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
             .map_err(to_py_err)
+    }
+
+    /// Intersect the split with inclusive row ranges and half-open file slices.
+    /// The result is an ordinary Split, ready to read, count or serialize.
+    #[pyo3(signature = (split, *, row_ranges=None, file_slices=HashMap::new()))]
+    fn select_split(
+        &self,
+        py: Python<'_>,
+        split: &PySplit,
+        row_ranges: Option<Vec<(i64, i64)>>,
+        file_slices: HashMap<String, (i64, i64)>,
+    ) -> PyResult<PySplit> {
+        let table = self.native()?;
+        let ranges = row_ranges.map(read_row_ranges).transpose()?;
+        let split = split.inner.clone();
+        let inner = py
+            .detach(|| paimon::table::internal::select_split(table, split, ranges, &file_slices))
+            .map_err(to_py_err)?;
+        Ok(PySplit { inner })
+    }
+
+    #[pyo3(signature = (partition, bucket, *, relative=false))]
+    fn bucket_path(&self, partition: &[u8], bucket: i32, relative: bool) -> PyResult<String> {
+        paimon::table::internal::bucket_path(self.native()?, partition, bucket, relative)
+            .map_err(to_py_err)
+    }
+
+    fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
+        paimon::table::internal::partition_spec(self.native()?, partition).map_err(to_py_err)
     }
 
     #[pyo3(signature = (snapshot, *, drop_stats=false))]

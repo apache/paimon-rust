@@ -119,6 +119,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<hybrid_search::PyHybridSearchWeightedResult>()?;
     m.add_class::<hybrid_search::PyHybridSearchRanker>()?;
     m.add_class::<vector_search::PyVectorSearchBuilder>()?;
+    m.add_class::<vindex::PyScoredRowIds>()?;
     m.add_class::<vindex::PyVindexVectorGlobalIndexReader>()?;
     m.add_class::<vector_search::PyBatchVectorSearchBuilder>()?;
     m.add_class::<vector_search::PyVectorScan>()?;

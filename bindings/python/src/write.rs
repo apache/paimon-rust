@@ -1837,13 +1837,7 @@ impl CommitContext {
         method: &str,
         overwrite: bool,
     ) -> PyResult<Vec<CommitMessage>> {
-        collect_and_validate_messages(
-            messages,
-            self.table.location(),
-            &self.commit_user,
-            method,
-            overwrite,
-        )
+        collect_and_validate_messages(messages, &self.table, &self.commit_user, method, overwrite)
     }
 
     fn abort(&self, py: Python<'_>, messages: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -2129,11 +2123,12 @@ impl PyStreamTableCommit {
 /// inner Rust `CommitMessage` values for every operation accepting messages.
 fn collect_and_validate_messages<'py>(
     messages: &Bound<'py, PyAny>,
-    table_location: &str,
+    table: &Table,
     commit_user: &str,
     method: &str,
     overwrite: bool,
 ) -> PyResult<Vec<CommitMessage>> {
+    let table_location = table.location();
     let mut inner_messages = Vec::new();
     let iter = messages.try_iter().map_err(|_| {
         PyTypeError::new_err(format!(
@@ -2168,10 +2163,14 @@ fn collect_and_validate_messages<'py>(
                         .to_string(),
                 ));
             }
-        } else if overwrite {
-            // The Java body has no operation flag. Apply the target committer's
-            // mode to imported messages without changing the Python object.
-            inner.mark_fixed_bucket_overwrite();
+        } else {
+            paimon::table::internal::validate_unpartitioned_input(table, &inner.partition)
+                .map_err(to_py_err)?;
+            if overwrite {
+                // The Java body has no operation flag. Apply the target committer's
+                // mode to imported messages without changing the Python object.
+                inner.mark_fixed_bucket_overwrite();
+            }
         }
         inner_messages.push(inner);
     }

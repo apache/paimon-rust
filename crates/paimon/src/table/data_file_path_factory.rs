@@ -20,8 +20,8 @@
 use super::external_path::ExternalPathProvider;
 use super::Table;
 use crate::spec::{
-    bucket_path, bucket_path_under, data_file_path, relative_bucket_path, BinaryRow, CoreOptions,
-    ManifestEntry, PartitionComputer,
+    bucket_path_under, data_file_path, relative_bucket_path, BinaryRow, CoreOptions, ManifestEntry,
+    PartitionComputer,
 };
 use crate::Result;
 use std::collections::hash_map::Entry;
@@ -45,8 +45,7 @@ impl Table {
         &self,
         entries: impl IntoIterator<Item = &'a ManifestEntry>,
     ) -> Result<Vec<String>> {
-        let mut paths = BucketPaths::new(self)?;
-        paths.location = java_file_path(&paths.location);
+        let paths = BucketPaths::new(self)?;
         let mut parents = HashMap::new();
         entries
             .into_iter()
@@ -59,7 +58,9 @@ impl Table {
                 let bucket = entry.bucket();
                 let parent = match parents.entry((partition, bucket)) {
                     Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => e.insert(paths.resolve(partition, bucket)?),
+                    Entry::Vacant(e) => {
+                        e.insert(java_file_path(&paths.resolve(partition, bucket)?))
+                    }
                 };
                 Ok(file.data_file_path(parent))
             })
@@ -71,41 +72,91 @@ impl Table {
     }
 }
 
-struct BucketPaths {
+pub(super) struct BucketPaths<'a> {
+    table: &'a Table,
     location: String,
     computer: Option<PartitionComputer>,
 }
 
-impl BucketPaths {
-    fn new(table: &Table) -> Result<Self> {
-        let schema = table.schema();
-        let options = schema.core_options();
-        let computer = if schema.partition_keys().is_empty() {
-            None
-        } else {
-            Some(PartitionComputer::new(
-                schema.partition_keys(),
-                schema.fields(),
-                options.partition_default_name(),
-                options.legacy_partition_name(),
-            )?)
-        };
+pub(super) fn partition_computer(
+    schema: &crate::spec::TableSchema,
+) -> Result<Option<PartitionComputer>> {
+    if schema.partition_keys().is_empty() {
+        return Ok(None);
+    }
+    let options = schema.core_options();
+    PartitionComputer::new(
+        schema.partition_keys(),
+        schema.fields(),
+        options.partition_default_name(),
+        options.legacy_partition_name(),
+    )
+    .map(Some)
+}
+
+/// Check serialized worker input before resolving a path or importing an unpartitioned commit.
+pub fn validate_unpartitioned_input(table: &Table, partition: &[u8]) -> Result<()> {
+    if table.schema().partition_keys().is_empty() && !super::source::is_empty_partition(partition) {
+        return Err(crate::Error::DataInvalid {
+            message: "A non-empty partition requires a partitioned schema".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+impl<'a> BucketPaths<'a> {
+    pub(super) fn new(table: &'a Table) -> Result<Self> {
         Ok(Self {
+            table,
             location: table.data_file_location(),
-            computer,
+            computer: partition_computer(table.schema())?,
         })
     }
 
-    fn resolve(&self, partition: &[u8], bucket: i32) -> Result<String> {
+    fn partition(&self, bytes: &[u8]) -> Result<Option<(&PartitionComputer, BinaryRow)>> {
         match &self.computer {
-            None => Ok(bucket_path_under(&self.location, "", bucket)),
-            Some(computer) => bucket_path(
-                &self.location,
-                Some(computer),
-                &BinaryRow::from_serialized_bytes(partition)?,
-                bucket,
-            ),
+            Some(computer) => Ok(Some((computer, BinaryRow::from_serialized_bytes(bytes)?))),
+            None => {
+                validate_unpartitioned_input(self.table, bytes)?;
+                Ok(None)
+            }
         }
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(super) fn values(&self, partition: &[u8]) -> Result<Vec<(String, String)>> {
+        match self.partition(partition)? {
+            Some((computer, row)) => computer.generate_part_values(&row),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn partition_path(&self, partition: &[u8]) -> Result<String> {
+        match self.partition(partition)? {
+            Some((computer, row)) => computer.generate_partition_path(&row),
+            None => Ok(String::new()),
+        }
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub(super) fn relative(&self, partition: &[u8], bucket: i32) -> Result<String> {
+        Ok(relative_bucket_path(
+            &self.partition_path(partition)?,
+            bucket,
+            self.table
+                .schema()
+                .core_options()
+                .data_file_path_directory(),
+        ))
+    }
+
+    pub(super) fn resolve(&self, partition: &[u8], bucket: i32) -> Result<String> {
+        Ok(bucket_path_under(
+            &self.location,
+            &self.partition_path(partition)?,
+            bucket,
+        ))
     }
 }
 

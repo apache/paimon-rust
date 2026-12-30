@@ -611,8 +611,13 @@ def test_centroid_bitmap_plan_keeps_scalar_coverage_when_pickled(table):
     assert len(reader.read_plan(plan)) == 0
     assert len(reader.read_plan(pickle.loads(pickle.dumps(plan)))) == 0
 
-    explicit = type(plan)(plan.splits(), plan.snapshot())
-    assert len(reader.read_plan(explicit)) == 1
+    rebuilt = type(plan)(plan.splits(), plan.snapshot())
+    assert rebuilt.scalar_prefilter_ranges() == plan.scalar_prefilter_ranges()
+    assert len(reader.read_plan(rebuilt)) == 0
+
+    # Only an explicit override turns the filter-only rows into scoring candidates.
+    scoring = type(plan)(plan.splits(), plan.snapshot(), scalar_prefilter_ranges=[])
+    assert len(reader.read_plan(scoring)) == 1
 
 
 def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
@@ -1073,6 +1078,27 @@ def test_builders_have_no_separate_type_setter(table):
         assert not hasattr(builder, 'with_vector_index_type')
 
 
+def test_top_k_retains_ranked_read_context(table):
+    found = _single(table).execute()
+    best = found.top_k(1)
+    assert best.snapshot_id() == found.snapshot_id()
+    expected = _single(table).with_limit(1).execute()
+    first = min(row_id for row_id, score in found.row_ids().items() if score == 1.0)
+    assert best.row_ids() == expected.row_ids() == {first: 1.0}
+    rows = pa.Table.from_batches(expected.new_read_builder().with_projection(['id']).read())
+    _assert_ranked_hits(best, rows.column('id').to_pylist(), [1.0])
+    shifted = best.offset(0)
+    assert shifted.snapshot_id() == best.snapshot_id()
+    _assert_ranked_hits(shifted, rows.column('id').to_pylist(), [1.0])
+    assert len(found) == 3
+    assert len(found.top_k(0)) == 0
+    ties = GlobalIndexResult.from_scored_row_ids({9: 1.0, 2: 1.0, 1: 0.5})
+    assert ties.top_k(1).row_ids() == {2: 1.0}
+    for result in (GlobalIndexResult.from_row_ranges([]), GlobalIndexResult.from_splits(1, [])):
+        with pytest.raises(NotImplementedError, match="Scored global row IDs"):
+            result.top_k(1)
+
+
 def test_pickle_search_selections(table):
     import pickle
 
@@ -1206,6 +1232,69 @@ def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
     assert sorted(result.row_ids()) == [0, 2]
     rows = pa.Table.from_batches(result.new_read_builder().with_projection(['id']).read())
     assert rows.column('id').to_pylist() == [10, 30]
+
+
+def test_unscored_selection_from_portable_bitmap():
+    # pyroaring.BitMap64([0, 2, 3, 2**32 - 1, 2**32, 2**32 + 1]).serialize()
+    bitmap = bytes.fromhex(
+        "0200000000000000000000003a3000000200000000000200ffff0000180000001e000000000002000300ffff"
+        "010000003a30000001000000000001001000000000000100")
+    assert len(GlobalIndexResult.from_bitmap(bitmap)) == 6
+    assert len(GlobalIndexResult.from_bitmap(bytes(8))) == 0
+    with pytest.raises(ValueError, match="Trailing bytes"):
+        GlobalIndexResult.from_bitmap(bitmap + b"extra")
+    with pytest.raises(ValueError):
+        GlobalIndexResult.from_bitmap(bitmap[:-1])
+    with pytest.raises(ValueError, match="exceeds i64"):
+        GlobalIndexResult.from_bitmap(bytes.fromhex("0100000000000000000000803a3000000100000000000000100000000000"))
+
+
+def test_raw_split_preserves_scalar_only_work_when_redistributed(table):
+    import json
+    import pickle
+    from pypaimon_rust import RawVectorSearchSplit
+
+    snapshot = table.latest_snapshot()
+    first = RawVectorSearchSplit([(2, 3), (0, 1)], scalar_only_ranges=[(0, 3), (6, 7)])
+    second = RawVectorSearchSplit([(2, 5)])
+
+    class Sources(list):
+        def __iter__(self):
+            assert not getattr(self, "visited", False)
+            self.visited = True
+            return super().__iter__()
+
+    plan = VectorScanPlan(Sources([second, first]), snapshot)
+    assert plan.scalar_prefilter_ranges() == [(0, 1)]
+    assert not hasattr(plan, "raw_split_prefilters")
+    copied = pickle.loads(pickle.dumps(plan))
+    scoring, filtering = copied.splits()
+    assert scoring.scalar_only_ranges() == []
+    assert filtering.scalar_only_ranges() == [(0, 3)]
+    alone = VectorScanPlan([pickle.loads(pickle.dumps(filtering))], snapshot)
+    assert alone.scalar_prefilter_ranges() == [(0, 3)]
+    legacy = VectorScanPlan([second, first], snapshot, scalar_prefilter_ranges=[(1, 2)])
+    assert [s.scalar_only_ranges() for s in legacy.splits()] == [[(2, 2)], [(1, 2)]]
+    assert VectorScanPlan(legacy.splits(), snapshot).scalar_prefilter_ranges() == [(1, 2)]
+    with pytest.raises(ValueError, match="nonnegative"):
+        RawVectorSearchSplit([(0, 2)], scalar_only_ranges=[(-1, 0)])
+    state = json.loads(first._serialize())
+    state["scalar_only"][0]["from"] = -1
+    with pytest.raises(ValueError, match="nonnegative"):
+        RawVectorSearchSplit._deserialize(json.dumps(state).encode())
+
+
+def test_offset_keeps_scored_ids_and_rejects_invalid_domains():
+    hits = GlobalIndexResult.from_scored_row_ids({1: 0.5, 3: 0.75})
+    assert hits.offset(100).top_k(1).row_ids() == {103: 0.75}
+    assert hits.row_ids() == {1: 0.5, 3: 0.75}
+    assert hits.offset((1 << 63) - 4).row_ids()[(1 << 63) - 1] == 0.75
+    for offset in [-1, (1 << 63) - 3]:
+        with pytest.raises(ValueError, match="int64"):
+            hits.offset(offset)
+    for result in (GlobalIndexResult.from_row_ranges([(0, 1)]), GlobalIndexResult.from_splits(1, [])):
+        with pytest.raises(NotImplementedError, match="Scored global row IDs"):
+            result.offset(1)
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():
