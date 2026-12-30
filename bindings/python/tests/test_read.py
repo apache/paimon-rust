@@ -265,6 +265,19 @@ def _make_table_with_data(warehouse):
     return catalog.get_table("rdb.t")
 
 
+def test_python_read_options_are_resolved_by_the_reader(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    with pytest.raises(ValueError, match="latest-delta"):
+        table.copy({"scan.mode": "latest-delta"}).new_read_builder().new_stream_scan()
+    for option in ("0", "-1", "invalid"):
+        builder = table.copy({"read.parallelism": option}).new_read_builder()
+        reader = builder.new_read()
+        with pytest.raises(ValueError, match="read.parallelism"):
+            reader.read_arrow([])
+        stream = reader.read_arrow(builder.new_scan().plan(), parallelism=1)
+        assert pa.RecordBatchReader.from_stream(stream).read_all().num_rows == 3
+
+
 def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     warehouse = str(tmp_path)
     ctx = SQLContext()

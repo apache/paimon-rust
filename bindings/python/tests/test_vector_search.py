@@ -285,6 +285,13 @@ def test_invalid_distance_range_preserves_previous_bounds(table, batch):
         search.with_limit(0).execute()
 
 
+def test_matrix_query_checks_column_before_planning(table):
+    builder = _single(table).with_multi_vector([[1, 0], [0, 1]])
+    for operation in (builder.new_vector_search_scan, builder.new_vector_search_read, builder.execute):
+        with pytest.raises(ValueError, match="requires a MultiVector column"):
+            operation()
+
+
 def test_distance_range_rejects_multi_vector(table):
     vectors = [[1, 0], [0, 1]]
     with pytest.raises(NotImplementedError, match='single-vector column'):

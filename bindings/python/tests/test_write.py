@@ -48,6 +48,42 @@ def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_primary_key_write_type_accepts_all_columns(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, name STRING, PRIMARY KEY (id) NOT ENFORCED) "
+            "WITH ('bucket' = '1')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        for columns in (["id", "name"], ["name", "id"]):
+            assert writer.with_write_type(columns) is writer
+        with pytest.raises(ValueError, match="sparse-update"):
+            writer.with_write_type(["id"])
+        with pytest.raises(ValueError, match="Duplicate"):
+            writer.with_write_type(["id", "id"])
+        writer.write_arrow(_batch([7], ["seven"]))
+        writer.write_arrow(_batch([8], ["eight"]).select(["name", "id"]))
+        messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
+        assert messages
+    finally:
+        writer.close()
+
+
+def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
+                  primaryKeys=["id"], partitionKeys=[], options={"bucket": "1", "merge-engine": "sparse-update"})
+    catalog.create_table("db.t", json.dumps(schema))
+    value = catalog.get_table("db.t").schema()
+    assert [field.name() for field in value.data_file_fields()] == ["id", "v", "_SPARSE_UPDATE"]
+    assert [field.name() for field in value.fields()] == ["id", "v"]
+
+
 @pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
 def test_merge_map_keytime_after_rename(tmp_path, overwrite, expected):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})

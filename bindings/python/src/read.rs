@@ -536,6 +536,13 @@ impl PyReadBuilder {
     /// Create a stateful Java-compatible stream scan. Its first plan resolves
     /// the start from `scan.mode`, so selectors need not resolve here.
     pub(crate) fn new_stream_scan(&self) -> PyResult<PyStreamTableScan> {
+        // The Python streaming API rejects batch-only scans at construction,
+        // even when a later restore would skip startup option resolution.
+        if self.table.schema().core_options().latest_delta() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "scan.mode 'latest-delta' is only supported for batch reads.",
+            ));
+        }
         Ok(PyStreamTableScan {
             scan: self
                 .table_scan()
@@ -1369,6 +1376,15 @@ impl PyTableRead {
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
             let read = builder.new_read().map_err(to_py_err)?;
+            let parallelism = match parallelism {
+                Some(workers) => Some(workers),
+                None => self
+                    .table
+                    .schema()
+                    .core_options()
+                    .read_parallelism()
+                    .map_err(to_py_err)?,
+            };
             let (read, parallelism) = if let Some(workers) = parallelism {
                 (read, workers)
             } else {

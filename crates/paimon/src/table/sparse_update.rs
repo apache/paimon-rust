@@ -30,9 +30,8 @@ use super::sort_merge::{
     singleton_reducer_result, BufferedBatch, MergeFunction, MergeResult, MergeRow,
 };
 use crate::spec::{
-    CoreOptions, DataField, DataType, RowKind, VarBinaryType, KEY_FIELD_ID_START,
-    SEQUENCE_NUMBER_FIELD_ID, SPARSE_UPDATE_FIELD_ID, SPARSE_UPDATE_FIELD_NAME,
-    VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
+    CoreOptions, DataField, RowKind, KEY_FIELD_ID_START, SEQUENCE_NUMBER_FIELD_ID,
+    SPARSE_UPDATE_FIELD_ID, SPARSE_UPDATE_FIELD_NAME, VALUE_KIND_FIELD_ID, VALUE_KIND_FIELD_NAME,
 };
 use crate::{Error, Result};
 
@@ -57,13 +56,7 @@ pub(super) fn force_lookup(options: &HashMap<String, String>) -> bool {
         .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
-pub(super) fn storage_field() -> DataField {
-    DataField::new(
-        SPARSE_UPDATE_FIELD_ID,
-        SPARSE_UPDATE_FIELD_NAME.into(),
-        DataType::VarBinary(VarBinaryType::try_new(false, VarBinaryType::MAX_LENGTH).unwrap()),
-    )
-}
+pub(super) use crate::spec::sparse_update_data_field as storage_field;
 
 /// Java uses a big-endian long followed by BitSet.toByteArray(), whose bits
 /// are little-endian within each byte and indexed by the table's field IDs.
@@ -350,7 +343,7 @@ impl MergeFunction for SparseUpdateMergeFunction {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::IntType;
+    use crate::spec::{DataType, IntType};
     use arrow_array::Int32Array;
 
     fn input(schema: &SchemaRef, values: [Option<i32>; 3], metadata: Vec<u8>) -> BufferedBatch {
