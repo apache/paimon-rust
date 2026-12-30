@@ -57,7 +57,7 @@ impl FileColumns {
 
     // Primary-key types are stable across schema versions. Never infer historical
     // value columns from the scan schema when the file schema is unavailable.
-    pub(super) fn keys_only(schema: &crate::spec::TableSchema) -> Option<Arc<Self>> {
+    pub fn keys_only(schema: &crate::spec::TableSchema) -> Option<Arc<Self>> {
         let keys = schema.data_file_fields(Some(&schema.trimmed_primary_keys()));
         (!keys.is_empty()).then(|| {
             Arc::new(Self {

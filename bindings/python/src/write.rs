@@ -23,7 +23,10 @@ use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
-use paimon::spec::{BlobConsumer, BlobDescriptor, CoreOptions, DataType, Datum, RowType};
+use paimon::spec::{
+    BlobConsumer, BlobDescriptor, CoreOptions, DataFileMeta, DataType, Datum, RowType, TableSchema,
+};
+use paimon::table::internal::{BucketPaths, FileColumns};
 use paimon::table::{
     CommitCallback, CommitCallbackContext, CommitMessage, PostponeBucketPlan,
     PostponeFixedBucketTableWrite, Table, TableCommit, TableUpdate, TableUpdateByRowId, TableWrite,
@@ -39,7 +42,7 @@ use crate::blob_uri_reader::{
     callback_error, optional_uri_reader_factory, to_callback_error, PythonUriReaderFactory,
     PythonUriReferences,
 };
-use crate::commit_callback::{data_files, PyCommitCallbackContext, PyDataFileMeta};
+use crate::commit_callback::{PyCommitCallbackContext, PyDataFileMeta};
 use crate::error::to_py_err;
 use crate::predicate::{dict_to_table_predicate, py_to_datum};
 use crate::search_plan::{file_values as index_files, PyIndexFileMeta};
@@ -163,7 +166,11 @@ impl WriteContext {
                 builder.new_write().map_err(to_py_err)?,
             )))),
             table: Arc::clone(&self.table),
-            commit_user: self.commit_user.clone(),
+            origin: if CoreOptions::new(self.table.schema().options()).is_format_table() {
+                MessageOrigin::format(self.table.location().to_owned(), self.commit_user.clone())
+            } else {
+                MessageOrigin::for_table(&self.table)?
+            },
             blob_consumers: Vec::new(),
             uri_references: None,
         })
@@ -555,7 +562,7 @@ impl PyPostponeFixedBucketWriteBuilder {
                     builder.new_write().map_err(to_py_err)?,
                 )))),
                 table: Arc::clone(&context.table),
-                commit_user: context.commit_user.clone(),
+                origin: MessageOrigin::for_table(&context.table)?,
                 blob_consumers: Vec::new(),
                 uri_references: None,
             },
@@ -573,7 +580,7 @@ struct WriteState {
     // get_mut keeps that access lock-free while allowing GC/drop on any thread.
     inner: Mutex<Option<WriteTarget>>,
     table: Arc<Table>,
-    commit_user: String,
+    origin: Arc<MessageOrigin>,
     // Core keeps prior consumers in captured partition/bucket settings. Expose
     // every owned Python reference to GC, including replaced consumers.
     blob_consumers: Vec<Arc<PythonBlobConsumer>>,
@@ -608,23 +615,6 @@ impl BlobConsumer for PythonBlobConsumer {
         });
         result.map_err(callback_error)
     }
-}
-
-pub(crate) fn wrap_messages(
-    messages: Vec<CommitMessage>,
-    table_location: &str,
-    commit_user: &str,
-) -> Vec<PyCommitMessage> {
-    messages
-        .into_iter()
-        .map(|inner| PyCommitMessage {
-            inner,
-            origin: Some(MessageOrigin {
-                table_location: table_location.to_string(),
-                commit_user: commit_user.to_string(),
-            }),
-        })
-        .collect()
 }
 
 fn arrow_table_batches(table: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBatch>> {
@@ -696,8 +686,7 @@ struct UpdateContext {
     inner: TableUpdate,
     planned: bool,
     table: Arc<Table>,
-    table_location: String,
-    commit_user: String,
+    origin: Arc<MessageOrigin>,
 }
 
 impl UpdateContext {
@@ -733,8 +722,7 @@ impl UpdateContext {
                 .new_update()
                 .map_err(to_py_err)?,
             table: context.table.clone(),
-            table_location: context.table.location().to_string(),
-            commit_user: context.commit_user.clone(),
+            origin: MessageOrigin::for_table(&context.table)?,
         })
     }
 
@@ -787,11 +775,7 @@ impl UpdateContext {
         if let Some(error) = errors.lock().unwrap().take() {
             return Err(error);
         }
-        Ok(wrap_messages(
-            result.map_err(to_callback_error)?,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(result.map_err(to_callback_error)?))
     }
 
     fn update_by_predicate(
@@ -822,11 +806,7 @@ impl UpdateContext {
         if let Some(error) = callback_error.lock().unwrap().take() {
             return Err(error);
         }
-        Ok(wrap_messages(
-            result.map_err(to_callback_error)?,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(result.map_err(to_callback_error)?))
     }
 
     fn update_by_arrow_with_row_id(
@@ -838,11 +818,7 @@ impl UpdateContext {
         let messages = py
             .detach(|| runtime().block_on(self.inner.update_by_arrow_with_row_id(batches)))
             .map_err(to_callback_error)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(messages))
     }
 
     fn update_by_arrow_batches_with_row_id(
@@ -877,11 +853,7 @@ impl UpdateContext {
         if let Some(error) = input_error.into_inner().unwrap() {
             return Err(error);
         }
-        Ok(wrap_messages(
-            result.map_err(to_callback_error)?,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(result.map_err(to_callback_error)?))
     }
 
     fn new_shard_updator(
@@ -903,8 +875,7 @@ impl UpdateContext {
             .map_err(to_py_err)?;
         Ok(crate::shard_update::PyShardTableUpdator::new(
             inner,
-            self.table_location.clone(),
-            self.commit_user.clone(),
+            self.origin.clone(),
         ))
     }
 
@@ -914,8 +885,7 @@ impl UpdateContext {
             .map_err(to_py_err)?;
         Ok(PyTableUpdateByRowId {
             inner,
-            table_location: self.table_location.clone(),
-            commit_user: self.commit_user.clone(),
+            origin: self.origin.clone(),
         })
     }
 
@@ -937,11 +907,7 @@ impl UpdateContext {
         let messages = py
             .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
             .map_err(to_callback_error)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(messages))
     }
 
     fn delete_by_predicate(
@@ -956,11 +922,7 @@ impl UpdateContext {
         let messages = py
             .detach(|| runtime().block_on(self.inner.delete_by_predicate(predicate)))
             .map_err(to_py_err)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(messages))
     }
 
     fn delete_by_row_id(
@@ -980,11 +942,7 @@ impl UpdateContext {
                 )
             })
             .map_err(to_py_err)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(messages))
     }
 }
 
@@ -1212,7 +1170,8 @@ impl WriteState {
         let result = py.detach(|| runtime().block_on(inner.prepare_commit(commit_identifier)));
         self.prune_callbacks();
         let messages = result.map_err(to_callback_error)?;
-        wrap_messages(messages, self.table.location(), &self.commit_user)
+        self.origin
+            .wrap(messages)
             .into_iter()
             .map(|message| {
                 if paimon::table::internal::format_target_path(&message.inner).is_some() {
@@ -1241,8 +1200,7 @@ pub struct PyBatchTableUpdate {
 #[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust")]
 pub struct PyTableUpdateByRowId {
     inner: TableUpdateByRowId,
-    table_location: String,
-    commit_user: String,
+    origin: Arc<MessageOrigin>,
 }
 
 #[pymethods]
@@ -1267,20 +1225,12 @@ impl PyTableUpdateByRowId {
         let messages = py
             .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
             .map_err(to_callback_error)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(messages))
     }
 
     #[getter]
     fn commit_messages(&self) -> Vec<PyCommitMessage> {
-        wrap_messages(
-            self.inner.commit_messages().to_vec(),
-            &self.table_location,
-            &self.commit_user,
-        )
+        self.origin.wrap(self.inner.commit_messages().to_vec())
     }
 
     fn _abort(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -1726,6 +1676,7 @@ impl PyStreamTableWrite {
 
 /// Transport only: publication and retry notification belong to Rust core.
 struct PythonCommitCallback {
+    keys: Option<Arc<FileColumns>>,
     // One Python reference shared by the core hook and the GC-visible wrapper.
     callback: Mutex<Option<Py<PyAny>>>,
 }
@@ -1746,9 +1697,10 @@ impl CommitCallback for PythonCommitCallback {
                 let Some(callback) = callback else {
                     return Ok(());
                 };
-                callback
-                    .bind(py)
-                    .call1((PyCommitCallbackContext::new(context.clone()),))?;
+                callback.bind(py).call1((PyCommitCallbackContext::new(
+                    context.clone(),
+                    self.keys.clone(),
+                ),))?;
                 Ok(())
             })
         })
@@ -1808,6 +1760,7 @@ impl CommitContext {
             return Err(PyTypeError::new_err("Commit callback must be callable"));
         }
         let callback = Arc::new(PythonCommitCallback {
+            keys: FileColumns::keys_only(self.table.schema()),
             callback: Mutex::new(Some(callback)),
         });
         self.inner
@@ -1953,11 +1906,8 @@ impl PyBatchTableCommit {
             })
             .map_err(to_py_err)?;
         let Some(plan) = plan else { return Ok(None) };
-        let remaining = wrap_messages(
-            plan.remaining_messages,
-            self.context.table.location(),
-            &self.context.commit_user,
-        );
+        let remaining =
+            MessageOrigin::for_table(&self.context.table)?.wrap(plan.remaining_messages);
         let groups = plan
             .groups
             .into_iter()
@@ -2120,8 +2070,10 @@ fn collect_and_validate_messages<'py>(
             }
             // File-store messages carry partition and bucket changes independently
             // of the committer. Only two-phase files belong to a staging user.
-            if origin.commit_user != commit_user
-                && paimon::table::internal::format_target_path(&inner).is_some()
+            if origin
+                .staging_user
+                .as_deref()
+                .is_some_and(|user| user != commit_user)
             {
                 return Err(PyValueError::new_err(
                     "commit message has a different commit_user \
@@ -2139,10 +2091,50 @@ fn collect_and_validate_messages<'py>(
     Ok(inner_messages)
 }
 
-/// Origin information retained for messages returned directly by a local writer.
-struct MessageOrigin {
+/// The writer shares one immutable set of partition rules and key types
+/// across its messages. Neither a Table nor a catalog is needed on a worker.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct MessageOrigin {
     table_location: String,
-    commit_user: String,
+    // Staged Format Table files have a separate pickle representation.
+    #[serde(skip)]
+    staging_user: Option<String>,
+    paths: Option<BucketPaths>,
+    keys: Option<Arc<FileColumns>>,
+}
+
+impl MessageOrigin {
+    pub(crate) fn for_table(table: &Table) -> PyResult<Arc<Self>> {
+        Self::from_schema(table.location(), table.schema())
+    }
+
+    pub(crate) fn from_schema(location: &str, schema: &TableSchema) -> PyResult<Arc<Self>> {
+        Ok(Arc::new(Self {
+            table_location: location.to_owned(),
+            staging_user: None,
+            paths: Some(BucketPaths::for_schema(location, schema).map_err(to_py_err)?),
+            keys: FileColumns::keys_only(schema),
+        }))
+    }
+
+    fn format(table_location: String, commit_user: String) -> Arc<Self> {
+        Arc::new(Self {
+            table_location,
+            staging_user: Some(commit_user),
+            paths: None,
+            keys: None,
+        })
+    }
+
+    pub(crate) fn wrap(self: &Arc<Self>, messages: Vec<CommitMessage>) -> Vec<PyCommitMessage> {
+        messages
+            .into_iter()
+            .map(|inner| PyCommitMessage {
+                inner,
+                origin: Some(self.clone()),
+            })
+            .collect()
+    }
 }
 
 /// A commit message produced by `prepare_commit` or decoded from the Java v14 body.
@@ -2150,10 +2142,29 @@ struct MessageOrigin {
 #[pyclass(name = "CommitMessage", module = "pypaimon_rust", subclass)]
 pub struct PyCommitMessage {
     inner: CommitMessage,
-    origin: Option<MessageOrigin>,
+    origin: Option<Arc<MessageOrigin>>,
 }
 
 impl PyCommitMessage {
+    fn paths(&self) -> PyResult<&BucketPaths> {
+        self.origin
+            .as_ref()
+            .and_then(|origin| origin.paths.as_ref())
+            .ok_or_else(|| PyValueError::new_err("Prepared file-store message required"))
+    }
+
+    fn files(&self, files: &[DataFileMeta]) -> Vec<PyDataFileMeta> {
+        let columns = self.origin.as_ref().and_then(|origin| origin.keys.as_ref());
+        files
+            .iter()
+            .cloned()
+            .map(|inner| PyDataFileMeta {
+                inner,
+                columns: columns.cloned(),
+            })
+            .collect()
+    }
+
     pub(crate) fn new(inner: CommitMessage) -> Self {
         Self {
             inner,
@@ -3572,7 +3583,10 @@ impl PyTwoPhaseCommitMessage {
             (
                 PyBytes::new(slf.py(), &state).unbind(),
                 origin.table_location.clone(),
-                origin.commit_user.clone(),
+                origin
+                    .staging_user
+                    .clone()
+                    .ok_or_else(|| PyRuntimeError::new_err("Missing Format Table staging user"))?,
             ),
         ))
     }
@@ -3588,10 +3602,7 @@ impl PyTwoPhaseCommitMessage {
             .map_err(to_py_err)?;
         let message = PyCommitMessage {
             inner,
-            origin: Some(MessageOrigin {
-                table_location,
-                commit_user,
-            }),
+            origin: Some(MessageOrigin::format(table_location, commit_user)),
         };
         Py::new(cls.py(), (Self, message))
     }
@@ -3614,15 +3625,18 @@ impl PyDataIncrement {
 #[pymethods]
 impl PyDataIncrement {
     fn new_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
-        data_files(&self.0.borrow(py).inner.new_files)
+        let message = self.0.borrow(py);
+        message.files(&message.inner.new_files)
     }
 
     fn deleted_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
-        data_files(&self.0.borrow(py).inner.deleted_files)
+        let message = self.0.borrow(py);
+        message.files(&message.inner.deleted_files)
     }
 
     fn changelog_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
-        data_files(&self.0.borrow(py).inner.new_changelog_files)
+        let message = self.0.borrow(py);
+        message.files(&message.inner.new_changelog_files)
     }
 
     fn new_index_files(&self, py: Python<'_>) -> Vec<PyIndexFileMeta> {
@@ -3654,15 +3668,18 @@ impl PyCompactIncrement {
 #[pymethods]
 impl PyCompactIncrement {
     fn compact_before(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
-        data_files(&self.0.borrow(py).inner.compact_before)
+        let message = self.0.borrow(py);
+        message.files(&message.inner.compact_before)
     }
 
     fn compact_after(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
-        data_files(&self.0.borrow(py).inner.compact_after)
+        let message = self.0.borrow(py);
+        message.files(&message.inner.compact_after)
     }
 
     fn changelog_files(&self, py: Python<'_>) -> Vec<PyDataFileMeta> {
-        data_files(&self.0.borrow(py).inner.compact_changelog_files)
+        let message = self.0.borrow(py);
+        message.files(&message.inner.compact_changelog_files)
     }
 
     fn new_index_files(&self, py: Python<'_>) -> Vec<PyIndexFileMeta> {
@@ -3678,8 +3695,48 @@ impl PyCompactIncrement {
     }
 }
 
+type MessagePickle = (Py<PyAny>, (Py<PyBytes>, Py<PyBytes>, bool));
+
 #[pymethods]
 impl PyCommitMessage {
+    // The Java body does not include the writer's partition rules, key types
+    // or overwrite mode. Preserve them separately for Python worker transport.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<MessagePickle> {
+        let message = slf.borrow();
+        let origin = serde_json::to_vec(&message.origin)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (
+                message.serialize(slf.py())?.unbind(),
+                PyBytes::new(slf.py(), &origin).unbind(),
+                message.inner.is_fixed_bucket_overwrite(),
+            ),
+        ))
+    }
+
+    #[staticmethod]
+    fn _restore(body: &[u8], origin: &[u8], overwrite: bool) -> PyResult<Self> {
+        let mut inner = CommitMessage::deserialize(COMMIT_MESSAGE_SERIALIZER_VERSION, body)
+            .map_err(to_py_err)?;
+        if overwrite {
+            inner.mark_fixed_bucket_overwrite();
+        }
+        let origin =
+            serde_json::from_slice(origin).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner, origin })
+    }
+
+    fn partition_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, self.paths()?.partition_fields())?)
+    }
+
+    fn bucket_path(&self) -> PyResult<String> {
+        self.paths()?
+            .resolve(&self.inner.partition, self.inner.bucket)
+            .map_err(to_py_err)
+    }
+
     fn partition<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.inner.partition)
     }

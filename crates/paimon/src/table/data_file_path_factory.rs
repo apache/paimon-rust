@@ -21,7 +21,7 @@ use super::external_path::ExternalPathProvider;
 use super::Table;
 use crate::spec::{
     bucket_path, bucket_path_under, data_file_path, relative_bucket_path, BinaryRow, CoreOptions,
-    ManifestEntry, PartitionComputer,
+    ManifestEntry, PartitionComputer, TableSchema,
 };
 use crate::Result;
 use std::collections::hash_map::Entry;
@@ -45,8 +45,7 @@ impl Table {
         &self,
         entries: impl IntoIterator<Item = &'a ManifestEntry>,
     ) -> Result<Vec<String>> {
-        let mut paths = BucketPaths::new(self)?;
-        paths.location = java_file_path(&paths.location);
+        let paths = BucketPaths::for_schema(self.location(), self.schema())?;
         let mut parents = HashMap::new();
         entries
             .into_iter()
@@ -67,18 +66,24 @@ impl Table {
     }
 
     pub(super) fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
-        BucketPaths::new(self)?.resolve(partition, bucket)
+        BucketPaths::new(self.data_file_location(), self.schema())?.resolve(partition, bucket)
     }
 }
 
-struct BucketPaths {
+/// The data directory and partition rules, independent of the table's FileIO.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct BucketPaths {
     location: String,
     computer: Option<PartitionComputer>,
 }
 
 impl BucketPaths {
-    fn new(table: &Table) -> Result<Self> {
-        let schema = table.schema();
+    pub fn for_schema(location: &str, schema: &TableSchema) -> Result<Self> {
+        let root = data_file_path(location, schema.core_options().data_file_path_directory());
+        Self::new(java_file_path(&root), schema)
+    }
+
+    fn new(location: String, schema: &TableSchema) -> Result<Self> {
         let options = schema.core_options();
         let computer = if schema.partition_keys().is_empty() {
             None
@@ -90,13 +95,15 @@ impl BucketPaths {
                 options.legacy_partition_name(),
             )?)
         };
-        Ok(Self {
-            location: table.data_file_location(),
-            computer,
-        })
+        Ok(Self { location, computer })
     }
 
-    fn resolve(&self, partition: &[u8], bucket: i32) -> Result<String> {
+    #[cfg(feature = "internal-api")]
+    pub fn partition_fields(&self) -> &[crate::spec::DataField] {
+        self.computer.as_ref().map_or(&[], |c| &c.partition_fields)
+    }
+
+    pub fn resolve(&self, partition: &[u8], bucket: i32) -> Result<String> {
         match &self.computer {
             None => Ok(bucket_path_under(&self.location, "", bucket)),
             Some(computer) => bucket_path(

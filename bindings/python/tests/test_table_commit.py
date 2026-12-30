@@ -257,9 +257,10 @@ def test_static_deserialize_checks_version_and_payload():
     assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage
     assert not hasattr(message, "target_path")
-    with pytest.raises(TypeError):
-        pickle.dumps(message)
-    assert message.serialize() == body
+    restored = pickle.loads(pickle.dumps(message))
+    assert restored.serialize() == message.serialize() == body
+    with pytest.raises(ValueError, match="Prepared file-store"):
+        restored.partition_fields()
     assert CommitMessage.deserialize(body, version=14).serialize() == body
 
 
@@ -623,6 +624,53 @@ def test_explicit_none_disables_overwrite_and_context_is_copied(tmp_path):
     assert _rows(table) == [1, 2]
     overwrite.commit([])
     assert _rows(table) == []
+
+
+def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"),
+                          dict(id=1, name="pt", type="STRING NOT NULL")],
+                  primaryKeys=["pt", "id"], partitionKeys=["pt"],
+                  options={"bucket": "1", "data-file.path-directory": "data",
+                           "custom.setting": "unrelated-table-option"})
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.record_batch([pa.array([7, 9], type=pa.int32()), ["a/b%", "a/b%"]],
+                                           names=["id", "pt"]))
+        message, = writer.prepare_commit()
+    finally:
+        writer.close()
+
+    body = message.serialize()
+    state = pickle.dumps(message)
+    assert b"unrelated-table-option" not in state
+    restored = pickle.loads(state)
+    for current in (message, restored):
+        assert current.serialize() == body
+        assert current.partition() == message.partition()
+        pt, = current.partition_fields()
+        assert (pt["name"], pt["type"]) == ("pt", "STRING NOT NULL")
+        assert current.bucket_path().endswith("/data/pt=a%2Fb%25/bucket-0")
+        file, = current.new_files_increment().new_files()
+        key, = file.key_stats.fields
+        assert (key["name"], key["type"]) == ("id", "INT NOT NULL")
+        assert file.min_key != file.max_key
+
+    raw = CommitMessage.deserialize(body)
+    assert raw.new_files_increment().new_files()[0].key_stats.fields is None
+
+    contexts = []
+    commit = table.new_batch_write_builder().new_commit()
+    commit.add_commit_callback(contexts.append)
+    commit.commit([restored])
+    commit.close()
+    entry, = contexts[0].commit_entries
+    assert entry.file.key_stats.fields == [key]
+    assert (entry.file.min_key, entry.file.max_key) == (file.min_key, file.max_key)
+    assert table.data_file_paths([entry]) == [restored.bucket_path() + "/" + file.file_name]
 
 
 def test_static_deserialize_uses_committer_overwrite_mode(tmp_path):

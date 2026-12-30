@@ -35,11 +35,12 @@ use crate::write::PyCommitMessage;
 #[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
 pub struct PyCommitCallbackContext {
     inner: CommitCallbackContext,
+    keys: Option<Arc<FileColumns>>,
 }
 
 impl PyCommitCallbackContext {
-    pub(crate) fn new(inner: CommitCallbackContext) -> Self {
-        Self { inner }
+    pub(crate) fn new(inner: CommitCallbackContext, keys: Option<Arc<FileColumns>>) -> Self {
+        Self { inner, keys }
     }
 }
 
@@ -56,7 +57,10 @@ impl PyCommitCallbackContext {
             .commit_entries
             .iter()
             .cloned()
-            .map(Into::into)
+            .map(|inner| PyManifestEntry {
+                inner,
+                columns: self.keys.clone(),
+            })
             .collect()
     }
 
@@ -85,15 +89,6 @@ impl PyCommitCallbackContext {
 pub struct PyManifestEntry {
     pub(crate) inner: ManifestEntry,
     columns: Option<Arc<FileColumns>>,
-}
-
-impl From<ManifestEntry> for PyManifestEntry {
-    fn from(inner: ManifestEntry) -> Self {
-        Self {
-            inner,
-            columns: None,
-        }
-    }
 }
 
 pub(crate) async fn manifest_entries(
@@ -157,17 +152,6 @@ impl PyManifestEntry {
 pub struct PyDataFileMeta {
     pub(crate) inner: DataFileMeta,
     pub(crate) columns: Option<Arc<FileColumns>>,
-}
-
-pub(crate) fn data_files(files: &[DataFileMeta]) -> Vec<PyDataFileMeta> {
-    files
-        .iter()
-        .cloned()
-        .map(|inner| PyDataFileMeta {
-            inner,
-            columns: None,
-        })
-        .collect()
 }
 
 #[pymethods]

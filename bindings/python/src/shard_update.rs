@@ -17,6 +17,8 @@
 
 //! Arrow transport for core positional shard updates.
 
+use std::sync::Arc;
+
 use arrow::pyarrow::FromPyArrow;
 use arrow::record_batch::RecordBatch;
 use paimon::table::ShardTableUpdater;
@@ -25,26 +27,17 @@ use pyo3::prelude::*;
 
 use crate::error::to_py_err;
 use crate::read::PyRecordBatchReader;
-use crate::write::{wrap_messages, PyCommitMessage};
+use crate::write::{MessageOrigin, PyCommitMessage};
 
 #[pyclass(name = "ShardTableUpdator", module = "pypaimon_rust")]
 pub struct PyShardTableUpdator {
     inner: ShardTableUpdater,
-    table_location: String,
-    commit_user: String,
+    origin: Arc<MessageOrigin>,
 }
 
 impl PyShardTableUpdator {
-    pub(crate) fn new(
-        inner: ShardTableUpdater,
-        table_location: String,
-        commit_user: String,
-    ) -> Self {
-        Self {
-            inner,
-            table_location,
-            commit_user,
-        }
+    pub(crate) fn new(inner: ShardTableUpdater, origin: Arc<MessageOrigin>) -> Self {
+        Self { inner, origin }
     }
 }
 
@@ -66,11 +59,7 @@ impl PyShardTableUpdator {
         let messages = py
             .detach(|| runtime().block_on(self.inner.prepare_commit()))
             .map_err(to_py_err)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        Ok(self.origin.wrap(messages))
     }
 
     fn close(&mut self) {

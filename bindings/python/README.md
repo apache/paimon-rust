@@ -614,11 +614,17 @@ use schema-compatible Python values; `None` or the default partition name means
 null. Batch writers permit one `prepare_commit()` call; reusable stream writers
 use `prepare_commit(wait_compaction, commit_identifier)`.
 
-The Java v14 body has no version header, table identity, commit user, or overwrite
-mode. `CommitMessage.deserialize(body, version=14)` decodes it without a table
-or builder. Submit decoded messages to their originating table; commit identity
-and overwrite mode come from the configured committer. Messages returned directly
-by local writers retain their table and commit-user checks.
+Prepared file-store messages expose `partition_fields()` for the binary partition
+row and `bucket_path()` for the data directory. File increments and commit
+callbacks include the primary-key fields used to decode file bounds. Pickling a
+prepared message preserves these types, path rules, table identity and overwrite
+mode without retaining the table or catalog. Format Table messages also retain
+the staging user's identity.
+
+The Java v14 body has no version header, table identity, field types, commit user
+or overwrite mode. `CommitMessage.deserialize(body, version=14)` decodes it
+without a table or builder. Submit decoded messages to their originating table.
+Commit identity and overwrite mode come from the configured committer.
 Only v14 is supported. `abort(messages)` deletes newly written files for an
 explicitly abandoned write, matching Java. Call it only for messages known to be
 uncommitted that will never be submitted. A commit exception does not prove failure:

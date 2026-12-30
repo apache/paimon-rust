@@ -32,7 +32,7 @@ use pyo3::types::{PyBytes, PyDict};
 
 use crate::error::to_py_err;
 use crate::predicate::dict_to_table_predicate;
-use crate::write::PyCommitMessage;
+use crate::write::{MessageOrigin, PyCommitMessage};
 
 enum PyIndexColumns {
     Column(String),
@@ -97,12 +97,9 @@ build_plan_pickle!(PyGlobalIndexBuildPlan, {
             .collect()
     }
 
-    fn replacement_messages(&self) -> Vec<PyCommitMessage> {
-        self.inner
-            .replacement_messages()
-            .into_iter()
-            .map(PyCommitMessage::new)
-            .collect()
+    fn replacement_messages(&self) -> PyResult<Vec<PyCommitMessage>> {
+        let (location, schema) = paimon::table::internal::index_build_source(&self.inner);
+        Ok(MessageOrigin::from_schema(location, schema)?.wrap(self.inner.replacement_messages()))
     }
 });
 
@@ -245,7 +242,7 @@ impl PyGlobalIndexDropBuilder {
         let messages = py
             .detach(|| runtime().block_on(builder.build()))
             .map_err(to_py_err)?;
-        Ok(messages.into_iter().map(PyCommitMessage::new).collect())
+        Ok(MessageOrigin::for_table(&self.table)?.wrap(messages))
     }
 
     fn execute(&self, py: Python<'_>) -> PyResult<usize> {
@@ -304,7 +301,7 @@ impl PyGlobalIndexBuildBuilder {
         let messages = py
             .detach(|| runtime().block_on(builder.build()))
             .map_err(to_py_err)?;
-        Ok(messages.into_iter().map(PyCommitMessage::new).collect())
+        Ok(MessageOrigin::for_table(&self.table)?.wrap(messages))
     }
 
     fn plan(&self, py: Python<'_>) -> PyResult<PyGlobalIndexBuildPlan> {
@@ -324,7 +321,7 @@ impl PyGlobalIndexBuildBuilder {
         let messages = py
             .detach(|| runtime().block_on(builder.build_shard(&shard.inner)))
             .map_err(to_py_err)?;
-        Ok(messages.into_iter().map(PyCommitMessage::new).collect())
+        Ok(MessageOrigin::for_table(&self.table)?.wrap(messages))
     }
 
     fn append_shards(&self, py: Python<'_>) -> PyResult<usize> {
