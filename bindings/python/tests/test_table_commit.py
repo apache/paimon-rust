@@ -61,6 +61,43 @@ def _append(table, ids, partitions):
     builder.new_commit().commit(_prepare(builder, ids, partitions))
 
 
+@pytest.mark.parametrize("key", [
+    "manifest.compression", "manifest.target-file-size", "manifest.target-size",
+    "commit.timeout", "commit.max-retries", "commit.min-retry-wait", "commit.max-retry-wait",
+    "data-evolution.row-id-conflict-rewrite.max-size", "data-evolution.enabled",
+])
+def test_invalid_dynamic_commit_options(tmp_path, key):
+    table = _table(tmp_path).copy({key: "invalid"})
+    for validate in (table.validate_commit_options, table.new_batch_write_builder().new_commit,
+                     table.new_stream_write_builder().new_commit):
+        with pytest.raises(ValueError, match=key):
+            validate()
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"sequence.field": "missing"}, "can not be found"),
+    ({"sequence.field": "pt,pt"}, "defined repeatedly"),
+    ({"sequence.field": "pt", "fields.pt.aggregate-function": "max"}, "aggregation on sequence"),
+    ({"sequence.field": "pt", "merge-engine": "first-row"}, "FIRST_ROW"),
+])
+def test_dynamic_sequence_fields(tmp_path, options, message):
+    table = _table(tmp_path, primary_key=True, options={"bucket": "1"}).copy(options)
+    for validate in (table.validate_sequence_field, table.new_read_builder().new_read,
+                     table.new_batch_write_builder().new_write, table.new_stream_write_builder().new_write):
+        with pytest.raises(ValueError, match=message):
+            validate()
+
+
+def test_file_scan_defaults(tmp_path):
+    table = _table(tmp_path, primary_key=True, options={"bucket": "1"})
+    assert table.file_scan_defaults() == (False, False, False)
+    first = table.copy({"merge-engine": "first-row"})
+    assert first.file_scan_defaults() == (False, True, False)
+    assert first.copy({"scan.mode": "latest-delta"}).file_scan_defaults() == (True, False, False)
+    postpone = _table(tmp_path / "postpone", primary_key=True, options={"bucket": "-2"})
+    assert postpone.file_scan_defaults() == (False, False, True)
+
+
 def test_plan_pickle_and_direct_read(tmp_path):
     table = _table(tmp_path, partitioned=True)
     _append(table, [1, 2], [3, 4])

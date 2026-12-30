@@ -128,6 +128,22 @@ impl<'a> FullTextSearchBuilder<'a> {
         self
     }
 
+    /// Whether the configured column uses primary-key file positions instead of global row IDs.
+    pub fn is_primary_key_search(&self) -> bool {
+        self.config
+            .read()
+            .unwrap()
+            .text_column
+            .as_deref()
+            .is_some_and(|column| {
+                resolves_to_pk_full_text_path(
+                    &self.table.schema().core_options(),
+                    column,
+                    !self.table.schema().primary_keys().is_empty(),
+                )
+            })
+    }
+
     /// Set the text column to search.
     pub fn with_text_column(&mut self, name: &str) -> &mut Self {
         self.config.write().unwrap().text_column = Some(name.to_string());

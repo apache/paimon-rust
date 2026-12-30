@@ -23,15 +23,7 @@ use std::collections::HashMap;
 // Partition ownership uses the batch scan's level visibility, even
 // when the system table subsequently enumerates all file levels.
 pub(in crate::table) fn skip_level_zero(table: &Table) -> bool {
-    let options = table.schema().core_options();
-    !options.has_incremental_scan()
-        && crate::table::table_scan::should_skip_level_zero_for_scan(
-            false,
-            !table.schema().primary_keys().is_empty(),
-            options.deletion_vectors_enabled(),
-            options.deletion_vectors_merge_on_read(),
-            options.merge_engine(),
-        )
+    table.schema().batch_scan_skip_level_zero()
 }
 
 pub(in crate::table) async fn branch_pair(

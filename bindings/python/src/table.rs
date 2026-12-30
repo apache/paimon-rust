@@ -861,6 +861,31 @@ impl PyTable {
         }
     }
 
+    /// Validate a lazy commit without allocating a committer.
+    fn validate_commit_options(&self) -> PyResult<()> {
+        self.table_schema()
+            .core_options()
+            .validate_commit_options()
+            .map_err(to_py_err)
+    }
+
+    fn validate_sequence_field(&self) -> PyResult<()> {
+        self.table_schema()
+            .validate_sequence_field()
+            .map_err(to_py_err)
+    }
+
+    /// Return (incremental, skip level zero, only real buckets) for file metadata scans.
+    fn file_scan_defaults(&self) -> (bool, bool, bool) {
+        let schema = self.table_schema();
+        let options = schema.core_options();
+        (
+            options.has_incremental_scan(),
+            schema.batch_scan_skip_level_zero(),
+            options.bucket() == paimon::spec::POSTPONE_BUCKET,
+        )
+    }
+
     /// Full Java TableSchema, including version, schema ID, field IDs and time.
     fn schema_json(&self) -> PyResult<String> {
         serde_json::to_string(self.table_schema())

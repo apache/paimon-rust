@@ -144,6 +144,10 @@ impl WriteContext {
     }
 
     fn new_write(&self, overwrite: bool) -> PyResult<WriteState> {
+        self.table
+            .schema()
+            .validate_sequence_field()
+            .map_err(to_py_err)?;
         let builder = self
             .table
             .new_write_builder()
@@ -537,6 +541,11 @@ impl PyPostponeFixedBucketWriteBuilder {
 
     fn new_write(&self) -> PyResult<PyBatchTableWrite> {
         let context = &self.batch.context;
+        context
+            .table
+            .schema()
+            .validate_sequence_field()
+            .map_err(to_py_err)?;
         let mut builder = context
             .table
             .new_postpone_fixed_bucket_write_builder()
@@ -1765,6 +1774,11 @@ struct CommitContext {
 
 impl CommitContext {
     fn new(table: &Arc<Table>, commit_user: &str, ignore_empty: bool) -> PyResult<Self> {
+        table
+            .schema()
+            .core_options()
+            .validate_commit_options()
+            .map_err(to_py_err)?;
         let inner = table
             .new_write_builder()
             .with_commit_user(commit_user)

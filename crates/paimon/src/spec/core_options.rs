@@ -1747,6 +1747,46 @@ impl<'a> CoreOptions<'a> {
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
+    /// Reject invalid overrides before a caller stages data for a lazy commit.
+    pub fn validate_commit_options(&self) -> crate::Result<()> {
+        super::objects_file::avro_codec(self.manifest_compression()).map_err(|err| {
+            crate::Error::ConfigInvalid {
+                message: format!("{MANIFEST_COMPRESSION_OPTION}: {err}"),
+            }
+        })?;
+        let size_key = if self.options.contains_key(MANIFEST_TARGET_FILE_SIZE_OPTION) {
+            MANIFEST_TARGET_FILE_SIZE_OPTION
+        } else {
+            MANIFEST_TARGET_SIZE_OPTION
+        };
+        self.non_negative_size(size_key, DEFAULT_MANIFEST_TARGET_FILE_SIZE)?;
+        for key in [
+            COMMIT_MAX_RETRIES_OPTION,
+            COMMIT_TIMEOUT_OPTION,
+            COMMIT_MIN_RETRY_WAIT_OPTION,
+            COMMIT_MAX_RETRY_WAIT_OPTION,
+            DATA_EVOLUTION_ENABLED_OPTION,
+        ] {
+            let Some(value) = self.options.get(key) else {
+                continue;
+            };
+            let valid = match key {
+                COMMIT_MAX_RETRIES_OPTION => value.parse::<u32>().is_ok(),
+                DATA_EVOLUTION_ENABLED_OPTION => {
+                    value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")
+                }
+                _ => parse_duration_millis(value).is_some(),
+            };
+            if !valid {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("Invalid value for {key}: {value}"),
+                });
+            }
+        }
+        self.row_id_conflict_rewrite_max_size()?;
+        Ok(())
+    }
+
     pub fn commit_max_retries(&self) -> u32 {
         self.options
             .get(COMMIT_MAX_RETRIES_OPTION)
@@ -4077,6 +4117,26 @@ mod tests {
         let custom_core = CoreOptions::new(&custom_options);
         assert_eq!(custom_core.vector_file_format().as_deref(), Some("vortex"));
         assert_eq!(custom_core.vector_target_file_size(), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_validate_commit_overrides() {
+        let mut options = HashMap::from([
+            (MANIFEST_TARGET_SIZE_OPTION.into(), "bad".into()),
+            (MANIFEST_TARGET_FILE_SIZE_OPTION.into(), "8 mb".into()),
+            (COMMIT_MAX_RETRIES_OPTION.into(), "0".into()),
+            (COMMIT_TIMEOUT_OPTION.into(), "1 min".into()),
+            (COMMIT_MIN_RETRY_WAIT_OPTION.into(), "250 ms".into()),
+            (COMMIT_MAX_RETRY_WAIT_OPTION.into(), "10 s".into()),
+            (DATA_EVOLUTION_ENABLED_OPTION.into(), "TRUE".into()),
+        ]);
+        CoreOptions::new(&options)
+            .validate_commit_options()
+            .unwrap();
+        options.remove(MANIFEST_TARGET_FILE_SIZE_OPTION);
+        assert!(CoreOptions::new(&options)
+            .validate_commit_options()
+            .is_err());
     }
 
     #[test]

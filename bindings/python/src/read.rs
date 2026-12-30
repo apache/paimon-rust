@@ -572,15 +572,19 @@ impl PyReadBuilder {
     }
 
     /// Private bridge for the worker side of a distributed MERGE.
-    fn _new_merge_read(&self) -> PyTableRead {
-        PyTableRead {
+    fn _new_merge_read(&self) -> PyResult<PyTableRead> {
+        Ok(PyTableRead {
             for_merge: true,
-            ..self.new_read()
-        }
+            ..self.new_read()?
+        })
     }
 
-    fn new_read(&self) -> PyTableRead {
-        PyTableRead {
+    fn new_read(&self) -> PyResult<PyTableRead> {
+        self.table
+            .schema()
+            .validate_sequence_field()
+            .map_err(to_py_err)?;
+        Ok(PyTableRead {
             for_merge: false,
             full_scan: self.full_scan,
             table: Arc::clone(&self.table),
@@ -592,7 +596,7 @@ impl PyReadBuilder {
             case_sensitive: self.case_sensitive,
             blob_parallelism: self.blob_parallelism,
             include_row_kind: self.include_row_kind,
-        }
+        })
     }
 }
 
@@ -3100,7 +3104,7 @@ assert reference() is None
                 TableSchema::new(0, &schema),
                 None,
             ));
-            let read = Py::new(py, PyReadBuilder::new(table).new_read()).unwrap();
+            let read = Py::new(py, PyReadBuilder::new(table).new_read().unwrap()).unwrap();
             for method in ["read", "read_arrow"] {
                 for ordered in [false, true] {
                     let kwargs = PyDict::new(py);

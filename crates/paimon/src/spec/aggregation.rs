@@ -546,7 +546,9 @@ pub(crate) fn validate_no_aggregation_on_sequence_field(
         let key = format!("{FIELDS_PREFIX}{field}{AGG_FUNCTION_SUFFIX}");
         if options.contains_key(&key) {
             return Err(crate::Error::ConfigInvalid {
-                message: format!("Should not define aggregation on sequence field: '{field}'."),
+                message: format!(
+                    "Should not define aggregation on sequence field: '{field}' ({key})."
+                ),
             });
         }
     }

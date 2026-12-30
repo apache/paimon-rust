@@ -183,6 +183,10 @@ impl PyVectorSearchBuilder {
             .map_err(to_py_err)?;
         Ok(slf)
     }
+    fn is_primary_key_search(&self) -> bool {
+        self.inner.is_primary_key_search()
+    }
+
     fn new_vector_search_scan(&self) -> PyResult<PyVectorScan> {
         let inner = self.inner.new_scan().map_err(to_py_err)?;
         Ok(PyVectorScan { inner })
@@ -285,6 +289,14 @@ impl PyBatchVectorSearchBuilder {
         slf.config.partition_filters.push(predicate);
         Ok(slf)
     }
+    fn is_primary_key_search(&self) -> PyResult<bool> {
+        Ok(self
+            .config
+            .batch(&self.table)
+            .map_err(to_py_err)?
+            .is_primary_key_search())
+    }
+
     fn new_vector_search_scan(&self) -> PyResult<PyVectorScan> {
         let inner = self
             .config
