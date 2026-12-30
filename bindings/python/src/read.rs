@@ -1406,7 +1406,9 @@ impl PyTableRead {
         parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
-        let splits = index.selection(py, &requested, true)?;
+        // Check membership after filtering and deletion vectors, so one error
+        // reports all missing IDs in request order.
+        let splits = index.selection(py, &requested, false)?;
         let (schema, stream) = self.read_splits(py, &splits, parallelism, true)?;
         let column = schema.index_of("_ROW_ID").map_err(|_| {
             PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")
@@ -1891,12 +1893,18 @@ fn row_id_positions<T: Copy>(
     requested
         .values()
         .iter()
-        .map(|id| {
-            positions.get(id).copied().ok_or_else(|| {
-                PyRuntimeError::new_err(format!("Row id {id} disappeared from the read result"))
-            })
+        .map(|id| positions.get(id).copied())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            let mut seen = std::collections::HashSet::new();
+            let missing: Vec<_> = requested
+                .values()
+                .iter()
+                .copied()
+                .filter(|id| !positions.contains_key(id) && seen.insert(*id))
+                .collect();
+            pyo3::exceptions::PyKeyError::new_err(format!("Row IDs not found: {missing:?}"))
         })
-        .collect()
 }
 
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {

@@ -478,13 +478,15 @@ def test_index_captured_row_id_selections():
         result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
         assert list(reader.read_row_ids(index, ids.slice(0, 0))) == []
-        with pytest.raises(KeyError, match="outside Dataset"):
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[1\]"):
             reader.read_row_ids(index, pa.array([0, 1]))
         # The captured index contains row 0 but the reader can still filter it out.
         filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
                     .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
-        with pytest.raises(RuntimeError, match="disappeared"):
-            filtered.new_read().read_row_ids(index, pa.array([0, 2]))
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
+            filtered.new_read().read_row_ids(index, pa.array([9, 0, 2, 9, 1, 0]))
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[9\]"):
+            reader.read_row_ids(index, pa.array([9, 9]))
         with pytest.raises(ValueError, match="projection"):
             builder.new_read().read_row_ids(index, ids)
         assert index.position_count() == 3
@@ -539,7 +541,7 @@ def test_row_id_take_indices():
     assert found.take(take(found, requested)).equals(requested)
     empty = pa.array([], type=pa.int64())
     assert take(empty, empty).equals(empty)
-    with pytest.raises(RuntimeError, match="disappeared"):
+    with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
         take(found, pa.array([0]))
     with pytest.raises(RuntimeError, match="Duplicate"):
         take(pa.array([4, 4]), pa.array([4]))

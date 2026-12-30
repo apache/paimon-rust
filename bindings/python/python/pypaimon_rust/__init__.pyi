@@ -542,7 +542,7 @@ class TableRead:
     def read_row_ids(self, index: RowIdReadIndex, row_ids: pyarrow.Int64Array, *,
                      parallelism: Optional[int] = None) -> RecordBatchReader:
         """Materialize rows in request order, including duplicates. Project _ROW_ID.
-        Reject IDs outside the index before reading. Missing rows always fail.
+        Raise KeyError listing absent, deleted and filtered IDs in first-request order.
         """
         ...
     def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:
