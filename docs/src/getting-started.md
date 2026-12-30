@@ -520,9 +520,10 @@ for OSS reads and writes. Set `fs.jindo.library.path` unless the library is
 available through `JINDOSDK_HOME` or `JINDOSDK_LIBRARY_PATH`. The Python binding
 also discovers it from an installed `pyjindosdk` package. Writes require the
 Jindo C object and multipart APIs, tested with `pyjindosdk==6.10.4`.
-Jindo reads and writes share a limit of 8 concurrent requests per OSS operator by
-default. Set `fs.jindo.max.concurrent.reads` to a positive integer to tune this
-limit for the available network and JindoSDK connection capacity. JindoSDK state
+Jindo reads and writes share a request limit per OSS operator. The default is
+8 requests per available CPU, up to 64. If the CPU count is unavailable, the
+limit is 8. Set `fs.jindo.max.concurrent.reads` to a positive integer to override
+the default based on network and JindoSDK connection capacity. JindoSDK state
 initialized before `fork` cannot be reused in the child; use `spawn` or initialize
 Jindo only after worker processes start.
 
