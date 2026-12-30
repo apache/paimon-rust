@@ -1032,31 +1032,20 @@ impl PyTableScan {
             ));
         }
         py.detach(|| {
-            runtime()
+            let buckets = runtime()
                 .block_on(paimon::table::internal::plan_for_bucket_join(
                     self.core_scan()?,
                     bucket_count,
                 ))
-                .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                .map(|plan| {
-                    // The scan validates the physical bucket count before grouping.
-                    // Move each complete split (including its grant) into one worker plan.
-                    let snapshot = plan.snapshot_id();
-                    let mut buckets: HashMap<i32, Vec<DataSplit>> = HashMap::new();
-                    for split in plan.into_splits() {
-                        buckets.entry(split.bucket()).or_default().push(split);
-                    }
-                    buckets
-                        .into_iter()
-                        .map(|(bucket, splits)| {
-                            (
-                                bucket,
-                                paimon::table::Plan::from_splits(snapshot, splits).into(),
-                            )
-                        })
-                        .collect()
+                .map_err(to_py_err)?;
+            let partitions = SplitPartitions::new(self.table.schema()).map_err(to_py_err)?;
+            buckets
+                .into_iter()
+                .map(|(bucket, plan)| {
+                    let plan = partitions.capture_plan(plan).map_err(to_py_err)?;
+                    Ok((bucket, plan.into()))
                 })
-                .map_err(to_py_err)
+                .collect()
         })
     }
 

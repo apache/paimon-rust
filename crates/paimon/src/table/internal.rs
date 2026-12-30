@@ -227,12 +227,27 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
-/// Distributed bucket joins require a verified physical layout.
+/// Group only after the scan has verified the physical layout and authorized the read.
 pub async fn plan_for_bucket_join(
     scan: super::TableScan<'_>,
     expected: i32,
-) -> crate::Result<super::Plan> {
-    scan.plan_for_bucket_join(expected).await
+) -> crate::Result<std::collections::HashMap<i32, super::Plan>> {
+    use std::collections::HashMap;
+
+    let plan = scan.plan_for_bucket_join(expected).await?;
+    let snapshot = plan.snapshot_id();
+    let stats = plan.stats().clone();
+    let mut buckets: HashMap<i32, Vec<_>> = HashMap::new();
+    for split in plan.into_splits() {
+        buckets.entry(split.bucket()).or_default().push(split);
+    }
+    Ok(buckets
+        .into_iter()
+        .map(|(bucket, splits)| {
+            let part = super::Plan::from_splits(snapshot, splits).with_scan_stats(stats.clone());
+            (bucket, part)
+        })
+        .collect())
 }
 
 /// Distributed MERGE uses the same physical-row scan as the local writer.
