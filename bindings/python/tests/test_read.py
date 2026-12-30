@@ -30,7 +30,7 @@ from pypaimon_rust.datafusion import SQLContext
 def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
     from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched, WhenNotMatched
 
-    plan = MergePlan(
+    plan = MergePlan.for_join(
         pa.schema([(c, pa.int64()) for c in ("id", "a", "b", "limit", "large")]), ["key", "flag", "val", "new", "unused"],
         {"id": "key"},
         [WhenMatched.update({"b": A.source_column("val")}, "s.key > t.limit AND s.flag = 's.key' /* t.absent */"),
@@ -38,7 +38,6 @@ def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
          WhenMatched.update({"a": A.literal(0)})],
         [WhenNotMatched({"a": A.source_column("new")}, "s.key > 0")],
     )
-    assert plan.has_delete
     assert plan.update_columns == ["b", "a"]
     assert plan.update_target == ["_ROW_ID", "id", "a", "b", "limit"]
     assert plan.update_source == ["key", "flag", "val"]
@@ -46,10 +45,52 @@ def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
     assert plan.delete_source == ["key", "flag"]
     assert plan.insert_source == ["key", "new"]
     assert plan.source_projection == ["key", "flag", "val", "new"]
-    assert plan.matched_conditions == [
-        '"t.id" > "t.limit" AND "s.flag" = \'s.key\' /* t.absent */', '"s.flag" = \'delete\'', None,
-    ]
-    assert plan.insert_conditions == ['"s.key" > 0']
+
+
+def test_merge_plan_validates_references_at_planning_time():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched
+
+    schema = pa.schema([("id", pa.int64()), ("v", pa.int32())])
+    for on, action, error in [
+        ({}, WhenMatched.delete(), "join keys"),
+        ({"missing": "k"}, WhenMatched.delete(), "target column"),
+        ({"id": "missing"}, WhenMatched.delete(), "source column"),
+        ({"id": "k"}, WhenMatched.update({"v": A.source_column("missing")}), "source column"),
+        ({"id": "k"}, WhenMatched.delete("t.missing > 1"), "target column"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            MergePlan.for_join(schema, ["k"], on, [action], [])
+    with pytest.raises(TypeError):
+        MergePlan.for_self_merge(schema, [WhenMatched.delete()], when_not_matched=[])
+
+
+def test_merge_join_can_target_virtual_row_id():
+    from pypaimon_rust import MergePlan, WhenMatched, WhenNotMatched, MergeAssignment
+
+    schema = pa.schema([("v", pa.int64())])
+    for target in [schema, schema.append(pa.field("_ROW_ID", pa.int64()))]:
+        plan = MergePlan.for_join(target, ["r"], {"_ROW_ID": "r"}, [WhenMatched.delete()], [])
+        assert plan.delete_target == ["_ROW_ID"]
+        assert plan.delete_source == ["r"]
+    with pytest.raises(ValueError, match="source column"):
+        MergePlan.for_join(schema, ["r"], {"v": "_ROW_ID"}, [WhenMatched.delete()], [])
+    with pytest.raises(ValueError, match="unknown"):
+        MergePlan.for_join(schema, ["r"], {"v": "r"}, [],
+                           [WhenNotMatched({"unknown": MergeAssignment.literal(0)})])
+
+
+def test_merge_plan_disables_pruning_for_literals_outside_the_field_range():
+    from pypaimon_rust import MergePlan, WhenMatched
+
+    for bits in (8, 16, 32):
+        schema = pa.schema([("v", getattr(pa, f"int{bits}")())])
+        limit = 1 << (bits - 1)
+        valid = WhenMatched.delete(f"s.v < {limit - 1}")
+        assert MergePlan.for_self_merge(schema, [valid]).scan_predicate["literals"] == [limit - 1]
+        for sql in (f"s.v < {limit}", f"t.v IN (0, {limit})", f"s.v BETWEEN 0 AND {limit}",
+                    f"t.v > {-limit - 1}"):
+            plan = MergePlan.for_self_merge(schema, [valid, WhenMatched.delete(sql)])
+            assert plan.scan_predicate is None
 
 
 def test_merge_plan_self_scan_combines_aliases_without_calling_functions():
@@ -62,10 +103,10 @@ def test_merge_plan_self_scan_combines_aliases_without_calling_functions():
     schema = pa.schema([(name, pa.int64()) for name in fields])
     matched = [WhenMatched.update({"b": A.function(callback), "a": A.source_column("b")},
                                   "s.flag AND t._ROW_ID > 0"), WhenMatched.delete()]
-    plan = MergePlan(schema, None, {"_ROW_ID": "_ROW_ID"}, matched, [], ["input"])
+    plan = MergePlan.for_self_merge(schema, matched, ["input"])
     assert plan.update_target == ["_ROW_ID", "b", "input", "flag"]
     assert plan.delete_target == ["_ROW_ID", "flag"]
-    assert MergePlan(schema, None, {"_ROW_ID": "_ROW_ID"}, matched, []).update_target == ["_ROW_ID"] + fields
+    assert MergePlan.for_self_merge(schema, matched).update_target == ["_ROW_ID"] + fields
 
 
 def test_merge_plan_prunes_only_fully_translatable_self_scans():
@@ -74,8 +115,7 @@ def test_merge_plan_prunes_only_fully_translatable_self_scans():
     schema = pa.schema([("UserID", pa.int32()), ("flag", pa.bool_()), ("text", pa.string())])
 
     def predicate(*conditions):
-        return MergePlan(schema, None, {"_ROW_ID": "_ROW_ID"},
-                         [WhenMatched.delete(c) for c in conditions], []).scan_predicate
+        return MergePlan.for_self_merge(schema, [WhenMatched.delete(c) for c in conditions]).scan_predicate
 
     result = predicate("t.UserID IN (1, 3) AND s.flag = true", "s.text = 't.id'")
     assert result["method"] == "or"
@@ -96,14 +136,13 @@ def test_merge_nested_inputs_and_escaped_literals():
                      "s.arr": [[1], [2]], "t.text": ["a'b", "a''b"]})
     for sql, column in [('t.addr.city = 2', 't.addr'), ('"t.addr".city = 2', 't.addr'),
                         ('s.arr[1] = 2', 's.arr'), ("t.text = 'a''''b'", 't.text')]:
-        plan = MergePlan(pa.schema([(c, pa.int32()) for c in ("id", "addr", "text")]),
+        plan = MergePlan.for_join(pa.schema([(c, pa.int32()) for c in ("id", "addr", "text")]),
                          ["key", "arr"], {"id": "key"},
                          [WhenMatched.delete(sql)], [])
         assert plan.delete_target == ["_ROW_ID", "id"] + ([column[2:]] if column.startswith("t.") else [])
         assert plan.delete_source == (["key", "arr"] if column == "s.arr" else ["key"])
-        for condition in (sql, plan.matched_conditions[0]):
-            delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(condition)])
-            assert delete.execute(rows)["_ROW_ID"].to_pylist() == [22]
+        delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
+        assert delete.execute(rows)["_ROW_ID"].to_pylist() == [22]
 
 
 @pytest.mark.parametrize("alias", ["s", "t"])
@@ -112,9 +151,9 @@ def test_merge_subquery_alias_does_not_capture_outer_rows(alias):
 
     rows = pa.table({"t._ROW_ID": [11, 22], "t.key": [2, 1]})
     sql = f"EXISTS (SELECT 1 FROM (VALUES (1)) AS {alias}(id) WHERE {alias}.id = 2)"
-    plan = MergePlan(pa.schema([("key", pa.int64())]), ["id"], {"key": "id"}, [WhenMatched.delete(sql)], [])
-    assert plan.matched_conditions == [sql]
-    delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(plan.matched_conditions[0])])
+    plan = MergePlan.for_join(pa.schema([("key", pa.int64())]), ["id"], {"key": "id"}, [WhenMatched.delete(sql)], [])
+    assert plan.delete_target == ["_ROW_ID", "key"]
+    delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
     assert delete.execute(rows).num_rows == 0
 
 

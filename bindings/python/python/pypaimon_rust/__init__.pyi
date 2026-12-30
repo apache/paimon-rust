@@ -310,16 +310,22 @@ class WhenNotMatched:
     ) -> None: ...
 
 class MergePlan:
-    """Plan projected scans and coalesced join conditions for distributed MERGE.
-
-    on maps target to source keys. Pass source_columns=None for a self-merge
-    on row ID. read_columns limits the input of self-merge callbacks.
-    """
-    def __init__(
-        self, target_schema: pyarrow.Schema, source_columns: Optional[Sequence[str]],
+    """Column projections and optional scan predicate for distributed MERGE."""
+    @staticmethod
+    def for_join(
+        target_schema: pyarrow.Schema, source_columns: Sequence[str],
         on: Mapping[str, str], when_matched: Sequence[WhenMatched],
-        when_not_matched: Sequence[WhenNotMatched], read_columns: Sequence[str] = (),
-    ) -> None: ...
+        when_not_matched: Sequence[WhenNotMatched],
+    ) -> MergePlan:
+        """Plan a join. The keys of on are target columns, its values are source columns."""
+        ...
+    @staticmethod
+    def for_self_merge(
+        target_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched],
+        read_columns: Sequence[str] = (),
+    ) -> MergePlan:
+        """Plan a row-ID self-merge. read_columns limits callback inputs."""
+        ...
     @property
     def update_columns(self) -> List[str]: ...
     @property
@@ -327,19 +333,13 @@ class MergePlan:
     @property
     def update_source(self) -> List[str]: ...
     @property
-    def delete_target(self) -> List[str]: ...
+    def delete_target(self) -> Optional[List[str]]: ...
     @property
     def delete_source(self) -> List[str]: ...
     @property
     def insert_source(self) -> List[str]: ...
     @property
     def source_projection(self) -> List[str]: ...
-    @property
-    def matched_conditions(self) -> List[Optional[str]]: ...
-    @property
-    def insert_conditions(self) -> List[Optional[str]]: ...
-    @property
-    def has_delete(self) -> bool: ...
     @property
     def scan_predicate(self) -> Optional[Dict[str, Any]]:
         """Optional self-merge predicate in the ReadBuilder.with_filter format."""

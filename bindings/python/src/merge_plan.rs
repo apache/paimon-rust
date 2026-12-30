@@ -17,250 +17,296 @@
 
 //! Project distributed MERGE inputs without evaluating Python assignments.
 
-use arrow::datatypes::{DataType, Schema};
+use std::collections::{BTreeSet, HashMap};
+
+use arrow::datatypes::Schema;
 use arrow::pyarrow::FromPyArrow;
-use datafusion::common::{DFSchema, ScalarValue};
-use datafusion::logical_expr::{Expr, Operator};
-use datafusion::prelude::SessionContext;
-use paimon_datafusion::{MergeClause, MergePlan};
+use paimon::spec::{Datum, Predicate, PredicateOperator as Op};
+use paimon_datafusion::MergePlan;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyMapping};
 
 use crate::error::to_py_err;
 use crate::merge_types::{AssignmentValue, Assignments, PyWhenMatched, PyWhenNotMatched};
 
-fn clause(
-    py: Python<'_>,
-    condition: &Option<String>,
-    assignments: &Assignments,
-    delete: bool,
-) -> MergeClause {
-    let mut clause = MergeClause {
-        condition: condition.clone(),
-        delete,
-        ..Default::default()
-    };
-    for (name, value) in assignments {
-        clause.outputs.push(name.clone());
-        match &value.borrow(py).value {
-            AssignmentValue::SourceColumn(name) => clause.source_columns.push(name.clone()),
-            AssignmentValue::TargetColumn(name) => clause.target_columns.push(name.clone()),
-            AssignmentValue::Function(_) => clause.has_function = true,
-            AssignmentValue::Literal(_) => {}
-        }
-    }
-    clause
-}
+const ROW_ID: &str = "_ROW_ID";
 
-/// Plan the scans and worker conditions for a distributed MERGE.
+/// Input projections for the UPDATE, DELETE and INSERT joins.
 #[pyclass(name = "MergePlan", module = "pypaimon_rust", frozen, get_all)]
 pub struct PyMergePlan {
     update_columns: Vec<String>,
     update_target: Vec<String>,
     update_source: Vec<String>,
-    delete_target: Vec<String>,
+    delete_target: Option<Vec<String>>,
     delete_source: Vec<String>,
     insert_source: Vec<String>,
     source_projection: Vec<String>,
-    matched_conditions: Vec<Option<String>>,
-    insert_conditions: Vec<Option<String>>,
-    has_delete: bool,
     scan_predicate: Option<Py<PyDict>>,
 }
 
 #[pymethods]
 impl PyMergePlan {
-    #[new]
-    #[pyo3(signature = (target_schema, source_columns, on, when_matched, when_not_matched, read_columns=Vec::new()))]
-    fn new(
+    #[staticmethod]
+    fn for_join(
         py: Python<'_>,
         target_schema: &Bound<'_, PyAny>,
-        source_columns: Option<Vec<String>>,
+        source_columns: Vec<String>,
         on: &Bound<'_, PyMapping>,
         when_matched: Vec<Py<PyWhenMatched>>,
         when_not_matched: Vec<Py<PyWhenNotMatched>>,
+    ) -> PyResult<Self> {
+        let on: Vec<(String, String)> = on.items()?.extract()?;
+        if on.is_empty() {
+            return Err(PyValueError::new_err("MERGE requires join keys"));
+        }
+        Self::plan(
+            py,
+            Schema::from_pyarrow_bound(target_schema)?,
+            Some(source_columns),
+            on,
+            when_matched,
+            when_not_matched,
+            Vec::new(),
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (target_schema, when_matched, read_columns=Vec::new()))]
+    fn for_self_merge(
+        py: Python<'_>,
+        target_schema: &Bound<'_, PyAny>,
+        when_matched: Vec<Py<PyWhenMatched>>,
         read_columns: Vec<String>,
     ) -> PyResult<Self> {
-        let schema = Schema::from_pyarrow_bound(target_schema)?;
-        let target_columns: Vec<_> = schema.fields.iter().map(|f| f.name().clone()).collect();
-        let on: Vec<(String, String)> = on.items()?.extract()?;
-        let matched: Vec<_> = when_matched
-            .iter()
-            .map(|c| {
-                let c = c.borrow(py);
-                clause(py, &c.condition, &c.assignments, c.delete)
-            })
-            .collect();
-        let inserts: Vec<_> = when_not_matched
-            .iter()
-            .map(|c| {
-                let c = c.borrow(py);
-                clause(py, &c.condition, &c.assignments, false)
-            })
-            .collect();
-        let plan = MergePlan::new(
-            &target_columns,
-            source_columns.as_deref(),
-            &on,
-            &matched,
-            &inserts,
-            &read_columns,
+        Self::plan(
+            py,
+            Schema::from_pyarrow_bound(target_schema)?,
+            None,
+            Vec::new(),
+            when_matched,
+            Vec::new(),
+            read_columns,
+        )
+    }
+}
+
+fn assignments(
+    py: Python<'_>,
+    plan: &mut MergePlan,
+    values: &Assignments,
+    target: &[String],
+    source: &[String],
+) {
+    for (_, value) in values {
+        match &value.borrow(py).value {
+            AssignmentValue::SourceColumn(name) => {
+                plan.source_columns.insert(name.clone());
+            }
+            AssignmentValue::TargetColumn(name) => {
+                plan.target_columns.insert(name.clone());
+            }
+            AssignmentValue::Function(_) => {
+                plan.target_columns.extend(target.iter().cloned());
+                plan.source_columns.extend(source.iter().cloned());
+            }
+            AssignmentValue::Literal(_) => {}
+        }
+    }
+}
+
+impl PyMergePlan {
+    fn plan(
+        py: Python<'_>,
+        schema: Schema,
+        source: Option<Vec<String>>,
+        on: Vec<(String, String)>,
+        matched: Vec<Py<PyWhenMatched>>,
+        inserts: Vec<Py<PyWhenNotMatched>>,
+        read_columns: Vec<String>,
+    ) -> PyResult<Self> {
+        let target: Vec<_> = schema.fields.iter().map(|f| f.name().clone()).collect();
+        let self_merge = source.is_none();
+        let source = source.as_deref().unwrap_or(&target);
+        let matched = matched.iter().map(|c| c.borrow(py)).collect::<Vec<_>>();
+        let inserts = inserts.iter().map(|c| c.borrow(py)).collect::<Vec<_>>();
+        let mut update = MergePlan::new(
+            matched.iter().map(|c| c.condition.as_deref()),
+            self_merge.then_some(&schema),
         )
         .map_err(to_py_err)?;
-        let scan_predicate = if source_columns.is_none() {
-            scan_predicate(py, &schema, &plan.matched_conditions).map(Bound::unbind)
-        } else {
-            None
-        };
-        Ok(Self {
-            scan_predicate,
-            update_columns: plan.update_columns,
-            update_target: plan.update_target,
-            update_source: plan.update_source,
-            delete_target: plan.delete_target,
-            delete_source: plan.delete_source,
-            insert_source: plan.insert_source,
-            source_projection: plan.source_projection,
-            matched_conditions: plan.matched_conditions,
-            insert_conditions: plan.insert_conditions,
-            has_delete: plan.has_delete,
-        })
-    }
-}
-
-// A self-merge reads both aliases from the same physical row. Only prune
-// when every clause has a lossless filter. The action executor still checks
-// the original conditions, in order, on the selected rows.
-fn scan_predicate<'py>(
-    py: Python<'py>,
-    schema: &Schema,
-    conditions: &[Option<String>],
-) -> Option<Bound<'py, PyDict>> {
-    if conditions.is_empty() || conditions.iter().any(Option::is_none) {
-        return None;
-    }
-    let fields = ["s", "t"].into_iter().flat_map(|alias| {
-        schema.fields.iter().map(move |field| {
-            field
-                .as_ref()
-                .clone()
-                .with_name(format!("{alias}.{}", field.name()))
-        })
-    });
-    let inputs = DFSchema::try_from(Schema::new(fields.collect::<Vec<_>>())).ok()?;
-    let state = SessionContext::new().state();
-    let mut filters = Vec::new();
-    for sql in conditions.iter().flatten() {
-        let expr = state.create_logical_expr(sql, &inputs).ok()?;
-        filters.push(filter(py, schema, &expr)?);
-    }
-    compound(py, "or", filters)
-}
-
-fn compound<'py>(
-    py: Python<'py>,
-    method: &str,
-    mut children: Vec<Bound<'py, PyDict>>,
-) -> Option<Bound<'py, PyDict>> {
-    if children.len() == 1 {
-        return children.pop();
-    }
-    let result = PyDict::new(py);
-    result.set_item("method", method).ok()?;
-    result.set_item("children", children).ok()?;
-    Some(result)
-}
-
-fn filter<'py>(py: Python<'py>, schema: &Schema, expr: &Expr) -> Option<Bound<'py, PyDict>> {
-    let (method, column, values) = match expr {
-        Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
-            // Flatten wide AND/OR chains without recursing once per term.
-            let mut children = Vec::new();
-            let mut pending = vec![expr];
-            while let Some(child) = pending.pop() {
-                if let Expr::BinaryExpr(node) = child {
-                    if node.op == binary.op {
-                        pending.push(node.right.as_ref());
-                        pending.push(node.left.as_ref());
-                        continue;
-                    }
-                }
-                children.push(filter(py, schema, child)?);
-            }
-            return compound(
-                py,
-                if binary.op == Operator::And {
-                    "and"
-                } else {
-                    "or"
-                },
-                children,
-            );
+        let mut insert = MergePlan::new(inserts.iter().map(|c| c.condition.as_deref()), None)
+            .map_err(to_py_err)?;
+        for (t, s) in on {
+            update.target_columns.insert(t);
+            insert.source_columns.insert(s.clone());
+            update.source_columns.insert(s);
         }
-        Expr::BinaryExpr(binary) => {
-            let method = match binary.op {
-                Operator::Eq => "equal",
-                Operator::NotEq => "notEqual",
-                Operator::Lt => "lessThan",
-                Operator::LtEq => "lessOrEqual",
-                Operator::Gt => "greaterThan",
-                Operator::GtEq => "greaterOrEqual",
+        let project = |columns: &[String], needed: &BTreeSet<String>, side: &str| {
+            let selected: Vec<_> = columns
+                .iter()
+                .filter(|n| needed.contains(*n))
+                .cloned()
+                .collect();
+            if selected.len() != needed.len() {
+                if let Some(missing) = needed.iter().find(|name| {
+                    !(self_merge && name.as_str() == ROW_ID) && !columns.contains(name)
+                }) {
+                    return Err(PyValueError::new_err(format!(
+                        "unknown {side} column '{missing}'"
+                    )));
+                }
+            }
+            Ok(selected)
+        };
+        let target_projection = |plan: &MergePlan| {
+            let mut needed = plan.target_columns.clone();
+            if self_merge {
+                needed.extend(plan.source_columns.iter().cloned());
+            }
+            // The target scan always supplies its virtual row ID, including
+            // when a different source joins on it.
+            needed.remove(ROW_ID);
+            let mut result = vec![ROW_ID.to_owned()];
+            result.extend(project(&target, &needed, "target")?);
+            PyResult::Ok(result)
+        };
+        // A DELETE consumes preceding UPDATE conditions, never their SET values.
+        let (delete_target, delete_source) = if matched.iter().any(|c| c.delete) {
+            (
+                Some(target_projection(&update)?),
+                project(source, &update.source_columns, "source")?,
+            )
+        } else {
+            (None, Vec::new())
+        };
+        let mut update_columns = Vec::new();
+        let mut assigned = HashMap::new();
+        let mut updates = 0;
+        for clause in matched.iter().filter(|c| !c.delete) {
+            updates += 1;
+            for (name, _) in &clause.assignments {
+                schema
+                    .index_of(name)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let count = assigned.entry(name).or_insert(0);
+                if *count == 0 {
+                    update_columns.push(name.clone());
+                }
+                *count += 1;
+            }
+            if self_merge && !read_columns.is_empty() {
+                assignments(py, &mut update, &clause.assignments, &read_columns, &[]);
+            } else {
+                assignments(py, &mut update, &clause.assignments, &target, source);
+            }
+        }
+        for (name, count) in assigned {
+            if count < updates {
+                update.target_columns.insert(name.clone());
+            }
+        }
+        for clause in &inserts {
+            for (name, _) in &clause.assignments {
+                schema
+                    .index_of(name)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            }
+            assignments(py, &mut insert, &clause.assignments, &[], source);
+        }
+        if !insert.target_columns.is_empty() {
+            return Err(PyValueError::new_err(
+                "WhenNotMatched cannot reference target columns (t.*)",
+            ));
+        }
+        let update_target = target_projection(&update)?;
+        let update_source = project(source, &update.source_columns, "source")?;
+        let insert_source = project(source, &insert.source_columns, "source")?;
+        let source_projection = source
+            .iter()
+            .filter(|n| update.source_columns.contains(*n) || insert.source_columns.contains(*n))
+            .cloned()
+            .collect();
+        let scan_predicate = update
+            .scan_predicate
+            .as_ref()
+            .and_then(|p| scan_filter(py, p))
+            .map(Bound::unbind);
+        Ok(Self {
+            update_columns,
+            update_target,
+            update_source,
+            delete_target,
+            delete_source,
+            insert_source,
+            source_projection,
+            scan_predicate,
+        })
+    }
+}
+
+// Keep the existing ReadBuilder.with_filter representation at the Python boundary.
+fn scan_filter<'py>(py: Python<'py>, predicate: &Predicate) -> Option<Bound<'py, PyDict>> {
+    let result = PyDict::new(py);
+    match predicate {
+        Predicate::And(children) | Predicate::Or(children) => {
+            let children = children
+                .iter()
+                .map(|p| scan_filter(py, p))
+                .collect::<Option<Vec<_>>>()?;
+            result
+                .set_item(
+                    "method",
+                    if matches!(predicate, Predicate::And(_)) {
+                        "and"
+                    } else {
+                        "or"
+                    },
+                )
+                .ok()?;
+            result.set_item("children", children).ok()?;
+        }
+        Predicate::Leaf {
+            column,
+            index,
+            op,
+            literals,
+            ..
+        } => {
+            let method = match op {
+                Op::Eq => "equal",
+                Op::NotEq => "notEqual",
+                Op::Lt => "lessThan",
+                Op::LtEq => "lessOrEqual",
+                Op::Gt => "greaterThan",
+                Op::GtEq => "greaterOrEqual",
+                Op::In => "in",
+                Op::NotIn => "notIn",
+                Op::Between => "between",
+                Op::NotBetween => "notBetween",
+                Op::IsNull => "isNull",
+                Op::IsNotNull => "isNotNull",
                 _ => return None,
             };
-            (method, binary.left.as_ref(), vec![binary.right.as_ref()])
+            let values = PyList::empty(py);
+            for value in literals {
+                match value {
+                    Datum::Bool(v) => values.append(v),
+                    Datum::String(v) => values.append(v),
+                    Datum::TinyInt(v) => values.append(v),
+                    Datum::SmallInt(v) => values.append(v),
+                    Datum::Int(v) => values.append(v),
+                    Datum::Long(v) => values.append(v),
+                    _ => return None,
+                }
+                .ok()?;
+            }
+            result.set_item("method", method).ok()?;
+            result.set_item("field", column).ok()?;
+            result.set_item("index", index).ok()?;
+            result.set_item("literals", values).ok()?;
         }
-        Expr::IsNull(field) => ("isNull", field.as_ref(), vec![]),
-        Expr::IsNotNull(field) => ("isNotNull", field.as_ref(), vec![]),
-        Expr::InList(list) => (
-            if list.negated { "notIn" } else { "in" },
-            list.expr.as_ref(),
-            list.list.iter().collect(),
-        ),
-        Expr::Between(range) => (
-            if range.negated {
-                "notBetween"
-            } else {
-                "between"
-            },
-            range.expr.as_ref(),
-            vec![range.low.as_ref(), range.high.as_ref()],
-        ),
         _ => return None,
-    };
-    let Expr::Column(column) = column else {
-        return None;
-    };
-    let field = column
-        .name
-        .strip_prefix("s.")
-        .or_else(|| column.name.strip_prefix("t."))?;
-    let (index, column) = schema.column_with_name(field)?;
-    if column.data_type().is_nested() {
-        return None;
     }
-    let literals = PyList::empty(py);
-    for value in values {
-        let Expr::Literal(literal, _) = value else {
-            return None;
-        };
-        match (column.data_type(), literal) {
-            (DataType::Boolean, ScalarValue::Boolean(Some(value))) => literals.append(*value),
-            (
-                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64,
-                ScalarValue::Int64(Some(value)),
-            ) => literals.append(*value),
-            (
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View,
-                ScalarValue::Utf8(Some(value)) | ScalarValue::Utf8View(Some(value)),
-            ) => literals.append(value),
-            _ => return None,
-        }
-        .ok()?;
-    }
-    let result = PyDict::new(py);
-    result.set_item("method", method).ok()?;
-    result.set_item("index", index).ok()?;
-    result.set_item("field", field).ok()?;
-    result.set_item("literals", literals).ok()?;
     Some(result)
 }

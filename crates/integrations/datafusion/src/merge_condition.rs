@@ -32,10 +32,10 @@ use datafusion::sql::sqlparser::{
     },
     dialect::GenericDialect,
     parser::Parser,
-    tokenizer::{Location, Span, Token},
+    tokenizer::Token,
 };
 use paimon::table::MergeCondition;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
@@ -97,10 +97,9 @@ async fn evaluate_query(statement: Statement, batch: RecordBatch) -> paimon::Res
 // Joined batches have flat field names. Only rewrite references to the
 // two MERGE inputs, never local relations introduced by a nested SELECT.
 #[derive(Default)]
-struct MergeInputs<'a> {
-    keys: Option<&'a HashMap<String, String>>,
+struct MergeInputs {
+    batch_alias: String,
     columns: BTreeSet<String>,
-    replacements: BTreeMap<Span, String>,
     scopes: Vec<Scope>,
 }
 
@@ -124,18 +123,35 @@ fn local_columns(
             .filter(|c| c.contains('.'))
             .collect();
     }
-    query
-        .body
-        .as_select()
-        .into_iter()
-        .flat_map(|s| &s.projection)
-        .filter_map(|item| match item {
+    // Set operations inherit their column names from the left input.
+    let mut body = query.body.as_ref();
+    loop {
+        body = match body {
+            SetExpr::SetOperation { left, .. } => left.as_ref(),
+            SetExpr::Query(inner) => inner.body.as_ref(),
+            _ => break,
+        };
+    }
+    let Some(select) = body.as_select() else {
+        return Vec::new();
+    };
+    let mut columns = Vec::new();
+    for item in &select.projection {
+        match item {
             SelectItem::ExprWithAlias { alias, .. } if alias.value.contains('.') => {
-                Some(normalized(alias))
+                columns.push(normalized(alias));
             }
-            _ => None,
-        })
-        .collect()
+            SelectItem::Wildcard(_) => {
+                let mut scope = Scope::default();
+                for from in &select.from {
+                    collect_names(from, &mut scope);
+                }
+                columns.extend(scope.names.into_iter().filter(|name| name.contains('.')));
+            }
+            _ => {}
+        }
+    }
+    columns
 }
 
 fn collect_names(from: &TableWithJoins, scope: &mut Scope) {
@@ -194,7 +210,7 @@ fn normalized(id: &Ident) -> String {
     }
 }
 
-impl VisitorMut for MergeInputs<'_> {
+impl VisitorMut for MergeInputs {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
@@ -242,43 +258,38 @@ impl VisitorMut for MergeInputs<'_> {
             }
             return ControlFlow::Continue(());
         }
-        let (mut field, span, consumed) = match expr {
-            SqlExpr::CompoundIdentifier(parts) if parts.len() >= 2 && self.is_input(&parts[0]) => (
-                format!("{}.{}", normalized(&parts[0]), parts[1].value),
-                Span::new(parts[0].span.start, parts[1].span.end),
-                2,
-            ),
+        let (field, consumed) = match expr {
+            SqlExpr::CompoundIdentifier(parts) if parts.len() >= 2 && self.is_input(&parts[0]) => {
+                (format!("{}.{}", normalized(&parts[0]), parts[1].value), 2)
+            }
             SqlExpr::CompoundIdentifier(parts)
                 if !parts.is_empty() && self.is_flat_input(&parts[0]) =>
             {
-                (parts[0].value.clone(), parts[0].span, 1)
+                (parts[0].value.clone(), 1)
             }
-            SqlExpr::Identifier(id) if self.is_flat_input(id) => (id.value.clone(), id.span, 1),
+            SqlExpr::Identifier(id) if self.is_flat_input(id) => (id.value.clone(), 1),
             _ => return ControlFlow::Continue(()),
         };
-        if let Some(keys) = self.keys {
-            self.columns.insert(field.clone());
-            if let Some(target) = field.strip_prefix("s.").and_then(|s| keys.get(s)) {
-                field = format!("t.{target}");
+        self.columns.insert(field.clone());
+        let id = Ident::with_quote('"', field);
+        if let SqlExpr::CompoundIdentifier(parts) = expr {
+            // Qualified outer references must remain qualified. Otherwise
+            // a local column named "s.id" can capture a correlated s.id.
+            if consumed == 2 && !self.scopes.is_empty() {
+                parts.splice(..consumed, [Ident::new(&self.batch_alias), id]);
+                return ControlFlow::Continue(());
             }
-            self.replacements.insert(span, field);
-        } else {
-            let id = Ident::with_quote('"', field);
-            // Only the root is an Arrow column. DataFusion resolves the rest
-            // against the struct type of that column.
-            if let SqlExpr::CompoundIdentifier(parts) = expr {
-                if parts.len() > consumed {
-                    parts.splice(..consumed, [id]);
-                    return ControlFlow::Continue(());
-                }
+            if parts.len() > consumed {
+                parts.splice(..consumed, [id]);
+                return ControlFlow::Continue(());
             }
-            *expr = SqlExpr::Identifier(id);
         }
+        *expr = SqlExpr::Identifier(id);
         ControlFlow::Continue(())
     }
 }
 
-impl MergeInputs<'_> {
+impl MergeInputs {
     fn is_input(&self, id: &Ident) -> bool {
         let relation = normalized(id);
         matches!(relation.as_str(), "s" | "t")
@@ -292,7 +303,12 @@ impl MergeInputs<'_> {
     }
 }
 
-fn parse_condition(sql: &str, inputs: &mut MergeInputs<'_>) -> paimon::Result<SqlExpr> {
+fn parse_condition(sql: &str, inputs: &mut MergeInputs) -> paimon::Result<SqlExpr> {
+    inputs.batch_alias = "_merge_batch".into();
+    let lower = sql.to_ascii_lowercase();
+    while lower.contains(&inputs.batch_alias) {
+        inputs.batch_alias.push('_');
+    }
     let mut parser = Parser::new(&GenericDialect)
         .try_with_sql(sql)
         .map_err(invalid)?;
@@ -302,217 +318,140 @@ fn parse_condition(sql: &str, inputs: &mut MergeInputs<'_>) -> paimon::Result<Sq
     Ok(expression)
 }
 
-/// Column dependencies of one ordered MERGE clause. Functions are opaque to the
-/// planner, so it never evaluates user code or materializes assignment values.
+/// The input columns and optional scan filter for a set of ordered MERGE actions.
+/// Workers compile the original conditions against their joined Arrow schema.
 #[derive(Default)]
-pub struct MergeClause {
-    pub condition: Option<String>,
-    pub delete: bool,
-    pub outputs: Vec<String>,
-    pub target_columns: Vec<String>,
-    pub source_columns: Vec<String>,
-    pub has_function: bool,
-}
-
-/// Projections for independent matched joins and the insert anti-join.
-/// Column order follows the input schemas, except for first-assignment order
-/// in the update output. Conditions use the field names after joining.
 pub struct MergePlan {
-    pub update_columns: Vec<String>,
-    pub update_target: Vec<String>,
-    pub update_source: Vec<String>,
-    pub delete_target: Vec<String>,
-    pub delete_source: Vec<String>,
-    pub insert_source: Vec<String>,
-    pub source_projection: Vec<String>,
-    pub matched_conditions: Vec<Option<String>>,
-    pub insert_conditions: Vec<Option<String>>,
-    pub has_delete: bool,
-}
-
-#[derive(Clone, Default)]
-struct Inputs {
-    target: BTreeSet<String>,
-    source: BTreeSet<String>,
-}
-
-impl Inputs {
-    fn conditions(
-        &mut self,
-        clauses: &[MergeClause],
-        keys: &HashMap<String, String>,
-        target: &[String],
-        source: &[String],
-        matched: bool,
-    ) -> paimon::Result<Vec<Option<String>>> {
-        let mut conditions = Vec::with_capacity(clauses.len());
-        for clause in clauses {
-            let Some(sql) = &clause.condition else {
-                conditions.push(None);
-                continue;
-            };
-            let (sql, columns) = plan_condition(sql, keys)?;
-            for column in columns {
-                let (alias, name) = column.split_at(2);
-                if alias == "t." && !matched {
-                    return Err(invalid(format!("WhenNotMatched cannot reference {column}")));
-                }
-                let (fields, needed) = if alias == "t." {
-                    (target, &mut self.target)
-                } else {
-                    (source, &mut self.source)
-                };
-                if !fields.iter().any(|field| field == name) && !needed.contains(name) {
-                    return Err(invalid(format!("unknown column {column}")));
-                }
-                needed.insert(name.to_owned());
-            }
-            conditions.push(Some(sql));
-        }
-        Ok(conditions)
-    }
-
-    fn assignments(&mut self, clause: &MergeClause, target: &[String], source: &[String]) {
-        self.target.extend(clause.target_columns.iter().cloned());
-        self.source.extend(clause.source_columns.iter().cloned());
-        if clause.has_function {
-            self.target.extend(target.iter().cloned());
-            self.source.extend(source.iter().cloned());
-        }
-    }
-
-    fn target_projection(&self, columns: &[String], self_merge: bool) -> Vec<String> {
-        std::iter::once("_ROW_ID".to_string())
-            .chain(
-                columns
-                    .iter()
-                    .filter(|name| {
-                        name.as_str() != "_ROW_ID"
-                            && (self.target.contains(*name)
-                                || (self_merge && self.source.contains(*name)))
-                    })
-                    .cloned(),
-            )
-            .collect()
-    }
+    pub target_columns: BTreeSet<String>,
+    pub source_columns: BTreeSet<String>,
+    pub scan_predicate: Option<paimon::spec::Predicate>,
 }
 
 impl MergePlan {
-    /// Plan once before reading either input. A missing source denotes a
-    /// self-merge on row ID, with one scan serving both SQL aliases.
-    pub fn new(
-        target: &[String],
-        source: Option<&[String]>,
-        on: &[(String, String)],
-        matched: &[MergeClause],
-        inserts: &[MergeClause],
-        read_columns: &[String],
+    /// Plan one set of conditions without evaluating any assignments. Only a
+    /// row-ID self merge can apply an action condition to the input scan.
+    pub fn new<'a>(
+        conditions: impl IntoIterator<Item = Option<&'a str>>,
+        self_merge_schema: Option<&Schema>,
     ) -> paimon::Result<Self> {
-        let self_merge = source.is_none();
-        let source = source.unwrap_or(target);
-        let keys = on.iter().map(|(t, s)| (s.clone(), t.clone())).collect();
-        let mut update = Inputs {
-            target: on.iter().map(|(t, _)| t.clone()).collect(),
-            source: on.iter().map(|(_, s)| s.clone()).collect(),
-        };
-        let mut insert = Inputs {
-            source: update.source.clone(),
-            ..Default::default()
-        };
-        let matched_conditions = update.conditions(matched, &keys, target, source, true)?;
-        let insert_conditions =
-            insert.conditions(inserts, &HashMap::new(), target, source, false)?;
-        // DELETE must check preceding UPDATE conditions, but never reads SET values.
-        let delete = update.clone();
-        let mut update_columns = Vec::new();
-        let mut assigned = HashMap::new();
-        let mut updates = 0;
-        for clause in matched.iter().filter(|c| !c.delete) {
-            updates += 1;
-            for name in &clause.outputs {
-                let count = assigned.entry(name).or_insert(0);
-                if *count == 0 {
-                    update_columns.push(name.clone());
+        let mut inputs = MergeInputs::default();
+        let conditions: Vec<_> = conditions.into_iter().collect();
+        // An unconditional action can match every file.
+        let mut pushdown = self_merge_schema
+            .filter(|_| !conditions.is_empty() && conditions.iter().all(Option::is_some))
+            .and_then(SelfMergeFilter::new);
+        for sql in conditions.into_iter().flatten() {
+            let expr = parse_condition(sql, &mut inputs)?;
+            if let Some(filter) = &mut pushdown {
+                if filter.add(expr).is_none() {
+                    pushdown = None;
                 }
-                *count += 1;
-            }
-            if self_merge && !read_columns.is_empty() {
-                update.assignments(clause, read_columns, &[]);
-            } else {
-                update.assignments(clause, target, source);
             }
         }
-        // Keep the original value when only some UPDATEs assign a column.
-        for (name, count) in assigned {
-            if count < updates {
-                update.target.insert(name.clone());
+        let mut plan = Self::default();
+        for column in inputs.columns {
+            if let Some(field) = column.strip_prefix("t.") {
+                plan.target_columns.insert(field.to_owned());
+            } else if let Some(field) = column.strip_prefix("s.") {
+                plan.source_columns.insert(field.to_owned());
             }
         }
-        for clause in inserts {
-            insert.assignments(clause, &[], source);
-        }
-        let project = |inputs: &Inputs| {
-            source
-                .iter()
-                .filter(|name| inputs.source.contains(*name))
-                .cloned()
-                .collect()
-        };
-        let source_projection = source
-            .iter()
-            .filter(|name| update.source.contains(*name) || insert.source.contains(*name))
-            .cloned()
-            .collect();
-        Ok(Self {
-            update_columns,
-            update_target: update.target_projection(target, self_merge),
-            update_source: project(&update),
-            delete_target: delete.target_projection(target, self_merge),
-            delete_source: project(&delete),
-            insert_source: project(&insert),
-            source_projection,
-            matched_conditions,
-            insert_conditions,
-            has_delete: matched.iter().any(|c| c.delete),
-        })
+        plan.scan_predicate = pushdown.map(|filter| paimon::spec::Predicate::or(filter.actions));
+        Ok(plan)
     }
 }
 
-// Bind coalesced join keys after recording the original dependencies.
-fn plan_condition(
-    sql: &str,
-    keys: &HashMap<String, String>,
-) -> paimon::Result<(String, Vec<String>)> {
-    let mut inputs = MergeInputs {
-        keys: Some(keys),
-        ..Default::default()
-    };
-    parse_condition(sql, &mut inputs)?;
-    // Preserve original literals and comments. Token spans use character
-    // positions, so translate them to byte offsets in a single forward pass.
-    let mut chars = sql.chars();
-    let mut cursor = Location::new(1, 1);
-    let mut offset = |position: Location| -> paimon::Result<usize> {
-        while cursor < position {
-            match chars.next() {
-                Some('\n') => cursor = Location::new(cursor.line + 1, 1),
-                Some(_) => cursor.column += 1,
-                None => return Err(invalid("Invalid identifier span")),
+struct SelfMergeFilter {
+    state: datafusion::execution::context::SessionState,
+    schema: datafusion::common::DFSchema,
+    fields: Vec<paimon::spec::DataField>,
+    actions: Vec<paimon::spec::Predicate>,
+}
+
+impl SelfMergeFilter {
+    fn new(schema: &Schema) -> Option<Self> {
+        let fields = schema
+            .fields
+            .iter()
+            .map(|f| f.as_ref().clone())
+            .collect::<Vec<_>>();
+        Some(Self {
+            state: SessionContext::new().state(),
+            schema: schema.clone().try_into().ok()?,
+            fields: paimon::arrow::arrow_fields_to_paimon(&fields).ok()?,
+            actions: Vec::new(),
+        })
+    }
+
+    fn add(&mut self, mut expr: SqlExpr) -> Option<()> {
+        use datafusion::sql::sqlparser::ast::ExprWithAlias;
+        // Both aliases identify the same row. Only convert simple references,
+        // and leave all subqueries to the joined-batch evaluator.
+        struct SelfColumns;
+        impl VisitorMut for SelfColumns {
+            type Break = ();
+            fn pre_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+                ControlFlow::Break(())
+            }
+            fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<()> {
+                if let SqlExpr::Identifier(id) = expr {
+                    let Some(name) = id
+                        .value
+                        .strip_prefix("s.")
+                        .or_else(|| id.value.strip_prefix("t."))
+                    else {
+                        return ControlFlow::Break(());
+                    };
+                    *id = Ident::with_quote('"', name);
+                }
+                ControlFlow::Continue(())
             }
         }
-        Ok(sql.len() - chars.as_str().len())
-    };
-    let mut bound = String::with_capacity(sql.len());
-    let mut previous = 0;
-    for (span, field) in inputs.replacements {
-        bound.push_str(&sql[previous..offset(span.start)?]);
-        bound.push('"');
-        bound.push_str(&field.replace('"', "\"\""));
-        bound.push('"');
-        previous = offset(span.end)?;
+        if expr.visit(&mut SelfColumns).is_break() {
+            return None;
+        }
+        let expr = self
+            .state
+            .create_logical_expr_from_sql_expr(ExprWithAlias { expr, alias: None }, &self.schema)
+            .ok()?;
+        self.actions.push(self.translate(&expr)?);
+        Some(())
     }
-    bound.push_str(&sql[previous..]);
-    Ok((bound, inputs.columns.into_iter().collect()))
+
+    fn translate(&self, expr: &Expr) -> Option<paimon::spec::Predicate> {
+        use datafusion::logical_expr::Operator;
+        use paimon::spec::Predicate;
+        // Keep wide OR chains flat. Decline the entire filter if any action
+        // requires a residual, including out-of-range integer comparisons.
+        if let Expr::BinaryExpr(binary) = expr {
+            if matches!(binary.op, Operator::And | Operator::Or) {
+                let mut pending = vec![expr];
+                let mut children = Vec::new();
+                while let Some(child) = pending.pop() {
+                    if let Expr::BinaryExpr(node) = child {
+                        if node.op == binary.op {
+                            pending.push(node.right.as_ref());
+                            pending.push(node.left.as_ref());
+                            continue;
+                        }
+                    }
+                    children.push(self.translate(child)?);
+                }
+                return Some(if binary.op == Operator::And {
+                    Predicate::and(children)
+                } else {
+                    Predicate::or(children)
+                });
+            }
+        }
+        let result =
+            crate::filter_pushdown::analyze_filters(std::slice::from_ref(expr), &self.fields, true);
+        if result.requires_residual {
+            None
+        } else {
+            result.pushed_predicate
+        }
+    }
 }
 
 /// Compile a SQL condition over `t.<column>` and `s.<column>` Arrow fields.
@@ -523,15 +462,20 @@ pub async fn compile_merge_condition(
     schema: SchemaRef,
 ) -> paimon::Result<MergeCondition> {
     // Plan the parsed expression directly, without serializing SQL on the local path.
+    let mut inputs = MergeInputs::default();
+    let condition = parse_condition(&sql, &mut inputs)?;
     let mut query = Parser::new(&GenericDialect)
-        .try_with_sql("SELECT * FROM _merge_batch")
+        .try_with_sql(&format!(
+            "SELECT * FROM _merge_batch AS {}",
+            inputs.batch_alias
+        ))
         .map_err(invalid)?
         .parse_query()
         .map_err(invalid)?;
     let SetExpr::Select(select) = query.body.as_mut() else {
         unreachable!()
     };
-    select.selection = Some(parse_condition(&sql, &mut MergeInputs::default())?);
+    select.selection = Some(condition);
     let statement = Statement::Statement(Box::new(SqlStatement::Query(query)));
     let context = SessionContext::new();
     context
@@ -561,7 +505,7 @@ pub async fn compile_merge_condition(
                         if !column
                             .relation
                             .as_ref()
-                            .is_some_and(|q| q.table() == "_merge_batch")
+                            .is_some_and(|q| q.table() == inputs.batch_alias)
                         {
                             return Ok(TreeNodeRecursion::Continue);
                         }
@@ -657,28 +601,22 @@ mod tests {
     }
 
     #[test]
-    fn bind_only_column_references() {
-        let keys = std::collections::HashMap::from([("id".to_string(), "key".to_string())]);
-        let (sql, columns) = super::plan_condition(
-            r#"s.id = "t.key" AND s."Text" = 's.id' /* t.absent */"#,
-            &keys,
-        )
-        .unwrap();
-        assert_eq!(columns, ["s.Text", "s.id", "t.key"]);
+    fn plan_only_column_references() {
+        let sql = r#"s.id = "t.key" AND s."Text" = 's.id' /* t.absent */"#;
+        let plan = MergePlan::new([Some(sql)], None).unwrap();
         assert_eq!(
-            sql,
-            r#""t.key" = "t.key" AND "s.Text" = 's.id' /* t.absent */"#
+            plan.source_columns,
+            BTreeSet::from(["Text".into(), "id".into()])
         );
+        assert_eq!(plan.target_columns, BTreeSet::from(["key".into()]));
         let escaped = "/* 城市 */\ns.\"a\"\"\"\"b\" = 'a\x27\x27\x27\x27b'";
-        let (sql, columns) = plan_condition(escaped, &keys).unwrap();
-        assert_eq!(columns, ["s.a\"\"b"]);
-        assert_eq!(sql, escaped.replace("s.\"", "\"s."));
-        assert!(super::plan_condition("s.id > 0; SELECT 1", &keys).is_err());
+        let plan = MergePlan::new([Some(escaped)], None).unwrap();
+        assert_eq!(plan.source_columns, BTreeSet::from(["a\"\"b".into()]));
+        assert!(MergePlan::new([Some("s.id > 0; SELECT 1")], None).is_err());
     }
 
     #[tokio::test]
     async fn nested_join_order_by_and_quoted_local_columns_are_not_merge_keys() {
-        let keys = HashMap::from([("id".into(), "key".into())]);
         let input = batch(&["t.key"], &[vec![Some(1), Some(2)]]);
         for sql in [
             "EXISTS (SELECT 1 FROM ((VALUES (1)) AS s(id) CROSS JOIN (VALUES (9)) AS x(k)) WHERE s.id = 2)",
@@ -687,14 +625,29 @@ mod tests {
             r#"EXISTS (SELECT 1 FROM (SELECT 1 AS "s.id") AS x WHERE "s.id" = 2)"#,
             r#"EXISTS (WITH x("s.id") AS (VALUES (1)) SELECT 1 FROM x WHERE "s.id" = 2)"#,
         ] {
-            let (bound, columns) = plan_condition(sql, &keys).unwrap();
-            assert!(columns.is_empty(), "{bound}");
-            let condition = compile_merge_condition(bound, input.schema()).await.unwrap();
+            let plan = MergePlan::new([Some(sql)], None).unwrap();
+            assert!(plan.source_columns.is_empty() && plan.target_columns.is_empty(), "{sql}");
+            let condition = compile_merge_condition(sql.into(), input.schema()).await.unwrap();
             assert!(condition.source_columns.is_empty(), "{sql}");
             assert!(condition.target_columns.is_empty(), "{sql}");
             let result = (condition.evaluate)(input.clone()).await.unwrap();
             assert_eq!(result.true_count(), 0, "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn correlated_reference_is_distinct_from_a_local_dotted_name() {
+        let input = batch(&["s.id"], &[vec![Some(1), Some(2)]]);
+        let sql = r#"EXISTS (SELECT 1 FROM (VALUES (99)) AS x("s.id") WHERE s.id = 99)"#;
+        let condition = compile_merge_condition(sql.into(), input.schema())
+            .await
+            .unwrap();
+        assert_eq!(condition.source_columns, ["id"]);
+        assert_eq!((condition.evaluate)(input).await.unwrap().true_count(), 0);
+
+        let sql = r#"EXISTS (SELECT 1 FROM (SELECT * FROM (VALUES (99)) AS x("s.absent")) AS y WHERE "s.absent" = 99)"#;
+        let plan = MergePlan::new([Some(sql)], None).unwrap();
+        assert!(plan.source_columns.is_empty());
     }
 
     #[tokio::test]
@@ -713,15 +666,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.iter().collect::<Vec<_>>(), [Some(true), Some(false)]);
-        let keys = HashMap::from([("id".into(), "key".into())]);
-        let (_, columns) = plan_condition(sql, &keys).unwrap();
-        assert_eq!(columns, ["t.id"]);
-        let (_, columns) = plan_condition(
-            "EXISTS (SELECT 1 FROM (VALUES (1)) AS x(s) WHERE s.id = 2)",
-            &keys,
-        )
-        .unwrap();
-        assert_eq!(columns, ["s.id"]);
+        let plan = MergePlan::new([Some(sql)], None).unwrap();
+        assert_eq!(plan.target_columns, BTreeSet::from(["id".into()]));
+        let sql = "EXISTS (SELECT 1 FROM (VALUES (1)) AS x(s) WHERE s.id = 2)";
+        assert_eq!(
+            MergePlan::new([Some(sql)], None).unwrap().source_columns,
+            BTreeSet::from(["id".into()])
+        );
     }
 
     // Runs on a current-thread runtime: condition evaluation must await its
