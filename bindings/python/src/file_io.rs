@@ -429,11 +429,26 @@ impl PyFileIO {
         }
     }
 
-    fn new_input_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyBlobInputStream> {
+    /// A listed file's full size lets each cursor open without another metadata request.
+    #[pyo3(signature = (path, *, file_size=None))]
+    fn new_input_stream(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        file_size: Option<u64>,
+    ) -> PyResult<PyBlobInputStream> {
         if path.ends_with(char::is_whitespace) {
             return Err(PyValueError::new_err("File path ends with whitespace"));
         }
-        let status = self.get_file_status(py, path)?.0;
+        let status = match file_size {
+            Some(size) => FileStatus {
+                size,
+                path: path.to_owned(),
+                is_dir: false,
+                last_modified: None,
+            },
+            None => self.get_file_status(py, path)?.0,
+        };
         if status.is_dir {
             return Err(pyo3::exceptions::PyIsADirectoryError::new_err(status.path));
         }
