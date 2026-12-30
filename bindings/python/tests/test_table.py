@@ -1741,3 +1741,26 @@ def test_source_file_io_without_a_table(tmp_path):
         assert stream.read(3) == b"cde"
     with pytest.raises(FileNotFoundError):
         io.get_file_status(str(tmp_path / "absent"))
+
+
+def test_known_size_input_streams_share_blocks_and_keep_separate_cursors(tmp_path):
+    from pypaimon_rust import FileIO
+
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"0123456789")
+    io = FileIO.from_path(str(tmp_path), options={
+        "local-cache.enabled": "true",
+        "local-cache.max-size": "1mb",
+        "local-cache.block-size": "4",
+        "local-cache.whitelist": "data",
+    })
+    with io.new_input_stream(str(source), file_size=10) as first:
+        first.seek(3)
+        assert first.read(4) == b"3456"
+        # Only cached blocks can satisfy reads once the underlying file is gone.
+        source.unlink()
+        with io.new_input_stream(str(source), file_size=10) as second:
+            assert second.read(6) == b"012345"
+            assert first.tell() == 7
+            assert second.seek(-6, 2) == 4
+            assert second.read(4) == b"4567"
