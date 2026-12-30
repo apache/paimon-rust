@@ -222,7 +222,13 @@ async fn execute_update_once(
         extract_set_assignments(update, table, target, enable_ident_normalization)?;
 
     // 2. Plan the target rows with filtering, ordering, and limit.
-    let table_ref = update.table.to_string();
+    // Quote every component to preserve case and catalog names such as "table".
+    let table_ref = target
+        .to_vec()
+        .iter()
+        .map(|part| quote_identifier(part))
+        .collect::<Vec<_>>()
+        .join(".");
 
     let select_parts: Vec<String> =
         std::iter::once("\"_ROW_ID\"".to_string())
@@ -237,7 +243,7 @@ async fn execute_update_once(
         update.limit.as_ref(),
     );
 
-    let alias = dml_table_alias(ctx.ctx(), &table_ref);
+    let alias = quote_identifier(target.table());
     let select_clause = select_parts.join(", ");
     let query_sql = format!(
         "SELECT {select_clause} FROM (SELECT * FROM {table_ref}{selection_clause}) AS {alias}"
