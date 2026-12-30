@@ -386,3 +386,195 @@ async fn aggregation_unsupported_retract_aborts_already_written_outputs() {
         Some(2)
     );
 }
+
+async fn keytime_table(user_sequence: bool) -> Table {
+    use paimon::spec::{DataField, MapType, RowType};
+    let string = DataType::VarChar(VarCharType::string_type());
+    let map = DataType::Map(MapType::new(
+        string.clone(),
+        DataType::Row(RowType::new(vec![
+            DataField::new(2, "v".into(), DataType::Int(IntType::new())),
+            DataField::new(3, "ts".into(), string),
+        ])),
+    ));
+    let mut schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("m", map)
+        .column(
+            "amount",
+            DataType::Decimal(paimon::spec::DecimalType::new(2, 0).unwrap()),
+        )
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("merge-engine", "aggregation")
+        .option("fields.amount.aggregate-function", "sum");
+    if !user_sequence {
+        schema = schema.option("fields.m.aggregate-function", "merge_map_with_keytime");
+    } else {
+        schema = schema
+            .column("seq", DataType::Int(IntType::new()))
+            .option(
+                "fields.default-aggregate-function",
+                "merge_map_with_keytime",
+            )
+            .option("sequence.field", "seq");
+    }
+    table_with_schema(TableSchema::new(0, &schema.build().unwrap())).await
+}
+
+fn keytime_rows(table: &Table, json: &str) -> RecordBatch {
+    let schema = paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    arrow_json::ReaderBuilder::new(schema)
+        .build(json.as_bytes())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+}
+
+async fn check_keytime(table: &Table, expected: &str) {
+    let expected = keytime_rows(table, expected);
+    for after_compact in [false, true] {
+        if after_compact {
+            compact(table).await;
+        }
+        let actual = read(table, None).await;
+        assert_eq!(actual.len(), 1);
+        assert_eq!(
+            actual[0].columns(),
+            expected.columns(),
+            "after_compact={after_compact}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn aggregation_keytime_removal_reaches_previous_files() {
+    let initial = r#"{"id":1,"m":{"tag":{"v":10,"ts":"010"},"keep":{"v":1,"ts":"001"}}}"#;
+    let update = r#"{"id":1,"m":{"tag":{"v":20,"ts":"020"}},"amount":-1}"#;
+    let remove = r#"{"id":1,"m":{"tag":null},"amount":99}"#;
+    let low = r#"{"id":1,"m":{"tag":{"v":5,"ts":"005"}},"amount":1}"#;
+    let high = r#"{"id":1,"m":{"tag":{"v":30,"ts":"030"}},"amount":1}"#;
+    // Summing the suffix [remove, low] separately would overflow DECIMAL(2,0).
+    for (events, expected) in [
+        (
+            vec![initial, update, remove],
+            r#"{"id":1,"m":{"keep":{"v":1,"ts":"001"}},"amount":98}"#,
+        ),
+        (
+            vec![initial, update, remove, low],
+            r#"{"id":1,"m":{"keep":{"v":1,"ts":"001"},"tag":{"v":5,"ts":"005"}},"amount":99}"#,
+        ),
+        (
+            vec![initial, update, low],
+            r#"{"id":1,"m":{"tag":{"v":20,"ts":"020"},"keep":{"v":1,"ts":"001"}},"amount":0}"#,
+        ),
+        (
+            vec![initial, update, remove, high],
+            r#"{"id":1,"m":{"keep":{"v":1,"ts":"001"},"tag":{"v":30,"ts":"030"}},"amount":99}"#,
+        ),
+    ] {
+        // Each bit chooses whether to commit after that event.
+        for cuts in 0..1 << (events.len() - 1) {
+            let table = keytime_table(false).await;
+            let batch = keytime_rows(&table, &events.join("\n"));
+            let mut start = 0;
+            for end in 1..=events.len() {
+                if end == events.len() || cuts & (1 << (end - 1)) != 0 {
+                    write_batch(&table, &batch.slice(start, end - start)).await;
+                    start = end;
+                }
+            }
+            check_keytime(&table, expected).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn aggregation_keytime_removal_respects_user_sequence() {
+    let table = keytime_table(true).await;
+    let old = keytime_rows(
+        &table,
+        r#"{"id":1,"seq":3,"m":{"tag":{"v":10,"ts":"010"}}}"#,
+    );
+    let patch = keytime_rows(
+        &table,
+        r#"
+        {"id":1,"seq":5,"m":{"tag":{"v":5,"ts":"005"}}}
+        {"id":1,"seq":1,"m":{"tag":{"v":20,"ts":"020"}}}
+        {"id":1,"seq":4,"m":{"tag":null}}
+    "#,
+    );
+    write_batch(&table, &old).await;
+    write_batch(&table, &patch).await;
+    check_keytime(&table, r#"{"id":1,"seq":5,"m":{"tag":{"v":5,"ts":"005"}}}"#).await;
+}
+
+#[tokio::test]
+async fn aggregation_keytime_removal_between_buffered_updates() {
+    let table = keytime_table(true).await;
+    let removal = keytime_rows(&table, r#"{"id":1,"seq":3,"m":{"tag":null}}"#);
+    let updates = keytime_rows(
+        &table,
+        r#"
+        {"id":1,"seq":5,"m":{"tag":{"v":5,"ts":"005"}}}
+        {"id":1,"seq":1,"m":{"tag":{"v":20,"ts":"020"}}}
+    "#,
+    );
+    write_batch(&table, &removal).await;
+    write_batch(&table, &updates).await;
+    check_keytime(&table, r#"{"id":1,"seq":5,"m":{"tag":{"v":5,"ts":"005"}}}"#).await;
+}
+
+#[tokio::test]
+async fn aggregation_keytime_shares_runs_across_keys() {
+    let table = keytime_table(false).await;
+    let updates = keytime_rows(
+        &table,
+        r#"
+        {"id":2,"m":{"tag":{"v":1,"ts":"001"}}}
+        {"id":1,"m":{"tag":{"v":1,"ts":"001"}}}
+        {"id":2,"m":{"tag":null}}
+        {"id":1,"m":{"tag":null}}
+        {"id":3,"m":{"tag":{"v":2,"ts":"002"}}}
+        {"id":3,"m":{"tag":{"v":3,"ts":null}}}
+    "#,
+    );
+    write_batch(&table, &updates).await;
+    assert_eq!(compact(&table).await.files_removed, 2);
+    let expected = keytime_rows(
+        &table,
+        r#"
+        {"id":1,"m":{}}
+        {"id":2,"m":{}}
+        {"id":3,"m":{"tag":{"v":2,"ts":"002"}}}
+    "#,
+    );
+    let actual = read(&table, None).await;
+    assert_eq!(actual[0].columns(), expected.columns());
+}
+
+#[tokio::test]
+async fn aggregation_keytime_bounds_runs_per_flush() {
+    let table = keytime_table(false).await;
+    let updates = keytime_rows(&table, &"{\"id\":1,\"m\":{\"tag\":null}}\n".repeat(257));
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    writer.write_arrow_batch(&updates).await.unwrap();
+    let err = writer.prepare_commit().await.unwrap_err();
+    assert!(err.to_string().contains("overlapping sorted runs"), "{err}");
+}
+
+#[tokio::test]
+async fn aggregation_keytime_same_sequence_stays_in_one_run() {
+    let table = keytime_table(true).await;
+    let row = r#"{"id":1,"seq":1,"m":{"tag":{"v":1,"ts":"001"}}}"#;
+    write_batch(
+        &table,
+        &keytime_rows(&table, &format!("{row}\n").repeat(257)),
+    )
+    .await;
+    assert_eq!(compact(&table).await.files_removed, 1);
+    let actual = read(&table, None).await;
+    assert_eq!(actual[0].columns(), keytime_rows(&table, row).columns());
+}

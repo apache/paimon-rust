@@ -44,7 +44,7 @@ use crate::table::sort_merge::{
     MergeRow, PartialUpdateMergeFunction,
 };
 use crate::Result;
-use arrow_array::{Array, BooleanArray, Int64Array, Int8Array, RecordBatch, UInt32Array};
+use arrow_array::{Array, BooleanArray, Int64Array, Int8Array, MapArray, RecordBatch, UInt32Array};
 use arrow_ord::sort::{lexsort_to_indices, SortColumn, SortOptions};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
@@ -329,7 +329,9 @@ impl KeyValueFileWriter {
         //   FirstRow      → keep first row per key group (lowest seq)
         //   PartialUpdate → per column, keep the latest non-null value
         //   SparseUpdate  → per column, keep the latest supplied value
-        //   Aggregation   → apply per-field aggregators in sequence order
+        //   Aggregation   → merge the safe prefix and write any remaining
+        //                   keytime events to separate sorted runs
+        let mut extra_runs = Vec::new();
         let (data_batch, data_seq, data_indices): (_, Arc<dyn Array>, _) = match self
             .config
             .merge_engine
@@ -342,8 +344,12 @@ impl KeyValueFileWriter {
                 (merged, merged_seq, identity)
             }
             MergeEngine::Aggregation => {
-                let (merged, merged_seq) =
-                    self.merge_aggregation_rows(&combined, seq_array.as_ref(), &sorted_indices)?;
+                let (merged, merged_seq) = self.merge_aggregation_rows(
+                    &combined,
+                    seq_array.as_ref(),
+                    &sorted_indices,
+                    &mut extra_runs,
+                )?;
                 let identity =
                     UInt32Array::from_iter_values(0..u32::try_from(merged.num_rows()).unwrap());
                 (merged, merged_seq, identity)
@@ -371,6 +377,18 @@ impl KeyValueFileWriter {
             .write_indexed_files(&data_batch, data_seq.as_ref(), &data_indices, false)
             .await?;
         self.written_files.extend(files);
+
+        for indices in extra_runs {
+            let files = self
+                .write_indexed_files(
+                    &combined,
+                    seq_array.as_ref(),
+                    &UInt32Array::from(indices),
+                    false,
+                )
+                .await?;
+            self.written_files.extend(files);
+        }
 
         if self.config.input_changelog {
             let files = self
@@ -594,11 +612,48 @@ impl KeyValueFileWriter {
         Ok((batch, Int64Array::from(merged_sequences)))
     }
 
+    /// A key removal must reach earlier files. Folding [update, remove]
+    /// loses the removal, and folding [remove, update] lets an older value
+    /// with a higher timestamp win again. Keep at least one row in the main
+    /// run and replay any remaining events with their original sequences.
+    fn aggregation_prefix_len(
+        &self,
+        batch: &RecordBatch,
+        maps: &[&MapArray],
+        rows: &[MergeRow],
+    ) -> usize {
+        if rows.len() == 1 || maps.is_empty() {
+            return rows.len();
+        }
+        // A removal from another file can sort between two distinct user
+        // sequences. The group is sorted, so comparing its endpoints suffices.
+        if self.config.sequence_field_indices.iter().any(|&idx| {
+            let seq = batch.column(idx);
+            seq.slice(rows[0].row_idx, 1).as_ref()
+                != seq.slice(rows[rows.len() - 1].row_idx, 1).as_ref()
+        }) {
+            return 1;
+        }
+        rows.iter()
+            .position(|row| {
+                maps.iter().any(|map| {
+                    let i = row.row_idx;
+                    let offsets = map.value_offsets();
+                    map.is_valid(i)
+                        && map.values().null_count() > 0
+                        && (offsets[i]..offsets[i + 1]).any(|j| map.values().is_null(j as usize))
+                })
+            })
+            .unwrap_or(rows.len())
+            .max(1)
+    }
+
     fn merge_aggregation_rows(
         &self,
         batch: &RecordBatch,
         seq_array: &dyn Array,
         sorted_indices: &UInt32Array,
+        extra_runs: &mut Vec<Vec<u32>>,
     ) -> Result<(RecordBatch, Arc<dyn Array>)> {
         let schema = batch.schema();
         let value_kind_idx = schema
@@ -638,6 +693,22 @@ impl KeyValueFileWriter {
             &self.config.primary_keys,
             &sequence_fields,
         )?;
+        let config = AggregationConfig::new(&self.config.table_options);
+        let keytime_maps: Vec<_> = output_indices
+            .iter()
+            .filter_map(|&idx| {
+                let map = batch.column(idx).as_any().downcast_ref::<MapArray>()?;
+                let name = schema.field(idx).name();
+                let function = config
+                    .agg_function_for_field(name)
+                    .or_else(|| config.default_agg_function());
+                (function == Some("merge_map_with_keytime")
+                    && (!sequence_fields.is_empty() || map.values().null_count() > 0)
+                    && !self.config.primary_keys.contains(name)
+                    && !self.config.sequence_field_indices.contains(&idx))
+                .then_some(map)
+            })
+            .collect();
         let rows: Vec<_> = sorted_indices
             .values()
             .iter()
@@ -665,11 +736,32 @@ impl KeyValueFileWriter {
             {
                 end += 1;
             }
-            if end - start == 1 {
+            let prefix_end =
+                start + self.aggregation_prefix_len(batch, &keytime_maps, &rows[start..end]);
+            if prefix_end < end {
+                let limit = super::table_read::MAX_MERGE_INPUT_STREAMS;
+                if end - prefix_end >= limit {
+                    return Err(crate::Error::Unsupported {
+                        message: format!("merge_map_with_keytime needs more than {limit} overlapping sorted runs for one key in a single flush"),
+                    });
+                }
+                // Validate the whole group as before, including unsupported retractions.
+                let group = rows[start..end].iter().collect::<Vec<_>>();
+                merge.merge_ordered(&group, &buffers, &output_indices, &output_schema)?;
+                // Share each extra run across keys in PK order. An independently
+                // reduced suffix could change other aggregates (e.g. decimal sum).
+                for (run, &index) in sorted_indices.values()[prefix_end..end].iter().enumerate() {
+                    if run == extra_runs.len() {
+                        extra_runs.push(Vec::new());
+                    }
+                    extra_runs[run].push(index);
+                }
+            }
+            if prefix_end - start == 1 {
                 merged.keep(rows[start].row_idx);
                 merged_kinds.push(rows[start].value_kind);
             } else {
-                let group = rows[start..end].iter().collect::<Vec<_>>();
+                let group = rows[start..prefix_end].iter().collect::<Vec<_>>();
                 let (row, delete) =
                     merge.merge_ordered(&group, &buffers, &output_indices, &output_schema)?;
                 merged.push(row);
@@ -681,7 +773,7 @@ impl KeyValueFileWriter {
             }
             // Java retains the last row in sequence-field order, which need not
             // have the largest arrival sequence number.
-            last_indices.push(sorted_indices.value(end - 1));
+            last_indices.push(sorted_indices.value(prefix_end - 1));
             start = end;
         }
         let arrow_error = |e: arrow_schema::ArrowError| crate::Error::DataInvalid {
@@ -1936,7 +2028,7 @@ mod tests {
                     writer.merge_partial_update_rows(&batch, &sequence, &sorted)
                 }
                 MergeEngine::Aggregation => {
-                    writer.merge_aggregation_rows(&batch, &sequence, &sorted)
+                    writer.merge_aggregation_rows(&batch, &sequence, &sorted, &mut Vec::new())
                 }
                 _ => unreachable!(),
             }
@@ -2003,7 +2095,7 @@ mod tests {
                     writer.merge_partial_update_rows(&batch, &sequence, &sorted)
                 }
                 MergeEngine::Aggregation => {
-                    writer.merge_aggregation_rows(&batch, &sequence, &sorted)
+                    writer.merge_aggregation_rows(&batch, &sequence, &sorted, &mut Vec::new())
                 }
                 _ => unreachable!(),
             }
