@@ -54,6 +54,11 @@ pub struct VectorIndexOptions {
 }
 
 impl CoreOptions<'_> {
+    // Like Java, classify persisted types independently of installed readers.
+    pub(crate) fn is_vector_index_type(kind: &str) -> bool {
+        vector(kind)
+    }
+
     /// Declared implementation identifiers, in deterministic order.
     pub fn global_index_types(&self) -> Vec<String> {
         let mut types = self

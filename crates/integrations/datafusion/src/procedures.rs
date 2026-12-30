@@ -92,8 +92,8 @@ use paimon::api::{
 use paimon::catalog::{Catalog, Identifier, RESTCatalog};
 use paimon::spec::{CoreOptions, DataType, Datum, Predicate, PredicateBuilder, Snapshot};
 use paimon::table::{
-    normalize_global_index_type, BranchManager, ChangelogManager, CompactMetrics, ConsumerManager,
-    Instant, SnapshotManager, Table, TagManager, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP,
+    BranchManager, ChangelogManager, CompactMetrics, ConsumerManager, Instant, SnapshotManager,
+    Table, TagManager,
 };
 
 use crate::error::to_datafusion_error;
@@ -1441,23 +1441,15 @@ async fn proc_drop_global_index(
 ) -> DFResult<DataFrame> {
     let table = get_table(catalog, catalog_name, args).await?;
     let index_column = require_arg(args, "index_column")?;
-    let index_type_arg = args
+    let index_type = args
         .get("index_type")
         .map(String::as_str)
         .unwrap_or(DEFAULT_GLOBAL_INDEX_TYPE);
-    let index_type = normalize_index_type(index_type_arg);
-    let index_type = index_type.as_str();
-    if normalize_global_index_type(index_type).is_none() {
-        // Echo the raw argument, not the normalized one, so a typo stays visible.
-        return Err(DataFusionError::NotImplemented(format!(
-            "unsupported global index type '{index_type_arg}'; supported: {SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP}"
-        )));
-    }
     let dry_run = bool_arg(args, "dry_run")?;
 
     let mut builder = table.new_global_index_drop_builder();
     builder.with_index_column(index_column);
-    builder.with_index_type(index_type);
+    builder.with_index_type(&normalize_index_type(index_type));
     builder.with_dry_run(dry_run);
     if let Some(partitions) = args.get("partitions") {
         builder
@@ -2715,8 +2707,7 @@ mod tests {
         assert_eq!(normalize_index_type("IVF-FLAT"), "ivf-flat");
         assert_eq!(normalize_index_type("Ivf-Pq"), "ivf-pq");
         assert_eq!(normalize_index_type("DiskANN"), "diskann");
-        // Already canonical values are returned unchanged, and an unknown type
-        // is normalized but not rewritten -- the caller still rejects it.
+        // Already canonical values are returned unchanged.
         assert_eq!(normalize_index_type("ivf-flat"), "ivf-flat");
         assert_eq!(normalize_index_type(" Full-Text "), "full-text");
     }

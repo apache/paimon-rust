@@ -51,7 +51,7 @@ pub(crate) fn find_index_field<'a>(table: &'a Table, column: &str) -> Result<&'a
         })
 }
 
-pub(crate) fn validate_vector_field(field: &DataField, index_name: &str) -> Result<()> {
+pub(crate) fn is_vector_field(field: &DataField) -> bool {
     let is_array_float = matches!(
         field.data_type(),
         DataType::Array(array) if matches!(array.element_type(), DataType::Float(_))
@@ -60,7 +60,11 @@ pub(crate) fn validate_vector_field(field: &DataField, index_name: &str) -> Resu
         field.data_type(),
         DataType::Vector(vector) if matches!(vector.element_type(), DataType::Float(_))
     );
-    if !is_array_float && !is_vector_float {
+    is_array_float || is_vector_float
+}
+
+pub(crate) fn validate_vector_field(field: &DataField, index_name: &str) -> Result<()> {
+    if !is_vector_field(field) {
         return Err(Error::DataInvalid {
             message: format!(
                 "{index_name} index requires ARRAY<FLOAT> or VECTOR<FLOAT> column, got {:?} for column '{}'",

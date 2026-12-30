@@ -559,6 +559,7 @@ impl RoutedSearch<'_> {
                         }
                     }
                     let shard = VectorIndexWork {
+                        extra_files: vec![],
                         proven: None,
                         entry: entry.clone(),
                         centroid_files: vec![],

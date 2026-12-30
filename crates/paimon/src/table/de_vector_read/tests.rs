@@ -1027,12 +1027,12 @@ async fn raw_search_without_files_uses_the_configured_indexer_default() {
 }
 
 #[tokio::test]
-async fn mixed_vector_formats_fail_before_opening_files() {
+async fn unregistered_vector_type_fails_before_opening_files() {
     let file_io = FileIOBuilder::new("memory").build().unwrap();
     let fields = vec![make_field(2, "embedding")];
     let entries = [
         make_vector_entry("missing-flat", IVF_FLAT_IDENTIFIER, FileKind::Add, 2),
-        make_vector_entry("missing-diskann", "diskann", FileKind::Add, 2),
+        make_vector_entry("missing-plugin", "unknown-plugin", FileKind::Add, 2),
     ];
     let query = VectorSearch::new(vec![1.0, 0.0], 1, "embedding".to_string()).unwrap();
     let error = evaluate_vector_search(
@@ -1042,13 +1042,16 @@ async fn mixed_vector_formats_fail_before_opening_files() {
     )
     .await
     .unwrap_err();
-    assert!(error.to_string().contains("multiple index types"));
+    assert!(
+        error
+            .to_string()
+            .contains("Unsupported vector index type for embedding: unknown-plugin"),
+        "{error}"
+    );
     let mut ignored = entries[1].clone();
     ignored.kind = FileKind::Delete;
-    assert!(
-        validate_global_vector_index_types(&[entries[0].clone(), ignored], 2, "embedding").is_ok()
-    );
-    assert!(validate_global_vector_index_types(&entries, 99, "another_column").is_ok());
+    assert!(vector_candidates(&[ignored], 2).is_empty());
+    assert!(vector_candidates(&entries, 99).is_empty());
 }
 
 #[tokio::test]
@@ -2070,44 +2073,9 @@ async fn indexed_search_rejects_mixed_metrics_and_conflicting_query_metric() {
 #[tokio::test]
 async fn filtered_rerank_rejects_metric_from_a_skipped_shard() {
     use crate::spec::IndexManifest;
-    use crate::table::{TableCommit, TableWrite};
-    use arrow_array::builder::ListBuilder;
+    use crate::table::vector_search_test_utils::append_de_vectors;
     let table = de_vector_table().await;
-    let element = Arc::new(ArrowField::new("item", ArrowDataType::Float32, false));
-    let mut vectors = ListBuilder::new(Float32Builder::new()).with_field(element.clone());
-    for values in [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]] {
-        vectors.values().append_slice(&values);
-        vectors.append(true);
-    }
-    let batch = RecordBatch::try_new(
-        Arc::new(ArrowSchema::new(vec![
-            ArrowField::new("id", ArrowDataType::Int32, false),
-            ArrowField::new("embedding", ArrowDataType::List(element), true),
-        ])),
-        vec![
-            Arc::new(Int32Array::from(vec![4, 5, 6])),
-            Arc::new(vectors.finish()),
-        ],
-    )
-    .unwrap();
-    let mut writer = TableWrite::new(&table, "metric-user".to_string()).unwrap();
-    writer.write_arrow_batch(&batch).await.unwrap();
-    TableCommit::new(table.clone(), "metric-user".to_string())
-        .commit(writer.prepare_commit().await.unwrap())
-        .await
-        .unwrap();
-    let count = table
-        .new_global_index_build_builder()
-        .with_index_type(IVF_FLAT_IDENTIFIER)
-        .with_index_column("embedding")
-        .with_options(HashMap::from([(
-            "ivf-flat.distance.metric".to_string(),
-            "cosine".to_string(),
-        )]))
-        .execute()
-        .await
-        .unwrap();
-    assert!(count > 0);
+    append_de_vectors(&table, vec![4, 5, 6], &[[1., 0.], [0., 1.], [1., 1.]]).await;
     let manager = table.snapshot_manager();
     let snapshot = manager.get_latest_snapshot().await.unwrap().unwrap();
     let mut entries = IndexManifest::read(
@@ -2116,13 +2084,28 @@ async fn filtered_rerank_rejects_metric_from_a_skipped_shard() {
     )
     .await
     .unwrap();
-    entries.sort_by_key(|entry| {
-        entry
-            .index_file
-            .global_index_meta
-            .as_ref()
-            .map(|meta| meta.row_range_start)
-    });
+    // Simulate a legacy mixed-metric manifest without publishing an invalid index.
+    let mut tail = entries
+        .iter()
+        .find(|e| e.index_file.index_type == IVF_FLAT_IDENTIFIER)
+        .unwrap()
+        .clone();
+    let file = &mut tail.index_file;
+    let bytes = build_vindex_segment_bytes("cosine");
+    file.file_name = "legacy-cosine.index".into();
+    file.file_size = bytes.len() as i64;
+    let meta = file.global_index_meta.as_mut().unwrap();
+    meta.row_range_start = 3;
+    meta.row_range_end = 5;
+    meta.index_meta = None;
+    table
+        .file_io()
+        .new_output(&format!("{}/index/{}", table.location(), file.file_name))
+        .unwrap()
+        .write(bytes.into())
+        .await
+        .unwrap();
+    entries.push(tail);
     let query = VectorSearch::new(vec![1.0, 0.0], 2, "embedding".to_string())
         .unwrap()
         .with_options(HashMap::from([(

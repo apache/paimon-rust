@@ -264,6 +264,7 @@ pub use global_index_drop_builder::GlobalIndexDropBuilder;
 pub use global_index_result::{
     GlobalIndexResult, GlobalIndexResultReadBuilder, PrimaryKeySearchPosition,
 };
+pub(crate) use global_index_types::builtin_global_index_type;
 pub use global_index_types::{normalize_global_index_type, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP};
 pub use hybrid_search_builder::{
     HybridSearchBuilder, HybridSearchRanker, HybridSearchRoute, HybridSearchRouteBuilder,

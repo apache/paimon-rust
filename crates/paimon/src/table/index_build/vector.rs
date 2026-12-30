@@ -21,9 +21,13 @@ use super::vector_validation::{
     checked_std_vector_bytes, checked_training_sample_index, checked_training_vector_count,
     checked_vector_bytes,
 };
-use super::{error, IndexPayload};
+use super::{error, IndexFileWriter, IndexPayload};
 use crate::io::OutputFile;
-use crate::table::{ArrowRecordBatchStream, RowRange};
+use crate::spec::{DataEvolutionIndexSourceMeta, GlobalIndexMeta, IndexFileMeta};
+use crate::table::global_index_build_common::vector::VectorIndexShard;
+use crate::table::index_file_path::{new_global_index_file_name, IndexFileLocation};
+use crate::table::{ArrowRecordBatchStream, RowRange, Table};
+use crate::vector_index::{GlobalIndexFileWriter, ResultEntry};
 use crate::vindex::VindexVectorIndexOptions;
 use crate::{Error, Result};
 use arrow_array::RecordBatch;
@@ -34,12 +38,107 @@ use paimon_vindex_core::index::{
     VectorIndexConfig, VectorIndexTrainer, VectorIndexTraining, VectorIndexWriter,
 };
 use paimon_vindex_core::io::PosWriter;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio_util::io::SyncIoBridge;
 const VECTOR_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Own all private outputs of one build until every result has been finalized.
+pub(in crate::table) struct IndexOutputs<'a> {
+    table: &'a Table,
+    index_type: &'a str,
+    meta: GlobalIndexMeta,
+    files: HashMap<String, Option<IndexFileMeta>>,
+}
+
+impl<'a> IndexOutputs<'a> {
+    pub fn new(
+        table: &'a Table,
+        index_type: &'a str,
+        shard: &VectorIndexShard,
+        index_field_id: i32,
+    ) -> Result<Self> {
+        let source = DataEvolutionIndexSourceMeta::new_with_schema_id(
+            shard.snapshot_id,
+            table.schema().id(),
+        )?;
+        Ok(Self {
+            table,
+            index_type,
+            meta: GlobalIndexMeta {
+                row_range_start: shard.row_range_start,
+                row_range_end: shard.row_range_end,
+                index_field_id,
+                extra_field_ids: None,
+                source_meta: Some(source.serialize()),
+                index_meta: None,
+            },
+            files: HashMap::new(),
+        })
+    }
+
+    pub async fn new_file(&self) -> Result<IndexFileWriter> {
+        IndexFileWriter::new(
+            self.table,
+            self.index_type,
+            new_global_index_file_name(&format!("vector-{}", self.index_type)),
+            IndexFileLocation::Global {
+                table_path: self.table.location().trim_end_matches('/'),
+            },
+            "",
+            self.meta.clone(),
+        )
+        .await
+    }
+
+    pub async fn finish(mut self, entries: Result<Vec<ResultEntry>>) -> Result<Vec<IndexFileMeta>> {
+        let invalid = || Error::DataInvalid {
+            message: "Expected one result per allocated index file".into(),
+            source: None,
+        };
+        let result = async {
+            let entries = entries?;
+            if entries.len() != self.files.len() {
+                return Err(invalid());
+            }
+            let mut files = Vec::with_capacity(entries.len());
+            for entry in entries {
+                // Keep the path for cleanup if a later file fails.
+                let meta = self
+                    .files
+                    .get_mut(&entry.file_path)
+                    .and_then(Option::take)
+                    .ok_or_else(invalid)?;
+                let file = IndexFileWriter {
+                    path: entry.file_path,
+                    meta,
+                };
+                files.push(file.finish(self.table, entry.row_count, entry.meta).await?);
+            }
+            Ok(files)
+        }
+        .await;
+        if result.is_err() {
+            for path in self.files.keys() {
+                let _ = self.table.file_io().delete_file(path).await;
+            }
+        }
+        result
+    }
+}
+
+#[async_trait::async_trait]
+impl GlobalIndexFileWriter for IndexOutputs<'_> {
+    async fn new_output(&mut self) -> Result<OutputFile> {
+        let file = self.new_file().await?;
+        let output = self.table.file_io().new_output(&file.path)?;
+        self.files.insert(file.path, Some(file.meta));
+        Ok(output)
+    }
+}
 
 pub(in crate::table) struct VectorSpill {
     raw: tokio::fs::File,

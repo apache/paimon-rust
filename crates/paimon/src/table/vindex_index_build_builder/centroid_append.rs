@@ -18,7 +18,6 @@
 use super::centroid::{CentroidBuild, CentroidBuildOptions};
 use super::centroid_scalar::ScalarBuild;
 use super::planning::plan_vindex_shards;
-use super::validation::validate_vector_field;
 use super::VindexIndexBuildBuilder;
 use crate::spec::{CoreOptions, DataField, IndexFileMeta, Snapshot};
 use crate::table::centroid_index::{self, Descriptor, Generation, Role, Router};
@@ -38,9 +37,11 @@ impl VindexIndexBuildBuilder<'_> {
         snapshot: Option<Snapshot>,
     ) -> Result<(Vec<CommitMessage>, usize)> {
         validate_build_table(self.table)?;
-        validate_vector_field(field)?;
         let schema = self.table.schema();
-        let (options, native, layout) = self.resolve_options(field.name(), field, true)?;
+        let (options, indexer, layout) = self.resolve_options(field, true)?;
+        let super::BuildIndexer::Native(native, _) = indexer else {
+            unreachable!("centroid append requires a built-in index");
+        };
         let layout = layout.expect("append requests centroid sharding");
         layout.validate_table(self.table)?;
         let core_options = CoreOptions::new(&options);
