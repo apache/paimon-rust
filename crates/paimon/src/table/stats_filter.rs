@@ -283,7 +283,7 @@ pub(super) fn data_file_matches_predicates(
 /// Conservative bounds over the already planned files. Resolve the field by ID
 /// in each writer schema, just as for cross-schema predicate pruning.
 #[cfg(any(feature = "internal-api", test))]
-pub async fn split_bounds(
+pub async fn split_min_max(
     table: &Table,
     plan: &super::Plan,
     column: &str,
@@ -294,7 +294,7 @@ pub async fn split_bounds(
         .iter()
         .position(|f| f.name() == column)
         .ok_or_else(|| crate::Error::DataInvalid {
-            message: format!("Unknown range column '{column}'"),
+            message: format!("Unknown column '{column}'"),
             source: None,
         })?;
     let ty = schema.fields()[index].data_type();
@@ -305,7 +305,7 @@ pub async fn split_bounds(
     let mut cache = HashMap::new();
     let mut result = Vec::with_capacity(plan.splits().len());
     for split in plan.splits() {
-        result.push(split.column_bounds(table, index, ty, &mut cache).await);
+        result.push(split.column_min_max(table, index, ty, &mut cache).await);
     }
     Ok(result)
 }
@@ -314,7 +314,7 @@ pub async fn split_bounds(
 impl super::DataSplit {
     // Like DataSplit.minValue/maxValue, but a range used for pruning must
     // cover every file. A missing file statistic invalidates both endpoints.
-    async fn column_bounds(
+    async fn column_min_max(
         &self,
         table: &Table,
         index: usize,
@@ -327,7 +327,7 @@ impl super::DataSplit {
         let mut bounds: Option<(Datum, Datum)> = None;
         for file in self.data_files() {
             let schema = resolve_stats_schema(table, file.schema_id, cache).await?;
-            let (lo, hi) = file_bounds(file, &schema, index, ty)?;
+            let (lo, hi) = file_min_max(file, &schema, index, ty)?;
             bounds = Some(match bounds {
                 None => (lo, hi),
                 Some((min, max)) => (
@@ -341,7 +341,7 @@ impl super::DataSplit {
 }
 
 #[cfg(any(feature = "internal-api", test))]
-fn file_bounds(
+fn file_min_max(
     file: &DataFileMeta,
     schema: &ResolvedStatsSchema,
     index: usize,

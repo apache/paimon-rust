@@ -591,7 +591,7 @@ impl PyReadBuilder {
     }
 }
 
-type PySplitBounds<'py> = Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>;
+type PySplitMinMax<'py> = Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>;
 
 #[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
@@ -1905,15 +1905,15 @@ impl PyPlan {
         })
     }
 
-    /// Resolve inclusive per-split bounds without rescanning or exporting file metadata.
-    fn split_bounds<'py>(&self, py: Python<'py>, column: &str) -> PyResult<PySplitBounds<'py>> {
+    /// Return the inclusive (min, max) for each split in plan order, or None if unknown.
+    fn split_min_max<'py>(&self, py: Python<'py>, column: &str) -> PyResult<PySplitMinMax<'py>> {
         let table = self
             .table
             .as_deref()
-            .ok_or_else(|| PyValueError::new_err("split_bounds requires a live scan plan"))?;
+            .ok_or_else(|| PyValueError::new_err("split_min_max requires a live scan plan"))?;
         let pairs = py
             .detach(|| {
-                runtime().block_on(paimon::table::internal::split_bounds(
+                runtime().block_on(paimon::table::internal::split_min_max(
                     table,
                     &self.inner,
                     column,

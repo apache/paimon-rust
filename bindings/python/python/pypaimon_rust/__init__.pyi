@@ -220,8 +220,8 @@ class Plan:
     counters and snapshot, with output totals for the selected splits.
     """
 
-    def split_bounds(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
-        """Return inclusive bounds per split, or None for unknown ranges. Requires a live scan plan."""
+    def split_min_max(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
+        """Return (min, max) in split order, or None for unknown values. Requires a live scan plan."""
         ...
     def snapshot(self) -> Optional["Snapshot"]: ...
     def summary(self) -> PlanSummary: ...

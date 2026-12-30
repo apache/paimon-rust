@@ -6761,10 +6761,10 @@ mod tests {
         assert_eq!(plan.stats().manifest_entries_pruned_by_data_stats, 2);
 
         // Range joins must keep the ORC split eligible for a decoded "AB" key.
-        use crate::table::stats_filter::split_bounds;
-        assert_eq!(split_bounds(&table, &plan, "v").await.unwrap(), [None]);
+        use crate::table::stats_filter::split_min_max;
+        assert_eq!(split_min_max(&table, &plan, "v").await.unwrap(), [None]);
         assert_eq!(
-            split_bounds(&table, &plan, "id").await.unwrap(),
+            split_min_max(&table, &plan, "id").await.unwrap(),
             [Some((Datum::Int(12), Datum::Int(12)))]
         );
     }
