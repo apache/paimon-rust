@@ -1620,10 +1620,21 @@ def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     source, target = catalog.get_table("default.src"), catalog.get_table("default.dst")
     [entry] = source.read_snapshot_entries(source.latest_snapshot())
+    root = "s3://bucket/warehouse//t"
+    remote = Table.from_resolved_schema(root, target.schema_json())
+    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
+    for empty in (b"", bytes(4), bytes(12)):
+        assert target.partition_spec(empty) == []
+    for bad in (entry.partition, bytes(13)):
+        with pytest.raises(ValueError, match="partitioned schema"):
+            target.partition_spec(bad)
     for relative in (False, True):
         with pytest.raises(ValueError, match="partitioned schema"):
             target.bucket_path(entry.partition, entry.bucket, relative=relative)
-        for empty in (b"", bytes(4), bytes(12)):
+        root = "s3://bucket/warehouse//t"
+    remote = Table.from_resolved_schema(root, target.schema_json())
+    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
+    for empty in (b"", bytes(4), bytes(12)):
             assert target.bucket_path(empty, entry.bucket, relative=relative).endswith("bucket-0")
 
 

@@ -1401,6 +1401,21 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
+    /// Intersect captured files with reader-relative ranges and half-open file slices.
+    #[pyo3(signature = (split, *, row_ranges=None, file_slices=HashMap::new()))]
+    fn _select_split(
+        &self,
+        split: &PySplit,
+        row_ranges: Option<Vec<(i64, i64)>>,
+        file_slices: HashMap<String, (i64, i64)>,
+    ) -> PyResult<PySplit> {
+        let ranges = row_ranges.map(read_row_ranges).transpose()?;
+        let inner =
+            paimon::table::internal::select_split(&self.table, &split.inner, ranges, &file_slices)
+                .map_err(to_py_err)?;
+        Ok(PySplit { inner })
+    }
+
     /// Read projected scalars and dictionary-encoded managed BLOB locations in index order.
     fn preload_blob_descriptors(
         &self,
@@ -2252,24 +2267,6 @@ impl PySplit {
         self.inner
             .row_ranges()
             .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect())
-    }
-    fn select_row_ranges(&self, ranges: Vec<(i64, i64)>) -> PyResult<Self> {
-        Ok(Self {
-            inner: self.inner.select_row_ranges(read_row_ranges(ranges)?),
-        })
-    }
-    #[pyo3(signature = (slices, *, row_tracking_enabled))]
-    fn select_file_slices(
-        &self,
-        slices: HashMap<String, (i64, i64)>,
-        row_tracking_enabled: bool,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            inner: self
-                .inner
-                .select_file_slices(&slices, row_tracking_enabled)
-                .map_err(to_py_err)?,
-        })
     }
     fn scores(&self) -> Option<Vec<f32>> {
         self.inner.scores().map(<[_]>::to_vec)

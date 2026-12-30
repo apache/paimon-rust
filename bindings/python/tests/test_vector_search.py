@@ -611,8 +611,13 @@ def test_centroid_bitmap_plan_keeps_scalar_coverage_when_pickled(table):
     assert len(reader.read_plan(plan)) == 0
     assert len(reader.read_plan(pickle.loads(pickle.dumps(plan)))) == 0
 
-    explicit = type(plan)(plan.splits(), plan.snapshot())
-    assert len(reader.read_plan(explicit)) == 1
+    rebuilt = type(plan)(plan.splits(), plan.snapshot())
+    assert rebuilt.scalar_prefilter_ranges() == plan.scalar_prefilter_ranges()
+    assert len(reader.read_plan(rebuilt)) == 0
+
+    # Only an explicit override turns the filter-only rows into scoring candidates.
+    scoring = type(plan)(plan.splits(), plan.snapshot(), scalar_prefilter_ranges=[])
+    assert len(reader.read_plan(scoring)) == 1
 
 
 def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
@@ -1241,21 +1246,39 @@ def test_unscored_selection_from_portable_bitmap():
         GlobalIndexResult.from_bitmap(bytes.fromhex("0100000000000000000000803a3000000100000000000000100000000000"))
 
 
-def test_raw_split_prefilters_follow_edited_sources(table):
+def test_raw_split_preserves_scalar_only_work_when_redistributed(table):
+    import json
+    import pickle
     from pypaimon_rust import RawVectorSearchSplit
 
     snapshot = table.latest_snapshot()
-    first = RawVectorSearchSplit([(2, 3), (0, 1)])
-    second = RawVectorSearchSplit([(1, 2)])
-    plan = VectorScanPlan([first, second], snapshot, scalar_prefilter_ranges=[(0, 2)])
-    assert plan.raw_split_prefilters() == [[(0, 2)], [(1, 2)]]
-    edited = VectorScanPlan([second, first], snapshot, raw_split_prefilters=[[], [(0, 2), (6, 7)]])
-    assert edited.scalar_prefilter_ranges() == [(0, 0)]
-    assert edited.raw_split_prefilters() == [[], [(0, 0)]]
-    with pytest.raises(ValueError, match="either"):
-        VectorScanPlan([], scalar_prefilter_ranges=[], raw_split_prefilters=[])
-    with pytest.raises(ValueError, match="one prefilter list"):
-        VectorScanPlan([first], snapshot, raw_split_prefilters=[])
+    first = RawVectorSearchSplit([(2, 3), (0, 1)], scalar_only_ranges=[(0, 3), (6, 7)])
+    second = RawVectorSearchSplit([(2, 5)])
+
+    class Sources(list):
+        def __iter__(self):
+            assert not getattr(self, "visited", False)
+            self.visited = True
+            return super().__iter__()
+
+    plan = VectorScanPlan(Sources([second, first]), snapshot)
+    assert plan.scalar_prefilter_ranges() == [(0, 1)]
+    assert not hasattr(plan, "raw_split_prefilters")
+    copied = pickle.loads(pickle.dumps(plan))
+    scoring, filtering = copied.splits()
+    assert scoring.scalar_only_ranges() == []
+    assert filtering.scalar_only_ranges() == [(0, 3)]
+    alone = VectorScanPlan([pickle.loads(pickle.dumps(filtering))], snapshot)
+    assert alone.scalar_prefilter_ranges() == [(0, 3)]
+    legacy = VectorScanPlan([second, first], snapshot, scalar_prefilter_ranges=[(1, 2)])
+    assert [s.scalar_only_ranges() for s in legacy.splits()] == [[(2, 2)], [(1, 2)]]
+    assert VectorScanPlan(legacy.splits(), snapshot).scalar_prefilter_ranges() == [(1, 2)]
+    with pytest.raises(ValueError, match="nonnegative"):
+        RawVectorSearchSplit([(0, 2)], scalar_only_ranges=[(-1, 0)])
+    state = json.loads(first._serialize())
+    state["scalar_only"][0]["from"] = -1
+    with pytest.raises(ValueError, match="nonnegative"):
+        RawVectorSearchSplit._deserialize(json.dumps(state).encode())
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():

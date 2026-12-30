@@ -120,6 +120,38 @@ def test_unpartitioned_format_file(tmp_path):
     assert Split.deserialize(split.serialize()).partition() == {}
 
 
+def test_captured_ranges_are_clipped_to_each_split_before_counting(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT)
+               WITH ('row-tracking.enabled'='true', 'source.split.target-size'='1 b')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1), (2), (3)")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (4), (5), (6)")
+    builder = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t").new_read_builder()
+    plan = builder.new_scan().plan()
+    reader = builder.new_read()
+    splits = sorted(plan.splits(), key=lambda s: s.data_files()[0].first_row_id)
+    assert len(splits) == 2
+    selected = [reader._select_split(s, row_ranges=[(-1, 5)]) for s in splits]
+    assert [s.row_ranges() for s in selected] == [[(0, 2)], [(3, 5)]]
+    assert Plan(plan.snapshot_id(), selected).merged_row_count() == 6
+    assert sum(batch.num_rows for batch in reader.read(selected)) == 6
+    empty = reader._select_split(splits[1], row_ranges=[(0, 2)])
+    assert empty.merged_row_count() == 0 and reader.read([empty]) == []
+    name = splits[1].data_files()[0].file_name
+    first = reader._select_split(splits[1], file_slices={name: (0, 2)}, row_ranges=[(2, 3)])
+    assert first.row_ranges() == [(3, 3)]
+    assert pa.Table.from_batches(reader.read([first]))["id"].to_pylist() == [4]
+
+
+def test_format_table_rejects_captured_selection(tmp_path):
+    pq.write_table(pa.table({"id": pa.array([1, 2, 3], pa.int32())}), tmp_path / "data.parquet")
+    builder = _format_table(tmp_path).new_read_builder()
+    [split] = builder.new_scan().plan().splits()
+    with pytest.raises(NotImplementedError, match="format"):
+        builder.new_read()._select_split(split, row_ranges=[(0, 0)])
+
+
 def test_merge_read_rejects_split_positions_across_primary_key_runs(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -132,12 +164,14 @@ def test_merge_read_rejects_split_positions_across_primary_key_runs(tmp_path):
     [split] = builder.new_scan().plan().splits()
     first, second = split.data_files()
     assert not split.raw_convertible()
+    reader = builder.new_read()
+    assert reader._select_split(split, file_slices={}).row_ranges() is None
     for selected, skipped in [(first, second), (second, first)]:
         slices = {selected.file_name: (1, 2), skipped.file_name: (0, 0)}
         with pytest.raises(NotImplementedError, match="primary-key merge"):
-            builder.new_read().read([split.select_file_slices(slices, row_tracking_enabled=False)])
+            reader.read([reader._select_split(split, file_slices=slices)])
     with pytest.raises(NotImplementedError, match="primary-key merge"):
-        builder.new_read().read([split.select_row_ranges([(1, 1)])])
+        reader.read([reader._select_split(split, row_ranges=[(1, 1)])])
     rows = pa.Table.from_batches(builder.new_read().read([split]))
     assert sorted(zip(rows["id"].to_pylist(), rows["v"].to_pylist())) == [(1, 11), (2, 20), (3, 31), (4, 40)]
 
@@ -152,7 +186,8 @@ def test_single_file_merge_clips_signed_ranges_before_reading_row_format(tmp_pat
     builder = table.new_read_builder()
     [split] = builder.new_scan().plan().splits()
     assert not split.raw_convertible()
-    selected = split.select_row_ranges([(-1, 1)])
+    selected = builder.new_read()._select_split(split, row_ranges=[(-1, 1)])
+    assert selected.row_ranges() == [(0, 1)]
     rows = pa.Table.from_batches(builder.new_read().read([selected]))
     assert rows["id"].to_pylist() == [1, 2]
 
@@ -190,19 +225,22 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     assert stats.to_dict()["planned_data_file_bytes"] == split.total_size()
     assert list(split.partition().items()) == [("dt", "a/b"), ("hr", "7")]
     first, second = split.data_files()
-    selection = split.select_file_slices({first.file_name: (-1, -1)}, row_tracking_enabled=False)
+    reader = builder.new_read()
+    assert not hasattr(split, "select_row_ranges") and not hasattr(split, "select_file_slices")
+    selection = reader._select_split(split, file_slices={first.file_name: (-1, -1)})
     assert selection.row_ranges() == [(1, 1)]
-    assert selection.select_row_ranges([(0, 0)]).row_ranges() == []
-    assert selection.select_row_ranges([(1, 3), (0, 2)]).row_ranges() == [(1, 1)]
-    assert selection.select_row_ranges([(-1, 1)]).row_ranges() == [(1, 1)]
+    assert reader._select_split(selection, row_ranges=[(0, 0)]).row_ranges() == []
+    assert reader._select_split(selection, row_ranges=[(1, 3), (0, 2)]).row_ranges() == [(1, 1)]
+    assert reader._select_split(selection, row_ranges=[(-1, 1)]).row_ranges() == [(1, 1)]
     with pytest.raises(ValueError, match="exceeds end"):
-        selection.select_row_ranges([(1, 0)])
+        reader._select_split(selection, row_ranges=[(1, 0)])
     assert selection.snapshot_id() == split.snapshot_id()
     assert selection.partition() == split.partition()
     assert split.row_ranges() is None
-    assert split.select_file_slices({second.file_name: (-1, 9)}, row_tracking_enabled=False).row_ranges() == [(0, 1)]
-    with pytest.raises(ValueError, match="first row id"):
-        split.select_file_slices({}, row_tracking_enabled=True)
+    assert reader._select_split(split, file_slices={second.file_name: (-1, 9)}).row_ranges() == [(0, 1)]
+    clipped = reader._select_split(split, row_ranges=[(-1, 9)])
+    assert clipped.merged_row_count() == 2
+    assert reader._select_split(split, row_ranges=[(3, 4)]).merged_row_count() == 0
 
     [restored] = Plan(plan.snapshot_id(), [pickle.loads(pickle.dumps(split))]).splits()
     assert restored.partition() == split.partition()

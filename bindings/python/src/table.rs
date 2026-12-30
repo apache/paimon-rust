@@ -956,10 +956,7 @@ impl PyTable {
     }
 
     fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
-        let row = paimon::spec::BinaryRow::from_serialized_bytes(partition).map_err(to_py_err)?;
-        paimon::table::internal::SplitPartitions::new(self.native()?.schema())
-            .and_then(|partitions| partitions.values(&row))
-            .map_err(to_py_err)
+        paimon::table::internal::partition_spec(self.native()?, partition).map_err(to_py_err)
     }
 
     #[pyo3(signature = (snapshot, *, drop_stats=false))]

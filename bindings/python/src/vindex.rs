@@ -172,9 +172,9 @@ impl PyVindexVectorGlobalIndexReader {
         })
     }
 
-    /// Keep scores in Rust for downstream scans and ranking.
+    /// Shard-local IDs. Only the offset reader may turn them into table row IDs.
     #[pyo3(signature = (vectors, limit, filter_bytes=None, options=None))]
-    fn search_results(
+    fn _search_local_results(
         &self,
         py: Python<'_>,
         vectors: Vec<Vec<f32>>,

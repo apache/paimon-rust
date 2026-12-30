@@ -20,6 +20,7 @@
 use super::source::{merge_row_ranges, DataSplit, DataSplitBuilder, RowRange};
 use crate::spec::{DataFileMeta, ManifestEntry};
 use crate::{Error, Result};
+#[cfg(any(test, feature = "internal-api"))]
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
@@ -278,48 +279,45 @@ fn file_slice_range(
     ))
 }
 
-impl DataSplit {
-    /// Narrow a physical read, retaining the original files, deletions and authorization.
-    /// Scores belong to the original selection and are not transferred to the new one.
-    pub fn select_row_ranges(&self, ranges: Vec<RowRange>) -> Self {
-        let selected = selected_ranges_for_split(ranges, self.row_ranges());
-        self.clone().with_selected_row_ranges(selected)
+/// Intersect all selectors with the files the captured split can actually read.
+/// Omitted files keep their extent and skipped files still occupy their offsets.
+#[cfg(any(test, feature = "internal-api"))]
+pub(super) fn select_split(
+    split: &DataSplit,
+    ranges: Option<&[RowRange]>,
+    slices: &HashMap<String, (i64, i64)>,
+    use_row_ids: bool,
+) -> Result<DataSplit> {
+    if ranges.is_none() && slices.is_empty() {
+        return Ok(split.clone());
     }
-
-    /// Apply half-open file slices to an already planned split. Omitted files are
-    /// read in full. Skipped files still occupy their original split positions.
-    pub fn select_file_slices(
-        &self,
-        slices: &HashMap<String, (i64, i64)>,
-        row_tracking_enabled: bool,
-    ) -> Result<Self> {
-        let mut offset = 0u64;
-        let mut ranges = Vec::new();
-        for file in self.data_files() {
-            let (start, end) = slices
-                .get(&file.file_name)
-                .copied()
-                .unwrap_or((0, file.row_count));
-            let (start, end) = (start.max(0), end.min(file.row_count));
-            if start < end {
-                ranges.push(file_slice_range(
-                    file,
-                    start,
-                    end,
-                    offset,
-                    row_tracking_enabled,
-                )?);
-            }
-            offset = u64::try_from(file.row_count)
-                .ok()
-                .and_then(|count| offset.checked_add(count))
-                .ok_or_else(|| Error::DataInvalid {
-                    message: format!("Invalid row count for '{}'", file.file_name),
-                    source: None,
-                })?;
+    let mut offset = 0u64;
+    let mut coverage = Vec::new();
+    for file in split.data_files() {
+        let (start, end) = slices
+            .get(&file.file_name)
+            .copied()
+            .unwrap_or((0, file.row_count));
+        let (start, end) = (start.max(0), end.min(file.row_count));
+        if start < end {
+            coverage.push(file_slice_range(file, start, end, offset, use_row_ids)?);
         }
-        Ok(self.select_row_ranges(ranges))
+        offset = u64::try_from(file.row_count)
+            .ok()
+            .and_then(|count| offset.checked_add(count))
+            .ok_or_else(|| Error::DataInvalid {
+                message: format!("Invalid row count for '{}'", file.file_name),
+                source: None,
+            })?;
     }
+    let mut selected = selected_ranges_for_split(coverage, split.row_ranges());
+    if let Some(ranges) = ranges {
+        selected = super::row_id_predicate::intersect_sorted_ranges(
+            &selected,
+            &merge_row_ranges(ranges.to_vec()),
+        );
+    }
+    Ok(split.clone().with_selected_row_ranges(selected))
 }
 
 #[cfg(test)]
@@ -467,12 +465,15 @@ mod tests {
         let files = vec![file("a", 3, Some(100)), file("b", 4, Some(200))];
         let input = split(7, files, None, None);
         let slices = HashMap::from([("a".into(), (-1, -1)), ("b".into(), (1, 8))]);
-        let local = input.select_file_slices(&slices, false).unwrap();
+        let local = select_split(&input, None, &slices, false).unwrap();
         assert_eq!(pairs(local.row_ranges()), Some(vec![(4, 6)]));
-        let tracked = input
-            .select_row_ranges(ranges(&[(203, 203), (200, 201)]))
-            .select_file_slices(&slices, true)
-            .unwrap();
+        let tracked = select_split(
+            &input,
+            Some(&ranges(&[(203, 203), (200, 201)])),
+            &slices,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             pairs(tracked.row_ranges()),
             Some(vec![(201, 201), (203, 203)])
@@ -486,12 +487,12 @@ mod tests {
     fn file_slices_can_select_the_last_row_id_without_overflow() {
         let input = split(1, vec![file("a", 2, Some(i64::MAX))], None, None);
         let first = HashMap::from([("a".into(), (0, 1))]);
-        let selected = input.select_file_slices(&first, true).unwrap();
+        let selected = select_split(&input, None, &first, true).unwrap();
         assert_eq!(
             pairs(selected.row_ranges()),
             Some(vec![(i64::MAX, i64::MAX)])
         );
-        assert!(input.select_file_slices(&HashMap::new(), true).is_err());
+        assert!(select_split(&input, Some(&ranges(&[(0, 1)])), &HashMap::new(), true).is_err());
     }
 
     #[test]

@@ -151,52 +151,6 @@ impl VectorScanPlan {
         &self.scalar_prefilter_ranges
     }
 
-    fn raw_ranges(&self) -> impl Iterator<Item = &[RowRange]> {
-        self.splits.iter().filter_map(|split| match split {
-            SearchScanSplit::Raw { row_ranges, .. } => Some(row_ranges.as_slice()),
-            _ => None,
-        })
-    }
-
-    /// Attach the plan's scalar-only work to its raw splits before editing or redistribution.
-    pub fn raw_split_prefilters(&self) -> Vec<Vec<RowRange>> {
-        if self.scalar_prefilter_ranges.is_empty() {
-            return vec![Vec::new(); self.raw_ranges().count()];
-        }
-        self.raw_ranges()
-            .map(|ranges| {
-                super::row_id_predicate::intersect_sorted_ranges(
-                    &super::merge_row_ranges(ranges.to_vec()),
-                    &self.scalar_prefilter_ranges,
-                )
-            })
-            .collect()
-    }
-
-    /// Rebuild a plan after raw splits have been edited, reordered or combined.
-    /// A row requested for scoring by any split must still be scored.
-    pub fn with_raw_split_prefilters(
-        mut self,
-        prefilters: Vec<Vec<RowRange>>,
-    ) -> crate::Result<Self> {
-        use super::source::exclude_row_ranges;
-
-        if prefilters.len() != self.raw_ranges().count() {
-            return Err(crate::Error::DataInvalid {
-                message: "Expected one prefilter list per raw vector split".into(),
-                source: None,
-            });
-        }
-        let mut raw = Vec::new();
-        let mut scoring = Vec::new();
-        for (ranges, prefilter) in self.raw_ranges().zip(prefilters) {
-            raw.extend_from_slice(ranges);
-            scoring.extend(exclude_row_ranges(ranges, &prefilter));
-        }
-        self.scalar_prefilter_ranges = exclude_row_ranges(&raw, &scoring);
-        Ok(self)
-    }
-
     pub fn snapshot_id(&self) -> Option<i64> {
         self.snapshot.as_ref().map(Snapshot::id)
     }

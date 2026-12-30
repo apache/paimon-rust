@@ -584,6 +584,27 @@ pub async fn prepare_commit_with_identifier(
         .await
 }
 
+/// Adapt Python file slices and inclusive read ranges using the configured reader's table.
+pub fn select_split(
+    table: &Table,
+    split: &super::DataSplit,
+    ranges: Option<Vec<super::RowRange>>,
+    slices: &std::collections::HashMap<String, (i64, i64)>,
+) -> crate::Result<super::DataSplit> {
+    if table.object_table().is_some() || table.is_format_table() {
+        return Err(crate::Error::Unsupported {
+            message: "Row selection is unsupported for object and format tables".into(),
+        });
+    }
+    let options = table.schema().core_options();
+    super::row_position_selection::select_split(
+        split,
+        ranges.as_deref(),
+        slices,
+        options.row_tracking_enabled() || options.data_evolution_enabled(),
+    )
+}
+
 /// Resolve named partitions with the schema and options used by the scan.
 /// Only the resulting values travel with a split, never a table or its credentials.
 #[derive(Clone)]
@@ -591,16 +612,9 @@ pub struct SplitPartitions(Option<crate::spec::PartitionComputer>);
 
 impl SplitPartitions {
     pub fn new(schema: &crate::spec::TableSchema) -> crate::Result<Self> {
-        if schema.partition_keys().is_empty() {
-            return Ok(Self(None));
-        }
-        let options = schema.core_options();
-        Ok(Self(Some(crate::spec::PartitionComputer::new(
-            schema.partition_keys(),
-            schema.fields(),
-            options.partition_default_name(),
-            options.legacy_partition_name(),
-        )?)))
+        Ok(Self(super::data_file_path_factory::partition_computer(
+            schema,
+        )?))
     }
 
     /// Partition names and formatted values in schema order.
@@ -633,41 +647,29 @@ impl SplitPartitions {
     }
 }
 
-/// An unpartitioned table has no partition computer to validate a worker's
-/// serialized partition. Reject it before resolving paths or importing commits.
-pub fn validate_unpartitioned_input(table: &Table, partition: &[u8]) -> crate::Result<()> {
-    if table.schema().partition_keys().is_empty() && !super::source::is_empty_partition(partition) {
-        return Err(crate::Error::DataInvalid {
-            message: "A non-empty partition requires a partitioned schema".into(),
-            source: None,
-        });
-    }
-    Ok(())
+pub use super::data_file_path_factory::validate_unpartitioned_input;
+
+/// Format the same serialized partition accepted by bucket_path.
+pub fn partition_spec(table: &Table, partition: &[u8]) -> crate::Result<Vec<(String, String)>> {
+    super::data_file_path_factory::BucketPaths::new(table)?.values(partition)
 }
 
-/// Resolve the bucket of a serialized partition without reconstructing a manifest entry.
+/// Resolve a serialized partition using the same path factory as manifest entries.
 pub fn bucket_path(
     table: &Table,
     partition: &[u8],
     bucket: i32,
     relative: bool,
 ) -> crate::Result<String> {
-    validate_unpartitioned_input(table, partition)?;
-    if !relative {
-        let path = table.data_file_bucket_path(partition, bucket)?;
-        return Ok(super::data_file_path_factory::java_file_path(&path));
+    use super::data_file_path_factory::{java_file_path, BucketPaths};
+    let paths = BucketPaths::new(table)?;
+    if relative {
+        paths.relative(partition, bucket)
+    } else {
+        paths
+            .resolve(partition, bucket)
+            .map(|path| java_file_path(&path))
     }
-    let schema = table.schema();
-    let path = match SplitPartitions::new(schema)?.0 {
-        Some(computer) => computer
-            .generate_partition_path(&crate::spec::BinaryRow::from_serialized_bytes(partition)?)?,
-        None => String::new(),
-    };
-    Ok(crate::spec::relative_bucket_path(
-        &path,
-        bucket,
-        schema.core_options().data_file_path_directory(),
-    ))
 }
 
 /// Java split frames carry the binary row without partition field names or types.
@@ -709,6 +711,34 @@ fn capture_search_partitions(
         }
     }
     Ok(())
+}
+
+/// Retain only the scalar-only coverage of this raw vector source.
+pub fn scalar_only_ranges(
+    rows: &[super::RowRange],
+    scalar: &[super::RowRange],
+) -> Vec<super::RowRange> {
+    if scalar.is_empty() {
+        return Vec::new();
+    }
+    super::row_id_predicate::intersect_sorted_ranges(
+        &super::merge_row_ranges(rows.to_vec()),
+        &super::merge_row_ranges(scalar.to_vec()),
+    )
+}
+
+/// A row requested for scoring by any raw source must still be scored.
+pub fn merge_scalar_only_ranges<'a>(
+    sources: impl Iterator<Item = (&'a [super::RowRange], &'a [super::RowRange])>,
+) -> Vec<super::RowRange> {
+    use super::source::exclude_row_ranges;
+    let mut raw = Vec::new();
+    let mut scoring = Vec::new();
+    for (ranges, scalar_only) in sources {
+        raw.extend_from_slice(ranges);
+        scoring.extend(exclude_row_ranges(ranges, scalar_only));
+    }
+    exclude_row_ranges(&raw, &scoring)
 }
 
 pub async fn plan_vector_with_partitions(
