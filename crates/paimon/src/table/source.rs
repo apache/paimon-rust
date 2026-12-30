@@ -1985,6 +1985,9 @@ pub struct Plan {
     pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
+    /// Uniform count observed before manifest entries were packed into splits.
+    #[cfg_attr(feature = "internal-api", serde(skip))]
+    pub(super) snapshot_bucket_count: Option<i32>,
 }
 
 /// Route mutations against complete file groups, as with Java IndexedSplit.dataSplit().
@@ -2053,6 +2056,7 @@ impl Plan {
             splits,
             snapshot_id: None,
             scan_stats: super::ScanStats::default(),
+            snapshot_bucket_count: None,
         };
         plan.refresh_final_stats();
         plan.scan_stats.split_candidates_built = plan.splits.len();

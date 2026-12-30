@@ -227,27 +227,66 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
-/// Group only after the scan has verified the physical layout and authorized the read.
-pub async fn plan_for_bucket_join(
-    scan: super::TableScan<'_>,
-    expected: i32,
-) -> crate::Result<std::collections::HashMap<i32, super::Plan>> {
-    use std::collections::HashMap;
-
-    let plan = scan.plan_for_bucket_join(expected).await?;
-    let snapshot = plan.snapshot_id();
-    let stats = plan.stats().clone();
-    let mut buckets: HashMap<i32, Vec<_>> = HashMap::new();
-    for split in plan.into_splits() {
-        buckets.entry(split.bucket()).or_default().push(split);
+impl super::Plan {
+    /// Select existing splits without losing the snapshot's physical bucket layout.
+    pub fn select_splits(&self, indices: impl IntoIterator<Item = usize>) -> Self {
+        let splits = indices
+            .into_iter()
+            .map(|i| self.splits()[i].clone())
+            .collect();
+        let mut part =
+            Self::from_splits(self.snapshot_id(), splits).with_scan_stats(self.stats().clone());
+        part.snapshot_bucket_count = self.snapshot_bucket_count;
+        part
     }
-    Ok(buckets
-        .into_iter()
-        .map(|(bucket, splits)| {
-            let part = super::Plan::from_splits(snapshot, splits).with_scan_stats(stats.clone());
-            (bucket, part)
-        })
-        .collect())
+
+    /// Regroup complete splits without re-planning or changing the captured read.
+    pub async fn group_by_bucket(
+        &self,
+        table: &Table,
+    ) -> crate::Result<std::collections::HashMap<i32, Self>> {
+        use std::collections::HashMap;
+
+        let options = table.schema().core_options();
+        if options.query_auth_enabled() {
+            // A projection may be readable even when inspecting the layout is not.
+            table
+                .new_read_builder()
+                .new_scan()
+                .authorize_all_files()
+                .await?;
+            if self
+                .splits()
+                .iter()
+                .any(super::DataSplit::has_query_auth_rules)
+            {
+                return Err(super::query_auth::unsupported(
+                    "Bucket grouping requires unrestricted splits",
+                ));
+            }
+        }
+        let expected = options.bucket();
+        if expected <= 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket grouping requires a fixed positive bucket count".into(),
+                source: None,
+            });
+        }
+        if !self.splits().is_empty() && self.snapshot_bucket_count != Some(expected) {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Expected a snapshot with {expected} buckets (rescale in progress or split-based input)"),
+                source: None,
+            });
+        }
+        let mut buckets: HashMap<i32, Vec<_>> = HashMap::new();
+        for (index, split) in self.splits().iter().enumerate() {
+            buckets.entry(split.bucket()).or_default().push(index);
+        }
+        Ok(buckets
+            .into_iter()
+            .map(|(bucket, indices)| (bucket, self.select_splits(indices)))
+            .collect())
+    }
 }
 
 /// Distributed MERGE uses the same physical-row scan as the local writer.

@@ -34,24 +34,25 @@ pub(super) fn split_by_size(plan: &Plan, count: usize) -> PyResult<Vec<Plan>> {
     let mut work = plan
         .splits()
         .iter()
-        .map(|split| (estimated_size(split), split))
+        .enumerate()
+        .map(|(index, split)| (estimated_size(split), index))
         .collect::<Vec<_>>();
     work.sort_by_key(|(size, _)| Reverse(*size));
     let mut workers = (0..count)
         .map(|i| Reverse((0u128, i)))
         .collect::<BinaryHeap<_>>();
-    for (size, split) in work {
+    for (size, index) in work {
         let mut worker = workers
             .peek_mut()
             .expect("nonempty work has at least one worker");
         let Reverse((total, id)) = *worker;
-        groups[id].push(split.clone());
+        groups[id].push(index);
         *worker = Reverse((total + size as u128, id));
     }
     Ok(groups
         .into_iter()
         .filter(|g| !g.is_empty())
-        .map(|g| Plan::from_splits(plan.snapshot_id(), g))
+        .map(|g| plan.select_splits(g))
         .collect())
 }
 
