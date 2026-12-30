@@ -39,6 +39,10 @@ pub(crate) enum FormatKey {
         file: String,
         size: u64,
     },
+    ParquetFile {
+        file: String,
+        size: u64,
+    },
 }
 
 // The result type is part of the key. Different decoders can safely address
