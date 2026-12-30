@@ -85,11 +85,6 @@ impl ShardTableUpdater {
         shard_count: usize,
         plan: Option<&RowIdPlan>,
     ) -> crate::Result<Self> {
-        if shard_count == 0 || shard >= shard_count {
-            return Err(invalid(
-                "Shard index must be smaller than a positive shard count",
-            ));
-        }
         if write_columns.is_empty() {
             return Err(invalid("Shard update columns must not be empty"));
         }
@@ -112,7 +107,7 @@ impl ShardTableUpdater {
             }
         };
         let groups = routing.groups();
-        let range = shard_range(groups.len(), shard, shard_count);
+        let range = routing.shard_range(shard, shard_count)?;
         let index = RowIdFileIndex::from_groups(table.clone(), &groups[range], grant)?;
         let splits = index.splits();
         let read_type = read_type.unwrap_or_else(|| table.schema().fields().to_vec());
@@ -357,13 +352,6 @@ fn with_row_id(read_type: &[DataField]) -> crate::Result<Vec<DataField>> {
     let mut fields = read_type.to_vec();
     fields.push(row_id);
     Ok(fields)
-}
-
-fn shard_range(groups: usize, shard: usize, count: usize) -> std::ops::Range<usize> {
-    let size = groups / count;
-    let remainder = groups % count;
-    let begin = shard * size + shard.min(remainder);
-    begin..begin + size + usize::from(shard < remainder)
 }
 
 fn record_rows(

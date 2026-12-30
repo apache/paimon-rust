@@ -2282,6 +2282,11 @@ impl PyRowIdPlan {
         self.for_group(index)
     }
 
+    fn shard(&self, index: usize, count: usize) -> PyResult<Self> {
+        let range = self.inner.shard_range(index, count).map_err(to_py_err)?;
+        self.for_groups(range.start, range.end)
+    }
+
     fn for_group(&self, index: usize) -> PyResult<Self> {
         let inner = self.inner.for_group(index).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")
@@ -3031,6 +3036,20 @@ import pyarrow as pa
 
 routing = RowIdPlan(plan)
 assert routing.snapshot_id() == 2
+assert len(routing.shard(0, 1)) == 2
+for i in range(2):
+    part = routing.shard(i, 3)
+    assert part.snapshot_id() == 2
+    assert part.plan().file_paths() == routing.group_plan(i, i + 1).file_paths()
+    assert part.first_row_ids() == routing.first_row_ids()[i:i + 1]
+assert len(routing.shard(2, 3)) == 0
+assert routing.shard(2, 3).snapshot_id() == 2
+try:
+    routing.shard(0, 0)
+except ValueError:
+    pass
+else:
+    raise AssertionError("accepted empty shard count")
 ids = pa.array([999, 2, 0, 1, 0, 999], type=pa.int64()).slice(1, 4)
 assert routing.route(ids).to_pylist() == [2, 0, 0, 0]
 assert routing.route_by_bucket(ids).to_pylist() == [0, 0, 0, 0]
