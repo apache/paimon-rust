@@ -369,6 +369,43 @@ async fn planned_updates_and_deletes_keep_the_captured_baseline_without_manifest
 }
 
 #[tokio::test]
+async fn row_id_plans_keep_their_source_across_worker_selections() {
+    let source = table("row_id_plan_source").await;
+    let scan = source
+        .new_read_builder()
+        .new_scan()
+        .plan_all()
+        .await
+        .unwrap();
+    let routing = RowIdPlan::from_plan(scan).unwrap();
+    let mut other_table = source.clone();
+    other_table.location.push_str("-other");
+    let mut other_branch = source.clone();
+    other_branch.branch = "other".into();
+    let mut other_schema = source.clone();
+    other_schema.schema = TableSchema::new(1, &source.schema().to_schema());
+    let mut other_fields = source.clone();
+    other_fields.schema = TableSchema::new(
+        0,
+        &Schema::builder()
+            .column("renamed", DataType::Int(IntType::new()))
+            .build()
+            .unwrap(),
+    );
+
+    for groups in [0..1, 1..1] {
+        let worker = Arc::new(routing.for_groups(groups).unwrap());
+        for target in [&other_table, &other_branch, &other_schema, &other_fields] {
+            let mut update = target.new_write_builder().new_update().unwrap();
+            assert!(update.with_row_id_plan(worker.clone()).is_err());
+            assert!(update.with_plan(worker.plan().clone()).is_err());
+        }
+        let mut update = source.new_write_builder().new_update().unwrap();
+        update.with_row_id_plan(worker).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn planned_mutations_reject_foreign_paths_and_selected_splits_before_writing() {
     let table = table("planned_mutation_validation").await;
     let plan = table

@@ -188,6 +188,19 @@ impl RowIdPlan {
         })
     }
 
+    /// Balanced, contiguous group indices for one worker of a positional update.
+    pub fn shard_range(&self, index: usize, count: usize) -> crate::Result<std::ops::Range<usize>> {
+        if index >= count {
+            return Err(invalid(
+                "Shard index must be smaller than a positive shard count",
+            ));
+        }
+        let size = self.groups.len() / count;
+        let remainder = self.groups.len() % count;
+        let begin = index * size + index.min(remainder);
+        Ok(begin..begin + size + usize::from(index < remainder))
+    }
+
     /// Slice complete groups for one worker. Bucket representatives are local
     /// to the selected groups, and the original snapshot and grants travel with them.
     pub fn for_groups(&self, range: std::ops::Range<usize>) -> Option<Self> {

@@ -61,6 +61,16 @@ def test_locations(kind):
     assert blob_locations(values.slice(1, 0)).type == result.type
 
 
+def test_scalar_and_array_header_detection_agree():
+    tagged = _descriptor("file:///payload", 0, 4)
+    for value in (tagged, b"\x01" + tagged[1:], VideoFrameDescriptor("file:///video", 0, 64, 3).serialize()):
+        assert contains_blob_descriptor(value)
+        assert contains_blob_descriptor(pa.array([value]))
+    for value in (b"", b"body", _descriptor("file:///payload", 0, 4, version=1)):
+        assert not contains_blob_descriptor(value)
+        assert not contains_blob_descriptor(pa.array([value]))
+
+
 def test_header_detection_does_not_hide_broken_descriptors():
     values = pa.array([_descriptor('file:///test', 0, 5)[:-1]])
     assert contains_blob_descriptor(values)

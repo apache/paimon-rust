@@ -1982,6 +1982,17 @@ impl Default for DataSplitBuilder {
 
 // ======================= Plan ===============================
 
+// Branches can share data files, snapshot IDs and even schema IDs. Keep the
+// source of a row-tracked scan once per plan, including empty worker plans.
+#[derive(Debug)]
+#[cfg_attr(feature = "internal-api", derive(Serialize, Deserialize))]
+struct RowIdPlanSource {
+    location: String,
+    branch: String,
+    schema_id: i64,
+    fields: Vec<crate::spec::DataField>,
+}
+
 /// Read plan: splits and the snapshot they were planned from.
 ///
 /// Reference: [org.apache.paimon.table.source.PlanImpl](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/PlanImpl.java)
@@ -1991,6 +2002,14 @@ pub struct Plan {
     pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
+    /// Uniform count observed before manifest entries were packed into splits.
+    #[cfg_attr(feature = "internal-api", serde(skip))]
+    pub(super) snapshot_bucket_count: Option<i32>,
+    #[cfg_attr(
+        feature = "internal-api",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    row_id_source: Option<Arc<RowIdPlanSource>>,
     // A split transport carries its snapshot ID. The driver owns the read view.
     #[cfg_attr(feature = "internal-api", serde(skip))]
     snapshot: Option<Arc<crate::spec::Snapshot>>,
@@ -2062,12 +2081,38 @@ impl Plan {
             splits,
             snapshot_id: None,
             scan_stats: super::ScanStats::default(),
+            snapshot_bucket_count: None,
+            row_id_source: None,
             snapshot: None,
         };
         plan.refresh_final_stats();
         plan.scan_stats.split_candidates_built = plan.splits.len();
         plan.scan_stats.splits_before_limit = plan.splits.len();
         plan
+    }
+
+    pub(super) fn with_row_id_source(mut self, table: &super::Table) -> Self {
+        let schema = table.schema();
+        if schema.core_options().row_tracking_enabled() {
+            self.row_id_source = Some(Arc::new(RowIdPlanSource {
+                location: table.location().to_owned(),
+                branch: table.branch().to_owned(),
+                schema_id: schema.id(),
+                fields: schema.fields().to_vec(),
+            }));
+        }
+        self
+    }
+
+    pub(super) fn matches_row_id_target(&self, table: &super::Table) -> bool {
+        // Plans assembled from standalone splits have no scan source. The writer
+        // still validates their snapshot, bucket paths and file metadata.
+        self.row_id_source.as_ref().is_none_or(|source| {
+            source.location == table.location()
+                && source.branch == table.branch()
+                && source.schema_id == table.schema().id()
+                && source.fields == table.schema().fields()
+        })
     }
 
     pub(crate) fn with_snapshot_id(mut self, snapshot_id: i64) -> Self {
@@ -2135,6 +2180,8 @@ impl Plan {
             splits,
             snapshot_id: self.snapshot_id,
             snapshot: self.snapshot.clone(),
+            snapshot_bucket_count: self.snapshot_bucket_count,
+            row_id_source: self.row_id_source.clone(),
             scan_stats: self.scan_stats.clone(),
         };
         plan.refresh_final_stats();
@@ -2255,6 +2302,28 @@ mod tests {
             split.row_ranges.as_ref().unwrap(),
             cloned.row_ranges.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn row_id_selection_retains_planning_work_and_counts_only_selected_files() {
+        let scan = Plan::from_splits(
+            Some(1),
+            vec![
+                split(vec![file("a.parquet", 10, Some(0))], true),
+                split(vec![file("b.parquet", 10, Some(10))], true),
+            ],
+        );
+        let routing = row_id_plan_for_scan(scan).unwrap();
+        for ids in [vec![12, 12], vec![]] {
+            let count = usize::from(!ids.is_empty());
+            let selected = routing.select(&arrow_array::Int64Array::from(ids)).unwrap();
+            assert_eq!(selected.snapshot_id(), Some(1));
+            assert_eq!(selected.stats().split_candidates_built, 2);
+            assert_eq!(selected.stats().final_splits, count);
+            assert_eq!(selected.stats().final_files, count);
+            assert_eq!(selected.stats().planned_data_file_bytes, 128 * count as u64);
+        }
+        assert_eq!(routing.plan().stats().final_files, 2);
     }
 
     #[test]

@@ -976,21 +976,18 @@ type BucketDataFileGroup = ((Vec<u8>, i32), (i32, Vec<DataFileMeta>));
 
 fn group_data_files_by_partition_bucket(
     entries: Vec<ManifestEntry>,
-    expected_bucket_count: Option<i32>,
-) -> crate::Result<Vec<BucketDataFileGroup>> {
+) -> (Vec<BucketDataFileGroup>, Option<i32>) {
     // Preserve the first occurrence of each pair across partitions. Nesting by
     // partition moves later buckets ahead of intervening groups and changes
     // the physical row positions used by append slices and shards.
+    // A rescale can mix bucket counts even inside one (partition, bucket).
+    // Keep grouping unchanged for reads, but certify only a uniform layout.
+    let mut count = entries.first().map(ManifestEntry::total_buckets);
     let mut groups = PartitionDataFileGroups::new();
     for entry in entries {
         let (partition, bucket, total_buckets, file) = entry.into_parts();
-        if let Some(expected) = expected_bucket_count {
-            if expected != total_buckets {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Bucket join requires bucket count {expected}, but found {total_buckets} (rescale in progress)"),
-                    source: None,
-                });
-            }
+        if count != Some(total_buckets) {
+            count = None;
         }
         groups
             .entry((partition, bucket))
@@ -998,7 +995,7 @@ fn group_data_files_by_partition_bucket(
             .1
             .push(file);
     }
-    Ok(groups.into_iter().collect())
+    (groups.into_iter().collect(), count)
 }
 
 #[derive(Clone, Copy)]
@@ -1307,6 +1304,23 @@ fn bucket_shard_conflict() -> crate::Error {
 }
 
 impl<'a> TableScan<'a> {
+    pub(super) fn ensure_not_update_scan(&self) -> crate::Result<()> {
+        if matches!(&self.0, TableScanKind::Paimon(scan) if scan.update_read) {
+            return Err(crate::Error::DataInvalid {
+                message: "Update reads require a snapshot scan".into(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_update_read(mut self, enabled: bool) -> Self {
+        if let TableScanKind::Paimon(scan) = &mut self.0 {
+            scan.update_read = enabled;
+        }
+        self
+    }
+
     pub(super) fn with_read_snapshot(
         mut self,
         snapshot: Option<super::ReadSnapshot>,
@@ -1343,6 +1357,7 @@ impl<'a> TableScan<'a> {
             table: ScanTable::Owned(std::sync::Arc::new((*scan.table).clone())),
             snapshot: scan.snapshot,
             full_scan: scan.full_scan,
+            update_read: scan.update_read,
             partition_filter: scan.partition_filter,
             data_predicates: scan.data_predicates,
             bucket_predicate: scan.bucket_predicate,
@@ -1596,7 +1611,6 @@ impl<'a> TableScan<'a> {
                     });
                 }
                 scan.split_selection = Some(Box::new(ScanSplitSelection {
-                    expected_bucket_count: None,
                     mode: Some(ScanSplitMode::ChunkShuffle(config)),
                     shard: scan.shard(),
                     bucket_filter: scan.bucket_filter().cloned(),
@@ -1670,7 +1684,6 @@ impl<'a> TableScan<'a> {
                     Some(selection) => selection.shard = Some((index, count)),
                     None => {
                         scan.split_selection = Some(Box::new(ScanSplitSelection {
-                            expected_bucket_count: None,
                             mode: None,
                             shard: Some((index, count)),
                             bucket_filter: None,
@@ -1750,7 +1763,6 @@ impl<'a> TableScan<'a> {
                     });
                 }
                 scan.split_selection = Some(Box::new(ScanSplitSelection {
-                    expected_bucket_count: None,
                     mode: Some(ScanSplitMode::RowPosition(selection)),
                     shard: None,
                     bucket_filter: scan.bucket_filter().cloned(),
@@ -1786,55 +1798,20 @@ impl<'a> TableScan<'a> {
     }
 
     pub async fn plan(&self) -> crate::Result<Plan> {
-        self.plan_for(SplitConsumer::TableRead).await
-    }
-
-    /// Check the layout while grouping manifest entries. Keep the ordinary
-    /// read projection and L0 selection, unlike plan_all.
-    #[cfg(feature = "internal-api")]
-    pub(super) async fn plan_for_bucket_join(mut self, expected: i32) -> crate::Result<Plan> {
-        let TableScanKind::Paimon(scan) = &mut self.0 else {
-            return Err(crate::Error::Unsupported {
-                message: "Bucket join requires a Paimon table".into(),
-            });
-        };
-        if expected <= 0 {
-            return Err(crate::Error::DataInvalid {
-                message: "Bucket join requires a positive bucket count".into(),
-                source: None,
-            });
-        }
-        if !scan.full_scan && scan.table.schema().core_options().has_incremental_scan() {
-            return Err(crate::Error::DataInvalid {
-                message: "Bucket join requires a snapshot scan".into(),
-                source: None,
-            });
-        }
-        if scan
-            .global_index_result()
-            .is_some_and(GlobalIndexResult::is_split_result)
-        {
-            return Err(crate::Error::DataInvalid {
-                message: "Bucket join cannot validate split-based index results".into(),
-                source: None,
-            });
-        }
-        scan.split_selection
-            .get_or_insert_with(Default::default)
-            .expected_bucket_count = Some(expected);
-        if scan.table.schema().core_options().query_auth_enabled() {
-            // A partial projection cannot establish a whole-table grant.
-            // Authorize layout inspection separately from the projected read.
-            if scan.projected_read_field_ids.is_none() {
-                return self.authorize_all_files().await?.plan().await;
+        if let TableScanKind::Paimon(scan) = &self.0 {
+            if scan.update_read {
+                if !scan.full_scan && scan.table.schema().core_options().has_incremental_scan() {
+                    self.ensure_not_update_scan()?;
+                }
+                return self
+                    .authorized_update_scan()
+                    .await?
+                    .with_scan_all_files()
+                    .plan_for(SplitConsumer::TableRead)
+                    .await;
             }
-            scan.table
-                .new_read_builder()
-                .new_scan()
-                .authorize_all_files()
-                .await?;
         }
-        self.plan().await
+        self.plan_for(SplitConsumer::TableRead).await
     }
 
     async fn plan_for(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
@@ -1863,6 +1840,9 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
+        if matches!(&self.0, TableScanKind::Paimon(scan) if scan.update_read) {
+            return self.plan().await;
+        }
         let (plan, snapshot) = self
             .plan_all_with_snapshot(SplitConsumer::TableRead)
             .await?;
@@ -1958,15 +1938,6 @@ impl<'a> TableScan<'a> {
     /// Mutation predicates can refer to canonical row-tracking metadata only
     /// after the REST server authorizes the entire table without restrictions.
     /// Keep public scans' system-column and row-range refusals unchanged.
-    #[cfg(any(test, feature = "internal-api"))]
-    pub(super) async fn plan_for_update(&self) -> crate::Result<Plan> {
-        self.authorized_update_scan()
-            .await?
-            .with_scan_all_files()
-            .plan()
-            .await
-    }
-
     pub(super) async fn plan_for_update_at_snapshot(&self) -> crate::Result<Plan> {
         let (plan, _) = self
             .authorized_update_scan()
@@ -2131,7 +2102,6 @@ enum ScanSplitMode {
 
 #[derive(Debug, Clone, Default)]
 struct ScanSplitSelection {
-    expected_bucket_count: Option<i32>,
     mode: Option<ScanSplitMode>,
     shard: Option<(usize, usize)>,
     bucket_filter: Option<BucketFilter>,
@@ -2169,6 +2139,7 @@ struct PaimonTableScan<'a> {
     table: ScanTable<'a>,
     pub(super) snapshot: Option<super::ReadSnapshot>,
     pub(super) full_scan: bool,
+    update_read: bool,
     partition_filter: Option<PartitionFilter>,
     data_predicates: Vec<Predicate>,
     bucket_predicate: Option<Predicate>,
@@ -2342,6 +2313,7 @@ impl<'a> PaimonTableScan<'a> {
             table: ScanTable::Borrowed(table),
             snapshot: None,
             full_scan: false,
+            update_read: false,
             partition_filter,
             data_predicates,
             bucket_predicate,
@@ -2465,7 +2437,10 @@ impl<'a> PaimonTableScan<'a> {
         let (plan, snapshot) = self
             .plan_selection_with_snapshot(&mut stats, consumer)
             .await?;
-        Ok((plan.with_scan_stats(stats), snapshot))
+        Ok((
+            plan.with_scan_stats(stats).with_row_id_source(&self.table),
+            snapshot,
+        ))
     }
 
     fn attach_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -3910,11 +3885,7 @@ impl<'a> PaimonTableScan<'a> {
         }
 
         // Group by (partition, bucket), decomposing entries to avoid cloning partition.
-        let expected = self
-            .split_selection
-            .as_deref()
-            .and_then(|s| s.expected_bucket_count);
-        let groups = group_data_files_by_partition_bucket(entries, expected)?;
+        let (groups, bucket_count) = group_data_files_by_partition_bucket(entries);
         let mut stats_schema_cache = HashMap::new();
 
         let snapshot_id = snapshot.id();
@@ -4292,7 +4263,11 @@ impl<'a> PaimonTableScan<'a> {
         };
         scan_stats.record_split_planning(split_candidates_built, limit_early_stopped);
 
-        Ok(Plan::new(splits).with_snapshot_id(snapshot_id))
+        let mut plan = Plan::new(splits).with_snapshot_id(snapshot_id);
+        if !self.is_streaming() {
+            plan.snapshot_bucket_count = bucket_count;
+        }
+        Ok(plan)
     }
 }
 
@@ -4688,10 +4663,15 @@ mod tests {
                 2,
             )
         };
-        let mixed = || vec![entry(2), entry(4)];
-        assert!(group_data_files_by_partition_bucket(mixed(), None).is_ok());
-        assert!(group_data_files_by_partition_bucket(vec![entry(2)], Some(2)).is_ok());
-        assert!(group_data_files_by_partition_bucket(mixed(), Some(2)).is_err());
+        let (groups, count) = group_data_files_by_partition_bucket(vec![entry(2), entry(4)]);
+        assert_eq!(groups.len(), 1);
+        let (_, (_, files)) = &groups[0];
+        assert_eq!(files.len(), 2);
+        assert_eq!(count, None);
+        assert_eq!(
+            group_data_files_by_partition_bucket(vec![entry(2)]).1,
+            Some(2)
+        );
     }
 
     #[test]
@@ -4706,16 +4686,12 @@ mod tests {
                 2,
             )
         };
-        let groups = group_data_files_by_partition_bucket(
-            vec![
-                entry(b"b", 1, "b-1.parquet"),
-                entry(b"a", 0, "a.parquet"),
-                entry(b"b", 0, "b-0.parquet"),
-                entry(b"b", 1, "b-1-next.parquet"),
-            ],
-            None,
-        )
-        .unwrap();
+        let (groups, _) = group_data_files_by_partition_bucket(vec![
+            entry(b"b", 1, "b-1.parquet"),
+            entry(b"a", 0, "a.parquet"),
+            entry(b"b", 0, "b-0.parquet"),
+            entry(b"b", 1, "b-1-next.parquet"),
+        ]);
 
         let ordered = groups
             .iter()
@@ -6759,6 +6735,14 @@ mod tests {
             .collect();
         assert_eq!(kept, ["part.orc"]);
         assert_eq!(plan.stats().manifest_entries_pruned_by_data_stats, 2);
+
+        // Range joins must keep the ORC split eligible for a decoded "AB" key.
+        use crate::table::stats_filter::split_min_max;
+        assert_eq!(split_min_max(&table, &plan, "v").await.unwrap(), [None]);
+        assert_eq!(
+            split_min_max(&table, &plan, "id").await.unwrap(),
+            [Some((Datum::Int(12), Datum::Int(12)))]
+        );
     }
 
     #[tokio::test]
