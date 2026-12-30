@@ -830,25 +830,43 @@ def test_snapshot_limit_applies_before_loading_files(branch_tables):
         main.list_snapshots(limit=1)
 
 
-def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
+def test_resolve_snapshot_reuses_the_selected_view(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.history")
+    ctx.sql("CREATE TABLE paimon.history.t (id INT)")
+    ctx.sql("INSERT INTO paimon.history.t VALUES (1)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("history.t")
+    selectors = {"scan.timestamp-millis": str(table.latest_snapshot().commit_time_ms() + 60000)}
+    view = table.copy(selectors)
+    ctx.sql("INSERT INTO paimon.history.t VALUES (2)")
+    assert view.latest_snapshot().id() == table.resolve_snapshot().id() == 2
+    assert table.copy(selectors).resolve_snapshot().id() == 2
+    assert view.resolve_snapshot().id() == view.new_read_builder().new_scan().plan().snapshot_id() == 1
+
+
+def test_resolve_snapshot_uses_table_options(branch_tables):
     main, blue, empty = branch_tables
-    assert main.snapshot_for_scan({}) is None
+    assert main.resolve_snapshot().id() == 2
+    assert blue.resolve_snapshot().id() == 1
+    assert empty.resolve_snapshot() is None
     main.create_tag("2", 1)
-    assert main.snapshot_for_scan({"scan.version": "2"}).id() == 1
-    assert main.snapshot_for_scan({"scan.snapshot-id": "2"}).id() == 2
-    assert blue.snapshot_for_scan({"scan.tag-name": "blue"}).id() == 1
-    first = main.earliest_snapshot().commit_time_ms()
-    assert main.snapshot_for_scan({"scan.creation-time-millis": str(first)}).id() == 1
-    assert main.snapshot_for_scan({"scan.file-creation-time-millis": str(first)}).id() == 2
-    assert empty.snapshot_for_scan({"scan.creation-time-millis": str(first)}) is None
+    assert main.copy({"scan.version": "2"}).resolve_snapshot().id() == 1
+    assert main.copy({"scan.snapshot-id": "2"}).resolve_snapshot().id() == 2
+    assert blue.copy({"scan.tag-name": "blue"}).resolve_snapshot().id() == 1
+    first = str(main.earliest_snapshot().commit_time_ms())
+    for key, expected in (("scan.creation-time-millis", 1), ("scan.file-creation-time-millis", 2)):
+        view = main.copy({key: first})
+        assert view.resolve_snapshot().id() == view.new_read_builder().new_scan().plan().snapshot_id() == expected
+    assert empty.copy({"scan.creation-time-millis": first}).resolve_snapshot() is None
     with pytest.raises(ValueError):
-        main.snapshot_for_scan({"scan.version": "2", "scan.snapshot-id": "1"})
+        main.copy({"scan.version": "2", "scan.snapshot-id": "1"}).resolve_snapshot()
     with pytest.raises(ValueError):
-        main.snapshot_for_scan({"scan.creation-time-millis": str(first), "scan.watermark": "1"})
+        main.copy({"scan.creation-time-millis": first, "scan.watermark": "1"}).resolve_snapshot()
     for conflict in ({"scan.mode": "latest"}, {"incremental-between": "1,2"}):
         with pytest.raises(ValueError, match="cannot be used with"):
-            main.snapshot_for_scan({"scan.snapshot-id": "1", **conflict})
-    assert main.snapshot_for_scan({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).id() == 1
+            main.copy({"scan.snapshot-id": "1", **conflict}).resolve_snapshot()
+    assert main.copy({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).resolve_snapshot().id() == 1
 
 
 def test_read_builder_validates_snapshot_options(branch_tables):

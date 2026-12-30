@@ -98,6 +98,33 @@ def test_merge_projections_drive_prejoined_execution():
     assert inserted.to_pylist() == [{"id": 42, "value": 8}]
 
 
+def test_merge_matched_actions_share_one_ordered_evaluation():
+    from pypaimon_rust.datafusion import MergeAssignment as A, MergeBatchExecution, WhenMatched
+
+    schema = pa.schema([("_ROW_ID", pa.int64()), ("value", pa.int64())])
+    calls = []
+
+    def assign(batch):
+        calls.extend(batch["s.v"].to_pylist())
+        return batch["s.v"]
+
+    clauses = [WhenMatched.delete("s.v < 0"), WhenMatched.update({"value": A.function(assign)}, "s.v != 0")]
+    joined = pa.table({"t._ROW_ID": [1, 2, 3, 1], "s.v": [4, -2, None, 0]})
+    op = MergeBatchExecution.for_matched(joined.schema, schema, clauses)
+    updates, deletes = op.execute(joined)
+    assert updates.schema == schema
+    assert updates.to_pylist() == [{"_ROW_ID": 1, "value": 4}]
+    assert deletes.equals(pa.array([2]))
+    assert calls == [4]
+    empty, ids = op.execute(joined.slice(0, 0))
+    assert empty.schema == schema and empty.num_rows == 0
+    assert ids.type == pa.int64() and not len(ids)
+    for a, b in [(1, -1), (-1, -1), (1, 1)]:
+        batch = pa.table({"t._ROW_ID": pa.chunked_array([[7], [7]]), "s.v": [a, b]})
+        with pytest.raises(ValueError, match="multiple source rows"):
+            op.execute(batch)
+
+
 def test_merge_plan_omits_inactive_branches():
     from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched, WhenNotMatched
 
@@ -274,7 +301,12 @@ def test_python_read_options_are_resolved_by_the_reader(tmp_path):
         reader = builder.new_read()
         with pytest.raises(ValueError, match="read.parallelism"):
             reader.read_arrow([])
-        stream = reader.read_arrow(builder.new_scan().plan(), parallelism=1)
+        plan = builder.new_scan().plan()
+        with pytest.raises(ValueError, match="read.parallelism"):
+            reader.read_plans([plan])
+        stream = reader.read_arrow(plan, parallelism=1)
+        assert pa.RecordBatchReader.from_stream(stream).read_all().num_rows == 3
+        stream, = reader.read_plans([plan], parallelism=1)
         assert pa.RecordBatchReader.from_stream(stream).read_all().num_rows == 3
 
 

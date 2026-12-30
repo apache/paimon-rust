@@ -21,6 +21,7 @@ import multiprocessing
 import struct
 import sys
 import threading
+import uuid
 import weakref
 from urllib.parse import urlparse
 
@@ -570,3 +571,62 @@ def test_open_blob_http_uses_the_same_uri_reader_as_batch(tmp_path):
         finally:
             server.shutdown()
             worker.join()
+
+
+def test_nested_blob_rows_share_one_read_and_preserve_visible_entries(tmp_path):
+    io = pypaimon_rust.FileIO.from_path(str(tmp_path))
+    path = tmp_path / 'content'
+    path.write_bytes(b'abc')
+    ref = _file_descriptor(path, 1, 2)
+    invalid = ref[:-1]
+    arrays = pa.LargeListArray.from_arrays(
+        [0, 1, 2, 5, 5], pa.array([invalid, invalid, ref, None, b'raw']),
+        mask=pa.array([False, True, False, False]))
+    maps = pa.array([[(1, invalid)], [], [(4, ref), (4, None)], None], type=pa.map_(pa.int64(), pa.binary()))
+    fixed = pa.array([[invalid], [ref], None], type=pa.list_(pa.binary(), 1))
+    assert io.read_blobs([arrays.slice(1), maps.slice(1), fixed.slice(1), pa.array([ref])], parallelism=2) == [
+        None, [b'bc', None, b'raw'], [], [], [(4, b'bc'), (4, None)], None, [b'bc'], None, b'bc']
+    assert io.read_blobs(pa.array([[], None], type=pa.list_(pa.null()))) == [[], None]
+    with pytest.raises(ValueError, match='BlobDescriptor'):
+        io.read_blobs(arrays)
+
+
+@pytest.mark.skipif(not hasattr(pa, "uuid"), reason="requires Arrow UUID keys")
+def test_blob_map_preserves_extension_keys(tmp_path):
+    io = pypaimon_rust.FileIO.from_path(str(tmp_path))
+    path = tmp_path / "content"
+    path.write_bytes(b"abc")
+    ref = _file_descriptor(path, 1, 2)
+    first, second = uuid.UUID(int=1), uuid.UUID(int=2)
+    keys = pa.array([first.bytes, second.bytes, second.bytes, first.bytes, first.bytes], type=pa.uuid())
+    maps = pa.MapArray.from_arrays(
+        [0, 1, 3, 4, 5], keys, pa.array([b"skip", ref, None, ref[:-1], b"inline"]),
+        mask=pa.array([False, False, True, False]))
+    expected = [(second, b"bc"), (second, None)]
+    assert io.read_blobs(maps.slice(1, 1)) == [expected]
+    assert io.read_blobs(maps.slice(1)) == [expected, None, [(first, b"inline")]]
+
+
+def test_nested_descriptor_only_columns(tmp_path):
+    io = pypaimon_rust.FileIO.from_path(str(tmp_path))
+    path = tmp_path / 'content'
+    path.write_bytes(b'abc')
+    legacy = bytes([1]) + _file_descriptor(path)[9:]
+    values = pa.array([[legacy], [], None])
+    assert io.read_blobs([values, values], descriptor_columns=[1]) == [
+        [legacy], [], None, [b'a'], [], None]
+    with pytest.raises(ValueError, match='column index'):
+        io.read_blobs(values, descriptor_columns=[1])
+
+
+@pytest.mark.skipif(not hasattr(pa, 'ListViewArray'), reason='requires Arrow list views')
+@pytest.mark.parametrize('large', [False, True])
+def test_blob_list_views_preserve_overlapping_out_of_order_children(tmp_path, large):
+    path = tmp_path / 'data'
+    path.write_bytes(b'hi')
+    ref = _file_descriptor(path, 0, 2)
+    cls = pa.LargeListViewArray if large else pa.ListViewArray
+    views = cls.from_arrays([2, 0, 1, 0], [1, 2, 2, 1], pa.array([ref, None, b'inline']),
+                            mask=pa.array([False, False, False, True]))
+    assert pypaimon_rust.FileIO.from_path(str(tmp_path)).read_blobs(views) == [
+        [b'inline'], [b'hi', None], [None, b'inline'], None]

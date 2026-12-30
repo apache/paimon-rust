@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::Int64Array;
+use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
@@ -136,7 +136,7 @@ impl PyMergeBatchExecution {
                 Vec::new(),
             )
         };
-        if output == MergeActionOutput::Updates {
+        if matches!(output, MergeActionOutput::Updates | MergeActionOutput::All) {
             // The explicit output schema may request fields untouched by every
             // clause. Include them in core's shared update-column projection.
             let assigned = matched
@@ -182,6 +182,22 @@ impl PyMergeBatchExecution {
 
 #[pymethods]
 impl PyMergeBatchExecution {
+    #[staticmethod]
+    fn for_matched(
+        py: Python<'_>,
+        input_schema: &Bound<'_, PyAny>,
+        output_schema: &Bound<'_, PyAny>,
+        when_matched: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        Self::compile(
+            py,
+            Arc::new(Schema::from_pyarrow_bound(input_schema)?),
+            Arc::new(Schema::from_pyarrow_bound(output_schema)?),
+            when_matched,
+            MergeActionOutput::All,
+        )
+    }
+
     #[staticmethod]
     fn for_updates(
         py: Python<'_>,
@@ -277,6 +293,7 @@ impl PyMergeBatchExecution {
             return Err(error);
         }
         let actions = result.map_err(to_py_err)?;
+        let mut delete_ids = None;
         let batches = match self.output {
             MergeActionOutput::Updates => actions.updates,
             MergeActionOutput::Inserts => actions.inserts,
@@ -285,7 +302,15 @@ impl PyMergeBatchExecution {
                 vec![Arc::new(Int64Array::from(actions.deletes))],
             )
             .map_err(|error| PyValueError::new_err(error.to_string()))?],
-            MergeActionOutput::All => unreachable!(),
+            MergeActionOutput::All => {
+                // Ray routes all joined rows of a target file group to the same
+                // worker. Check the actions that survived ordered WHEN evaluation
+                // across the whole group, including separate Arrow chunks.
+                let deletes = Int64Array::from(actions.deletes);
+                py.detach(|| validate_matched_ids(&actions.updates, &deletes))?;
+                delete_ids = Some(deletes.to_data().to_pyarrow(py)?);
+                actions.updates
+            }
         };
         let batches = batches
             .iter()
@@ -308,7 +333,7 @@ impl PyMergeBatchExecution {
                     .to_pyarrow(py)
             })
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(py
+        let table = py
             .import("pyarrow")?
             .getattr("Table")?
             .call_method1(
@@ -318,8 +343,37 @@ impl PyMergeBatchExecution {
                     self.output_schema.to_pyarrow(py)?,
                 ),
             )?
-            .unbind())
+            .unbind();
+        match delete_ids {
+            Some(ids) => Ok((table, ids).into_pyobject(py)?.into_any().unbind()),
+            None => Ok(table),
+        }
     }
+}
+
+fn validate_matched_ids(updates: &[RecordBatch], deletes: &Int64Array) -> PyResult<()> {
+    let mut seen = HashSet::new();
+    for ids in updates
+        .iter()
+        .map(|batch| {
+            batch
+                .column_by_name("_ROW_ID")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+        })
+        .chain(std::iter::once(deletes))
+    {
+        for &id in ids.values() {
+            if !seen.insert(id) {
+                return Err(PyValueError::new_err(
+                    "MERGE matched multiple source rows to the same target _ROW_ID",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
