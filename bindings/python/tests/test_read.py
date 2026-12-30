@@ -319,9 +319,24 @@ def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     ctx.sql("INSERT INTO paimon.rdb.t VALUES (1), (2), (3)")
     table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
     scan = table.new_read_builder().new_scan()
-    assert len(scan._plan_for_bucket_join(2).splits()) == len(scan.plan().splits()) > 0
-    with pytest.raises(ValueError, match="rescale in progress"):
-        scan._plan_for_bucket_join(3)
+    plan = scan.plan()
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (99)")
+    buckets = plan.group_by_bucket()
+    assert set(buckets) == set(plan.group_by_bucket())
+    for part in (plan[:1], plan.split_by_size(2)[0]):
+        grouped = part.group_by_bucket()
+        assert sorted(path for bucket in grouped.values() for path in bucket.file_paths()) == sorted(part.file_paths())
+    assert sum(map(len, buckets.values())) == len(plan) > 0
+    assert sorted(path for part in buckets.values() for path in part.file_paths()) == sorted(plan.file_paths())
+    for bucket, part in buckets.items():
+        assert part.snapshot_id() == plan.snapshot_id()
+        assert part.snapshot().id() == plan.snapshot_id()
+        assert part.stats().final_splits == len(part)
+        assert part.stats().split_candidates_built == plan.stats().split_candidates_built
+        assert all(split.bucket() == bucket for split in part.splits())
+    assert len(scan.plan().file_paths()) > len(plan.file_paths())
+    with pytest.raises(ValueError, match="fixed positive"):
+        _make_table_with_data(str(tmp_path / "unbucketed")).new_read_builder().new_scan().plan().group_by_bucket()
 
 
 def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
@@ -335,7 +350,7 @@ def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
     plan = scan.plan()
     selected = GlobalIndexResult.from_splits(plan.snapshot_id(), plan.splits())
     with pytest.raises(ValueError, match="split-based"):
-        scan.with_global_index_result(selected)._plan_for_bucket_join(3)
+        scan.with_global_index_result(selected).plan().group_by_bucket()
 
 
 def test_split_min_max_reuses_one_captured_plan(tmp_path):

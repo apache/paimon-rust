@@ -1020,23 +1020,6 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    fn _plan_for_bucket_join(&self, py: Python<'_>, bucket_count: i32) -> PyResult<PyPlan> {
-        if self.incremental_scan.is_some() {
-            return Err(PyValueError::new_err(
-                "Bucket join requires a snapshot scan",
-            ));
-        }
-        py.detach(|| {
-            runtime().block_on(async {
-                let plan =
-                    paimon::table::internal::plan_for_bucket_join(self.core_scan()?, bucket_count)
-                        .await
-                        .map_err(to_py_err)?;
-                PyPlan::capture(&self.table, plan).await.map_err(to_py_err)
-            })
-        })
-    }
-
     fn _plan_for_merge(&self, py: Python<'_>) -> PyResult<PyPlan> {
         if self.incremental_scan.is_some() {
             return Err(PyValueError::new_err("MERGE requires a snapshot scan"));
@@ -1896,6 +1879,23 @@ impl PyPlan {
             },
         )?
         .into_any())
+    }
+
+    /// Group the existing selection by physical bucket without another scan.
+    fn group_by_bucket(&self, py: Python<'_>) -> PyResult<HashMap<i32, Self>> {
+        let table = self
+            .table
+            .as_deref()
+            .ok_or_else(|| PyValueError::new_err("group_by_bucket requires a live scan plan"))?;
+        py.detach(|| {
+            let buckets = runtime()
+                .block_on(self.inner.group_by_bucket(table))
+                .map_err(to_py_err)?;
+            Ok(buckets
+                .into_iter()
+                .map(|(bucket, part)| (bucket, self.derived(part)))
+                .collect())
+        })
     }
 
     fn split_by_size(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Self>> {

@@ -2002,6 +2002,9 @@ pub struct Plan {
     pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
+    /// Uniform count observed before manifest entries were packed into splits.
+    #[cfg_attr(feature = "internal-api", serde(skip))]
+    pub(super) snapshot_bucket_count: Option<i32>,
     #[cfg_attr(
         feature = "internal-api",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -2078,6 +2081,7 @@ impl Plan {
             splits,
             snapshot_id: None,
             scan_stats: super::ScanStats::default(),
+            snapshot_bucket_count: None,
             row_id_source: None,
             snapshot: None,
         };
@@ -2176,6 +2180,7 @@ impl Plan {
             splits,
             snapshot_id: self.snapshot_id,
             snapshot: self.snapshot.clone(),
+            snapshot_bucket_count: self.snapshot_bucket_count,
             row_id_source: self.row_id_source.clone(),
             scan_stats: self.scan_stats.clone(),
         };
