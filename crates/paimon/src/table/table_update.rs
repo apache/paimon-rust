@@ -119,11 +119,16 @@ impl TableUpdate {
         self.with_row_id_plan(Arc::new(RowIdPlan::from_plan(plan)?))
     }
 
-    /// Share a validated routing index across operations. Each worker still
-    /// authorizes its mutation against this table and the captured snapshot.
+    /// Share a routing index across operations on the original table, branch
+    /// and schema. Each worker authorizes its mutation against the captured snapshot.
     pub fn with_row_id_plan(&mut self, plan: Arc<RowIdPlan>) -> crate::Result<&mut Self> {
         if self.target.selection.is_some() {
             return Err(invalid("with_plan already supplies the target snapshot"));
+        }
+        if !plan.plan().matches_row_id_target(&self.target) {
+            return Err(invalid(
+                "Row-ID plan belongs to a different table, branch or schema",
+            ));
         }
         self.plan = Some(plan);
         Ok(self)
