@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use common::{create_sql_context, create_test_env};
+use common::{create_sql_context, create_test_env, exec};
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::catalog::CatalogProvider;
 use datafusion::datasource::MemTable;
@@ -2000,6 +2000,103 @@ async fn test_alter_table_add_column() {
     assert_eq!(names, vec!["id", "name", "age"]);
 }
 
+async fn column_names(catalog: &Arc<FileSystemCatalog>, table: &str) -> Vec<String> {
+    let table = catalog
+        .get_table(&Identifier::new("mydb", table))
+        .await
+        .unwrap();
+    table
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_alter_table_add_column_position() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.mydb",
+        "CREATE TABLE paimon.mydb.t (id INT, \"Name\" STRING)",
+        "INSERT INTO paimon.mydb.t VALUES (1, 'a')",
+        "ALTER TABLE paimon.mydb.t ADD COLUMN age INT AFTER ID",
+        "ALTER TABLE paimon.mydb.t ADD COLUMN dt STRING FIRST, ADD COLUMN city STRING AFTER \"Name\"",
+        "ALTER TABLE paimon.mydb.t ADD COLUMN zip INT",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+    assert_eq!(
+        column_names(&catalog, "t").await,
+        ["dt", "id", "age", "Name", "city", "zip"]
+    );
+
+    // Existing rows keep their values in the moved columns.
+    let batches = sql_context
+        .sql("SELECT * FROM paimon.mydb.t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+----+----+-----+------+------+-----+",
+            "| dt | id | age | Name | city | zip |",
+            "+----+----+-----+------+------+-----+",
+            "|    | 1  |     | a    |      |     |",
+            "+----+----+-----+------+------+-----+",
+        ],
+        &batches
+    );
+
+    let error = sql_context
+        .sql("ALTER TABLE paimon.mydb.t ADD COLUMN x INT AFTER missing")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("missing"), "{error}");
+}
+
+#[tokio::test]
+async fn test_alter_table_column_existence_guards() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog.clone()).await;
+    for sql in [
+        "CREATE SCHEMA paimon.mydb",
+        "CREATE TABLE paimon.mydb.t (id INT, name STRING)",
+        "ALTER TABLE paimon.mydb.t ADD COLUMN IF NOT EXISTS NAME INT",
+        "ALTER TABLE paimon.mydb.t DROP COLUMN IF EXISTS missing",
+        "ALTER TABLE IF EXISTS paimon.mydb.missing DROP COLUMN IF EXISTS name",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+    assert_eq!(column_names(&catalog, "t").await, ["id", "name"]);
+    let table = catalog
+        .get_table(&Identifier::new("mydb", "t"))
+        .await
+        .unwrap();
+    assert_eq!(table.schema().id(), 0);
+
+    // The guards see the earlier operations of the same statement.
+    for sql in [
+        "ALTER TABLE paimon.mydb.t ADD COLUMN IF NOT EXISTS age INT, ADD COLUMN IF NOT EXISTS age INT",
+        "ALTER TABLE paimon.mydb.t DROP COLUMN IF EXISTS name, ADD COLUMN IF NOT EXISTS name INT",
+        "ALTER TABLE paimon.mydb.t RENAME COLUMN age TO years, DROP COLUMN IF EXISTS age",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+    assert_eq!(column_names(&catalog, "t").await, ["id", "years", "name"]);
+
+    for sql in [
+        "ALTER TABLE paimon.mydb.t ADD COLUMN name INT",
+        "ALTER TABLE paimon.mydb.t DROP COLUMN missing",
+        "ALTER TABLE paimon.mydb.missing ADD COLUMN IF NOT EXISTS x INT",
+    ] {
+        assert!(sql_context.sql(sql).await.is_err(), "{sql}");
+    }
+}
+
 #[tokio::test]
 async fn test_alter_table_update_column_type_and_nullability() {
     let (_tmp, catalog) = create_test_env();
@@ -2426,6 +2523,24 @@ async fn test_alter_table_rename() {
         tables.contains(&"new_name".to_string()),
         "new_name should exist after rename"
     );
+}
+
+#[tokio::test]
+async fn test_create_table_like_and_clone_are_rejected() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog.clone()).await;
+    exec(&sql_context, "CREATE SCHEMA paimon.mydb").await;
+    exec(&sql_context, "CREATE TABLE paimon.mydb.t (id INT)").await;
+
+    for clause in ["LIKE", "CLONE"] {
+        let sql = format!("CREATE TABLE paimon.mydb.copy {clause} paimon.mydb.t");
+        let error = sql_context.sql(&sql).await.unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("CREATE TABLE {clause} is not supported")),
+            "{error}"
+        );
+    }
+    assert_eq!(catalog.list_tables("mydb").await.unwrap(), ["t"]);
 }
 
 #[tokio::test]

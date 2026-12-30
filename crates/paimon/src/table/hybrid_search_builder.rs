@@ -28,11 +28,9 @@ use futures::{stream, StreamExt, TryStreamExt};
 
 #[cfg(test)]
 use crate::spec::SCAN_SNAPSHOT_ID_OPTION;
-use crate::spec::{CoreOptions, GlobalIndexSearchMode, Predicate, Snapshot};
+use crate::spec::{CoreOptions, Predicate, Snapshot};
 use crate::table::data_file_reader::DataFileReader;
-use crate::table::find_field_id_by_name;
-use crate::table::pk_full_text_read::{build_full_text_indexed_splits, PrimaryKeyFullTextRead};
-use crate::table::pk_full_text_scan::PrimaryKeyFullTextScan;
+use crate::table::pk_full_text_read::build_full_text_indexed_splits;
 use crate::table::pk_search_position::PrimaryKeySearchPosition;
 use crate::table::pk_search_ranker::{self, Ranking};
 use crate::table::pk_vector_indexed_split_read::{PkVectorIndexedSplit, PkVectorIndexedSplitRead};
@@ -460,7 +458,9 @@ impl<'a> HybridSearchBuilder<'a> {
     }
 
     /// Apply the same pre-filter to every route before its own Top-K.
-    /// Partition conjuncts are pruned by each route's scan.
+    /// Partition conjuncts are pruned by each route's scan. On primary-key
+    /// tables, each route evaluates the remaining predicates on its source
+    /// rows before ranking. Only visible matches contribute to fusion.
     pub fn with_filter(&mut self, filter: Predicate) -> &mut Self {
         super::vector_search_common::add_filter(&mut self.filter, filter);
         self
@@ -615,7 +615,7 @@ impl<'a> HybridSearchBuilder<'a> {
 
     fn validate_global_search(&self) -> crate::Result<()> {
         self.validate_global_configuration()?;
-        self.validate_global_routes()?;
+        self.validate_routes()?;
         Ok(())
     }
 
@@ -671,7 +671,7 @@ impl<'a> HybridSearchBuilder<'a> {
         )
     }
 
-    fn validate_global_routes(&self) -> crate::Result<()> {
+    fn validate_routes(&self) -> crate::Result<()> {
         for route in &self.routes {
             match route.kind {
                 HybridSearchRouteKind::Vector => {
@@ -721,9 +721,7 @@ impl<'a> HybridSearchBuilder<'a> {
         let limit = self.validate_search()?;
 
         match self.classify_routes(&core)? {
-            HybridAddressSpace::PrimaryKey => {
-                self.execute_primary_key_hybrid_read(&core, limit).await
-            }
+            HybridAddressSpace::PrimaryKey => self.execute_primary_key_hybrid_read(limit).await,
             HybridAddressSpace::Global => Err(crate::Error::Unsupported {
                 message: "materialized hybrid read (execute_read) is only supported on the \
                           primary-key hybrid path; use execute for the \
@@ -768,7 +766,6 @@ impl<'a> HybridSearchBuilder<'a> {
     /// position column.
     async fn execute_primary_key_hybrid_read(
         &self,
-        core: &CoreOptions<'_>,
         limit: usize,
     ) -> crate::Result<ArrowRecordBatchStream> {
         // The materialized read projects every user column and then appends the
@@ -778,7 +775,7 @@ impl<'a> HybridSearchBuilder<'a> {
         // fused score. Reject it up front — before any route runs and even when the
         // fused result is empty — reusing the primary-key vector read's guard.
         ensure_no_reserved_read_columns(self.table.schema().fields())?;
-        self.validate_primary_key_routes(core)?;
+        self.validate_routes()?;
 
         // Snapshot pinning: resolve ONE snapshot for the whole primary-key hybrid
         // read and plan every route against it, mirroring Java
@@ -798,7 +795,7 @@ impl<'a> HybridSearchBuilder<'a> {
             let pk_route = match route.kind {
                 HybridSearchRouteKind::Vector => self.pk_vector_route(&route_table, route).await?,
                 HybridSearchRouteKind::FullText => {
-                    self.pk_full_text_route(&route_table, core, route).await?
+                    self.pk_full_text_route(&route_table, route).await?
                 }
             };
             routes.push(pk_route);
@@ -942,102 +939,23 @@ impl<'a> HybridSearchBuilder<'a> {
         })
     }
 
-    fn validate_primary_key_routes(&self, core: &CoreOptions<'_>) -> crate::Result<()> {
-        for route in &self.routes {
-            match route.kind {
-                HybridSearchRouteKind::Vector => {
-                    let builder = self.vector_route_builder(self.table, route);
-                    builder.new_scan()?;
-                    builder.new_read()?;
-                }
-                HybridSearchRouteKind::FullText => {
-                    self.pk_full_text_field(self.table, core, route)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn pk_full_text_field(
-        &self,
-        table: &Table,
-        core: &CoreOptions<'_>,
-        route: &HybridSearchRoute,
-    ) -> crate::Result<i32> {
-        // FAST-only: the primary-key full-text read searches compaction-visible
-        // payloads and rejects FULL/DETAIL loud rather than silently degrading,
-        // mirroring `full_text_search_builder::execute_read` and Java
-        // `PrimaryKeyFullTextRead.checkFastSearchMode`.
-        if core.full_text_index_search_mode()? != GlobalIndexSearchMode::Fast {
-            return Err(crate::Error::DataInvalid {
-                message: "primary-key full-text search supports only the FAST global-index search \
-                          mode"
-                    .to_string(),
-                source: None,
-            });
-        }
-
-        let field_id = find_field_id_by_name(table.schema().fields(), &route.field_name)
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: format!(
-                    "full-text search column '{}' does not exist",
-                    route.field_name
-                ),
-                source: None,
-            })?;
-        if let Some(filter) = &self.filter {
-            let mapping = crate::spec::field_idx_to_partition_idx(
-                table.schema().fields(),
-                table.schema().partition_keys(),
-            );
-            if !filter.references_only_mapped_fields(&mapping) {
-                return Err(crate::Error::Unsupported {
-                    message:
-                        "Primary-key full-text search does not support non-partition filters yet."
-                            .into(),
-                });
-            }
-        }
-        Ok(field_id)
-    }
-
+    /// Use the same scan and pre-filtered candidates as standalone full-text
+    /// search, retaining raw relevance scores until fusion.
     async fn pk_full_text_route(
         &self,
         table: &super::SnapshotRead,
-        core: &CoreOptions<'_>,
         route: &HybridSearchRoute,
     ) -> crate::Result<PkRoute> {
-        let field_id = self.pk_full_text_field(table, core, route)?;
-        let query = route
-            .full_text_query
-            .as_deref()
-            .expect("validated full-text route");
-        let (plan, _) = PrimaryKeyFullTextScan::new(table, field_id, self.filter.clone())
-            .plan()
-            .await?;
-        let materialize_reader = DataFileReader::new(
-            table.file_io().clone(),
-            table.schema_manager().clone(),
-            table.schema().id(),
-            table.schema().fields().to_vec(),
-            table.data_fields_extractor(),
-            table.schema().fields().to_vec(),
-            Vec::new(),
-        )
-        .with_table_options(table.schema().options().clone());
-        let read = PrimaryKeyFullTextRead::new(
-            table.file_io().clone(),
-            materialize_reader,
-            table.location().trim_end_matches('/').to_string(),
-            table.schema().core_options().index_file_in_data_file_dir(),
-        );
-        let result = read.search_route(&plan, query, route.limit).await?;
+        let mut builder = full_text_route_builder(table, route, self.filter.as_ref());
+        builder.with_snapshot(table.snapshot());
+        let (scan, read) = builder.new_scan_and_read()?;
+        let result = read.search_primary_key(scan.scan().await?).await?;
         let positions = result
             .candidates
             .iter()
             .map(PrimaryKeySearchPosition::from_full_text_candidate)
             .collect::<crate::Result<Vec<_>>>()?;
-        let source_splits = build_full_text_indexed_splits(result.candidates, result.splits)?
+        let source_splits = build_full_text_indexed_splits(result.candidates, &result.splits)?
             .into_iter()
             .map(|split| split.split)
             .collect();

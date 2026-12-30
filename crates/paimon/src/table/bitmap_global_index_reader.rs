@@ -27,7 +27,7 @@ use super::bitmap_global_index_format::{
 use super::bitmap_global_index_writer::BitmapGlobalIndexWriter;
 use crate::btree::key_serde::key_comparison_io_error;
 use crate::btree::var_len::{decode_var_int, decode_var_long};
-use crate::btree::{compute_crc32, decompress_block, BlockCompressionType};
+use crate::btree::{compute_crc32, decompress_block, prefix_successor, BlockCompressionType};
 #[cfg(test)]
 use crate::io::index_cache::GlobalIndexCacheContext;
 use crate::io::index_cache::{IndexContentCache, IndexKey, IndexReadContext};
@@ -210,8 +210,14 @@ impl BitmapGlobalIndexReader {
                 if prefix.is_empty() {
                     return self.is_not_null().await;
                 }
-                self.scan_serialized_dictionary(|candidate| Ok(candidate.starts_with(&prefix)))
-                    .await
+                // Strings are sorted by their bytes, so the matches are adjacent.
+                let upper = prefix_successor(&prefix);
+                self.scan_dictionary(
+                    data_type,
+                    Some((&prefix, true)),
+                    upper.as_deref().map(|key| (key, false)),
+                )
+                .await
             }
             PredicateOperator::EndsWith => {
                 if !is_character_string(data_type) {
@@ -1192,6 +1198,57 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(rows.iter().collect::<Vec<_>>(), expected, "{lo}..{hi}");
             assert_eq!(blocks_read(), expected_blocks, "{lo}..{hi}");
+        }
+    }
+
+    #[tokio::test]
+    async fn starts_with_reads_only_dictionary_blocks_with_the_prefix() {
+        let ty = DataType::VarChar(crate::spec::VarCharType::string_type());
+        // One key per block.
+        let keys = ["a", "ab", "aba", "abb", "ac", "b", "é", "éa", "한", "한글"];
+        let values = keys
+            .iter()
+            .enumerate()
+            .map(|(id, key)| (Datum::String(key.to_string()), id as i64))
+            .collect::<Vec<_>>();
+        let bytes = write_bitmap_bytes(&ty, &values, 1).await;
+        let (reader, ranges) = open_tracked_bitmap(bytes, 0).await;
+        let blocks = &reader.index.dictionary_blocks;
+
+        for (prefix, expected_blocks) in [
+            ("a", vec![0, 1, 2, 3, 4]),
+            ("ab", vec![1, 2, 3]),
+            ("abb", vec![3]),
+            ("é", vec![6, 7]),
+            ("한글", vec![9]),
+            // The block before the prefix is read when no key equals the prefix.
+            ("abc", vec![3]),
+            ("z", vec![5]),
+            ("힣", vec![9]),
+            ("A", vec![]),
+        ] {
+            let rows = reader
+                .query(
+                    PredicateOperator::StartsWith,
+                    &[Datum::String(prefix.to_string())],
+                    &ty,
+                )
+                .await
+                .unwrap();
+            let expected = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| key.starts_with(prefix))
+                .map(|(id, _)| id as u64)
+                .collect::<Vec<_>>();
+            assert_eq!(rows.iter().collect::<Vec<_>>(), expected, "{prefix}");
+            let blocks_read = ranges
+                .lock()
+                .unwrap()
+                .drain(..)
+                .filter_map(|read| blocks.iter().position(|m| m.block.offset == read.start))
+                .collect::<Vec<_>>();
+            assert_eq!(blocks_read, expected_blocks, "{prefix}");
         }
     }
 

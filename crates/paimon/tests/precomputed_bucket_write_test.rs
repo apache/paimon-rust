@@ -21,7 +21,8 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
 use common::incremental_helpers::{
-    make_batch, make_batch_with_kinds, memory_table, persist_table_schema, pk_schema, setup_dirs,
+    make_batch, make_batch_with_kinds, make_partitioned_batch, memory_table, persist_table_schema,
+    pk_schema, setup_dirs,
 };
 use futures::TryStreamExt;
 use paimon::spec::{
@@ -758,6 +759,65 @@ async fn bucket_local_index_paths_survive_precomputed_writer_restart() {
     assert!(messages[0].new_index_files.is_empty());
     commit(&table, messages).await;
     assert_eq!(rows(&table).await, vec![(1, 10), (2, 20), (3, 30)]);
+}
+
+#[tokio::test]
+async fn chunked_pk_write_fails_only_after_accepting_rows() {
+    for bucket in [None, Some(0)] {
+        let table = table(&[("ignore-delete", "true")]).await;
+        let mut writer = table.new_write_builder().new_write().unwrap();
+        let event = |kind| make_batch_with_kinds(vec![1], vec![10], vec![kind]);
+        let error = writer
+            .write_arrow(&[event(3), event(4)], bucket)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid RowKind value"),
+            "{error}"
+        );
+        assert!(writer.prepare_commit().await.unwrap().is_empty());
+
+        let error = writer
+            .write_arrow(&[event(0), event(4)], bucket)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid RowKind value"),
+            "{error}"
+        );
+        assert!(writer.write_arrow_batch(&event(0)).await.is_err());
+        assert!(writer.prepare_commit().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn chunked_precomputed_write_rejects_partial_data_and_indexes() {
+    for bucket in ["4", "-1"] {
+        let schema = Schema::builder()
+            .column("pt", DataType::VarChar(VarCharType::string_type()))
+            .column("id", DataType::Int(IntType::new()))
+            .column("value", DataType::Int(IntType::new()))
+            .partition_keys(["pt"])
+            .primary_key(["pt", "id"])
+            .option("bucket", bucket)
+            .build()
+            .unwrap();
+        let (io, table) = memory_table("memory:/chunked_precomputed", TableSchema::new(0, &schema));
+        setup_dirs(&io, table.location()).await;
+        persist_table_schema(&io, table.location(), table.schema()).await;
+        let mut writer = table.new_write_builder().new_write().unwrap();
+        let good = make_partitioned_batch(vec!["a"], vec![1], vec![10]);
+        let mixed = make_partitioned_batch(vec!["a", "b"], vec![2, 3], vec![20, 30]);
+        let error = writer
+            .write_arrow(&[good.clone(), mixed], Some(2))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("multiple partitions"), "{error}");
+        assert!(writer.write_arrow(&[good], Some(2)).await.is_err());
+        assert!(writer.prepare_commit().await.is_err());
+        let files = io.list_status_recursive(table.location()).await.unwrap();
+        assert!(files.iter().all(|file| file.path.ends_with("/schema-0")));
+    }
 }
 
 #[tokio::test]

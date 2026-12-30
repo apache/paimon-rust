@@ -669,18 +669,52 @@ fn between(table: &Table, range: &str) -> Table {
     with_option(table, "incremental-between", range)
 }
 
+fn diff_mode(table: &Table) -> Table {
+    with_option(table, "incremental-between-scan-mode", "diff")
+}
+
 #[track_caller]
 fn assert_unsupported<T>(result: Result<T>) {
     let error = result.err().expect("expected an unsupported scan");
     assert!(matches!(error, Unsupported { .. }), "{error}");
 }
 
+async fn assert_same_snapshot_diff(reader: &ReadBuilder<'_>, id: i64, count: usize) -> Result<()> {
+    let scan = reader.new_scan();
+    let plan = scan.plan().await?;
+    assert_eq!(plan.snapshot_id(), Some(id));
+    assert!(plan.splits().is_empty());
+    assert_eq!(plan.stats().manifest_entries_read, 0);
+    let files = scan.plan_files().await?;
+    assert_eq!(
+        (files.snapshot_id(), files.files().len()),
+        (Some(id), count)
+    );
+    assert!(!scan.list_partition_entries().await?.is_empty());
+    Ok(())
+}
+
+async fn assert_pk_row_id_filter_rejected(diff: &Table) {
+    use paimon::spec::{BigIntType, Datum, Predicate, PredicateOperator};
+
+    let mut filtered = diff.new_read_builder();
+    filtered.with_filter(Predicate::Leaf {
+        column: "_ROW_ID".into(),
+        index: 2,
+        data_type: DataType::BigInt(BigIntType::new()),
+        op: PredicateOperator::Eq,
+        literals: vec![Datum::Long(1)],
+    });
+    let err = filtered.new_scan().plan().await.unwrap_err();
+    assert!(matches!(err, Unsupported { message } if message.contains("_ROW_ID")));
+}
+
 #[tokio::test]
-async fn tag_diff_compares_retained_endpoints_and_respects_the_captured_head() -> Result<()> {
+async fn configured_diff_compares_endpoints_and_respects_the_captured_head() -> Result<()> {
     for kind in ["append", "pk"] {
-        let t = table(&format!("tag-diff-{kind}"), kind, "none").await;
-        write_batch(&t, &make_batch(vec![1, 2, 3], vec![10, 20, 30])).await;
-        write_batch(&t, &make_batch(vec![1, 2], vec![11, 21])).await;
+        let t = table(&format!("diff-{kind}"), kind, "none").await;
+        append(&t, 100, vec![1, 2, 3], vec![10, 20, 30]).await;
+        append(&t, 200, vec![1, 2], vec![11, 21]).await;
         let expected = if kind == "pk" {
             // Key 1 changes twice, key 2 reverts, key 3 is deleted and key 4 is new.
             let changes =
@@ -691,14 +725,78 @@ async fn tag_diff_compares_retained_endpoints_and_respects_the_captured_head() -
             write_batch(&t, &make_batch(vec![4], vec![40])).await;
             vec![(1, 11), (2, 21), (4, 40)]
         };
-        write_batch(&t, &make_batch(vec![5], vec![50])).await;
+        set_time(&t, 300).await;
+        append(&t, 400, vec![5], vec![50]).await;
         let first = tag(&t, "before_release", 1).await;
         let mid = tag(&t, "mid", 2).await;
         tag(&t, "alias", 1).await;
-        tag(&t, "after_release", 3).await;
+        let third = tag(&t, "after_release", 3).await;
+        let diff = diff_mode(&t);
+        for view in [between(&diff, "1,3"), window(&diff, 100, 300)] {
+            let mut reader = view.new_read_builder();
+            let plan = reader.new_scan().plan().await?;
+            assert_eq!(read_plan(&reader, &plan).await, (Some(3), expected.clone()));
+            assert!(plan.splits().iter().all(|s| !s.is_streaming()));
+            if kind == "pk" {
+                assert_unsupported(plan.splits()[0].serialize_split_v1());
+            }
+            reader.with_snapshot(Some(&mid));
+            assert_eq!(
+                read_batch(&reader, false).await,
+                (Some(2), vec![(1, 11), (2, 21)])
+            );
+            let files = reader.new_scan().plan_files().await?;
+            assert_eq!((files.snapshot_id(), files.files().len()), (Some(2), 2));
+            reader.with_snapshot(Some(&first));
+            assert_same_snapshot_diff(&reader, 1, 1).await?;
+        }
+        let full = window(&diff, 0, 300);
+        let after = if kind == "pk" {
+            vec![(1, 12), (2, 20), (4, 40)]
+        } else {
+            vec![(1, 10), (1, 11), (2, 20), (2, 21), (3, 30), (4, 40)]
+        };
+        assert_eq!(read(&full, false).await, (Some(3), after));
+        let future = between(&diff, "2,3");
+        let mut reader = future.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        assert_eq!(read_batch(&reader, false).await, (None, vec![]));
+        let scan = reader.new_scan();
+        let files = scan.plan_files().await?;
+        assert_eq!(files.snapshot_id(), None);
+        assert!(files.files().is_empty());
+        assert!(scan.list_partition_entries().await?.is_empty());
+
+        // The captured end and both tags survive expiration of the snapshot files.
         for id in [1, 3] {
             t.snapshot_manager().delete_snapshot(id).await?;
         }
+        let changes = if kind == "pk" {
+            vec![(1, 12), (2, 20), (4, 40)]
+        } else {
+            vec![(4, 40)]
+        };
+        for pinned in [between(&diff, "2,4"), window(&diff, 200, 400)] {
+            let mut reader = pinned.new_read_builder();
+            reader.with_snapshot(Some(&third));
+            assert_eq!(read_batch(&reader, false).await, (Some(3), changes.clone()));
+            let files = reader.new_scan().plan_files().await?;
+            assert_eq!((files.snapshot_id(), files.files().len()), (Some(3), 3));
+        }
+        for (start, end, id, count) in [(200, 250, 2, 2), (300, 400, 3, 3)] {
+            let pinned = window(&diff, start, end);
+            let mut reader = pinned.new_read_builder();
+            reader.with_snapshot(Some(&third));
+            assert_same_snapshot_diff(&reader, id, count).await?;
+        }
+        let missing = between(&diff, "3,4");
+        assert!(matches!(
+            missing.new_read_builder().new_scan().plan().await,
+            Err(paimon::Error::SnapshotNotExist { snapshot_id: 3 })
+        ));
+        let mut reader = missing.new_read_builder();
+        reader.with_snapshot(Some(&third));
+        assert_same_snapshot_diff(&reader, 3, 3).await?;
 
         let release = "before_release,after_release";
         for (range, head, end, count, rows) in [
@@ -732,10 +830,167 @@ async fn tag_diff_compares_retained_endpoints_and_respects_the_captured_head() -
 }
 
 #[tokio::test]
-async fn tag_diff_lists_all_end_partitions_including_unchanged_files() -> Result<()> {
+async fn timestamp_diff_keeps_the_captured_first_snapshot_after_expiration() -> Result<()> {
+    async fn assert_only_first(reader: &ReadBuilder<'_>) -> Result<()> {
+        assert_eq!(read_batch(reader, false).await, (Some(1), vec![(1, 10)]));
+        let files = reader.new_scan().plan_files().await?;
+        assert_eq!((files.snapshot_id(), files.files().len()), (Some(1), 1));
+        Ok(())
+    }
+
+    for kind in ["append", "pk", "evolution"] {
+        let t = table(&format!("pinned-first-{kind}"), kind, "none").await;
+        append(&t, 100, vec![1], vec![10]).await;
+        let first = tag(&t, "keep", 1).await;
+        append(&t, 200, vec![2], vec![20]).await;
+
+        let diff = diff_mode(&t);
+        let full = window(&diff, 0, 250);
+        let mut reader = full.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        assert_only_first(&reader).await?;
+        t.snapshot_manager().delete_snapshot(1).await?;
+        assert_only_first(&reader).await?;
+
+        let same = window(&diff, 100, 250);
+        let mut reader = same.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        assert_same_snapshot_diff(&reader, 1, 1).await?;
+
+        for empty in [window(&diff, 150, 250), window(&diff, 0, 50)] {
+            let mut reader = empty.new_read_builder();
+            reader.with_snapshot(Some(&first));
+            assert_eq!(read_batch(&reader, false).await, (None, vec![]));
+            let files = reader.new_scan().plan_files().await?;
+            assert_eq!((files.snapshot_id(), files.files().len()), (None, 0));
+        }
+
+        let reversed = window(&diff, 250, 0);
+        let mut reader = reversed.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        let scan = reader.new_scan();
+        assert!(matches!(scan.plan().await, Err(DataInvalid { .. })));
+        assert!(matches!(scan.plan_files().await, Err(DataInvalid { .. })));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_diff_checks_retention_and_empty_windows() -> Result<()> {
+    async fn assert_empty(view: &Table) -> Result<()> {
+        let scan = view.new_read_builder().new_scan();
+        let plan = scan.plan().await?;
+        assert_eq!(plan.snapshot_id(), None);
+        assert!(plan.splits().is_empty());
+        let files = scan.plan_files().await?;
+        assert_eq!(files.snapshot_id(), None);
+        assert!(files.files().is_empty());
+        assert!(view.list_partitions().await?.is_empty());
+        Ok(())
+    }
+
+    for kind in ["append", "pk", "evolution"] {
+        let t = table(&format!("diff-retention-{kind}"), kind, "none").await;
+        let diff = diff_mode(&t);
+        assert_empty(&between(&diff, "1,2")).await?;
+        assert_empty(&window(&diff, 100, 200)).await?;
+        for id in 1..=3 {
+            append(&t, i64::from(id) * 100, vec![id], vec![id * 10]).await;
+        }
+        for (view, reason) in [
+            (between(&diff, "0,2"), "out of available snapshotId range"),
+            (between(&diff, "1,4"), "out of available snapshotId range"),
+            (between(&diff, "2,1"), "Ending snapshotId"),
+            (window(&diff, 200, 100), "Ending timestamp"),
+        ] {
+            let scan = view.new_read_builder().new_scan();
+            for err in [scan.plan().await.err(), scan.plan_files().await.err()] {
+                assert!(
+                    matches!(err, Some(DataInvalid { message, .. }) if message.contains(reason))
+                );
+            }
+        }
+        for empty in [
+            between(&diff, "1,1"),
+            window(&diff, 100, 100),
+            window(&diff, 0, 90),
+            window(&diff, 310, 400),
+        ] {
+            assert_empty(&empty).await?;
+        }
+        let same = window(&diff, 110, 190);
+        assert_same_snapshot_diff(&same.new_read_builder(), 1, 1).await?;
+        assert_eq!(same.list_partitions().await?.len(), 1);
+        let first = t.snapshot_manager().get_snapshot(1).await?;
+        let ids = between(&diff, "1,3");
+        let mut pinned = ids.new_read_builder();
+        pinned.with_snapshot(Some(&first));
+        assert_same_snapshot_diff(&pinned, 1, 1).await?;
+        let full = window(&diff, 0, 250);
+        assert_eq!(read(&full, false).await, (Some(2), vec![(1, 10), (2, 20)]));
+        t.snapshot_manager().delete_snapshot(1).await?;
+        let expired = between(&diff, "1,3");
+        let scan = expired.new_read_builder().new_scan();
+        let err = scan.plan().await.unwrap_err();
+        assert!(matches!(err, DataInvalid { message, .. } if message.contains("range [2, 3]")));
+        // Event scans can still start at EARLIEST - 1.
+        assert_eq!(
+            read(&between(&t, "1,3"), false).await,
+            (Some(3), vec![(2, 20), (3, 30)])
+        );
+        assert_same_snapshot_diff(&full.new_read_builder(), 2, 2).await?;
+        assert_eq!(full.list_partitions().await?.len(), 1);
+        for view in [between(&diff, "2,3"), window(&diff, 0, 300)] {
+            assert_eq!(read(&view, false).await, (Some(3), vec![(3, 30)]));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_diff_checks_restrictions_before_skipping_equal_endpoints() -> Result<()> {
+    for kind in ["append", "pk", "evolution"] {
+        let t = table(&format!("diff-equal-{kind}"), kind, "none").await;
+        append(&t, 100, vec![1], vec![10]).await;
+        append(&t, 200, vec![2], vec![20]).await;
+        let same = diff_mode(&window(&t, 110, 190));
+        let reader = same.new_read_builder();
+
+        // Only file planning needs the end manifest list for equal endpoints.
+        let manager = t.snapshot_manager();
+        let first = manager.get_snapshot(1).await?;
+        t.file_io()
+            .delete_file(&manager.manifest_path(first.delta_manifest_list()))
+            .await?;
+        let scan = reader.new_scan();
+        let plan = scan.plan().await?;
+        assert_eq!(plan.snapshot_id(), Some(1));
+        assert!(plan.splits().is_empty());
+        assert!(scan.plan_files().await.is_err());
+
+        let shuffle = reader.new_scan().with_chunk_shuffle(1, 2);
+        if kind == "evolution" {
+            assert_unsupported(shuffle?.plan().await);
+            continue;
+        }
+        assert_unsupported(reader.new_scan().with_row_ranges(vec![]).plan().await);
+        if kind == "pk" {
+            assert_unsupported(shuffle);
+            assert_unsupported(reader.new_scan().with_shard(0, 2)?.plan().await);
+            assert_pk_row_id_filter_rejected(&same).await;
+            let partial = with_option(&same, "merge-engine", "partial-update");
+            assert_unsupported(partial.new_read_builder().new_scan().plan().await);
+            assert_unsupported(same.new_system_read("audit_log")?.read().await);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_diff_lists_all_end_partitions_including_unchanged_files() -> Result<()> {
     let t = table("tag-parts", "partitioned", "none").await;
-    write_batch(&t, &make_batch(vec![1], vec![1])).await;
-    write_batch(&t, &make_batch(vec![2], vec![2])).await;
+    append(&t, 100, vec![1], vec![1]).await;
+    append(&t, 200, vec![2], vec![2]).await;
     let expected = t.list_partitions().await?;
     // DIFF sees the replacement file, while the event scan sees the original append.
     let builder = t.new_write_builder().with_overwrite();
@@ -745,13 +1000,34 @@ async fn tag_diff_lists_all_end_partitions_including_unchanged_files() -> Result
     let messages = writer.prepare_commit().await?;
     builder.new_commit().overwrite(messages, None).await?;
     writer.close().await;
-    write_batch(&t, &make_batch(vec![3], vec![3])).await;
+    set_time(&t, 300).await;
+    let end_files = t.new_read_builder().new_scan().plan_files().await?;
+    append(&t, 400, vec![3], vec![3]).await;
     tag(&t, "start", 1).await;
     tag(&t, "end", 3).await;
-    let diff = between(&t, "start,end");
-    assert_eq!(read(&diff, false).await, (Some(3), vec![(20, 2)]));
-    assert_eq!(diff.list_partitions().await?, expected);
-    let events = with_option(&diff, "incremental-between-tag-to-snapshot", "true");
+    let tagged = between(&t, "start,end");
+    let diff = diff_mode(&t);
+    let same = window(&diff, 310, 390);
+    assert_eq!(same.list_partitions().await?, expected);
+    let files = same.new_read_builder().new_scan().plan_files().await?;
+    assert_eq!(files.files(), end_files.files());
+    for view in [
+        tagged.clone(),
+        between(&diff, "1,3"),
+        window(&diff, 100, 300),
+    ] {
+        assert_eq!(read(&view, false).await, (Some(3), vec![(20, 2)]));
+        assert_eq!(view.list_partitions().await?, expected);
+        let files = view.new_read_builder().new_scan().plan_files().await?;
+        assert_eq!(files.snapshot_id(), Some(3));
+        assert_eq!(files.files(), end_files.files());
+    }
+    let full = window(&diff, 0, 300);
+    assert_eq!(read(&full, false).await, (Some(3), vec![(1, 1), (20, 2)]));
+    assert_eq!(full.list_partitions().await?, expected);
+    let files = full.new_read_builder().new_scan().plan_files().await?;
+    assert_eq!(files.files(), end_files.files());
+    let events = with_option(&tagged, "incremental-between-tag-to-snapshot", "true");
     assert_eq!(read(&events, false).await, (Some(3), vec![(2, 2)]));
     assert_eq!(events.list_partitions().await?.len(), 1);
     Ok(())
@@ -765,13 +1041,16 @@ async fn tag_diff_modes_are_resolved_after_tag_lookup() -> Result<()> {
         for id in 1..=3 {
             append(&t, i64::from(id) * 100, vec![id], vec![id * 10]).await;
         }
-        if kind != "evolution" {
-            for view in [between(&t, "1,2"), between(&t, "1,1"), window(&t, 100, 200)] {
-                let diff = mode(&view, "diff");
-                let scan = diff.new_read_builder().new_scan();
-                assert_unsupported(scan.plan().await);
-                assert_unsupported(scan.plan_files().await);
-            }
+        for (view, expected) in [
+            (between(&t, "1,2"), vec![(2, 20)]),
+            (window(&t, 100, 200), vec![(2, 20)]),
+            (window(&t, 0, 200), vec![(1, 10), (2, 20)]),
+        ] {
+            let diff = diff_mode(&view);
+            assert_eq!(read(&diff, false).await, (Some(2), expected));
+            let files = diff.new_read_builder().new_scan().plan_files().await?;
+            assert_eq!((files.snapshot_id(), files.files().len()), (Some(2), 2));
+            assert_eq!(diff.list_partitions().await?.len(), 1);
         }
 
         // Numeric-looking tags take precedence over the snapshot IDs.
@@ -789,7 +1068,9 @@ async fn tag_diff_modes_are_resolved_after_tag_lookup() -> Result<()> {
         assert!(scan.plan().await?.splits()[0].is_streaming());
         assert_eq!(scan.plan_files().await?.files().len(), 1);
         let invalid = mode(&events, "diff");
-        assert_unsupported(invalid.new_read_builder().new_scan().plan().await);
+        let scan = invalid.new_read_builder().new_scan();
+        assert_unsupported(scan.plan().await);
+        assert_unsupported(scan.plan_files().await);
 
         for (range, value, reason) in [
             ("1,missing_tag", "diff", "Didn't find two tags"),
@@ -808,55 +1089,72 @@ async fn tag_diff_modes_are_resolved_after_tag_lookup() -> Result<()> {
 }
 
 #[tokio::test]
-async fn tag_diff_validates_split_selections_and_merge_engines() -> Result<()> {
+async fn configured_diff_validates_split_selections_and_merge_engines() -> Result<()> {
     for kind in ["append", "pk"] {
         let t = table(&format!("tag-selections-{kind}"), kind, "none").await;
-        write_batch(&t, &make_batch(vec![1], vec![10])).await;
-        write_batch(&t, &make_batch(vec![2, 3, 4, 5], vec![20, 30, 40, 50])).await;
+        append(&t, 100, vec![1], vec![10]).await;
+        append(&t, 200, vec![2, 3, 4, 5], vec![20, 30, 40, 50]).await;
         tag(&t, "2026-02-01", 1).await;
         tag(&t, "2026-02-02", 2).await;
         let tagged = between(&t, "2026-02-01,2026-02-02");
-        for view in [&tagged, &between(&t, "1,2")] {
-            let scan = view.new_read_builder().new_scan();
-            let supplied = GlobalIndexResult::from_splits(Some(1), vec![]);
-            assert_unsupported(scan.with_global_index_result(supplied));
-        }
-        if kind == "pk" {
-            for view in [
-                with_option(&tagged, "merge-engine", "partial-update"),
-                with_option(&tagged, "pk-clustering-override", "true"),
-            ] {
-                assert_unsupported(view.new_read_builder().new_scan().plan().await);
-            }
-        }
-
+        let ids = between(&t, "1,2");
+        let supplied = GlobalIndexResult::from_splits(Some(1), vec![]);
+        assert_unsupported(
+            ids.new_read_builder()
+                .new_scan()
+                .with_global_index_result(supplied),
+        );
         let auto = with_option(&t, "incremental-to-auto-tag", "2026-02-02");
-        for diff in [tagged, auto] {
+        let all = [(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)];
+        let changed = &all[1..];
+        for (diff, expected) in [
+            (tagged, changed),
+            (auto, changed),
+            (diff_mode(&ids), changed),
+            (diff_mode(&window(&t, 100, 200)), changed),
+            (diff_mode(&window(&t, 0, 200)), &all[..]),
+        ] {
             let reader = diff.new_read_builder();
+            for supplied in [
+                GlobalIndexResult::from_splits(Some(1), vec![]),
+                GlobalIndexResult::from_row_ranges(vec![]),
+            ] {
+                assert_unsupported(reader.new_scan().with_global_index_result(supplied));
+            }
             assert_unsupported(reader.new_scan().with_row_ranges(vec![]).plan().await);
             let slice = reader.new_scan().with_row_position_slice(1, 3);
             let shard = reader.new_scan().with_row_position_shard(1, 2);
             let shuffled = reader.new_scan().with_chunk_shuffle(1, 2);
             let first = reader.new_scan().with_shard(0, 2)?.plan().await;
             if kind == "pk" {
+                for view in [
+                    with_option(&diff, "merge-engine", "partial-update"),
+                    with_option(&diff, "pk-clustering-override", "true"),
+                ] {
+                    assert_unsupported(view.new_read_builder().new_scan().plan().await);
+                }
+                assert_pk_row_id_filter_rejected(&diff).await;
                 assert_unsupported(slice);
                 assert_unsupported(shard);
                 assert_unsupported(shuffled);
                 assert_unsupported(first);
                 continue;
             }
-            let all = [(2, 20), (3, 30), (4, 40), (5, 50)];
-            for (selection, count, expected) in [
-                (slice?, 1, &all[1..3]),
-                (shard?, 1, &all[2..]),
-                (shuffled?, 2, &all[..]),
+            let chunks = expected.len().div_ceil(2);
+            for (selection, count, selected) in [
+                (slice?, 1, &expected[1..3]),
+                (shard?, 1, &expected[chunks..]),
+                (shuffled?, chunks, expected),
             ] {
                 let plan = selection.plan().await?;
                 assert_eq!(plan.splits().len(), count);
-                assert_eq!(read_plan(&reader, &plan).await.1, expected);
+                assert_eq!(read_plan(&reader, &plan).await.1, selected);
             }
             let second = reader.new_scan().with_shard(1, 2)?.plan().await?;
-            assert_eq!(first?.splits().len() + second.splits().len(), 1);
+            let mut rows = read_plan(&reader, &first?).await.1;
+            rows.extend(read_plan(&reader, &second).await.1);
+            rows.sort_unstable();
+            assert_eq!(rows, expected);
         }
     }
     Ok(())
@@ -886,7 +1184,7 @@ async fn tag_diff_filters_both_snapshots_by_physical_bucket() -> Result<()> {
 }
 
 #[tokio::test]
-async fn tag_diff_rejects_postpone_rescale_with_unchanged_schema() -> Result<()> {
+async fn configured_diff_rejects_postpone_rescale_with_unchanged_schema() -> Result<()> {
     use paimon::spec::{Datum, PredicateBuilder};
 
     let schema = pk_schema(&[("bucket", "-2"), ("bucket-function.type", "mod")]);
@@ -902,12 +1200,15 @@ async fn tag_diff_rejects_postpone_rescale_with_unchanged_schema() -> Result<()>
         assert!(messages.iter().all(|m| m.total_buckets == Some(count)));
         builder.new_commit().commit(messages).await?;
         writer.close().await;
+        set_time(&t, i64::from(count) * 100).await;
     }
     let start = tag(&t, "start", 1).await;
     let end = tag(&t, "end", 2).await;
     assert_eq!(start.schema_id(), end.schema_id());
     let diff = between(&t, "start,end");
     let configured = with_option(&diff, "scan.bucket", "2");
+    let ids = diff_mode(&between(&t, "1,2"));
+    let times = diff_mode(&window(&t, 200, 300));
     let reader = diff.new_read_builder();
     // Only bucket 0 spans key 3, which hashes to bucket 1 before and 0 after.
     let mut filtered = diff.new_read_builder();
@@ -917,6 +1218,8 @@ async fn tag_diff_rejects_postpone_rescale_with_unchanged_schema() -> Result<()>
         reader.new_scan().with_bucket(2)?,
         configured.new_read_builder().new_scan(),
         filtered.new_scan(),
+        ids.new_read_builder().new_scan(),
+        times.new_read_builder().new_scan(),
     ] {
         let err = scan.plan().await.unwrap_err();
         assert!(matches!(err, DataInvalid { message, .. } if message.contains("bucket counts")));

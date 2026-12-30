@@ -18,6 +18,8 @@
 //! Typed views of core commit notifications. Wire conversion is private to the
 //! PyPaimon adapter; callback users receive domain objects.
 
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use paimon::spec::{BinaryTableStats, DataFileMeta, FileKind, ManifestEntry};
 use paimon::table::{CommitCallbackContext, CommitMessage};
@@ -27,20 +29,25 @@ use pyo3::types::PyBytes;
 use crate::snapshot::PySnapshot;
 use crate::write::PyCommitMessage;
 
-/// Own a copy of the core notification so Python can retain it after call().
+/// Retain the shared notification and materialize only the requested fields.
 #[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
 pub struct PyCommitCallbackContext {
-    inner: CommitCallbackContext,
+    inner: Arc<CommitCallbackContext>,
 }
 
 impl PyCommitCallbackContext {
-    pub(crate) fn new(inner: CommitCallbackContext) -> Self {
+    pub(crate) fn new(inner: Arc<CommitCallbackContext>) -> Self {
         Self { inner }
     }
 }
 
 #[pymethods]
 impl PyCommitCallbackContext {
+    #[getter]
+    fn snapshot_id(&self) -> i64 {
+        self.inner.snapshot.id()
+    }
+
     #[getter]
     fn snapshot(&self) -> PySnapshot {
         PySnapshot::new(self.inner.snapshot.clone())

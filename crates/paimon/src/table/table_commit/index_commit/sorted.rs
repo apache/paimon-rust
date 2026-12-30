@@ -19,12 +19,14 @@
 
 use super::*;
 use crate::btree::{BTreeIndexMeta, BTreeIndexReader};
+use crate::io::FileRead;
 use crate::spec::DataEvolutionIndexSourceMeta;
 use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
 use crate::table::global_index_scanner::sorted_file_meta;
 use crate::table::global_index_types::{sparse_sorted_runs, SortedRunKey, BTREE_GLOBAL_INDEX_TYPE};
 use crate::table::index_file_path::IndexFileLocation;
 use crate::Error;
+use bytes::Bytes;
 use roaring::RoaringTreemap;
 
 mod deletions;
@@ -252,6 +254,59 @@ impl TableCommit {
     }
 }
 
+// Keep this below the index cache so a fully cached validation does no I/O.
+// A cold validation needs the footer, directory and both row-ID bitmaps.
+fn bitmap_validation_reader(reader: Box<dyn FileRead>, size: u64) -> Box<dyn FileRead> {
+    if size > 32 * 1024 {
+        return reader;
+    }
+    Box::new(SmallBitmapReader {
+        reader,
+        size,
+        bytes: tokio::sync::OnceCell::new(),
+    })
+}
+
+struct SmallBitmapReader {
+    reader: Box<dyn FileRead>,
+    size: u64,
+    bytes: tokio::sync::OnceCell<Bytes>,
+}
+
+#[async_trait::async_trait]
+impl FileRead for SmallBitmapReader {
+    fn cache_key(&self) -> Option<&str> {
+        self.reader.cache_key()
+    }
+
+    async fn read(&self, range: std::ops::Range<u64>) -> crate::Result<Bytes> {
+        if range.start > range.end || range.end > self.size {
+            return Err(Error::DataInvalid {
+                message: format!("Bitmap range {range:?} outside file of {} bytes", self.size),
+                source: None,
+            });
+        }
+        let bytes = self
+            .bytes
+            .get_or_try_init(|| async {
+                let bytes = self.reader.read(0..self.size).await?;
+                if bytes.len() as u64 != self.size {
+                    return Err(Error::DataInvalid {
+                        message: format!(
+                            "Expected {} bitmap bytes, got {}",
+                            self.size,
+                            bytes.len()
+                        ),
+                        source: None,
+                    });
+                }
+                Ok(bytes)
+            })
+            .await?;
+        Ok(bytes.slice(range.start as usize..range.end as usize))
+    }
+}
+
 async fn sorted_file_rows(
     table: &Table,
     file: &IndexFileMeta,
@@ -306,6 +361,7 @@ async fn sorted_file_rows(
         )
     } else {
         let context = io.global_index_cache.context();
+        let reader = bitmap_validation_reader(reader, size);
         let reader = BitmapGlobalIndexReader::open_with_context(reader, size, &context)
             .await
             .map_err(invalid)?;
@@ -331,5 +387,101 @@ fn coverage_error(meta: &GlobalIndexMeta) -> Error {
             meta.index_field_id, meta.row_range_start, meta.row_range_end
         ),
         source: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bitmap_validation_reader;
+    use crate::io::index_cache::GlobalIndexCacheContext;
+    use crate::io::FileRead;
+    use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
+    use bytes::Bytes;
+    use std::ops::Range;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Tracked {
+        bytes: Bytes,
+        reads: Arc<Mutex<Vec<Range<u64>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl FileRead for Tracked {
+        fn cache_key(&self) -> Option<&str> {
+            Some("test/bitmap")
+        }
+
+        async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+            self.reads.lock().unwrap().push(range.clone());
+            tokio::task::yield_now().await;
+            if self.bytes.is_empty() {
+                return Err(crate::Error::IoUnsupported {
+                    message: "storage failure".into(),
+                });
+            }
+            Ok(self
+                .bytes
+                .slice(range.start as usize..(range.end as usize).min(self.bytes.len())))
+        }
+    }
+
+    #[tokio::test]
+    async fn small_bitmap_validation_fetches_once_on_miss_and_shares_the_file_key() {
+        let bytes = Bytes::from(BitmapGlobalIndexReader::test_bitmap_bytes().await);
+        let size = bytes.len() as u64;
+        let unkeyed = crate::btree::test_util::BytesFileRead(bytes.clone());
+        assert!(bitmap_validation_reader(Box::new(unkeyed), size)
+            .cache_key()
+            .is_none());
+        let input = Tracked {
+            bytes,
+            reads: Arc::default(),
+        };
+        for content_budget in [64 * 1024, 0] {
+            input.reads.lock().unwrap().clear();
+            let context =
+                Arc::new(GlobalIndexCacheContext::new(64 * 1024, content_budget)).context();
+            for _ in 0..2 {
+                let file = bitmap_validation_reader(Box::new(input.clone()), size);
+                assert_eq!(file.cache_key(), input.cache_key());
+                let reader = BitmapGlobalIndexReader::open_with_context(file, size, &context)
+                    .await
+                    .unwrap();
+                let rows = reader.is_not_null().await.unwrap();
+                let nulls = reader.is_null().await.unwrap();
+                assert_eq!(rows.iter().collect::<Vec<_>>(), [7]);
+                assert!(nulls.is_empty());
+            }
+            // With only the directory cached, both row sets share one fetch.
+            let opens = if content_budget == 0 { 2 } else { 1 };
+            assert_eq!(*input.reads.lock().unwrap(), vec![0..size; opens]);
+        }
+    }
+
+    #[tokio::test]
+    async fn bitmap_validation_keeps_large_files_ranged_and_rejects_invalid_input() {
+        let limit = 32 * 1024;
+        let mut input = Tracked {
+            bytes: Bytes::from(vec![1; limit + 1]),
+            reads: Arc::default(),
+        };
+        for size in [limit, limit + 1] {
+            let reader = bitmap_validation_reader(Box::new(input.clone()), size as u64);
+            assert_eq!(reader.read(1..3).await.unwrap().len(), 2);
+            let expected = if size == limit { 0..limit as u64 } else { 1..3 };
+            assert_eq!(input.reads.lock().unwrap().pop(), Some(expected));
+        }
+        input.bytes = Bytes::from_static(b"ab");
+        let reader = bitmap_validation_reader(Box::new(input.clone()), 3);
+        assert!(reader.read(0..1).await.is_err());
+        let reader = bitmap_validation_reader(Box::new(input.clone()), 2);
+        assert!(reader.read(0..3).await.is_err());
+        input.bytes = Bytes::new();
+        let reader = bitmap_validation_reader(Box::new(input), 2);
+        assert!(matches!(
+            reader.read(0..1).await,
+            Err(crate::Error::IoUnsupported { .. })
+        ));
     }
 }

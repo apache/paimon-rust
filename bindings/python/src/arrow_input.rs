@@ -19,11 +19,12 @@
 
 use std::sync::Arc;
 
-use arrow::array::{make_array, ArrayData, ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow::array::{make_array, ArrayData, ArrayRef, Int64Array, RecordBatch, RecordBatchOptions};
+use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType, Schema, UnionMode};
 use arrow::error::ArrowError;
 use arrow::pyarrow::FromPyArrow;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyModuleNotFoundError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 fn needs_offset_normalization(data_type: &DataType) -> bool {
@@ -57,6 +58,86 @@ pub(crate) fn array_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef>
     data.align_buffers();
     let data = normalize_offsets(data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(make_array(data))
+}
+
+/// Import integer Arrow chunks independently for routing and deletion.
+/// Only deletion accepts plain sequences when PyArrow is unavailable.
+pub(crate) fn row_id_chunks(
+    row_ids: &Bound<'_, PyAny>,
+    allow_sequence: bool,
+) -> PyResult<Vec<Int64Array>> {
+    let py = row_ids.py();
+    let pa = match py.import("pyarrow") {
+        Ok(pa) => pa,
+        // Plain sequence deletes do not require the optional PyArrow package.
+        // Preserve errors from a broken installation or its dependencies.
+        Err(error)
+            if allow_sequence
+                && error.is_instance_of::<PyModuleNotFoundError>(py)
+                && error
+                    .value(py)
+                    .getattr("name")?
+                    .extract::<Option<String>>()?
+                    .as_deref()
+                    == Some("pyarrow") =>
+        {
+            return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
+        }
+        Err(error) => return Err(error),
+    };
+    let is_array = row_ids.is_instance(&pa.getattr("Array")?)?;
+    let is_chunked = row_ids.is_instance(&pa.getattr("ChunkedArray")?)?;
+    if allow_sequence && !is_array && !is_chunked {
+        return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
+    }
+    // Check the declared type even when a ChunkedArray contains no chunks.
+    if (!is_array && !is_chunked)
+        || !DataType::from_pyarrow_bound(&row_ids.getattr("type")?)?.is_integer()
+    {
+        return Err(PyTypeError::new_err(
+            "_ROW_ID input must be an integer Arrow array",
+        ));
+    }
+    let arrays = if is_array {
+        vec![array_from_pyarrow(row_ids)?]
+    } else {
+        row_ids
+            .getattr("chunks")?
+            .try_iter()?
+            .map(|chunk| array_from_pyarrow(&chunk?))
+            .collect::<PyResult<Vec<_>>>()?
+    };
+    if arrays.iter().any(|array| array.null_count() != 0) {
+        return Err(PyValueError::new_err("_ROW_ID must not be null"));
+    }
+    let converted = py.detach(|| {
+        arrays
+            .into_iter()
+            .map(|array| {
+                let converted = cast_with_options(
+                    array.as_ref(),
+                    &DataType::Int64,
+                    &CastOptions {
+                        safe: false,
+                        ..Default::default()
+                    },
+                )?;
+                Ok(converted
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("cast to Int64 returned an Int64Array")
+                    .clone())
+            })
+            .collect::<Result<Vec<_>, ArrowError>>()
+    });
+    match converted {
+        Ok(arrays) => Ok(arrays),
+        // Preserve the safe PyArrow cast error exposed by PyPaimon.
+        Err(error) => Err(PyErr::from_value(
+            pa.getattr("ArrowInvalid")?
+                .call1((format!("_ROW_ID cannot be represented as Int64: {error}"),))?,
+        )),
+    }
 }
 
 pub(crate) fn batch_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<RecordBatch> {

@@ -291,13 +291,16 @@ impl TableCommit {
         snapshot: Snapshot,
         commit_entries: Vec<ManifestEntry>,
     ) -> Result<()> {
-        let context = CommitCallbackContext {
+        if self.commit_callbacks.is_empty() {
+            return Ok(());
+        }
+        let context = Arc::new(CommitCallbackContext {
             identifier: snapshot.commit_identifier(),
             snapshot,
             commit_entries,
-        };
+        });
         for callback in &self.commit_callbacks {
-            callback.call(&context).await?;
+            callback.call_shared(&context).await?;
         }
         Ok(())
     }
@@ -1647,13 +1650,35 @@ impl TableCommit {
 
         // Write delta manifest list
         created_files.push(delta_manifest_list_path.clone());
-        let delta_manifest_list_size = ManifestList::write_with_size(
+        let write_delta = ManifestList::write_with_size(
             file_io,
             &delta_manifest_list_path,
             &new_manifest_file_metas,
             &self.manifest_compression,
-        )
-        .await?;
+        );
+        let mut pending_indexes = resolved.new_index_manifest_entries.as_deref();
+        let index_only = resolved.kind == CommitKind::APPEND
+            && resolved.entries.is_empty()
+            && resolved.changelog_entries.is_empty();
+        let (delta_manifest_list_size, previous_manifests) =
+            match (latest_snapshot, pending_indexes) {
+                (Some(snapshot), Some(entries)) if index_only && !entries.is_empty() => {
+                    // The empty delta list, parent lists and resolved index manifest
+                    // are independent. Drain both writes even on failure so cleanup
+                    // cannot race an unfinished private file.
+                    let (delta, previous, index) = futures::join!(
+                        write_delta,
+                        self.snapshot_manager.read_data_manifests(snapshot),
+                        self.write_index_manifest(file_io, &manifest_dir, entries, created_files),
+                    );
+                    let delta = delta?;
+                    let previous = previous?;
+                    resolved.index_manifest_name = index?;
+                    pending_indexes = None;
+                    (delta, Some(previous))
+                }
+                _ => (write_delta.await?, None),
+            };
 
         let (changelog_record_count, changelog_manifest_list_size) =
             if resolved.changelog_entries.is_empty() {
@@ -1694,7 +1719,10 @@ impl TableCommit {
             if let Some(prev) = snap.total_record_count() {
                 total_record_count += prev;
             }
-            self.snapshot_manager.read_data_manifests(snap).await?
+            match previous_manifests {
+                Some(manifests) => manifests,
+                None => self.snapshot_manager.read_data_manifests(snap).await?,
+            }
         } else {
             vec![]
         };
@@ -1718,7 +1746,7 @@ impl TableCommit {
         }
         total_record_count += delta_record_count;
 
-        if let Some(entries) = &resolved.new_index_manifest_entries {
+        if let Some(entries) = pending_indexes {
             resolved.index_manifest_name = self
                 .write_index_manifest(file_io, &manifest_dir, entries, created_files)
                 .await?;

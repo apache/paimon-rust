@@ -22,11 +22,12 @@ use super::{
     DataEvolutionDeleteWriter, DataEvolutionWriter, Table, TableCommit, TableUpdate, TableWrite,
 };
 use crate::resource::ResourceContext;
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 pub(crate) struct FormatWriteBuilder<'a> {
     table: &'a Table,
-    commit_user: String,
+    commit_user: OnceLock<String>,
     overwrite: bool,
     resources: Option<ResourceContext>,
 }
@@ -35,14 +36,14 @@ impl<'a> FormatWriteBuilder<'a> {
     pub(crate) fn new(table: &'a Table) -> Self {
         Self {
             table,
-            commit_user: Uuid::new_v4().to_string(),
+            commit_user: OnceLock::new(),
             overwrite: false,
             resources: None,
         }
     }
 
     pub(crate) fn commit_user(&self) -> &str {
-        &self.commit_user
+        self.commit_user.get_or_init(|| Uuid::new_v4().to_string())
     }
 
     pub(crate) fn with_commit_user(
@@ -51,7 +52,7 @@ impl<'a> FormatWriteBuilder<'a> {
     ) -> crate::Result<Self> {
         let commit_user = commit_user.into();
         validate_commit_user(&commit_user)?;
-        self.commit_user = commit_user;
+        self.commit_user = commit_user.into();
         Ok(self)
     }
 
@@ -66,7 +67,7 @@ impl<'a> FormatWriteBuilder<'a> {
     }
 
     pub(crate) fn new_commit(&self) -> TableCommit {
-        TableCommit::new(self.table.clone(), self.commit_user.clone())
+        TableCommit::new(self.table.clone(), self.commit_user().to_owned())
     }
 
     pub(crate) fn try_new_commit(&self) -> crate::Result<TableCommit> {
@@ -81,7 +82,7 @@ impl<'a> FormatWriteBuilder<'a> {
     pub(crate) fn new_write(&self) -> crate::Result<TableWrite> {
         TableWrite::new_format(
             self.table,
-            self.commit_user.clone(),
+            self.commit_user().to_owned(),
             self.resources.clone(),
             self.overwrite,
         )

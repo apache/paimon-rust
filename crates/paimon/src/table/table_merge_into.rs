@@ -683,7 +683,8 @@ pub(super) async fn merge_into(
     // precede source callbacks and insert-only MERGE actions.
     let (plan, _) = builder.new_scan().plan_full_snapshot().await?;
     builder.with_projection(&projection.iter().map(String::as_str).collect::<Vec<_>>())?;
-    let index = RowIdFileIndex::from_splits((*scan_table.table).clone(), plan.splits())?;
+    let plan = super::RowIdPlan::from_plan(plan)?;
+    let index = RowIdFileIndex::from_groups((*scan_table.table).clone(), plan.groups(), None)?;
     let source = match source {
         MergeSource::Batches(batches) => Some(MergeInput::new(batches)?),
         MergeSource::Table {
@@ -876,7 +877,10 @@ pub(super) async fn merge_into(
             .first()
             .is_some_and(|clause| !clause.delete || clause.condition.is_some());
     let mut joined = Vec::new();
-    let mut stream = builder.new_read()?.for_update().to_arrow(plan.splits())?;
+    let mut stream = builder
+        .new_read()?
+        .for_update()
+        .to_arrow(plan.plan().splits())?;
     while let Some(target) = stream.try_next().await? {
         if let Some(source) = &source {
             // ON compares logical values, including SQL NULL semantics.

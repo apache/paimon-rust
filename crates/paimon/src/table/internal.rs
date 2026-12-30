@@ -716,8 +716,26 @@ pub async fn copy_with_dynamic_options(
     table: &Table,
     changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
+    // Preserve a point-in-time view for read-only overrides. An explicit selector
+    // (even the same ID), a branch change or a mutable tag/version must resolve again.
+    let preserve_id = !changes.contains_key("branch")
+        && !crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .any(|&key| changes.contains_key(key));
     let view = copy_without_time_travel(table, changes).await?;
     if view.object_table.is_some() {
+        return Ok(view);
+    }
+    if preserve_id
+        && view.travel_snapshot().is_some_and(|snapshot| {
+            snapshot.schema_id() == view.schema().id()
+                && matches!(
+                    view.schema().core_options().try_time_travel_selector(),
+                    Ok(Some(crate::spec::TimeTravelSelector::SnapshotId { value, .. }))
+                        if value.parse::<i64>() == Ok(snapshot.id())
+                )
+        })
+    {
         return Ok(view);
     }
     // Java Table.copy keeps unresolved selectors for scan planning.

@@ -2189,6 +2189,317 @@ fn route_and_write_with_precomputed_bucket() {
         paimon_table_commit_free(commit.commit);
         paimon_table_write_free(writer.write);
         paimon_write_builder_free(builder.write_builder);
+
+        let builder = paimon_table_new_write_builder(handle);
+        assert!(builder.error.is_null());
+        let writer = paimon_write_builder_new_write(builder.write_builder);
+        assert!(writer.error.is_null());
+        // Java SerializationUtils.serializeBinaryRow(BinaryRow.EMPTY_ROW).
+        let partition = [0_u8; 12];
+        for route in [(bucket + 1) % 100, bucket] {
+            let (mut array, mut schema) = export_batch_to_ffi(make_batch(vec![5], vec!["a"]));
+            let error = paimon_table_write_delete_arrow_batch_with_bucket(
+                writer.write,
+                (&mut **array as *mut FFI_ArrowArray).cast(),
+                (&mut **schema as *mut FFI_ArrowSchema).cast(),
+                partition.as_ptr(),
+                partition.len(),
+                route,
+            );
+            assert_eq!(error.is_null(), route == bucket);
+            if !error.is_null() {
+                paimon_error_free(error);
+            }
+        }
+        let prepared = paimon_table_write_prepare_commit(writer.write);
+        assert!(prepared.error.is_null());
+        assert_eq!(paimon_commit_messages_serializer_version(), 14);
+        let serialized = paimon_commit_messages_serialize_range(prepared.messages, 0, 1, 64 << 20);
+        assert!(serialized.error.is_null());
+        assert_eq!(serialized.bytes.len, 1);
+        let commit = paimon_write_builder_new_commit(builder.write_builder);
+        assert!(commit.error.is_null());
+        let body = &*serialized.bytes.data;
+        let slice = paimon_byte_slice {
+            data: body.data,
+            len: body.len,
+        };
+        let roundtrip = paimon_commit_messages_deserialize(commit.commit, 14, &slice, 1);
+        assert!(roundtrip.error.is_null());
+        assert!(paimon_table_commit_commit(commit.commit, roundtrip.messages).is_null());
+        assert!(read_rows_ffi(handle).is_empty());
+        paimon_bytes_array_free(serialized.bytes);
+        paimon_commit_messages_free(roundtrip.messages);
+        paimon_commit_messages_free(prepared.messages);
+        paimon_table_commit_free(commit.commit);
+        paimon_table_write_free(writer.write);
+        paimon_write_builder_free(builder.write_builder);
+        unwrap_table(handle);
+    }
+}
+
+#[test]
+fn test_delete_c_api_end_to_end_and_validation() {
+    use crate::bucket_router::{
+        paimon_bucket_router_free, paimon_bucket_router_new_from_schema_json,
+        paimon_bucket_router_route_arrow,
+    };
+
+    unsafe fn commit_writer(builder: *mut paimon_write_builder, writer: *mut paimon_table_write) {
+        let prepared = paimon_table_write_prepare_commit(writer);
+        assert!(prepared.error.is_null());
+        let commit = paimon_write_builder_new_commit(builder);
+        assert!(commit.error.is_null());
+        assert!(paimon_table_commit_commit(commit.commit, prepared.messages).is_null());
+        paimon_commit_messages_free(prepared.messages);
+        paimon_table_commit_free(commit.commit);
+        paimon_table_write_free(writer);
+    }
+
+    // 1. Deduplicate table with NOT NULL payload: allows NULL non-key column on DELETE, rejects NULL PK,
+    //    and checks null/short partition ownership before Arrow import.
+    let dedup_schema = TableSchema::new(
+        0,
+        &Schema::builder()
+            .column("id", DataType::Int(IntType::with_nullable(false)))
+            .column(
+                "name",
+                DataType::VarChar(
+                    VarCharType::with_nullable(false, VarCharType::MAX_LENGTH).unwrap(),
+                ),
+            )
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .build()
+            .unwrap(),
+    );
+    let path = "memory:/c_delete_dedup_not_null";
+    let io = memory_file_io();
+    setup_table_dirs(&io, path);
+    let table = Table::new(
+        io,
+        Identifier::new("db", "dedup"),
+        path.into(),
+        dedup_schema,
+        None,
+    );
+    unsafe {
+        let handle = wrap_table(table);
+        let builder = paimon_table_new_write_builder(handle);
+        let writer = paimon_write_builder_new_write(builder.write_builder);
+        let (mut array, mut schema) =
+            export_batch_to_ffi(make_batch(vec![7, 8], vec!["alice", "bob"]));
+        assert!(paimon_table_write_write_arrow_batch(
+            writer.write,
+            (&mut **array as *mut FFI_ArrowArray).cast(),
+            (&mut **schema as *mut FFI_ArrowSchema).cast(),
+        )
+        .is_null());
+        commit_writer(builder.write_builder, writer.write);
+
+        let writer = paimon_write_builder_new_write(builder.write_builder);
+        // Null/short partition fails before Arrow import -> caller retains Arrow ownership.
+        let (mut bad_arr, mut bad_sch) = export_batch_to_ffi(make_batch(vec![7], vec!["x"]));
+        for (ptr, len) in [(ptr::null(), 0_usize), ([0_u8; 3].as_ptr(), 3)] {
+            let err = paimon_table_write_delete_arrow_batch_with_bucket(
+                writer.write,
+                (&mut **bad_arr as *mut FFI_ArrowArray).cast(),
+                (&mut **bad_sch as *mut FFI_ArrowSchema).cast(),
+                ptr,
+                len,
+                0,
+            );
+            assert!(!err.is_null());
+            assert_eq!((*err).code, PaimonErrorCode::InvalidInput as i32);
+            assert!(bad_arr.release.is_some() && bad_sch.release.is_some());
+            paimon_error_free(err);
+        }
+        drop((bad_arr, bad_sch));
+
+        let nullable = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, true),
+            ArrowField::new("name", ArrowDataType::Utf8, true),
+        ]));
+        let mk_null = |id: Option<i32>, name: Option<&str>| {
+            RecordBatch::try_new(
+                nullable.clone(),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])),
+                    Arc::new(StringArray::from(vec![name])),
+                ],
+            )
+            .unwrap()
+        };
+        let (mut a, mut s) = export_batch_to_ffi(mk_null(None, Some("x")));
+        let err = paimon_table_write_delete_arrow_batch(
+            writer.write,
+            (&mut **a as *mut FFI_ArrowArray).cast(),
+            (&mut **s as *mut FFI_ArrowSchema).cast(),
+        );
+        assert!(!err.is_null());
+        paimon_error_free(err);
+
+        let (mut a, mut s) = export_batch_to_ffi(mk_null(Some(7), None));
+        assert!(paimon_table_write_delete_arrow_batch(
+            writer.write,
+            (&mut **a as *mut FFI_ArrowArray).cast(),
+            (&mut **s as *mut FFI_ArrowSchema).cast(),
+        )
+        .is_null());
+        let (mut a, mut s) = export_batch_to_ffi(mk_null(Some(8), None));
+        let empty_part = [0_u8; 12];
+        assert!(paimon_table_write_delete_arrow_batch_with_bucket(
+            writer.write,
+            (&mut **a as *mut FFI_ArrowArray).cast(),
+            (&mut **s as *mut FFI_ArrowSchema).cast(),
+            empty_part.as_ptr(),
+            empty_part.len(),
+            0,
+        )
+        .is_null());
+        commit_writer(builder.write_builder, writer.write);
+        assert!(read_rows_ffi(handle).is_empty());
+        paimon_write_builder_free(builder.write_builder);
+        unwrap_table(handle);
+    }
+
+    // 2. Partitioned table with non-leading `pt`: delete_with_bucket validates source partition
+    //    (mismatched / wrong-arity / truncated 4-byte incl. empty batch -> InvalidInput).
+    let part_schema = TableSchema::new(
+        0,
+        &Schema::builder()
+            .column("id", DataType::Int(IntType::with_nullable(false)))
+            .column("name", DataType::VarChar(VarCharType::string_type()))
+            .column(
+                "pt",
+                DataType::VarChar(
+                    VarCharType::with_nullable(false, VarCharType::MAX_LENGTH).unwrap(),
+                ),
+            )
+            .partition_keys(["pt"])
+            .primary_key(["id", "pt"])
+            .option("bucket", "4")
+            .build()
+            .unwrap(),
+    );
+    let json = CString::new(serde_json::to_string(&part_schema).unwrap()).unwrap();
+    let path = "memory:/c_delete_partitioned";
+    let io = memory_file_io();
+    setup_table_dirs(&io, path);
+    let table = Table::new(
+        io,
+        Identifier::new("db", "part_t"),
+        path.into(),
+        part_schema,
+        None,
+    );
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", ArrowDataType::Int32, false),
+        ArrowField::new("name", ArrowDataType::Utf8, true),
+        ArrowField::new("pt", ArrowDataType::Utf8, false),
+    ]));
+    let mk_part = |name: &str, pt: &str| {
+        RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(StringArray::from(vec![name])),
+                Arc::new(StringArray::from(vec![pt])),
+            ],
+        )
+        .unwrap()
+    };
+    let (row_p1, row_p2) = (mk_part("alice", "p1"), mk_part("bob", "p2"));
+    let scan_table = table.clone();
+    unsafe {
+        let router = paimon_bucket_router_new_from_schema_json(json.as_ptr());
+        let (mut a, mut s) = export_batch_to_ffi(row_p1.project(&[0]).unwrap());
+        let mut bucket = -1;
+        assert!(paimon_bucket_router_route_arrow(
+            router.router,
+            (&mut **a as *mut FFI_ArrowArray).cast(),
+            (&mut **s as *mut FFI_ArrowSchema).cast(),
+            &mut bucket,
+            1
+        )
+        .is_null());
+        paimon_bucket_router_free(router.router);
+
+        let handle = wrap_table(table);
+        let builder = paimon_table_new_write_builder(handle);
+        let writer = paimon_write_builder_new_write(builder.write_builder);
+        for b in [&row_p1, &row_p2] {
+            let (mut a, mut s) = export_batch_to_ffi(b.clone());
+            assert!(paimon_table_write_write_arrow_batch_with_bucket(
+                writer.write,
+                (&mut **a as *mut FFI_ArrowArray).cast(),
+                (&mut **s as *mut FFI_ArrowSchema).cast(),
+                bucket,
+            )
+            .is_null());
+        }
+        commit_writer(builder.write_builder, writer.write);
+
+        let plan = crate::runtime()
+            .block_on(scan_table.new_read_builder().new_scan().plan())
+            .unwrap();
+        let (mut p1_bytes, mut p2_bytes) = (Vec::new(), Vec::new());
+        for split in plan.splits() {
+            match split.partition().get_string(0).unwrap() {
+                "p1" => p1_bytes = split.partition().to_serialized_bytes(),
+                "p2" => p2_bytes = split.partition().to_serialized_bytes(),
+                _ => unreachable!(),
+            }
+        }
+
+        let writer = paimon_write_builder_new_write(builder.write_builder);
+        for (batch, bad) in [
+            (row_p1.clone(), p2_bytes.as_slice()),
+            (row_p1.clone(), &[0_u8; 12][..]),
+            (row_p1.clone(), &[0_u8, 0, 0, 1][..]),
+            (
+                RecordBatch::new_empty(row_p1.schema()),
+                &[0_u8, 0, 0, 1][..],
+            ),
+        ] {
+            let (mut a, mut s) = export_batch_to_ffi(batch);
+            let err = paimon_table_write_delete_arrow_batch_with_bucket(
+                writer.write,
+                (&mut **a as *mut FFI_ArrowArray).cast(),
+                (&mut **s as *mut FFI_ArrowSchema).cast(),
+                bad.as_ptr(),
+                bad.len(),
+                bucket,
+            );
+            assert!(!err.is_null());
+            assert_eq!((*err).code, PaimonErrorCode::InvalidInput as i32);
+            paimon_error_free(err);
+        }
+        let (mut a, mut s) = export_batch_to_ffi(row_p1);
+        assert!(paimon_table_write_delete_arrow_batch_with_bucket(
+            writer.write,
+            (&mut **a as *mut FFI_ArrowArray).cast(),
+            (&mut **s as *mut FFI_ArrowSchema).cast(),
+            p1_bytes.as_ptr(),
+            p1_bytes.len(),
+            bucket,
+        )
+        .is_null());
+        commit_writer(builder.write_builder, writer.write);
+        assert_eq!(read_rows_ffi(handle), vec![(7, "bob".into())]);
+
+        let writer = paimon_write_builder_new_write(builder.write_builder);
+        let (mut a, mut s) = export_batch_to_ffi(row_p2);
+        assert!(paimon_table_write_delete_arrow_batch(
+            writer.write,
+            (&mut **a as *mut FFI_ArrowArray).cast(),
+            (&mut **s as *mut FFI_ArrowSchema).cast(),
+        )
+        .is_null());
+        commit_writer(builder.write_builder, writer.write);
+        assert!(read_rows_ffi(handle).is_empty());
+
+        paimon_write_builder_free(builder.write_builder);
         unwrap_table(handle);
     }
 }
