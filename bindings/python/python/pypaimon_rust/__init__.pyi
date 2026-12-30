@@ -219,6 +219,10 @@ class Plan:
     """A captured scan. Slices and worker plans retain the original planning
     counters and snapshot, with output totals for the selected splits.
     """
+
+    def split_min_max(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
+        """Return (min, max) in split order, or None for unknown values. Requires a live scan plan."""
+        ...
     def snapshot(self) -> Optional["Snapshot"]: ...
     def summary(self) -> PlanSummary: ...
     def __init__(self, snapshot_id: Optional[int], splits: Iterable[Split]) -> None:

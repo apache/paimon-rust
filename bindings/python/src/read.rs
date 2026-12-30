@@ -591,6 +591,8 @@ impl PyReadBuilder {
     }
 }
 
+type PySplitMinMax<'py> = Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>;
+
 #[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
     full_scan: bool,
@@ -1761,6 +1763,8 @@ impl PyRecordBatchReader {
 #[pyclass(name = "Plan", module = "pypaimon_rust")]
 pub struct PyPlan {
     pub(crate) inner: paimon::table::Plan,
+    // Driver-side schema and authorization context. Only the plan is sent to workers.
+    table: Option<Arc<Table>>,
 }
 
 #[pyclass(name = "FileScanPlan", module = "pypaimon_rust", frozen)]
@@ -1781,15 +1785,25 @@ impl PyFileScanPlan {
 }
 
 impl PyPlan {
-    async fn capture(table: &Table, mut plan: paimon::table::Plan) -> paimon::Result<Self> {
+    async fn capture(table: &Arc<Table>, mut plan: paimon::table::Plan) -> paimon::Result<Self> {
         paimon::table::internal::capture_plan(table, &mut plan).await?;
-        Ok(Self::from(plan))
+        Ok(Self {
+            inner: plan,
+            table: Some(Arc::clone(table)),
+        })
+    }
+
+    fn derived(&self, inner: paimon::table::Plan) -> Self {
+        Self {
+            inner,
+            table: self.table.clone(),
+        }
     }
 }
 
 impl From<paimon::table::Plan> for PyPlan {
-    fn from(plan: paimon::table::Plan) -> Self {
-        Self { inner: plan }
+    fn from(inner: paimon::table::Plan) -> Self {
+        Self { inner, table: None }
     }
 }
 
@@ -1804,9 +1818,7 @@ impl PyPlan {
             .try_iter()?
             .map(|split| Ok(split?.extract::<PyRef<'_, PySplit>>()?.inner.clone()))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self {
-            inner: paimon::table::Plan::from_splits(snapshot_id, splits),
-        })
+        Ok(paimon::table::Plan::from_splits(snapshot_id, splits).into())
     }
 
     /// Keep the complete native selections and scan counters in one opaque pickle payload.
@@ -1822,10 +1834,10 @@ impl PyPlan {
 
     #[staticmethod]
     fn _restore(py: Python<'_>, state: &[u8]) -> PyResult<Self> {
-        let inner = py
+        let inner: paimon::table::Plan = py
             .detach(|| serde_json::from_slice(state))
             .map_err(|err| PyValueError::new_err(format!("Invalid plan: {err}")))?;
-        Ok(Self { inner })
+        Ok(inner.into())
     }
 
     /// Snapshot selected by the scan, even when pruning produces no splits.
@@ -1868,7 +1880,7 @@ impl PyPlan {
                 let items = (0..indices.slicelength)
                     .map(|i| splits[(indices.start + i as isize * indices.step) as usize].clone())
                     .collect();
-                Self::from(self.inner.with_splits(items))
+                self.derived(self.inner.with_splits(items))
             });
             return Ok(Bound::new(py, plan)?.into_any());
         }
@@ -1889,8 +1901,34 @@ impl PyPlan {
     fn split_by_size(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Self>> {
         py.detach(|| {
             plan_distribution::split_by_size(&self.inner, count)
-                .map(|plans| plans.into_iter().map(Self::from).collect())
+                .map(|plans| plans.into_iter().map(|part| self.derived(part)).collect())
         })
+    }
+
+    /// Return the inclusive (min, max) for each split in plan order, or None if unknown.
+    fn split_min_max<'py>(&self, py: Python<'py>, column: &str) -> PyResult<PySplitMinMax<'py>> {
+        let table = self
+            .table
+            .as_deref()
+            .ok_or_else(|| PyValueError::new_err("split_min_max requires a live scan plan"))?;
+        let pairs = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::split_min_max(
+                    table,
+                    &self.inner,
+                    column,
+                ))
+            })
+            .map_err(to_py_err)?;
+        pairs
+            .into_iter()
+            .map(|pair| {
+                let Some((lo, hi)) = pair else {
+                    return Ok(None);
+                };
+                Ok(plan_summary::bound_value(py, lo)?.zip(plan_summary::bound_value(py, hi)?))
+            })
+            .collect()
     }
 
     /// Summarize the current slice without exporting individual splits or files.

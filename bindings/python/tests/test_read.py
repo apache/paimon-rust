@@ -338,6 +338,94 @@ def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
         scan.with_global_index_result(selected)._plan_for_bucket_join(3)
 
 
+def test_split_min_max_reuses_one_captured_plan(tmp_path):
+    import pickle
+
+    table = _make_table_with_data(str(tmp_path))
+    plan = table.new_read_builder().new_scan().plan()
+    assert plan.split_min_max("id") == [(1, 3)]
+    assert len(plan.splits()) == 1
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (99, 'z')")
+    assert plan.split_min_max("name") == [("a", "c")]
+    assert plan[:].split_min_max("id") == [(1, 3)]
+    assert plan.split_by_size(1)[0].split_min_max("id") == [(1, 3)]
+    with pytest.raises(ValueError, match="Unknown column"):
+        plan.split_min_max("missing")
+    restored = pickle.loads(pickle.dumps(plan))
+    assert restored.file_paths() == plan.file_paths()
+    with pytest.raises(ValueError, match="live scan plan"):
+        restored.split_min_max("id")
+
+
+def test_split_min_max_keeps_unknown_splits_in_plan_order(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (p INT, v INT) PARTITIONED BY (p) "
+            "WITH ('metadata.stats-mode'='full')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 9), (1, 7), (2, NULL), (3, 4)")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder()
+    plan = builder.new_scan().plan()
+    assert len(plan) == 3
+    read = builder.new_read()
+    partitions = [read.read([split])[0].column("p")[0].as_py() for split in plan.splits()]
+    expected = {1: (7, 9), 2: None, 3: (4, 4)}
+    assert plan.split_min_max("v") == [expected[p] for p in partitions]
+
+
+def test_split_min_max_preserves_types_and_unknown_ranges(tmp_path):
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (d DATE, n DECIMAL(9,2), t TIMESTAMP(6), absent INT) "
+            "WITH ('metadata.stats-mode'='full')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES "
+            "(DATE '2025-08-22', 1234.56, TIMESTAMP '2026-01-01 00:00:01.123456', NULL)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    plan = table.new_read_builder().new_scan().plan()
+    for column, value in [("d", date(2025, 8, 22)), ("n", Decimal("1234.56")),
+                          ("t", datetime(2026, 1, 1, 0, 0, 1, 123456))]:
+        assert plan.split_min_max(column) == [(value, value)]
+    assert plan.split_min_max("absent") == [None]
+    empty = table.new_read_builder().with_limit(0).new_scan().plan()
+    assert len(empty) == 0
+    assert empty.split_min_max("d") == []
+
+
+def test_split_min_max_skips_trimmed_orc_char_primary_key(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (c CHAR(4) PRIMARY KEY, v INT) WITH ('bucket'='1', 'file.format'='orc')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES ('AB  ', 1)")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder()
+    plan = builder.new_scan().plan()
+    assert plan.split_min_max("c") == [None]
+    values = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+    assert values["c"].to_pylist() == ["AB"]
+
+
+def test_split_min_max_skips_non_key_merge_values(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT PRIMARY KEY, v INT) WITH ('bucket'='1')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 10), (2, 20)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    plan = table.new_read_builder().new_scan().plan()
+    assert plan.split_min_max("id") == [(1, 2)]
+    assert plan.split_min_max("v") == [None]
+
+
 def _make_variant_table_with_data(warehouse):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": warehouse})

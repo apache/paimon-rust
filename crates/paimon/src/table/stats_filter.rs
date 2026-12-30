@@ -280,6 +280,95 @@ pub(super) fn data_file_matches_predicates(
     )
 }
 
+/// Conservative bounds over the already planned files. Resolve the field by ID
+/// in each writer schema, just as for cross-schema predicate pruning.
+#[cfg(any(feature = "internal-api", test))]
+pub async fn split_min_max(
+    table: &Table,
+    plan: &super::Plan,
+    column: &str,
+) -> crate::Result<Vec<Option<(Datum, Datum)>>> {
+    let schema = table.schema();
+    let index = schema
+        .fields()
+        .iter()
+        .position(|f| f.name() == column)
+        .ok_or_else(|| crate::Error::DataInvalid {
+            message: format!("Unknown column '{column}'"),
+            source: None,
+        })?;
+    let ty = schema.fields()[index].data_type();
+    // A merge engine can produce non-key values outside the stored bounds.
+    if !schema.primary_keys().is_empty() && !schema.primary_keys().iter().any(|k| k == column) {
+        return Ok(vec![None; plan.splits().len()]);
+    }
+    let mut cache = HashMap::new();
+    let mut result = Vec::with_capacity(plan.splits().len());
+    for split in plan.splits() {
+        result.push(split.column_min_max(table, index, ty, &mut cache).await);
+    }
+    Ok(result)
+}
+
+#[cfg(any(feature = "internal-api", test))]
+impl super::DataSplit {
+    // Like DataSplit.minValue/maxValue, but a range used for pruning must
+    // cover every file. A missing file statistic invalidates both endpoints.
+    async fn column_min_max(
+        &self,
+        table: &Table,
+        index: usize,
+        ty: &DataType,
+        cache: &mut HashMap<i64, Option<Arc<ResolvedStatsSchema>>>,
+    ) -> Option<(Datum, Datum)> {
+        if self.has_query_auth_rules() {
+            return None;
+        }
+        let mut bounds: Option<(Datum, Datum)> = None;
+        for file in self.data_files() {
+            let schema = resolve_stats_schema(table, file.schema_id, cache).await?;
+            let (lo, hi) = file_min_max(file, &schema, index, ty)?;
+            bounds = Some(match bounds {
+                None => (lo, hi),
+                Some((min, max)) => (
+                    if lo < min { lo } else { min },
+                    if hi > max { hi } else { max },
+                ),
+            });
+        }
+        bounds
+    }
+}
+
+#[cfg(any(feature = "internal-api", test))]
+fn file_min_max(
+    file: &DataFileMeta,
+    schema: &ResolvedStatsSchema,
+    index: usize,
+    ty: &DataType,
+) -> Option<(Datum, Datum)> {
+    let old = schema.field_mapping[index]?;
+    let field = schema.file_fields.get(old)?;
+    if field.data_type() != ty || !super::file_pruning::can_use_file_bounds(file, field) {
+        return None;
+    }
+    let bounds = |stats: FileStatsRows| {
+        let lo = stats.min_value(old, ty)?;
+        let hi = stats.max_value(old, ty)?;
+        (lo <= hi).then_some((lo, hi))
+    };
+    if schema.key_fields.iter().any(|key| key == field.name()) {
+        if let Some(pair) = bounds(FileStatsRows::from_key_stats(
+            file,
+            &schema.file_fields,
+            &schema.key_fields,
+        )) {
+            return Some(pair);
+        }
+    }
+    bounds(FileStatsRows::from_data_file(file, &schema.file_fields))
+}
+
 async fn resolve_stats_schema(
     table: &Table,
     file_schema_id: i64,
