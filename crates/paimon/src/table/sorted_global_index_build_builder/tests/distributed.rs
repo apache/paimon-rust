@@ -501,10 +501,10 @@ async fn bitmap_replacements_are_limited_to_rebuilt_buckets() {
     builder
         .with_index_column("id")
         .with_index_type("bitmap")
-        .with_options(HashMap::from([(
-            "sorted-index.records-per-file".into(),
-            "1".into(),
-        )]))
+        .with_options(HashMap::from([
+            ("sorted-index.records-per-file".into(), "1".into()),
+            ("global-index.build.parallelism".into(), "2".into()),
+        ]))
         .with_partition_filter(first_partition(&table))
         .unwrap();
     let plan = builder.plan().await.unwrap();

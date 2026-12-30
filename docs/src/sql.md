@@ -2342,12 +2342,13 @@ Invalid options are rejected before any data is read. NULL values are counted
 in a shard's row count but are not indexed. A later call indexes only rows
 that no `full-text` index on the column covers yet.
 
-Full-text and vindex builds honor `global-index.build.parallelism` from table
-or build options. The default is `1`; higher values bound the number of shards
-built concurrently. Each shard owns its writer and may also use native worker
-threads. Prepared commit messages retain shard plan order. On a build failure,
-all started shards finish before private outputs are cleaned. Files in messages
-already returned to a caller are retained, including after a failed commit.
+Local BTree, Bitmap, full-text and vindex builds honor the table or build
+option `global-index.build.parallelism`. The default is `1`. Higher values
+bound the number of shards built concurrently. Each shard owns its writer
+and may also use native worker threads. Prepared commit messages retain shard
+plan order. On a build failure, all started shards finish before private
+outputs are cleaned. Files in messages already returned to a caller are
+retained, including after a failed commit.
 
 Global-index builders require a non-primary-key table with row tracking enabled
 and unaware buckets (`bucket=-1`). Data evolution and query-side global-index
