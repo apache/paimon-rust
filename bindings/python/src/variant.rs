@@ -333,10 +333,85 @@ fn variant_get_numeric_fields(
     Ok(output.to_data().to_pyarrow(py)?.unbind())
 }
 
+/// Update a batch with scalar (one item) or row-aligned Arrow replacements.
+#[pyfunction]
+fn variant_set(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    updates: &Bound<'_, PyDict>,
+) -> PyResult<Py<PyAny>> {
+    edit(py, column, updates, None)
+}
+
+#[pyfunction]
+#[pyo3(signature=(column,updates,*,strict=false))]
+fn variant_replace(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    updates: &Bound<'_, PyDict>,
+    strict: bool,
+) -> PyResult<Py<PyAny>> {
+    edit(py, column, updates, Some(strict))
+}
+
+fn edit(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    updates: &Bound<'_, PyDict>,
+    strict: Option<bool>,
+) -> PyResult<Py<PyAny>> {
+    let pa = py.import("pyarrow")?;
+    let types = pa.getattr("types")?;
+    let input = import_variant_array(&pa, &types, column)?;
+    input
+        .validate_full()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let input = StructArray::from(input);
+    let updates = updates
+        .iter()
+        .map(|(name, array)| {
+            let array = crate::arrow_input::array_from_pyarrow(&array)?;
+            Ok((name.extract::<String>()?, array))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let output = py
+        .detach(|| match strict {
+            Some(strict) => paimon::variant::variant_replace(&input, &updates, strict),
+            None => paimon::variant::variant_set(&input, &updates),
+        })
+        .map_err(|err| match err {
+            paimon::Error::DataTypeInvalid { .. } => PyTypeError::new_err(err.to_string()),
+            _ => to_py_err(err),
+        })?;
+    if output.is_empty()
+        || output
+            .columns()
+            .iter()
+            .zip(input.columns())
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    {
+        return Ok(column.clone().unbind());
+    }
+    let children = output
+        .columns()
+        .iter()
+        .map(|child| child.to_data().to_pyarrow(py))
+        .collect::<PyResult<Vec<_>>>()?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("fields", column.getattr("type")?)?;
+    kwargs.set_item("mask", column.call_method0("is_null")?)?;
+    Ok(pa
+        .getattr("StructArray")?
+        .call_method("from_arrays", (PyList::new(py, children)?,), Some(&kwargs))?
+        .unbind())
+}
+
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let this = PyModule::new(py, "data")?;
     this.add_function(wrap_pyfunction!(variant_get, &this)?)?;
     this.add_function(wrap_pyfunction!(variant_get_numeric_fields, &this)?)?;
+    this.add_function(wrap_pyfunction!(variant_set, &this)?)?;
+    this.add_function(wrap_pyfunction!(variant_replace, &this)?)?;
     m.add_submodule(&this)?;
     py.import("sys")?
         .getattr("modules")?

@@ -337,6 +337,26 @@ def test_variant_get_sliced_nonnullable_children(binary_type, metadata):
         assert variant_get(sliced, "$", pa.int64()).to_pylist() == expected
 
 
+def test_typed_variant_edits_preserve_metadata_and_nulls():
+    from pypaimon_rust.data import variant_replace, variant_set
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x02\x01\x00\x00\x02\x0c\x07", None], type=pa.large_binary()),
+        pa.array([b"\x01\x01\x00\x01x", None], type=pa.binary()),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    updated = variant_set(array, {"$.x": pa.array([11]), "$.y": pa.array([True, False])})
+    assert updated.type == array.type
+    assert variant_get(updated, "$.x", pa.int32()).to_pylist() == [11, None]
+    assert variant_get(updated, "$.y", pa.bool_()).to_pylist() == [True, None]
+    restored = variant_replace(updated, {"$.x": pa.array([7]), "$.z": pa.array([2])})
+    assert restored.field(1).equals(updated.field(1))
+    with pytest.raises(TypeError, match="does not match"):
+        variant_replace(updated, {"$.x": pa.array(["bad"])})
+    with pytest.raises(ValueError, match="does not exist"):
+        variant_replace(updated, {"$.z": pa.array([2])}, strict=True)
+    with pytest.raises(ValueError, match="overlap"):
+        variant_set(updated, {"$.x": pa.array([1]), "$['x']": pa.array([2])})
+
+
 def test_variant_get_numeric_fields_returns_ordered_fixed_size_lists():
     # Java-compatible encoding for {"age": 27, "city": "Beijing"}.
     value = bytes(

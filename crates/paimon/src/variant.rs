@@ -29,6 +29,8 @@ use crate::spec::{
 use crate::{Error, Result};
 use base64::{engine::general_purpose, Engine as _};
 
+mod edit;
+pub use edit::{variant_replace, variant_set};
 mod numeric;
 pub(crate) use numeric::VariantFloat32Projection;
 mod inference;
