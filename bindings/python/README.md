@@ -287,7 +287,13 @@ Every scan collects lightweight counters during ordinary metadata planning:
 plan = table.new_read_builder().new_scan().plan()
 scan_stats = plan.stats()
 print(scan_stats.manifest_entries_read, scan_stats.final_files)
+planning_counters = scan_stats.to_dict()
+split_summary = plan.summary().to_dict()
 ```
+
+Both dictionaries are independent copies. The summary describes the selected
+splits and is computed on demand without creating Python split objects.
+Its level histogram uses integer keys. Unknown row counts remain `None`.
 
 Collection retains early manifest/sidecar pruning and LIMIT stopping. Counters
 record the work performed; skipped entries are not decoded to reconstruct totals.

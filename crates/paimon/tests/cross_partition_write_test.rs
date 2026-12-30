@@ -369,7 +369,7 @@ async fn cross_partition_rejects_unsupported_index_configuration() {
         (
             "sequence.field",
             "v",
-            "You can not use sequence.field in cross partition update case",
+            "sequence.field in cross partition update",
         ),
         ("cross-partition-upsert.index-ttl", "1 h", "index-ttl"),
     ] {

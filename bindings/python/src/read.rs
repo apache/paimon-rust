@@ -1146,6 +1146,11 @@ pub struct PyScanStats {
 
 #[pymethods]
 impl PyScanStats {
+    /// Export the planning counters together, including an unset limit as None.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.inner)?)
+    }
+
     #[getter]
     fn base_manifest_files(&self) -> usize {
         self.inner.base_manifest_files

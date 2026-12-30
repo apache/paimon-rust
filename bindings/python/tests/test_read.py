@@ -309,6 +309,14 @@ def _make_variant_table_with_data(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("vdb.t")
 
 
+def _public_fields(obj):
+    return {
+        name: getattr(obj, name)
+        for name in dir(obj)
+        if not name.startswith("_") and not callable(getattr(obj, name))
+    }
+
+
 @pytest.mark.parametrize("limit,split_count", [(None, 1), (0, 0), (1, 1)])
 def test_scan_statistics_preserve_normal_planning(limit, split_count):
     with tempfile.TemporaryDirectory() as warehouse:
@@ -324,6 +332,11 @@ def test_scan_statistics_preserve_normal_planning(limit, split_count):
         assert stats.manifest_entries_read == (0 if limit == 0 else 1)
         assert stats.final_splits == stats.final_files == split_count
         assert stats.limit == limit
+        counters = stats.to_dict()
+        assert counters == _public_fields(stats)
+        assert counters["limit_early_stopped"] is stats.limit_early_stopped
+        counters.clear()
+        assert stats.to_dict()["limit"] == limit
         if limit == 0:
             assert stats.split_candidates_built == 0
             assert stats.limit_early_stopped
@@ -3263,10 +3276,15 @@ def test_plan_summary_uses_only_selected_splits(tmp_path):
     assert summary.deletion_file_count == summary.splits_with_deletion_vectors == 0
     assert summary.splits_raw_convertible == 1
     assert not summary.has_auth
+    fields = summary.to_dict()
+    assert fields == _public_fields(summary)
+    fields["level_histogram"].clear()
+    assert summary.to_dict()["level_histogram"] == {0: 1}
     empty = plan[:0].summary()
     assert empty.split_count == empty.total_file_size == empty.split_size_p95 == 0
     assert empty.estimated_row_count == 0
     assert empty.estimated_merged_row_count is None
+    assert empty.to_dict()["estimated_merged_row_count"] is None
     assert not empty.level_histogram
 
 
