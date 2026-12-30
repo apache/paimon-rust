@@ -131,6 +131,15 @@ impl TableWrite {
         input: &RecordBatch,
     ) -> Result<Option<RecordBatch>> {
         let fields = self.table.schema().fields();
+        let project = |indices: &[usize]| {
+            input
+                .project(indices)
+                .map(Some)
+                .map_err(|error| crate::Error::DataInvalid {
+                    message: format!("Cannot project selected write columns: {error}"),
+                    source: None,
+                })
+        };
         let names_match = |expected: &[DataField]| {
             input
                 .schema()
@@ -139,7 +148,26 @@ impl TableWrite {
                 .map(|field| field.name())
                 .eq(expected.iter().map(|field| field.name()))
         };
-        if !self.table.schema().primary_keys().is_empty() || names_match(&self.write_fields) {
+        if !self.table.schema().primary_keys().is_empty() {
+            // Preserve a trailing _VALUE_KIND and let normal schema validation
+            // check names, types and unexpected columns after projection.
+            let Some(indices) = &self.pk_input_projection else {
+                return Ok(None);
+            };
+            let width = fields.len();
+            if input.num_columns() < width
+                || input.schema().fields()[..width]
+                    .iter()
+                    .map(|field| field.name())
+                    .eq(fields.iter().map(|field| field.name()))
+            {
+                return Ok(None);
+            }
+            let mut projection = indices.clone();
+            projection.extend(width..input.num_columns());
+            return project(&projection);
+        }
+        if names_match(&self.write_fields) {
             return Ok(None);
         }
         let transport_fields = if names_match(fields) {
@@ -185,13 +213,7 @@ impl TableWrite {
             .iter()
             .map(|field| input.schema().index_of(field.name()).unwrap())
             .collect::<Vec<_>>();
-        input
-            .project(&indices)
-            .map(Some)
-            .map_err(|error| crate::Error::DataInvalid {
-                message: format!("Cannot project selected write columns: {error}"),
-                source: None,
-            })
+        project(&indices)
     }
 
     fn normalize_routing_columns(

@@ -446,6 +446,23 @@ impl<'a> CoreOptions<'a> {
         Self { options }
     }
 
+    /// Optional worker limit for readers without an explicit parallelism.
+    pub fn read_parallelism(&self) -> crate::Result<Option<usize>> {
+        self.options
+            .get("read.parallelism")
+            .map(|raw| {
+                raw.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| crate::Error::DataInvalid {
+                        message: format!("read.parallelism must be >= 1, got: {raw}"),
+                        source: None,
+                    })
+            })
+            .transpose()
+    }
+
     /// Preferred number of rows emitted by file-format readers.
     ///
     /// Mirrors Java Paimon's `CoreOptions.READ_BATCH_SIZE`.
@@ -717,7 +734,7 @@ impl<'a> CoreOptions<'a> {
         self.parse_i64_option(SCAN_CREATION_TIME)
     }
 
-    pub(crate) fn latest_delta(&self) -> bool {
+    pub fn latest_delta(&self) -> bool {
         self.options
             .get(SCAN_MODE_OPTION)
             .is_some_and(|mode| mode.eq_ignore_ascii_case("latest-delta"))

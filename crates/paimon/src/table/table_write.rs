@@ -165,6 +165,8 @@ pub struct TableWrite {
     branch_schema_checked: bool,
     write_schema: Arc<arrow_schema::Schema>,
     write_fields: Vec<DataField>,
+    // Map a requested full PK input back to table order before routing.
+    pk_input_projection: Option<Vec<usize>>,
     column_defaults: super::column_defaults::ColumnDefaults,
     sparse_write: Option<super::sparse_update::WriteProjection>,
     written: bool,
@@ -238,6 +240,7 @@ impl TableWrite {
             branch_schema_checked: table.is_main_branch() || table.rest_env.is_some(),
             write_schema: build_target_arrow_schema(schema.fields())?,
             write_fields: schema.fields().to_vec(),
+            pk_input_projection: None,
             column_defaults: Default::default(),
             sparse_write: None,
             written: false,
@@ -551,6 +554,7 @@ impl TableWrite {
             branch_schema_checked: table.is_main_branch() || table.rest_env.is_some(),
             write_schema,
             write_fields: fields.to_vec(),
+            pk_input_projection: None,
             column_defaults,
             sparse_write,
             written: false,
@@ -765,7 +769,9 @@ impl TableWrite {
     }
 
     /// Select the top-level columns supplied to an append or sparse-update table.
-    /// Input follows this order. Sparse updates keep omitted values on existing
+    /// Other primary-key writers require all columns and accept either the
+    /// requested order or the original table order.
+    /// Sparse updates keep omitted values on existing
     /// keys and use defaults on new keys. A sparse writer can change its
     /// selection between batches.
     ///
@@ -778,20 +784,18 @@ impl TableWrite {
     /// including after prepares. Empty or ignored input does not lock it.
     pub fn with_write_type(&mut self, write_columns: Vec<String>) -> Result<&mut Self> {
         self.ensure_active()?;
-        if self.format_writer.is_some()
-            || (!self.table.schema().primary_keys().is_empty() && self.sparse_write.is_none())
-        {
+        if self.format_writer.is_some() {
             return Err(crate::Error::Unsupported {
-                message: "with_write_type requires a Paimon append or sparse-update table".into(),
+                message: "with_write_type requires a Paimon table".into(),
             });
         }
+        let schema = self.table.schema();
         if write_columns.is_empty() {
             return Err(crate::Error::DataInvalid {
                 message: "write columns must not be empty".into(),
                 source: None,
             });
         }
-        let schema = self.table.schema();
         let mut seen = HashSet::new();
         let fields = write_columns
             .iter()
@@ -813,6 +817,29 @@ impl TableWrite {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
+        if !schema.primary_keys().is_empty() && self.sparse_write.is_none() {
+            // Names are unique and resolved against the table schema above.
+            if fields.len() != schema.fields().len() {
+                return Err(crate::Error::DataInvalid {
+                    message:
+                        "Column-subset primary-key writes require the sparse-update merge engine"
+                            .into(),
+                    source: None,
+                });
+            }
+            self.pk_input_projection = (fields != self.write_fields).then(|| {
+                self.write_fields
+                    .iter()
+                    .map(|field| {
+                        fields
+                            .iter()
+                            .position(|f| f.name() == field.name())
+                            .unwrap()
+                    })
+                    .collect()
+            });
+            return Ok(self);
+        }
         if fields == self.write_fields {
             return Ok(self);
         }
