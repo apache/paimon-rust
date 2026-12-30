@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::Int64Array;
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use paimon::table::{
@@ -186,13 +186,13 @@ impl PyMergeBatchExecution {
     fn for_updates(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
-        update_schema: &Bound<'_, PyAny>,
+        output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         Self::compile(
             py,
             Arc::new(Schema::from_pyarrow_bound(input_schema)?),
-            Arc::new(Schema::from_pyarrow_bound(update_schema)?),
+            Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_matched,
             MergeActionOutput::Updates,
         )
@@ -205,11 +205,7 @@ impl PyMergeBatchExecution {
         when_matched: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         let input_schema = Arc::new(Schema::from_pyarrow_bound(input_schema)?);
-        let output_schema = Arc::new(Schema::new(vec![Field::new(
-            "_ROW_ID",
-            DataType::Int64,
-            false,
-        )]));
+        let output_schema = Arc::new(crate::merge_plan::matched_output_schema(Vec::new()));
         Self::compile(
             py,
             input_schema,
@@ -223,13 +219,13 @@ impl PyMergeBatchExecution {
     fn for_inserts(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
-        target_schema: &Bound<'_, PyAny>,
+        output_schema: &Bound<'_, PyAny>,
         when_not_matched: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
         Self::compile(
             py,
             Arc::new(Schema::from_pyarrow_bound(input_schema)?),
-            Arc::new(Schema::from_pyarrow_bound(target_schema)?),
+            Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_not_matched,
             MergeActionOutput::Inserts,
         )

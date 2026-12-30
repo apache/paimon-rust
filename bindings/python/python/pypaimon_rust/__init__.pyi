@@ -311,6 +311,45 @@ class WhenNotMatched:
         self, assignments: Mapping[str, MergeAssignment], condition: Optional[str] = None,
     ) -> None: ...
 
+class MergeProjection:
+    """Columns needed from each side and the Arrow schema produced by one action."""
+    @property
+    def target_columns(self) -> List[str]: ...
+    @property
+    def source_columns(self) -> List[str]: ...
+    @property
+    def output_schema(self) -> pyarrow.Schema: ...
+
+class MergePlan:
+    """Column projections and optional scan predicate for distributed MERGE."""
+    @staticmethod
+    def for_join(
+        target_schema: pyarrow.Schema, source_columns: Sequence[str],
+        on: Mapping[str, str], when_matched: Sequence[WhenMatched],
+        when_not_matched: Sequence[WhenNotMatched],
+    ) -> MergePlan:
+        """Plan a join. The keys of on are target columns, its values are source columns."""
+        ...
+    @staticmethod
+    def for_self_merge(
+        target_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched],
+        read_columns: Sequence[str] = (),
+    ) -> MergePlan:
+        """Plan a row-ID self-merge. read_columns limits callback inputs."""
+        ...
+    @property
+    def updates(self) -> Optional[MergeProjection]: ...
+    @property
+    def deletes(self) -> Optional[MergeProjection]: ...
+    @property
+    def inserts(self) -> Optional[MergeProjection]: ...
+    @property
+    def source_projection(self) -> List[str]: ...
+    @property
+    def scan_predicate(self) -> Optional[Dict[str, Any]]:
+        """Optional self-merge predicate in the ReadBuilder.with_filter format."""
+        ...
+
 class MergeBatchExecution:
     """Evaluate ordered MERGE actions over already joined Arrow batches.
 
@@ -323,7 +362,7 @@ class MergeBatchExecution:
     """
     @staticmethod
     def for_updates(
-        input_schema: pyarrow.Schema, update_schema: pyarrow.Schema,
+        input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched],
     ) -> "MergeBatchExecution": ...
     @staticmethod
@@ -334,7 +373,7 @@ class MergeBatchExecution:
         ...
     @staticmethod
     def for_inserts(
-        input_schema: pyarrow.Schema, target_schema: pyarrow.Schema,
+        input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_not_matched: Sequence[WhenNotMatched],
     ) -> "MergeBatchExecution": ...
     def execute(self, batch: Union[pyarrow.Table, pyarrow.RecordBatch]) -> pyarrow.Table:
