@@ -19,7 +19,7 @@
 
 use super::{
     read_all_manifest_entries, BucketSelector, CoreOptions, ManifestEntry, ManifestListSource,
-    PaimonTableScan, ScanSplitSelection, ScanStats, TableScan, TableScanKind,
+    PaimonTableScan, RowRange, ScanSplitSelection, ScanStats, TableScan, TableScanKind,
 };
 use std::collections::HashMap;
 
@@ -50,22 +50,26 @@ impl FileScanPlan {
 impl<'a> TableScan<'a> {
     /// Override file-level policies used by [`Self::plan`] and [`Self::plan_files`].
     /// Snapshot selection and whole-file metadata authorization are unchanged.
+    /// Passing None for either filter keeps the batch scan policy for that filter.
     /// Unconfigured queries keep their normal merge-engine and deletion-vector
     /// policies. [`Self::plan_all`] disables the level-zero exclusion while
     /// preserving the configured bucket policy.
     pub fn with_file_filters(
         mut self,
-        skip_level0: bool,
-        only_read_real_buckets: bool,
+        skip_level0: impl Into<Option<bool>>,
+        only_read_real_buckets: impl Into<Option<bool>>,
     ) -> crate::Result<Self> {
         let TableScanKind::Paimon(scan) = &mut self.0 else {
             return Err(crate::Error::Unsupported {
                 message: "File filters require a Paimon table".into(),
             });
         };
+        let defaults = scan.batch_file_filters();
         scan.file_scan_options = Some(FileScanOptions {
-            skip_level0,
-            only_read_real_buckets,
+            skip_level0: skip_level0.into().unwrap_or(defaults.skip_level0),
+            only_read_real_buckets: only_read_real_buckets
+                .into()
+                .unwrap_or(defaults.only_read_real_buckets),
         });
         Ok(self)
     }
@@ -94,6 +98,18 @@ impl<'a> TableScan<'a> {
             .await?;
         scan.check_planned_files().await?;
         Ok(plan)
+    }
+
+    /// Inclusive bounds of overlapping row-tracked files in row-ID order.
+    /// Apply file filters before split packing, projection, row selection and LIMIT.
+    pub async fn file_group_ranges(&self) -> crate::Result<Vec<RowRange>> {
+        let plan = self.plan_files().await?;
+        let groups =
+            crate::table::source::merge_file_ranges(plan.files().iter().map(|entry| entry.file()))?;
+        Ok(groups
+            .into_iter()
+            .map(|(start, end, _, _)| RowRange::new(start, end))
+            .collect())
     }
 
     pub(super) async fn authorized_file_scan(
@@ -128,6 +144,16 @@ impl<'a> TableScan<'a> {
 }
 
 impl PaimonTableScan<'_> {
+    pub(super) fn batch_file_filters(&self) -> FileScanOptions {
+        self.file_scan_options.unwrap_or_else(|| FileScanOptions {
+            skip_level0: !self.scan_all_files
+                && !self.is_streaming()
+                && self.table.schema().batch_scan_skip_level_zero(),
+            only_read_real_buckets: self.only_real_buckets()
+                || self.table.schema().core_options().bucket() == crate::spec::POSTPONE_BUCKET,
+        })
+    }
+
     pub(super) async fn plan_file_entries(
         &self,
         skip_level0: bool,
@@ -141,10 +167,9 @@ impl PaimonTableScan<'_> {
                     snapshot_id: None,
                 });
             };
-            if let Some((_, end)) = incremental
-                .diff_snapshots()
-                .filter(|_| options.incremental_to_auto_tag().is_some())
-            {
+            // IncrementalDiffStartingScanner.scanPartitions lists the full end
+            // state, including files shared with the start.
+            if let Some((_, end)) = incremental.diff_endpoints() {
                 let files = self
                     .read_file_entries(
                         ManifestListSource::Snapshot(end, None),

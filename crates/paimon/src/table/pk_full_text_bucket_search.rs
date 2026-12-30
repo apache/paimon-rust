@@ -23,13 +23,13 @@
 //! a cumulative archive: file `i` owns archive rows `[offset_i, offset_i +
 //! row_count_i)`, where `offset_i` is the running sum of prior source row counts.
 //! A source is *active* iff its data file is present among the split's data files.
-//! When any source is inactive or any active source carries deletions, an include
-//! allow-list of live archive rows is built (active ranges minus deletion-vector
-//! positions, each deletion mapped to `offset + local_position`); otherwise the
+//! When a predicate, inactive source or deletion restricts the archive, the
+//! index searches only matching live ordinals before ranking. Otherwise the
 //! whole archive is read. Each returned archive row is mapped back to a physical
 //! `(data file, row position)` and emitted as a score-tagged candidate.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use roaring::RoaringTreemap;
 
@@ -40,6 +40,7 @@ use crate::spec::PrimaryKeyIndexSourceMeta;
 use crate::table::index_file_path::IndexFileLocation;
 use crate::table::pk_full_text_read::PrimaryKeyFullTextCandidate;
 use crate::table::pk_full_text_scan::PrimaryKeyFullTextSearchSplit;
+use crate::table::pk_search_filter::{live_row_ids, RowRangesByFile};
 
 fn data_invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::DataInvalid {
@@ -84,11 +85,12 @@ struct PreparedPayload {
 fn prepare_payload(
     source_meta: &PrimaryKeyIndexSourceMeta,
     active_row_counts: &HashMap<String, i64>,
-    dvs: &HashMap<String, DeletionVector>,
+    dvs: &HashMap<String, Arc<DeletionVector>>,
+    ranges: Option<&RowRangesByFile>,
     payload_file_name: &str,
 ) -> crate::Result<PreparedPayload> {
     let mut source_ranges: Vec<SourceRange> = Vec::new();
-    let mut needs_include = false;
+    let mut needs_include = ranges.is_some_and(|ranges| !ranges.is_empty());
     let mut total_row_count: i64 = 0;
     for source in source_meta.source_files() {
         let active_row_count = active_row_counts.get(source.file_name());
@@ -115,7 +117,13 @@ fn prepare_payload(
     }
 
     let include = if needs_include {
-        Some(live_rows(&source_ranges, dvs)?)
+        Some(live_row_ids(
+            source_meta.source_files(),
+            |name| active_row_counts.contains_key(name),
+            dvs,
+            ranges,
+            |_| Ok(()),
+        )?)
     } else {
         None
     };
@@ -124,44 +132,6 @@ fn prepare_payload(
         total_row_count,
         include,
     })
-}
-
-/// Union of active source archive ranges `[offset, offset + row_count)` minus the
-/// deletion-vector positions mapped to archive positions (`offset + local`).
-/// Mirrors Java `liveRows`, including the fail-loud guard on out-of-range
-/// deletion positions.
-fn live_rows(
-    source_ranges: &[SourceRange],
-    dvs: &HashMap<String, DeletionVector>,
-) -> crate::Result<RoaringTreemap> {
-    let mut include = RoaringTreemap::new();
-    let mut deleted = RoaringTreemap::new();
-    for source in source_ranges {
-        if !source.active {
-            continue;
-        }
-        if source.row_count > 0 {
-            let start = source.offset as u64;
-            let end = (source.offset + source.row_count) as u64;
-            include.insert_range(start..end);
-        }
-        if let Some(dv) = dvs.get(&source.file_name) {
-            if !dv.is_empty() {
-                let row_count = source.row_count as u64;
-                for position in dv.iter() {
-                    if position >= row_count {
-                        return Err(data_invalid(format!(
-                            "deletion vector contains invalid row position {position} for source {}",
-                            source.file_name
-                        )));
-                    }
-                    deleted.insert(source.offset as u64 + position);
-                }
-            }
-        }
-    }
-    include -= &deleted;
-    Ok(include)
 }
 
 /// Resolve the active source owning `row_id`, failing loud if the id is outside
@@ -197,7 +167,8 @@ pub(crate) async fn search_bucket(
     split: &PrimaryKeyFullTextSearchSplit,
     query: &str,
     limit: usize,
-    dvs: &HashMap<String, DeletionVector>,
+    dvs: &HashMap<String, Arc<DeletionVector>>,
+    ranges: Option<&RowRangesByFile>,
     file_io: &FileIO,
     table_path: &str,
     index_file_in_data_file_dir: bool,
@@ -236,9 +207,15 @@ pub(crate) async fn search_bucket(
             ))
         })?;
         let source_meta = PrimaryKeyIndexSourceMeta::from_global_index_meta(gim)?;
-        let prepared = prepare_payload(&source_meta, &active_row_counts, dvs, &payload.file_name)?;
+        let prepared = prepare_payload(
+            &source_meta,
+            &active_row_counts,
+            dvs,
+            ranges,
+            &payload.file_name,
+        )?;
 
-        // An empty include means every row is deleted or inactive: nothing to
+        // An empty include means no live row matched the filter: nothing to
         // search in this payload (mirror Java's `include.isEmpty()` skip).
         if let Some(include) = &prepared.include {
             if include.is_empty() {
@@ -459,12 +436,13 @@ mod tests {
         )
         .unwrap();
 
-        let dvs: HashMap<String, DeletionVector> = HashMap::new();
+        let dvs: HashMap<String, Arc<DeletionVector>> = HashMap::new();
         let out = search_bucket(
             &split,
             r#"{"match":{"query":"alpha"}}"#,
             10,
             &dvs,
+            None,
             &file_io,
             table_path,
             false,
@@ -507,12 +485,13 @@ mod tests {
         )
         .unwrap();
 
-        let dvs: HashMap<String, DeletionVector> = HashMap::new();
+        let dvs: HashMap<String, Arc<DeletionVector>> = HashMap::new();
         let out = search_bucket(
             &split,
             r#"{"match":{"query":"alpha"}}"#,
             10,
             &dvs,
+            None,
             &file_io,
             table_path,
             true,
@@ -555,14 +534,18 @@ mod tests {
 
         let mut bitmap = RoaringBitmap::new();
         bitmap.insert(1); // d0 local position 1
-        let mut dvs: HashMap<String, DeletionVector> = HashMap::new();
-        dvs.insert("d0".to_string(), DeletionVector::from_bitmap(bitmap));
+        let mut dvs: HashMap<String, Arc<DeletionVector>> = HashMap::new();
+        dvs.insert(
+            "d0".to_string(),
+            Arc::new(DeletionVector::from_bitmap(bitmap)),
+        );
 
         let out = search_bucket(
             &split,
             r#"{"match":{"query":"beta"}}"#,
             10,
             &dvs,
+            None,
             &file_io,
             table_path,
             false,
@@ -605,67 +588,64 @@ mod tests {
     #[test]
     fn source_row_count_mismatch_errors() {
         let meta = source_meta(&[("d0", 3), ("d1", 4)]);
-        let dvs: HashMap<String, DeletionVector> = HashMap::new();
+        let dvs: HashMap<String, Arc<DeletionVector>> = HashMap::new();
         // Active d1 has 5 rows on disk but the payload recorded 4 → mismatch.
         let mut active: HashMap<String, i64> = HashMap::new();
         active.insert("d0".to_string(), 3);
         active.insert("d1".to_string(), 5);
-        assert!(prepare_payload(&meta, &active, &dvs, "ft-0").is_err());
+        assert!(prepare_payload(&meta, &active, &dvs, None, "ft-0").is_err());
 
         // Matching row counts prepare cleanly.
         let mut ok_active: HashMap<String, i64> = HashMap::new();
         ok_active.insert("d0".to_string(), 3);
         ok_active.insert("d1".to_string(), 4);
-        assert!(prepare_payload(&meta, &ok_active, &dvs, "ft-0").is_ok());
+        assert!(prepare_payload(&meta, &ok_active, &dvs, None, "ft-0").is_ok());
     }
 
     // ---- include decision: None when clean, Some when a source is inactive ----
     #[test]
     fn include_is_none_only_when_clean() {
         let meta = source_meta(&[("d0", 3), ("d1", 4)]);
-        let dvs: HashMap<String, DeletionVector> = HashMap::new();
+        let dvs: HashMap<String, Arc<DeletionVector>> = HashMap::new();
 
         // Both active, no DV → include None (read everything).
         let mut all_active: HashMap<String, i64> = HashMap::new();
         all_active.insert("d0".to_string(), 3);
         all_active.insert("d1".to_string(), 4);
-        let clean = prepare_payload(&meta, &all_active, &dvs, "ft-0").unwrap();
+        let clean = prepare_payload(&meta, &all_active, &dvs, None, "ft-0").unwrap();
         assert!(clean.include.is_none());
         assert_eq!(clean.total_row_count, 7);
 
         // d1 inactive → include Some, containing only d0's live rows 0..3.
         let mut only_d0: HashMap<String, i64> = HashMap::new();
         only_d0.insert("d0".to_string(), 3);
-        let partial = prepare_payload(&meta, &only_d0, &dvs, "ft-0").unwrap();
+        let partial = prepare_payload(&meta, &only_d0, &dvs, None, "ft-0").unwrap();
         let include = partial.include.expect("inactive source forces include");
         assert_eq!(include.iter().collect::<Vec<u64>>(), vec![0, 1, 2]);
     }
 
-    // ---- live_rows subtracts DV positions mapped by offset ----
     #[test]
     fn live_rows_subtracts_mapped_deletions() {
-        let ranges = vec![
-            source_range("d0", 0, 3, true),
-            source_range("d1", 3, 4, true),
-        ];
+        let meta = source_meta(&[("d0", 3), ("d1", 4)]);
+        let active = HashMap::from([("d0".into(), 3), ("d1".into(), 4)]);
         let mut bitmap = RoaringBitmap::new();
         bitmap.insert(2); // d1 local pos 2 → archive 5
-        let mut dvs: HashMap<String, DeletionVector> = HashMap::new();
-        dvs.insert("d1".to_string(), DeletionVector::from_bitmap(bitmap));
-
-        let live = live_rows(&ranges, &dvs).unwrap();
+        let dvs = HashMap::from([("d1".into(), Arc::new(DeletionVector::from_bitmap(bitmap)))]);
+        let live = prepare_payload(&meta, &active, &dvs, None, "ft-0")
+            .unwrap()
+            .include
+            .unwrap();
         assert_eq!(live.iter().collect::<Vec<u64>>(), vec![0, 1, 2, 3, 4, 6]);
     }
 
-    // ---- live_rows fails loud on an out-of-range deletion position ----
     #[test]
     fn live_rows_rejects_out_of_range_deletion() {
-        let ranges = vec![source_range("d0", 0, 3, true)];
+        let meta = source_meta(&[("d0", 3)]);
+        let active = HashMap::from([("d0".into(), 3)]);
         let mut bitmap = RoaringBitmap::new();
         bitmap.insert(3); // >= row_count 3
-        let mut dvs: HashMap<String, DeletionVector> = HashMap::new();
-        dvs.insert("d0".to_string(), DeletionVector::from_bitmap(bitmap));
-        assert!(live_rows(&ranges, &dvs).is_err());
+        let dvs = HashMap::from([("d0".into(), Arc::new(DeletionVector::from_bitmap(bitmap)))]);
+        assert!(prepare_payload(&meta, &active, &dvs, None, "ft-0").is_err());
     }
 
     // ---- limit must be positive ----
@@ -678,12 +658,13 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        let dvs: HashMap<String, DeletionVector> = HashMap::new();
+        let dvs: HashMap<String, Arc<DeletionVector>> = HashMap::new();
         assert!(search_bucket(
             &split,
             r#"{"match":{"query":"x"}}"#,
             0,
             &dvs,
+            None,
             &file_io,
             "memory:/x",
             false,

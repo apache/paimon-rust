@@ -866,7 +866,7 @@ pub(super) fn merge_manifest_entries(mut entries: Vec<ManifestEntry>) -> Vec<Man
 }
 
 // TimeTravelUtil compares the actual counts of shared partitions only.
-fn validate_append_diff_buckets(
+fn validate_diff_partition_buckets(
     before: &[ManifestEntry],
     after: &[ManifestEntry],
 ) -> crate::Result<()> {
@@ -885,7 +885,7 @@ fn validate_append_diff_buckets(
         if let Some(old) = previous.get(partition) {
             if old.len() != 1 || old != &current {
                 return Err(crate::Error::DataInvalid {
-                    message: "Inconsistent bucket counts in append snapshot diff".into(),
+                    message: "Inconsistent bucket counts in snapshot diff".into(),
                     source: None,
                 });
             }
@@ -974,20 +974,28 @@ impl LimitPushdownAccumulator {
 type PartitionDataFileGroups = IndexMap<(Vec<u8>, i32), (i32, Vec<DataFileMeta>)>;
 type BucketDataFileGroup = ((Vec<u8>, i32), (i32, Vec<DataFileMeta>));
 
-fn group_data_files_by_partition_bucket(entries: Vec<ManifestEntry>) -> Vec<BucketDataFileGroup> {
+fn group_data_files_by_partition_bucket(
+    entries: Vec<ManifestEntry>,
+) -> (Vec<BucketDataFileGroup>, Option<i32>) {
     // Preserve the first occurrence of each pair across partitions. Nesting by
     // partition moves later buckets ahead of intervening groups and changes
     // the physical row positions used by append slices and shards.
+    // A rescale can mix bucket counts even inside one (partition, bucket).
+    // Keep grouping unchanged for reads, but certify only a uniform layout.
+    let mut count = entries.first().map(ManifestEntry::total_buckets);
     let mut groups = PartitionDataFileGroups::new();
     for entry in entries {
         let (partition, bucket, total_buckets, file) = entry.into_parts();
+        if count != Some(total_buckets) {
+            count = None;
+        }
         groups
             .entry((partition, bucket))
             .or_insert_with(|| (total_buckets, Vec::new()))
             .1
             .push(file);
     }
-    groups.into_iter().collect()
+    (groups.into_iter().collect(), count)
 }
 
 #[derive(Clone, Copy)]
@@ -1021,6 +1029,20 @@ fn should_use_global_index_row_range_optimization(
         && data_evolution_enabled
         && global_index_enabled
         && has_data_predicates
+}
+
+impl crate::spec::TableSchema {
+    /// Level visibility for a batch file scan, including incremental windows.
+    pub(super) fn batch_scan_skip_level_zero(&self) -> bool {
+        let options = self.core_options();
+        should_skip_level_zero_for_scan(
+            options.has_incremental_scan(),
+            !self.primary_keys().is_empty(),
+            options.deletion_vectors_enabled(),
+            options.deletion_vectors_merge_on_read(),
+            options.merge_engine(),
+        )
+    }
 }
 
 pub(super) fn should_skip_level_zero_for_scan(
@@ -1253,6 +1275,12 @@ pub(super) enum SnapshotScanMode {
     Changelog,
 }
 
+enum SplitConsumer {
+    TableRead,
+    AuditLog,
+    PkSearch,
+}
+
 #[derive(Clone)]
 struct BucketFilter(std::sync::Arc<dyn Fn(i32) -> crate::Result<bool> + Send + Sync>);
 
@@ -1276,6 +1304,23 @@ fn bucket_shard_conflict() -> crate::Error {
 }
 
 impl<'a> TableScan<'a> {
+    pub(super) fn ensure_not_update_scan(&self) -> crate::Result<()> {
+        if matches!(&self.0, TableScanKind::Paimon(scan) if scan.update_read) {
+            return Err(crate::Error::DataInvalid {
+                message: "Update reads require a snapshot scan".into(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_update_read(mut self, enabled: bool) -> Self {
+        if let TableScanKind::Paimon(scan) = &mut self.0 {
+            scan.update_read = enabled;
+        }
+        self
+    }
+
     pub(super) fn with_read_snapshot(
         mut self,
         snapshot: Option<super::ReadSnapshot>,
@@ -1312,6 +1357,7 @@ impl<'a> TableScan<'a> {
             table: ScanTable::Owned(std::sync::Arc::new((*scan.table).clone())),
             snapshot: scan.snapshot,
             full_scan: scan.full_scan,
+            update_read: scan.update_read,
             partition_filter: scan.partition_filter,
             data_predicates: scan.data_predicates,
             bucket_predicate: scan.bucket_predicate,
@@ -1752,9 +1798,26 @@ impl<'a> TableScan<'a> {
     }
 
     pub async fn plan(&self) -> crate::Result<Plan> {
+        if let TableScanKind::Paimon(scan) = &self.0 {
+            if scan.update_read {
+                if !scan.full_scan && scan.table.schema().core_options().has_incremental_scan() {
+                    self.ensure_not_update_scan()?;
+                }
+                return self
+                    .authorized_update_scan()
+                    .await?
+                    .with_scan_all_files()
+                    .plan_for(SplitConsumer::TableRead)
+                    .await;
+            }
+        }
+        self.plan_for(SplitConsumer::TableRead).await
+    }
+
+    async fn plan_for(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
         // Boxed: engines poll this under deep operator stacks.
         match &self.0 {
-            TableScanKind::Paimon(scan) => Box::pin(scan.plan()).await,
+            TableScanKind::Paimon(scan) => Box::pin(scan.plan(consumer)).await,
             TableScanKind::Format(scan) => scan.plan().await,
             TableScanKind::Object {
                 table,
@@ -1777,10 +1840,19 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
-        self.plan_all_with_snapshot().await.map(|(plan, _)| plan)
+        if matches!(&self.0, TableScanKind::Paimon(scan) if scan.update_read) {
+            return self.plan().await;
+        }
+        let (plan, snapshot) = self
+            .plan_all_with_snapshot(SplitConsumer::TableRead)
+            .await?;
+        Ok(plan.with_snapshot(snapshot))
     }
 
-    pub(super) async fn plan_all_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+    async fn plan_all_with_snapshot(
+        &self,
+        consumer: SplitConsumer,
+    ) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut source = self.clone();
         if let TableScanKind::Paimon(scan) = &mut source.0 {
             scan.projected_read_field_ids = None;
@@ -1790,11 +1862,27 @@ impl<'a> TableScan<'a> {
                     .selected_bucket = Some(bucket);
             }
         }
-        let source = source.authorize_all_files().await?.with_scan_all_files();
-        match &source.0 {
+        let mut source = source.authorize_all_files().await?.with_scan_all_files();
+        match &mut source.0 {
             TableScanKind::Paimon(scan) => {
                 scan.validate_global_index_result()?;
-                Box::pin(scan.plan_authorized_with_snapshot()).await
+                // Incremental plans identify the last event. Pin the scan head
+                // separately so a worker can reproduce the same window.
+                let incremental = matches!(consumer, SplitConsumer::TableRead)
+                    && !scan.full_scan
+                    && scan.table.schema().core_options().has_incremental_scan();
+                if incremental && scan.read_snapshot().is_none() {
+                    let (head, _) = scan.batch_snapshot().await?;
+                    scan.snapshot = Some(super::ReadSnapshot::new(head.as_ref()));
+                }
+                let (plan, snapshot) =
+                    Box::pin(scan.plan_authorized_with_snapshot(consumer)).await?;
+                let snapshot = if incremental {
+                    scan.read_snapshot().and_then(|s| s.snapshot().cloned())
+                } else {
+                    snapshot
+                };
+                Ok((plan, snapshot))
             }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
             TableScanKind::Object { .. } => Err(unsupported_object_scan("snapshot planning")),
@@ -1827,7 +1915,7 @@ impl<'a> TableScan<'a> {
         &self,
         search: &str,
     ) -> crate::Result<Option<(Snapshot, Vec<DataSplit>)>> {
-        let (plan, snapshot) = self.plan_all_with_snapshot().await?;
+        let (plan, snapshot) = self.plan_all_with_snapshot(SplitConsumer::PkSearch).await?;
         if plan.splits().iter().any(DataSplit::is_streaming) {
             return Err(crate::Error::DataInvalid {
                 message: format!("Primary-key {search} search requires a batch split"),
@@ -1850,15 +1938,6 @@ impl<'a> TableScan<'a> {
     /// Mutation predicates can refer to canonical row-tracking metadata only
     /// after the REST server authorizes the entire table without restrictions.
     /// Keep public scans' system-column and row-range refusals unchanged.
-    #[cfg(any(test, feature = "internal-api"))]
-    pub(super) async fn plan_for_update(&self) -> crate::Result<Plan> {
-        self.authorized_update_scan()
-            .await?
-            .with_scan_all_files()
-            .plan()
-            .await
-    }
-
     pub(super) async fn plan_for_update_at_snapshot(&self) -> crate::Result<Plan> {
         let (plan, _) = self
             .authorized_update_scan()
@@ -2060,6 +2139,7 @@ struct PaimonTableScan<'a> {
     table: ScanTable<'a>,
     pub(super) snapshot: Option<super::ReadSnapshot>,
     pub(super) full_scan: bool,
+    update_read: bool,
     partition_filter: Option<PartitionFilter>,
     data_predicates: Vec<Predicate>,
     bucket_predicate: Option<Predicate>,
@@ -2099,20 +2179,25 @@ impl<'a> PaimonTableScan<'a> {
             return Ok(());
         };
         let options = self.table.schema().core_options();
+        let incremental = !self.full_scan && options.has_incremental_scan();
         let message = if self.row_ranges.is_some() {
             Some("with_global_index_result and with_row_ranges are mutually exclusive")
         } else if self.chunk_shuffle().is_some() {
             Some("chunk_shuffle cannot combine with global index results")
         } else if self.scan_all_files || self.is_streaming() {
             Some("Global-index results require a batch data scan")
-        } else if !self.full_scan
-            && options.has_incremental_scan()
+        } else if incremental && result.is_split_result() {
+            // Supplied splits bypass window resolution, including implicit tag DIFF.
+            Some("Split-based results require an ordinary batch scan")
+        } else if incremental
             && options.incremental_event_mode()? == crate::table::IncrementalScanMode::Diff
         {
             Some("DIFF cannot combine with supplied index results")
         } else {
             if result.is_split_result() && self.table.schema().primary_keys().is_empty() {
                 Some("Split-based global-index results require a primary-key table")
+            } else if !result.is_split_result() && !self.table.schema().primary_keys().is_empty() {
+                Some("Primary-key scans require split-based global-index results")
             } else if !result.is_split_result() && !options.data_evolution_enabled() {
                 Some("Row-range global-index results require a Data Evolution table")
             } else {
@@ -2228,6 +2313,7 @@ impl<'a> PaimonTableScan<'a> {
             table: ScanTable::Borrowed(table),
             snapshot: None,
             full_scan: false,
+            update_read: false,
             partition_filter,
             data_predicates,
             bucket_predicate,
@@ -2271,7 +2357,6 @@ impl<'a> PaimonTableScan<'a> {
 
     fn without_row_range_optimization(mut self) -> Self {
         self.row_ranges = None;
-        self.split_selection = None;
         self.row_range_optimization_disabled = true;
         self
     }
@@ -2306,10 +2391,10 @@ impl<'a> PaimonTableScan<'a> {
     /// Reference: [TimeTravelUtil.tryTravelToSnapshot](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/table/source/snapshot/TimeTravelUtil.java)
     /// for `scan.version`; the strict selectors mirror Java's typed
     /// `scan.snapshot-id` / `scan.tag-name` handling.
-    pub async fn plan(&self) -> crate::Result<Plan> {
+    async fn plan(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
         let scan = self.authorized_scan().await?;
-        let (plan, _) = scan.plan_authorized_with_snapshot().await?;
-        self.attach_index_scores(plan)
+        let (plan, snapshot) = scan.plan_authorized_with_snapshot(consumer).await?;
+        self.attach_index_scores(plan.with_snapshot(snapshot))
     }
 
     fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
@@ -2344,10 +2429,18 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
-    async fn plan_authorized_with_snapshot(&self) -> crate::Result<(Plan, Option<Snapshot>)> {
+    async fn plan_authorized_with_snapshot(
+        &self,
+        consumer: SplitConsumer,
+    ) -> crate::Result<(Plan, Option<Snapshot>)> {
         let mut stats = ScanStats::default();
-        let (plan, snapshot) = self.plan_selection_with_snapshot(&mut stats).await?;
-        Ok((plan.with_scan_stats(stats), snapshot))
+        let (plan, snapshot) = self
+            .plan_selection_with_snapshot(&mut stats, consumer)
+            .await?;
+        Ok((
+            plan.with_scan_stats(stats).with_row_id_source(&self.table),
+            snapshot,
+        ))
     }
 
     fn attach_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -2362,6 +2455,7 @@ impl<'a> PaimonTableScan<'a> {
     async fn plan_selection_with_snapshot(
         &self,
         stats: &mut ScanStats,
+        consumer: SplitConsumer,
     ) -> crate::Result<(Plan, Option<Snapshot>)> {
         stats.limit = self.limit;
         if let Some(plan) = self.supplied_split_plan(self.selected_bucket()?) {
@@ -2375,12 +2469,52 @@ impl<'a> PaimonTableScan<'a> {
             if incremental.is_de_diff() {
                 return Ok((incremental.plan_de_diff(stats).await?, None));
             }
-            if let Some((before, after)) = incremental.diff_snapshots() {
+            if let Some((before, after)) = incremental.diff_endpoints() {
                 let options = self.table.schema().core_options();
                 options.ensure_read_authorized()?;
+                if self.row_ranges.is_some() {
+                    return Err(crate::Error::Unsupported {
+                        message: "Append and primary-key DIFF cannot combine with _ROW_ID ranges"
+                            .into(),
+                    });
+                }
                 if self.table.schema().primary_keys().is_empty() {
-                    let plan = self.plan_append_diff(before, after, stats).await?;
+                    let plan = match before {
+                        Some(before) if before.id() == after.id() => {
+                            self.validate_read_options()?;
+                            Plan::new(Vec::new()).with_snapshot_id(after.id())
+                        }
+                        Some(before) => self.plan_append_diff(before, after, stats).await?,
+                        None => self.plan_snapshot(after, None, stats).await?,
+                    };
                     return Ok((self.finish_plan(plan).await?, None));
+                }
+                // Reject the resolved window before diff_bucket drops deleted buckets.
+                if !matches!(consumer, SplitConsumer::TableRead) {
+                    return Err(crate::Error::Unsupported {
+                        message:
+                            "Primary-key DIFF does not support audit log reads or index searches"
+                                .into(),
+                    });
+                }
+                // File-name sharding can separate versions of a key across snapshots.
+                if self.shard().is_some()
+                    || self.row_position_selection().is_some()
+                    || self.chunk_shuffle().is_some()
+                {
+                    return Err(crate::Error::Unsupported {
+                        message: "Primary-key DIFF cannot combine with sharding, row-position selection or chunk_shuffle".into(),
+                    });
+                }
+                incremental.validate_pk_diff_options()?;
+                self.validate_diff_row_id_filters()?;
+                let Some(before) = before else {
+                    let plan = self.plan_snapshot(after, None, stats).await?;
+                    return Ok((self.finish_plan(plan).await?, None));
+                };
+                if before.id() == after.id() {
+                    self.validate_read_options()?;
+                    return Ok((Plan::new(Vec::new()).with_snapshot_id(after.id()), None));
                 }
                 let splits = incremental
                     .plan_pk_pairs(before, after)
@@ -2819,10 +2953,35 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
+    fn bucket_selector(&self) -> crate::Result<Option<BucketSelector>> {
+        match &self.bucket_predicate {
+            Some(predicate) => BucketSelector::new(&self.table, predicate),
+            None => Ok(None),
+        }
+    }
+
     async fn read_filtered_manifest_entries(
         &self,
         source: ManifestListSource<'_>,
         row_range_index: Option<&RowRangeIndex>,
+        scan_stats: &mut ScanStats,
+    ) -> crate::Result<Vec<ManifestEntry>> {
+        self.read_manifest_entries_with_buckets(
+            source,
+            row_range_index,
+            self.bucket_selector()?.as_ref(),
+            self.selected_bucket()?,
+            scan_stats,
+        )
+        .await
+    }
+
+    async fn read_manifest_entries_with_buckets(
+        &self,
+        source: ManifestListSource<'_>,
+        row_range_index: Option<&RowRangeIndex>,
+        bucket_selector: Option<&BucketSelector>,
+        selected_bucket: Option<i32>,
         scan_stats: &mut ScanStats,
     ) -> crate::Result<Vec<ManifestEntry>> {
         let core_options = CoreOptions::new(self.table.schema().options());
@@ -2851,14 +3010,7 @@ impl<'a> PaimonTableScan<'a> {
         let key_fields = self.table.schema().trimmed_primary_keys();
         let pushdown_key_predicates = self.key_stats_predicates(&pushdown_data_predicates);
 
-        let bucket_selector = self
-            .bucket_predicate
-            .as_ref()
-            .map(|predicate| BucketSelector::new(&self.table, predicate))
-            .transpose()?
-            .flatten();
-
-        let entries = read_all_manifest_entries(
+        read_all_manifest_entries(
             &self.table,
             source,
             skip_level_zero,
@@ -2874,8 +3026,8 @@ impl<'a> PaimonTableScan<'a> {
             self.table.schema().id(),
             self.table.schema().fields(),
             &key_fields,
-            bucket_selector.as_ref(),
-            self.selected_bucket()?,
+            bucket_selector,
+            selected_bucket,
             self.split_selection
                 .as_deref()
                 .and_then(|s| s.restored_buckets.as_deref()),
@@ -2884,8 +3036,7 @@ impl<'a> PaimonTableScan<'a> {
             core_options.scan_manifest_parallelism()?,
             scan_stats,
         )
-        .await?;
-        Ok(entries)
+        .await
     }
 
     fn can_push_down_limit_hint(&self, row_ranges: Option<&[RowRange]>) -> bool {
@@ -3238,6 +3389,48 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
+    async fn read_diff_manifest_entries(
+        &self,
+        before: &Snapshot,
+        after: &Snapshot,
+        before_stats: &mut ScanStats,
+        after_stats: &mut ScanStats,
+    ) -> crate::Result<(Vec<ManifestEntry>, Vec<ManifestEntry>)> {
+        let bucket = self.selected_bucket()?;
+        let mut selector = self.bucket_selector()?;
+        // A newly assigned bucket can hide a shared partition on the old side of a rescale.
+        let validate = self.table.schema().core_options().bucket() != -1;
+        let defer = validate && (bucket.is_some() || selector.is_some());
+        let read = |snapshot, stats| {
+            self.read_manifest_entries_with_buckets(
+                ManifestListSource::Snapshot(snapshot, None),
+                None,
+                selector.as_ref().filter(|_| !defer),
+                bucket.filter(|_| !defer),
+                stats,
+            )
+        };
+        let mut old = read(before, before_stats).await?;
+        let mut new = read(after, after_stats).await?;
+        if validate {
+            validate_diff_partition_buckets(&old, &new)?;
+        }
+        if defer {
+            for (entries, stats) in [(&mut old, before_stats), (&mut new, after_stats)] {
+                let count = entries.len();
+                entries.retain(|entry| {
+                    bucket.is_none_or(|id| entry.bucket() == id)
+                        && selector.as_mut().is_none_or(|s| {
+                            s.test(entry.partition(), entry.bucket(), entry.total_buckets())
+                        })
+                });
+                stats.manifest_entries_pruned_by_bucket += count - entries.len();
+                stats.manifest_entries_after_merge = entries.len();
+            }
+        }
+        Ok((old, new))
+    }
+
     // Java RawFileSplitRead only consumes files newly present in the end state.
     async fn plan_append_diff(
         &self,
@@ -3246,13 +3439,9 @@ impl<'a> PaimonTableScan<'a> {
         stats: &mut ScanStats,
     ) -> crate::Result<Plan> {
         let options = self.table.schema().core_options();
-        let old = self.plan_manifest_entries(before).await?;
-        let mut added = self
-            .read_filtered_manifest_entries(ManifestListSource::Snapshot(after, None), None, stats)
+        let (old, mut added) = self
+            .read_diff_manifest_entries(before, after, &mut ScanStats::default(), stats)
             .await?;
-        if options.bucket() != -1 {
-            validate_append_diff_buckets(&old, &added)?;
-        }
         let old: HashSet<_> = old.into_iter().map(|entry| entry.identifier()).collect();
         added.retain(|entry| !old.contains(&entry.identifier()));
         let indexes = self
@@ -3260,6 +3449,22 @@ impl<'a> PaimonTableScan<'a> {
             .await?;
         self.plan_snapshot_from_entries(after.clone(), added, None, indexes, None, &[], stats)
             .await
+    }
+
+    fn validate_diff_row_id_filters(&self) -> crate::Result<()> {
+        // Both forms: without `first_row_id` a filter stays an ordinary data
+        // predicate instead of becoming a row range.
+        if self.row_ranges.is_some()
+            || self
+                .data_predicates
+                .iter()
+                .any(super::row_id_predicate::references_row_id)
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Batch incremental Diff does not support _ROW_ID filters".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Plan before/after full-snapshot states for Diff incremental scan.
@@ -3275,18 +3480,7 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<(Plan, Plan)> {
         self.validate_read_options()?;
         let core_options = CoreOptions::new(self.table.schema().options());
-        // Both forms: without `first_row_id` a filter stays an ordinary data
-        // predicate instead of becoming a row range.
-        if self.row_ranges.is_some()
-            || self
-                .data_predicates
-                .iter()
-                .any(super::row_id_predicate::references_row_id)
-        {
-            return Err(crate::Error::Unsupported {
-                message: "Batch incremental Diff does not support _ROW_ID filters".to_string(),
-            });
-        }
+        self.validate_diff_row_id_filters()?;
         // A limit hint cannot be pushed into either side of a Diff: truncating
         // the states independently can both hide changes and invent them.
         let mut full_state_scan = self.clone();
@@ -3299,19 +3493,8 @@ impl<'a> PaimonTableScan<'a> {
             .await?;
         let mut before_stats = ScanStats::default();
         let mut after_stats = ScanStats::default();
-        let before_entries = full_state_scan
-            .read_filtered_manifest_entries(
-                ManifestListSource::Snapshot(before, None),
-                None,
-                &mut before_stats,
-            )
-            .await?;
-        let after_entries = full_state_scan
-            .read_filtered_manifest_entries(
-                ManifestListSource::Snapshot(after, None),
-                None,
-                &mut after_stats,
-            )
+        let (before_entries, after_entries) = full_state_scan
+            .read_diff_manifest_entries(before, after, &mut before_stats, &mut after_stats)
             .await?;
         // Each side is a complete snapshot state. A DV index belongs to that
         // snapshot, so resolve the two index manifests independently before
@@ -3702,7 +3885,7 @@ impl<'a> PaimonTableScan<'a> {
         }
 
         // Group by (partition, bucket), decomposing entries to avoid cloning partition.
-        let groups = group_data_files_by_partition_bucket(entries);
+        let (groups, bucket_count) = group_data_files_by_partition_bucket(entries);
         let mut stats_schema_cache = HashMap::new();
 
         let snapshot_id = snapshot.id();
@@ -4080,7 +4263,11 @@ impl<'a> PaimonTableScan<'a> {
         };
         scan_stats.record_split_planning(split_candidates_built, limit_early_stopped);
 
-        Ok(Plan::new(splits).with_snapshot_id(snapshot_id))
+        let mut plan = Plan::new(splits).with_snapshot_id(snapshot_id);
+        if !self.is_streaming() {
+            plan.snapshot_bucket_count = bucket_count;
+        }
+        Ok(plan)
     }
 }
 
@@ -4092,9 +4279,9 @@ mod tests {
         prune_data_evolution_group_by_read_fields, read_manifest_bytes_with_sidecar,
         retain_index_manifest_entry, retain_index_manifest_entry_for_scan, retain_manifest_buckets,
         retain_manifest_entry_row_ranges, retain_manifest_row_ranges, scan_predicate_field_ids,
-        should_skip_level_zero_for_scan, split_row_ranges_for_files, validate_append_diff_buckets,
-        LimitPushdownAccumulator, ManifestSidecarPruning, PaimonTableScan, ProjectionAnchor,
-        RowRangeIndex, TableScan,
+        should_skip_level_zero_for_scan, split_row_ranges_for_files,
+        validate_diff_partition_buckets, LimitPushdownAccumulator, ManifestSidecarPruning,
+        PaimonTableScan, ProjectionAnchor, RowRangeIndex, TableScan,
     };
     use crate::catalog::Identifier;
     use crate::io::FileIOBuilder;
@@ -4465,6 +4652,29 @@ mod tests {
     }
 
     #[test]
+    fn bucket_join_checks_every_file_before_grouping() {
+        let entry = |count| {
+            ManifestEntry::new(
+                FileKind::Add,
+                vec![],
+                0,
+                count,
+                make_evo_file("f", 1, 1, 1, None),
+                2,
+            )
+        };
+        let (groups, count) = group_data_files_by_partition_bucket(vec![entry(2), entry(4)]);
+        assert_eq!(groups.len(), 1);
+        let (_, (_, files)) = &groups[0];
+        assert_eq!(files.len(), 2);
+        assert_eq!(count, None);
+        assert_eq!(
+            group_data_files_by_partition_bucket(vec![entry(2)]).1,
+            Some(2)
+        );
+    }
+
+    #[test]
     fn test_partition_bucket_groups_preserve_manifest_order() {
         let entry = |partition: &[u8], bucket: i32, name: &str| {
             ManifestEntry::new(
@@ -4476,7 +4686,7 @@ mod tests {
                 2,
             )
         };
-        let groups = group_data_files_by_partition_bucket(vec![
+        let (groups, _) = group_data_files_by_partition_bucket(vec![
             entry(b"b", 1, "b-1.parquet"),
             entry(b"a", 0, "a.parquet"),
             entry(b"b", 0, "b-0.parquet"),
@@ -4500,7 +4710,7 @@ mod tests {
     }
 
     #[test]
-    fn append_diff_checks_only_shared_partitions() {
+    fn diff_checks_actual_bucket_counts_only_in_shared_partitions() {
         let entry = |part: u8, buckets| {
             ManifestEntry::new(
                 FileKind::Add,
@@ -4512,9 +4722,15 @@ mod tests {
             )
         };
         let before = [entry(1, 2), entry(2, 4)];
-        validate_append_diff_buckets(&before, &[entry(1, 2), entry(3, 8)]).unwrap();
-        assert!(validate_append_diff_buckets(&before, &[entry(1, 4)]).is_err());
-        assert!(validate_append_diff_buckets(&before, &[entry(1, 2), entry(1, 4)]).is_err());
+        validate_diff_partition_buckets(&before, &[entry(1, 2), entry(3, 8)]).unwrap();
+        assert!(validate_diff_partition_buckets(&before, &[entry(1, 4)]).is_err());
+        assert!(validate_diff_partition_buckets(&before, &[entry(1, 2), entry(1, 4)]).is_err());
+        // Ignore pending files, but each shared partition needs a known count on both sides.
+        let pending = [entry(1, -2)];
+        validate_diff_partition_buckets(&before, &[entry(1, -2), entry(1, 2)]).unwrap();
+        assert!(validate_diff_partition_buckets(&before, &pending).is_err());
+        assert!(validate_diff_partition_buckets(&pending, &before).is_err());
+        assert!(validate_diff_partition_buckets(&pending, &pending).is_err());
     }
 
     #[tokio::test]
@@ -6519,6 +6735,14 @@ mod tests {
             .collect();
         assert_eq!(kept, ["part.orc"]);
         assert_eq!(plan.stats().manifest_entries_pruned_by_data_stats, 2);
+
+        // Range joins must keep the ORC split eligible for a decoded "AB" key.
+        use crate::table::stats_filter::split_min_max;
+        assert_eq!(split_min_max(&table, &plan, "v").await.unwrap(), [None]);
+        assert_eq!(
+            split_min_max(&table, &plan, "id").await.unwrap(),
+            [Some((Datum::Int(12), Datum::Int(12)))]
+        );
     }
 
     #[tokio::test]
@@ -7372,6 +7596,19 @@ mod tests {
             TableSchema::new(0, &schema),
             None,
         )
+    }
+
+    #[test]
+    fn primary_key_scan_requires_split_results_even_with_data_evolution_option() {
+        let table = pk_stats_gate_table("memory:/pk-index-selection").copy_with_options(
+            HashMap::from([("data-evolution.enabled".into(), "true".into())]),
+        );
+        let result = table
+            .new_read_builder()
+            .new_scan()
+            .with_global_index_result(super::GlobalIndexResult::from_row_ranges(Vec::new()));
+        assert!(matches!(result, Err(crate::Error::Unsupported { message })
+            if message.contains("split-based global-index results")));
     }
 
     fn diff_test_table(table_path: &str) -> Table {
@@ -9013,6 +9250,10 @@ mod tests {
         let plan = builder.new_scan().plan().await.unwrap();
         assert!(plan.splits().is_empty());
         assert_eq!(plan.snapshot_id(), Some(1));
+        assert_eq!(plan.snapshot().unwrap().id(), 1);
+        let plan = builder.new_scan().plan_all().await.unwrap();
+        assert!(plan.splits().is_empty());
+        assert_eq!(plan.snapshot().unwrap().id(), 1);
         let plan = builder.new_scan().plan().await.unwrap();
         let scan_stats = plan.stats().clone();
         assert!(plan.splits().is_empty());

@@ -17,7 +17,9 @@
 
 import base64
 import json
+import os
 import pickle
+import struct
 from pathlib import Path
 
 import pyarrow as pa
@@ -58,6 +60,70 @@ def _prepare(builder, ids, partitions, identifier=None):
 def _append(table, ids, partitions):
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(_prepare(builder, ids, partitions))
+
+
+def test_commit_validates_resolved_partition_directory_after_pickle(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    source = table.copy({"partition.default-name": "other"})
+    builder = source.new_batch_write_builder()
+    messages = pickle.loads(pickle.dumps(_prepare(builder, [1], [None])))
+    with pytest.raises(ValueError, match="different bucket path"):
+        table.new_batch_write_builder().new_commit().commit(messages)
+    assert table.latest_snapshot() is None
+    builder.new_commit().commit(messages)
+
+    # The null marker has no effect on the path of a non-null partition.
+    messages = _prepare(source.new_batch_write_builder(), [2], [42])
+    table.new_batch_write_builder().new_commit().commit(messages)
+
+
+@pytest.mark.parametrize("key", [
+    "manifest.compression", "manifest.target-file-size", "manifest.target-size",
+    "commit.timeout", "commit.max-retries", "commit.min-retry-wait", "commit.max-retry-wait",
+    "data-evolution.row-id-conflict-rewrite.max-size", "data-evolution.enabled",
+])
+def test_invalid_dynamic_commit_options(tmp_path, key):
+    table = _table(tmp_path).copy({key: "invalid"})
+    for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
+        with pytest.raises(ValueError, match=key):
+            builder.new_commit()
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"sequence.field": "missing"}, "can not be found"),
+    ({"sequence.field": "pt,pt"}, "defined repeatedly"),
+    ({"sequence.field": "pt", "fields.pt.aggregate-function": "max"}, "aggregation on sequence"),
+    ({"sequence.field": "pt", "merge-engine": "first-row"}, "FIRST_ROW"),
+])
+def test_dynamic_sequence_fields(tmp_path, options, message):
+    table = _table(tmp_path, primary_key=True, options={"bucket": "1"}).copy(options)
+    with pytest.raises(ValueError, match=message):
+        table.new_read_builder().new_read().read([])
+    for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
+        with pytest.raises(ValueError, match=message):
+            builder.new_write()
+
+
+def test_batch_file_filters_apply_independently(tmp_path):
+    # Keep the first write at level zero instead of compacting it on commit.
+    table = _table(tmp_path, primary_key=True, options={
+        "bucket": "1", "merge-engine": "first-row", "write-only": "true",
+    })
+    _append(table, [1], [2])
+    scan = table.new_read_builder().new_scan()
+    assert [entry.file.level for entry in scan.plan_files().files()] == [0]
+    assert not scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
+    assert len(scan.with_file_filters(skip_level0=False).plan_files().files()) == 1
+
+    delta = table.copy({"scan.mode": "latest-delta"})
+    assert len(delta.new_read_builder().new_scan().with_file_filters().plan_files().files()) == 1
+
+    postpone = _table(tmp_path / "postpone", primary_key=True, options={"bucket": "-2"})
+    _append(postpone, [1], [2])
+    scan = postpone.new_read_builder().new_scan()
+    assert not scan.with_file_filters(skip_level0=False).plan_files().files()
+    files = scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
+    assert [entry.bucket for entry in files] == [-2]
 
 
 def test_plan_pickle_and_direct_read(tmp_path):
@@ -201,15 +267,23 @@ def test_static_deserialize_checks_version_and_payload():
             CommitMessage.deserialize(invalid)
     message = CommitMessage.deserialize(body)
     assert message.is_empty()
+    assert CommitMessage._non_empty_mask([message]) == [False]
     assert message.partition() == bytes(12)
     assert (message.bucket(), message.total_buckets(), message.check_from_snapshot()) == (3, None, 7)
+    # Replace one empty list in the Java fixture with a malformed file or index row.
+    increment = 4 + len(message.partition()) + 4 + 1
+    for offset in (increment, increment + 3 * 4):
+        invalid = body[:offset] + struct.pack(">ii", 1, 3) + b"bad" + body[offset + 4:]
+        with pytest.raises(ValueError):
+            CommitMessage.deserialize(invalid)
     assert message.new_files_increment().is_empty()
     assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage
     assert not hasattr(message, "target_path")
-    with pytest.raises(TypeError):
-        pickle.dumps(message)
-    assert message.serialize() == body
+    restored = pickle.loads(pickle.dumps(message))
+    assert restored.serialize() == message.serialize() == body
+    with pytest.raises(ValueError, match="Prepared file-store"):
+        restored.partition_fields()
     assert CommitMessage.deserialize(body, version=14).serialize() == body
 
 
@@ -223,6 +297,9 @@ def test_commit_increment_views_retain_java_index_metadata():
         "AAAAAAABAAAAAAAAAAc=")
     message = CommitMessage.deserialize(body)
     assert message.total_buckets() == 5
+    assert message.written_files() == []
+    assert message.added_index_count() == 1
+    assert message.deleted_index_count() == 0
     assert message.compact_increment().is_empty()
     data = message.new_files_increment()
     assert isinstance(data, pypaimon_rust.DataIncrement)
@@ -396,17 +473,30 @@ def test_write_options_are_local_to_the_resolved_branch(tmp_path):
         worker.copy({key: "invalid"}).new_batch_write_builder()
 
 
-@pytest.mark.parametrize("backend", ["jindo", "cpp"])
+@pytest.mark.parametrize("backend,missing", [
+    ("legacy", False), ("jindo", True), ("cpp", True), ("jindo", False), ("cpp", False)
+])
 @pytest.mark.parametrize("source", ["path", "catalog", "rest"])
-def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, source):
+def test_oss_writes_keep_resolved_backend_and_credentials(tmp_path, backend, missing, source):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
+    library = None
+    if backend != "legacy":
+        env = "PAIMON_JINDO_SDK_LIBRARY" if backend == "jindo" else "OSS_CPP_BRIDGE_LIBRARY"
+        library = str(tmp_path / "missing.so") if missing else os.getenv(env)
+        if not library:
+            pytest.skip(f"Set {env} to test native uploads")
     uploads = {}
 
     class Store(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self):
-            if "list-type=2" in self.path:
+            if "list-type=2" in self.path or "prefix=" in self.path:
                 body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
                 self.send_response(200)
             elif self.path.endswith("/snapshot"):
@@ -424,28 +514,36 @@ def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, sou
             uploads[self.path] = (self.headers.get("x-oss-security-token"), data)
             self.send_response(200)
             self.send_header("ETag", '"test"')
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def log_message(self, *args):
             pass
 
     schema = _table(tmp_path, options={"write-only": "true"}).schema_json()
-    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1.
-    path = "oss://127/db.db/t"
+    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1. The
+    # native SDKs use path style, also making the selected backend observable.
+    bucket, host = ("127", "0.0.1") if backend == "legacy" else ("bucket", "127.0.0.1")
+    path = f"oss://{bucket}/db.db/t"
     with ThreadingHTTPServer(("127.0.0.1", 0), Store) as server:
         options = {
             "fs.oss.impl": backend,
-            "fs.oss.endpoint": f"http://0.0.1:{server.server_port}",
+            "fs.oss.endpoint": f"http://{host}:{server.server_port}",
             "fs.oss.region": "cn-hangzhou",
             "fs.oss.accessKeyId": "test-id",
             "fs.oss.accessKeySecret": "test-secret",
             "fs.oss.securityToken": "test-token",
-            "fs.oss.cpp.library.path": "/unused/libbridge.so",
         }
+        if backend == "jindo":
+            options["fs.jindo.library.path"] = library
+            options["fs.oss.second.level.domain.enable"] = "true"
+        elif backend == "cpp":
+            options["fs.oss.cpp.library.path"] = library
+            options["fs.oss.cpp.path-style"] = "true"
         if source == "path":
             table = pypaimon_rust.Table.from_resolved_schema(path, schema, options=options)
         elif source == "catalog":
-            catalog = PaimonCatalog(dict(options, warehouse="oss://127"))
+            catalog = PaimonCatalog(dict(options, warehouse=f"oss://{bucket}"))
             table = catalog.table_from_resolved_schema("db.t", path, schema)
         else:
             response = dict(id="table-id", database="db", name="t", path=path,
@@ -459,12 +557,21 @@ def test_oss_writes_use_opendal_with_the_read_credentials(tmp_path, backend, sou
         thread.start()
         try:
             for view in (table, pickle.loads(pickle.dumps(table))):
+                if missing:
+                    # A missing SDK must not silently route writes through a second catalog.
+                    expected = "Jindo" if backend == "jindo" else "fs.oss.cpp.library.path"
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_batch_write_builder(), [1], [10])
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_stream_write_builder(), [2], [20], 1)
+                    continue
                 assert _prepare(view.new_batch_write_builder(), [1], [10])
                 assert _prepare(view.new_stream_write_builder(), [2], [20], 1)
         finally:
             server.shutdown()
             thread.join()
-    assert len(uploads) == 4
+    assert len(uploads) == (0 if missing else 4)
+    assert all(key.startswith("/bucket/") == (backend != "legacy") for key in uploads)
     assert all(token == "test-token" and data.startswith(b"PAR1") for token, data in uploads.values())
 
 
@@ -543,6 +650,67 @@ def test_explicit_none_disables_overwrite_and_context_is_copied(tmp_path):
     assert _rows(table) == [1, 2]
     overwrite.commit([])
     assert _rows(table) == []
+
+
+def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"),
+                          dict(id=1, name="pt", type="STRING NOT NULL")],
+                  primaryKeys=["pt", "id"], partitionKeys=["pt"],
+                  options={"bucket": "1", "data-file.path-directory": "data",
+                           "custom.setting": "unrelated-table-option"})
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.record_batch([pa.array([7, 9], type=pa.int32()), ["a/b%", "a/b%"]],
+                                           names=["id", "pt"]))
+        message, = writer.prepare_commit()
+    finally:
+        writer.close()
+
+    body = message.serialize()
+    state = pickle.dumps(message)
+    assert b"unrelated-table-option" not in state
+    restored = pickle.loads(state)
+    for current in (message, restored):
+        assert current.serialize() == body
+        assert current.partition() == message.partition()
+        pt, = current.partition_fields()
+        assert (pt["name"], pt["type"]) == ("pt", "STRING NOT NULL")
+        assert current.bucket_path().endswith("/data/pt=a%2Fb%25/bucket-0")
+        file, = current.new_files_increment().new_files()
+        written, = current.written_files()
+        assert (written.file_name, written.row_count, written.file_size) == (file.file_name, 2, file.file_size)
+        assert current.added_index_count() == current.deleted_index_count() == 0
+        key, = file.key_stats.fields
+        assert (key["name"], key["type"]) == ("id", "INT NOT NULL")
+        assert file.min_key != file.max_key
+
+    raw = CommitMessage.deserialize(body)
+    assert raw.new_files_increment().new_files()[0].key_stats.fields is None
+
+    contexts = []
+    commit = table.new_batch_write_builder().new_commit()
+    commit.add_commit_callback(contexts.append)
+    commit.commit([restored])
+    commit.close()
+    entry, = contexts[0].commit_entries
+    assert entry.file.key_stats.fields == [key]
+    assert (entry.file.min_key, entry.file.max_key) == (file.min_key, file.max_key)
+    assert table.data_file_paths([entry]) == [restored.bucket_path() + "/" + file.file_name]
+
+
+def test_imported_partition_cannot_commit_to_an_unpartitioned_table(tmp_path):
+    source = _table(tmp_path / "source", partitioned=True)
+    target = _table(tmp_path / "target", options={"data-file.path-directory": source.location() + "/pt=1"})
+    messages = _roundtrip(_prepare(source.new_batch_write_builder(), [2], [1]))
+    with pytest.raises(ValueError, match="partitioned schema"):
+        target.new_batch_write_builder().new_commit().commit(messages)
+    assert target.latest_snapshot() is None
+    source.new_batch_write_builder().new_commit().commit(messages)
+    assert _rows(source) == [2]
 
 
 def test_static_deserialize_uses_committer_overwrite_mode(tmp_path):
@@ -797,6 +965,27 @@ def test_commit_callback_bridge_preserves_error_and_publication(tmp_path, stream
     assert _rows(table) == [1]
     assert table.latest_snapshot().id() == 1
     commit.close()
+
+
+def test_commit_context_and_pinned_mutation_plan(tmp_path):
+    table = _table(tmp_path, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    empty = table.new_read_builder().with_snapshot(None)
+    builder = table.new_batch_write_builder()
+    commit = builder.new_commit()
+    ids = []
+    commit.add_commit_callback(lambda context: ids.append(context.snapshot_id))
+    commit.commit(_prepare(builder, [1, 2], [10, 20]))
+    commit.close()
+    assert ids == [1]
+    plan = empty.new_scan().plan_all()
+    assert plan.snapshot() is None and plan.snapshot_id() is None and len(plan) == 0
+    captured = table.new_read_builder().with_snapshot(table.latest_snapshot())
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(_prepare(builder, [3], [30]))
+    plan = captured.new_scan().plan_all()
+    assert plan.snapshot().id() == plan.snapshot_id() == 1
+    assert len(plan) == 1
 
 
 def test_commit_callback_rejects_non_callable_before_publication(tmp_path):

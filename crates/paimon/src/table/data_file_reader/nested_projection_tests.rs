@@ -889,3 +889,57 @@ async fn fallback_does_not_resurrect_omitted_children_inside_retained_rows() {
         }
     }
 }
+
+#[test]
+fn required_nested_row_keeps_an_ordinary_physical_child_for_validity() {
+    let required = |fields| DataType::Row(RowType::with_nullable(false, fields));
+    let old = f(3, "old", int());
+    let file = row(vec![f(
+        2,
+        "inner",
+        required(vec![
+            old.clone()
+                .with_description(Some("__VARIANT_METADATA$.a;false;UTC".into())),
+            f(4, "other", string()),
+        ]),
+    )]);
+    let requested = row(vec![f(2, "inner", required(vec![f(5, "added", int())]))]);
+    assert_eq!(
+        prune_data_type(&requested, &file, false).unwrap(),
+        Some(row(vec![f(2, "inner", required(vec![old]))]))
+    );
+}
+
+#[test]
+fn partial_update_anchors_only_rows_present_in_the_full_read() {
+    let io = FileIOBuilder::new("memory").build().unwrap();
+    let profile = |fields| f(1, "profile", row(fields));
+    let old = f(2, "old", int());
+    let added = f(3, "added", int());
+    let other = f(4, "other", string());
+    let requested = vec![profile(vec![added.clone()])];
+    let reader = DataFileReader::new(
+        io.clone(),
+        SchemaManager::new(io, "memory:/partial_update_anchor".to_string()),
+        2,
+        vec![profile(vec![old.clone(), added, other.clone()])],
+        |fields| Ok(fields.to_vec()),
+        requested.clone(),
+        vec![],
+    )
+    .with_table_options(HashMap::from([(
+        "merge-engine".into(),
+        "partial-update".into(),
+    )]));
+    // A dropped and re-added child with the same name has a different ID.
+    let dropped = f(5, "added", int());
+    let file = profile(vec![dropped.clone(), old.clone(), other]);
+    assert_eq!(
+        reader.projected_data_fields(&[file], &requested).unwrap(),
+        vec![profile(vec![old])]
+    );
+    assert!(reader
+        .projected_data_fields(&[profile(vec![dropped])], &requested)
+        .unwrap()
+        .is_empty());
+}

@@ -62,6 +62,7 @@ pub use footer::BTreeFileFooter;
 pub use key_serde::{make_key_comparator, serialize_datum};
 pub use meta::BTreeIndexMeta;
 pub use query::IndexQuery;
+pub(crate) use reader::prefix_successor;
 pub use reader::BTreeIndexReader;
 pub(crate) use sst_file::{read_block_from_bytes, SstFileWriter};
 pub use writer::BTreeIndexWriter;

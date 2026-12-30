@@ -137,6 +137,12 @@ impl TableUpsert {
                 )));
             }
         }
+        if update_columns.is_empty() {
+            return Err(invalid("upsert update columns must not be empty"));
+        }
+        // Reuse the row-ID writer's precondition and column-path checks.
+        let _validated_update =
+            super::DataEvolutionWriter::for_upsert(table, update_columns.clone())?;
         let arrow_schema = crate::arrow::build_target_arrow_schema(fields)?;
         for key in &keys {
             let field = arrow_schema
@@ -148,12 +154,6 @@ impl TableUpsert {
                 });
             }
         }
-        if update_columns.is_empty() {
-            return Err(invalid("upsert update columns must not be empty"));
-        }
-        // Reuse the row-ID writer's precondition and column-path checks.
-        let _validated_update =
-            super::DataEvolutionWriter::for_row_id(table, update_columns.clone())?;
         Ok(Self {
             table: table.clone(),
             commit_user,
@@ -187,8 +187,23 @@ impl TableUpsert {
                 ))
             })?;
         }
+        // All supplied names have been checked for uniqueness above.
         for key in &self.keys {
-            unique_column_index(&input_schema, key)?;
+            if input_schema.index_of(key).is_err() {
+                let partitions = self.table.schema().partition_keys();
+                if partitions.contains(key) {
+                    let missing = partitions
+                        .iter()
+                        .filter(|name| input_schema.index_of(name).is_err())
+                        .collect::<Vec<_>>();
+                    return Err(invalid(format!(
+                        "Input data is missing partition key columns: {missing:?}"
+                    )));
+                }
+                return Err(invalid(format!(
+                    "upsert_key '{key}' is not in input data columns"
+                )));
+            }
         }
         let mut columns = Vec::with_capacity(target.fields().len());
         let mut fields = Vec::new();
@@ -543,7 +558,7 @@ impl TableUpsert {
         let mut messages = Vec::new();
         let result: crate::Result<()> = async {
             if !matched_indices.is_empty() {
-                let mut update = super::DataEvolutionWriter::for_row_id(
+                let mut update = super::DataEvolutionWriter::for_upsert(
                     &self.table,
                     self.update_columns.clone(),
                 )?;

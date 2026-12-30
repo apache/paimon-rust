@@ -20,10 +20,11 @@
 mod groups;
 pub use groups::{TemporalGroups, TemporalWindows};
 
-use arrow::array::{Array, ArrayData, Int64Array, PrimitiveArray};
+use arrow::array::{Array, ArrayData, ArrayRef, Int64Array, PrimitiveArray};
+use arrow::compute::{concat_batches, take, TakeOptions};
 use arrow::datatypes::{ArrowPrimitiveType, DataType, Float32Type, Float64Type, Int64Type};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
-use arrow::record_batch::RecordBatch;
+use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyInt;
@@ -310,6 +311,37 @@ pub fn temporal_match(
     Ok(batch.to_pyarrow(py)?.unbind())
 }
 
+fn invalid(error: impl ToString) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+// A fetch returns one table in distinct-row order. Import all its columns
+// together, retaining the buffers of the usual single-batch result.
+fn payload(values: &Bound<'_, PyAny>, rows: usize) -> PyResult<RecordBatch> {
+    let (mut batches, schema) = arrow::pyarrow::Table::from_pyarrow_bound(values)?.into_inner();
+    let batch = if batches.len() == 1 {
+        batches.pop().unwrap()
+    } else {
+        values
+            .py()
+            .detach(|| concat_batches(&schema, &batches))
+            .map_err(invalid)?
+    };
+    if batch.num_rows() != rows {
+        return Err(invalid("Expected one payload row per gathered row"));
+    }
+    Ok(batch)
+}
+
+fn gather_column(values: &ArrayRef, indices: &Int64Array) -> PyResult<ArrayRef> {
+    take(
+        values.as_ref(),
+        indices,
+        Some(TakeOptions { check_bounds: true }),
+    )
+    .map_err(invalid)
+}
+
 /// Collect the distinct endpoints of an as-of or interpolation batch once.
 /// Source positions address the time axis, while take indices address the
 /// fetched payload. Missing matches are null in both coordinate systems.
@@ -372,6 +404,49 @@ impl TemporalGather {
         Ok(self.ids.to_data().to_pyarrow(py)?.unbind())
     }
 
+    fn take(&self, py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let [indices] = self.indices.as_slice() else {
+            return Err(invalid("As-of reads require one endpoint"));
+        };
+        let batch = payload(values, self.ids.len())?;
+        let result = py.detach(|| {
+            project(&batch, indices.len(), |column| {
+                gather_column(column, indices)
+            })
+        })?;
+        Ok(result.to_pyarrow(py)?.unbind())
+    }
+
+    fn interpolate(
+        &self,
+        py: Python<'_>,
+        values: &Bound<'_, PyAny>,
+        times: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        let [left, right] = self.indices.as_slice() else {
+            return Err(invalid("Interpolation requires two endpoints"));
+        };
+        let batch = payload(values, self.ids.len())?;
+        let times = crate::arrow_input::array_from_pyarrow(times)?;
+        let targets = crate::arrow_input::array_from_pyarrow(targets)?;
+        let result = py.detach(|| {
+            let axis = crate::temporal_interpolation::Times::new(
+                gather_column(&times, &self.positions[0])?,
+                gather_column(&times, &self.positions[1])?,
+                targets,
+            )?;
+            project(&batch, left.len(), |column| {
+                axis.interpolate(
+                    &gather_column(column, left)?,
+                    &gather_column(column, right)?,
+                    1,
+                )
+            })
+        })?;
+        Ok(result.to_pyarrow(py)?.unbind())
+    }
+
     #[pyo3(signature = (endpoint=0))]
     fn take_indices(&self, py: Python<'_>, endpoint: usize) -> PyResult<Py<PyAny>> {
         endpoint_array(py, &self.indices, endpoint)
@@ -381,6 +456,43 @@ impl TemporalGather {
     fn source_positions(&self, py: Python<'_>, endpoint: usize) -> PyResult<Py<PyAny>> {
         endpoint_array(py, &self.positions, endpoint)
     }
+}
+
+fn project(
+    batch: &RecordBatch,
+    rows: usize,
+    transform: impl Fn(&ArrayRef) -> PyResult<ArrayRef>,
+) -> PyResult<RecordBatch> {
+    let schema = batch.schema();
+    let columns = batch
+        .columns()
+        .iter()
+        .map(transform)
+        .collect::<PyResult<Vec<_>>>()?;
+    let fields = schema
+        .fields()
+        .iter()
+        .zip(&columns)
+        .map(|(field, column)| {
+            field
+                .as_ref()
+                .clone()
+                .with_nullable(true)
+                .with_data_type(column.data_type().clone())
+        })
+        .collect::<Vec<_>>();
+    let schema = arrow::datatypes::Schema::new_with_metadata(fields, schema.metadata().clone());
+    output_batch(schema, columns, rows)
+}
+
+// The target axis determines cardinality even when the payload has no columns.
+fn output_batch(
+    schema: arrow::datatypes::Schema,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> PyResult<RecordBatch> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    RecordBatch::try_new_with_options(Arc::new(schema), columns, &options).map_err(invalid)
 }
 
 fn endpoint_array(py: Python<'_>, arrays: &[Int64Array], endpoint: usize) -> PyResult<Py<PyAny>> {

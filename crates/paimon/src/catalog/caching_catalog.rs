@@ -293,6 +293,30 @@ impl Catalog for CachingCatalog {
             .await
     }
 
+    async fn alter_view(
+        &self,
+        identifier: &Identifier,
+        changes: Vec<ViewChange>,
+        ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        let _invalidate = self.tags.invalidate_on_drop();
+        self.wrapped
+            .alter_view(identifier, changes, ignore_if_not_exists)
+            .await
+    }
+
+    async fn rename_view(
+        &self,
+        source: &Identifier,
+        destination: &Identifier,
+        ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        let _invalidate = self.tags.invalidate_on_drop();
+        self.wrapped
+            .rename_view(source, destination, ignore_if_not_exists)
+            .await
+    }
+
     async fn drop_view(&self, identifier: &Identifier, ignore_if_not_exists: bool) -> Result<()> {
         let _invalidate = self.tags.invalidate_on_drop();
         self.wrapped

@@ -17,10 +17,11 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-# OSS C++ SDK backend (experimental, read-only)
+# OSS C++ SDK backend (experimental)
 
-An opt-in, read-only FileIO backend using [Alibaba Cloud OSS C++ SDK v2](https://github.com/aliyun/alibabacloud-oss-cpp-sdk-v2)
-for HEAD, Range GET and paginated LIST. OpenDAL remains the default.
+An opt-in FileIO backend using [Alibaba Cloud OSS C++ SDK v2](https://github.com/aliyun/alibabacloud-oss-cpp-sdk-v2)
+for HEAD, Range GET, paginated LIST, PUT, multipart upload, copy and delete.
+OpenDAL's built-in OSS service remains the default.
 
 ## Build
 
@@ -35,7 +36,8 @@ cargo build -p paimon --features storage-oss-cpp
 
 The Python binding already includes this feature, but neither the bridge nor
 the SDK is bundled in its wheel. Install both on each worker. Tested on Linux
-with SDK 0.2.0 (`c13a82038b0696f99c32f4e86b623ffcc9e62140`).
+with SDK 0.2.0 (`c13a82038b0696f99c32f4e86b623ffcc9e62140`). Rebuild and
+deploy the ABI v3 bridge for writes. ABI v2 still supports reads.
 
 ## Configure
 
@@ -65,11 +67,18 @@ is not yet published.
 | `fs.oss.cpp.retry.max-attempts` | 3 |
 | `fs.oss.cpp.path-style` | false |
 
-The SDK handles retries. Timeouts are per connection/read-write, not
-end-to-end. Concurrency is bounded per FileIO, not per process; cancelled
-calls retain a slot until the SDK returns. Use spawned workers: SDK access
-after fork is rejected. Mutations and presigning are unsupported.
+The SDK handles retries. Conditional PUT, copy and multipart completion
+use one attempt so a lost response cannot turn into a conflict on retry.
+Timeouts apply to each connection or read/write operation. Concurrency
+is bounded per FileIO. Cancelled calls retain a slot until the SDK returns.
+Use spawned workers because SDK access after fork is rejected.
+Atomic rename and presigning are unsupported.
 Python-side image downloads are unaffected.
+
+OpenDAL's multipart writer uses one PUT for small files. Conditional writes
+set `x-oss-forbid-overwrite` on PUT, multipart initiation and completion.
+For filesystem snapshot commits use a bucket that has never enabled versioning.
+OSS ignores this header when versioning is enabled or suspended.
 
 ## Test
 

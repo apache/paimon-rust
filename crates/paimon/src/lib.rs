@@ -48,6 +48,8 @@ pub use catalog::CatalogFactory;
 pub use catalog::FileSystemCatalog;
 #[cfg(feature = "hive")]
 pub use catalog::HiveCatalog;
+#[cfg(feature = "jdbc")]
+pub use catalog::JdbcCatalog;
 
 pub use table::{
     BlobReader, BlobStream, CommitMessage, DataEvolutionDeleteWriter, DataEvolutionWriter,

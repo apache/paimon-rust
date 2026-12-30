@@ -36,10 +36,11 @@ use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::data_file_writer::DataFileWriter;
 use crate::table::deletion_vector_index;
+use crate::table::query_auth::QueryAuthGrant;
 use crate::table::source::{data_evolution_anchor_file, is_data_evolution_normal_file};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::Table;
-use crate::table::{DataSplit, Plan, RowRange};
+use crate::table::{DataSplit, RowIdPlan, RowRange};
 use crate::Result;
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StructArray};
 use arrow_buffer::NullBuffer;
@@ -89,6 +90,12 @@ pub struct DataEvolutionWriter {
     blob_uri_reader_factory: Option<Arc<dyn crate::io::UriReaderFactory>>,
 }
 
+enum UpdateMode {
+    Merge,
+    RowId,
+    Upsert,
+}
+
 impl DataEvolutionWriter {
     /// Create a new writer for the given table and update columns.
     ///
@@ -98,25 +105,31 @@ impl DataEvolutionWriter {
     /// - No primary keys
     /// - Update columns don't include partition keys
     pub fn new(table: &Table, update_columns: Vec<String>) -> Result<Self> {
-        Self::with_partition_columns(table, update_columns, false)
+        Self::with_mode(table, update_columns, UpdateMode::Merge)
     }
 
     /// Row-ID inputs may carry unchanged partition values, as complete-row
     /// upserts do. Validate their values against the pinned file index before
     /// writing; changing a partition requires delete + insert.
     pub(super) fn for_row_id(table: &Table, update_columns: Vec<String>) -> Result<Self> {
-        Self::with_partition_columns(table, update_columns, true)
+        Self::with_mode(table, update_columns, UpdateMode::RowId)
     }
 
-    fn with_partition_columns(
-        table: &Table,
-        update_columns: Vec<String>,
-        allow_partition_columns: bool,
-    ) -> Result<Self> {
+    pub(super) fn for_upsert(table: &Table, update_columns: Vec<String>) -> Result<Self> {
+        Self::with_mode(table, update_columns, UpdateMode::Upsert)
+    }
+
+    fn with_mode(table: &Table, update_columns: Vec<String>, mode: UpdateMode) -> Result<Self> {
         let schema = table.schema();
         let core_options = CoreOptions::new(schema.options());
 
         if !core_options.data_evolution_enabled() {
+            if matches!(mode, UpdateMode::Upsert) {
+                return Err(crate::Error::DataInvalid {
+                    message: "upsert_by_key requires 'data-evolution.enabled' = 'true'.".into(),
+                    source: None,
+                });
+            }
             return Err(crate::Error::Unsupported {
                 message:
                     "MERGE INTO is only supported for tables with 'data-evolution.enabled' = 'true'"
@@ -156,7 +169,9 @@ impl DataEvolutionWriter {
         let partition_keys = schema.partition_keys();
         for col in &update_columns {
             let top_level = DataEvolutionPartialWriter::top_level_write_name(col, schema.fields());
-            if !allow_partition_columns && partition_keys.iter().any(|key| key == top_level) {
+            if matches!(mode, UpdateMode::Merge)
+                && partition_keys.iter().any(|key| key == top_level)
+            {
                 return Err(crate::Error::Unsupported {
                     message: format!("Cannot update partition column '{col}' in MERGE INTO"),
                 });
@@ -341,19 +356,16 @@ impl DataEvolutionWriter {
         self,
         index: &RowIdFileIndex,
     ) -> Result<Vec<CommitMessage>> {
-        if self.matched_batches.is_empty() {
-            return Ok(Vec::new());
-        }
-        let read_table = rewrite_read_table(&index.read_table);
-        let file_index = &index.files;
-        if file_index.is_empty() {
-            return Err(crate::Error::DataInvalid {
-                message: "No files with row tracking found in target table".to_string(),
-                source: None,
-            });
-        }
+        let matches = self.match_rows(index).await?;
+        self.prepare_matched(index, matches).await
+    }
 
-        // 2. Reject overlapping input tables before checking individual row IDs.
+    pub(super) async fn match_rows(
+        &self,
+        index: &RowIdFileIndex,
+    ) -> Result<HashMap<usize, Vec<MatchedRow>>> {
+        let file_index = &index.files;
+        // Reject overlapping input tables before checking individual row IDs.
         // Python's batch update uses the same order of validation.
         validate_matched_group_disjointness(
             &self.matched_batches,
@@ -361,9 +373,23 @@ impl DataEvolutionWriter {
             file_index,
             &self.update_columns,
         )?;
-        let file_matches = group_matched_rows_by_file(&self.matched_batches, file_index)?;
+        let mut missing = Vec::new();
+        let matches = group_matched_rows_by_file(&self.matched_batches, file_index, &mut missing)?;
+        index.validate_live_rows(&matches, missing).await?;
+        Ok(matches)
+    }
+
+    pub(super) async fn prepare_matched(
+        self,
+        index: &RowIdFileIndex,
+        file_matches: HashMap<usize, Vec<MatchedRow>>,
+    ) -> Result<Vec<CommitMessage>> {
+        if file_matches.is_empty() {
+            return Ok(Vec::new());
+        }
+        let read_table = rewrite_read_table(&index.read_table);
+        let file_index = &index.files;
         self.validate_partition_values(file_index, &file_matches)?;
-        index.validate_live_rows(&file_matches).await?;
 
         // 3. For each affected file: read original columns, apply updates, write partial files
         let mut writer = DataEvolutionPartialWriter::new(&self.table, self.update_columns.clone())?;
@@ -615,11 +641,17 @@ impl DataEvolutionDeleteWriter {
         self.prepare_commit_inner(None).await
     }
 
-    pub(super) async fn prepare_commit_with_plan(self, plan: &Plan) -> Result<Vec<CommitMessage>> {
+    pub(super) async fn prepare_commit_with_plan(
+        self,
+        plan: &RowIdPlan,
+    ) -> Result<Vec<CommitMessage>> {
         self.prepare_commit_inner(Some(plan)).await
     }
 
-    async fn prepare_commit_inner(mut self, captured: Option<&Plan>) -> Result<Vec<CommitMessage>> {
+    async fn prepare_commit_inner(
+        mut self,
+        captured: Option<&RowIdPlan>,
+    ) -> Result<Vec<CommitMessage>> {
         dedup_i64_in_place(&mut self.row_ids);
         if self.row_ids.is_empty() {
             self.table
@@ -632,7 +664,10 @@ impl DataEvolutionDeleteWriter {
 
         // A row filter or mask cannot authorize a physical file mutation.
         let (snapshot, plan) = match captured {
-            Some(plan) => authorize_row_id_plan(&self.table, plan).await?,
+            Some(routing) => {
+                let (snapshot, grant) = authorize_row_id_plan(&self.table, routing).await?;
+                (snapshot, routing.plan().clone().planned(grant))
+            }
             None => {
                 let mut read = self.table.new_read_builder();
                 if let Some(head) = self.snapshot.take() {
@@ -694,12 +729,8 @@ impl DataEvolutionDeleteWriter {
 
         let mut deletes_by_bucket: BTreeMap<(Vec<u8>, i32), BucketDeletePlan> = BTreeMap::new();
         for row_id in &self.row_ids {
-            let file_range = find_delete_owning_file(&file_index, *row_id).ok_or_else(|| {
-                crate::Error::DataInvalid {
-                    message: format!("No file found for _ROW_ID {row_id}"),
-                    source: None,
-                }
-            })?;
+            let file_range = find_delete_owning_file(&file_index, *row_id)
+                .ok_or_else(|| missing_row_id(*row_id))?;
             let local_position = u64::try_from(row_id - file_range.first_row_id).map_err(|_| {
                 crate::Error::DataInvalid {
                     message: format!(
@@ -835,12 +866,20 @@ fn find_owning_file(file_index: &[FileRowRange], row_id: i64) -> Option<(usize, 
     }
 }
 
+fn missing_row_id(row_id: i64) -> crate::Error {
+    crate::Error::RowIdNotFound {
+        row_ids: vec![row_id],
+        message: format!("No file found for _ROW_ID {row_id} (does not belong to any valid range)"),
+    }
+}
+
 fn group_matched_rows_by_file(
     matched_batches: &[RecordBatch],
     file_index: &[FileRowRange],
+    missing: &mut Vec<(usize, usize, i64)>,
 ) -> Result<HashMap<usize, Vec<MatchedRow>>> {
     let mut file_matches: HashMap<usize, Vec<MatchedRow>> = HashMap::new();
-    let mut seen_updates: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen_updates = HashSet::new();
 
     for (batch_idx, batch) in matched_batches.iter().enumerate() {
         let row_id_col = row_id_column(batch)?;
@@ -848,23 +887,27 @@ fn group_matched_rows_by_file(
 
         for row_idx in 0..batch.num_rows() {
             let row_id = row_id_col.value(row_idx);
-            let (file_pos, file_range) =
-                find_owning_file(file_index, row_id).ok_or_else(|| crate::Error::DataInvalid {
-                    message: format!("No file found for _ROW_ID {row_id}"),
-                    source: None,
-                })?;
-
-            let offset = (row_id - file_range.first_row_id) as usize;
-            if !seen_updates.insert((file_pos, offset)) {
-                return Err(crate::Error::DataInvalid {
+            if row_id < 0 {
+                return Err(crate::Error::InvalidRowId {
                     message: format!(
-                        "row_offset {offset} has duplicate UPDATE operations; \
-                         this may indicate a many-to-many join in the MERGE source"
+                        "_ROW_ID {row_id} does not belong to any valid range. Values must be non-negative"
                     ),
-                    source: None,
                 });
             }
-
+            if !seen_updates.insert(row_id) {
+                return Err(crate::Error::InvalidRowId {
+                    message: format!(
+                        "duplicate _ROW_ID {row_id} caused duplicate UPDATE operations. \
+                         This may indicate a many-to-many join in the MERGE source"
+                    ),
+                });
+            }
+            // Finish checking the input before reporting snapshot-dependent errors.
+            let Some((file_pos, file_range)) = find_owning_file(file_index, row_id) else {
+                missing.push((batch_idx, row_idx, row_id));
+                continue;
+            };
+            let offset = (row_id - file_range.first_row_id) as usize;
             file_matches.entry(file_pos).or_default().push(MatchedRow {
                 offset,
                 batch_idx,
@@ -882,6 +925,11 @@ fn validate_matched_group_disjointness(
     file_index: &[FileRowRange],
     update_columns: &[String],
 ) -> Result<()> {
+    // A single logical input may span many Arrow batches. Its IDs only need
+    // the lookup in group_matched_rows_by_file.
+    if batch_groups.windows(2).all(|pair| pair[0] == pair[1]) {
+        return Ok(());
+    }
     let mut first_group_by_file = HashMap::new();
     for (batch, group) in batches.iter().zip(batch_groups) {
         let row_ids = row_id_column(batch)?;
@@ -1092,9 +1140,40 @@ pub(super) struct RowIdFileIndex {
 }
 
 impl RowIdFileIndex {
-    pub(super) async fn load_plan(table: &Table, plan: &Plan) -> Result<Self> {
-        let (_, plan) = authorize_row_id_plan(table, plan).await?;
-        Self::from_splits(table.clone(), plan.splits())
+    pub(super) async fn load_plan(table: &Table, plan: &RowIdPlan) -> Result<Self> {
+        let (_, grant) = authorize_row_id_plan(table, plan).await?;
+        Self::from_groups(table.clone(), plan.groups(), grant)
+    }
+
+    /// The routing index already owns sorted, complete groups and their bounds.
+    pub(super) fn from_groups(
+        read_table: Table,
+        groups: &[(i64, i64, DataSplit)],
+        grant: Option<Arc<QueryAuthGrant>>,
+    ) -> Result<Self> {
+        let mut files = Vec::with_capacity(groups.len());
+        for (first, last, split) in groups {
+            let mut split = split.clone();
+            if grant.is_some() {
+                split = split.planned(grant.clone());
+            }
+            Self::check_grant(&read_table, &split)?;
+            files.push(FileRowRange {
+                first_row_id: *first,
+                last_row_id: *last,
+                row_count: split.data_files()[0].row_count,
+                partition: split.partition().to_serialized_bytes(),
+                bucket: split.bucket(),
+                snapshot_id: split.snapshot_id(),
+                files: split.data_files().to_vec(),
+                split,
+            });
+        }
+        Ok(Self { read_table, files })
+    }
+
+    pub(super) fn splits(&self) -> Vec<DataSplit> {
+        self.files.iter().map(|file| file.split.clone()).collect()
     }
 
     pub(super) async fn load(table: &Table, snapshot_id: Option<i64>) -> Result<Self> {
@@ -1122,18 +1201,23 @@ impl RowIdFileIndex {
         Self::from_splits(table.clone(), plan.splits())
     }
 
+    fn check_grant(read_table: &Table, split: &DataSplit) -> Result<()> {
+        if read_table.schema().core_options().query_auth_enabled()
+            && !split.query_auth_grant().is_some_and(|grant| {
+                grant.matches_table(read_table) && grant.is_unrestricted_whole_table()
+            })
+        {
+            return Err(super::query_auth::unsupported(
+                "row-ID updates require an unrestricted whole-table grant",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn from_splits(read_table: Table, splits: &[DataSplit]) -> Result<Self> {
         let mut file_index: Vec<FileRowRange> = Vec::new();
         for split in splits {
-            if read_table.schema().core_options().query_auth_enabled()
-                && !split.query_auth_grant().is_some_and(|grant| {
-                    grant.matches_table(&read_table) && grant.is_unrestricted_whole_table()
-                })
-            {
-                return Err(super::query_auth::unsupported(
-                    "row-ID updates require an unrestricted whole-table grant",
-                ));
-            }
+            Self::check_grant(&read_table, split)?;
             let partition_bytes = split.partition().to_serialized_bytes();
             let bucket = split.bucket();
             let snapshot_id = split.snapshot_id();
@@ -1181,30 +1265,25 @@ impl RowIdFileIndex {
     pub(super) fn first_row_id_for(&self, row_id: i64) -> Result<i64> {
         find_owning_file(&self.files, row_id)
             .map(|(_, file)| file.first_row_id)
-            .ok_or_else(|| crate::Error::DataInvalid {
-                message: format!("No file found for _ROW_ID {row_id}"),
-                source: None,
-            })
+            .ok_or_else(|| missing_row_id(row_id))
     }
 
-    pub(super) fn matched_first_row_ids(&self, batches: &[RecordBatch]) -> Result<HashSet<i64>> {
-        if batches.iter().all(|batch| batch.num_rows() == 0) {
-            return Ok(HashSet::new());
-        }
-        if self.files.is_empty() {
-            return Err(crate::Error::DataInvalid {
-                message: "No files with row tracking found in target table".into(),
-                source: None,
-            });
-        }
-        let matches = group_matched_rows_by_file(batches, &self.files)?;
-        Ok(matches
+    pub(super) fn matched_first_row_ids(
+        &self,
+        matches: &HashMap<usize, Vec<MatchedRow>>,
+    ) -> HashSet<i64> {
+        matches
             .keys()
             .map(|&index| self.files[index].first_row_id)
-            .collect())
+            .collect()
     }
 
-    async fn validate_live_rows(&self, matches: &HashMap<usize, Vec<MatchedRow>>) -> Result<()> {
+    async fn validate_live_rows(
+        &self,
+        matches: &HashMap<usize, Vec<MatchedRow>>,
+        mut missing: Vec<(usize, usize, i64)>,
+    ) -> Result<()> {
+        let missing_file = missing.first().map(|entry| entry.2);
         for (&file_pos, rows) in matches {
             let group = &self.files[file_pos];
             let anchor = data_evolution_anchor_file(&group.files)?;
@@ -1217,14 +1296,28 @@ impl RowIdFileIndex {
             for row in rows {
                 let row_id = group.first_row_id + row.offset as i64;
                 if deletion_vector.is_deleted((row_id - first) as u64) {
-                    return Err(crate::Error::DataInvalid {
-                        message: format!("Cannot update deleted _ROW_ID {row_id}"),
-                        source: None,
-                    });
+                    missing.push((row.batch_idx, row.row_idx, row_id));
                 }
             }
         }
-        Ok(())
+        if missing.is_empty() {
+            return Ok(());
+        }
+        // Deletion vectors are visited in file order, not request order.
+        missing.sort_unstable();
+        let message = match missing_file {
+            Some(_) if self.files.is_empty() => {
+                "No files with row tracking found in target table".into()
+            }
+            Some(id) => {
+                format!("No file found for _ROW_ID {id} (does not belong to any valid range)")
+            }
+            None => format!("Cannot update deleted _ROW_ID {}", missing[0].2),
+        };
+        Err(crate::Error::RowIdNotFound {
+            row_ids: missing.into_iter().map(|(_, _, id)| id).collect(),
+            message,
+        })
     }
 }
 
@@ -1233,8 +1326,9 @@ impl RowIdFileIndex {
 /// re-read to rediscover metadata already captured by the coordinator.
 pub(super) async fn authorize_row_id_plan(
     table: &Table,
-    plan: &Plan,
-) -> Result<(Option<Snapshot>, Plan)> {
+    routing: &RowIdPlan,
+) -> Result<(Option<Snapshot>, Option<Arc<QueryAuthGrant>>)> {
+    let plan = routing.plan();
     let required = table.schema().core_options().query_auth_enabled()
         || plan.splits().iter().any(DataSplit::query_auth_required);
     let grant = table.authorize_read(required, None).await?;
@@ -1251,7 +1345,6 @@ pub(super) async fn authorize_row_id_plan(
             "row-ID updates require an unrestricted whole-table grant",
         ));
     }
-    super::RowIdPlan::from_plan(plan.clone())?;
     if plan.splits().iter().any(|split| {
         split
             .query_auth_response()
@@ -1326,7 +1419,7 @@ pub(super) async fn authorize_row_id_plan(
             }
         }
     }
-    Ok((snapshot, plan.clone().planned(grant)))
+    Ok((snapshot, grant))
 }
 
 /// Dedicated column files can cross normal-file boundaries. They provide
@@ -1367,7 +1460,7 @@ struct FileRowRange {
     files: Vec<DataFileMeta>,
 }
 
-struct MatchedRow {
+pub(super) struct MatchedRow {
     offset: usize,
     batch_idx: usize,
     row_idx: usize,
@@ -2806,7 +2899,7 @@ mod tests {
             vec!["alice", "bob"],
         )];
 
-        let err = group_matched_rows_by_file(&batches, &test_file_index())
+        let err = group_matched_rows_by_file(&batches, &test_file_index(), &mut Vec::new())
             .err()
             .unwrap();
 
@@ -2822,12 +2915,12 @@ mod tests {
             vec!["alice", "ALICE"],
         )];
 
-        let err = group_matched_rows_by_file(&batches, &test_file_index())
+        let err = group_matched_rows_by_file(&batches, &test_file_index(), &mut Vec::new())
             .err()
             .unwrap();
 
         assert!(
-            matches!(err, crate::Error::DataInvalid { message, .. } if message.contains("duplicate UPDATE"))
+            matches!(err, crate::Error::InvalidRowId { message } if message.contains("duplicate UPDATE"))
         );
     }
 
@@ -2838,12 +2931,12 @@ mod tests {
             make_matched_batch(vec![Some(10)], vec!["ALICE"]),
         ];
 
-        let err = group_matched_rows_by_file(&batches, &test_file_index())
+        let err = group_matched_rows_by_file(&batches, &test_file_index(), &mut Vec::new())
             .err()
             .unwrap();
 
         assert!(
-            matches!(err, crate::Error::DataInvalid { message, .. } if message.contains("duplicate UPDATE"))
+            matches!(err, crate::Error::InvalidRowId { message } if message.contains("duplicate UPDATE"))
         );
     }
 

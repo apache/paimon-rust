@@ -25,7 +25,9 @@
 //!
 //! Reference: Java Paimon `SortMergeReaderWithMinHeap`.
 
-use super::data_file_reader::{file_index_selection_to_local_ranges, DataFileReader};
+use super::data_file_reader::{
+    file_index_selection_to_local_ranges, to_local_row_ranges, DataFileReader,
+};
 use super::sort_merge::{
     reduces_singletons, schema_with_level, with_level, AggregateMergeFunction,
     DeduplicateMergeFunction, FirstRowMergeFunction, LookupMergeFunction, MergeFunction,
@@ -642,6 +644,16 @@ impl KeyValueFileReader {
             &self.config.predicates,
             "primary-key tables",
         )?;
+        // Merge runs consume file-local positions. A split-wide range cannot
+        // be applied to each file independently before reconciling keys.
+        if data_splits.iter().any(|split| {
+            split.data_files().len() > 1 && split.row_ranges().is_some_and(|r| !r.is_empty())
+        }) {
+            return Err(Error::Unsupported {
+                message: "Split-wide row ranges are unsupported for a multi-file primary-key merge"
+                    .into(),
+            });
+        }
         // Build the internal read type for thin-mode files.
         // Physical file schema: [_SEQUENCE_NUMBER, _VALUE_KIND, all_user_cols...]
         // We need: _SEQ + _VK + union(read_type, primary_keys)
@@ -688,7 +700,16 @@ impl KeyValueFileReader {
                     let aggregate = self.config.merge_engine == MergeEngine::Aggregation
                         || aggregate_fields.contains_key(source.name());
                     let has_variant = contains_variant_extraction(field);
-                    if field.data_type() != source.data_type() && (has_variant || aggregate) {
+                    // Choose the winner with the complete sequence value before
+                    // projecting any requested subfields.
+                    let sequence = self
+                        .config
+                        .sequence_fields
+                        .iter()
+                        .any(|name| name == source.name());
+                    if field.data_type() != source.data_type()
+                        && (has_variant || aggregate || sequence)
+                    {
                         return Ok(source.clone());
                     }
                 }
@@ -1020,6 +1041,9 @@ impl KeyValueFileReader {
                                 // Only the PK-only predicate projection may run before
                                 // sort-merge. A value index can match an old version of
                                 // a key, so it must not prune merge inputs here.
+                                let split_ranges = || split.row_ranges().map(|ranges| {
+                                    to_local_row_ranges(ranges, 0, file_meta.row_count)
+                                });
                                 let local_row_ranges = if file_index_read_enabled {
                                     match evaluate_file_index(
                                         &run_file_io,
@@ -1038,10 +1062,10 @@ impl KeyValueFileReader {
                                                 file_meta.row_count,
                                             )?
                                         }
-                                        _ => split.row_ranges().map(|ranges| ranges.to_vec()),
+                                        _ => split_ranges(),
                                     }
                                 } else {
-                                    split.row_ranges().map(|ranges| ranges.to_vec())
+                                    split_ranges()
                                 };
                                 let deletion_file = deletion_files_by_split
                                     .get(&(Arc::as_ptr(&split) as usize))

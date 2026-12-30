@@ -158,6 +158,7 @@ fn incremental_in_streaming() -> Error {
 
 impl StreamTableScan {
     pub(super) fn new(scan: TableScan<'_>) -> Result<Self> {
+        scan.ensure_not_update_scan()?;
         let mut scan = scan.into_owned_paimon_scan()?;
         let options = CoreOptions::new(scan.paimon_table().schema().options());
         let producer = options.try_changelog_producer()?;

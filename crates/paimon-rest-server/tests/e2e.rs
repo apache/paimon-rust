@@ -29,7 +29,7 @@ use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as Arr
 use futures::TryStreamExt;
 use tempfile::TempDir;
 
-use paimon::catalog::{Catalog, Identifier, RESTCatalog};
+use paimon::catalog::{Catalog, Identifier, RESTCatalog, ViewChange, ViewSchema};
 use paimon::common::{CatalogOptions, Options};
 use paimon::spec::{BigIntType, DataType, IntType, Schema, SchemaChange, VarCharType};
 
@@ -117,6 +117,106 @@ fn partitioned_batch() -> RecordBatch {
         ],
     )
     .expect("build batch")
+}
+
+#[tokio::test]
+async fn view_changes_are_atomic_and_rename_can_move_between_databases() {
+    use paimon::Error;
+    use ViewChange::*;
+
+    let ctx = setup().await;
+    let cat = &ctx.catalog;
+    for db in ["db", "other"] {
+        cat.create_database(db, false, HashMap::new())
+            .await
+            .unwrap();
+    }
+    let id = Identifier::new("db", "a + b");
+    let target = Identifier::new("other", "renamed");
+    let schema = ViewSchema::new(
+        vec![],
+        "SELECT 1".into(),
+        HashMap::new(),
+        Some("old".into()),
+        HashMap::new(),
+    );
+    cat.create_view(&id, schema.clone(), false).await.unwrap();
+    assert_eq!(cat.list_views("db").await.unwrap(), ["a + b"]);
+    assert!(matches!(
+        cat.create_table(&id, append_only_schema(), false).await,
+        Err(Error::TableAlreadyExist { .. })
+    ));
+    let add = AddDialect {
+        dialect: "spark".into(),
+        query: "SELECT 2".into(),
+    };
+    cat.alter_view(
+        &id,
+        vec![
+            SetOption {
+                key: "owner".into(),
+                value: "alice".into(),
+            },
+            UpdateComment { comment: None },
+            add.clone(),
+            UpdateDialect {
+                dialect: "spark".into(),
+                query: "SELECT 3".into(),
+            },
+        ],
+        false,
+    )
+    .await
+    .unwrap();
+    let remove = RemoveOption {
+        key: "owner".into(),
+    };
+    assert!(matches!(
+        cat.alter_view(&id, vec![remove.clone(), add], true).await,
+        Err(Error::DialectAlreadyExist { dialect, .. }) if dialect == "spark"
+    ));
+    let stored = cat.get_view(&id).await.unwrap();
+    assert_eq!(stored.schema().options()["owner"], "alice");
+    let api = paimon::api::rest_api::RESTApi::new(cat.options().clone(), false)
+        .await
+        .unwrap();
+    let response = api.get_view(&id).await.unwrap();
+    assert_eq!(response.audit.owner.as_deref(), Some("alice"));
+    assert_eq!(stored.schema().comment(), None);
+    assert_eq!(stored.query_for("spark"), "SELECT 3");
+
+    cat.create_view(&target, schema, false).await.unwrap();
+    assert!(matches!(
+        cat.rename_view(&id, &target, true).await,
+        Err(Error::ViewAlreadyExist { full_name }) if full_name == target.full_name()
+    ));
+    cat.drop_view(&target, false).await.unwrap();
+    cat.rename_view(&id, &target, false).await.unwrap();
+    cat.rename_view(&id, &target, true).await.unwrap();
+    assert!(cat.list_views("db").await.unwrap().is_empty());
+    assert_eq!(
+        cat.get_view(&target).await.unwrap().schema(),
+        stored.schema()
+    );
+    let drop = DropDialect {
+        dialect: "spark".into(),
+    };
+    cat.alter_view(&target, vec![remove, drop.clone()], false)
+        .await
+        .unwrap();
+    assert!(matches!(
+        cat.alter_view(&target, vec![drop], true).await,
+        Err(Error::DialectNotExist { dialect, .. }) if dialect == "spark"
+    ));
+    assert_eq!(
+        cat.get_view(&target).await.unwrap().query_for("spark"),
+        "SELECT 1"
+    );
+    cat.drop_database("other", false, true).await.unwrap();
+    cat.create_database("other", false, HashMap::new())
+        .await
+        .unwrap();
+    assert!(cat.list_views("other").await.unwrap().is_empty());
 }
 
 // ==================== Database metadata ====================

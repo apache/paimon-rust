@@ -60,17 +60,19 @@ fn safe_for_file_bounds<'f>(
         Predicate::Leaf { index, op, .. }
             if !matches!(op, PredicateOperator::IsNull | PredicateOperator::IsNotNull) =>
         {
-            // Java ORC bounds may include CHAR padding removed from decoded values.
-            !field_source(*index).is_some_and(|(file, field)| {
-                matches!(field.data_type(), DataType::Char(_))
-                    && file
-                        .external_path
-                        .as_deref()
-                        .unwrap_or(&file.file_name)
-                        .rsplit_once('.')
-                        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("orc"))
-            })
+            field_source(*index).is_none_or(|(file, field)| can_use_file_bounds(file, field))
         }
         _ => true,
     }
+}
+
+/// Java ORC bounds may include CHAR padding removed from decoded values.
+pub(super) fn can_use_file_bounds(file: &DataFileMeta, field: &DataField) -> bool {
+    !(matches!(field.data_type(), DataType::Char(_))
+        && file
+            .external_path
+            .as_deref()
+            .unwrap_or(&file.file_name)
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("orc")))
 }

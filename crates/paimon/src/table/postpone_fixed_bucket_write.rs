@@ -50,6 +50,12 @@ impl PostponeFixedBucketTableWrite {
         self.inner.prepare_row(header, event, present)
     }
 
+    /// Include routing and event fields just like the underlying writer.
+    #[cfg(feature = "internal-api")]
+    pub fn input_schema(&self) -> Result<arrow_schema::Schema> {
+        self.inner.input_schema()
+    }
+
     /// Select or reorder the columns supplied to a sparse-update table.
     pub fn with_write_type(&mut self, columns: Vec<String>) -> Result<&mut Self> {
         self.ensure_writable()?;
@@ -78,12 +84,10 @@ impl PostponeFixedBucketTableWrite {
         Ok(self)
     }
 
-    fn ensure_configurable(&self, method: &str) -> Result<()> {
+    fn ensure_configurable(&self, method: &'static str) -> Result<()> {
         self.ensure_writable()?;
         if self.check_from_snapshot.is_some() {
-            return Err(data_invalid(format!(
-                "{method} must be called before any write operation"
-            )));
+            return Err(crate::Error::WriterAlreadyStarted { method });
         }
         Ok(())
     }

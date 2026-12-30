@@ -55,9 +55,24 @@ pub enum Error {
         current_first_row_id: Option<i64>,
         current_row_count: Option<i64>,
     },
+    /// A row was absent from the selected snapshot or removed by a deletion vector.
+    #[snafu(display("{message}. Row IDs not found or deleted: {row_ids:?}"))]
+    RowIdNotFound { row_ids: Vec<i64>, message: String },
+    /// Invalid input independent of the target snapshot (negative or duplicate IDs).
+    #[snafu(display("{}", message))]
+    InvalidRowId { message: String },
     /// A proposed publication conflicts with current table or index metadata.
     #[snafu(display("{}", message))]
     CommitConflict { message: String },
+    /// Configuration that can only be changed before the first effective write.
+    #[snafu(display("{} must be called before any write operation", method))]
+    WriterAlreadyStarted { method: &'static str },
+    /// A batch cannot be normalized to the selected write schema.
+    #[snafu(display("{message}: {source}"))]
+    WriteSchemaMismatch {
+        message: String,
+        source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    },
     #[snafu(whatever, display("Paimon data invalid for {}: {:?}", message, source))]
     DataInvalid {
         message: String,
@@ -159,6 +174,10 @@ pub enum Error {
     ViewAlreadyExist { full_name: String },
     #[snafu(display("View {} does not exist.", full_name))]
     ViewNotExist { full_name: String },
+    #[snafu(display("Dialect {} already exists in view {}.", dialect, full_name))]
+    DialectAlreadyExist { full_name: String, dialect: String },
+    #[snafu(display("Dialect {} does not exist in view {}.", dialect, full_name))]
+    DialectNotExist { full_name: String, dialect: String },
     #[snafu(display("Function {} does not exist.", full_name))]
     FunctionNotExist { full_name: String },
     #[snafu(display("Function {} already exists.", full_name))]
@@ -230,6 +249,8 @@ impl Error {
         loop {
             if let Some(paimon_error) = error.downcast_ref::<Self>() {
                 match paimon_error {
+                    Error::RowIdNotFound { .. } => return Some("PAIMON_ROW_ID_NOT_FOUND"),
+                    Error::InvalidRowId { .. } => return Some("PAIMON_INVALID_ROW_ID"),
                     Error::ConfigInvalid { .. } => return Some("PAIMON_INVALID_CONFIGURATION"),
                     Error::SnapshotNotExist { .. } => return Some("PAIMON_SNAPSHOT_NOT_FOUND"),
                     Error::IoUnexpected { source, .. } => {

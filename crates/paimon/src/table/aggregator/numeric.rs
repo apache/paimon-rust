@@ -18,12 +18,10 @@
 //! Numeric aggregators: sum, product, min, max.
 //!
 //! `sum` and `product` operate on integer, floating and Decimal numeric types.
-//! Integer overflow wraps by default, following Java arithmetic, and raises
+//! By default integer overflow wraps, following Java arithmetic, and a Decimal
+//! result that no longer fits the declared precision becomes NULL, matching Java
+//! `DecimalUtils.add` / `Decimal.fromBigDecimal`. Both raise
 //! [`Error::DataInvalid`] when the field's `fail-on-overflow` option is enabled.
-//! A Decimal `sum` whose result no
-//! longer fits the declared precision yields a NULL cell, matching Java
-//! `DecimalUtils.add` / `Decimal.fromBigDecimal` (which return null on
-//! precision overflow).
 //!
 //! `min` / `max` extend to every ordered Paimon type: numerics, Decimal,
 //! Date, Time, Timestamp, and Char/VarChar.  Comparison is by native value
@@ -205,7 +203,11 @@ impl FieldAggregator for SumAgg {
                     None => Some(v),
                     Some(prev) => prev.checked_add(v),
                 };
-                *acc = next.filter(|value| decimal_fits_precision(*value, *precision));
+                let next = next.filter(|value| decimal_fits_precision(*value, *precision));
+                if next.is_none() && self.fail_on_overflow {
+                    return Err(overflow_error("sum", &self.field_name));
+                }
+                *acc = next;
             }
         }
         Ok(())
@@ -263,10 +265,14 @@ impl FieldAggregator for SumAgg {
             }
             SumState::Decimal { precision, acc, .. } => {
                 let value = decimal_value(array, row_idx, &self.field_name)?;
-                *acc = acc
+                let next = acc
                     .unwrap_or(i256::ZERO)
                     .checked_sub(value)
                     .filter(|result| decimal_fits_precision(*result, *precision));
+                if next.is_none() && self.fail_on_overflow {
+                    return Err(overflow_error("sum", &self.field_name));
+                }
+                *acc = next;
             }
         }
         Ok(())
@@ -448,7 +454,7 @@ impl FieldAggregator for ProductAgg {
                 acc,
             } => {
                 let value = decimal_value(array, row_idx, &self.field_name)?;
-                *acc = match *acc {
+                let next = match *acc {
                     None => Some(value),
                     Some(previous) => {
                         let product = BigInt::from_signed_bytes_le(&previous.to_le_bytes())
@@ -457,6 +463,10 @@ impl FieldAggregator for ProductAgg {
                         rounded_decimal(&product, &divisor, *precision)
                     }
                 };
+                if next.is_none() && self.fail_on_overflow {
+                    return Err(overflow_error("product", &self.field_name));
+                }
+                *acc = next;
             }
         }
         Ok(())
@@ -555,7 +565,11 @@ impl FieldAggregator for ProductAgg {
                             source: None,
                         });
                     }
-                    *acc = rounded_decimal(&numerator, &denominator, *precision);
+                    let next = rounded_decimal(&numerator, &denominator, *precision);
+                    if next.is_none() && self.fail_on_overflow {
+                        return Err(overflow_error("product", &self.field_name));
+                    }
+                    *acc = next;
                 }
             }
         }
@@ -1491,6 +1505,62 @@ mod tests {
         checked.agg(&arr, 0).unwrap();
         let err = checked.agg(&arr, 1).unwrap_err();
         assert!(matches!(err, crate::Error::DataInvalid { .. }));
+    }
+
+    #[test]
+    fn test_decimal_overflow_check_rejects_instead_of_null() {
+        let data_type = DataType::Decimal(crate::spec::DecimalType::new(4, 2).unwrap());
+        let values = |values: Vec<i128>| {
+            Decimal128Array::from(values)
+                .with_precision_and_scale(4, 2)
+                .unwrap()
+        };
+        let overflowed = |result: crate::Result<()>| {
+            matches!(
+                result,
+                Err(crate::Error::DataInvalid { message, .. }) if message.contains("overflowed")
+            )
+        };
+        let aggregators = |checked| -> [Box<dyn FieldAggregator>; 2] {
+            [
+                Box::new(SumAgg::new_with_overflow("v", &data_type, checked).unwrap()),
+                Box::new(ProductAgg::new_with_overflow("v", &data_type, checked).unwrap()),
+            ]
+        };
+
+        // 60.00 + 50.00 and 60.00 * 50.00.
+        let added = values(vec![6000, 5000]);
+        // -60.00 - 50.00 and -60.00 / 0.50.
+        let retracted = [values(vec![-6000, 5000]), values(vec![-6000, 50])];
+        for (mut agg, retracted) in aggregators(true).into_iter().zip(&retracted) {
+            agg.agg(&added, 0).unwrap();
+            assert!(overflowed(agg.agg(&added, 1)));
+            agg.reset();
+            agg.agg(&added, 0).unwrap();
+            assert!(overflowed(agg.agg_reversed(&added, 1)));
+            agg.reset();
+            agg.agg(retracted, 0).unwrap();
+            assert!(overflowed(agg.retract(retracted, 1)));
+        }
+        for (mut agg, retracted) in aggregators(false).into_iter().zip(&retracted) {
+            agg.agg(&added, 0).unwrap();
+            agg.agg(&added, 1).unwrap();
+            assert!(agg.result().unwrap().is_null(0));
+            agg.reset();
+            agg.agg(retracted, 0).unwrap();
+            agg.retract(retracted, 1).unwrap();
+            assert!(agg.result().unwrap().is_null(0));
+        }
+
+        // 33.33 + 3.00 and 33.33 * 3.00 fit.
+        let fits = values(vec![3333, 300]);
+        for (mut agg, expected) in aggregators(true).into_iter().zip([3633, 9999]) {
+            agg.agg(&fits, 0).unwrap();
+            agg.agg(&fits, 1).unwrap();
+            let result = agg.result().unwrap();
+            let result = result.as_any().downcast_ref::<Decimal128Array>().unwrap();
+            assert_eq!(result.value(0), expected);
+        }
     }
 
     #[test]

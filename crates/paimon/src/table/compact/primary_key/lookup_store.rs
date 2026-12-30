@@ -19,20 +19,20 @@ use super::lookup_file::LookupFileCache;
 use crate::io::FileRead;
 use crate::resource::ResourceContext;
 use crate::spec::{BinaryRowBuilder, DataField, DataFileMeta};
-use crate::table::merge_tree_split_generator::KeyComparator;
+use crate::table::merge_tree_split_generator::{compare_decoded, DecodedKey, KeyComparator};
 use crate::table::sort_merge::{with_level, LookupProvider};
 use crate::table::{DataSplit, Table};
 use crate::{Error, Result};
 use arrow_array::RecordBatch;
 use arrow_row::{RowConverter, SortField};
 use sha2::{Digest, Sha256};
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 struct HistoryFile {
     meta: DataFileMeta,
-    range_compatible: bool,
+    /// The decoded min and max keys when they can prune lookups.
+    range: Option<(DecodedKey, DecodedKey)>,
     identity: tokio::sync::OnceCell<String>,
     vector: Option<crate::DeletionFile>,
 }
@@ -49,6 +49,7 @@ struct LevelLookup {
     cache: Arc<LookupFileCache>,
     keys: Vec<usize>,
     key_fields: Vec<DataField>,
+    key_schema: arrow_schema::SchemaRef,
     converter: Mutex<RowConverter>,
     comparator: Option<KeyComparator>,
     resources: Option<ResourceContext>,
@@ -128,12 +129,16 @@ pub(in crate::table::compact) async fn provider(
             schemas.insert(meta.schema_id, compatible);
             compatible
         };
-        let range_compatible = compatible
-            && comparator.as_ref().is_some_and(|compare| {
-                compare
-                    .compare(&meta.min_key, &meta.max_key)
-                    .is_some_and(|order| !order.is_gt())
-            });
+        let range = comparator
+            .as_ref()
+            .filter(|_| compatible)
+            .and_then(|compare| {
+                Some((
+                    compare.decode(&meta.min_key)?,
+                    compare.decode(&meta.max_key)?,
+                ))
+            })
+            .filter(|(min, max)| !compare_decoded(min, max).is_gt());
         levels
             .entry(meta.level)
             .or_insert_with(|| HistoryLevel {
@@ -143,7 +148,7 @@ pub(in crate::table::compact) async fn provider(
             .files
             .push(HistoryFile {
                 meta,
-                range_compatible,
+                range,
                 identity: tokio::sync::OnceCell::new(),
                 vector: history
                     .data_deletion_files()
@@ -153,15 +158,17 @@ pub(in crate::table::compact) async fn provider(
             });
     }
     for level in levels.values_mut() {
-        if level.files.iter().all(|file| file.range_compatible) {
-            let compare = comparator.as_ref().unwrap();
+        if level.files.iter().all(|file| file.range.is_some()) {
+            fn range(file: &HistoryFile) -> &(DecodedKey, DecodedKey) {
+                file.range.as_ref().unwrap()
+            }
             level
                 .files
-                .sort_by(|a, b| compare.compare(&a.meta.min_key, &b.meta.min_key).unwrap());
-            level.indexed = level.files.windows(2).all(|pair| {
-                compare.compare(&pair[0].meta.max_key, &pair[1].meta.min_key)
-                    == Some(Ordering::Less)
-            });
+                .sort_by(|a, b| compare_decoded(&range(a).0, &range(b).0));
+            level.indexed = level
+                .files
+                .windows(2)
+                .all(|pair| compare_decoded(&range(&pair[0]).1, &range(&pair[1]).0).is_lt());
         }
     }
     let options = table.schema().options().iter().collect::<BTreeMap<_, _>>();
@@ -181,6 +188,7 @@ pub(in crate::table::compact) async fn provider(
             cache,
             keys,
             key_fields,
+            key_schema: schema,
             converter: Mutex::new(converter),
             comparator,
             resources,
@@ -200,8 +208,7 @@ impl LookupProvider for LevelLookup {
             let columns = converter
                 .convert_rows(std::iter::once(parser.parse(key)))
                 .map_err(invalid)?;
-            let schema = crate::arrow::build_target_arrow_schema(&self.key_fields)?;
-            let batch = RecordBatch::try_new(schema, columns).map_err(invalid)?;
+            let batch = RecordBatch::try_new(self.key_schema.clone(), columns).map_err(invalid)?;
             let mut row = BinaryRowBuilder::new(self.key_fields.len() as i32);
             for (index, field) in self.key_fields.iter().enumerate() {
                 if let Some(value) =
@@ -214,15 +221,15 @@ impl LookupProvider for LevelLookup {
             }
             row.build_serialized()
         };
-        let key_comparable = self
+        // Decode the key once for all files it is compared with.
+        let decoded = self
             .comparator
             .as_ref()
-            .is_some_and(|compare| compare.compare(&binary_key, &binary_key).is_some());
+            .and_then(|compare| compare.decode(&binary_key));
         for level in self.levels.values() {
-            let files = if level.indexed && key_comparable {
-                let compare = self.comparator.as_ref().unwrap();
+            let files = if let Some(key) = decoded.as_ref().filter(|_| level.indexed) {
                 let index = level.files.partition_point(|file| {
-                    compare.compare(&file.meta.max_key, &binary_key) == Some(Ordering::Less)
+                    compare_decoded(&file.range.as_ref().unwrap().1, key).is_lt()
                 });
                 level
                     .files
@@ -236,16 +243,9 @@ impl LookupProvider for LevelLookup {
             for file in files {
                 // Old key types may have been promoted. Unverifiable ranges
                 // must not prune a possible history match.
-                if file.range_compatible {
-                    if let Some(compare) = &self.comparator {
-                        if let (Some(min), Some(max)) = (
-                            compare.compare(&file.meta.min_key, &binary_key),
-                            compare.compare(&file.meta.max_key, &binary_key),
-                        ) {
-                            if min.is_gt() || max.is_lt() {
-                                continue;
-                            }
-                        }
+                if let (Some((min, max)), Some(key)) = (&file.range, &decoded) {
+                    if compare_decoded(min, key).is_gt() || compare_decoded(max, key).is_lt() {
+                        continue;
                     }
                 }
                 let identity = file

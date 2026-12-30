@@ -49,6 +49,7 @@ use crate::error::{ConfigInvalidSnafu, Result};
 const METASTORE_FILESYSTEM: &str = "filesystem";
 const METASTORE_REST: &str = "rest";
 const METASTORE_HIVE: &str = "hive";
+const METASTORE_JDBC: &str = "jdbc";
 
 /// Factory for creating Paimon catalogs.
 ///
@@ -56,6 +57,7 @@ const METASTORE_HIVE: &str = "hive";
 /// - `"filesystem"` (default): Creates a [`FileSystemCatalog`]
 /// - `"rest"`: Creates a [`RESTCatalog`]
 /// - `"hive"`: Reads Paimon tables registered in Hive (requires the `hive` feature)
+/// - `"jdbc"`: Uses Java-compatible SQL metadata (requires the `jdbc` feature)
 ///
 /// # Example
 ///
@@ -99,9 +101,15 @@ impl CatalogFactory {
             METASTORE_HIVE => ConfigInvalidSnafu {
                 message: "Hive catalog requires the 'hive' feature",
             }.fail(),
+            #[cfg(feature = "jdbc")]
+            METASTORE_JDBC => Ok(Arc::new(super::JdbcCatalog::new(options).await?)),
+            #[cfg(not(feature = "jdbc"))]
+            METASTORE_JDBC => ConfigInvalidSnafu {
+                message: "JDBC catalog requires the 'jdbc' feature",
+            }.fail(),
             _ => ConfigInvalidSnafu {
                 message: format!(
-                    "Unknown metastore type: '{metastore}'. Available types: {METASTORE_FILESYSTEM}, {METASTORE_REST}, {METASTORE_HIVE}"
+                    "Unknown metastore type: '{metastore}'. Available types: {METASTORE_FILESYSTEM}, {METASTORE_REST}, {METASTORE_HIVE}, {METASTORE_JDBC}"
                 ),
             }
             .fail(),

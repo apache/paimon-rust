@@ -126,6 +126,7 @@ impl BlobReader {
             uri: descriptor.uri().to_string(),
             offset: range.offset(),
             length: range.length(),
+            file_size: None,
             position: 0,
             reader: None,
             limiter: self.limiter.clone(),
@@ -171,6 +172,9 @@ pub struct BlobStream {
     uri: String,
     offset: u64,
     length: Option<u64>,
+    // Only whole-file streams know the physical size. A descriptor may end
+    // in the middle of a shared block and must never truncate that block.
+    file_size: Option<u64>,
     position: u64,
     reader: Option<Arc<dyn FileRead>>,
     limiter: BlobReadLimiter,
@@ -194,6 +198,7 @@ impl BlobStream {
             uri: status.path,
             offset: 0,
             length: Some(status.size),
+            file_size: Some(status.size),
             position: 0,
             reader: None,
             limiter: BlobReadLimiter::new(),
@@ -321,9 +326,15 @@ impl BlobStream {
         let _permits = self.limiter.acquire_read(length, &self.uri).await?;
         // HTTP offsets address decoded bytes. Keep the response across consecutive
         // reads so a decoder does not download the same prefix for every chunk.
-        let reader = match self.reader.take() {
-            Some(reader) => reader,
-            None => {
+        let reader: Arc<dyn FileRead> = match (self.reader.take(), self.file_size) {
+            (Some(reader), _) => reader,
+            (None, Some(size)) => Arc::new(
+                self.file_io
+                    .new_input(&self.uri)?
+                    .reader_with_size(size)
+                    .await?,
+            ),
+            (None, None) => {
                 UriInput::new(&self.file_io, &self.uri)?
                     .reader_for_range(start..start + remaining)
                     .await?

@@ -114,7 +114,17 @@ impl RowRange {
     }
 
     pub fn count(&self) -> i64 {
-        self.to - self.from + 1
+        self.checked_count().unwrap_or(i64::MAX)
+    }
+
+    fn checked_count(&self) -> Option<i64> {
+        self.to.checked_sub(self.from)?.checked_add(1)
+    }
+
+    fn total_count(ranges: &[Self]) -> Option<i64> {
+        ranges.iter().try_fold(0i64, |total, range| {
+            total.checked_add(range.checked_count()?)
+        })
     }
 
     /// Check overlap with an inclusive file range `[file_start, file_end]`.
@@ -566,7 +576,7 @@ struct ColumnUpdateSelection {
 /// Reference: [org.apache.paimon.table.source.DataSplit](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/DataSplit.java)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataSplit {
-    // A PK auto-tag diff is indivisible within a bucket. Only the native
+    // A PK tag diff is indivisible within a bucket. Only the native
     // transport can carry both states, never silently serialize just the end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) diff_before: Option<Arc<Vec<DataSplit>>>,
@@ -576,7 +586,11 @@ pub struct DataSplit {
     /// The reader and the Java wire format only use the binary partition.
     #[cfg(feature = "internal-api")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) partition_spec: Option<Arc<[(String, String)]>>,
+    pub(super) partition_spec: Option<Arc<super::internal::SplitPartition>>,
+    /// Only the schema versions used by this split travel with binding pickles.
+    #[cfg(feature = "internal-api")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) file_columns: Option<Arc<super::internal::SplitFileColumns>>,
     bucket: i32,
     bucket_path: Arc<str>,
     total_buckets: Option<i32>,
@@ -927,21 +941,32 @@ impl DataSplit {
     /// [`Self::row_counts_known`] before presenting it as one.
     pub fn row_count(&self) -> i64 {
         if let Some(ranges) = &self.row_ranges {
-            return ranges.iter().map(RowRange::count).sum();
+            return RowRange::total_count(ranges).unwrap_or(i64::MAX);
         }
         self.data_files
             .iter()
             .filter(|f| f.row_count_known())
-            .map(|f| f.row_count)
-            .sum()
+            .fold(0i64, |sum, file| sum.saturating_add(file.row_count))
     }
 
-    /// Whether every data file in this split carries a real row count.
+    /// Whether every file has a real row count and the total fits in an i64.
     ///
     /// False for splits planned without a manifest (`type=format-table`), where
     /// the only honest answer about row counts is "unknown".
     pub fn row_counts_known(&self) -> bool {
-        self.object_location.is_none() && self.data_files.iter().all(DataFileMeta::row_count_known)
+        if self.object_location.is_some() {
+            return false;
+        }
+        if let Some(ranges) = &self.row_ranges {
+            return RowRange::total_count(ranges).is_some();
+        }
+        self.data_files
+            .iter()
+            .try_fold(0i64, |sum, file| {
+                file.row_count_known().then_some(())?;
+                sum.checked_add(file.row_count)
+            })
+            .is_some()
     }
 
     /// Returns the merged row count if it can be computed.
@@ -1004,7 +1029,7 @@ impl DataSplit {
             {
                 return None;
             }
-            return Some(ranges.iter().map(RowRange::count).sum());
+            return RowRange::total_count(ranges);
         }
         if !self.row_counts_known() {
             return None;
@@ -1932,6 +1957,8 @@ impl DataSplitBuilder {
             partition: Arc::new(partition),
             #[cfg(feature = "internal-api")]
             partition_spec: None,
+            #[cfg(feature = "internal-api")]
+            file_columns: None,
             bucket: self.bucket,
             bucket_path: bucket_path.into(),
             total_buckets: Some(self.total_buckets),
@@ -1955,6 +1982,17 @@ impl Default for DataSplitBuilder {
 
 // ======================= Plan ===============================
 
+// Branches can share data files, snapshot IDs and even schema IDs. Keep the
+// source of a row-tracked scan once per plan, including empty worker plans.
+#[derive(Debug)]
+#[cfg_attr(feature = "internal-api", derive(Serialize, Deserialize))]
+struct RowIdPlanSource {
+    location: String,
+    branch: String,
+    schema_id: i64,
+    fields: Vec<crate::spec::DataField>,
+}
+
 /// Read plan: splits and the snapshot they were planned from.
 ///
 /// Reference: [org.apache.paimon.table.source.PlanImpl](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/table/source/PlanImpl.java)
@@ -1964,6 +2002,17 @@ pub struct Plan {
     pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
+    /// Uniform count observed before manifest entries were packed into splits.
+    #[cfg_attr(feature = "internal-api", serde(skip))]
+    pub(super) snapshot_bucket_count: Option<i32>,
+    #[cfg_attr(
+        feature = "internal-api",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    row_id_source: Option<Arc<RowIdPlanSource>>,
+    // A split transport carries its snapshot ID. The driver owns the read view.
+    #[cfg_attr(feature = "internal-api", serde(skip))]
+    snapshot: Option<Arc<crate::spec::Snapshot>>,
 }
 
 /// Route mutations against complete file groups, as with Java IndexedSplit.dataSplit().
@@ -1976,6 +2025,44 @@ pub fn row_id_plan_for_scan(mut plan: Plan) -> crate::Result<super::RowIdPlan> {
         split.scores = None;
     }
     super::RowIdPlan::from_plan(plan)
+}
+
+/// Return (first ID, last ID, file count, bytes) without cloning file metadata.
+pub(super) fn merge_file_ranges<'a>(
+    files: impl IntoIterator<Item = &'a DataFileMeta>,
+) -> crate::Result<Vec<(i64, i64, i64, i64)>> {
+    let mut ranges = Vec::new();
+    for file in files {
+        let (start, end) = file
+            .row_id_range()
+            .ok_or_else(|| crate::Error::DataInvalid {
+                message: format!(
+                    "First row id or row count is invalid for file '{}'",
+                    file.file_name
+                ),
+                source: None,
+            })?;
+        ranges.push((start, end, file.file_size));
+    }
+    Ok(merge_ranges(&mut ranges))
+}
+
+// Merge overlapping files transitively. Adjacent ranges remain independently rewritable.
+fn merge_ranges(files: &mut [(i64, i64, i64)]) -> Vec<(i64, i64, i64, i64)> {
+    files.sort_unstable();
+    let mut groups = Vec::new();
+    for &(start, end, bytes) in files.iter() {
+        if let Some((_, last, count, size)) = groups.last_mut() {
+            if start <= *last {
+                *last = end.max(*last);
+                *count += 1;
+                *size += bytes;
+                continue;
+            }
+        }
+        groups.push((start, end, 1, bytes));
+    }
+    groups
 }
 
 impl Plan {
@@ -1994,6 +2081,9 @@ impl Plan {
             splits,
             snapshot_id: None,
             scan_stats: super::ScanStats::default(),
+            snapshot_bucket_count: None,
+            row_id_source: None,
+            snapshot: None,
         };
         plan.refresh_final_stats();
         plan.scan_stats.split_candidates_built = plan.splits.len();
@@ -2001,9 +2091,45 @@ impl Plan {
         plan
     }
 
+    pub(super) fn with_row_id_source(mut self, table: &super::Table) -> Self {
+        let schema = table.schema();
+        if schema.core_options().row_tracking_enabled() {
+            self.row_id_source = Some(Arc::new(RowIdPlanSource {
+                location: table.location().to_owned(),
+                branch: table.branch().to_owned(),
+                schema_id: schema.id(),
+                fields: schema.fields().to_vec(),
+            }));
+        }
+        self
+    }
+
+    pub(super) fn matches_row_id_target(&self, table: &super::Table) -> bool {
+        // Plans assembled from standalone splits have no scan source. The writer
+        // still validates their snapshot, bucket paths and file metadata.
+        self.row_id_source.as_ref().is_none_or(|source| {
+            source.location == table.location()
+                && source.branch == table.branch()
+                && source.schema_id == table.schema().id()
+                && source.fields == table.schema().fields()
+        })
+    }
+
     pub(crate) fn with_snapshot_id(mut self, snapshot_id: i64) -> Self {
         self.snapshot_id = Some(snapshot_id);
         self
+    }
+
+    pub(super) fn with_snapshot(mut self, snapshot: Option<crate::spec::Snapshot>) -> Self {
+        self.snapshot = snapshot.map(Arc::new);
+        self
+    }
+
+    /// The read view used by the planner, when available. For incremental
+    /// scans the pinned head can differ from the last event's snapshot ID.
+    /// A plan restored from split metadata alone has no attached read view.
+    pub fn snapshot(&self) -> Option<&crate::spec::Snapshot> {
+        self.snapshot.as_deref()
     }
 
     /// Snapshot selected by the scan, even when pruning leaves no splits.
@@ -2045,6 +2171,21 @@ impl Plan {
         self.scan_stats.splits_after_limit = self.splits.len();
         self.scan_stats.final_files = files;
         self.scan_stats.planned_data_file_bytes = bytes;
+    }
+
+    /// Derive a selection from this scan. Keep the original planning work and
+    /// refresh only the output counters, without copying discarded splits.
+    pub fn with_splits(&self, splits: Vec<DataSplit>) -> Self {
+        let mut plan = Self {
+            splits,
+            snapshot_id: self.snapshot_id,
+            snapshot: self.snapshot.clone(),
+            snapshot_bucket_count: self.snapshot_bucket_count,
+            row_id_source: self.row_id_source.clone(),
+            scan_stats: self.scan_stats.clone(),
+        };
+        plan.refresh_final_stats();
+        plan
     }
 
     /// Transform splits without dropping the snapshot or collected statistics.
@@ -2161,6 +2302,28 @@ mod tests {
             split.row_ranges.as_ref().unwrap(),
             cloned.row_ranges.as_ref().unwrap()
         ));
+    }
+
+    #[test]
+    fn row_id_selection_retains_planning_work_and_counts_only_selected_files() {
+        let scan = Plan::from_splits(
+            Some(1),
+            vec![
+                split(vec![file("a.parquet", 10, Some(0))], true),
+                split(vec![file("b.parquet", 10, Some(10))], true),
+            ],
+        );
+        let routing = row_id_plan_for_scan(scan).unwrap();
+        for ids in [vec![12, 12], vec![]] {
+            let count = usize::from(!ids.is_empty());
+            let selected = routing.select(&arrow_array::Int64Array::from(ids)).unwrap();
+            assert_eq!(selected.snapshot_id(), Some(1));
+            assert_eq!(selected.stats().split_candidates_built, 2);
+            assert_eq!(selected.stats().final_splits, count);
+            assert_eq!(selected.stats().final_files, count);
+            assert_eq!(selected.stats().planned_data_file_bytes, 128 * count as u64);
+        }
+        assert_eq!(routing.plan().stats().final_files, 2);
     }
 
     #[test]
@@ -2372,6 +2535,22 @@ mod tests {
         assert_eq!(filtered.merged_row_count(), None);
         // The physical count stays, as Java's `rowCount` does.
         assert_eq!(filtered.row_count(), 10);
+    }
+
+    #[test]
+    fn split_counts_do_not_wrap_before_plan_aggregation() {
+        let oversized = split(vec![file("a", i64::MAX, None), file("b", 1, None)], true);
+        let indexed = split(vec![file("a", 1, None)], true)
+            .with_selected_row_ranges(vec![RowRange::new(0, i64::MAX)]);
+        let disjoint = split(vec![file("a", 1, None)], true).with_selected_row_ranges(vec![
+            RowRange::new(0, i64::MAX - 1),
+            RowRange::new(i64::MAX, i64::MAX),
+        ]);
+        for split in [oversized, indexed, disjoint] {
+            assert!(!split.row_counts_known());
+            assert_eq!(split.merged_row_count(), None);
+            assert_eq!(split.row_count(), i64::MAX);
+        }
     }
 
     /// A placeholder row count must surface as "unknown", not as a number.
@@ -3432,5 +3611,16 @@ mod tests {
             DataSplit::deserialize_split_v1(&frame),
             Err(crate::Error::DataInvalid { .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod file_range_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_and_adjacent_files() {
+        let mut files = [(2, 3, 20), (0, 1, 10), (1, 2, 30), (4, 5, 40)];
+        assert_eq!(merge_ranges(&mut files), vec![(0, 3, 3, 60), (4, 5, 1, 40)]);
     }
 }

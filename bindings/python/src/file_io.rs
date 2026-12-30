@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod blob_column;
+
+use blob_column::BlobColumn;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -32,6 +35,7 @@ use crate::arrow_input::array_from_pyarrow;
 use crate::blob::{is_serialized_descriptor, PyBlobInputStream};
 use crate::blob_batch::PyBlobBatchReader;
 use crate::catalog::execute;
+use crate::context::complete_storage_options;
 use crate::error::{to_catalog_py_err, to_py_err};
 use crate::read::blob_descriptors::binary_values;
 
@@ -89,9 +93,16 @@ impl PyFileStatus {
     }
 }
 
+// File ranges use a negative length for reads to EOF. Serialized BLOB
+// descriptors keep their stricter -1 sentinel.
+fn file_range(path: String, offset: i64, length: i64) -> BlobDescriptor {
+    BlobDescriptor::new(path, offset, length.max(-1))
+}
+
 /// Extract physical ranges while keeping null rows in the original index space.
 fn append_blob_locations(
     rows: &StructArray,
+    descriptor: impl Fn(String, i64, i64) -> BlobDescriptor,
     ranges: &mut Vec<Option<BlobDescriptor>>,
 ) -> PyResult<()> {
     use arrow::datatypes::{Int32Type, Int64Type};
@@ -117,7 +128,7 @@ fn append_blob_locations(
         if key >= paths.len() || paths.is_null(key) || offsets.is_null(i) || lengths.is_null(i) {
             return Err(invalid());
         }
-        ranges.push(Some(BlobDescriptor::new(
+        ranges.push(Some(descriptor(
             paths.value(key).to_owned(),
             offsets.value(i),
             lengths.value(i),
@@ -132,19 +143,31 @@ fn read_blob_arrays<'py>(
     py: Python<'py>,
     reader: paimon::table::BlobReader,
     arrays: &[ArrayRef],
+    descriptor_columns: &[usize],
 ) -> PyResult<Bound<'py, PyList>> {
+    if descriptor_columns.iter().any(|&i| i >= arrays.len()) {
+        return Err(PyValueError::new_err("BLOB column index out of bounds"));
+    }
+    let columns = py.detach(|| {
+        arrays
+            .iter()
+            .map(BlobColumn::new)
+            .collect::<PyResult<Vec<_>>>()
+    })?;
     let (bodies, inline) = py.detach(|| -> PyResult<_> {
-        let count = arrays.iter().map(|a| a.len()).sum();
+        let count = columns.iter().map(|c| c.values.len()).sum();
         let mut ranges = Vec::with_capacity(count);
         let mut inline = vec![None; count];
-        for array in arrays {
+        for (i, column) in columns.iter().enumerate() {
+            let array = &column.values;
+            let declared = descriptor_columns.contains(&i);
             if let Some(rows) = array.as_struct_opt() {
-                append_blob_locations(rows, &mut ranges)?;
+                append_blob_locations(rows, BlobDescriptor::new, &mut ranges)?;
                 continue;
             }
             for value in binary_values(array)? {
                 let range = match value {
-                    Some(raw) if is_serialized_descriptor(raw) => {
+                    Some(raw) if declared || is_serialized_descriptor(raw) => {
                         Some(BlobDescriptor::deserialize_payload(raw).map_err(to_py_err)?)
                     }
                     Some(raw) if BlobViewStruct::is_blob_view_struct(raw) => {
@@ -170,21 +193,49 @@ fn read_blob_arrays<'py>(
             .map_err(to_py_err)?;
         Ok((bodies, inline))
     })?;
-    PyList::new(
-        py,
-        inline.into_iter().enumerate().map(|(index, raw)| {
-            raw.or_else(|| bodies.get(index)?.as_deref())
-                .map(|bytes| PyBytes::new(py, bytes))
-        }),
-    )
+    let mut values = inline.into_iter().enumerate().map(|(index, raw)| {
+        raw.or_else(|| bodies.get(index)?.as_deref())
+            .map(|bytes| PyBytes::new(py, bytes))
+    });
+    if columns.iter().all(BlobColumn::is_flat) {
+        return PyList::new(py, values);
+    }
+    let out = PyList::empty(py);
+    for column in &columns {
+        column.append(&out, &mut values)?;
+    }
+    Ok(out)
 }
 
 /// A clone of the bound FileIO shares its operator, caches and REST provider.
 #[pyclass(name = "FileIO", module = "pypaimon_rust", frozen)]
 pub(crate) struct PyFileIO(pub(crate) FileIO);
 
+pub(crate) fn path_file_io(
+    location: &str,
+    options: &std::collections::HashMap<String, String>,
+) -> PyResult<FileIO> {
+    FileIO::from_path(location)
+        .and_then(|builder| {
+            builder
+                .with_props(complete_storage_options(options.clone()))
+                .build()
+        })
+        .map_err(to_py_err)
+}
+
 #[pymethods]
 impl PyFileIO {
+    /// Open storage independently of a catalog or table, using only source options.
+    #[staticmethod]
+    #[pyo3(signature = (path, *, options=None))]
+    fn from_path(
+        path: &str,
+        options: Option<std::collections::HashMap<String, String>>,
+    ) -> PyResult<Self> {
+        path_file_io(path, &options.unwrap_or_default()).map(Self)
+    }
+
     /// Open a seekable stream over a serialized BLOB range using this FileIO.
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(
@@ -194,19 +245,26 @@ impl PyFileIO {
     }
 
     /// Read serialized descriptors, mixed binary columns or decoded Arrow locations in input order.
-    #[pyo3(signature = (descriptors, *, parallelism=None))]
+    #[pyo3(signature = (descriptors, *, parallelism=None, descriptor_columns=None))]
     fn read_blobs<'py>(
         &self,
         py: Python<'py>,
         descriptors: &Bound<'py, PyAny>,
         parallelism: Option<usize>,
+        descriptor_columns: Option<Vec<usize>>,
     ) -> PyResult<Bound<'py, PyList>> {
+        let descriptor_columns = descriptor_columns.unwrap_or_default();
         let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
         if let Some(parallelism) = parallelism {
             reader = reader.with_parallelism(parallelism).map_err(to_py_err)?;
         }
         if descriptors.hasattr("__arrow_c_array__")? {
-            return read_blob_arrays(py, reader, &[array_from_pyarrow(descriptors)?]);
+            return read_blob_arrays(
+                py,
+                reader,
+                &[array_from_pyarrow(descriptors)?],
+                &descriptor_columns,
+            );
         }
         let items = descriptors.extract::<Vec<Bound<'_, PyAny>>>()?;
         if let Some(first) = items.first() {
@@ -215,7 +273,7 @@ impl PyFileIO {
                     .iter()
                     .map(array_from_pyarrow)
                     .collect::<PyResult<Vec<_>>>()?;
-                return read_blob_arrays(py, reader, &arrays);
+                return read_blob_arrays(py, reader, &arrays, &descriptor_columns);
             }
         }
         let inputs = items
@@ -242,27 +300,64 @@ impl PyFileIO {
         py.detach(|| PyBlobBatchReader::new(io, inputs, max_buffered_bytes, parallelism))
     }
 
-    /// Read non-null (path, offset, length) tuples in input order. Adjacent
-    /// members share a buffer unless retaining the gaps would be too costly.
-    #[pyo3(signature = (ranges, *, parallelism=None, max_retained_amplification=2.0))]
+    /// Read Arrow locations into a binary array, or tuples into memoryviews.
+    /// Only memoryviews can retain unselected bytes from a shared buffer.
+    #[pyo3(signature = (ranges, *, parallelism=None, max_retained_amplification=None))]
     fn read_ranges<'py>(
         &self,
         py: Python<'py>,
-        ranges: Vec<(String, i64, i64)>,
+        ranges: &Bound<'py, PyAny>,
         parallelism: Option<usize>,
-        max_retained_amplification: f64,
-    ) -> PyResult<Vec<Bound<'py, PyAny>>> {
-        use arrow::array::{Array, UInt8Array};
+        max_retained_amplification: Option<f64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        use arrow::array::{Array, BinaryBuilder, UInt8Array};
         use arrow::pyarrow::ToPyArrow;
         use pyo3::types::PySlice;
         let mut reader = paimon::table::BlobReader::from_file_io(self.0.clone());
         if let Some(n) = parallelism {
             reader = reader.with_parallelism(n).map_err(to_py_err)?;
         }
+        if ranges.hasattr("__arrow_c_array__")? {
+            if max_retained_amplification.is_some() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "max_retained_amplification applies only to tuple ranges",
+                ));
+            }
+            let array = array_from_pyarrow(ranges)?;
+            let rows = array.as_struct_opt().ok_or_else(|| {
+                pyo3::exceptions::PyTypeError::new_err("Expected a struct array of BLOB locations")
+            })?;
+            let output = py.detach(|| {
+                let mut inputs = Vec::with_capacity(rows.len());
+                append_blob_locations(rows, file_range, &mut inputs)?;
+                let bodies = runtime()
+                    .block_on(paimon::table::internal::read_blob_descriptors(
+                        reader, inputs,
+                    ))
+                    .map_err(to_py_err)?;
+                let mut size = 0usize;
+                for body in bodies.iter().flatten() {
+                    size = size.saturating_add(body.len());
+                    if size > i32::MAX as usize {
+                        return Err(PyValueError::new_err(
+                            "Binary output exceeds 32-bit offsets",
+                        ));
+                    }
+                }
+                let mut output = BinaryBuilder::with_capacity(bodies.len(), size);
+                for body in bodies {
+                    output.append_option(body.as_deref());
+                }
+                Ok(output.finish())
+            })?;
+            return output.to_data().to_pyarrow(py);
+        }
+        let max_retained_amplification = max_retained_amplification.unwrap_or(2.0);
+        let ranges = ranges.extract::<Vec<(String, i64, i64)>>()?;
         let count = ranges.len();
         let ranges = ranges
             .into_iter()
-            .map(|(uri, offset, len)| BlobDescriptor::new(uri, offset, len.max(-1)))
+            .map(|(uri, offset, len)| file_range(uri, offset, len))
             .collect();
         let spans = py
             .detach(|| {
@@ -298,7 +393,7 @@ impl PyFileIO {
                 }
             }
         }
-        Ok(result)
+        Ok(PyList::new(py, result)?.into_any())
     }
 
     fn get_file_status(&self, py: Python<'_>, path: &str) -> PyResult<PyFileStatus> {
@@ -334,11 +429,26 @@ impl PyFileIO {
         }
     }
 
-    fn new_input_stream(&self, py: Python<'_>, path: &str) -> PyResult<PyBlobInputStream> {
+    /// A listed file's full size lets each cursor open without another metadata request.
+    #[pyo3(signature = (path, *, file_size=None))]
+    fn new_input_stream(
+        &self,
+        py: Python<'_>,
+        path: &str,
+        file_size: Option<u64>,
+    ) -> PyResult<PyBlobInputStream> {
         if path.ends_with(char::is_whitespace) {
             return Err(PyValueError::new_err("File path ends with whitespace"));
         }
-        let status = self.get_file_status(py, path)?.0;
+        let status = match file_size {
+            Some(size) => FileStatus {
+                size,
+                path: path.to_owned(),
+                is_dir: false,
+                last_modified: None,
+            },
+            None => self.get_file_status(py, path)?.0,
+        };
         if status.is_dir {
             return Err(pyo3::exceptions::PyIsADirectoryError::new_err(status.path));
         }

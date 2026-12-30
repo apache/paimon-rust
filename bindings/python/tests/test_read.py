@@ -27,6 +27,250 @@ from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
 
+def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched, WhenNotMatched
+
+    plan = MergePlan.for_join(
+        pa.schema([(c, pa.int64()) for c in ("id", "a", "b", "limit", "large")]), ["key", "flag", "val", "new", "unused"],
+        {"id": "key"},
+        [WhenMatched.update({"b": A.source_column("val")}, "s.key > t.limit AND s.flag = 's.key' /* t.absent */"),
+         WhenMatched.delete("s.flag = 'delete'"),
+         WhenMatched.update({"a": A.literal(0)})],
+        [WhenNotMatched({"a": A.source_column("new")}, "s.key > 0")],
+    )
+    assert plan.updates.output_schema.names == ["_ROW_ID", "a", "b"]
+    assert plan.updates.target_columns == ["_ROW_ID", "id", "a", "b", "limit"]
+    assert plan.updates.source_columns == ["key", "flag", "val"]
+    assert plan.deletes.target_columns == ["_ROW_ID", "id", "limit"]
+    assert plan.deletes.source_columns == ["key", "flag"]
+    assert plan.inserts.target_columns == ["id"]
+    assert plan.inserts.source_columns == ["key", "new"]
+    assert plan.source_projection == ["key", "flag", "val", "new"]
+
+
+def test_merge_uses_target_field_order_and_first_matching_clause():
+    from pypaimon_rust import MergeAssignment as A, MergeBatchExecution, MergePlan, WhenMatched
+
+    schema = pa.schema([("id", pa.int64()), ("a", pa.int32()), ("b", pa.string())])
+    matched = [WhenMatched.update({"b": A.literal("new")}, "t.id = 1"),
+               WhenMatched.update({"a": A.literal(99)})]
+    plan = MergePlan.for_self_merge(schema, matched)
+    batch = pa.table({"t._ROW_ID": [10, 11], "t.id": [1, 2],
+                      "t.a": pa.array([3, 4], pa.int32()), "t.b": ["x", "y"]})
+    updates = MergeBatchExecution.for_updates(batch.schema, plan.updates.output_schema, matched).execute(batch)
+    assert updates.schema.names == ["_ROW_ID", "a", "b"]
+    assert updates.to_pylist() == [{"_ROW_ID": 10, "a": 3, "b": "new"}, {"_ROW_ID": 11, "a": 99, "b": "y"}]
+
+
+def test_merge_projections_drive_prejoined_execution():
+    from pypaimon_rust.datafusion import (
+        MergeAssignment as A, MergeBatchExecution, MergePlan, MergeProjection, WhenMatched, WhenNotMatched,
+    )
+
+    value = pa.field("value", pa.int32(), nullable=False, metadata={"field": "keep"})
+    target = pa.schema([("id", pa.int64()), value], metadata={"table": "keep"})
+    matched = [WhenMatched.update({"value": A.source_column("v")}, "s.v > 0"), WhenMatched.delete()]
+    inserts = [WhenNotMatched({"id": A.source_column("k"), "value": A.source_column("v")})]
+    plan = MergePlan.for_join(target, ["k", "v", "unused"], {"id": "k"}, matched, inserts)
+    row_id = pa.field("_ROW_ID", pa.int64(), nullable=False)
+    assert isinstance(plan.updates, MergeProjection)
+    assert plan.updates.output_schema.equals(pa.schema([row_id, value]), check_metadata=True)
+    assert plan.deletes.output_schema == pa.schema([row_id])
+    assert plan.inserts.output_schema.equals(target, check_metadata=True)
+    assert plan.inserts.target_columns == ["id"]
+    assert plan.deletes.source_columns == ["k", "v"]
+    assert plan.source_projection == ["k", "v"]
+
+    joined = pa.table({"t._ROW_ID": [10, 11], "t.id": [1, 2], "s.k": [1, 2],
+                       "s.v": pa.array([3, -1], pa.int32())})
+    source = pa.table({"s.k": [42], "s.v": pa.array([8], pa.int32())})
+    updated = MergeBatchExecution.for_updates(
+        input_schema=joined.schema, output_schema=plan.updates.output_schema, when_matched=matched,
+    ).execute(joined)
+    deleted = MergeBatchExecution.for_deletes(input_schema=joined.schema, when_matched=matched).execute(joined)
+    inserted = MergeBatchExecution.for_inserts(
+        input_schema=source.schema, output_schema=plan.inserts.output_schema, when_not_matched=inserts,
+    ).execute(source)
+    for rows, projection in [(updated, plan.updates), (deleted, plan.deletes), (inserted, plan.inserts)]:
+        assert rows.schema.equals(projection.output_schema, check_metadata=True)
+    assert updated.to_pylist() == [{"_ROW_ID": 10, "value": 3}]
+    assert deleted.to_pylist() == [{"_ROW_ID": 11}]
+    assert inserted.to_pylist() == [{"id": 42, "value": 8}]
+
+
+def test_merge_matched_actions_share_one_ordered_evaluation():
+    from pypaimon_rust.datafusion import MergeAssignment as A, MergeBatchExecution, WhenMatched
+
+    schema = pa.schema([("_ROW_ID", pa.int64()), ("value", pa.int64())])
+    calls = []
+
+    def assign(batch):
+        calls.extend(batch["s.v"].to_pylist())
+        return batch["s.v"]
+
+    clauses = [WhenMatched.delete("s.v < 0"), WhenMatched.update({"value": A.function(assign)}, "s.v != 0")]
+    joined = pa.table({"t._ROW_ID": [1, 2, 3, 1], "s.v": [4, -2, None, 0]})
+    op = MergeBatchExecution.for_matched(joined.schema, schema, clauses)
+    updates, deletes = op.execute(joined)
+    assert updates.schema == schema
+    assert updates.to_pylist() == [{"_ROW_ID": 1, "value": 4}]
+    assert deletes.equals(pa.array([2]))
+    assert calls == [4]
+    empty, ids = op.execute(joined.slice(0, 0))
+    assert empty.schema == schema and empty.num_rows == 0
+    assert ids.type == pa.int64() and not len(ids)
+    for a, b in [(1, -1), (-1, -1), (1, 1)]:
+        batch = pa.table({"t._ROW_ID": pa.chunked_array([[7], [7]]), "s.v": [a, b]})
+        with pytest.raises(ValueError, match="multiple source rows"):
+            op.execute(batch)
+
+
+def test_merge_plan_omits_inactive_branches():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched, WhenNotMatched
+
+    schema = pa.schema([("a", pa.int32()), ("b", pa.int64())])
+    update = MergePlan.for_self_merge(schema, [WhenMatched.update({"b": A.literal(1)})])
+    assert update.deletes is update.inserts is None
+    assert update.updates.target_columns == ["_ROW_ID"]
+    delete = MergePlan.for_join(schema, ["k"], {"a": "k"}, [WhenMatched.delete()], [])
+    assert delete.updates is delete.inserts is None
+    insert = MergePlan.for_join(schema, ["k", "v"], {"a": "k"}, [],
+                                [WhenNotMatched({"b": A.source_column("v")})])
+    assert insert.updates is insert.deletes is None
+    assert insert.inserts.source_columns == ["k", "v"]
+
+
+def test_merge_empty_update_still_precedes_delete():
+    from pypaimon_rust import MergeBatchExecution, MergePlan, WhenMatched
+
+    matched = [WhenMatched.update({}, "t.v = 1"), WhenMatched.delete()]
+    plan = MergePlan.for_self_merge(pa.schema([("v", pa.int64())]), matched)
+    assert plan.updates is None
+    assert plan.deletes.target_columns == ["_ROW_ID", "v"]
+    batch = pa.table({"t._ROW_ID": [10, 11], "t.v": [1, 2]})
+    assert MergeBatchExecution.for_deletes(batch.schema, matched).execute(batch).to_pylist() == [{"_ROW_ID": 11}]
+
+
+def test_merge_plan_validates_references_at_planning_time():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched
+
+    schema = pa.schema([("id", pa.int64()), ("v", pa.int32())])
+    for on, action, error in [
+        ({}, WhenMatched.delete(), "join keys"),
+        ({"missing": "k"}, WhenMatched.delete(), "target column"),
+        ({"id": "missing"}, WhenMatched.delete(), "source column"),
+        ({"id": "k"}, WhenMatched.update({}, "s.missing > 1"), "source column"),
+        ({"id": "k"}, WhenMatched.update({"v": A.source_column("missing")}), "source column"),
+        ({"id": "k"}, WhenMatched.delete("t.missing > 1"), "target column"),
+    ]:
+        with pytest.raises(ValueError, match=error):
+            MergePlan.for_join(schema, ["k"], on, [action], [])
+    with pytest.raises(TypeError):
+        MergePlan.for_self_merge(schema, [WhenMatched.delete()], when_not_matched=[])
+
+
+def test_merge_join_can_target_virtual_row_id():
+    from pypaimon_rust import MergeAssignment, MergeBatchExecution, MergePlan, WhenMatched, WhenNotMatched
+
+    schema = pa.schema([("v", pa.int64())], metadata={"table": "keep"})
+    inserts = [WhenNotMatched({"v": MergeAssignment.literal(1)})]
+    for target in [schema, schema.append(pa.field("_ROW_ID", pa.int64()))]:
+        plan = MergePlan.for_join(target, ["r"], {"_ROW_ID": "r"}, [WhenMatched.delete()], inserts)
+        assert plan.deletes.target_columns == ["_ROW_ID"]
+        assert plan.deletes.source_columns == ["r"]
+        assert plan.inserts.output_schema.equals(schema, check_metadata=True)
+        rows = pa.table({"s.r": [3]})
+        insert = MergeBatchExecution.for_inserts(rows.schema, plan.inserts.output_schema, inserts)
+        assert insert.execute(rows).to_pylist() == [{"v": 1}]
+        with pytest.raises(ValueError, match="_ROW_ID"):
+            MergePlan.for_self_merge(target, [WhenMatched.update({"_ROW_ID": MergeAssignment.literal(1)})])
+    with pytest.raises(ValueError, match="source column"):
+        MergePlan.for_join(schema, ["r"], {"v": "_ROW_ID"}, [WhenMatched.delete()], [])
+    with pytest.raises(ValueError, match="unknown"):
+        MergePlan.for_join(schema, ["r"], {"v": "r"}, [],
+                           [WhenNotMatched({"unknown": MergeAssignment.literal(0)})])
+
+
+def test_merge_plan_disables_pruning_for_literals_outside_the_field_range():
+    from pypaimon_rust import MergePlan, WhenMatched
+
+    for bits in (8, 16, 32):
+        schema = pa.schema([("v", getattr(pa, f"int{bits}")())])
+        limit = 1 << (bits - 1)
+        valid = WhenMatched.delete(f"s.v < {limit - 1}")
+        assert MergePlan.for_self_merge(schema, [valid]).scan_predicate["literals"] == [limit - 1]
+        for sql in (f"s.v < {limit}", f"t.v IN (0, {limit})", f"s.v BETWEEN 0 AND {limit}",
+                    f"t.v > {-limit - 1}"):
+            plan = MergePlan.for_self_merge(schema, [valid, WhenMatched.delete(sql)])
+            assert plan.scan_predicate is None
+
+
+def test_merge_plan_self_scan_combines_aliases_without_calling_functions():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched
+
+    def callback(_):
+        pytest.fail("planning must not evaluate SET expressions")
+
+    fields = ["a", "b", "input", "flag", "large"]
+    schema = pa.schema([(name, pa.int64()) for name in fields])
+    matched = [WhenMatched.update({"b": A.function(callback), "a": A.source_column("b")},
+                                  "s.flag AND t._ROW_ID > 0"), WhenMatched.delete()]
+    plan = MergePlan.for_self_merge(schema, matched, ["input"])
+    assert plan.inserts is None
+    assert plan.source_projection == plan.updates.source_columns == plan.deletes.source_columns == []
+    assert plan.updates.target_columns == ["_ROW_ID", "b", "input", "flag"]
+    assert plan.deletes.target_columns == ["_ROW_ID", "flag"]
+    assert MergePlan.for_self_merge(schema, matched).updates.target_columns == ["_ROW_ID"] + fields
+
+
+def test_merge_plan_prunes_only_fully_translatable_self_scans():
+    from pypaimon_rust import MergePlan, WhenMatched
+
+    schema = pa.schema([("UserID", pa.int32()), ("flag", pa.bool_()), ("text", pa.string())])
+
+    def predicate(*conditions):
+        return MergePlan.for_self_merge(schema, [WhenMatched.delete(c) for c in conditions]).scan_predicate
+
+    result = predicate("t.UserID IN (1, 3) AND s.flag = true", "s.text = 't.id'")
+    assert result["method"] == "or"
+    first, second = result["children"]
+    assert first["method"] == "and"
+    assert first["children"][0] == dict(method="in", field="UserID", index=0, literals=[1, 3])
+    assert first["children"][1]["literals"] == [True]
+    assert second["literals"] == ["t.id"]
+    assert predicate("s.flag = true", None) is None
+    assert predicate("s.flag = t.flag") is None
+    assert predicate("s.UserID = 1", "s.text LIKE 'x%'") is None
+
+
+def test_merge_nested_inputs_and_escaped_literals():
+    from pypaimon_rust import MergeBatchExecution, MergePlan, WhenMatched
+
+    rows = pa.table({"t._ROW_ID": [11, 22], "t.addr": [{"city": 1}, {"city": 2}],
+                     "s.arr": [[1], [2]], "t.text": ["a'b", "a''b"]})
+    for sql, column in [('t.addr.city = 2', 't.addr'), ('"t.addr".city = 2', 't.addr'),
+                        ('s.arr[1] = 2', 's.arr'), ("t.text = 'a''''b'", 't.text')]:
+        plan = MergePlan.for_join(pa.schema([(c, pa.int32()) for c in ("id", "addr", "text")]),
+                         ["key", "arr"], {"id": "key"},
+                         [WhenMatched.delete(sql)], [])
+        assert plan.deletes.target_columns == ["_ROW_ID", "id"] + ([column[2:]] if column.startswith("t.") else [])
+        assert plan.deletes.source_columns == (["key", "arr"] if column == "s.arr" else ["key"])
+        delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
+        assert delete.execute(rows)["_ROW_ID"].to_pylist() == [22]
+
+
+@pytest.mark.parametrize("alias", ["s", "t"])
+def test_merge_subquery_alias_does_not_capture_outer_rows(alias):
+    from pypaimon_rust import MergeBatchExecution, MergePlan, WhenMatched
+
+    rows = pa.table({"t._ROW_ID": [11, 22], "t.key": [2, 1]})
+    sql = f"EXISTS (SELECT 1 FROM (VALUES (1)) AS {alias}(id) WHERE {alias}.id = 2)"
+    plan = MergePlan.for_join(pa.schema([("key", pa.int64())]), ["id"], {"key": "id"}, [WhenMatched.delete(sql)], [])
+    assert plan.deletes.target_columns == ["_ROW_ID", "key"]
+    delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
+    assert delete.execute(rows).num_rows == 0
+
+
 def test_read_arrow_schema_preserves_declared_nullability():
     fields = [
         {"id": 0, "name": "id", "type": "INT NOT NULL"},
@@ -48,6 +292,155 @@ def _make_table_with_data(warehouse):
     return catalog.get_table("rdb.t")
 
 
+def test_python_read_options_are_resolved_by_the_reader(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    with pytest.raises(ValueError, match="latest-delta"):
+        table.copy({"scan.mode": "latest-delta"}).new_read_builder().new_stream_scan()
+    for option in ("0", "-1", "invalid"):
+        builder = table.copy({"read.parallelism": option}).new_read_builder()
+        reader = builder.new_read()
+        with pytest.raises(ValueError, match="read.parallelism"):
+            reader.read_arrow([])
+        plan = builder.new_scan().plan()
+        with pytest.raises(ValueError, match="read.parallelism"):
+            reader.read_plans([plan])
+        stream = reader.read_arrow(plan, parallelism=1)
+        assert pa.RecordBatchReader.from_stream(stream).read_all().num_rows == 3
+        stream, = reader.read_plans([plan], parallelism=1)
+        assert pa.RecordBatchReader.from_stream(stream).read_all().num_rows == 3
+
+
+def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT) WITH ('bucket'='2', 'bucket-key'='id')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1), (2), (3)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    scan = table.new_read_builder().new_scan()
+    plan = scan.plan()
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (99)")
+    buckets = plan.group_by_bucket()
+    assert set(buckets) == set(plan.group_by_bucket())
+    for part in (plan[:1], plan.split_by_size(2)[0]):
+        grouped = part.group_by_bucket()
+        assert sorted(path for bucket in grouped.values() for path in bucket.file_paths()) == sorted(part.file_paths())
+    assert sum(map(len, buckets.values())) == len(plan) > 0
+    assert sorted(path for part in buckets.values() for path in part.file_paths()) == sorted(plan.file_paths())
+    for bucket, part in buckets.items():
+        assert part.snapshot_id() == plan.snapshot_id()
+        assert part.snapshot().id() == plan.snapshot_id()
+        assert part.stats().final_splits == len(part)
+        assert part.stats().split_candidates_built == plan.stats().split_candidates_built
+        assert all(split.bucket() == bucket for split in part.splits())
+    assert len(scan.plan().file_paths()) > len(plan.file_paths())
+    with pytest.raises(ValueError, match="fixed positive"):
+        _make_table_with_data(str(tmp_path / "unbucketed")).new_read_builder().new_scan().plan().group_by_bucket()
+
+
+def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT PRIMARY KEY, v STRING) WITH ('bucket'='2')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 'a'), (2, 'b')")
+    scan = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder().new_scan()
+    plan = scan.plan()
+    selected = GlobalIndexResult.from_splits(plan.snapshot_id(), plan.splits())
+    with pytest.raises(ValueError, match="split-based"):
+        scan.with_global_index_result(selected).plan().group_by_bucket()
+
+
+def test_split_min_max_reuses_one_captured_plan(tmp_path):
+    import pickle
+
+    table = _make_table_with_data(str(tmp_path))
+    plan = table.new_read_builder().new_scan().plan()
+    assert plan.split_min_max("id") == [(1, 3)]
+    assert len(plan.splits()) == 1
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (99, 'z')")
+    assert plan.split_min_max("name") == [("a", "c")]
+    assert plan[:].split_min_max("id") == [(1, 3)]
+    assert plan.split_by_size(1)[0].split_min_max("id") == [(1, 3)]
+    with pytest.raises(ValueError, match="Unknown column"):
+        plan.split_min_max("missing")
+    restored = pickle.loads(pickle.dumps(plan))
+    assert restored.file_paths() == plan.file_paths()
+    with pytest.raises(ValueError, match="live scan plan"):
+        restored.split_min_max("id")
+
+
+def test_split_min_max_keeps_unknown_splits_in_plan_order(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (p INT, v INT) PARTITIONED BY (p) "
+            "WITH ('metadata.stats-mode'='full')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 9), (1, 7), (2, NULL), (3, 4)")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder()
+    plan = builder.new_scan().plan()
+    assert len(plan) == 3
+    read = builder.new_read()
+    partitions = [read.read([split])[0].column("p")[0].as_py() for split in plan.splits()]
+    expected = {1: (7, 9), 2: None, 3: (4, 4)}
+    assert plan.split_min_max("v") == [expected[p] for p in partitions]
+
+
+def test_split_min_max_preserves_types_and_unknown_ranges(tmp_path):
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (d DATE, n DECIMAL(9,2), t TIMESTAMP(6), absent INT) "
+            "WITH ('metadata.stats-mode'='full')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES "
+            "(DATE '2025-08-22', 1234.56, TIMESTAMP '2026-01-01 00:00:01.123456', NULL)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    plan = table.new_read_builder().new_scan().plan()
+    for column, value in [("d", date(2025, 8, 22)), ("n", Decimal("1234.56")),
+                          ("t", datetime(2026, 1, 1, 0, 0, 1, 123456))]:
+        assert plan.split_min_max(column) == [(value, value)]
+    assert plan.split_min_max("absent") == [None]
+    empty = table.new_read_builder().with_limit(0).new_scan().plan()
+    assert len(empty) == 0
+    assert empty.split_min_max("d") == []
+
+
+def test_split_min_max_skips_trimmed_orc_char_primary_key(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (c CHAR(4) PRIMARY KEY, v INT) WITH ('bucket'='1', 'file.format'='orc')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES ('AB  ', 1)")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder()
+    plan = builder.new_scan().plan()
+    assert plan.split_min_max("c") == [None]
+    values = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+    assert values["c"].to_pylist() == ["AB"]
+
+
+def test_split_min_max_skips_non_key_merge_values(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT PRIMARY KEY, v INT) WITH ('bucket'='1')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 10), (2, 20)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    plan = table.new_read_builder().new_scan().plan()
+    assert plan.split_min_max("id") == [(1, 2)]
+    assert plan.split_min_max("v") == [None]
+
+
 def _make_variant_table_with_data(warehouse):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": warehouse})
@@ -62,6 +455,14 @@ def _make_variant_table_with_data(warehouse):
         """
     )
     return PaimonCatalog({"warehouse": warehouse}).get_table("vdb.t")
+
+
+def _public_fields(obj):
+    return {
+        name: getattr(obj, name)
+        for name in dir(obj)
+        if not name.startswith("_") and not callable(getattr(obj, name))
+    }
 
 
 @pytest.mark.parametrize("limit,split_count", [(None, 1), (0, 0), (1, 1)])
@@ -79,6 +480,19 @@ def test_scan_statistics_preserve_normal_planning(limit, split_count):
         assert stats.manifest_entries_read == (0 if limit == 0 else 1)
         assert stats.final_splits == stats.final_files == split_count
         assert stats.limit == limit
+        empty = pickle.loads(pickle.dumps(plan[:0]))
+        assert empty.stats().manifest_entries_read == stats.manifest_entries_read
+        assert empty.stats().limit == limit
+        assert empty.stats().final_splits == empty.stats().splits_after_limit == 0
+        assert empty.stats().final_files == empty.stats().planned_data_file_bytes == 0
+        if split_count:
+            task, = plan.split_by_size(2)
+            assert task.stats().to_dict() == stats.to_dict()
+        counters = stats.to_dict()
+        assert counters == _public_fields(stats)
+        assert counters["limit_early_stopped"] is stats.limit_early_stopped
+        counters.clear()
+        assert stats.to_dict()["limit"] == limit
         if limit == 0:
             assert stats.split_candidates_built == 0
             assert stats.limit_early_stopped
@@ -455,7 +869,40 @@ def test_index_captured_row_id_selections():
         plan = builder.new_scan().plan()
         splits = plan.splits()
         index = pickle.loads(pickle.dumps(RowIdReadIndex(plan)))
+        repeated = Plan(plan.snapshot_id(), splits * 5)
+        assert repeated[-1].serialize() == splits[-1].serialize()
+        assert [s.serialize() for s in repeated[::-2]] == [s.serialize() for s in (splits * 5)[::-2]]
+        assert repeated[:0].snapshot_id() == plan.snapshot_id()
+        assert repeated[:0].split_by_size(2) == []
+        assert repeated[:0].estimated_size() == 0
+        assert len(repeated.split_by_size(len(repeated) + 1)) == len(repeated)
+        with pytest.raises(IndexError):
+            repeated[len(repeated)]
+        with pytest.raises(ValueError, match="positive"):
+            repeated.split_by_size(0)
+        tasks = pickle.loads(pickle.dumps(repeated.split_by_size(2)))
+        assert len(tasks) == 2 and all(task.snapshot_id() == plan.snapshot_id() for task in tasks)
+        assert sum(map(len, tasks)) == len(repeated)
+        assert sum(task.estimated_size() for task in tasks) == 5 * plan.estimated_size()
+        assert sorted(path for task in tasks for path in task.file_paths()) == sorted(plan.file_paths() * 5)
+        assert plan.merged_row_count() == 3
         assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
+        reader = table.new_read_builder().with_projection(["name", "_ROW_ID"]).new_read()
+        ids = pa.array([1, 3, 2, 0, 2]).slice(1)
+        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
+        assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
+        assert list(reader.read_row_ids(index, ids.slice(0, 0))) == []
+        with pytest.raises(KeyError, match="outside Dataset: 1"):
+            reader.read_row_ids(index, pa.array([0, 1]))
+        # The captured index contains row 0 but the reader can still filter it out.
+        filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
+                    .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
+            filtered.new_read().read_row_ids(index, pa.array([0, 2, 0]))
+        with pytest.raises(KeyError, match="outside Dataset: 9"):
+            reader.read_row_ids(index, pa.array([9, 9]))
+        with pytest.raises(ValueError, match="projection"):
+            builder.new_read().read_row_ids(index, ids)
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
         assert ids.equals(pa.array([3, 2, 0, 2]))
@@ -501,6 +948,20 @@ def test_index_captured_row_id_selections():
         assert pickle.loads(pickle.dumps(deleted)).position_count() is None
 
 
+def test_indexed_read_checks_membership_before_opening_data_files(tmp_path):
+    table = _make_append_position_table(str(tmp_path), row_tracking=True)
+    builder = table.new_read_builder().with_projection(["id", "_ROW_ID"])
+    plan = builder.new_scan().plan()
+    index = RowIdReadIndex(plan)
+    assert 0 in index and 9 not in index
+    files = list(tmp_path.rglob("*.parquet"))
+    assert files
+    for path in files:
+        path.rename(path.with_suffix(".hidden"))
+    with pytest.raises(KeyError, match="outside Dataset: 9"):
+        builder.new_read().read_row_ids(index, pa.array([0, 9]))
+
+
 def test_row_id_take_indices():
     take = RowIdReadIndex.take_indices
     found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
@@ -508,8 +969,8 @@ def test_row_id_take_indices():
     assert found.take(take(found, requested)).equals(requested)
     empty = pa.array([], type=pa.int64())
     assert take(empty, empty).equals(empty)
-    with pytest.raises(RuntimeError, match="disappeared"):
-        take(found, pa.array([0]))
+    with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
+        take(pa.array([2]), pa.array([9, 0, 2, 9, 1, 0]))
     with pytest.raises(RuntimeError, match="Duplicate"):
         take(pa.array([4, 4]), pa.array([4]))
     with pytest.raises(RuntimeError, match="Null"):
@@ -629,7 +1090,11 @@ def test_primary_key_sequence_metadata_does_not_require_row_tracking():
         result = pa.Table.from_batches(builder.new_read().read(builder.new_scan().plan().splits()))
         assert result.to_pylist() == [{"id": 2, "_SEQUENCE_NUMBER": 1}]
         ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 33)")
-        overlap = table.new_read_builder().new_scan().plan().splits()[0]
+        plan = table.new_read_builder().new_scan().plan()
+        assert plan.row_count_upper_bound() == 3
+        assert plan.merged_row_count() is None
+        assert plan[:0].row_count_upper_bound() == 0
+        overlap = plan.splits()[0]
         assert overlap.row_count() == 3
         assert overlap.merged_row_count() is None
 
@@ -646,6 +1111,10 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
         ctx.sql("""INSERT INTO paimon.rdb.tracked VALUES
             (4, 'b'), (5, 'b'), (6, 'b')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.tracked")
+        scan = table.new_read_builder().with_projection(["id"]).with_limit(1).new_scan()
+        assert scan.file_group_ranges() == [(0, 2), (3, 5)]
+        selected = table.new_read_builder().with_partition_spec({"pt": "b"}).new_scan()
+        assert selected.file_group_ranges() == [(3, 5)]
         builder = table.new_read_builder().with_row_ranges([(3, 4)])
 
         plan = builder.new_scan().plan()
@@ -2570,6 +3039,15 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
         table.new_read_builder().new_indexed_lookup(key)
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
     assert restored.plan([needle]).snapshot_id() == pinned
+    dtype = pa.int32() if key == "id" else pa.string()
+    keys = pa.array([None, needle, needle], type=dtype)
+    with pytest.raises(ValueError, match="null"):
+        lookup.plan(keys)
+    assert not lookup.plan(keys.slice(0, 0)).splits()
+    arrow_plan = restored.plan(keys.slice(1))
+    assert arrow_plan.snapshot_id() == pinned
+    reader = table.new_read_builder().new_read()
+    assert pa.Table.from_batches(reader.read(arrow_plan.splits()))[key].to_pylist() == [needle, needle]
     plan = lookup.plan([needle, needle])
     assert plan.snapshot_id() == pinned
     batches = table.new_read_builder().new_read().read(plan.splits())
@@ -2940,3 +3418,40 @@ def test_export_arrow_stream_renames_by_position(tmp_path):
             assert data.column_names == ["_row_kind", "id", "id"]
             assert data.column(1).equals(data.column(2))
             assert data.column(1).to_pylist() == ([1, 2, 3] if splits else [])
+
+
+def test_plan_summary_uses_only_selected_splits(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    plan = table.new_read_builder().new_scan().plan()
+    summary = plan.summary()
+    assert summary.file_count == summary.split_count == 1
+    assert summary.estimated_row_count == summary.estimated_merged_row_count == 3
+    assert summary.total_file_size == plan[0].total_size()
+    assert summary.split_size_p50 == summary.split_size_p95 == summary.total_file_size
+    assert summary.level_histogram == {0: 1}
+    assert summary.deletion_file_count == summary.splits_with_deletion_vectors == 0
+    assert summary.splits_raw_convertible == 1
+    assert not summary.has_auth
+    fields = summary.to_dict()
+    assert fields == _public_fields(summary)
+    fields["level_histogram"].clear()
+    assert summary.to_dict()["level_histogram"] == {0: 1}
+    empty = plan[:0].summary()
+    assert empty.split_count == empty.total_file_size == empty.split_size_p95 == 0
+    assert empty.estimated_row_count == 0
+    assert empty.estimated_merged_row_count is None
+    assert empty.to_dict()["estimated_merged_row_count"] is None
+    assert not empty.level_histogram
+
+
+def test_plan_summary_distinguishes_unknown_counts_from_empty_plans(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT) WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES (1), (2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    summary = table.new_read_builder().new_scan().plan().summary()
+    assert summary.file_count > 0
+    assert summary.estimated_row_count is None
+    assert summary.estimated_merged_row_count is None

@@ -28,6 +28,7 @@ crate-type = ["cdylib"]
 doc = false
 
 [features]
+jdbc = ["paimon/jdbc"]
 vortex = ["paimon-datafusion/vortex"]
 
 [dependencies]
@@ -44,6 +45,7 @@ num-traits = "0.2"
 paimon = { path = "../../crates/paimon", features = ["storage-all", "internal-api", "hive"] }
 paimon-datafusion = { path = "../../crates/integrations/datafusion" }
 paimon-vindex-core = "0.7.0"
+percent-encoding = "2"
 pyo3 = { version = "0.29", features = ["abi3-py310", "chrono"] }
 pythonize = "0.29"
 roaring = "0.11"

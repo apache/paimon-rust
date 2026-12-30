@@ -17,7 +17,7 @@
 
 //! Audit scan wrapper: retain row versions and only forward safe pruning.
 
-use super::{ScanTable, TableScan, TableScanKind};
+use super::{ScanTable, SplitConsumer, TableScan, TableScanKind};
 use crate::spec::{DataField, MergeEngine};
 use crate::table::kv_file_reader::retain_primary_key_conjuncts;
 use crate::table::merge_tree_split_generator::{merge_tree_split_for_batch, KeyComparator};
@@ -149,8 +149,14 @@ impl<'a> AuditLogScan<'a> {
         // Full-file scans normally ignore scan.bucket for maintenance. Audit
         // reads still need the user's bucket selection while retaining L0.
         let mut plan = match bucket {
-            Some(bucket) => self.scan.clone().with_bucket(bucket)?.plan().await?,
-            None => self.scan.plan().await?,
+            Some(bucket) => {
+                self.scan
+                    .clone()
+                    .with_bucket(bucket)?
+                    .plan_for(SplitConsumer::AuditLog)
+                    .await?
+            }
+            None => self.scan.plan_for(SplitConsumer::AuditLog).await?,
         };
         // Incremental splits already describe physical events. Regrouping by
         // key would collapse versions and lose the streaming marker.

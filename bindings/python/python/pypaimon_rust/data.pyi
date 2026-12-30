@@ -23,6 +23,10 @@ from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
 
+def rebatch(batches: Iterable[pyarrow.RecordBatch], batch_size: int) -> Iterator[pyarrow.RecordBatch]:
+    """Preserve row order and emit up to batch_size rows, respecting Arrow offset limits."""
+    ...
+
 def shuffle_batches(
     batches: Iterable[pyarrow.RecordBatch], buffer_size: int, seed: Union[int, str], *,
     batch_size: Optional[int] = None,
@@ -38,8 +42,8 @@ def shuffle_rows(rows: Iterable[_T], buffer_size: int, seed: Union[int, str]) ->
     """Stream objects in the same seeded order as shuffle_batches."""
     ...
 
-def contains_blob_descriptor(column: pyarrow.Array) -> bool:
-    """Whether any binary value has a BLOB or video-frame descriptor header."""
+def contains_blob_descriptor(column: Union[bytes, pyarrow.Array]) -> bool:
+    """Check a byte string or any element of a binary array for a BLOB or video-frame header."""
     ...
 
 def deserialize_blob_descriptors(column: pyarrow.Array) -> pyarrow.StructArray:
@@ -81,6 +85,11 @@ class VideoFrameDescriptor:
     def serialize(self) -> bytes: ...
     @staticmethod
     def deserialize(value: bytes) -> "VideoFrameDescriptor": ...
+
+def video_frame_descriptors(uri: str, offset: int, length: int,
+                            frame_indices: pyarrow.Int64Array) -> pyarrow.LargeBinaryArray:
+    """Encode one video payload's frame ordinals in input order, including repeats."""
+    ...
 
 class VideoFormatWriter:
     """Own an output stream and pack encoded videos without decoding them.

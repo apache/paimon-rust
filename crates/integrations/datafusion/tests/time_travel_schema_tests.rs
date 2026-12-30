@@ -136,6 +136,7 @@ async fn test_time_travel_on_quoted_table_name_with_spaces() {
             "VERSION AS OF 1",
             "FOR VERSION AS OF 1",
             "TIMESTAMP AS OF '2099-01-01 00:00:00'",
+            "FOR TIMESTAMP AS OF '2099-01-01 00:00:00'",
         ] {
             let sql = format!(r#"SELECT id FROM{separator}paimon.default."with space" {clause}"#);
             let batches = sql_context
@@ -647,6 +648,35 @@ async fn test_time_travel_preserves_string_view_setting() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_for_timestamp_as_of() {
+    let (tmp, ctx) = setup_evolved_table().await;
+    backdate_first_snapshot(&tmp);
+    for sql in [
+        "SELECT * FROM t FOR TIMESTAMP AS OF '1970-01-03 00:00:00' WHERE id = 1",
+        "SELECT * FROM paimon.default.t for timestamp as of '1970-01-03 00:00:00' AS a WHERE a.id = 1",
+        "SELECT * FROM t /* snapshot */ TIMESTAMP AS OF '1970-01-03 00:00:00' WHERE id = 1",
+        "SELECT * FROM t -- snapshot of t\nFOR TIMESTAMP AS OF '1970-01-03 00:00:00' WHERE id = 1",
+    ] {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(column_names(&batches), vec!["id", "name"], "{sql}");
+        assert_eq!(total_rows(&batches), 1, "{sql}");
+    }
+
+    let batches = ctx
+        .sql(
+            "SELECT a.*, b.age FROM t FOR TIMESTAMP AS OF '1970-01-03 00:00:00' a \
+             JOIN t FOR VERSION AS OF 2 b ON a.id = b.id",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(column_names(&batches), vec!["id", "name", "age"]);
+    assert_eq!(total_rows(&batches), 3);
 }
 
 #[tokio::test]

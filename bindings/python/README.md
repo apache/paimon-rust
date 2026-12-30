@@ -179,6 +179,12 @@ scan = read_builder.new_scan()
 plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
+# Inspect planned files without loading their key or value statistics.
+for split in plan.splits():
+    print(split.bucket(), split.partition(), split.estimated_size())
+    for file in split.files():
+        print(file.path, file.file_size, file.row_count, file.schema_id)
+
 # Stream batches instead of collecting them all.
 reader = read_builder.new_read().read_arrow(plan.splits())
 try:
@@ -287,13 +293,24 @@ Every scan collects lightweight counters during ordinary metadata planning:
 plan = table.new_read_builder().new_scan().plan()
 scan_stats = plan.stats()
 print(scan_stats.manifest_entries_read, scan_stats.final_files)
+planning_counters = scan_stats.to_dict()
+split_summary = plan.summary().to_dict()
 ```
+
+Both dictionaries are independent copies. The summary describes the selected
+splits and is computed on demand without creating Python split objects.
+Its level histogram uses integer keys. Unknown row counts remain `None`.
 
 Collection retains early manifest/sidecar pruning and LIMIT stopping. Counters
 record the work performed; skipped entries are not decoded to reconstruct totals.
 Combined incremental scans expose
 the same API for their selected Delta or Changelog window. Snapshot metadata is
 available from `plan.snapshot_id()`.
+
+`plan.splits()` returns a fresh list. A slice such as `plan[:2]` returns another
+plan. Slices, `plan.split_by_size(n)` tasks and row-ID selections retain the
+original snapshot and scan counters, including manifest entries read. Output
+split, file and byte totals reflect each selection, including empty selections.
 
 ### Data Evolution snapshot differences
 
@@ -350,13 +367,12 @@ To reuse a coordinator's captured plan, configure `with_plan` before creating
 the updater. Core balances only those supplied groups and keeps their snapshot;
 it reauthorizes the worker without scanning data manifests. If the coordinator
 has already assigned complete file groups to this worker, use `(0, 1)`.
-Transport the snapshot ID together with the picklable splits, then reconstruct
-`Plan` in the worker:
+Use `routing.group_plan(start, end)` to assign complete groups in row-ID
+order. Send the resulting plan to the worker directly. The group range includes
+`start` and excludes `end`.
 
 ```python
-from pypaimon_rust import Plan
-
-worker_plan = Plan(captured_snapshot_id, assigned_complete_splits)
+worker_plan = routing.group_plan(start, end)
 update = table.new_batch_write_builder().new_update().with_update_type(["result"])
 shard = update.with_plan(worker_plan).new_shard_updator(0, 1)
 ```
@@ -614,11 +630,22 @@ use schema-compatible Python values; `None` or the default partition name means
 null. Batch writers permit one `prepare_commit()` call; reusable stream writers
 use `prepare_commit(wait_compaction, commit_identifier)`.
 
-The Java v14 body has no version header, table identity, commit user, or overwrite
-mode. `CommitMessage.deserialize(body, version=14)` decodes it without a table
-or builder. Submit decoded messages to their originating table; commit identity
-and overwrite mode come from the configured committer. Messages returned directly
-by local writers retain their table and commit-user checks.
+`CommitMessage.written_files()` returns the file name, row count and size of
+each new data file. `added_index_count()` and `deleted_index_count()` count
+the index changes in the data increment. These operations avoid copying full
+file metadata for connector summaries.
+
+Prepared file-store messages expose `partition_fields()` for the binary partition
+row and `bucket_path()` for the data directory. File increments and commit
+callbacks include the primary-key fields used to decode file bounds. Pickling a
+prepared message preserves these types, path rules, table identity and overwrite
+mode without retaining the table or catalog. Format Table messages also retain
+the staging user's identity.
+
+The Java v14 body has no version header, table identity, field types, commit user
+or overwrite mode. `CommitMessage.deserialize(body, version=14)` decodes it
+without a table or builder. Submit decoded messages to their originating table.
+Commit identity and overwrite mode come from the configured committer.
 Only v14 is supported. `abort(messages)` deletes newly written files for an
 explicitly abandoned write, matching Java. Call it only for messages known to be
 uncommitted that will never be submitted. A commit exception does not prove failure:
@@ -637,6 +664,11 @@ field IDs and schema version. `table.uuid()` returns the catalog registration
 UUID, including for REST external tables. For filesystem tables it joins the
 full table name and the earliest schema file's modification time in milliseconds
 with a dot, matching Java `AbstractFileStoreTable.uuid()`.
+
+Use `catalog.options()` to obtain the effective settings, including defaults and
+overrides returned by a REST server. A worker that unpickles the catalog reuses
+these settings without a second configuration request. The settings can contain
+credentials. Keep them out of logs.
 
 Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
 the bucket count and last file creation time. A filesystem catalog returns one
@@ -666,9 +698,10 @@ catalog configuration again. A valid data token can be reused until refresh.
 Treat pickles as sensitive because they can contain credentials. Only load
 pickles from trusted sources.
 
-Use the same table for reads, writes and commits. When an OSS reader uses
-Jindo or the C++ SDK, the write builders use OpenDAL with the table's existing
-credentials. The original read client and the resolved table view stay intact.
+Use the same resolved table for reads, writes and commits. OSS write builders
+reuse the table's storage backend and credentials, including Jindo and OSS C++.
+Install a write-capable JindoSDK or the ABI v3 C++ bridge on each worker that
+uses it. Set `fs.oss.impl=legacy` to select OpenDAL's built-in OSS service.
 
 `catalog.table_from_resolved_schema(identifier, location, schema_json, branch=None)`
 restores a captured schema. Filesystem catalogs reuse their FileIO directly.
@@ -679,6 +712,20 @@ Catalog DDL, pagination, partitions, snapshots, permissions, policies,
 functions and persistent SQL views delegate to core. See the
 [Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
 and the JSON parameters of the Java REST objects.
+
+On REST and JDBC catalogs, `alter_view` accepts an ordered JSON array of Java
+`ViewChange` actions. Set `comment` to `None` to clear it. Use `rename_view` to
+rename a view or move it to another database.
+
+```python
+import json
+
+catalog.alter_view("db.active_ids", json.dumps([
+    {"action": "updateComment", "comment": "Active users"},
+    {"action": "addDialect", "dialect": "spark", "query": "SELECT id FROM users WHERE active"},
+]))
+catalog.rename_view("db.active_ids", "db.active_users")
+```
 
 ### Tables resolved outside the Rust catalog
 
@@ -723,8 +770,7 @@ credential scope and action headers as Java. GET requests retry HTTP 429/503 up
 to five times and honor Retry-After; branch mutations are sent once and ignore
 successful response payloads.
 
-`PaimonCatalog(options, config_required=False)` reuses already resolved REST
-options without fetching `/config` again. Branch operation failures raise
+Branch operation failures raise
 `CatalogError`, a `ValueError` subclass with `code`, `resource_type`,
 `resource_name` and `message` attributes. `code=0` identifies transport or
 response-decoding failures without an HTTP error status. Malformed identifiers

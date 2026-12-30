@@ -34,11 +34,12 @@ mod user_agent;
 
 // Re-export request types
 pub use api_request::{
-    AlterDatabaseRequest, AlterTableRequest, AuthTableQueryRequest, CreateBranchRequest,
-    CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest, CreateTableRequest,
-    CreateTagRequest, CreateViewRequest, DropPartitionsRequest, DropPolicyRequest,
-    ForwardBranchRequest, ListPartitionsByFilterRequest, ListPartitionsByNamesRequest,
-    PolicyRequest, RenameTableRequest, RevokePermissionRequest, RollbackTableRequest,
+    AlterDatabaseRequest, AlterTableRequest, AlterViewRequest, AuthTableQueryRequest,
+    CreateBranchRequest, CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest,
+    CreateTableRequest, CreateTagRequest, CreateViewRequest, DropPartitionsRequest,
+    DropPolicyRequest, ForwardBranchRequest, ListPartitionsByFilterRequest,
+    ListPartitionsByNamesRequest, PolicyRequest, RenameTableRequest, RevokePermissionRequest,
+    RollbackTableRequest,
 };
 
 // Re-export response types

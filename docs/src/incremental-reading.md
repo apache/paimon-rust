@@ -83,21 +83,53 @@ records by comparing the before and after images. If table option
 `table-read.sequence-number.enabled=true` is set, `_SEQUENCE_NUMBER` follows
 `rowkind`.
 
+## Configured Batch DIFF
+
+Set `incremental-between-scan-mode=diff` with `incremental-between=3,5` for
+snapshot IDs or `incremental-between-timestamp=1704067200000,1704153600000` for
+timestamps in milliseconds. Read the result with `new_scan().plan()` and
+`to_arrow(plan.splits())`.
+
+- Append returns rows from newly added files still present at the end.
+- Primary-key tables with `merge-engine=deduplicate` return final values for
+  inserts and updates, omitting deletes and reverted changes. The
+  [restrictions below](#diff-restrictions) apply. Configured primary-key DIFF
+  does not support `$audit_log` or standalone vector and full-text searches.
+- Data Evolution returns new or changed rows by row ID. It may read intermediate
+  snapshots when shared files cannot establish row-ID stability.
+
+Snapshot-ID comparisons require both endpoint snapshots. Timestamp windows
+outside the retained history are empty. For overlapping windows, each bound
+selects a snapshot at or before that time. If the start precedes all retained
+commits, DIFF reads the full end state when snapshot 1 is available, or uses
+the earliest retained snapshot as the baseline when snapshot 1 has expired.
+
+Reversed bounds are invalid. Equal input IDs or timestamps select no snapshot.
+When distinct IDs or timestamps resolve to the same snapshot, the row plan
+has no splits and retains that snapshot's ID.
+
+Two tags, such as `incremental-between=before_release,after_release`, select DIFF
+by default and retain their snapshot metadata even after the snapshot files
+expire. A pair of numeric tag names takes precedence over snapshot IDs.
+Set `incremental-between-tag-to-snapshot=true` to read retained snapshot events
+instead. Tag events do not support `incremental-between-scan-mode=diff`.
+
+For every resolved DIFF window, `plan_files()` and `list_partitions()` describe
+the full end snapshot, including unchanged files.
+
 ## Diff Restrictions
 
-`Diff` currently:
+The explicit `new_incremental_scan(IncrementalScanMode::Diff, ...).plan()` API
+requires a primary-key table. Both explicit and configured primary-key DIFF
+require `merge-engine=deduplicate` and files sorted by primary key.
+`pk-clustering-override=true` and bucket rescaling between snapshots are
+unsupported. When deletion vectors are enabled (merge-on-read or materialized),
+DIFF reads each endpoint's deletion-vector state.
 
-- requires a primary-key table with `merge-engine=deduplicate`;
-- reads each endpoint snapshot's deletion-vector state when deletion vectors
-  are enabled (merge-on-read or materialized); it does not support bucket
-  rescaling between the two snapshots;
-- supports these scalar types for primary-key columns and nested value columns:
-  `BOOLEAN`, integers, floating-point, character/string, `DATE`, `BINARY` /
-  `VARBINARY`, `DECIMAL`, `TIME`, `TIMESTAMP`, and `LocalZonedTimestamp`.
-  Non-key values may also be nested `ROW`, `ARRAY`, `MAP`, `MULTISET`, or
-  `VECTOR` of those scalars;
-- uses table option `diff.parallelism` to control concurrent
-  partition-and-bucket comparisons (default: `4`, minimum: `1`).
+Supported scalar types include `BOOLEAN`, integers, floating-point,
+character/string, `DATE`, `BINARY` / `VARBINARY`, `DECIMAL`, `TIME`, `TIMESTAMP`,
+and `LocalZonedTimestamp`. Non-key values may also be nested `ROW`, `ARRAY`,
+`MAP`, `MULTISET`, or `VECTOR` of those scalars.
 
-The start snapshot must still exist because `Diff` reads both endpoint states.
-An equal start and end snapshot produces an empty result.
+The `diff.parallelism` table option controls concurrent partition-and-bucket
+comparisons. It defaults to `4` and must be at least `1`.

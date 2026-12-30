@@ -27,7 +27,7 @@ use crate::api::management::{
     PermissionResource, PolicyType, RowFilter,
 };
 use crate::{
-    catalog::{Function, FunctionDefinition, Identifier, ViewSchema},
+    catalog::{Function, FunctionDefinition, Identifier, ViewChange, ViewSchema},
     spec::{DataField, PartitionStatistics, Schema, SchemaChange},
 };
 
@@ -159,6 +159,12 @@ impl CreateViewRequest {
     pub fn new(identifier: Identifier, schema: ViewSchema) -> Self {
         Self { identifier, schema }
     }
+}
+
+/// Ordered changes to the persistent view identified by the request path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlterViewRequest {
+    pub changes: Vec<ViewChange>,
 }
 
 /// Request to create a persistent function.

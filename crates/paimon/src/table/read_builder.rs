@@ -290,6 +290,7 @@ pub struct ReadBuilder<'a> {
     kind: ReadBuilderKind<'a>,
     snapshot: Option<ReadSnapshot>,
     full_scan: bool,
+    update_read: bool,
     resources: Option<ResourceContext>,
 }
 
@@ -310,6 +311,7 @@ impl<'a> ReadBuilder<'a> {
             kind,
             snapshot: None,
             full_scan: false,
+            update_read: false,
             resources: None,
         }
     }
@@ -507,12 +509,20 @@ impl<'a> ReadBuilder<'a> {
         self
     }
 
+    /// Read original rows for an update. Both planning and worker reads require
+    /// unrestricted whole-table authorization, even for a narrow projection.
+    pub fn for_update(&mut self) -> &mut Self {
+        self.update_read = true;
+        self
+    }
+
     /// Create a table scan. Call [TableScan::plan] to get splits.
     pub fn new_scan(&self) -> TableScan<'a> {
         match &self.kind {
             ReadBuilderKind::Paimon(builder) => builder
                 .new_scan()
-                .with_read_snapshot(self.snapshot.clone(), self.full_scan),
+                .with_read_snapshot(self.snapshot.clone(), self.full_scan)
+                .with_update_read(self.update_read),
             ReadBuilderKind::Format(builder) => builder.new_scan(),
         }
     }
@@ -594,6 +604,9 @@ impl<'a> ReadBuilder<'a> {
         }?;
         read.snapshot = self.snapshot.clone();
         read.full_scan = self.full_scan;
+        if self.update_read {
+            read = read.for_update();
+        }
         Ok(match &self.resources {
             Some(resources) => read.with_resources(resources.clone()),
             None => read,
@@ -840,6 +853,7 @@ impl<'a> PaimonReadBuilder<'a> {
         let core_options = self.table.schema.core_options();
         core_options.ensure_type_paimon_served(&self.table.identifier().full_name())?;
         core_options.validate_data_file_path_directory()?;
+        self.table.schema().validate_sequence_field()?;
         // A handle no catalog loaded holds no grant; refused here too, as bindings
         // skip `to_arrow` for an empty split list.
         if core_options.query_auth_enabled() && self.table.query_auth_session().is_none() {

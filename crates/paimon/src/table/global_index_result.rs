@@ -82,6 +82,19 @@ impl GlobalIndexResult {
         }
     }
 
+    /// Turn compressed global row IDs into a scan selection without expanding individual rows.
+    pub fn from_bitmap(bitmap: &roaring::RoaringTreemap) -> crate::Result<Self> {
+        if bitmap.max().is_some_and(|id| id > i64::MAX as u64) {
+            return Err(crate::Error::DataInvalid {
+                message: "Global row ID exceeds i64".into(),
+                source: None,
+            });
+        }
+        Ok(Self::from_row_ranges(
+            super::global_index_scanner::bitmap_to_ranges(bitmap),
+        ))
+    }
+
     pub fn from_scored_row_ids(hits: ScoredRowIds) -> Self {
         Self {
             selection: GlobalIndexSelection::ScoredRowIds(hits),
@@ -130,7 +143,7 @@ impl GlobalIndexResult {
     }
 
     pub(super) fn from_full_text_primary_key(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         snapshot_id: i64,
         candidates: Vec<super::pk_full_text_read::PrimaryKeyFullTextCandidate>,
         source_splits: &[super::pk_full_text_scan::PrimaryKeyFullTextSearchSplit],
@@ -168,11 +181,16 @@ impl GlobalIndexResult {
             })
             .collect();
         let splits = build_indexed_splits(candidates, source_splits, metric)?;
-        Self::from_indexed_splits(table, snapshot_id, positions, splits)
+        Self::from_indexed_splits(
+            Arc::new(super::SnapshotRead::new(table)),
+            snapshot_id,
+            positions,
+            splits,
+        )
     }
 
     fn from_indexed_splits(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         snapshot_id: i64,
         positions: Vec<PrimaryKeySearchPosition>,
         splits: Vec<PkVectorIndexedSplit>,
@@ -187,6 +205,12 @@ impl GlobalIndexResult {
                 }
             })
             .collect::<crate::Result<Vec<_>>>()?;
+        #[cfg(feature = "internal-api")]
+        let splits = {
+            let mut splits = splits;
+            super::internal::capture_split_schema(table.schema(), &mut splits)?;
+            splits
+        };
         Ok(Self {
             selection: GlobalIndexSelection::Splits {
                 splits,
@@ -194,7 +218,7 @@ impl GlobalIndexResult {
             },
             snapshot_id: (snapshot_id != 0).then_some(snapshot_id),
             read_context: Some(IndexReadContext {
-                table: Arc::new(super::SnapshotRead::new(table)),
+                table,
                 vector_column: None,
             }),
         })
@@ -205,7 +229,7 @@ impl GlobalIndexResult {
         self.snapshot_id
     }
 
-    /// Snapshot from which the scored row IDs were selected.
+    /// Captured read context for scored rows, when available.
     pub fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
         self.source_read()?.selection.as_ref()
     }
@@ -253,6 +277,25 @@ impl GlobalIndexResult {
             GlobalIndexSelection::ScoredRowIds(hits) => Ok(hits),
             _ => Err(no_scored_row_ids()),
         }
+    }
+
+    /// Shift scored IDs and retain the snapshot and read context for subsequent ranking.
+    pub fn offset(&self, offset: i64) -> crate::Result<Self> {
+        Ok(Self {
+            selection: GlobalIndexSelection::ScoredRowIds(self.row_ids()?.checked_offset(offset)?),
+            snapshot_id: self.snapshot_id,
+            read_context: self.read_context.clone(),
+        })
+    }
+
+    /// Keep the highest scoring global row IDs and their original read snapshot.
+    /// Physical primary-key positions and unscored ranges have no row-ID ranking.
+    pub fn top_k(&self, k: usize) -> crate::Result<Self> {
+        Ok(Self {
+            selection: GlobalIndexSelection::ScoredRowIds(self.row_ids()?.top_k(k)),
+            snapshot_id: self.snapshot_id,
+            read_context: self.read_context.clone(),
+        })
     }
 
     pub fn into_row_ids(self) -> crate::Result<ScoredRowIds> {

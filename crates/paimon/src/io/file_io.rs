@@ -610,7 +610,7 @@ impl FileIO {
         #[cfg(feature = "storage-hdfs")]
         if let FileIOBackend::Storage(storage) = &self.backend {
             if let Storage::Hdfs { config, .. } = storage.as_ref() {
-                let identity = super::hdfs_effective_name_node(config, _path)?;
+                let (identity, _) = super::hdfs_location(config, _path)?;
                 return Ok(format!("{}\0{identity}", self.cache_namespace));
             }
         }
@@ -1114,7 +1114,7 @@ impl FileIO {
                 .try_to_write_atomic(dst, input.read_with_size(size).await?)
                 .await;
         }
-        if !capability.write_with_if_not_exists || !matches!(info.scheme(), "s3" | "oss" | "gcs") {
+        if !capability.write_with_if_not_exists || !supports_conditional_upload(info.scheme()) {
             return Err(Error::IoUnsupported {
                 message: format!(
                     "Storage '{}' cannot conditionally copy to '{dst}'",
@@ -1179,8 +1179,9 @@ impl FileIO {
     }
 
     /// Publish a complete immutable file only if the target does not exist.
-    /// Returns `false` only for a definite publication conflict. Other failures
-    /// may have an unknown outcome and must never trigger an unconditional write.
+    /// Returns `false` on a conditional conflict. A retry can conflict with
+    /// its own successful write, so callers that need to identify the winner
+    /// must verify the published contents. Never retry unconditionally.
     pub(crate) async fn write_atomic_if_not_exists(
         &self,
         path: &str,
@@ -1225,7 +1226,7 @@ impl FileIO {
             // writers can expose incomplete files, and COS ignores conditional
             // puts on buckets that have ever enabled versioning. OSS requires
             // the bucket's default, never-enabled versioning configuration.
-            && matches!(info.scheme(), "memory" | "s3" | "oss" | "gcs")
+            && (info.scheme() == "memory" || supports_conditional_upload(info.scheme()))
         {
             op.write_with(&relative_path, bytes)
                 .if_not_exists(true)
@@ -1395,7 +1396,9 @@ impl FileIO {
     async fn rename_impl(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
         let (op_src, relative_path_src, cache_path_src) = self.create_with_cache_path(src).await?;
         let (op_dst, relative_path_dst, cache_path_dst) = self.create_with_cache_path(dst).await?;
-        if (no_replace || matches!(self.backend, FileIOBackend::Provider { .. }))
+        if (no_replace
+            || op_src.info().scheme() == "hdfs-native"
+            || matches!(self.backend, FileIOBackend::Provider { .. }))
             && !Arc::ptr_eq(op_src.service(), op_dst.service())
         {
             return Err(Error::IoUnsupported {
@@ -1624,6 +1627,12 @@ fn status_path(base_path: &str, entry_path: &str) -> String {
     } else {
         format!("{base_path}/{entry_path}")
     }
+}
+
+// Only these object stores enforce create-only writes on both PUT and
+// multipart completion. A check before opening a writer would race.
+fn supports_conditional_upload(scheme: &str) -> bool {
+    matches!(scheme, "s3" | "oss" | "jindo" | "oss-cpp" | "gcs")
 }
 
 fn cache_object_path(namespace: &str, op: &Operator, relative_path: &str) -> String {
@@ -2354,6 +2363,57 @@ impl InputFile {
         Ok(bytes)
     }
 
+    /// Reuse only complete objects published under immutable manifest names.
+    /// The snapshot and applicable predicates are resolved by each reader.
+    pub(crate) async fn read_manifest(&self, size: Option<u64>) -> crate::Result<Bytes> {
+        // Providers can change namespaces between reads. Local and memory
+        // stores allow replacing a manifest in place. An explicit block cache
+        // must retain control of its own read policy.
+        if let FileSource::Static {
+            op,
+            cache_path,
+            local_fs: false,
+            ..
+        } = &self.source
+        {
+            if self.cache.is_none() && op.info().scheme() != "memory" {
+                return self.read_cached_manifest(cache_path, size).await;
+            }
+        }
+        self.read_manifest_object(size).await
+    }
+
+    async fn read_manifest_object(&self, size: Option<u64>) -> crate::Result<Bytes> {
+        match size {
+            Some(len) => self.read_with_size(len).await,
+            None => self.read().await,
+        }
+    }
+
+    async fn read_cached_manifest(
+        &self,
+        cache_path: &str,
+        size: Option<u64>,
+    ) -> crate::Result<Bytes> {
+        let Some(cache) = self.file_format_metadata_cache.metadata_cache() else {
+            return self.read_manifest_object(size).await;
+        };
+        if size.is_some_and(|len| len > cache.max_bytes() as u64) {
+            return self.read_manifest_object(size).await;
+        }
+        let file = self.file_format_metadata_cache.scoped_key(cache_path);
+        let key_bytes = file.capacity();
+        let bytes = cache
+            .get_or_try_insert_with(
+                Some(FormatKey::Manifest { file, size }),
+                key_bytes,
+                || async { self.read_manifest_object(size).await.map(Arc::new) },
+                Bytes::len,
+            )
+            .await?;
+        Ok((*bytes).clone())
+    }
+
     /// Open an immutable file using the length recorded in its manifest.
     pub(crate) async fn reader_with_size(&self, size: u64) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(Some(size)).await
@@ -2794,6 +2854,40 @@ mod file_action_test {
                 opendal::ErrorKind::Unexpected,
                 "limited listing polled past the requested row",
             ))
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_cache_respects_size_hints_budgets_and_failed_loads() {
+        let path = "memory:/manifest-list-8ded1f09-fcda-489e-9167-582ac0f9f846-0";
+        for (budget, cached) in [("0", false), ("1 b", false), ("1 mb", true)] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop("cache.file-format-metadata.max-size", budget)
+                .build()
+                .unwrap();
+            // Use the memory store to exercise the remote loader in isolation.
+            let input = io.new_input(path).unwrap();
+            assert!(input.read_cached_manifest(path, Some(3)).await.is_err());
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert_eq!(
+                input.read_cached_manifest(path, Some(3)).await.unwrap(),
+                "one"
+            );
+            io.delete_file(path).await.unwrap();
+            let other = io.clone().new_input(path).unwrap();
+            let again = other.read_cached_manifest(path, Some(3)).await;
+            if cached {
+                assert_eq!(again.unwrap(), "one");
+            } else {
+                assert!(again.is_err());
+            }
+            assert!(input.read_cached_manifest(path, Some(4)).await.is_err());
+            let isolated = setup_memory_file_io().new_input(path).unwrap();
+            assert!(isolated.read_cached_manifest(path, Some(3)).await.is_err());
         }
     }
 
@@ -3387,6 +3481,38 @@ mod file_action_test {
     async fn test_mkdirs_fs() {
         let file_io = setup_fs_file_io();
         common_test_mkdirs(&file_io, "file:/tmp/test_fs_dir/").await;
+    }
+
+    #[cfg(feature = "storage-hdfs")]
+    #[tokio::test]
+    async fn hdfs_viewfs_keeps_listings_virtual_and_rejects_cross_mount_rename() {
+        let io = FileIO::from_path("viewfs://prod/in")
+            .unwrap()
+            .with_props([
+                ("fs.viewfs.mounttable.prod.link./in", "hdfs://nn1:8020/data"),
+                (
+                    "fs.viewfs.mounttable.prod.link./out",
+                    "hdfs://nn2:8020/data",
+                ),
+            ])
+            .build()
+            .unwrap();
+        let src = "viewfs://prod/in/partition";
+        let dst = "viewfs://prod/out/partition";
+        let (_, relative) = io.create(src).await.unwrap();
+        let base = listing_base_path(src, &relative).unwrap();
+        assert_eq!(
+            status_path(&base, "partition/part-0"),
+            "viewfs://prod/in/partition/part-0"
+        );
+        assert_ne!(
+            io.cache_namespace_for_path(src).unwrap(),
+            io.cache_namespace_for_path(dst).unwrap()
+        );
+        assert!(matches!(
+            io.rename(src, dst).await,
+            Err(Error::IoUnsupported { .. })
+        ));
     }
 
     #[tokio::test]

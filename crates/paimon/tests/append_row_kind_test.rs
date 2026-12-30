@@ -159,6 +159,70 @@ async fn append_checks_required_values_before_filter_and_keeps_ignore_before_dis
 }
 
 #[tokio::test]
+async fn chunked_append_failure_discards_only_unprepared_output() {
+    let table = make_table(false, &[]).await;
+    let builder = table.new_write_builder();
+    let mut writer = builder.new_write().unwrap();
+    let good = |id| batch(&[(Some(id), "+I", "a")]);
+    let bad = batch(&[(None, "+I", "a")]);
+
+    writer.write_arrow(&[good(1)], None).await.unwrap();
+    let checkpoint = writer.prepare_commit().await.unwrap();
+    writer.write_arrow(&[good(2)], None).await.unwrap();
+    let error = writer.write_arrow(&[good(3), bad], None).await.unwrap_err();
+    assert!(error.to_string().contains("non-null column(id)"), "{error}");
+    assert!(writer.write_arrow(&[good(4)], None).await.is_err());
+    assert!(writer.write_arrow(&[], None).await.is_err());
+    assert!(writer.prepare_commit().await.is_err());
+
+    builder.new_commit().commit(checkpoint).await.unwrap();
+    assert_eq!(ids(&table).await, [1]);
+}
+
+#[tokio::test]
+async fn chunked_append_empty_batch_does_not_reset_progress() {
+    let table = make_table(false, &[]).await;
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    let good = batch(&[(Some(1), "+I", "a")]);
+    let bad = batch(&[(None, "+I", "a")]);
+    let error = writer
+        .write_arrow(&[good, batch(&[]), bad], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("non-null column(id)"), "{error}");
+    assert!(writer.prepare_commit().await.is_err());
+}
+
+#[tokio::test]
+async fn chunked_append_validation_before_effective_rows_preserves_prior_writes() {
+    for (option, kind) in [("ignore-delete", "-D"), ("ignore-update-before", "-U")] {
+        let table = make_table(false, &[(option, "true")]).await;
+        let builder = table.new_write_builder();
+        let mut writer = builder.new_write().unwrap();
+        let good = |id| batch(&[(Some(id), "+I", "a")]);
+        let bad = batch(&[(None, "+I", "a")]);
+        let ignored = batch(&[(Some(2), kind, "a")]);
+        writer.write_arrow(&[], None).await.unwrap();
+        writer.write_arrow(&[good(1)], None).await.unwrap();
+        for input in [
+            vec![bad.clone()],
+            vec![batch(&[]), bad.clone()],
+            vec![ignored, bad],
+        ] {
+            let error = writer.write_arrow(&input, None).await.unwrap_err();
+            assert!(error.to_string().contains("non-null column(id)"), "{error}");
+        }
+        writer.write_arrow_batch(&good(3)).await.unwrap();
+        builder
+            .new_commit()
+            .commit(writer.prepare_commit().await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ids(&table).await, [1, 3]);
+    }
+}
+
+#[tokio::test]
 async fn append_selected_write_type_filters_the_same_rows_as_routing() {
     for precomputed in [false, true] {
         for reordered in [false, true] {

@@ -188,7 +188,9 @@ impl Catalog for HiveCatalog {
             .await
             .map_err(|e| database_error(name, e))?;
         let mut props: HashMap<_, _> = db.parameters.into_iter().collect();
-        if let Some(location) = db.location_uri {
+        if let Some(location) =
+            self.location(props.get("paimon_location").cloned(), db.location_uri)
+        {
             props.insert(DB_LOCATION_PROP.into(), location);
         }
         if let Some(owner) = db.owner_name {

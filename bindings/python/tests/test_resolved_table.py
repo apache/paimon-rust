@@ -232,8 +232,24 @@ def test_resolved_file_io_options_require_strings(resolved_source):
         Table.from_resolved_schema(str(root), json.dumps(schema), options={"key": True})
 
 
+def test_read_plans_retains_each_snapshot_and_empty_result(resolved_source):
+    root, schema = resolved_source
+    table = Table.from_resolved_schema(str(root), json.dumps(schema))
+    first = table.copy({"scan.snapshot-id": "1"}).new_read_builder().new_scan().plan()
+    current = table.new_read_builder().new_scan().plan()
+    plans = [current, first[:0], pickle.loads(pickle.dumps(first))]
+    read = table.new_read_builder().with_projection(["name"]).with_include_row_kind(True).new_read()
+    readers = read.read_plans(plans)
+    assert [reader.schema.names for reader in readers] == [["rowkind", "name"]] * 3
+    # Each reader can be consumed independently, including transported plans.
+    names = [sorted(name for batch in reader for name in batch.column(1).to_pylist())
+             for reader in reversed(readers)]
+    assert names == [["a"], [], ["a", "b"]]
+
+
 def test_resolved_schema_keeps_query_authorization_guard(resolved_source):
     root, schema = resolved_source
+    plan = Table.from_resolved_schema(str(root), json.dumps(schema)).new_read_builder().new_scan().plan()
     schema["options"]["query-auth.enabled"] = "true"
     table = Table.from_resolved_schema(str(root), json.dumps(schema))
     builder = table.new_read_builder()
@@ -241,6 +257,8 @@ def test_resolved_schema_keeps_query_authorization_guard(resolved_source):
         builder.new_scan().plan()
     with pytest.raises(NotImplementedError, match="query-auth"):
         builder.new_read().read([])
+    with pytest.raises(NotImplementedError, match="query-auth"):
+        builder.new_read().read_plans([plan, plan])
 
 
 def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
@@ -262,7 +280,12 @@ def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
     # No branch schema file: the catalog has already provided the complete schema.
     branch = resolved.copy_with_resolved_schema(json.dumps(schema), branch="dev")
     assert branch.branch() == "dev"
-    assert branch.new_read_builder().new_scan().plan().snapshot_id() == 1
+    plan = branch.new_read_builder().new_scan().plan()
+    assert plan.snapshot_id() == 1
+    file, = plan[0].data_files()
+    assert file.schema_id == 0
+    assert file.physical_columns is None
+    assert file.value_stats.fields is None
     assert branch.copy_with_resolved_schema(json.dumps(schema)).branch() == "dev"
     assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id() == 2
 

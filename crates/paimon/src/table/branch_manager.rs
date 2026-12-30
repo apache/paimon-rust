@@ -81,25 +81,38 @@ impl Table {
         branch_name: &str,
         from_tag: Option<&str>,
     ) -> crate::Result<()> {
-        let manager = self.filesystem_branch_manager()?;
-        BranchManager::validate_branch_name(branch_name)?;
-        if manager.branch_exists(branch_name).await? {
-            return Err(crate::Error::BranchAlreadyExist {
-                full_name: self.identifier().full_name(),
-                branch_name: branch_name.to_string(),
-            });
-        }
-        match from_tag {
-            Some(tag) => {
-                if !self.tag_manager().tag_exists(tag).await? {
-                    return Err(crate::Error::TagNotExist {
-                        tag_name: tag.to_string(),
-                    });
-                }
-                manager.create_branch_from_tag(branch_name, tag).await
+        create_branch(self, branch_name, from_tag, false).await
+    }
+}
+
+/// Java checks an ignored duplicate before validating the name or source tag.
+pub async fn create_branch(
+    table: &Table,
+    branch_name: &str,
+    from_tag: Option<&str>,
+    ignore_if_exists: bool,
+) -> crate::Result<()> {
+    let manager = table.filesystem_branch_manager()?;
+    if ignore_if_exists && manager.branch_exists(branch_name).await? {
+        return Ok(());
+    }
+    BranchManager::validate_branch_name(branch_name)?;
+    if !ignore_if_exists && manager.branch_exists(branch_name).await? {
+        return Err(crate::Error::BranchAlreadyExist {
+            full_name: table.identifier().full_name(),
+            branch_name: branch_name.to_string(),
+        });
+    }
+    match from_tag {
+        Some(tag) => {
+            if !table.tag_manager().tag_exists(tag).await? {
+                return Err(crate::Error::TagNotExist {
+                    tag_name: tag.to_string(),
+                });
             }
-            None => manager.create_branch(branch_name).await,
+            manager.copy_tag(branch_name, tag).await
         }
+        None => manager.copy_latest_schema(branch_name).await,
     }
 }
 
@@ -280,6 +293,10 @@ impl BranchManager {
     /// Create a new branch by copying the latest schema to the branch directory.
     pub async fn create_branch(&self, branch_name: &str) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
+        self.copy_latest_schema(branch_name).await
+    }
+
+    async fn copy_latest_schema(&self, branch_name: &str) -> crate::Result<()> {
         let schema_manager = self.source_schemas();
         let Some(latest) = schema_manager.latest().await? else {
             return Err(crate::Error::DataInvalid {
@@ -297,6 +314,10 @@ impl BranchManager {
         tag_name: &str,
     ) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
+        self.copy_tag(branch_name, tag_name).await
+    }
+
+    async fn copy_tag(&self, branch_name: &str, tag_name: &str) -> crate::Result<()> {
         let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone())
             .with_branch(&self.source_branch);
         let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {

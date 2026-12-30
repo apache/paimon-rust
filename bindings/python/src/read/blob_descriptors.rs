@@ -47,6 +47,9 @@ pub(crate) fn contains_blob_descriptor(
     py: Python<'_>,
     column: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
+    if let Ok(value) = column.cast::<PyBytes>() {
+        return Ok(is_serialized_descriptor(value.as_bytes()));
+    }
     let column = crate::arrow_input::array_from_pyarrow(column)?;
     py.detach(|| {
         Ok(binary_values(&column)?
@@ -112,7 +115,7 @@ pub(super) fn preload(
     if read.filter.is_some()
         || read.limit.is_some()
         || read.include_row_kind
-        || read.for_merge
+        || read.update_read
         || !options.data_evolution_enabled()
         || !options.row_tracking_enabled()
         || options.query_auth_enabled()

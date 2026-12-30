@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::partition_utils::is_java_whitespace_only;
 use crate::spec::TableType;
 
 mod index_options;
@@ -445,6 +446,23 @@ impl<'a> CoreOptions<'a> {
         Self { options }
     }
 
+    /// Optional worker limit for readers without an explicit parallelism.
+    pub fn read_parallelism(&self) -> crate::Result<Option<usize>> {
+        self.options
+            .get("read.parallelism")
+            .map(|raw| {
+                raw.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| crate::Error::DataInvalid {
+                        message: format!("read.parallelism must be >= 1, got: {raw}"),
+                        source: None,
+                    })
+            })
+            .transpose()
+    }
+
     /// Preferred number of rows emitted by file-format readers.
     ///
     /// Mirrors Java Paimon's `CoreOptions.READ_BATCH_SIZE`.
@@ -716,7 +734,7 @@ impl<'a> CoreOptions<'a> {
         self.parse_i64_option(SCAN_CREATION_TIME)
     }
 
-    pub(crate) fn latest_delta(&self) -> bool {
+    pub fn latest_delta(&self) -> bool {
         self.options
             .get(SCAN_MODE_OPTION)
             .is_some_and(|mode| mode.eq_ignore_ascii_case("latest-delta"))
@@ -762,21 +780,22 @@ impl<'a> CoreOptions<'a> {
         if self.incremental_to_auto_tag().is_some() {
             return Ok(IncrementalScanMode::Diff);
         }
+        self.incremental_between_scan_mode()
+    }
+
+    /// Parse the configured mode before applying restrictions specific to the resolved bounds.
+    pub(crate) fn incremental_between_scan_mode(
+        &self,
+    ) -> crate::Result<crate::table::IncrementalScanMode> {
+        use crate::table::IncrementalScanMode;
         match self.options.get(INCREMENTAL_BETWEEN_SCAN_MODE_OPTION) {
             None => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("auto") => Ok(IncrementalScanMode::Auto),
             Some(mode) if mode.eq_ignore_ascii_case("delta") => Ok(IncrementalScanMode::Delta),
-            Some(mode) if mode.eq_ignore_ascii_case("diff") && self.data_evolution_enabled() => {
-                Ok(IncrementalScanMode::Diff)
-            }
+            Some(mode) if mode.eq_ignore_ascii_case("diff") => Ok(IncrementalScanMode::Diff),
             Some(mode) if mode.eq_ignore_ascii_case("changelog") => {
                 Ok(IncrementalScanMode::Changelog)
             }
-            Some(mode) if mode.eq_ignore_ascii_case("diff") => Err(crate::Error::Unsupported {
-                message: format!(
-                    "Unsupported incremental-between-scan-mode '{mode}' for batch event scans"
-                ),
-            }),
             Some(mode) => Err(crate::Error::DataInvalid {
                 message: format!("Invalid incremental-between-scan-mode '{mode}'"),
                 source: None,
@@ -1715,11 +1734,15 @@ impl<'a> CoreOptions<'a> {
     /// mirroring Java `TableSchema#originalBucketKeys`, so callers fall back to
     /// the primary keys instead of treating `""` as a column name.
     pub fn bucket_key(&self) -> Option<Vec<String>> {
-        let keys: Vec<String> = self
-            .options
-            .get(BUCKET_KEY_OPTION)?
+        let value = self.options.get(BUCKET_KEY_OPTION)?;
+        // Java TableSchema.originalBucketKeys checks StringUtils.isNullOrWhitespaceOnly
+        // (Character.isWhitespace) before splitting, then applies String.trim().
+        if is_java_whitespace_only(value) {
+            return None;
+        }
+        let keys: Vec<String> = value
             .split(',')
-            .map(str::trim)
+            .map(java_trim)
             .filter(|key| !key.is_empty())
             .map(str::to_string)
             .collect();
@@ -1737,6 +1760,45 @@ impl<'a> CoreOptions<'a> {
         self.options
             .get(COMMIT_DISCARD_DUPLICATE_FILES_OPTION)
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Reject malformed overrides when constructing a fallible committer.
+    pub(crate) fn validate_commit_options(&self) -> crate::Result<()> {
+        super::objects_file::avro_codec(self.manifest_compression()).map_err(|err| {
+            crate::Error::ConfigInvalid {
+                message: format!("{MANIFEST_COMPRESSION_OPTION}: {err}"),
+            }
+        })?;
+        let size_key = if self.options.contains_key(MANIFEST_TARGET_FILE_SIZE_OPTION) {
+            MANIFEST_TARGET_FILE_SIZE_OPTION
+        } else {
+            MANIFEST_TARGET_SIZE_OPTION
+        };
+        self.non_negative_size(size_key, DEFAULT_MANIFEST_TARGET_FILE_SIZE)?;
+        for key in [
+            COMMIT_MAX_RETRIES_OPTION,
+            COMMIT_TIMEOUT_OPTION,
+            COMMIT_MIN_RETRY_WAIT_OPTION,
+            COMMIT_MAX_RETRY_WAIT_OPTION,
+            DATA_EVOLUTION_ENABLED_OPTION,
+        ] {
+            let Some(value) = self.options.get(key) else {
+                continue;
+            };
+            let valid = match key {
+                COMMIT_MAX_RETRIES_OPTION => value.parse::<u32>().is_ok(),
+                DATA_EVOLUTION_ENABLED_OPTION => {
+                    value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")
+                }
+                _ => parse_duration_millis(value).is_some(),
+            };
+            if !valid {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("Invalid value for {key}: {value}"),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn commit_max_retries(&self) -> u32 {
@@ -4072,6 +4134,26 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_commit_overrides() {
+        let mut options = HashMap::from([
+            (MANIFEST_TARGET_SIZE_OPTION.into(), "bad".into()),
+            (MANIFEST_TARGET_FILE_SIZE_OPTION.into(), "8 mb".into()),
+            (COMMIT_MAX_RETRIES_OPTION.into(), "0".into()),
+            (COMMIT_TIMEOUT_OPTION.into(), "1 min".into()),
+            (COMMIT_MIN_RETRY_WAIT_OPTION.into(), "250 ms".into()),
+            (COMMIT_MAX_RETRY_WAIT_OPTION.into(), "10 s".into()),
+            (DATA_EVOLUTION_ENABLED_OPTION.into(), "TRUE".into()),
+        ]);
+        CoreOptions::new(&options)
+            .validate_commit_options()
+            .unwrap();
+        options.remove(MANIFEST_TARGET_FILE_SIZE_OPTION);
+        assert!(CoreOptions::new(&options)
+            .validate_commit_options()
+            .is_err());
+    }
+
+    #[test]
     fn test_commit_options_defaults() {
         let options = HashMap::new();
         let core = CoreOptions::new(&options);
@@ -4451,7 +4533,7 @@ mod tests {
         options.insert("incremental-between-scan-mode".into(), "diff".into());
         assert!(matches!(
             CoreOptions::new(&options).incremental_event_mode(),
-            Err(crate::Error::Unsupported { .. })
+            Ok(crate::table::IncrementalScanMode::Diff)
         ));
     }
 

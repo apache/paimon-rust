@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use bytes::Bytes;
 use lru::LruCache;
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -25,6 +26,10 @@ use tokio::sync::OnceCell;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) enum FormatKey {
+    Manifest {
+        file: String,
+        size: Option<u64>,
+    },
     Parquet {
         file: String,
         size: u64,
@@ -36,6 +41,10 @@ pub(crate) enum FormatKey {
         size: u64,
     },
     Blob {
+        file: String,
+        size: u64,
+    },
+    ParquetFile {
         file: String,
         size: u64,
     },
@@ -59,11 +68,25 @@ struct Pending {
 
 struct State<K> {
     entries: LruCache<Key<K>, Entry>,
+    // Allocate the lower-priority LRU only for pools that cache file contents.
+    files: Option<LruCache<K, (Bytes, usize)>>,
     pending: HashMap<Key<K>, Pending>,
     weight: usize,
 }
 
-/// One byte-bounded LRU for all decoded types in a pool. Only completed
+impl<K: Eq + Hash> State<K> {
+    fn evict_files_until(&mut self, limit: usize) {
+        while self.weight > limit {
+            let Some((_, (_, weight))) = self.files.as_mut().and_then(LruCache::pop_lru) else {
+                break;
+            };
+            self.weight -= weight;
+        }
+    }
+}
+
+/// One byte budget for decoded metadata and optional file contents.
+/// File contents are always evicted before metadata. Only completed
 /// loads occupy capacity. No lock is held while reading or decoding a file.
 pub(crate) struct FileMetadataCache<K> {
     max_bytes: usize,
@@ -106,6 +129,7 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
             max_bytes,
             state: Mutex::new(State {
                 entries: LruCache::unbounded(),
+                files: None,
                 pending: HashMap::new(),
                 weight: 0,
             }),
@@ -136,6 +160,7 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
         if let Some(old) = state.entries.pop(&key) {
             state.weight -= old.weight;
         }
+        state.evict_files_until(self.max_bytes - weight);
         while state.weight > self.max_bytes - weight {
             let Some((_, old)) = state.entries.pop_lru() else {
                 break;
@@ -262,6 +287,36 @@ impl<K: Clone + Eq + Hash> FileMetadataCache<K> {
 }
 
 impl FileMetadataCache<FormatKey> {
+    pub(crate) fn file_bytes(&self, key: &FormatKey) -> Option<Bytes> {
+        let mut state = self.state.lock().unwrap();
+        let (value, _) = state.files.as_mut()?.get(key)?;
+        Some(value.clone())
+    }
+
+    // File bytes can displace other file bytes but never a parsed footer.
+    // Admission and eviction share the metadata lock and the same byte counter.
+    pub(crate) fn insert_file_bytes(&self, key: FormatKey, key_bytes: usize, value: Bytes) {
+        let weight = Self::entry_weight(
+            key_bytes,
+            value.len().saturating_add(std::mem::size_of::<Bytes>()),
+        );
+        let Some(limit) = self.max_bytes.checked_sub(weight) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if let Some((_, old)) = state.files.as_mut().and_then(|files| files.pop(&key)) {
+            state.weight -= old;
+        }
+        state.evict_files_until(limit);
+        if state.weight <= limit {
+            state.weight += weight;
+            state
+                .files
+                .get_or_insert_with(LruCache::unbounded)
+                .put(key, (value, weight));
+        }
+    }
+
     pub(crate) fn format_file_key(&self, reader: &dyn super::FileRead) -> Option<String> {
         reader
             .cache_key()
@@ -277,6 +332,47 @@ mod tests {
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn whole_files_use_only_the_space_not_needed_by_metadata() {
+        let weight =
+            FileMetadataCache::<FormatKey>::entry_weight(1, 64 + std::mem::size_of::<Bytes>());
+        let cache = FileMetadataCache::new(3 * weight);
+        let file = |name: &str| FormatKey::ParquetFile {
+            file: name.into(),
+            size: 64,
+        };
+        let data = Bytes::from_static(&[1; 64]);
+        let metadata = |name: &str| FormatKey::Row {
+            file: name.into(),
+            size: 123,
+        };
+        let put = |name| {
+            cache.insert(
+                metadata(name),
+                Arc::new(1u64),
+                1 + 64 + std::mem::size_of::<Bytes>(),
+            )
+        };
+        put("a");
+        for name in ["b", "c", "c"] {
+            cache.insert_file_bytes(file(name), 1, data.clone());
+        }
+        assert_eq!(cache.retained_bytes(), 3 * weight);
+        assert_eq!(cache.file_bytes(&file("b")).unwrap(), data);
+        cache.insert_file_bytes(file("d"), 1, data.clone());
+        assert!(cache.file_bytes(&file("c")).is_none());
+        assert!(cache.file_bytes(&file("b")).is_some());
+        put("e");
+        assert!(cache.file_bytes(&file("d")).is_none());
+        put("f");
+        cache.insert_file_bytes(file("b"), 1, data);
+        assert!(cache.file_bytes(&file("b")).is_none());
+        for name in ["a", "e", "f"] {
+            assert!(cache.contains::<u64>(metadata(name)));
+        }
+        assert_eq!(cache.retained_bytes(), 3 * weight);
+    }
 
     #[tokio::test]
     async fn formats_use_one_budget_and_eviction_order() {

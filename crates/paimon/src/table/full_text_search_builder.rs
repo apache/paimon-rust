@@ -25,7 +25,6 @@ use crate::spec::{
     CoreOptions, DataField, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifest,
     IndexManifestEntry, Predicate, ROW_ID_FIELD_NAME,
 };
-use crate::table::data_file_reader::DataFileReader;
 use crate::table::full_text_index_adapter::{search_full_text_file, search_full_text_index_top_k};
 use crate::table::global_index_scanner::{
     deleted_row_ranges_for_data_evolution_dvs, unindexed_ranges_for_global_index_entries,
@@ -129,6 +128,22 @@ impl<'a> FullTextSearchBuilder<'a> {
         self
     }
 
+    /// Whether the configured column uses primary-key file positions instead of global row IDs.
+    pub fn is_primary_key_search(&self) -> bool {
+        self.config
+            .read()
+            .unwrap()
+            .text_column
+            .as_deref()
+            .is_some_and(|column| {
+                resolves_to_pk_full_text_path(
+                    &self.table.schema().core_options(),
+                    column,
+                    !self.table.schema().primary_keys().is_empty(),
+                )
+            })
+    }
+
     /// Set the text column to search.
     pub fn with_text_column(&mut self, name: &str) -> &mut Self {
         self.config.write().unwrap().text_column = Some(name.to_string());
@@ -181,7 +196,10 @@ impl<'a> FullTextSearchBuilder<'a> {
         self
     }
 
-    /// Exclude rows before Top-K; partition conjuncts prune the manifest.
+    /// Exclude rows before Top-K. Partition conjuncts prune the manifest.
+    /// On primary-key tables the reader evaluates other predicates against
+    /// indexed data files, without requiring scalar indexes. Only visible
+    /// matching positions compete for Top-K, with their original BM25 scores.
     pub fn with_filter(&mut self, filter: Predicate) -> &mut Self {
         super::vector_search_common::add_filter(&mut self.config.write().unwrap().filter, filter);
         self
@@ -1701,6 +1719,33 @@ mod tests {
             TableSchema::new(0, &schema),
             None,
         )
+    }
+
+    #[test]
+    fn pk_full_text_prefilter_rejects_rows_that_need_read_time_merging() {
+        let table = pk_full_text_table("pk_ft_merge", &[]);
+        let filter = crate::spec::PredicateBuilder::new(table.schema().fields())
+            .equal("id", crate::spec::Datum::Int(1))
+            .unwrap();
+        for (key, value) in [
+            ("deletion-vectors.enabled", "false"),
+            ("deletion-vectors.merge-on-read", "true"),
+        ] {
+            let view = table.copy_with_options(HashMap::from([(key.into(), value.into())]));
+            let mut builder = view.new_full_text_search_builder();
+            builder
+                .with_query("body", r#"{"match":{"query":"alpha"}}"#)
+                .with_limit(1)
+                .with_filter(filter.clone());
+            assert!(matches!(
+                builder.new_scan(),
+                Err(crate::Error::DataInvalid { .. })
+            ));
+            assert!(matches!(
+                builder.new_read(),
+                Err(crate::Error::DataInvalid { .. })
+            ));
+        }
     }
 
     #[test]

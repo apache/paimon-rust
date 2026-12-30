@@ -23,17 +23,24 @@
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
 mod manifest;
-pub use manifest::{read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries};
+pub use manifest::{
+    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
+};
 
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
 pub use super::blob_resolver::batch::{read_blob_descriptors, stream_blobs, BlobBatchStream};
 pub use super::blob_resolver::{read_range_views, BlobReadSpan};
+pub use super::branch_manager::create_branch;
 pub use super::chunk_shuffle::PythonRandom;
+pub use super::data_file_path_factory::BucketPaths;
+pub use super::global_index_build_plan::index_build_source;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
+pub use super::stats_filter::split_min_max;
+pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
@@ -225,9 +232,57 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
-/// Distributed MERGE uses the same physical-row scan as the local writer.
-pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super::Plan> {
-    scan.plan_for_update().await
+impl super::Plan {
+    /// Regroup complete splits without re-planning or changing the captured read.
+    pub async fn group_by_bucket(
+        &self,
+        table: &Table,
+    ) -> crate::Result<std::collections::HashMap<i32, Self>> {
+        use std::collections::HashMap;
+
+        let options = table.schema().core_options();
+        if options.query_auth_enabled() {
+            // A projection may be readable even when inspecting the layout is not.
+            table
+                .new_read_builder()
+                .new_scan()
+                .authorize_all_files()
+                .await?;
+            if self
+                .splits()
+                .iter()
+                .any(super::DataSplit::has_query_auth_rules)
+            {
+                return Err(super::query_auth::unsupported(
+                    "Bucket grouping requires unrestricted splits",
+                ));
+            }
+        }
+        let expected = options.bucket();
+        if expected <= 0 {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket grouping requires a fixed positive bucket count".into(),
+                source: None,
+            });
+        }
+        if !self.splits().is_empty() && self.snapshot_bucket_count != Some(expected) {
+            return Err(crate::Error::DataInvalid {
+                message: format!("Expected a snapshot with {expected} buckets (rescale in progress or split-based input)"),
+                source: None,
+            });
+        }
+        let mut buckets: HashMap<i32, Vec<_>> = HashMap::new();
+        for split in self.splits() {
+            buckets
+                .entry(split.bucket())
+                .or_default()
+                .push(split.clone());
+        }
+        Ok(buckets
+            .into_iter()
+            .map(|(bucket, splits)| (bucket, self.with_splits(splits)))
+            .collect())
+    }
 }
 
 /// Open a table stream and describe its output without polling any batches.
@@ -276,11 +331,6 @@ pub fn shard_arrow_reader(
     Ok((schema, updater.arrow_reader()?))
 }
 
-/// Only the mutation reader may consume the canonical row ID under a whole-table grant.
-pub fn read_for_merge<'a>(read: super::TableRead<'a>) -> super::TableRead<'a> {
-    read.for_update()
-}
-
 /// Read system metadata using the catalog URI for managed file paths when the
 /// binding decoded the table location for FileIO.
 pub fn new_system_read_with_catalog_location(
@@ -289,6 +339,14 @@ pub fn new_system_read_with_catalog_location(
     catalog_location: &str,
 ) -> crate::Result<SystemRead> {
     SystemRead::new(table.clone(), name, Some(catalog_location))
+}
+
+/// Compare the roots retained by a writer and committer using Java Path
+/// resolution, preserving URI authorities and literal path characters.
+pub fn same_table_location(left: &str, right: &str) -> bool {
+    left == right
+        || crate::spec::data_file_path(left, Some("."))
+            == crate::spec::data_file_path(right, Some("."))
 }
 
 /// Final location of a staged Format Table file. Ordinary manifest messages
@@ -362,26 +420,13 @@ pub async fn validate_read_snapshot(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
-/// Resolve the specified scan selectors with the loaded table's metadata managers.
-/// An empty selector set leaves the choice of a default snapshot to the caller.
-pub async fn snapshot_for_scan(
-    table: &Table,
-    selectors: &std::collections::HashMap<String, String>,
-) -> crate::Result<Option<crate::spec::Snapshot>> {
-    let options = crate::spec::CoreOptions::new(selectors);
+/// Resolve the table's read snapshot with the same creation-time rule as a batch scan.
+pub async fn resolve_snapshot(table: &Table) -> crate::Result<Option<crate::spec::Snapshot>> {
+    let options = table.schema().core_options();
     options.validate_scan_options()?;
-    let snapshots = table.snapshot_manager();
-    if options.scan_creation_time_millis()?.is_some()
-        || options.scan_file_creation_time_millis()?.is_some()
-    {
-        let head = snapshots.get_latest_snapshot().await?;
-        return Ok(
-            super::time_travel::apply_creation_time(table, options, head)
-                .await?
-                .0,
-        );
-    }
-    super::time_travel::travel_to_snapshot(&snapshots, &table.tag_manager(), selectors).await
+    let selected = table.resolve_read_snapshot().await?;
+    let (snapshot, _) = super::time_travel::apply_creation_time(table, options, selected).await?;
+    Ok(snapshot)
 }
 
 /// Validate a branch override before resolving snapshot paths. Keep the shared
@@ -579,28 +624,52 @@ pub async fn prepare_commit_with_identifier(
         .await
 }
 
+/// Narrow a captured split in the table's read coordinates, retaining its snapshot and files.
+pub fn select_split(
+    table: &Table,
+    split: super::DataSplit,
+    ranges: Option<Vec<super::RowRange>>,
+    slices: &std::collections::HashMap<String, (i64, i64)>,
+) -> crate::Result<super::DataSplit> {
+    if table.object_table().is_some() || table.is_format_table() {
+        return Err(crate::Error::Unsupported {
+            message: "Row selection is unsupported for object and format tables".into(),
+        });
+    }
+    let options = table.schema().core_options();
+    super::row_position_selection::select_split(
+        split,
+        ranges,
+        slices,
+        options.row_tracking_enabled() || options.data_evolution_enabled(),
+    )
+}
+
 /// Resolve named partitions with the schema and options used by the scan.
 /// Only the resulting values travel with a split, never a table or its credentials.
 #[derive(Clone)]
-pub struct SplitPartitions(Option<crate::spec::PartitionComputer>);
+pub struct SplitPartitions {
+    computer: Option<crate::spec::PartitionComputer>,
+    fields: std::sync::Arc<[crate::spec::DataField]>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SplitPartition {
+    fields: std::sync::Arc<[crate::spec::DataField]>,
+    values: Vec<(String, String)>,
+}
 
 impl SplitPartitions {
     pub fn new(schema: &crate::spec::TableSchema) -> crate::Result<Self> {
-        if schema.partition_keys().is_empty() {
-            return Ok(Self(None));
-        }
-        let options = schema.core_options();
-        Ok(Self(Some(crate::spec::PartitionComputer::new(
-            schema.partition_keys(),
-            schema.fields(),
-            options.partition_default_name(),
-            options.legacy_partition_name(),
-        )?)))
+        Ok(Self {
+            computer: super::data_file_path_factory::partition_computer(schema)?,
+            fields: schema.partition_fields().into(),
+        })
     }
 
     /// Partition names and formatted values in schema order.
     pub fn values(&self, row: &crate::spec::BinaryRow) -> crate::Result<Vec<(String, String)>> {
-        match &self.0 {
+        match &self.computer {
             Some(computer) => computer.generate_part_values(row),
             None if row.arity() == 0 => Ok(Vec::new()),
             None => Err(crate::Error::DataInvalid {
@@ -610,21 +679,126 @@ impl SplitPartitions {
         }
     }
 
-    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
+    fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
         let values = self.values(split.partition())?;
         if !values.is_empty() {
-            split.partition_spec = Some(values.into());
+            split.partition_spec = Some(std::sync::Arc::new(SplitPartition {
+                fields: self.fields.clone(),
+                values,
+            }));
         }
         Ok(())
     }
+}
 
-    pub fn capture_plan(&self, mut plan: super::Plan) -> crate::Result<super::Plan> {
-        if self.0.is_some() {
-            for split in &mut plan.splits {
-                self.capture(split)?;
+pub(super) type SplitFileColumns = std::collections::BTreeMap<i64, std::sync::Arc<FileColumns>>;
+
+/// Rebuild typed metadata for Java split frames and primary-key search results
+/// when only the supplied schema is available. This never reads schema files.
+pub fn capture_split_schema(
+    schema: &crate::spec::TableSchema,
+    splits: &mut [super::DataSplit],
+) -> crate::Result<()> {
+    let partitions = SplitPartitions::new(schema)?;
+    if splits.is_empty() {
+        return Ok(());
+    }
+    let current = std::sync::Arc::new(FileColumns::from_schema(schema)?);
+    let keys = FileColumns::keys_only(schema);
+    for split in splits {
+        partitions.capture(split)?;
+        let mut columns = SplitFileColumns::new();
+        for file in split.data_files() {
+            if file.schema_id == schema.id() {
+                columns
+                    .entry(file.schema_id)
+                    .or_insert_with(|| current.clone());
+            } else if let Some(keys) = &keys {
+                columns
+                    .entry(file.schema_id)
+                    .or_insert_with(|| keys.clone());
             }
         }
-        Ok(plan)
+        if !columns.is_empty() {
+            split.file_columns = Some(columns.into());
+        }
+    }
+    Ok(())
+}
+
+/// Attach partition values and the file schemas needed to inspect a plan on a worker.
+/// The splits retain neither the table nor its options.
+pub async fn capture_plan(table: &Table, plan: &mut super::Plan) -> crate::Result<()> {
+    capture_splits(table, &mut plan.splits).await
+}
+
+async fn capture_splits<'a>(
+    table: &Table,
+    splits: impl IntoIterator<Item = &'a mut super::DataSplit>,
+) -> crate::Result<()> {
+    let partitions = SplitPartitions::new(table.schema())?;
+    let mut schemas = std::collections::HashMap::new();
+    for split in splits {
+        partitions.capture(split)?;
+        let mut columns = SplitFileColumns::new();
+        for file in split.data_files() {
+            if let Some(fields) = FileColumns::resolve(table, file.schema_id, &mut schemas).await? {
+                columns.entry(file.schema_id).or_insert(fields);
+            }
+        }
+        if !columns.is_empty() {
+            split.file_columns = Some(columns.into());
+        }
+    }
+    Ok(())
+}
+
+/// Return planned files together with the schema used for their statistics.
+/// Java frames without a source schema carry only the raw file metadata.
+pub fn split_data_files(
+    split: &super::DataSplit,
+) -> impl Iterator<
+    Item = (
+        &crate::spec::DataFileMeta,
+        Option<std::sync::Arc<FileColumns>>,
+    ),
+> {
+    split.data_files().iter().map(|file| {
+        let columns = split
+            .file_columns
+            .as_ref()
+            .and_then(|schemas| schemas.get(&file.schema_id));
+        (file, columns.cloned())
+    })
+}
+
+pub use super::data_file_path_factory::validate_unpartitioned_input;
+
+/// Format the same serialized partition accepted by bucket_path.
+pub fn partition_spec(table: &Table, partition: &[u8]) -> crate::Result<Vec<(String, String)>> {
+    super::data_file_path_factory::BucketPaths::for_schema(table.location(), table.schema())?
+        .values(partition)
+}
+
+/// Resolve a serialized partition using the same path factory as manifest entries.
+pub fn bucket_path(
+    table: &Table,
+    partition: &[u8],
+    bucket: i32,
+    relative: bool,
+) -> crate::Result<String> {
+    use super::data_file_path_factory::{java_file_path, BucketPaths};
+    let paths = BucketPaths::for_schema(table.location(), table.schema())?;
+    if relative {
+        paths.relative(
+            partition,
+            bucket,
+            table.schema().core_options().data_file_path_directory(),
+        )
+    } else {
+        paths
+            .resolve(partition, bucket)
+            .map(|path| java_file_path(&path))
     }
 }
 
@@ -633,7 +807,22 @@ pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> 
     if split.partition().arity() == 0 {
         Some(&[])
     } else {
-        split.partition_spec.as_deref()
+        split
+            .partition_spec
+            .as_ref()
+            .map(|part| part.values.as_slice())
+    }
+}
+
+/// Typed fields for the binary partition row, before path formatting.
+pub fn split_partition_fields(split: &super::DataSplit) -> Option<&[crate::spec::DataField]> {
+    if split.partition().arity() == 0 {
+        Some(&[])
+    } else {
+        split
+            .partition_spec
+            .as_ref()
+            .map(|part| part.fields.as_ref())
     }
 }
 
@@ -656,24 +845,50 @@ pub fn split_authorization(
 }
 
 // Only primary-key search sources expose a nested data split.
-fn capture_search_partitions(
+async fn capture_search_splits(
     table: &Table,
     sources: &mut [super::SearchScanSplit],
 ) -> crate::Result<()> {
-    let partitions = SplitPartitions::new(table.schema())?;
-    for source in sources {
-        if let super::SearchScanSplit::PrimaryKey { data_split, .. } = source {
-            partitions.capture(data_split)?;
-        }
+    let splits = sources.iter_mut().filter_map(|source| match source {
+        super::SearchScanSplit::PrimaryKey { data_split, .. } => Some(data_split),
+        _ => None,
+    });
+    capture_splits(table, splits).await
+}
+
+/// Retain only the scalar-only coverage of this raw vector source.
+pub fn scalar_only_ranges(
+    rows: &[super::RowRange],
+    scalar: &[super::RowRange],
+) -> Vec<super::RowRange> {
+    if scalar.is_empty() {
+        return Vec::new();
     }
-    Ok(())
+    super::row_id_predicate::intersect_sorted_ranges(
+        &super::merge_row_ranges(rows.to_vec()),
+        &super::merge_row_ranges(scalar.to_vec()),
+    )
+}
+
+/// A row requested for scoring by any raw source must still be scored.
+pub fn merge_scalar_only_ranges<'a>(
+    sources: impl Iterator<Item = (&'a [super::RowRange], &'a [super::RowRange])>,
+) -> Vec<super::RowRange> {
+    use super::source::exclude_row_ranges;
+    let mut raw = Vec::new();
+    let mut scoring = Vec::new();
+    for (ranges, scalar_only) in sources {
+        raw.extend_from_slice(ranges);
+        scoring.extend(exclude_row_ranges(ranges, scalar_only));
+    }
+    exclude_row_ranges(&raw, &scoring)
 }
 
 pub async fn plan_vector_with_partitions(
     scan: &super::VectorScan,
 ) -> crate::Result<VectorScanPlan> {
     let mut plan = scan.plan().await?;
-    capture_search_partitions(&scan.table, &mut plan.splits)?;
+    capture_search_splits(&scan.table, &mut plan.splits).await?;
     Ok(plan)
 }
 
@@ -681,7 +896,7 @@ pub async fn plan_full_text_with_partitions(
     scan: &super::FullTextScan,
 ) -> crate::Result<super::FullTextScanPlan> {
     let mut plan = scan.scan().await?;
-    capture_search_partitions(&scan.table, &mut plan.splits)?;
+    capture_search_splits(&scan.table, &mut plan.splits).await?;
     Ok(plan)
 }
 
@@ -710,8 +925,26 @@ pub async fn copy_with_dynamic_options(
     table: &Table,
     changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
+    // Preserve a point-in-time view for read-only overrides. An explicit selector
+    // (even the same ID), a branch change or a mutable tag/version must resolve again.
+    let preserve_id = !changes.contains_key("branch")
+        && !crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .any(|&key| changes.contains_key(key));
     let view = copy_without_time_travel(table, changes).await?;
     if view.object_table.is_some() {
+        return Ok(view);
+    }
+    if preserve_id
+        && view.travel_snapshot().is_some_and(|snapshot| {
+            snapshot.schema_id() == view.schema().id()
+                && matches!(
+                    view.schema().core_options().try_time_travel_selector(),
+                    Ok(Some(crate::spec::TimeTravelSelector::SnapshotId { value, .. }))
+                        if value.parse::<i64>() == Ok(snapshot.id())
+                )
+        })
+    {
         return Ok(view);
     }
     // Java Table.copy keeps unresolved selectors for scan planning.

@@ -22,7 +22,7 @@ use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::{
     create_format_reader_with_budget, FormatReadFields, MosaicPrefetchOptions,
 };
-use crate::arrow::nested_evolution::projected_source_fields;
+use crate::arrow::nested_evolution::{physical_row_type, projected_source_fields};
 use crate::arrow::schema_evolution::{create_index_mapping, NULL_FIELD_INDEX};
 use crate::arrow::ReadBudget;
 use crate::deletion_vector::{DeletionVector, DeletionVectorFactory};
@@ -212,10 +212,38 @@ impl DataFileReader {
         data_schema_fields: &[DataField],
         read_type: &[DataField],
     ) -> crate::Result<Vec<DataField>> {
-        let mut projected =
-            read_data_fields(data_schema_fields, read_type, self.nested_field_enabled)?;
+        let mut projected = read_data_fields_with_row_anchor(
+            data_schema_fields,
+            read_type,
+            self.nested_field_enabled,
+            |field| self.row_validity_anchor(field),
+        )?;
         projected.retain(|field| !self.partition_fields.iter().any(|p| p.id() == field.id()));
         Ok(projected)
+    }
+
+    // Partial update picks the last non-null ROW, and a KV reader can
+    // temporarily widen NOT NULL columns to accommodate DELETE payloads.
+    // Both need the original ROW validity even when every projected child
+    // is absent from this file. Keep one sibling the full read would see.
+    fn row_validity_anchor(&self, physical: &DataField) -> crate::Result<Option<DataType>> {
+        let Some(full) = self.table_fields.iter().find(|f| f.id() == physical.id()) else {
+            return Ok(None);
+        };
+        if full.data_type().is_nullable()
+            && !crate::spec::PartialUpdateConfig::new(&self.table_options).is_enabled()
+        {
+            return Ok(None);
+        }
+        let Some(DataType::Row(row)) =
+            prune_data_type(full.data_type(), physical.data_type(), false)?
+        else {
+            return Ok(None);
+        };
+        Ok(row
+            .fields()
+            .first()
+            .map(|anchor| physical_row_type(physical.data_type(), vec![anchor.clone()])))
     }
 
     pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
@@ -1325,17 +1353,35 @@ fn read_data_fields(
     expected_fields: &[DataField],
     nested_field_enabled: bool,
 ) -> crate::Result<Vec<DataField>> {
+    read_data_fields_with_row_anchor(
+        all_data_fields,
+        expected_fields,
+        nested_field_enabled,
+        |_| Ok(None),
+    )
+}
+
+fn read_data_fields_with_row_anchor(
+    all_data_fields: &[DataField],
+    expected_fields: &[DataField],
+    nested_field_enabled: bool,
+    missing_row: impl Fn(&DataField) -> crate::Result<Option<DataType>>,
+) -> crate::Result<Vec<DataField>> {
     let mut read_fields = Vec::new();
     for data_field in all_data_fields {
         if let Some(expected) = expected_fields
             .iter()
             .find(|field| field.id() == data_field.id())
         {
-            if let Some(pruned_type) = prune_data_type(
+            let mut pruned = prune_data_type(
                 expected.data_type(),
                 data_field.data_type(),
                 nested_field_enabled,
-            )? {
+            )?;
+            if pruned.is_none() && matches!(expected.data_type(), DataType::Row(_)) {
+                pruned = missing_row(data_field)?;
+            }
+            if let Some(pruned_type) = pruned {
                 let mut field = data_field.clone().with_data_type(pruned_type);
                 // Only a MAP requested as a synthetic ROW carries instructions
                 // for the format reader. A file schema description is a comment.
@@ -1432,7 +1478,9 @@ fn prune_data_type(
             let mut fields =
                 read_data_fields(data_row.fields(), read_row.fields(), nested_field_enabled)?;
             if fields.is_empty() {
-                if !nested_field_enabled {
+                // An absent child can be NULL without its required parent
+                // being NULL. Read one sibling to retain the parent's validity.
+                if !nested_field_enabled && read_type.is_nullable() {
                     return Ok(None);
                 }
                 if let Some(anchor) = data_row.fields().first().cloned() {
@@ -1441,10 +1489,7 @@ fn prune_data_type(
                     return Ok(None);
                 }
             }
-            Ok(Some(DataType::Row(crate::spec::RowType::with_nullable(
-                data_type.is_nullable(),
-                fields,
-            ))))
+            Ok(Some(physical_row_type(data_type, fields)))
         }
         _ => Ok(Some(data_type.clone())),
     }
@@ -1469,23 +1514,17 @@ fn data_schema_fields_for_file(
 /// `first_row_id` is the coordinate base selected by the table's read path:
 /// stable row ID for row-tracked tables, or cumulative split-local physical
 /// offset for raw tables without row tracking.
-fn to_local_row_ranges(
+pub(super) fn to_local_row_ranges(
     row_ranges: &[RowRange],
     first_row_id: i64,
     row_count: i64,
 ) -> Vec<RowRange> {
-    let file_end = first_row_id + row_count - 1;
+    let file_end = first_row_id.saturating_add(row_count - 1);
     crate::table::merge_row_ranges(
         row_ranges
             .iter()
-            .filter_map(|r| {
-                if r.to() < first_row_id || r.from() > file_end {
-                    return None;
-                }
-                let local_from = (r.from() - first_row_id).max(0);
-                let local_to = (r.to() - first_row_id).min(row_count - 1);
-                Some(RowRange::new(local_from, local_to))
-            })
+            .filter_map(|r| r.intersect_inclusive(first_row_id, file_end))
+            .map(|r| RowRange::new(r.from() - first_row_id, r.to() - first_row_id))
             .collect(),
     )
 }
@@ -2731,6 +2770,11 @@ mod tests {
         assert_eq!(
             to_local_row_ranges(&[RowRange::new(103, 104)], 100, 6),
             vec![RowRange::new(3, 4)]
+        );
+        let all = [RowRange::new(i64::MIN, i64::MAX)];
+        assert_eq!(
+            to_local_row_ranges(&all, i64::MAX - 1, 2),
+            vec![RowRange::new(0, 1)]
         );
     }
 

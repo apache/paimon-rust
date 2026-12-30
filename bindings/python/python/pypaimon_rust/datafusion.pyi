@@ -69,9 +69,12 @@ from . import (
     ManifestEntry as ManifestEntry,
     MergeAssignment as MergeAssignment,
     MergeBatchExecution as MergeBatchExecution,
+    MergePlan as MergePlan,
+    MergeProjection as MergeProjection,
     PaimonCatalog as PaimonCatalog,
     PartitionStat as PartitionStat,
     Plan as Plan,
+    PlanSummary as PlanSummary,
     PostponeBucketPlanner as PostponeBucketPlanner,
     PostponeFixedBucketWriteBuilder as PostponeFixedBucketWriteBuilder,
     PrimaryKeyFullTextSearchSplit as PrimaryKeyFullTextSearchSplit,
@@ -83,6 +86,7 @@ from . import (
     RowIdPlan as RowIdPlan,
     RowIdReadIndex as RowIdReadIndex,
     ScanStats as ScanStats,
+    ScoredRowIds as ScoredRowIds,
     ShardTableUpdator as ShardTableUpdator,
     Snapshot as Snapshot,
     Split as Split,
@@ -111,6 +115,7 @@ from . import (
     VindexVectorGlobalIndexReader as VindexVectorGlobalIndexReader,
     WhenMatched as WhenMatched,
     WhenNotMatched as WhenNotMatched,
+    WrittenFile as WrittenFile,
 )
 
 ArrowTypeLike: TypeAlias = Union[pyarrow.DataType, pyarrow.Field, str]

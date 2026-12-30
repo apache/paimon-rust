@@ -39,32 +39,132 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
+    with pytest.raises(ValueError, match="upsert_key 'id' is not in input data"):
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
+            pa.table({"value": pa.array([7], type=pa.int32())}), ['id'])
     selected = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
+    for ids, code in [([0, 9], "PAIMON_ROW_ID_NOT_FOUND"), ([0, 0], "PAIMON_INVALID_ROW_ID"),
+                      ([-1, 0], "PAIMON_INVALID_ROW_ID"), ([9, 9], "PAIMON_INVALID_ROW_ID"),
+                      ([9, -1], "PAIMON_INVALID_ROW_ID"), ([9, 7], "PAIMON_ROW_ID_NOT_FOUND")]:
+        with pytest.raises(ValueError) as exc:
+            update.update_by_arrow_with_row_id(pa.table({"_ROW_ID": ids, "value": pa.array([7, 8], type=pa.int32())}))
+        assert exc.value.paimon_error_code == code
+        if code == "PAIMON_ROW_ID_NOT_FOUND":
+            missing = [i for i in ids if i > 2]
+            assert f"Row IDs not found or deleted: {missing}" in str(exc.value)
+        if code == "PAIMON_ROW_ID_NOT_FOUND" or min(ids) < 0:
+            assert "does not belong to any valid range" in str(exc.value)
+    assert table.new_read_builder().new_scan().plan().snapshot_id() == plan.snapshot_id()
     selected_routing = RowIdPlan(selected)
     physical = selected_routing.plan()
     assert selected.snapshot_id() == physical.snapshot_id() == plan.snapshot_id()
     assert selected.splits()[0].row_ranges() == [(1, 1)]
     assert physical.splits()[0].row_ranges() is None
     assert selected_routing.groups()[0][:2] == (0, 1)
+    assert selected.estimated_size() == sum(s.estimated_size() for s in selected.splits())
+    assert 0 < selected.estimated_size() < physical.estimated_size()
     with pytest.raises(ValueError, match="without row selection"):
         table.new_batch_write_builder().new_update().with_plan(selected)
-    routing = pickle.loads(pickle.dumps(RowIdPlan(plan)))
+    captured = RowIdPlan(plan)
+    routing = pickle.loads(pickle.dumps(captured))
     assert routing.snapshot_id() == plan.snapshot_id()
+    # Branch creation shares the source location and schema. Even an empty
+    # worker plan must retain its branch after crossing a process boundary.
+    table.create_branch("other")
+    other = table.copy({"branch": "other"})
+    for worker in (routing.for_group(0), routing.for_groups(1, 1), routing.group_plan(0, 1)):
+        restored = pickle.loads(pickle.dumps(worker))
+        with pytest.raises(ValueError, match="different table, branch or schema"):
+            other.new_batch_write_builder().new_update().with_plan(restored)
+        table.new_batch_write_builder().new_update().with_plan(restored)
     assert len(routing) == 2
     assert routing.bucket_count() == 1
+    assert plan.stats().manifest_entries_read > 0
     assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
+    ids = pa.chunked_array([[99, 2, 1], [], [0, 1, 2]], type=pa.uint32()).slice(1)
+    assert routing.route(ids).to_pylist() == [2, 0, 0, 0, 2]
+    assert routing.route_by_bucket(ids).to_pylist() == [0] * 5
+    assert [split.row_ranges() for split in routing.select(ids).splits()] == [[(0, 1)], [(2, 2)]]
+    for operation in [routing.route, routing.route_by_bucket, routing.select]:
+        assert len(operation(pa.chunked_array([], type=pa.int16()))) == 0
+        for invalid, error in [([0], TypeError), (pa.chunked_array([], type=pa.float64()), TypeError),
+                               (pa.chunked_array([[0], [None]], type=pa.int16()), ValueError),
+                               (pa.chunked_array([[1], [2 ** 63]], type=pa.uint64()), pa.ArrowInvalid)]:
+            with pytest.raises(error):
+                operation(invalid)
     groups = routing.groups()
     assert len(groups) == 2
+    assert routing.first_row_ids() == [0, 2]
+    from copy import copy
+    head = plan.snapshot()
+    assert head.id() == plan.snapshot_id()
+    assert plan[:1].snapshot().id() == head.id()
+    # A local view keeps the snapshot. Workers transport the snapshot ID and
+    # counters with their splits, while the pinned table carries the read head.
+    assert captured.group_plan(1, 2).snapshot().id() == head.id()
+    group_plan = routing.group_plan(1, 2)
+    assert group_plan.snapshot() is None
+    assert group_plan.snapshot_id() == head.id()
+    assert group_plan.stats().final_files == 1
+    assert group_plan.stats().manifest_entries_read == plan.stats().manifest_entries_read
+    assert table.new_read_builder().new_scan().plan().snapshot().id() == head.id()
+    for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
+        configured = builder.new_update().with_update_type(['value', 'value'])
+        assert configured.update_columns == ['value']
+        with pytest.raises(ValueError, match='missing'):
+            configured.with_update_type(['missing'])
+        bound = copy(configured).with_update_type(['value', 'id'])
+        assert bound.update_columns is None
+        assert configured.update_columns == ['value']
+    worker = pickle.loads(pickle.dumps(captured.for_groups(1, 2)))
+    assert worker.snapshot_id() == head.id()
+    assert worker.first_row_ids() == [2]
+    assert worker.route_by_bucket(pa.array([2])).to_pylist() == [2]
+    assert len(captured.for_groups(2, 2)) == 0
+    with pytest.raises(IndexError):
+        captured.for_groups(0, 3)
+    assert len(routing.group_plan(1, 2)) == 1
+    assert len(routing.group_plan(2, 2)) == 0
+    with pytest.raises(IndexError):
+        routing.group_plan(0, 3)
+    split = groups[1][2]
+    names = {file.file_name for file in split.data_files()}
+    assert routing.for_split(split.partition_bytes(), split.bucket(), names).first_row_ids() == [2]
+    with pytest.raises(ValueError, match="complete captured"):
+        routing.for_split(split.partition_bytes(), split.bucket(), set())
+    with pytest.raises(IndexError):
+        routing.for_group(len(routing))
+    with pytest.raises(ValueError, match="complete captured"):
+        routing.for_group(0).for_split(groups[1][2])
+    for invalid in (-1, 1, 3):
+        with pytest.raises(KeyError):
+            routing.for_first_row_id(invalid)
+    keys = routing.route(pa.array([1, 2])).to_pylist()
+    workers = [pickle.loads(pickle.dumps(routing.for_first_row_id(key))) for key in keys]
+    for index, (worker, (start, end, split)) in enumerate(zip(workers, groups)):
+        assert routing.for_group(index).groups()[0][:2] == (start, end)
+        assert routing.for_split(pickle.loads(pickle.dumps(split))).groups()[0][:2] == (start, end)
+        assert len(worker) == worker.bucket_count() == 1
+        assert worker.snapshot_id() == plan.snapshot_id()
+        assert worker.plan().splits()[0].serialize() == split.serialize()
+        shard = pickle.loads(pickle.dumps(routing.group_plan(index, index + 1)))
+        assert shard.splits()[0].serialize() == split.serialize()
+        for subset in (worker.plan(), shard, routing.select(pa.array([start]))):
+            stats = subset.stats()
+            assert stats.manifest_entries_read == plan.stats().manifest_entries_read
+            assert stats.final_files == stats.final_splits == stats.splits_after_limit == 1
+            assert stats.planned_data_file_bytes == split.files()[0].file_size
+        assert worker.route(pa.array([end])).to_pylist() == [start]
+        assert worker.route_by_bucket(pa.array([end])).to_pylist() == [start]
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')
     builder = (table.new_stream_write_builder().with_commit_user('planned-shards')
                if stream else table.new_batch_write_builder())
     messages, seen = [], []
     # Include an empty worker after the table has advanced beyond the plan.
-    for splits in [[group[2]] for group in groups] + [[]]:
-        snapshot_id, worker_splits = pickle.loads(pickle.dumps((plan.snapshot_id(), splits)))
-        worker_plan = Plan(snapshot_id, worker_splits)
+    for worker_plan in [*workers, Plan(plan.snapshot_id(), [])]:
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
-        shard = update.new_shard_updator(0, 1)
+        shard = update.new_shard_updator(0, 1, projection=['id', 'value'])
         reader = shard.arrow_reader()
         if stream:
             reader.project({'key': 'id', 'value': 'value'})
@@ -179,8 +279,8 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
         (pa.chunked_array([], type=pa.float64()), TypeError),
         (pa.array([], type=pa.bool_()), TypeError),
         (pa.array([], type=pa.string()), TypeError),
-        (pa.array([2 ** 63], type=pa.uint64()), ValueError),
-        (pa.chunked_array([[0], [2 ** 63]], type=pa.uint64()), ValueError),
+        (pa.array([2 ** 63], type=pa.uint64()), pa.ArrowInvalid),
+        (pa.chunked_array([[0], [2 ** 63]], type=pa.uint64()), pa.ArrowInvalid),
         (pa.array([-1], type=pa.int64()), ValueError),
         ([1.5], TypeError),
         ([None], TypeError),
@@ -231,6 +331,22 @@ def test_sequence_row_id_deletes_do_not_require_pyarrow(tmp_path, stream, monkey
 
     assert pa.Table.from_batches(context.sql(
         'SELECT id FROM paimon.sequence_deletes.t')).column('id').to_pylist() == [30]
+
+
+@pytest.mark.parametrize("evolution", [False, True])
+def test_upsert_checks_table_before_unsupported_key(tmp_path, evolution):
+    context = SQLContext()
+    context.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    context.sql("CREATE SCHEMA paimon.keys_db")
+    context.sql(f"""CREATE TABLE paimon.keys_db.t (id INT[], value INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = '{str(evolution).lower()}')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("keys_db.t")
+    update = table.new_batch_write_builder().new_update()
+    rows = pa.table({"id": pa.array([[1]], type=pa.list_(pa.int32())), "value": pa.array([2], type=pa.int32())})
+    error, message = ((NotImplementedError, "unsupported upsert key type") if evolution
+                      else (ValueError, "data-evolution.enabled"))
+    with pytest.raises(error, match=message):
+        update.upsert_by_key(rows, ["id"])
 
 
 def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
@@ -285,10 +401,13 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
         update.upsert_by_key([{'id': 1, 'score': ArrayCell([10, 11])},
                               {'id': 2, 'score': ArrayCell([])}], ['id'])
 
+    with pytest.raises(ValueError, match='rows must not be empty'):
+        update.upsert_by_key(iter(()), ['id'])
+
     def upsert(writer, batches):
         if rows:
-            return writer.upsert_by_key([row for b in batches for row in b.to_pylist()], ['id'])
-        return writer.upsert_by_key(batches, ['id'])
+            return writer.upsert_by_key((row for b in batches for row in b.to_pylist()), ['id'])
+        return writer.upsert_by_key(iter(batches), ['id'])
 
     messages = upsert(update, [
         batch({'id': [1], 'score': [999]}),
@@ -484,6 +603,10 @@ def test_batch_update_row_ids_commits_through_write_builder(tmp_path):
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('updates.t')
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['id'])
+    empty = pa.table({'_ROW_ID': [], 'id': []})
+    assert update.update_by_arrow_with_row_id(empty) == []
+    with pytest.raises(ValueError, match='_ROW_ID column'):
+        update.update_by_arrow_with_row_id(empty.select(['id']))
     row_ids = update.new_update_by_row_id()
     messages = row_ids.update_columns(pa.table({
         '_ROW_ID': [0, 2], 'name': ['A', 'C'],
@@ -497,6 +620,47 @@ def test_batch_update_row_ids_commits_through_write_builder(tmp_path):
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, name FROM paimon.updates.t')).sort_by('id').to_pydict()
     assert actual == {'id': [1, 2, 3], 'name': ['A', 'b', 'C']}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_row_updates_expand_only_selected_values_and_share_arrow_state(tmp_path, stream):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.row_updates')
+    context.sql("""CREATE TABLE paimon.row_updates.t (id INT, name STRING, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    context.sql("""INSERT INTO paimon.row_updates.t (id, name, v)
+        VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('row_updates.t')
+    builder = (table.new_stream_write_builder().with_commit_user('stream')
+               if stream else table.new_batch_write_builder())
+    update = builder.new_update()
+    writer = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
+    with pytest.raises(ValueError, match='same length'):
+        writer.update_rows_columns([{'name': 'x'}], [], ['name'])
+    with pytest.raises(ValueError, match='column_names cannot be empty'):
+        writer.update_rows_columns([{}], [[0]], [])
+    with pytest.raises(ValueError, match='name'):
+        writer.update_rows_columns([{}], [[0]], ['name'])
+    with pytest.raises(ValueError, match='duplicate _ROW_ID'):
+        writer.update_rows_columns([{'name': 'x'}], [[1, 1]], ['name'])
+    assert writer.commit_messages == []
+    first = writer.update_columns(pa.table({'_ROW_ID': [1], 'v': [20]}), ['v'])
+    assert writer.update_rows_columns([{'name': object()}], [[]], ['name']) == []
+    messages = writer.update_rows_columns(
+        [{'name': 'both', 'v': object()}, {'name': object()}, {'name': None}],
+        [[2, 0], [], [1]], ['name', 'name'])
+    assert len(messages) > len(first) > 0
+    with pytest.raises(ValueError, match='overlapping first_row_ids'):
+        writer.update_columns(pa.table({'_ROW_ID': [0], 'name': ['new']}), ['name'])
+    assert [m.serialize() for m in messages] == [m.serialize() for m in writer.commit_messages]
+    commit = builder.new_commit()
+    if stream:
+        commit.commit(7, messages)
+    else:
+        commit.commit(messages)
+    result = pa.Table.from_batches(context.sql('SELECT * FROM paimon.row_updates.t ORDER BY id'))
+    assert result.to_pydict() == {'id': [1, 2, 3], 'name': ['both', None, 'both'], 'v': [1, 20, 3]}
 
 
 def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):
@@ -879,9 +1043,15 @@ def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_pa
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('merge_inputs.t')
     table._authorize_update()
     builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
-    plan = builder.new_scan()._plan_for_merge()
+    builder.for_update()
+    plan = builder.new_scan().plan()
+    assert builder.new_scan().plan_all().snapshot().id() == plan.snapshot_id()
+    with pytest.raises(ValueError, match="snapshot scan"):
+        builder.new_incremental_scan(0, 1)
+    with pytest.raises(ValueError, match="snapshot scan"):
+        builder.new_stream_scan()
     splits = pickle.loads(pickle.dumps(plan.splits()))
     context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (3, 30)')
-    reader = builder._new_merge_read()
+    reader = builder.new_read()
     assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
         '_ROW_ID': [0, 1], 'id': [1, 2]}

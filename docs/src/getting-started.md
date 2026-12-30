@@ -45,13 +45,30 @@ Available storage features:
 | `storage-s3`     | Amazon S3        |
 | `storage-oss`    | Alibaba Cloud OSS|
 | `storage-jindo`  | Alibaba Cloud OSS through JindoSDK |
-| `storage-oss-cpp` | Alibaba Cloud OSS through C++ SDK v2 (read-only) |
+| `storage-oss-cpp` | Alibaba Cloud OSS through C++ SDK v2 |
 | `storage-cos`    | Tencent Cloud COS |
 | `storage-azdls`  | Azure Data Lake Storage Gen2 |
 | `storage-obs`    | Huawei Cloud OBS |
 | `storage-gcs`    | Google Cloud Storage |
-| `storage-hdfs`   | HDFS             |
+| `storage-hdfs`   | HDFS and ViewFS  |
 | `storage-all`    | All of the above |
+
+### HDFS and ViewFS
+
+The `storage-hdfs` feature resolves `hdfs:///path` using `fs.defaultFS`.
+For an HA nameservice, supply `dfs.ha.namenodes.<service>` and the corresponding
+`dfs.namenode.rpc-address.<service>.<node>` settings. FileIO reads `core-site.xml`
+and `hdfs-site.xml` from `$HADOOP_HOME/conf`, `$HADOOP_HOME/etc/hadoop`,
+`HADOOP_CONF_DIR`, and `hadoop-conf-dir` in increasing priority.
+PyPaimon's `hdfs.conf-dir` is also accepted. Explicit Hadoop settings,
+including `hadoop.` overrides such as `hadoop.fs.defaultFS`, override
+the XML values.
+
+For example, `fs.viewfs.mounttable.prod.link./events=hdfs://ns1/warehouse`
+maps `viewfs://prod/events/day=1` to `hdfs://ns1/warehouse/day=1`.
+The longest matching mount wins. Set `fs.viewfs.mounttable.prod.linkFallback`
+to an HDFS URI to route unmatched paths. Listings retain the ViewFS URI.
+Only HDFS targets are supported. A rename must stay within one physical root.
 
 ## Reusing a storage backend
 
@@ -380,6 +397,57 @@ options.set(CatalogOptions::WAREHOUSE, "my_warehouse");
 let catalog = CatalogFactory::create(options).await?;
 ```
 
+Filesystem, JDBC and REST catalogs accept `table-default.<option>` settings.
+For example, `options.set("table-default.file.format", "parquet")` sets
+`file.format` for new tables that omit it. Explicit table options take precedence.
+REST uses the catalog settings after merging the client and server configuration.
+Changing these defaults leaves existing tables unchanged.
+
+JDBC and REST catalogs support `Catalog::alter_view` and `Catalog::rename_view`.
+Pass an ordered list of `paimon::catalog::ViewChange` values to change options,
+set or clear a comment, or add, update or drop SQL dialects. The
+`ignore_if_not_exists` flag only ignores a missing source view. A missing dialect
+or a name already in use still causes an error.
+
+Enable the `jdbc` feature to share a JDBC catalog with Java Paimon.
+Rust connects to SQLite, MySQL or PostgreSQL through native drivers. No JVM is required.
+
+```rust
+let mut options = Options::new();
+options.set("metastore", "jdbc");
+options.set("uri", "jdbc:sqlite:/tmp/paimon.db");
+options.set("warehouse", "/tmp/warehouse");
+let catalog = CatalogFactory::create(options).await?;
+```
+
+For a server, use `jdbc:mysql://host:3306/db` or `jdbc:postgresql://host:5432/db`
+with `jdbc.user` (or `jdbc.username`) and `jdbc.password`. The SQL database must already
+exist. PostgreSQL's `currentSchema` selects the metadata schema. The catalog
+initializes missing metadata tables. Use the same `catalog-key`
+(default `jdbc`) and warehouse across clients. Separate catalog keys isolate SQL
+rows, so use separate warehouses when tables with identical names must stay independent.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `client-pool-size` | `2` | Maximum SQL connections. In-memory SQLite uses one connection. |
+| `sync-all-properties` | `true` | Mirror options and key columns into `paimon_table_properties`. Reads always use the warehouse schema. |
+| `lock.enabled` | enabled for object stores | Coordinate DDL and snapshot publication with Java through `paimon_distributed_locks`. Rust reserves lock keys in the SQL transaction. |
+| `lock-acquire-timeout` | `8 min` | Maximum wait for a JDBC lock. |
+| `lock-check-max-sleep` | `8 s` | Maximum pause between lock attempts. |
+
+On MySQL, if the default property table exceeds InnoDB's key length limit,
+Rust uses the shorter keys recommended for utf8mb4 (64 characters for
+`catalog_key` and 194 for `property_key`). Existing tables are reused unchanged.
+
+JDBC catalog operations target the main branch. Tables and views share a name
+within a database. Dropping a table removes its warehouse directory.
+External data and index directories outside the warehouse are retained.
+As in Java, dropping a database with cascade removes SQL metadata and keeps
+the warehouse files. SQL commits and warehouse file changes are separate
+operations. If a commit fails after a schema is published, use
+`JdbcCatalog::repair_table`, `repair_database` or `repair_catalog` to restore
+registrations and properties from existing schema files.
+
 Enable the `hive` feature to read Paimon tables registered in a Hive Metastore over plain Thrift.
 Use `location-in-properties=true` when Hive stores the path in `paimon_location`.
 Use `table$branch_dev` to read the `dev` branch. Primary/fallback scans are unsupported.
@@ -448,26 +516,40 @@ configured. The same loader and refresh behavior apply. Unset or empty
 environment values are ignored.
 
 With `storage-jindo`, set `fs.oss.impl` to `jindo` to use an installed JindoSDK
-for OSS scan planning. Set `fs.jindo.library.path` unless the library is
+for OSS reads and writes. Set `fs.jindo.library.path` unless the library is
 available through `JINDOSDK_HOME` or `JINDOSDK_LIBRARY_PATH`. The Python binding
-also discovers it from an installed `pyjindosdk` package. This initial
-integration supports object stat, reads, and listings, but not writes, deletes,
-or copies. Jindo reads are limited to 8 concurrent requests per OSS operator by
-default. Set `fs.jindo.max.concurrent.reads` to a positive integer to tune this
-limit for the available network and JindoSDK connection capacity. JindoSDK state
+also discovers it from an installed `pyjindosdk` package. Writes require the
+Jindo C object and multipart APIs, tested with `pyjindosdk==6.10.4`.
+Jindo reads and writes share a request limit per OSS operator. The default is
+8 requests per available CPU, up to 64. If the CPU count is unavailable, the
+limit is 8. Set `fs.jindo.max.concurrent.reads` to a positive integer to override
+the default based on network and JindoSDK connection capacity. JindoSDK state
 initialized before `fork` cannot be reused in the child; use `spawn` or initialize
 Jindo only after worker processes start.
 
 With `storage-oss-cpp`, set `fs.oss.impl=cpp` and
 `fs.oss.cpp.library.path` to the installed bridge library. This experimental
-backend supports stat, reads and listings, with 8 concurrent requests per
-operator by default. OpenDAL remains the default backend.
+backend allows 8 concurrent requests per FileIO by default. Rebuild the bridge
+for write support (ABI v3). ABI v2 remains usable for reads.
 See the [build instructions and options](https://github.com/apache/paimon-rust/tree/main/integrations/oss-cpp).
 
-For OSS writes, set `fs.oss.impl=legacy` on the catalog to select OpenDAL
-explicitly. REST data tokens can still supply and refresh the OSS credentials
-and endpoint. A `jindo` or `cpp` setting in a token cannot replace this explicit
-choice with a read-only backend.
+Both SDKs support single and multipart uploads, conditional creation, directory
+markers, copy and delete. Jindo streams copies through the multipart writer
+because its C copy API cannot verify the final ETag. Both adapters reject
+standalone `.` and `..` path components to keep object keys unambiguous.
+Unfinished multipart writes are aborted on a best-effort basis. Configure a
+bucket lifecycle rule to clean up uploads left by process failures.
+
+For filesystem catalogs the OSS bucket must never
+have had versioning enabled. OSS ignores `x-oss-forbid-overwrite` on buckets
+with enabled or suspended versioning, so they require catalog-managed snapshot
+commits. After an uncertain snapshot write, Paimon reads back the snapshot
+to determine whether publication succeeded. Neither SDK adapter supports
+atomic rename or presigning.
+
+OpenDAL's built-in OSS service remains the default. Set `fs.oss.impl=legacy`
+on the catalog to keep using it even when a REST data token selects `jindo`
+or `cpp`. The token can still supply and refresh OSS credentials and the endpoint.
 
 Supported metastore types:
 
@@ -543,7 +625,13 @@ creating a catalog. A limit of `0` disables that cache.
 | --- | --- | --- |
 | `cache.global-index-metadata.max-size` | `32 MiB` | Limit global index footers and directories, FM partition metadata and R-tree branch pages. |
 | `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks, Bitmap/multivalue dictionary blocks and Roaring bitmaps, and R-tree leaf pages and row-ID bitmaps. |
-| `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Limit manifest bytes, parsed Parquet and ROW metadata and decoded BLOB indexes. |
+
+The file-format cache can reuse manifest lists, manifests and index manifests
+with immutable UUID names on static remote storage backends. This reuses
+raw bytes within a catalog. Each scan still resolves its own snapshot and
+applies its own filters. Local files, in-memory storage, dynamic providers
+and backends with an explicit block cache keep their existing read policy.
 
 The caches grow on demand. The default budgets add up to 224 MiB per
 catalog. Any index family can use the full capacity of either index cache.
@@ -552,10 +640,17 @@ Bitmap and multivalue queries load matching Roaring bitmaps on demand.
 These bitmaps share the content LRU with their dictionary blocks.
 BLOB payloads are read on demand and stay outside the metadata cache.
 
+When a Parquet row selection reads an entire immutable file in its
+512 KiB footer request, the file-format metadata cache can also retain
+those bytes within the same budget. This requires a storage namespace.
+Whole-file bytes use only capacity left over by metadata. They are
+evicted before parsed footers, even when the file was read recently.
+Partial reads keep their original ranges, even on a cache miss.
+
 Entries match by storage location, immutable file path and file size.
 When a provider supplies no storage namespace, the in-memory caches use
 the full path and size of each immutable data or index file. The local
-block cache stays disabled for that provider. Parquet entries also
+block cache stays disabled for that provider. Parsed Parquet entries also
 include the page index policies. Cache hits can skip a storage request,
 so use a separate catalog for readers with different access permissions.
 

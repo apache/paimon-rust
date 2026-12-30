@@ -203,7 +203,56 @@ def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables,
     assert blue.latest_snapshot().id() == 1
 
 
-def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
+def test_historical_branch_head_cannot_be_updated(branch_tables):
+    table = branch_tables[0]
+    for view in (table.copy({"scan.snapshot-id": "1"}),
+                 table.copy_without_time_travel({"scan.snapshot-id": "1"})):
+        with pytest.raises(ValueError, match="historical"):
+            view.create_branch("work")
+        with pytest.raises(ValueError, match="historical"):
+            view.fast_forward("blue")
+    assert not table.branch_exists("work")
+
+
+def test_create_branch_if_absent(branch_tables):
+    table = branch_tables[0]
+    assert table.branch_exists("main")
+    table.create_branch("main", ignore_if_exists=True)
+    table.create_branch("main", "unknown", ignore_if_exists=True)
+    with pytest.raises(CatalogError, match="default branch"):
+        table.create_branch("main")
+    table.create_branch("work", ignore_if_exists=True)
+    table.create_branch("work", "unknown", ignore_if_exists=True)
+    assert table.list_branches().count("work") == 1
+    with pytest.raises(CatalogError):
+        table.create_branch("work")
+
+
+def test_catalog_tag_operations_and_branch_source(tmp_path, branch_tables):
+    main, blue, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.rename_tag("bdb.t", "main", "moved")
+    catalog.replace_tag("bdb.t", "moved", snapshot_id=1)
+    assert main.get_tag_json("main") is None
+    assert json.loads(main.get_tag_json("moved"))["id"] == 1
+    catalog.create_branch("bdb.t$branch_blue", "copy", from_tag="blue")
+    assert catalog.get_table("bdb.t$branch_copy").latest_snapshot().id() == blue.latest_snapshot().id()
+    rows, token = catalog.list_partitions_paged("bdb.t", -1, "ignored")
+    assert len(rows) == 2 and token is None
+
+
+def test_table_from_path_normalizes_relative_parents(tmp_path, branch_tables, monkeypatch):
+    main, _, _ = branch_tables
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    for location in ("../bdb.db/t", "file:../bdb.db/t", "missing/../../bdb.db/t"):
+        table = Table.from_path(location)
+        assert table.location() == main.location()
+        assert table.latest_snapshot().id() == 2
+
+
+def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypatch):
     main, _, _ = branch_tables
     root = tmp_path / "with space"
     literal = tmp_path / "with%20space"
@@ -211,6 +260,10 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables):
     (literal / "schema").mkdir(parents=True)
     shutil.copy(root / "schema" / "schema-0", literal / "schema" / "schema-0")
 
+    monkeypatch.chdir(tmp_path)
+    relative = Table.from_path("file:with%20space")
+    monkeypatch.chdir(tmp_path.parent)
+    assert relative.latest_snapshot().id() == 2
     assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
     assert Table.from_path(str(literal)).latest_snapshot() is None
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None
@@ -777,25 +830,43 @@ def test_snapshot_limit_applies_before_loading_files(branch_tables):
         main.list_snapshots(limit=1)
 
 
-def test_snapshot_for_scan_resolves_explicit_selectors(branch_tables):
+def test_resolve_snapshot_reuses_the_selected_view(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.history")
+    ctx.sql("CREATE TABLE paimon.history.t (id INT)")
+    ctx.sql("INSERT INTO paimon.history.t VALUES (1)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("history.t")
+    selectors = {"scan.timestamp-millis": str(table.latest_snapshot().commit_time_ms() + 60000)}
+    view = table.copy(selectors)
+    ctx.sql("INSERT INTO paimon.history.t VALUES (2)")
+    assert view.latest_snapshot().id() == table.resolve_snapshot().id() == 2
+    assert table.copy(selectors).resolve_snapshot().id() == 2
+    assert view.resolve_snapshot().id() == view.new_read_builder().new_scan().plan().snapshot_id() == 1
+
+
+def test_resolve_snapshot_uses_table_options(branch_tables):
     main, blue, empty = branch_tables
-    assert main.snapshot_for_scan({}) is None
+    assert main.resolve_snapshot().id() == 2
+    assert blue.resolve_snapshot().id() == 1
+    assert empty.resolve_snapshot() is None
     main.create_tag("2", 1)
-    assert main.snapshot_for_scan({"scan.version": "2"}).id() == 1
-    assert main.snapshot_for_scan({"scan.snapshot-id": "2"}).id() == 2
-    assert blue.snapshot_for_scan({"scan.tag-name": "blue"}).id() == 1
-    first = main.earliest_snapshot().commit_time_ms()
-    assert main.snapshot_for_scan({"scan.creation-time-millis": str(first)}).id() == 1
-    assert main.snapshot_for_scan({"scan.file-creation-time-millis": str(first)}).id() == 2
-    assert empty.snapshot_for_scan({"scan.creation-time-millis": str(first)}) is None
+    assert main.copy({"scan.version": "2"}).resolve_snapshot().id() == 1
+    assert main.copy({"scan.snapshot-id": "2"}).resolve_snapshot().id() == 2
+    assert blue.copy({"scan.tag-name": "blue"}).resolve_snapshot().id() == 1
+    first = str(main.earliest_snapshot().commit_time_ms())
+    for key, expected in (("scan.creation-time-millis", 1), ("scan.file-creation-time-millis", 2)):
+        view = main.copy({key: first})
+        assert view.resolve_snapshot().id() == view.new_read_builder().new_scan().plan().snapshot_id() == expected
+    assert empty.copy({"scan.creation-time-millis": first}).resolve_snapshot() is None
     with pytest.raises(ValueError):
-        main.snapshot_for_scan({"scan.version": "2", "scan.snapshot-id": "1"})
+        main.copy({"scan.version": "2", "scan.snapshot-id": "1"}).resolve_snapshot()
     with pytest.raises(ValueError):
-        main.snapshot_for_scan({"scan.creation-time-millis": str(first), "scan.watermark": "1"})
+        main.copy({"scan.creation-time-millis": first, "scan.watermark": "1"}).resolve_snapshot()
     for conflict in ({"scan.mode": "latest"}, {"incremental-between": "1,2"}):
         with pytest.raises(ValueError, match="cannot be used with"):
-            main.snapshot_for_scan({"scan.snapshot-id": "1", **conflict})
-    assert main.snapshot_for_scan({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).id() == 1
+            main.copy({"scan.snapshot-id": "1", **conflict}).resolve_snapshot()
+    assert main.copy({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).resolve_snapshot().id() == 1
 
 
 def test_read_builder_validates_snapshot_options(branch_tables):
@@ -1508,6 +1579,9 @@ def test_physical_manifest_readers(branch_tables):
             assert after.key_stats.max_values == before.key_stats.max_values
             assert after.value_stats.null_counts == []
             assert after.value_stats_cols == []
+            assert after.value_stats.fields == []
+            assert before.physical_columns == after.physical_columns
+            assert before.write_cols == after.write_cols
         assert read(arg)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
@@ -1533,6 +1607,38 @@ def test_manifest_data_file_paths(tmp_path):
     for entry, path in zip(entries, paths):
         assert path.endswith("/" + entry.file.file_name)
         assert table.file_io().exists(path)
+        parent = table.bucket_path(entry.partition, entry.bucket)
+        assert parent == path.rsplit("/", 1)[0]
+        relative = table.bucket_path(entry.partition, entry.bucket, relative=True)
+        assert parent == table.location() + "/" + relative
+        assert table.partition_spec(entry.partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
+
+
+def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.src (id INT, pt STRING) PARTITIONED BY (pt)")
+    ctx.sql("INSERT INTO paimon.default.src VALUES (1, 'a')")
+    ctx.sql("CREATE TABLE paimon.default.dst (id INT, pt STRING)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    source, target = catalog.get_table("default.src"), catalog.get_table("default.dst")
+    [entry] = source.read_snapshot_entries(source.latest_snapshot())
+    root = "s3://bucket/warehouse//t"
+    remote = Table.from_resolved_schema(root, target.schema_json())
+    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
+    for empty in (b"", bytes(4), bytes(12)):
+        assert target.partition_spec(empty) == []
+    for bad in (entry.partition, bytes(13)):
+        with pytest.raises(ValueError, match="partitioned schema"):
+            target.partition_spec(bad)
+    for relative in (False, True):
+        with pytest.raises(ValueError, match="partitioned schema"):
+            target.bucket_path(entry.partition, entry.bucket, relative=relative)
+        root = "s3://bucket/warehouse//t"
+    remote = Table.from_resolved_schema(root, target.schema_json())
+    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
+    for empty in (b"", bytes(4), bytes(12)):
+            assert target.bucket_path(empty, entry.bucket, relative=relative).endswith("bucket-0")
 
 
 def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
@@ -1548,6 +1654,9 @@ def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
     for entry, path in zip(entries, paths):
         assert path.startswith("file:/") and not path.startswith("file:///")
         assert path.endswith(f"/bucket-{entry.bucket}/{entry.file.file_name}")
+        assert table.bucket_path(entry.partition, entry.bucket) == path.rsplit("/", 1)[0]
+        assert table.bucket_path(entry.partition, entry.bucket, relative=True) == f"bucket-{entry.bucket}"
+        assert table.partition_spec(entry.partition) == []
 
 
 def test_manifest_data_file_paths_preserve_external_paths(tmp_path):
@@ -1637,6 +1746,9 @@ def test_row_ranges_use_selected_snapshot_without_opening_data(tmp_path):
     builder.new_commit().commit(messages)
     bucket = Path(table.location()) / "bucket-0"
     bucket.rename(bucket.with_name("hidden"))
+    assert table.new_read_builder().new_scan().file_group_ranges() == [(0, 1), (2, 2)]
+    pinned = table.new_read_builder().with_snapshot(snapshot)
+    assert pinned.new_scan().file_group_ranges() == [(0, 1)]
     read = table.new_system_read("row_ranges")
     assert read.with_projection(["start_row_id", "end_row_id", "file_count", "snapshot_id"]).read().to_pydict() == {
         "start_row_id": [0, 2], "end_row_id": [1, 2], "file_count": [2, 1], "snapshot_id": [3, 3]
@@ -1652,3 +1764,41 @@ def test_row_ranges_use_selected_snapshot_without_opening_data(tmp_path):
 def test_row_ranges_require_data_evolution(branch_tables):
     with pytest.raises(ValueError, match="requires a Data Evolution table"):
         branch_tables[0].new_system_read("row_ranges")
+
+
+def test_source_file_io_without_a_table(tmp_path):
+    from pypaimon_rust import FileIO
+
+    source = tmp_path / "external data"
+    source.write_bytes(b"abcdef")
+    io = FileIO.from_path(str(tmp_path), options={})
+    assert io.get_file_status(str(tmp_path)).is_dir
+    assert len(io.list_status(str(tmp_path))) == 1
+    with io.new_input_stream(str(source)) as stream:
+        stream.seek(2)
+        assert stream.read(3) == b"cde"
+    with pytest.raises(FileNotFoundError):
+        io.get_file_status(str(tmp_path / "absent"))
+
+
+def test_known_size_input_streams_share_blocks_and_keep_separate_cursors(tmp_path):
+    from pypaimon_rust import FileIO
+
+    source = tmp_path / "clip.mp4"
+    source.write_bytes(b"0123456789")
+    io = FileIO.from_path(str(tmp_path), options={
+        "local-cache.enabled": "true",
+        "local-cache.max-size": "1mb",
+        "local-cache.block-size": "4",
+        "local-cache.whitelist": "data",
+    })
+    with io.new_input_stream(str(source), file_size=10) as first:
+        first.seek(3)
+        assert first.read(4) == b"3456"
+        # Only cached blocks can satisfy reads once the underlying file is gone.
+        source.unlink()
+        with io.new_input_stream(str(source), file_size=10) as second:
+            assert second.read(6) == b"012345"
+            assert first.tell() == 7
+            assert second.seek(-6, 2) == 4
+            assert second.read(4) == b"4567"

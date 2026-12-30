@@ -1860,10 +1860,16 @@ fn large_binary_column<'a>(
 pub(crate) enum BlobViewCatalog {
     Rest(Arc<RESTEnv>),
     FileSystem(Arc<crate::catalog::FileSystemCatalog>),
+    #[cfg(feature = "jdbc")]
+    Jdbc(Arc<crate::JdbcCatalog>),
 }
 
 impl BlobViewCatalog {
     pub(super) fn for_table(table: &Table) -> Option<Self> {
+        #[cfg(feature = "jdbc")]
+        if let Some(catalog) = &table.jdbc_catalog {
+            return Some(Self::Jdbc(catalog.clone()));
+        }
         if let Some(env) = table.rest_env() {
             Some(Self::Rest(Arc::new(env.clone())))
         } else {
@@ -1875,6 +1881,8 @@ impl BlobViewCatalog {
         match self {
             Self::Rest(env) => Ok(Self::Rest(Arc::new(env.for_dependency_reads().await?))),
             Self::FileSystem(_) => Ok(self.clone()),
+            #[cfg(feature = "jdbc")]
+            Self::Jdbc(_) => Ok(self.clone()),
         }
     }
 
@@ -1883,6 +1891,8 @@ impl BlobViewCatalog {
         match self {
             Self::Rest(env) => env.get_table(identifier).await,
             Self::FileSystem(catalog) => catalog.get_table(identifier).await,
+            #[cfg(feature = "jdbc")]
+            Self::Jdbc(catalog) => catalog.get_table(identifier).await,
         }
     }
 }

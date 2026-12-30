@@ -27,17 +27,7 @@ use std::collections::HashMap;
     feature = "storage-s3",
     feature = "storage-hdfs"
 ))]
-use std::sync::Mutex;
-#[cfg(any(
-    all(windows, feature = "storage-fs"),
-    feature = "storage-azdls",
-    feature = "storage-cos",
-    feature = "storage-gcs",
-    feature = "storage-oss",
-    feature = "storage-obs",
-    feature = "storage-s3"
-))]
-use std::sync::MutexGuard;
+use std::sync::{Mutex, MutexGuard};
 
 #[cfg(feature = "storage-s3")]
 use super::storage_s3::S3StorageConfig;
@@ -143,7 +133,7 @@ pub enum Storage {
     #[cfg(feature = "storage-hdfs")]
     Hdfs {
         config: Box<HdfsNativeConfig>,
-        op: Mutex<Option<Operator>>,
+        operators: Mutex<HashMap<String, Operator>>,
     },
 }
 
@@ -253,11 +243,11 @@ impl Storage {
                 })
             }
             #[cfg(feature = "storage-hdfs")]
-            "hdfs" | "hdfs-native" | "hdfs_native" => {
+            "hdfs" | "hdfs-native" | "hdfs_native" | "viewfs" => {
                 let config = super::hdfs_config_parse(props)?;
                 Ok(Self::Hdfs {
                     config: Box::new(config),
-                    op: Mutex::new(None),
+                    operators: Mutex::new(HashMap::new()),
                 })
             }
             _ => Err(error::Error::IoUnsupported {
@@ -423,23 +413,12 @@ impl Storage {
                 Ok((op, Cow::Borrowed(relative_path)))
             }
             #[cfg(feature = "storage-hdfs")]
-            Storage::Hdfs { config, op } => {
-                let relative_path = super::hdfs_relative_path(path)?;
-                let mut guard = op.lock().map_err(|_| error::Error::UnexpectedError {
-                    message: "Failed to lock HDFS operator".to_string(),
-                    source: None,
+            Storage::Hdfs { config, operators } => {
+                let (root, relative) = super::hdfs_location(config, path)?;
+                let op = Self::cached_operator(operators, "HDFS", &root, || {
+                    super::hdfs_config_build(config, &root)
                 })?;
-                // HDFS uses a single operator per Storage instance (unlike S3/OSS
-                // which cache per bucket). The operator is lazily initialized from
-                // the first path's NameNode if not set in config. One FileIO
-                // instance should target exactly one HDFS cluster.
-                if guard.is_none() {
-                    *guard = Some(super::hdfs_config_build(config, path)?);
-                }
-                Ok((
-                    guard.as_ref().unwrap().clone(),
-                    Cow::Borrowed(relative_path),
-                ))
+                Ok((op, Cow::Borrowed(relative)))
             }
         }
     }
@@ -550,7 +529,8 @@ impl Storage {
         feature = "storage-jindo",
         feature = "storage-oss",
         feature = "storage-obs",
-        feature = "storage-s3"
+        feature = "storage-s3",
+        feature = "storage-hdfs"
     ))]
     fn lock_operator_cache<'a>(
         operators: &'a Mutex<HashMap<String, Operator>>,
@@ -569,7 +549,8 @@ impl Storage {
         feature = "storage-gcs",
         feature = "storage-oss",
         feature = "storage-obs",
-        feature = "storage-s3"
+        feature = "storage-s3",
+        feature = "storage-hdfs"
     ))]
     fn cached_operator(
         operators: &Mutex<HashMap<String, Operator>>,
@@ -743,6 +724,29 @@ mod scheme_tests {
 
     #[cfg(feature = "storage-hdfs")]
     #[test]
+    fn hdfs_operators_are_shared_only_within_a_physical_root() {
+        let storage = Storage::build(FileIOBuilder::new("viewfs").with_props([
+            ("fs.viewfs.mounttable.v.link./a", "hdfs://nn:8020/base"),
+            ("fs.viewfs.mounttable.v.link./b", "hdfs://nn:8020/other"),
+            (
+                "fs.viewfs.mounttable.v.linkFallback",
+                "hdfs://second:8020/base",
+            ),
+        ]))
+        .unwrap();
+        let (a, path) = storage.create("viewfs://v/a/db/file").unwrap();
+        assert_eq!(a.info().root(), "/base/");
+        assert_eq!(path, "db/file");
+        let (same, _) = storage.create("viewfs://v/a/db/another").unwrap();
+        assert!(std::sync::Arc::ptr_eq(a.service(), same.service()));
+        for uri in ["viewfs://v/b/db/file", "viewfs://v/c/db/file"] {
+            let (different, _) = storage.create(uri).unwrap();
+            assert!(!std::sync::Arc::ptr_eq(a.service(), different.service()));
+        }
+    }
+
+    #[cfg(feature = "storage-hdfs")]
+    #[test]
     fn hdfs_native_scheme_aliases_are_compatible() {
         for scheme in [
             "hdfs",
@@ -751,6 +755,7 @@ mod scheme_tests {
             "HDFS-NATIVE",
             "hdfs_native",
             "HDFS_NATIVE",
+            "viewfs",
         ] {
             assert!(matches!(build(scheme), Storage::Hdfs { .. }), "{scheme}");
         }

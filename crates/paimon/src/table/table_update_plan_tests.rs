@@ -241,10 +241,11 @@ async fn planned_shards_publish_only_assigned_groups_and_check_conflicts() {
         .await
         .unwrap();
     let routing = RowIdPlan::from_plan(plan).unwrap();
-    let plan = Plan::from_splits(Some(2), vec![routing.groups()[0].2.clone()]);
+    let worker = Arc::new(routing.for_group(0).unwrap());
     append(&table, 30).await;
     let mut update = table.new_write_builder().new_update().unwrap();
-    update.with_plan(plan).unwrap();
+    update.with_row_id_plan(worker.clone()).unwrap();
+    assert!(Arc::ptr_eq(update.plan.as_ref().unwrap(), &worker));
     let mut prepared = Vec::new();
     for value in [99, 100] {
         let mut shard = update.new_shard_updater(0, 1, Some(vec![])).await.unwrap();
@@ -365,6 +366,43 @@ async fn planned_updates_and_deletes_keep_the_captured_baseline_without_manifest
         .await
         .unwrap_err();
     assert!(error.to_string().contains("No file found for _ROW_ID 2"));
+}
+
+#[tokio::test]
+async fn row_id_plans_keep_their_source_across_worker_selections() {
+    let source = table("row_id_plan_source").await;
+    let scan = source
+        .new_read_builder()
+        .new_scan()
+        .plan_all()
+        .await
+        .unwrap();
+    let routing = RowIdPlan::from_plan(scan).unwrap();
+    let mut other_table = source.clone();
+    other_table.location.push_str("-other");
+    let mut other_branch = source.clone();
+    other_branch.branch = "other".into();
+    let mut other_schema = source.clone();
+    other_schema.schema = TableSchema::new(1, &source.schema().to_schema());
+    let mut other_fields = source.clone();
+    other_fields.schema = TableSchema::new(
+        0,
+        &Schema::builder()
+            .column("renamed", DataType::Int(IntType::new()))
+            .build()
+            .unwrap(),
+    );
+
+    for groups in [0..1, 1..1] {
+        let worker = Arc::new(routing.for_groups(groups).unwrap());
+        for target in [&other_table, &other_branch, &other_schema, &other_fields] {
+            let mut update = target.new_write_builder().new_update().unwrap();
+            assert!(update.with_row_id_plan(worker.clone()).is_err());
+            assert!(update.with_plan(worker.plan().clone()).is_err());
+        }
+        let mut update = source.new_write_builder().new_update().unwrap();
+        update.with_row_id_plan(worker).unwrap();
+    }
 }
 
 #[tokio::test]

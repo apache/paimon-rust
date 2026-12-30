@@ -205,28 +205,13 @@ impl FullTextSearchTableProvider {
         self.inner.table()
     }
 
-    fn prefilters<'a>(
-        &self,
-        filters: impl ExactSizeIterator<Item = &'a Expr>,
-    ) -> Vec<Option<Predicate>> {
+    fn prefilter(&self, filter: &Expr) -> Option<Predicate> {
         let schema = self.table().schema();
         let options = schema.core_options();
         if !options.data_evolution_enabled() || options.query_auth_enabled() {
-            return vec![None; filters.len()];
+            return None;
         }
-        let translated: Vec<_> = filters
-            .map(|filter| ranked_full_text_predicate(filter, schema.fields()))
-            .collect();
-        // Include eligible sibling conjuncts so they cannot consume a ranked slot.
-        // Scalar-only TVF filters still run after ranking.
-        if translated.iter().flatten().any(|(_, has_match)| *has_match) {
-            translated
-                .into_iter()
-                .map(|filter| filter.map(|(predicate, _)| predicate))
-                .collect()
-        } else {
-            vec![None; translated.len()]
-        }
+        ranked_full_text_predicate(filter, schema.fields()).map(|(predicate, _)| predicate)
     }
 }
 
@@ -248,11 +233,15 @@ impl TableProvider for FullTextSearchTableProvider {
         limit: Option<usize>,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
         let table = self.table();
-        let predicates: Vec<_> = self
-            .prefilters(filters.iter())
-            .into_iter()
-            .flatten()
-            .collect();
+        let predicates = filters
+            .iter()
+            .map(|filter| self.prefilter(filter))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| {
+                DataFusionError::Plan(
+                    "full_text_search cannot apply a partially translated pre-filter".to_string(),
+                )
+            })?;
         let result = await_with_runtime(async {
             let mut builder = table.new_full_text_search_builder();
             builder
@@ -326,11 +315,11 @@ impl TableProvider for FullTextSearchTableProvider {
         &self,
         filters: &[&Expr],
     ) -> DFResult<Vec<TableProviderFilterPushDown>> {
-        Ok(self
-            .prefilters(filters.iter().copied())
-            .into_iter()
+        Ok(filters
+            .iter()
             .map(|filter| {
-                if filter.is_some() {
+                if self.prefilter(filter).is_some() {
+                    // Keep DataFusion's residual filter after Top-K.
                     TableProviderFilterPushDown::Inexact
                 } else {
                     TableProviderFilterPushDown::Unsupported

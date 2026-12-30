@@ -28,7 +28,6 @@ use crate::io::FileIO;
 use crate::spec::avro::SlimManifestEntry;
 use crate::spec::{
     creation_time_epoch_millis_in_zone, BinaryRow, ManifestFileMeta, PartitionEntry,
-    POSTPONE_BUCKET,
 };
 use crate::table::manifest_aggregate::{
     aggregate_manifests, SlimPartitionAggregator, RETAINED_ADD_BUDGET,
@@ -155,7 +154,7 @@ impl TableScan<'_> {
         if let TableScanKind::Paimon(scan) = &mut self.0 {
             scan.file_scan_options = Some(FileScanOptions {
                 skip_level0: false,
-                only_read_real_buckets: scan.partition_file_filters().only_read_real_buckets,
+                only_read_real_buckets: scan.batch_file_filters().only_read_real_buckets,
             });
         }
         self
@@ -165,7 +164,7 @@ impl TableScan<'_> {
     /// Uses the scan's snapshot selection, partition filters and file policies.
     pub async fn list_partition_entries(&self) -> Result<Vec<PartitionEntry>> {
         let filters = match &self.0 {
-            TableScanKind::Paimon(scan) => scan.partition_file_filters(),
+            TableScanKind::Paimon(scan) => scan.batch_file_filters(),
             TableScanKind::Format(scan) => return scan.list_partition_entries().await,
             TableScanKind::Object { .. } => {
                 return Err(unsupported_object_scan("partition listing"))
@@ -179,14 +178,6 @@ impl TableScan<'_> {
 }
 
 impl PaimonTableScan<'_> {
-    fn partition_file_filters(&self) -> FileScanOptions {
-        self.file_scan_options.unwrap_or_else(|| FileScanOptions {
-            skip_level0: self.skip_level_zero(),
-            only_read_real_buckets: self.only_real_buckets()
-                || self.table.schema().core_options().bucket() == POSTPONE_BUCKET,
-        })
-    }
-
     async fn partition_entries(&self, filters: FileScanOptions) -> Result<Vec<PartitionEntry>> {
         let options = self.table.schema().core_options();
         if (!self.full_scan && options.incremental_or_creation_time_option().is_some())

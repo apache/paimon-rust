@@ -1377,6 +1377,61 @@ async fn test_data_block_cache_evicts_by_decoded_bytes() {
 }
 
 #[tokio::test]
+async fn test_dense_in_query_scans_each_entry_at_most_once() {
+    let buf = VecFileWrite::new();
+    let mut writer = BTreeIndexWriter::with_comparator(
+        Box::new(buf.clone()),
+        1_000_000,
+        BlockCompressionType::None,
+        le_int_cmp,
+    );
+    for row in 0..4096 {
+        let key = le_int_key(2 * row - 4096);
+        writer.write(Some(&key), row as i64).await.unwrap();
+    }
+    writer.write(Some(&le_int_key(4094)), 4096).await.unwrap();
+    let result = writer.finish().await.unwrap();
+    let comparisons = AtomicUsize::new(0);
+    let reader = write_and_open(&buf, &result, |a, b| {
+        comparisons.fetch_add(1, AtomicOrdering::Relaxed);
+        le_int_cmp(a, b)
+    })
+    .await;
+
+    // Alternate hits and misses across zero. The last key has two row IDs.
+    let keys = (-4096..=4094)
+        .step_by(3)
+        .map(le_int_key)
+        .collect::<Vec<_>>();
+    let refs = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let rows = reader.query_in(&refs).await.unwrap();
+    assert_eq!(
+        rows.iter().collect::<Vec<_>>(),
+        (0..4096).step_by(3).chain([4096]).collect::<Vec<_>>()
+    );
+    let count = comparisons.load(AtomicOrdering::Relaxed);
+    assert!(count < 10 * refs.len(), "dense IN comparisons: {count}");
+}
+
+#[tokio::test]
+async fn test_dense_in_query_propagates_incompatible_stored_key() {
+    let buf = VecFileWrite::new();
+    let mut writer = BTreeIndexWriter::new(Box::new(buf.clone()), 4096, BlockCompressionType::None);
+    let keys = (0..32).map(le_int_key).collect::<Vec<_>>();
+    for (row, key) in keys.iter().enumerate() {
+        // The file bounds are valid INTs, but one interior key has the wrong width.
+        let stored = if row == 15 { &key[..1] } else { key };
+        writer.write(Some(stored), row as i64).await.unwrap();
+    }
+    let result = writer.finish().await.unwrap();
+    let cmp = crate::btree::make_key_comparator(&DataType::Int(crate::spec::IntType::new()));
+    let reader = write_and_open(&buf, &result, cmp).await;
+    let refs = keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let error = reader.query_in(&refs).await.unwrap_err();
+    assert!(crate::btree::key_serde::is_key_comparison_failure(&error));
+}
+
+#[tokio::test]
 async fn test_sparse_in_query_seeks_each_key_within_target_block() {
     let buf = VecFileWrite::new();
     let mut writer =

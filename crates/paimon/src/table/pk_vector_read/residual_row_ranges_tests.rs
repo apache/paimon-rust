@@ -33,6 +33,7 @@ use arrow_array::{Int32Array, RecordBatch};
 use bytes::Bytes;
 use paimon_mosaic_core::spec::COMPRESSION_NONE;
 use paimon_mosaic_core::writer::{MosaicWriter, OutputFile, WriterOptions};
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 
@@ -124,12 +125,12 @@ fn data_file(
 /// file (all files active).
 async fn build_reader_and_split(
     table_path: &str,
-    files: &[(&str, Vec<i32>, i64)],
-) -> (DataFileReader, DataSplit, Vec<BucketActiveFile>) {
+    files: &[(&'static str, Vec<i32>, i64)],
+) -> (DataFileReader, DataSplit, HashSet<&'static str>) {
     let file_io = FileIOBuilder::new("memory").build().unwrap();
     let bucket_path = format!("{table_path}/bucket-0");
     let mut metas = Vec::new();
-    let mut active_files = Vec::new();
+    let mut active_files = HashSet::new();
     for (name, ids, first_row_id) in files {
         let data = write_mosaic(&id_batch(ids.clone()));
         file_io
@@ -144,10 +145,7 @@ async fn build_reader_and_split(
             ids.len() as i64,
             Some(*first_row_id),
         ));
-        active_files.push(BucketActiveFile {
-            file_name: name.to_string(),
-            row_count: ids.len() as i64,
-        });
+        active_files.insert(*name);
     }
     let split = DataSplitBuilder::new()
         .with_snapshot(1)
@@ -399,7 +397,7 @@ async fn test_missing_first_row_id_recovers_local_positions() {
 }
 
 async fn build_reader_and_split_no_first_row_id(
-) -> (DataFileReader, DataSplit, Vec<BucketActiveFile>) {
+) -> (DataFileReader, DataSplit, HashSet<&'static str>) {
     let table_path = "memory:/rpf_nofrid";
     let file_io = FileIOBuilder::new("memory").build().unwrap();
     let bucket_path = format!("{table_path}/bucket-0");
@@ -430,10 +428,7 @@ async fn build_reader_and_split_no_first_row_id(
     );
     // The lone file is active and carries no first_row_id, exercising the
     // ordinal-based position recovery.
-    let active = vec![BucketActiveFile {
-        file_name: "part-0.mosaic".to_string(),
-        row_count: 3,
-    }];
+    let active = HashSet::from(["part-0.mosaic"]);
     (reader, split, active)
 }
 

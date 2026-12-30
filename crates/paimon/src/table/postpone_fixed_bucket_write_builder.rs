@@ -102,11 +102,16 @@ impl<'a> PostponeFixedBucketWriteBuilder<'a> {
 
     pub fn try_new_commit(&self) -> Result<PostponeFixedBucketTableCommit> {
         ensure_table_write_allowed(self.table)?;
+        self.table
+            .schema()
+            .core_options()
+            .validate_commit_options()?;
         Ok(self.new_commit())
     }
 
     pub fn new_write(&self) -> Result<PostponeFixedBucketTableWrite> {
         ensure_table_write_allowed(self.table)?;
+        self.table.schema().validate_sequence_field()?;
         let load_existing_buckets = self.bucket_plan.is_none() && !self.overwrite;
         let plan = match &self.bucket_plan {
             Some(plan) => Some(plan.clone()),

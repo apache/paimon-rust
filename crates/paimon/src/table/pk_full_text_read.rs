@@ -20,9 +20,10 @@
 //! physical positions. GlobalIndexResult materializes the selected rows later.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 
-use crate::deletion_vector::DeletionVector;
+use super::pk_search_filter::{bucket_deletion_vectors, residual_row_ranges_by_file};
+use crate::arrow::format::FilePredicates;
 use crate::io::FileIO;
 use crate::spec::BinaryRow;
 use crate::table::data_file_reader::DataFileReader;
@@ -243,14 +244,13 @@ pub(crate) fn build_full_text_indexed_splits(
 /// later materialization (or a hybrid fusion across routes) needs. `candidates`
 /// are the best-score-first survivors; `splits` are the planned per-bucket source
 /// splits their `split_index` refers into; `snapshot_id` is the snapshot the plan
-/// resolved. The splits are borrowed from the originating plan (kept alive by the
-/// caller) because `split_index` is only meaningful against that plan. Produced by
-/// [`PrimaryKeyFullTextRead::search_route`].
-pub(crate) struct PrimaryKeyFullTextRouteResult<'a> {
+/// resolved. [`PrimaryKeyFullTextRead::search_route`] moves the splits from the
+/// plan so the candidates keep their source mapping through hybrid fusion.
+pub(crate) struct PrimaryKeyFullTextRouteResult {
     pub(crate) candidates: Vec<PrimaryKeyFullTextCandidate>,
     // Both shared results and hybrid routes retain the selected snapshot.
     pub(crate) snapshot_id: i64,
-    pub(crate) splits: &'a [PrimaryKeyFullTextSearchSplit],
+    pub(crate) splits: Vec<PrimaryKeyFullTextSearchSplit>,
 }
 
 /// FAST-only primary-key full-text search. Given a planned set of
@@ -259,11 +259,12 @@ pub(crate) struct PrimaryKeyFullTextRouteResult<'a> {
 /// and their later materialization, as Java PrimaryKeyScoredResult does.
 ///
 /// The planning + FAST-mode guard live in the caller (`FullTextSearchBuilder`);
-/// this type searches a prepared plan. Its data reader loads deletion vectors;
-/// projected user columns are read later by GlobalIndexResult.
+/// this type searches a prepared plan. Its reader loads deletion vectors and
+/// any predicate columns. GlobalIndexResult reads the final projection later.
 pub(crate) struct PrimaryKeyFullTextRead {
     file_io: FileIO,
-    materialize_reader: DataFileReader,
+    reader: DataFileReader,
+    residual: Option<FilePredicates>,
     table_path: String,
     index_file_in_data_file_dir: bool,
 }
@@ -271,16 +272,22 @@ pub(crate) struct PrimaryKeyFullTextRead {
 impl PrimaryKeyFullTextRead {
     pub(crate) fn new(
         file_io: FileIO,
-        materialize_reader: DataFileReader,
+        reader: DataFileReader,
         table_path: String,
         index_file_in_data_file_dir: bool,
     ) -> Self {
         Self {
             file_io,
-            materialize_reader,
+            reader,
+            residual: None,
             table_path,
             index_file_in_data_file_dir,
         }
+    }
+
+    pub(super) fn with_filter(mut self, residual: FilePredicates) -> Self {
+        self.residual = (!residual.predicates.is_empty()).then_some(residual);
+        self
     }
 
     /// Search every planned bucket and fuse the hits by score into the global
@@ -290,12 +297,12 @@ impl PrimaryKeyFullTextRead {
     /// them with another route before materializing through GlobalIndexResult.
     /// `query` is passed verbatim to the archive reader
     /// (spec D2).
-    pub(crate) async fn search_route<'p>(
+    pub(crate) async fn search_route(
         &self,
-        plan: &'p PrimaryKeyFullTextScanPlan,
+        plan: PrimaryKeyFullTextScanPlan,
         query: &str,
         limit: usize,
-    ) -> crate::Result<PrimaryKeyFullTextRouteResult<'p>> {
+    ) -> crate::Result<PrimaryKeyFullTextRouteResult> {
         // Every planned split must belong to the plan's resolved snapshot; mixing
         // snapshots would search/materialize physical rows against the wrong
         // version. The scan already pins one snapshot, so a mismatch is malformed
@@ -316,23 +323,40 @@ impl PrimaryKeyFullTextRead {
         // between the search and materialization phases, mirroring the vector path).
         let mut candidates: Vec<PrimaryKeyFullTextCandidate> = Vec::new();
         for (split_index, split) in plan.splits.iter().enumerate() {
-            let dv_factory = self
-                .materialize_reader
-                .build_split_dv_factory(&split.data_split)
-                .await?;
-            let mut dvs: HashMap<String, DeletionVector> = HashMap::new();
-            for file in split.data_split.data_files() {
-                if let Some(dv) =
-                    DataFileReader::deletion_vector_for_file(dv_factory.as_ref(), &file.file_name)
-                {
-                    dvs.insert(file.file_name.clone(), (*dv).clone());
-                }
+            if split.current_payloads.is_empty() {
+                continue;
             }
+            let data = &split.data_split;
+            let dvs = bucket_deletion_vectors(
+                &self.reader,
+                data,
+                data.data_files().iter().map(|file| file.file_name.as_str()),
+            )
+            .await?;
+            let ranges = if let Some(residual) = &self.residual {
+                // The split constructor verifies that covered and uncovered
+                // files partition the active set. FAST never reads uncovered rows.
+                let mut covered: HashSet<_> = data
+                    .data_files()
+                    .iter()
+                    .map(|file| file.file_name.as_str())
+                    .collect();
+                for name in &split.uncovered_data_files {
+                    covered.remove(name.as_str());
+                }
+                Some(
+                    residual_row_ranges_by_file(&self.reader, data, &covered, residual, None)
+                        .await?,
+                )
+            } else {
+                None
+            };
             let mut hits = search_bucket(
                 split,
                 query,
                 limit,
                 &dvs,
+                ranges.as_ref(),
                 &self.file_io,
                 &self.table_path,
                 self.index_file_in_data_file_dir,
@@ -347,7 +371,7 @@ impl PrimaryKeyFullTextRead {
         Ok(PrimaryKeyFullTextRouteResult {
             candidates: survivors,
             snapshot_id: plan.snapshot_id,
-            splits: &plan.splits,
+            splits: plan.splits,
         })
     }
 }
@@ -504,7 +528,7 @@ mod read_tests {
     impl PrimaryKeyFullTextRead {
         async fn read(
             &self,
-            plan: &PrimaryKeyFullTextScanPlan,
+            plan: PrimaryKeyFullTextScanPlan,
             query: &str,
             limit: usize,
         ) -> crate::Result<ArrowRecordBatchStream> {
@@ -520,10 +544,10 @@ mod read_tests {
             );
             let route = self.search_route(plan, query, limit).await?;
             crate::table::GlobalIndexResult::from_full_text_primary_key(
-                Arc::new(table),
+                Arc::new(crate::table::SnapshotRead::new(table)),
                 route.snapshot_id,
                 route.candidates,
-                route.splits,
+                &route.splits,
             )?
             .new_read_builder()
             .read()
@@ -869,7 +893,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let batches = collect(
-            read.read(&plan, r#"{"match":{"query":"alpha"}}"#, 10)
+            read.read(plan, r#"{"match":{"query":"alpha"}}"#, 10)
                 .await
                 .unwrap(),
         )
@@ -931,7 +955,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let batches = collect(
-            read.read(&plan, r#"{"match":{"query":"alpha"}}"#, 10)
+            read.read(plan, r#"{"match":{"query":"alpha"}}"#, 10)
                 .await
                 .unwrap(),
         )
@@ -961,7 +985,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let batches = collect(
-            read.read(&plan, r#"{"match":{"query":"zeta"}}"#, 10)
+            read.read(plan, r#"{"match":{"query":"zeta"}}"#, 10)
                 .await
                 .unwrap(),
         )
@@ -997,7 +1021,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let route = read
-            .search_route(&plan, r#"{"match":{"query":"alpha"}}"#, 10)
+            .search_route(plan, r#"{"match":{"query":"alpha"}}"#, 10)
             .await
             .unwrap();
 
@@ -1048,7 +1072,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let route = read
-            .search_route(&plan, r#"{"match":{"query":"zeta"}}"#, 10)
+            .search_route(plan, r#"{"match":{"query":"zeta"}}"#, 10)
             .await
             .unwrap();
 

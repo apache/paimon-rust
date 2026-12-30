@@ -32,6 +32,12 @@ impl CatalogOptions {
     /// Warehouse path.
     pub const WAREHOUSE: &'static str = "warehouse";
 
+    /// Size of the connection pool (default: 2).
+    pub const CLIENT_POOL_SIZE: &'static str = "client-pool-size";
+
+    /// Whether to sync all table properties to the catalog metastore (default: true).
+    pub const SYNC_ALL_PROPERTIES: &'static str = "sync-all-properties";
+
     /// Token provider type.
     pub const TOKEN_PROVIDER: &'static str = "token.provider";
 
@@ -97,7 +103,7 @@ impl CatalogOptions {
     /// Comma-separated file types eligible for local caching.
     pub const LOCAL_CACHE_WHITELIST: &'static str = "local-cache.whitelist";
 
-    /// Budget for parsed Parquet and ROW metadata and decoded BLOB indexes (default 64 MiB).
+    /// Budget for manifest bytes, parsed Parquet and ROW metadata and decoded BLOB indexes (default 64 MiB).
     pub const FILE_FORMAT_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.file-format-metadata.max-size";
 

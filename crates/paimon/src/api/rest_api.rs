@@ -23,17 +23,18 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::api::rest_client::HttpClient;
-use crate::catalog::{Function, FunctionChange, Identifier, ViewSchema};
+use crate::catalog::{Function, FunctionChange, Identifier, ViewChange, ViewSchema};
 use crate::common::{CatalogOptions, Options};
 use crate::spec::{Partition, PartitionStatistics, Schema, SchemaChange, Snapshot};
 use crate::Result;
 
 use super::api_request::{
-    AlterDatabaseRequest, AlterTableRequest, AuthTableQueryRequest, CreateBranchRequest,
-    CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest, CreateTableRequest,
-    CreateTagRequest, CreateViewRequest, DropPartitionsRequest, DropPolicyRequest,
-    ForwardBranchRequest, ListPartitionsByFilterRequest, ListPartitionsByNamesRequest,
-    PolicyRequest, RenameTableRequest, RevokePermissionRequest, RollbackTableRequest,
+    AlterDatabaseRequest, AlterTableRequest, AlterViewRequest, AuthTableQueryRequest,
+    CreateBranchRequest, CreateDatabaseRequest, CreateFunctionRequest, CreatePartitionsRequest,
+    CreateTableRequest, CreateTagRequest, CreateViewRequest, DropPartitionsRequest,
+    DropPolicyRequest, ForwardBranchRequest, ListPartitionsByFilterRequest,
+    ListPartitionsByNamesRequest, PolicyRequest, RenameTableRequest, RevokePermissionRequest,
+    RollbackTableRequest,
 };
 use super::api_response::{
     AuthTableQueryResponse, ConfigResponse, ErrorResponse, GetDatabaseResponse,
@@ -573,6 +574,34 @@ impl RESTApi {
         let request = CreateViewRequest::new(identifier.clone(), schema);
         let _resp: serde_json::Value = self.client.post(&path, &request).await?;
         Ok(())
+    }
+
+    /// Apply all changes to the view in one ordered request.
+    pub async fn alter_view(
+        &self,
+        identifier: &Identifier,
+        changes: Vec<ViewChange>,
+    ) -> Result<()> {
+        let database = identifier.database();
+        let view = identifier.object();
+        validate_resource_path(&[(database, "database name"), (view, "view name")])?;
+        let path = self.resource_paths.view(database, view);
+        self.client
+            .post_without_response(&path, &AlterViewRequest { changes })
+            .await
+    }
+
+    /// Rename a persistent view using Java's shared rename request.
+    pub async fn rename_view(&self, source: &Identifier, destination: &Identifier) -> Result<()> {
+        validate_non_empty_multi(&[
+            (source.database(), "source database name"),
+            (source.object(), "source view name"),
+            (destination.database(), "destination database name"),
+            (destination.object(), "destination view name"),
+        ])?;
+        let path = self.resource_paths.rename_view();
+        let request = RenameTableRequest::new(source.clone(), destination.clone());
+        self.client.post_without_response(&path, &request).await
     }
 
     /// List persistent views in a database.

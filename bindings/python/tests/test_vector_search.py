@@ -206,6 +206,29 @@ def pk_table():
     return Table.from_path(fixture.as_uri())
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_vector_search_path_follows_selected_column(pk_table, table, batch):
+    pk = _de_search(pk_table, batch)
+    assert pk.is_primary_key_search()
+    assert not pk.with_vector_column("id").is_primary_key_search()
+    assert not _de_search(table, batch).is_primary_key_search()
+
+
+def test_full_text_search_path_before_scanning(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, body STRING, other STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket'='1')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    indexed = table.copy({"global-index.full-text.index-columns": "body"})
+    search = indexed.new_full_text_search_builder()
+    assert not search.is_primary_key_search()
+    assert search.with_query("body", "needle").is_primary_key_search()
+    assert not search.with_query("other", "needle").is_primary_key_search()
+    assert not table.new_full_text_search_builder().with_query("body", "needle").is_primary_key_search()
+
+
 def test_pk_distance_range_with_scalar_filter(pk_table):
     search = (pk_table.new_vector_search_builder().with_vector_column('embedding')
               .with_query_vector([0, 0]).with_distance_range(1, 9)
@@ -260,6 +283,13 @@ def test_invalid_distance_range_preserves_previous_bounds(table, batch):
     _assert_ranked_hits(hits[0] if batch else hits, [2], [1 / 3])
     with pytest.raises(ValueError, match='limit must be positive'):
         search.with_limit(0).execute()
+
+
+def test_matrix_query_checks_column_before_planning(table):
+    builder = _single(table).with_multi_vector([[1, 0], [0, 1]])
+    for operation in (builder.new_vector_search_scan, builder.new_vector_search_read, builder.execute):
+        with pytest.raises(ValueError, match="requires a MultiVector column"):
+            operation()
 
 
 def test_distance_range_rejects_multi_vector(table):
@@ -588,8 +618,13 @@ def test_centroid_bitmap_plan_keeps_scalar_coverage_when_pickled(table):
     assert len(reader.read_plan(plan)) == 0
     assert len(reader.read_plan(pickle.loads(pickle.dumps(plan)))) == 0
 
-    explicit = type(plan)(plan.splits(), plan.snapshot())
-    assert len(reader.read_plan(explicit)) == 1
+    rebuilt = type(plan)(plan.splits(), plan.snapshot())
+    assert rebuilt.scalar_prefilter_ranges() == plan.scalar_prefilter_ranges()
+    assert len(reader.read_plan(rebuilt)) == 0
+
+    # Only an explicit override turns the filter-only rows into scoring candidates.
+    scoring = type(plan)(plan.splits(), plan.snapshot(), scalar_prefilter_ranges=[])
+    assert len(reader.read_plan(scoring)) == 1
 
 
 def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
@@ -1050,6 +1085,27 @@ def test_builders_have_no_separate_type_setter(table):
         assert not hasattr(builder, 'with_vector_index_type')
 
 
+def test_top_k_retains_ranked_read_context(table):
+    found = _single(table).execute()
+    best = found.top_k(1)
+    assert best.snapshot_id() == found.snapshot_id()
+    expected = _single(table).with_limit(1).execute()
+    first = min(row_id for row_id, score in found.row_ids().items() if score == 1.0)
+    assert best.row_ids() == expected.row_ids() == {first: 1.0}
+    rows = pa.Table.from_batches(expected.new_read_builder().with_projection(['id']).read())
+    _assert_ranked_hits(best, rows.column('id').to_pylist(), [1.0])
+    shifted = best.offset(0)
+    assert shifted.snapshot_id() == best.snapshot_id()
+    _assert_ranked_hits(shifted, rows.column('id').to_pylist(), [1.0])
+    assert len(found) == 3
+    assert len(found.top_k(0)) == 0
+    ties = GlobalIndexResult.from_scored_row_ids({9: 1.0, 2: 1.0, 1: 0.5})
+    assert ties.top_k(1).row_ids() == {2: 1.0}
+    for result in (GlobalIndexResult.from_row_ranges([]), GlobalIndexResult.from_splits(1, [])):
+        with pytest.raises(NotImplementedError, match="Scored global row IDs"):
+            result.top_k(1)
+
+
 def test_pickle_search_selections(table):
     import pickle
 
@@ -1185,6 +1241,69 @@ def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
     assert rows.column('id').to_pylist() == [10, 30]
 
 
+def test_unscored_selection_from_portable_bitmap():
+    # pyroaring.BitMap64([0, 2, 3, 2**32 - 1, 2**32, 2**32 + 1]).serialize()
+    bitmap = bytes.fromhex(
+        "0200000000000000000000003a3000000200000000000200ffff0000180000001e000000000002000300ffff"
+        "010000003a30000001000000000001001000000000000100")
+    assert len(GlobalIndexResult.from_bitmap(bitmap)) == 6
+    assert len(GlobalIndexResult.from_bitmap(bytes(8))) == 0
+    with pytest.raises(ValueError, match="Trailing bytes"):
+        GlobalIndexResult.from_bitmap(bitmap + b"extra")
+    with pytest.raises(ValueError):
+        GlobalIndexResult.from_bitmap(bitmap[:-1])
+    with pytest.raises(ValueError, match="exceeds i64"):
+        GlobalIndexResult.from_bitmap(bytes.fromhex("0100000000000000000000803a3000000100000000000000100000000000"))
+
+
+def test_raw_split_preserves_scalar_only_work_when_redistributed(table):
+    import json
+    import pickle
+    from pypaimon_rust import RawVectorSearchSplit
+
+    snapshot = table.latest_snapshot()
+    first = RawVectorSearchSplit([(2, 3), (0, 1)], scalar_only_ranges=[(0, 3), (6, 7)])
+    second = RawVectorSearchSplit([(2, 5)])
+
+    class Sources(list):
+        def __iter__(self):
+            assert not getattr(self, "visited", False)
+            self.visited = True
+            return super().__iter__()
+
+    plan = VectorScanPlan(Sources([second, first]), snapshot)
+    assert plan.scalar_prefilter_ranges() == [(0, 1)]
+    assert not hasattr(plan, "raw_split_prefilters")
+    copied = pickle.loads(pickle.dumps(plan))
+    scoring, filtering = copied.splits()
+    assert scoring.scalar_only_ranges() == []
+    assert filtering.scalar_only_ranges() == [(0, 3)]
+    alone = VectorScanPlan([pickle.loads(pickle.dumps(filtering))], snapshot)
+    assert alone.scalar_prefilter_ranges() == [(0, 3)]
+    legacy = VectorScanPlan([second, first], snapshot, scalar_prefilter_ranges=[(1, 2)])
+    assert [s.scalar_only_ranges() for s in legacy.splits()] == [[(2, 2)], [(1, 2)]]
+    assert VectorScanPlan(legacy.splits(), snapshot).scalar_prefilter_ranges() == [(1, 2)]
+    with pytest.raises(ValueError, match="nonnegative"):
+        RawVectorSearchSplit([(0, 2)], scalar_only_ranges=[(-1, 0)])
+    state = json.loads(first._serialize())
+    state["scalar_only"][0]["from"] = -1
+    with pytest.raises(ValueError, match="nonnegative"):
+        RawVectorSearchSplit._deserialize(json.dumps(state).encode())
+
+
+def test_offset_keeps_scored_ids_and_rejects_invalid_domains():
+    hits = GlobalIndexResult.from_scored_row_ids({1: 0.5, 3: 0.75})
+    assert hits.offset(100).top_k(1).row_ids() == {103: 0.75}
+    assert hits.row_ids() == {1: 0.5, 3: 0.75}
+    assert hits.offset((1 << 63) - 4).row_ids()[(1 << 63) - 1] == 0.75
+    for offset in [-1, (1 << 63) - 3]:
+        with pytest.raises(ValueError, match="int64"):
+            hits.offset(offset)
+    for result in (GlobalIndexResult.from_row_ranges([(0, 1)]), GlobalIndexResult.from_splits(1, [])):
+        with pytest.raises(NotImplementedError, match="Scored global row IDs"):
+            result.offset(1)
+
+
 def test_shared_result_selection_and_explicit_prefilter_ranges():
     hits = [GlobalIndexResult.from_scored_row_ids({7: 0.5, 1: 0.75, 4: 1.0}),
             GlobalIndexResult.from_scored_row_ids({1: 0.5, 4: 1.0})]
@@ -1201,3 +1320,62 @@ def test_shared_result_selection_and_explicit_prefilter_ranges():
     assert plan.scalar_prefilter_ranges() == [(1, 5)]
     with pytest.raises(ValueError, match="ordered"):
         VectorScanPlan([], scalar_prefilter_ranges=[(2, 1)])
+
+
+def test_read_plans_defers_shared_file_io_and_honors_zero_limit(tmp_path):
+    import shutil
+
+    fixture = Path(__file__).resolve().parents[3] / "crates/paimon/testdata/pkvector/pk_vector_ivf_flat"
+    table = Table.from_path(shutil.copytree(fixture, tmp_path / "t").as_uri())
+    result, = (table.new_batch_vector_search_builder().with_query_vectors([[0, 0]])
+               .with_vector_column("embedding").with_limit(3).execute())
+    builder = table.new_read_builder().with_projection(["id"])
+    plan = builder.new_scan().with_global_index_result(result).plan()
+    assert len(plan) > 0
+    for file in (tmp_path / "t" / "bucket-0").glob("*.parquet"):
+        file.unlink()
+
+    # The scan is non-empty; the quota belongs to the reader.
+    zero = builder.with_limit(0).new_read()
+    assert [list(reader) for reader in zero.read_plans([plan, plan])] == [[], []]
+    read = builder.with_limit(1).new_read()
+    for plans in ([plan], [plan, plan]):
+        readers = read.read_plans(plans)
+        for reader in readers:
+            with pytest.raises(ValueError, match="NotFound"):
+                list(reader)
+
+
+def test_read_plans_parallelism(pk_table):
+    builder = pk_table.new_read_builder().with_projection(["id"])
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    with pytest.raises(ValueError, match="parallelism"):
+        read.read_plans([plan], parallelism=0)
+    expected = [row for batch in read.read(plan, ordered=True) for row in batch.to_pylist()]
+    for reader in read.read_plans([plan, plan], parallelism=2):
+        assert [row for batch in reader for row in batch.to_pylist()] == expected
+
+
+@pytest.mark.parametrize('limit', [None, 1])
+@pytest.mark.parametrize('batch_size', [1, 1024])
+def test_read_overlapping_primary_key_results(pk_table, limit, batch_size):
+    pk_table = pk_table.copy({"read.batch-size": str(batch_size)})
+    builder = pk_table.new_read_builder().with_projection(['id', 'embedding'])
+    if limit:
+        builder.with_limit(limit)
+    first, second = (pk_table.new_batch_vector_search_builder().with_query_vectors([[0, 0], [4, 0]])
+                     .with_vector_column('embedding').with_limit(3).execute())
+    empty = GlobalIndexResult.from_splits(first.snapshot_id(), [])
+    results = [first, second, empty, first]
+    plans = [builder.new_scan().with_global_index_result(result).plan() for result in results]
+    read = builder.new_read()
+    expected = [[row for batch in read.read(plan) for row in batch.to_pylist()] for plan in plans]
+    readers = read.read_plans(plans, parallelism=2)
+    assert [reader.schema.names for reader in readers] == [['id', 'embedding']] * 4
+    batches = [list(reader) for reader in readers]
+    assert [[row for batch in query for row in batch.to_pylist()] for query in batches] == expected
+    if batch_size == 1024:
+        # A small union fits one batch. Two independent scans would allocate different buffers.
+        assert batches[0][0].column(0).buffers()[1].address == batches[3][0].column(0).buffers()[1].address
+    assert read.read_plans([]) == []

@@ -46,6 +46,10 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+#[cfg(feature = "internal-api")]
+#[path = "index_batch.rs"]
+pub(super) mod index_batch;
+
 #[path = "scored_split_read.rs"]
 mod scored_split;
 
@@ -682,6 +686,84 @@ impl<'a> TableRead<'a> {
         }
     }
 
+    /// Projected streaming binlog fields. Only user columns are arrays.
+    pub fn streaming_binlog_read_type(&self) -> crate::Result<Vec<DataField>> {
+        let mut fields = audit_fields(
+            self.read_type(),
+            audit_sequence_number_enabled(self.table()),
+        );
+        super::system_table::wrap_data_fields(&mut fields)?;
+        Ok(fields)
+    }
+
+    /// Pack physical Delta or Changelog events in order within each streaming
+    /// DataSplit. A trailing update-before never consumes the next split.
+    pub fn to_streaming_binlog_arrow(
+        &self,
+        plan: &IncrementalPlan,
+    ) -> crate::Result<ArrowRecordBatchStream> {
+        self.ensure_query_auth_allowed(plan)?;
+        plan.validate()?;
+        let TableReadKind::Paimon(read) = &self.kind else {
+            return Err(crate::Error::Unsupported {
+                message: "Streaming binlog requires a Paimon table".into(),
+            });
+        };
+        if !read.data_predicates.is_empty()
+            || read.partition_predicate.is_some()
+            || read.row_filter_factory.is_some()
+            || read.limit.is_some()
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Apply filters and limits after binlog pairing".into(),
+            });
+        }
+        let has_value_kind = match plan.mode() {
+            IncrementalScanMode::Delta => !read.table.schema().primary_keys().is_empty(),
+            IncrementalScanMode::Changelog => true,
+            _ => {
+                return Err(crate::Error::Unsupported {
+                    message: "Streaming binlog requires Delta or Changelog".into(),
+                })
+            }
+        };
+        let splits = plan.data_splits();
+        // A physical selection could remove one image and make unrelated
+        // events adjacent. Keep every row in the producer's stream.
+        if splits.iter().any(|split| {
+            !split.is_streaming()
+                || split.row_ranges().is_some()
+                || split
+                    .data_deletion_files()
+                    .is_some_and(|files| files.iter().any(Option::is_some))
+        }) {
+            return Err(crate::Error::DataInvalid {
+                message: "Binlog requires complete streaming DataSplits".into(),
+                source: None,
+            });
+        }
+        let schema = crate::arrow::build_target_arrow_schema(&self.streaming_binlog_read_type()?)?;
+        let table = read.table.clone();
+        let fields = read.read_type.clone();
+        let budget = read.parquet_read_budget()?;
+        let parallelism = read.blob_parallelism();
+        let include_sequence = audit_sequence_number_enabled(&table);
+        Ok(Box::pin(async_stream::try_stream! {
+            let read = PaimonTableRead::new(&table, fields, vec![])
+                .with_parquet_read_budget(budget)
+                .with_blob_parallelism(parallelism);
+            for split in splits {
+                let events = read.with_blob_view_names(|read| {
+                    read.audit_raw_data_splits(std::slice::from_ref(&split), has_value_kind, include_sequence)
+                })?;
+                let mut packed = super::system_table::pack_binlog_split(events, schema.clone());
+                while let Some(batch) = packed.try_next().await? {
+                    yield batch;
+                }
+            }
+        }))
+    }
+
     /// The split's marker carries the plan's decision.
     fn ensure_query_auth_allowed(&self, plan: &IncrementalPlan) -> crate::Result<()> {
         let core_options = CoreOptions::new(self.table().schema().options());
@@ -719,6 +801,8 @@ struct PaimonTableRead<'a> {
     update_read: bool,
     defer_external_blobs: bool,
     budget_split_output: bool,
+    #[cfg(feature = "internal-api")]
+    shared_files: Option<Arc<index_batch::SharedFiles>>,
 }
 
 // The default is per worker. An explicit limit applies to the entire read,
@@ -821,6 +905,8 @@ impl<'a> PaimonTableRead<'a> {
             update_read: false,
             defer_external_blobs: false,
             budget_split_output: false,
+            #[cfg(feature = "internal-api")]
+            shared_files: None,
         }
     }
 
@@ -1042,6 +1128,8 @@ impl<'a> PaimonTableRead<'a> {
             .filter(|&limit| workers > limit)
             .map(|limit| BlobReadLimiter::for_workers(limit, blob_parallelism));
         let defer_external_blobs = self.defer_external_blobs;
+        #[cfg(feature = "internal-api")]
+        let shared_files = self.shared_files.clone();
         Arc::new(move |splits, limit| {
             let split_budget = pool
                 .as_ref()
@@ -1062,6 +1150,8 @@ impl<'a> PaimonTableRead<'a> {
                 update_read,
                 defer_external_blobs,
                 budget_split_output: false,
+                #[cfg(feature = "internal-api")]
+                shared_files: shared_files.clone(),
             };
             let stream = if include_row_kind {
                 read.to_arrow_with_row_kind(splits)
@@ -1347,6 +1437,8 @@ impl<'a> PaimonTableRead<'a> {
                     update_read,
                     defer_external_blobs,
                     budget_split_output: false,
+                    #[cfg(feature = "internal-api")]
+                    shared_files: None,
                 };
                 let mut stream = read.to_arrow_with_row_kind(&group)?;
                 while remaining != Some(0) {
@@ -2232,6 +2324,12 @@ impl<'a> PaimonTableRead<'a> {
         core_options: &CoreOptions<'_>,
     ) -> crate::Result<ArrowRecordBatchStream> {
         self.resolving_primary_key_blobs(core_options, |read| {
+            #[cfg(feature = "internal-api")]
+            if let (Some(files), [split]) = (&read.shared_files, data_splits) {
+                if let Some(rows) = files.read(read, split)? {
+                    return Ok(rows);
+                }
+            }
             read.read_pk(data_splits, core_options)
         })
     }
@@ -2537,13 +2635,17 @@ fn audit_schema_for_read_type(
     read_type: &[DataField],
     include_sequence: bool,
 ) -> crate::Result<Arc<ArrowSchema>> {
+    crate::arrow::build_target_arrow_schema(&audit_fields(read_type, include_sequence))
+}
+
+fn audit_fields(read_type: &[DataField], include_sequence: bool) -> Vec<DataField> {
     let mut fields = Vec::with_capacity(read_type.len() + 2);
     fields.push(row_kind_field());
     if include_sequence {
         fields.push(sequence_number_field());
     }
     fields.extend(read_type.iter().cloned());
-    crate::arrow::build_target_arrow_schema(&fields)
+    fields
 }
 
 fn audit_sequence_number_enabled(table: &Table) -> bool {
