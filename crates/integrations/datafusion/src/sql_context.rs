@@ -812,15 +812,9 @@ impl SQLContext {
                 let key = variable.to_string();
                 let key = key.trim_matches('\'').trim_matches('"');
                 if let Some(paimon_key) = key.strip_prefix("paimon.") {
-                    let value = values
-                        .first()
-                        .ok_or_else(|| DataFusionError::Plan("SET requires a value".to_string()))?
-                        .to_string();
-                    let value = value
-                        .strip_prefix('\'')
-                        .and_then(|s| s.strip_suffix('\''))
-                        .unwrap_or(&value)
-                        .to_string();
+                    let value = option_value(values.first().ok_or_else(|| {
+                        DataFusionError::Plan("SET requires a value".to_string())
+                    })?);
                     self.dynamic_options
                         .write()
                         .unwrap()
@@ -2166,13 +2160,10 @@ impl SQLContext {
                 } => {
                     for opt in table_properties {
                         if let SqlOption::KeyValue { key, value } = opt {
-                            let v = value.to_string();
-                            let v = v
-                                .strip_prefix('\'')
-                                .and_then(|s| s.strip_suffix('\''))
-                                .unwrap_or(&v)
-                                .to_string();
-                            changes.push(SchemaChange::set_option(key.value.clone(), v));
+                            changes.push(SchemaChange::set_option(
+                                key.value.clone(),
+                                option_value(value),
+                            ));
                         }
                     }
                 }
@@ -4885,6 +4876,17 @@ fn object_name_to_single_identifier(
     }
 }
 
+/// The value of a table or session option: the content of a string literal, else its SQL text.
+fn option_value(value: &SqlExpr) -> String {
+    match value {
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::SingleQuotedString(text) => text.clone(),
+            other => other.to_string(),
+        },
+        other => other.to_string(),
+    }
+}
+
 /// Extract key-value pairs from [`CreateTableOptions`].
 fn extract_options(opts: &CreateTableOptions) -> DFResult<Vec<(String, String)>> {
     let sql_options = match opts {
@@ -4898,16 +4900,7 @@ fn extract_options(opts: &CreateTableOptions) -> DFResult<Vec<(String, String)>>
         .iter()
         .filter(|option| !matches!(option, SqlOption::Comment(_)))
         .map(|opt| match opt {
-            SqlOption::KeyValue { key, value } => {
-                let v = value.to_string();
-                // Strip surrounding quotes from the value if present.
-                let v = v
-                    .strip_prefix('\'')
-                    .and_then(|s| s.strip_suffix('\''))
-                    .unwrap_or(&v)
-                    .to_string();
-                Ok((key.value.clone(), v))
-            }
+            SqlOption::KeyValue { key, value } => Ok((key.value.clone(), option_value(value))),
             other => Err(DataFusionError::Plan(format!(
                 "Unsupported table option: {other}"
             ))),
