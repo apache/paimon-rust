@@ -610,7 +610,7 @@ impl FileIO {
         #[cfg(feature = "storage-hdfs")]
         if let FileIOBackend::Storage(storage) = &self.backend {
             if let Storage::Hdfs { config, .. } = storage.as_ref() {
-                let identity = super::hdfs_effective_name_node(config, _path)?;
+                let (identity, _) = super::hdfs_location(config, _path)?;
                 return Ok(format!("{}\0{identity}", self.cache_namespace));
             }
         }
@@ -1396,7 +1396,9 @@ impl FileIO {
     async fn rename_impl(&self, src: &str, dst: &str, no_replace: bool) -> Result<bool> {
         let (op_src, relative_path_src, cache_path_src) = self.create_with_cache_path(src).await?;
         let (op_dst, relative_path_dst, cache_path_dst) = self.create_with_cache_path(dst).await?;
-        if (no_replace || matches!(self.backend, FileIOBackend::Provider { .. }))
+        if (no_replace
+            || op_src.info().scheme() == "hdfs-native"
+            || matches!(self.backend, FileIOBackend::Provider { .. }))
             && !Arc::ptr_eq(op_src.service(), op_dst.service())
         {
             return Err(Error::IoUnsupported {
@@ -3394,6 +3396,38 @@ mod file_action_test {
     async fn test_mkdirs_fs() {
         let file_io = setup_fs_file_io();
         common_test_mkdirs(&file_io, "file:/tmp/test_fs_dir/").await;
+    }
+
+    #[cfg(feature = "storage-hdfs")]
+    #[tokio::test]
+    async fn hdfs_viewfs_keeps_listings_virtual_and_rejects_cross_mount_rename() {
+        let io = FileIO::from_path("viewfs://prod/in")
+            .unwrap()
+            .with_props([
+                ("fs.viewfs.mounttable.prod.link./in", "hdfs://nn1:8020/data"),
+                (
+                    "fs.viewfs.mounttable.prod.link./out",
+                    "hdfs://nn2:8020/data",
+                ),
+            ])
+            .build()
+            .unwrap();
+        let src = "viewfs://prod/in/partition";
+        let dst = "viewfs://prod/out/partition";
+        let (_, relative) = io.create(src).await.unwrap();
+        let base = listing_base_path(src, &relative).unwrap();
+        assert_eq!(
+            status_path(&base, "partition/part-0"),
+            "viewfs://prod/in/partition/part-0"
+        );
+        assert_ne!(
+            io.cache_namespace_for_path(src).unwrap(),
+            io.cache_namespace_for_path(dst).unwrap()
+        );
+        assert!(matches!(
+            io.rename(src, dst).await,
+            Err(Error::IoUnsupported { .. })
+        ));
     }
 
     #[tokio::test]
