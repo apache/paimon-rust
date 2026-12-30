@@ -456,6 +456,7 @@ def test_jdbc_catalog_round_trip(tmp_path):
                                                 partitionKeys=[], options={"bucket": "-1"})))
     table = catalog.get_table("d.t")
     assert table.location() == catalog.get_table_path("d.t") == options["warehouse"] + "/d.db/t"
+    assert catalog.file_io().exists(str(tmp_path / "warehouse space" / "d.db" / "t"))
     write = table.new_batch_write_builder()
     writer = write.new_write()
     try:
@@ -493,6 +494,18 @@ def test_jdbc_catalog_round_trip(tmp_path):
         table.schema_manager().commit_changes(change)
     assert missing.value.code == 404
     reloaded.drop_database("d")
+
+
+def test_jdbc_catalog_checks_operations_before_lookup(tmp_path):
+    options = {"metastore": "jdbc", "uri": f"jdbc:sqlite:{tmp_path}/catalog.db",
+               "warehouse": str(tmp_path / "warehouse")}
+    catalog = PaimonCatalog(options)
+    for method, args in [("rename_branch", ("dev", "v2")), ("rename_tag", ("old", "new")),
+                         ("replace_tag", ("tag", 1))]:
+        with pytest.raises(NotImplementedError, match=method):
+            getattr(catalog, method)("db.missing", *args)
+    with pytest.raises(ValueError, match="scan.fallback-branch"):
+        PaimonCatalog({**options, "scan.fallback-branch": "dev"}).get_table("db.missing")
 
 
 def test_jdbc_table_and_view_share_legacy_database_lock(tmp_path):

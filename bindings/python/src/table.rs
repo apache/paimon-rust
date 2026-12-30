@@ -212,11 +212,13 @@ impl PyTable {
                 paimon::table::internal::hive_table_file_io(hive, &location).map_err(to_py_err)?;
             paimon::Table::from_resolved_schema(io, id, location, schema, branch)
                 .map_err(to_py_err)?
-        } else {
-            owner
-                .filesystem()?
-                .table_from_resolved_schema(id, location, schema, branch)
+        } else if let Some(fs) = owner.as_filesystem() {
+            fs.table_from_resolved_schema(id, location, schema, branch)
                 .map_err(crate::error::to_catalog_py_err)?
+        } else {
+            return Err(PyNotImplementedError::new_err(
+                "Expected a filesystem catalog",
+            ));
         };
         Ok(Self::from_catalog(table, catalog))
     }

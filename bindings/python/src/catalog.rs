@@ -113,7 +113,11 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
 }
 
 impl PaimonCatalog {
-    fn from_catalog(catalog: Arc<dyn Catalog>, options: Properties) -> Self {
+    fn from_catalog(
+        catalog: Arc<dyn Catalog>,
+        options: Properties,
+        decoded_warehouse: Option<String>,
+    ) -> Self {
         let provider = Arc::new(
             PaimonCatalogProvider::new(
                 None,
@@ -128,50 +132,12 @@ impl PaimonCatalog {
             catalog,
             provider,
             options,
+            decoded_warehouse,
         }
     }
 
-    fn as_filesystem(&self) -> Option<&FileSystemCatalog> {
+    pub(crate) fn as_filesystem(&self) -> Option<&FileSystemCatalog> {
         self.catalog.as_any()?.downcast_ref::<FileSystemCatalog>()
-    }
-
-    fn uses_filesystem_metadata(&self) -> bool {
-        #[cfg(feature = "jdbc")]
-        if self.as_jdbc().is_some() {
-            return true;
-        }
-        self.as_filesystem().is_some()
-    }
-
-    pub(crate) fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
-        self.as_filesystem()
-            .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
-    }
-
-    fn filesystem_table(
-        slf: Py<Self>,
-        py: Python<'_>,
-        identifier: PyIdentifier,
-        operation: &str,
-    ) -> PyResult<PyTable> {
-        if slf.get().as_filesystem().is_none() {
-            return Err(PyNotImplementedError::new_err(format!(
-                "Only the filesystem catalog supports {operation}."
-            )));
-        }
-        Self::get_table(slf, py, identifier)
-    }
-
-    pub(crate) fn display_location(&self, location: &str) -> Option<String> {
-        // Keep the original absolute file URI at the Python boundary. The
-        // filesystem uses a decoded root and resolves relative roots itself.
-        let root = self.options.get("warehouse")?;
-        if !root.starts_with("file:/") || !root.contains('%') || !self.uses_filesystem_metadata() {
-            return None;
-        }
-        let decoded = file_uri_path(root.clone()).ok()?;
-        let suffix = location.strip_prefix(decoded.trim_end_matches('/'))?;
-        Some(format!("{}{suffix}", root.trim_end_matches('/')))
     }
 
     pub(crate) fn as_hive(&self) -> Option<&HiveCatalog> {
@@ -187,6 +153,30 @@ impl PaimonCatalog {
         self.catalog.as_any()?.downcast_ref::<RESTCatalog>()
     }
 
+    fn require_filesystem(&self, operation: &str) -> PyResult<()> {
+        if self.as_filesystem().is_none() {
+            return Err(PyNotImplementedError::new_err(format!(
+                "Only the filesystem catalog supports {operation}."
+            )));
+        }
+        Ok(())
+    }
+
+    fn lists_partitions_in_schema_order(&self) -> bool {
+        #[cfg(feature = "jdbc")]
+        if self.as_jdbc().is_some() {
+            return true;
+        }
+        self.as_filesystem().is_some()
+    }
+
+    pub(crate) fn display_location(&self, location: &str) -> Option<String> {
+        let decoded = self.decoded_warehouse.as_deref()?;
+        let suffix = location.strip_prefix(decoded.trim_end_matches('/'))?;
+        let root = self.options.get("warehouse")?;
+        Some(format!("{}{suffix}", root.trim_end_matches('/')))
+    }
+
     fn rest_catalog(&self) -> PyResult<&RESTCatalog> {
         self.as_rest().ok_or_else(|| {
             PyNotImplementedError::new_err(
@@ -200,23 +190,20 @@ impl PaimonCatalog {
     }
 }
 
-fn build_paimon_catalog(catalog_options: Properties) -> PyResult<Arc<dyn Catalog>> {
-    let mut catalog_options = complete_storage_options(catalog_options);
-    let kind = match catalog_options.get("metastore").map(String::as_str) {
-        None | Some("filesystem") => Some("Filesystem"),
-        Some("jdbc") => Some("JDBC"),
-        _ => None,
+// Only absolute file URIs need their original spelling restored on display.
+fn normalize_warehouse(options: &mut Properties) -> PyResult<Option<String>> {
+    let kind = match options.get("metastore").map(String::as_str) {
+        None | Some("filesystem") => "Filesystem",
+        Some("jdbc") => "JDBC",
+        _ => return Ok(None),
     };
-    if let Some(kind) = kind {
-        let warehouse = catalog_options
-            .remove("warehouse")
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| PyValueError::new_err(format!("{kind} catalog requires a warehouse")))?;
-        catalog_options.insert("warehouse".to_owned(), file_uri_path(warehouse)?);
-    }
-    runtime()
-        .block_on(CatalogFactory::create(Options::from_map(catalog_options)))
-        .map_err(to_catalog_py_err)
+    let warehouse = options
+        .get_mut("warehouse")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| PyValueError::new_err(format!("{kind} catalog requires a warehouse")))?;
+    let encoded_uri = warehouse.starts_with("file:/") && warehouse.contains('%');
+    *warehouse = file_uri_path(std::mem::take(warehouse))?;
+    Ok(encoded_uri.then(|| warehouse.clone()))
 }
 
 fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
@@ -240,6 +227,7 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_Logic
 pub struct PaimonCatalog {
     pub(crate) catalog: Arc<dyn Catalog>,
     options: Properties,
+    decoded_warehouse: Option<String>,
     provider: Arc<PaimonCatalogProvider>,
 }
 
@@ -295,13 +283,19 @@ impl PaimonCatalog {
     /// Create a Paimon catalog that can be registered into a DataFusion session.
     #[new]
     fn new(py: Python<'_>, catalog_options: Properties) -> PyResult<Self> {
-        let catalog = py.detach(|| build_paimon_catalog(catalog_options.clone()))?;
-        let options = catalog
-            .as_any()
-            .and_then(|c| c.downcast_ref::<RESTCatalog>())
-            .map(|rest| rest.options().to_map().clone())
-            .unwrap_or(catalog_options);
-        Ok(Self::from_catalog(catalog, options))
+        py.detach(|| {
+            let mut options = complete_storage_options(catalog_options.clone());
+            let decoded_warehouse = normalize_warehouse(&mut options)?;
+            let catalog = runtime()
+                .block_on(CatalogFactory::create(Options::from_map(options)))
+                .map_err(to_catalog_py_err)?;
+            let options = catalog
+                .as_any()
+                .and_then(|c| c.downcast_ref::<RESTCatalog>())
+                .map(|rest| rest.options().to_map().clone())
+                .unwrap_or(catalog_options);
+            Ok(Self::from_catalog(catalog, options, decoded_warehouse))
+        })
     }
 
     // Pickle memoizes this loader across tables. Workers open one client from the
@@ -327,7 +321,7 @@ impl PaimonCatalog {
             let options = rest.options().clone();
             let catalog = paimon::catalog::CachingCatalog::wrap(Arc::new(rest), &options)
                 .map_err(to_catalog_py_err)?;
-            Ok(Self::from_catalog(catalog, options.to_map().clone()))
+            Ok(Self::from_catalog(catalog, options.to_map().clone(), None))
         })
     }
 
@@ -424,18 +418,16 @@ impl PaimonCatalog {
             return PyTable::from_rest(py, slf, metadata, None);
         }
         let catalog = slf.get();
-        if catalog.uses_filesystem_metadata()
-            && catalog.options.contains_key("scan.fallback-branch")
-        {
+        let hive = catalog.as_hive().is_some();
+        if hive {
+            validate_hive_scan(&catalog.options)?;
+        } else if catalog.options.contains_key("scan.fallback-branch") {
             return Err(PyValueError::new_err(
                 "Unsupported CoreOption scan.fallback-branch",
             ));
         }
-        if catalog.as_hive().is_some() {
-            validate_hive_scan(&catalog.options)?;
-        }
         let table = execute(py, catalog.catalog.get_table(&id))?;
-        if catalog.as_hive().is_some() {
+        if hive {
             validate_hive_scan(table.schema().options())?;
         }
         Ok(PyTable::from_catalog(table, slf))
@@ -443,12 +435,15 @@ impl PaimonCatalog {
 
     /// Warehouse storage shared by file-backed catalogs.
     fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
+        if let Some(fs) = self.as_filesystem() {
+            return Ok(crate::file_io::PyFileIO(fs.file_io().clone()));
+        }
         #[cfg(feature = "jdbc")]
         if let Some(jdbc) = self.as_jdbc() {
             return Ok(crate::file_io::PyFileIO(jdbc.file_io().clone()));
         }
-        Ok(crate::file_io::PyFileIO(
-            self.filesystem()?.file_io().clone(),
+        Err(PyNotImplementedError::new_err(
+            "Expected a filesystem catalog",
         ))
     }
 
@@ -717,7 +712,7 @@ impl PaimonCatalog {
         partition_name_pattern: Option<&str>,
     ) -> PyResult<Page<PyPartition>> {
         let id = identifier.into_table()?;
-        if self.uses_filesystem_metadata() {
+        if self.lists_partitions_in_schema_order() {
             if partition_name_pattern.is_some() {
                 return Err(PyNotImplementedError::new_err(
                     "Filesystem catalog does not support partition name patterns.",
@@ -1199,8 +1194,8 @@ impl PaimonCatalog {
         source: &str,
         target: &str,
     ) -> PyResult<()> {
-        Self::filesystem_table(slf, py, identifier, "rename_branch")?
-            .rename_branch(py, source, target)
+        slf.get().require_filesystem("rename_branch")?;
+        Self::get_table(slf, py, identifier)?.rename_branch(py, source, target)
     }
 
     fn rename_tag(
@@ -1210,7 +1205,8 @@ impl PaimonCatalog {
         source: &str,
         target: &str,
     ) -> PyResult<()> {
-        Self::filesystem_table(slf, py, identifier, "rename_tag")?.rename_tag(py, source, target)
+        slf.get().require_filesystem("rename_tag")?;
+        Self::get_table(slf, py, identifier)?.rename_tag(py, source, target)
     }
 
     #[pyo3(signature = (identifier, name, snapshot_id=None, time_retained=None))]
@@ -1222,7 +1218,8 @@ impl PaimonCatalog {
         snapshot_id: Option<i64>,
         time_retained: Option<&str>,
     ) -> PyResult<()> {
-        Self::filesystem_table(slf, py, identifier, "replace_tag")?.replace_tag(
+        slf.get().require_filesystem("replace_tag")?;
+        Self::get_table(slf, py, identifier)?.replace_tag(
             py,
             name,
             snapshot_id,
