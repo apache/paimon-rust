@@ -316,7 +316,7 @@ class MergePlan:
     on row ID. read_columns limits the input of self-merge callbacks.
     """
     def __init__(
-        self, target_columns: Sequence[str], source_columns: Optional[Sequence[str]],
+        self, target_schema: pyarrow.Schema, source_columns: Optional[Sequence[str]],
         on: Mapping[str, str], when_matched: Sequence[WhenMatched],
         when_not_matched: Sequence[WhenNotMatched], read_columns: Sequence[str] = (),
     ) -> None: ...
@@ -340,6 +340,10 @@ class MergePlan:
     def insert_conditions(self) -> List[Optional[str]]: ...
     @property
     def has_delete(self) -> bool: ...
+    @property
+    def scan_predicate(self) -> Optional[Dict[str, Any]]:
+        """Optional self-merge predicate in the ReadBuilder.with_filter format."""
+        ...
 
 class MergeBatchExecution:
     """Evaluate ordered MERGE actions over already joined Arrow batches.
