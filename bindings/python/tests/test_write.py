@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog
+from pypaimon_rust import CommitMessage, PaimonCatalog
 from pypaimon_rust.datafusion import SQLContext
 
 # The table created by _make_empty_table is (id INT, name STRING). Paimon INT maps
@@ -46,6 +46,26 @@ def _make_empty_table(warehouse):
 
 def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
+
+
+def test_writer_schema_tracks_projection_and_delete_fields(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, seq BIGINT, op STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket' = '2', 'sequence.field' = 'seq', 'rowkind.field' = 'op')")
+    table = _get_table(str(tmp_path))
+    for ignored in (False, True):
+        target = table.copy({"ignore-delete": "true"}) if ignored else table
+        for builder in (target.new_batch_write_builder(), target.new_stream_write_builder()):
+            writer = builder.new_write()
+            try:
+                schema = writer.input_schema()
+                assert schema.names == ["id", "seq", "op"]
+                assert schema.field("id").nullable == ignored
+                assert schema.field("op").nullable
+            finally:
+                writer.close()
 
 
 @pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
@@ -94,6 +114,7 @@ def test_write_commit_read_roundtrip():
         write.write_arrow(batch)
         messages = write.prepare_commit()
         assert len(messages) >= 1                # cover API shape in the first test
+        assert CommitMessage._non_empty_mask(messages) == [True] * len(messages)
         wb.new_commit().commit(messages)   # same wb → shared commit_user
         batches = ctx.sql("SELECT id, name FROM paimon.wdb.t")
         assert batches[0].schema.field("name").type == pa.string()
@@ -251,11 +272,14 @@ def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     table = _get_table(str(tmp_path))
     builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
     writer = builder.new_write()
+    assert writer.with_write_type(["id"]) is writer
+    assert writer.input_schema().names == ["id", "pt"]
     assert writer.with_write_type(["id", "pt"]) is writer
     empty = pa.record_batch(
         [pa.array([], type=pa.int32()), pa.array([], type=pa.string())], names=["id", "pt"])
     writer.write_arrow(empty)
     assert writer.with_write_type(["name", "pt"]) is writer
+    assert writer.input_schema().names == ["name", "pt"]
     assert writer.with_write_type(["id", "pt"]) is writer
     for columns in [[], ["missing"], ["id", "id"]]:
         with pytest.raises(ValueError):
@@ -296,6 +320,7 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
     schema = pa.schema([("id", pa.int32()), ("name", pa.string()), ("op", pa.string())])
     try:
         writer.with_write_type(["id"])
+        assert writer.input_schema().names == ["id", "op"]
         with pytest.raises(ValueError, match="Row kind cannot be null"):
             writer.write_row({"id": object(), "op": None})
         writer.write_row({"id": object(), "op": "-D"})
@@ -303,6 +328,7 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
             writer.write_row({"id": object(), "op": "+I"}, kind=3)
         writer.write_arrow(pa.record_batch([[1], ["ignored"], ["-D"]], schema=schema))
         assert writer.with_write_type(["name"]) is writer
+        assert writer.input_schema().names == ["name", "op"]
         writer.write_row({"id": object(), "name": "accepted", "op": "+I"})
         assert writer.with_write_type(["name"]) is writer
         with pytest.raises(RuntimeError, match="before any write"):
@@ -419,6 +445,30 @@ def test_write_chunked_table(tmp_path, streaming):
         writer.close()
     result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t ORDER BY id"))
     assert result.to_pydict() == {"id": [1, 2, 3, 4], "name": ["a", "b", None, "d"]}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_write_chunked_table_rejects_partial_commit(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT NOT NULL, name STRING)")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write()
+    good = _batch([1], ["ok"])
+    data = pa.Table.from_batches([good, _batch([None], ["bad"])])
+    try:
+        with pytest.raises(ValueError, match="non-null"):
+            writer.write_arrow(data)
+        with pytest.raises(ValueError, match="write failure"):
+            writer.write_arrow(good)
+        with pytest.raises(ValueError, match="write failure"):
+            writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
+    finally:
+        writer.close()
+    assert table.latest_snapshot() is None
+    assert not list(tmp_path.rglob("*.parquet"))
 
 
 def test_write_multiple_batches():

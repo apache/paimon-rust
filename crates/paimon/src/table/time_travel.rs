@@ -574,6 +574,83 @@ mod tests {
         assert!(recopied.travel_snapshot().is_none());
     }
 
+    #[cfg(feature = "internal-api")]
+    #[tokio::test]
+    async fn dynamic_read_options_reuse_only_a_resolved_snapshot_id() {
+        use crate::io::FileIOProvider;
+        use crate::table::internal::copy_with_dynamic_options;
+        use opendal::Operator;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingSnapshots(Operator, AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl FileIOProvider for CountingSnapshots {
+            async fn create(&self, path: &str) -> crate::Result<(Operator, String)> {
+                if path.contains("/snapshot/snapshot-") {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok((
+                    self.0.clone(),
+                    path.strip_prefix("memory:/").unwrap().to_owned(),
+                ))
+            }
+        }
+
+        let storage = Arc::new(CountingSnapshots(
+            Operator::new(opendal::services::Memory::default()).unwrap(),
+            AtomicUsize::new(0),
+        ));
+        let io = FileIOBuilder::new("memory")
+            .with_provider(storage.clone())
+            .build()
+            .unwrap();
+        let (source, path) = setup_watermark_table().await;
+        let table = make_table(&io, &path, schema_v0());
+        for id in [1, 2] {
+            let file = table.snapshot_manager().snapshot_path(id);
+            let bytes = source.new_input(&file).unwrap().read().await.unwrap();
+            storage
+                .0
+                .write(file.strip_prefix("memory:/").unwrap(), bytes)
+                .await
+                .unwrap();
+        }
+        let snapshot = |id: &str| HashMap::from([("scan.snapshot-id".into(), Some(id.into()))]);
+        let pinned = copy_with_dynamic_options(&table, snapshot("1"))
+            .await
+            .unwrap();
+        assert_eq!(pinned.travel_snapshot().unwrap().id(), 1);
+        let read_options = || HashMap::from([("read.batch-size".into(), Some("1024".into()))]);
+        storage.1.store(0, Ordering::SeqCst);
+        let view = copy_with_dynamic_options(&pinned, read_options())
+            .await
+            .unwrap();
+        assert_eq!(view.travel_snapshot().unwrap().id(), 1);
+        assert_eq!(view.schema().options()["read.batch-size"], "1024");
+        assert_eq!(storage.1.load(Ordering::SeqCst), 0);
+
+        // Explicitly requesting the same ID must still refresh the selection.
+        copy_with_dynamic_options(&pinned, snapshot("1"))
+            .await
+            .unwrap();
+        assert!(storage.1.swap(0, Ordering::SeqCst) > 0);
+        let other = copy_with_dynamic_options(&pinned, snapshot("2"))
+            .await
+            .unwrap();
+        assert_eq!(other.travel_snapshot().unwrap().id(), 2);
+        assert!(storage.1.load(Ordering::SeqCst) > 0);
+
+        let version = HashMap::from([("scan.version".into(), Some("1".into()))]);
+        let selected = copy_with_dynamic_options(&table, version).await.unwrap();
+        storage.1.store(0, Ordering::SeqCst);
+        copy_with_dynamic_options(&selected, read_options())
+            .await
+            .unwrap();
+        assert!(storage.1.load(Ordering::SeqCst) > 0);
+    }
+
     #[tokio::test]
     async fn test_pinned_snapshot_preserves_read_schema_without_rereading() {
         let (file_io, table_path) = setup_evolved_table().await;

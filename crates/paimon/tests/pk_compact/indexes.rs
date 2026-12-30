@@ -84,6 +84,22 @@ fn alpha_search(table: &Table) -> paimon::table::FullTextSearchBuilder<'_> {
     builder
 }
 
+fn alpha_hybrid_search(table: &Table) -> paimon::table::HybridSearchBuilder<'_> {
+    let mut builder = table.new_hybrid_search_builder();
+    builder
+        .add_full_text_route(
+            "text",
+            r#"{"match":{"query":"alpha"}}"#,
+            1,
+            2.0,
+            Default::default(),
+        )
+        .unwrap()
+        .with_limit(1)
+        .with_rrf_ranker();
+    builder
+}
+
 async fn full_text_ids(stream: paimon::table::ArrowRecordBatchStream) -> Vec<i32> {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int32Type;
@@ -321,12 +337,19 @@ async fn pk_full_text_prefilters_first_row_sources_without_deletion_vectors() {
         .equal("id", Datum::Int(2))
         .unwrap();
     let result = alpha_search(&table)
-        .with_filter(filter)
+        .with_filter(filter.clone())
         .execute()
         .await
         .unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result.positions().unwrap()[0].row_position, 1);
+
+    let stream = alpha_hybrid_search(&table)
+        .with_filter(filter)
+        .execute_read()
+        .await
+        .unwrap();
+    assert_eq!(full_text_ids(stream).await, vec![2]);
 }
 
 async fn tag_diff(table: &Table) -> Table {
@@ -392,8 +415,186 @@ async fn pk_full_text_uses_the_original_batch_selection() {
     let future = view("scan.file-creation-time-millis", &i64::MAX.to_string());
     assert!(scan(&future).await.unwrap().splits().is_empty());
 
-    let result = scan(&tag_diff(&table).await).await;
-    assert!(matches!(result, Err(paimon::Error::Unsupported { .. })));
+    let diff = view("incremental-between-scan-mode", "diff");
+    for selected in [
+        tag_diff(&table).await,
+        diff.copy_with_options([("incremental-between".into(), "1,2".into())].into()),
+        diff.copy_with_options(
+            [(
+                "incremental-between-timestamp".into(),
+                format!("0,{}", i64::MAX),
+            )]
+            .into(),
+        ),
+    ] {
+        let result = scan(&selected).await;
+        assert!(
+            matches!(result, Err(paimon::Error::Unsupported { message }) if message.contains("Primary-key DIFF"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn pk_hybrid_prefilters_both_routes_before_top_k() {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::{ArrayRef, Int8Array};
+    use paimon::table::HybridSearchBuilder;
+    use std::sync::Arc;
+
+    async fn assert_winner(search: &HybridSearchBuilder<'_>, expected: i32) {
+        let batches: Vec<_> = search
+            .execute_read()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let ids = batches[0]
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int32Type>();
+        let scores = batches[0]
+            .column_by_name("__paimon_search_score")
+            .unwrap()
+            .as_primitive::<Float32Type>();
+        assert_eq!(ids.values(), &[expected]);
+        // Only a first-place hit on BOTH routes earns both RRF contributions.
+        assert_eq!(scores.values(), &[3.0 / 61.0]);
+    }
+
+    let vector_schema = vector_schema_for_indexes(&[]);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("embedding", vector_schema.fields()[1].data_type().clone())
+        .column("pt", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id", "pt"])
+        .partition_keys(["pt"])
+        .options(vector_schema.options().clone())
+        .option("pk-full-text.index.columns", "text")
+        .option("target-file-row-num", "2")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let vectors = vector_index_batch(
+        vec![1, 2, 3, 4, 5],
+        [1., 4., 2., 3., 0.].map(|x| Some([x, 0.])).to_vec(),
+    );
+    let batch = RecordBatch::try_from_iter([
+        ("id", vectors.column(0).clone()),
+        ("embedding", vectors.column(1).clone()),
+        (
+            "pt",
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2])) as ArrayRef,
+        ),
+        (
+            "value",
+            Arc::new(Int32Array::from(vec![
+                Some(10),
+                None,
+                Some(20),
+                Some(20),
+                Some(20),
+            ])) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec![
+                "alpha alpha alpha",
+                "beta",
+                "alpha alpha",
+                "alpha beta gamma",
+                "alpha",
+            ])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let original = latest(&table).await;
+
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let mut search = alpha_hybrid_search(&table);
+    search
+        .add_vector_route("embedding", vec![0., 0.], 1, 1.0, Default::default())
+        .unwrap()
+        .with_filter(predicates.equal("pt", Datum::Int(1)).unwrap());
+    assert_winner(&search, 1).await;
+
+    // The first file has no eligible rows. Both routes must reach the second file.
+    search.with_filter(predicates.equal("value", Datum::Int(20)).unwrap());
+    assert_winner(&search, 3).await;
+
+    // The true partition branch must still be evaluated for a mixed OR.
+    let mixed = paimon::spec::Predicate::or(vec![
+        predicates.equal("pt", Datum::Int(2)).unwrap(),
+        predicates.equal("value", Datum::Int(99)).unwrap(),
+    ]);
+    let mut other = alpha_hybrid_search(&table);
+    other
+        .add_vector_route("embedding", vec![0., 0.], 1, 1.0, Default::default())
+        .unwrap()
+        .with_filter(mixed);
+    assert_winner(&other, 5).await;
+
+    let deleted = batch.slice(2, 1);
+    let changes = RecordBatch::try_from_iter([
+        ("id", deleted.column(0).clone()),
+        ("embedding", deleted.column(1).clone()),
+        ("pt", deleted.column(2).clone()),
+        ("value", deleted.column(3).clone()),
+        ("text", deleted.column(4).clone()),
+        (
+            "_VALUE_KIND",
+            Arc::new(Int8Array::from(vec![3])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &changes).await;
+    compact(&table).await;
+    assert!(indexes(&table)
+        .await
+        .iter()
+        .any(|entry| entry.index_file.index_type == "DELETION_VECTORS"));
+    assert_winner(&search, 4).await;
+
+    search.with_filter(predicates.equal("id", Datum::Int(3)).unwrap());
+    assert!(search
+        .execute_read()
+        .await
+        .unwrap()
+        .try_next()
+        .await
+        .unwrap()
+        .is_none());
+    search.with_snapshot(Some(&original));
+    assert_winner(&search, 3).await;
+}
+
+#[tokio::test]
+async fn pk_hybrid_full_text_rejects_prefilters_requiring_read_time_merging() {
+    let table = full_text_table().await;
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("value", Datum::Int(20))
+        .unwrap();
+    for (key, value) in [
+        ("deletion-vectors.enabled", "false"),
+        ("deletion-vectors.merge-on-read", "true"),
+    ] {
+        let view = table.copy_with_options([(key.into(), value.into())].into());
+        let result = alpha_hybrid_search(&view)
+            .with_snapshot(None)
+            .with_filter(filter.clone())
+            .execute_read()
+            .await;
+        assert!(
+            matches!(result, Err(paimon::Error::DataInvalid { message, .. })
+            if message.contains("merge-on-read"))
+        );
+    }
 }
 
 #[tokio::test]

@@ -38,7 +38,23 @@ impl SortedGlobalIndexBuildBuilder<'_> {
         let splits = build_read_splits_for_shard(shard)?;
         let mut projection = fields.iter().map(|f| f.name()).collect::<Vec<_>>();
         projection.push(ROW_ID_FIELD_NAME);
-        let stream = read.read(self.table, &projection, splits)?;
+        let kind = match options {
+            ShardWriteOptions::RTree(_) => "rtree",
+            ShardWriteOptions::Scalar(options) => options.index_type(),
+        };
+        let mut builder = self.table.new_read_builder();
+        builder.with_projection(&projection)?;
+        let mut source = builder.new_read()?;
+        if splits.len() > 1 && matches!(kind, "btree" | "bitmap") {
+            let core = self.table.schema().core_options();
+            if core.file_format() == "parquet" {
+                // Splits cover disjoint row IDs. Read them within the scan budget,
+                // but feed the sorter in physical row-ID order.
+                let workers = splits.len().min(core.parquet_row_group_parallelism()?);
+                source = source.with_parallelism(workers)?.with_ordered(true);
+            }
+        }
+        let stream = read.to_arrow(source, splits)?;
         let range = RowRange::new(shard.row_range_start, shard.row_range_end);
         let meta = GlobalIndexMeta {
             row_range_start: range.from(),
@@ -54,10 +70,6 @@ impl SortedGlobalIndexBuildBuilder<'_> {
                 .serialize(),
             ),
             index_meta: None,
-        };
-        let kind = match options {
-            ShardWriteOptions::RTree(_) => "rtree",
-            ShardWriteOptions::Scalar(options) => options.index_type(),
         };
         IndexFileWriter::new(
             self.table,

@@ -50,6 +50,12 @@ impl PostponeFixedBucketTableWrite {
         self.inner.prepare_row(header, event, present)
     }
 
+    /// Include routing and event fields just like the underlying writer.
+    #[cfg(feature = "internal-api")]
+    pub fn input_schema(&self) -> Result<arrow_schema::Schema> {
+        self.inner.input_schema()
+    }
+
     /// Select or reorder the columns supplied to a sparse-update table.
     pub fn with_write_type(&mut self, columns: Vec<String>) -> Result<&mut Self> {
         self.ensure_writable()?;

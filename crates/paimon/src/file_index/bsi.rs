@@ -18,9 +18,10 @@
 //! Java V1 `bsi` FileIndex for signed integral, date, time, decimal and timestamp values.
 //!
 //! Java stores two unsigned bit-sliced indexes: one for nonnegative values and
-//! one for the absolute values of negative values. The outer header and each
-//! slice's min/max use big-endian Java primitive encoding; Roaring bitmaps use
-//! the portable bitmap encoding used by `RoaringBitmap32`.
+//! one for the absolute values of negative values. Each slice index stores its
+//! values minus its min. The outer header and each slice's min/max use
+//! big-endian Java primitive encoding; Roaring bitmaps use the portable bitmap
+//! encoding used by `RoaringBitmap32`.
 
 use std::io::{Cursor, Read};
 
@@ -199,7 +200,9 @@ fn write_slice_index(bytes: &mut Vec<u8>, values: &[(u32, u64)]) -> Result<()> {
         }
     }
     bytes.put_u8(VERSION_1);
-    bytes.put_i64(0); // Java's StatsCollectList starts positiveMin/negativeMin at zero.
+    // Newer Java writers store the smallest value here. Zero is valid too, and
+    // every reader accepts it.
+    bytes.put_i64(0);
     bytes.put_i64(max as i64);
     write_bitmap(bytes, &existing)?;
     bytes.put_i32(width as i32);
@@ -241,6 +244,7 @@ fn read_bitmap(input: &mut Cursor<&[u8]>, row_count: u32, label: &str) -> Result
 }
 
 struct SliceIndex {
+    min: i64,
     max: i64,
     existing: RoaringBitmap,
     slices: Vec<RoaringBitmap>,
@@ -253,14 +257,14 @@ impl SliceIndex {
         }
         let min = read_i64(input, "slice min")?;
         let max = read_i64(input, "slice max")?;
-        if min != 0 || max < 0 {
+        if min < 0 || min > max {
             return Err(invalid("Invalid BSI slice min/max"));
         }
         let existing = read_bitmap(input, row_count, "existence")?;
         let width = read_i32(input, "slice count")?;
-        let expected = i64::BITS - max.leading_zeros();
+        let expected = i64::BITS - (max - min).leading_zeros();
         if width < 0 || width as u32 != expected {
-            return Err(invalid("BSI slice count does not match max"));
+            return Err(invalid("BSI slice count does not match min/max"));
         }
         let mut slices = Vec::with_capacity(width as usize);
         for _ in 0..width {
@@ -271,6 +275,7 @@ impl SliceIndex {
             slices.push(bitmap);
         }
         Ok(Self {
+            min,
             max,
             existing,
             slices,
@@ -279,7 +284,7 @@ impl SliceIndex {
 
     fn compare(&self, operator: PredicateOperator, value: i64) -> RoaringBitmap {
         use PredicateOperator::*;
-        if value < 0 {
+        if value < self.min {
             return match operator {
                 Eq | Lt | LtEq => RoaringBitmap::new(),
                 NotEq | Gt | GtEq => self.existing.clone(),
@@ -292,6 +297,8 @@ impl SliceIndex {
                 _ => RoaringBitmap::new(),
             };
         }
+        // The slices hold the values minus min.
+        let value = value - self.min;
         let mut equal = self.existing.clone();
         let mut less = RoaringBitmap::new();
         let mut greater = RoaringBitmap::new();

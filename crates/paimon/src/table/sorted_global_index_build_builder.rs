@@ -26,17 +26,18 @@ pub(super) use planning::{plan_sorted_index_shards, SortedGlobalIndexShard};
 use validation::*;
 
 use super::global_index_build_common::{
-    indexed_row_ranges, matching_index_meta, resolve_index_fields, validate_build_table,
-    validate_existing_index_overlap, GlobalIndexBuildView, IndexBuildRead, IndexColumns,
+    indexed_row_ranges, matching_index_meta, preparation::prepare_shards, resolve_index_fields,
+    validate_build_table, validate_existing_index_overlap, GlobalIndexBuildView, IndexBuildRead,
+    IndexColumns,
 };
 use super::global_index_build_plan::GlobalIndexBuildPlan;
 use super::global_index_schema::GlobalIndexSchema;
-use super::global_index_types::{
-    normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
-    RTREE_GLOBAL_INDEX_TYPE,
-};
 #[cfg(test)]
-use super::global_index_types::{BITMAP_GLOBAL_INDEX_TYPE, FM_GLOBAL_INDEX_TYPE};
+use super::global_index_types::FM_GLOBAL_INDEX_TYPE;
+use super::global_index_types::{
+    normalize_queryable_global_index_type, BITMAP_GLOBAL_INDEX_TYPE, BTREE_GLOBAL_INDEX_TYPE,
+    MULTIVALUE_GLOBAL_INDEX_TYPE, RTREE_GLOBAL_INDEX_TYPE,
+};
 #[cfg(test)]
 use crate::btree::{make_key_comparator, serialize_datum};
 use crate::spec::{
@@ -51,7 +52,7 @@ use crate::table::bitmap_global_index_format::serialize_bitmap_datum;
 use crate::table::index_build::scalar::make_index_key_codec;
 use crate::table::index_build::{array_row::array_row_keys, scalar::ScalarIndexOptions};
 use crate::table::partition_filter::PartitionFilter;
-use crate::table::{CommitMessage, RowRange, Table, TableCommit};
+use crate::table::{CommitMessage, RowRange, Table};
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
 
@@ -124,17 +125,6 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             None => filter,
         });
         Ok(self)
-    }
-
-    fn new_commit(&self) -> TableCommit {
-        TableCommit::new(
-            self.table.clone(),
-            format!(
-                "global-index-{}-create-{}",
-                self.index_type,
-                uuid::Uuid::new_v4()
-            ),
-        )
     }
 
     fn resolve_config(&self) -> Result<ResolvedScalarConfig<'_>> {
@@ -425,8 +415,22 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         &self,
         read: &IndexBuildRead,
     ) -> Result<(Option<i64>, Vec<CommitMessage>)> {
-        let config = self.resolve_config()?;
-        let planned = self.plan_with_config(&config).await?;
+        let config = &self.resolve_config()?;
+        let parallelism = match config.index_type {
+            BTREE_GLOBAL_INDEX_TYPE | BITMAP_GLOBAL_INDEX_TYPE => {
+                CoreOptions::new(&config.resolved_options).global_index_build_parallelism()?
+            }
+            _ => 1,
+        };
+        let planned = self.plan_with_config(config).await?;
+        let prepared = prepare_shards(self.table, planned.shards, parallelism, |shard| {
+            Box::pin(async move {
+                let message = self.build_shard_message(read, &shard, config).await?;
+                Ok(Some((message, ())))
+            })
+        })
+        .await?;
+
         let mut replaced_by_bucket = HashMap::new();
         for entry in planned.replacements {
             let partition = self.partition_key(&entry.partition).to_vec();
@@ -435,22 +439,13 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
                 .or_insert_with(Vec::new)
                 .push(entry.index_file);
         }
-        let mut messages = Vec::with_capacity(planned.shards.len());
-        for shard in planned.shards {
-            let mut message = match self.build_shard_message(read, &shard, &config).await {
-                Ok(message) => message,
-                Err(error) => {
-                    // Earlier outputs are private to this preparation; nothing
-                    // has been returned to a caller or submitted for commit.
-                    let _ = self.new_commit().abort(&messages).await;
-                    return Err(error);
-                }
-            };
-            // Retire the old coverage once, together with the new shards in this bucket.
+        let mut messages = Vec::with_capacity(prepared.len());
+        for (mut message, ()) in prepared {
+            // Retire old coverage once, on the first shard in plan order for each bucket.
             if !replaced_by_bucket.is_empty() {
-                let partition = self.partition_key(&shard.partition_bytes).to_vec();
+                let partition = self.partition_key(&message.partition).to_vec();
                 message.deleted_index_files = replaced_by_bucket
-                    .remove(&(partition, shard.source_bucket))
+                    .remove(&(partition, message.bucket))
                     .unwrap_or_default();
             }
             messages.push(message);

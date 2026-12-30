@@ -30,7 +30,7 @@ use crate::spec::{row_id_data_field, DataField};
 use super::data_evolution_writer::{authorize_row_id_plan, RowIdFileIndex};
 use super::update_input::{cast_update_value, unique_column_index, CastMode};
 use super::{
-    ArrowRecordBatchStream, CommitMessage, DataEvolutionWriter, DataSplit, Plan, RowIdPlan, Table,
+    ArrowRecordBatchStream, CommitMessage, DataEvolutionWriter, DataSplit, RowIdPlan, Table,
 };
 
 const ROW_ID: &str = "_ROW_ID";
@@ -83,7 +83,7 @@ impl ShardTableUpdater {
         write_columns: Vec<String>,
         shard: usize,
         shard_count: usize,
-        plan: Option<&Plan>,
+        plan: Option<&RowIdPlan>,
     ) -> crate::Result<Self> {
         if shard_count == 0 || shard >= shard_count {
             return Err(invalid(
@@ -98,19 +98,23 @@ impl ShardTableUpdater {
             "scalar-index.search-mode".into(),
             "FULL".into(),
         )]));
-        let plan = match plan {
-            Some(plan) => authorize_row_id_plan(&table, plan).await?.1,
+        let scanned;
+        let (routing, grant) = match plan {
+            Some(plan) => (plan, authorize_row_id_plan(&table, plan).await?.1),
             None => {
-                table
+                let (plan, _) = table
                     .new_read_builder()
                     .new_scan()
                     .plan_full_snapshot()
-                    .await?
-                    .0
+                    .await?;
+                scanned = RowIdPlan::from_plan(plan)?;
+                (&scanned, None)
             }
         };
-        let splits = select_shard(plan, shard, shard_count)?;
-        let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
+        let groups = routing.groups();
+        let range = shard_range(groups.len(), shard, shard_count);
+        let index = RowIdFileIndex::from_groups(table.clone(), &groups[range], grant)?;
+        let splits = index.splits();
         let read_type = read_type.unwrap_or_else(|| table.schema().fields().to_vec());
         // Validate the same canonical request used by ordinary table readers.
         table
@@ -355,19 +359,11 @@ fn with_row_id(read_type: &[DataField]) -> crate::Result<Vec<DataField>> {
     Ok(fields)
 }
 
-fn select_shard(plan: Plan, shard: usize, count: usize) -> crate::Result<Vec<DataSplit>> {
-    let routing = RowIdPlan::from_plan(plan)?;
-    let groups = routing.groups();
-    let size = groups.len() / count;
-    let remainder = groups.len() % count;
+fn shard_range(groups: usize, shard: usize, count: usize) -> std::ops::Range<usize> {
+    let size = groups / count;
+    let remainder = groups % count;
     let begin = shard * size + shard.min(remainder);
-    let end = begin + size + usize::from(shard < remainder);
-    // Select complete groups physically, retaining dedicated files, deletion
-    // metadata and worker-local grants without row-range trimming.
-    Ok(groups[begin..end]
-        .iter()
-        .map(|(_, _, split)| split.clone())
-        .collect())
+    begin..begin + size + usize::from(shard < remainder)
 }
 
 fn record_rows(
