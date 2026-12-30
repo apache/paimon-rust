@@ -128,11 +128,7 @@ impl PaimonCatalog {
             .map_err(to_catalog_py_err)
     }
 
-    fn from_catalog(
-        catalog: Arc<dyn Catalog>,
-        options: Properties,
-        decoded_warehouse: Option<String>,
-    ) -> Self {
+    fn from_catalog(catalog: Arc<dyn Catalog>, options: Properties) -> Self {
         let provider = Arc::new(
             PaimonCatalogProvider::new(
                 None,
@@ -147,7 +143,6 @@ impl PaimonCatalog {
             catalog,
             provider,
             options,
-            decoded_warehouse,
         }
     }
 
@@ -186,9 +181,13 @@ impl PaimonCatalog {
     }
 
     pub(crate) fn display_location(&self, location: &str) -> Option<String> {
-        let decoded = self.decoded_warehouse.as_deref()?;
-        let suffix = location.strip_prefix(decoded.trim_end_matches('/'))?;
+        // Restore the original absolute file URI without decoding the table suffix.
         let root = self.options.get("warehouse")?;
+        if !root.starts_with("file:/") || !root.contains('%') || self.as_hive().is_some() {
+            return None;
+        }
+        let decoded = file_uri_path(root.clone()).ok()?;
+        let suffix = location.strip_prefix(decoded.trim_end_matches('/'))?;
         Some(format!("{}{suffix}", root.trim_end_matches('/')))
     }
 
@@ -205,20 +204,23 @@ impl PaimonCatalog {
     }
 }
 
-// Only absolute file URIs need their original spelling restored on display.
-fn normalize_warehouse(options: &mut Properties) -> PyResult<Option<String>> {
-    let kind = match options.get("metastore").map(String::as_str) {
-        None | Some("filesystem") => "Filesystem",
-        Some("jdbc") => "JDBC",
-        _ => return Ok(None),
+fn build_paimon_catalog(catalog_options: Properties) -> PyResult<Arc<dyn Catalog>> {
+    let mut catalog_options = complete_storage_options(catalog_options);
+    let kind = match catalog_options.get("metastore").map(String::as_str) {
+        None | Some("filesystem") => Some("Filesystem"),
+        Some("jdbc") => Some("JDBC"),
+        _ => None,
     };
-    let warehouse = options
-        .get_mut("warehouse")
-        .filter(|p| !p.is_empty())
-        .ok_or_else(|| PyValueError::new_err(format!("{kind} catalog requires a warehouse")))?;
-    let encoded_uri = warehouse.starts_with("file:/") && warehouse.contains('%');
-    *warehouse = file_uri_path(std::mem::take(warehouse))?;
-    Ok(encoded_uri.then(|| warehouse.clone()))
+    if let Some(kind) = kind {
+        let warehouse = catalog_options
+            .remove("warehouse")
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| PyValueError::new_err(format!("{kind} catalog requires a warehouse")))?;
+        catalog_options.insert("warehouse".to_owned(), file_uri_path(warehouse)?);
+    }
+    runtime()
+        .block_on(CatalogFactory::create(Options::from_map(catalog_options)))
+        .map_err(to_catalog_py_err)
 }
 
 fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_LogicalExtensionCodec> {
@@ -242,7 +244,6 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<'_, PyAny>) -> PyResult<FFI_Logic
 pub struct PaimonCatalog {
     pub(crate) catalog: Arc<dyn Catalog>,
     options: Properties,
-    decoded_warehouse: Option<String>,
     provider: Arc<PaimonCatalogProvider>,
 }
 
@@ -298,19 +299,13 @@ impl PaimonCatalog {
     /// Create a Paimon catalog that can be registered into a DataFusion session.
     #[new]
     fn new(py: Python<'_>, catalog_options: Properties) -> PyResult<Self> {
-        py.detach(|| {
-            let mut options = complete_storage_options(catalog_options.clone());
-            let decoded_warehouse = normalize_warehouse(&mut options)?;
-            let catalog = runtime()
-                .block_on(CatalogFactory::create(Options::from_map(options)))
-                .map_err(to_catalog_py_err)?;
-            let options = catalog
-                .as_any()
-                .and_then(|c| c.downcast_ref::<RESTCatalog>())
-                .map(|rest| rest.options().to_map().clone())
-                .unwrap_or(catalog_options);
-            Ok(Self::from_catalog(catalog, options, decoded_warehouse))
-        })
+        let catalog = py.detach(|| build_paimon_catalog(catalog_options.clone()))?;
+        let options = catalog
+            .as_any()
+            .and_then(|c| c.downcast_ref::<RESTCatalog>())
+            .map(|rest| rest.options().to_map().clone())
+            .unwrap_or(catalog_options);
+        Ok(Self::from_catalog(catalog, options))
     }
 
     // Pickle memoizes this loader across tables. Workers open one client from the
@@ -336,7 +331,7 @@ impl PaimonCatalog {
             let options = rest.options().clone();
             let catalog = paimon::catalog::CachingCatalog::wrap(Arc::new(rest), &options)
                 .map_err(to_catalog_py_err)?;
-            Ok(Self::from_catalog(catalog, options.to_map().clone(), None))
+            Ok(Self::from_catalog(catalog, options.to_map().clone()))
         })
     }
 

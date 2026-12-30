@@ -42,6 +42,9 @@ use crate::spec::{CoreOptions, Schema, SchemaChange, TableSchema, TableType};
 use crate::table::{SchemaManager, Table};
 use crate::{CatalogOptions, Error, Options, Result};
 
+/// Namespace in the JDBC metadata tables (default: "jdbc").
+const CATALOG_KEY: &str = "catalog-key";
+
 /// A Paimon JDBC metastore accessed through native SQLite, MySQL or PostgreSQL
 /// drivers. Catalog clones share their SQL pool and warehouse storage.
 #[derive(Clone)]
@@ -123,7 +126,7 @@ impl JdbcCatalog {
         let (dialect, url) = sql::connection_url(&options)?;
         let size = positive(&options, CatalogOptions::CLIENT_POOL_SIZE, 2)?;
         let sync = boolean(&options, CatalogOptions::SYNC_ALL_PROPERTIES, true)?;
-        let key = options.get_or_default(CatalogOptions::CATALOG_KEY, "jdbc");
+        let key = options.get_or_default(CATALOG_KEY, "jdbc");
         let defaults = Arc::new(options.extract_prefix_map("table-default."));
         // Avoid propagating SQL credentials into FileIO or resolved tables.
         let storage = Options::from_map(

@@ -32,9 +32,6 @@ impl CatalogOptions {
     /// Warehouse path.
     pub const WAREHOUSE: &'static str = "warehouse";
 
-    /// Namespace in the JDBC metadata tables (default: "jdbc").
-    pub const CATALOG_KEY: &'static str = "catalog-key";
-
     /// Size of the connection pool (default: 2).
     pub const CLIENT_POOL_SIZE: &'static str = "client-pool-size";
 
