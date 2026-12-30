@@ -1080,7 +1080,10 @@ impl PyTableScan {
                     .plan_all()
                     .await
                     .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                    .map(PyPlan::from)
+                    .map(|inner| PyPlan {
+                        inner,
+                        table: Some(self.table.clone()),
+                    })
                     .map_err(to_py_err)
             })
         })
@@ -1142,7 +1145,10 @@ impl PyTableScan {
                     None => self.core_scan()?.plan().await,
                 };
                 plan.and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                    .map(PyPlan::from)
+                    .map(|inner| PyPlan {
+                        inner,
+                        table: Some(self.table.clone()),
+                    })
                     .map_err(to_py_err)
             })
         })
@@ -1760,6 +1766,8 @@ impl PyRecordBatchReader {
 #[pyclass(name = "Plan", module = "pypaimon_rust")]
 pub struct PyPlan {
     pub(crate) inner: paimon::table::Plan,
+    // Driver-side schema and authorization context. Only the plan is sent to workers.
+    table: Option<Arc<Table>>,
 }
 
 #[pyclass(name = "FileScanPlan", module = "pypaimon_rust", frozen)]
@@ -1779,8 +1787,17 @@ impl PyFileScanPlan {
 }
 
 impl From<paimon::table::Plan> for PyPlan {
-    fn from(plan: paimon::table::Plan) -> Self {
-        Self { inner: plan }
+    fn from(inner: paimon::table::Plan) -> Self {
+        Self { inner, table: None }
+    }
+}
+
+impl PyPlan {
+    fn derived(&self, inner: paimon::table::Plan) -> Self {
+        Self {
+            inner,
+            table: self.table.clone(),
+        }
     }
 }
 
@@ -1795,9 +1812,7 @@ impl PyPlan {
             .try_iter()?
             .map(|split| Ok(split?.extract::<PyRef<'_, PySplit>>()?.inner.clone()))
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self {
-            inner: paimon::table::Plan::from_splits(snapshot_id, splits),
-        })
+        Ok(paimon::table::Plan::from_splits(snapshot_id, splits).into())
     }
 
     /// Keep the complete native selections and scan counters in one opaque pickle payload.
@@ -1813,10 +1828,10 @@ impl PyPlan {
 
     #[staticmethod]
     fn _restore(py: Python<'_>, state: &[u8]) -> PyResult<Self> {
-        let inner = py
+        let inner: paimon::table::Plan = py
             .detach(|| serde_json::from_slice(state))
             .map_err(|err| PyValueError::new_err(format!("Invalid plan: {err}")))?;
-        Ok(Self { inner })
+        Ok(inner.into())
     }
 
     /// Snapshot selected by the scan, even when pruning produces no splits.
@@ -1854,7 +1869,7 @@ impl PyPlan {
                 let items = (0..indices.slicelength)
                     .map(|i| splits[(indices.start + i as isize * indices.step) as usize].clone())
                     .collect();
-                Self::from(paimon::table::Plan::from_splits(
+                self.derived(paimon::table::Plan::from_splits(
                     self.inner.snapshot_id(),
                     items,
                 ))
@@ -1878,7 +1893,7 @@ impl PyPlan {
     fn split_by_size(&self, py: Python<'_>, count: usize) -> PyResult<Vec<Self>> {
         py.detach(|| {
             plan_distribution::split_by_size(&self.inner, count)
-                .map(|plans| plans.into_iter().map(Self::from).collect())
+                .map(|plans| plans.into_iter().map(|part| self.derived(part)).collect())
         })
     }
 
