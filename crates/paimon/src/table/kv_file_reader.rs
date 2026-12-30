@@ -688,7 +688,16 @@ impl KeyValueFileReader {
                     let aggregate = self.config.merge_engine == MergeEngine::Aggregation
                         || aggregate_fields.contains_key(source.name());
                     let has_variant = contains_variant_extraction(field);
-                    if field.data_type() != source.data_type() && (has_variant || aggregate) {
+                    // Choose the winner with the complete sequence value before
+                    // projecting any requested subfields.
+                    let sequence = self
+                        .config
+                        .sequence_fields
+                        .iter()
+                        .any(|name| name == source.name());
+                    if field.data_type() != source.data_type()
+                        && (has_variant || aggregate || sequence)
+                    {
                         return Ok(source.clone());
                     }
                 }
