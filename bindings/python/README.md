@@ -397,7 +397,10 @@ messages with the matching builder's committer.
 record batch, one dictionary or an iterable of batches or dictionaries. The
 last input row for a key wins across batches. For tables without BLOB fields,
 the binding converts dictionary iterators in groups of 4096 rows and releases
-the Python rows as it goes. Core still receives all Arrow batches together.
+the Python rows as it goes. Core receives batches incrementally and periodically
+discards superseded rows. Memory still grows with the number of distinct keys.
+Omit the update projection to update all columns. An explicit empty projection
+is rejected before the input is consumed.
 For BLOB tables, the binding validates every key before reading live payloads.
 
 ### Prepared MERGE operations
@@ -406,6 +409,12 @@ Assignment maps accept source references such as `"s.price"`, target references
 such as `"t.price"`, and literals alongside typed `MergeAssignment` objects.
 Use `MergeAssignment.literal("s.price")` to store the string itself. INSERT
 assignments can only reference source columns.
+
+`MergePlan.prepare_clauses` accepts ordered pairs of a condition and a SET
+mapping or `"*"`. A missing matched spec denotes DELETE. It expands wildcards,
+skips identity assignments without dropping their conditions, fills missing
+INSERT keys from the join mapping and returns the typed actions and required
+source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core

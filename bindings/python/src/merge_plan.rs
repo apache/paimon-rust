@@ -59,6 +59,27 @@ pub struct PyMergePlan {
 
 #[pymethods]
 impl PyMergePlan {
+    /// Resolve ordered SET specs into typed actions and required source columns.
+    #[staticmethod]
+    #[pyo3(signature = (target_columns, on, when_matched, when_not_matched, *, partition_keys=Vec::new(), self_merge=false))]
+    fn prepare_clauses(
+        target_columns: Vec<String>,
+        on: std::collections::HashMap<String, String>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        partition_keys: Vec<String>,
+        self_merge: bool,
+    ) -> PyResult<crate::merge_types::PreparedClauses> {
+        crate::merge_types::prepare_clauses(
+            target_columns,
+            on,
+            when_matched,
+            when_not_matched,
+            partition_keys,
+            self_merge,
+        )
+    }
+
     #[staticmethod]
     fn for_join(
         py: Python<'_>,

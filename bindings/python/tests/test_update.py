@@ -22,7 +22,7 @@ import pypaimon_rust
 from pypaimon_rust import (
     MergeAssignment, PaimonCatalog, Plan, RowIdPlan, WhenMatched, WhenNotMatched,
 )
-from pypaimon_rust.datafusion import SQLContext
+from pypaimon_rust.datafusion import MergePlan, SQLContext
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -547,17 +547,18 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
         'score': [101, 101, 21, 31, 41],
     }
 
-    # Empty selection means all columns for upsert, as in PyPaimon.
     # Invalid configuration must not overwrite the previous selection.
     all_columns.with_update_type([])
     with pytest.raises(ValueError, match='not in table schema'):
         all_columns.with_update_type(['missing'])
-    messages = all_columns.upsert_by_key(
-        pa.Table.from_batches([first]), ['id'])
-    builder.new_commit().commit(messages)
-    actual = pa.Table.from_batches(context.sql(
-        'SELECT id, name, score FROM paimon.table_upsert.t WHERE id = 1'))
-    assert actual.to_pydict() == {'id': [1, 1], 'name': ['x', 'x'], 'score': [100, 100]}
+
+    def unread():
+        raise AssertionError('consumed an invalid upsert')
+        yield
+
+    for data in (pa.Table.from_batches([first]), first, {'id': 1}, unread()):
+        with pytest.raises(ValueError, match='column_names cannot be empty'):
+            all_columns.upsert_by_key(data, ['id'])
     with pytest.raises(ValueError, match='column_names cannot be empty'):
         all_columns.update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [0], 'score': [2]}))
@@ -933,6 +934,28 @@ def test_merge_mapping_references_and_escaped_literals(tmp_path):
     builder.new_commit().commit(messages)
     assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.assignments.t ORDER BY id')).to_pylist() == [
         {'id': 1, 'v': 'updated', 'old': 'original'}, {'id': 2, 'v': 'inserted', 'old': 't.v'}]
+
+
+def test_prepare_merge_clauses_for_local_and_distributed_plans():
+    schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
+    on = {'id': 'key'}
+    matched, inserts, required = MergePlan.prepare_clauses(
+        schema.names, on, [('s.v > 0', {'id': 't.id', 'v': 's.v'}), (None, None)],
+        [(None, {'v': MergeAssignment.literal('s.literal')})], partition_keys=['id'])
+    assert required == {'key', 'v'}
+    plan = MergePlan.for_join(schema, ['key', 'v'], on, matched, inserts)
+    assert plan.updates.output_schema.names == ['_ROW_ID', 'v']
+    assert plan.deletes is not None
+    assert plan.inserts.source_columns == ['key']
+    assert MergePlan.prepare_clauses(schema.names, on, [(None, '*')], [])[2] == {'key', 'v'}
+    with pytest.raises(ValueError, match='Only the last'):
+        MergePlan.prepare_clauses(schema.names, on, [(None, None), (None, '*')], [])
+    with pytest.raises(ValueError, match='partition columns'):
+        MergePlan.prepare_clauses(schema.names, on, [(None, '*')], [], partition_keys=['id'])
+    with pytest.raises(ValueError, match='target columns'):
+        MergePlan.prepare_clauses(schema.names, on, [], [(None, {'v': 't.v'})])
+    with pytest.raises(ValueError, match='Self-merge'):
+        MergePlan.prepare_clauses(schema.names, on, [], [(None, '*')], self_merge=True)
 
 
 @pytest.mark.parametrize('stream', [False, True])

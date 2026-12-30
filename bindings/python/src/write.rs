@@ -614,57 +614,71 @@ pub(crate) fn routing_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBa
 
 /// Preserve each batch's supplied fields; core owns matching, deduplication
 /// and the distinction between missing columns and explicit NULL values.
-fn upsert_batches(
+fn add_upsert_input(
     schema: &paimon::spec::TableSchema,
     input: &Bound<'_, PyAny>,
     keys: &[String],
-) -> PyResult<Vec<RecordBatch>> {
+    writer: &mut paimon::table::TableUpsert,
+) -> PyResult<()> {
+    let mut add = |batch| {
+        input
+            .py()
+            .detach(|| writer.add_batch(batch))
+            .map_err(to_py_err)
+    };
     if input.hasattr("to_batches")? {
-        return arrow_table_batches(input);
-    }
-    if let Ok(row) = input.cast::<PyDict>() {
-        return crate::row_input::upsert_batches(schema, std::slice::from_ref(row), keys);
+        let batches = input.call_method0("to_batches")?;
+        if batches.len()? == 0 {
+            return add(RecordBatch::new_empty(Arc::new(
+                ArrowSchema::from_pyarrow_bound(&input.getattr("schema")?)?,
+            )));
+        }
+        return add_arrow_batches(batches.try_iter()?, add);
     }
     if input.hasattr("__arrow_c_array__")? {
-        return Ok(vec![crate::arrow_input::write_batch_from_pyarrow(input)?]);
+        return add(crate::arrow_input::write_batch_from_pyarrow(input)?);
     }
-    let mut items = input.try_iter()?;
-    let first = items
-        .next()
-        .transpose()?
-        .ok_or_else(|| PyValueError::new_err("rows must not be empty."))?;
-    let rows = std::iter::once(Ok(first.clone())).chain(items);
-    if first.is_instance_of::<PyDict>() {
-        // Bound the lifetime of Python rows while preserving global deduplication
-        // across Arrow batches. Live BLOB values require validating all keys first.
-        let has_blobs = schema
-            .fields()
-            .iter()
-            .any(|field| field.data_type().is_blob_file_field());
-        let mut pending = Vec::new();
-        let mut batches = Vec::new();
-        for row in rows {
-            pending.push(row?.cast_into::<PyDict>()?);
-            if !has_blobs && pending.len() == 4096 {
-                batches.extend(crate::row_input::upsert_batches(schema, &pending, keys)?);
-                pending.clear();
-            }
-        }
-        if !pending.is_empty() {
-            batches.extend(crate::row_input::upsert_batches(schema, &pending, keys)?);
-        }
-        Ok(batches)
-    } else {
-        arrow_upsert_batches(rows)
+    let mut add_rows = |rows: &[Bound<'_, PyDict>]| {
+        crate::row_input::upsert_batches(schema, rows, keys)?
+            .into_iter()
+            .try_for_each(&mut add)
+    };
+    if let Ok(row) = input.cast::<PyDict>() {
+        return add_rows(std::slice::from_ref(row));
     }
+    let mut items = input.try_iter()?.peekable();
+    match items.peek() {
+        None => return Err(PyValueError::new_err("rows must not be empty.")),
+        Some(Ok(first)) if first.is_instance_of::<PyDict>() => (),
+        _ => return add_arrow_batches(items, add),
+    }
+    // Live BLOB values require validating all keys before reading any payload.
+    let has_blobs = schema
+        .fields()
+        .iter()
+        .any(|field| field.data_type().is_blob_file_field());
+    let mut pending = Vec::new();
+    for row in items {
+        pending.push(row?.cast_into::<PyDict>()?);
+        if !has_blobs && pending.len() == 4096 {
+            add_rows(&pending)?;
+            pending.clear();
+        }
+    }
+    if !pending.is_empty() {
+        add_rows(&pending)?;
+    }
+    Ok(())
 }
 
-fn arrow_upsert_batches<'py>(
+fn add_arrow_batches<'py>(
     batches: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
-) -> PyResult<Vec<RecordBatch>> {
-    batches
-        .map(|batch| crate::arrow_input::write_batch_from_pyarrow(&batch?))
-        .collect()
+    mut add: impl FnMut(RecordBatch) -> PyResult<()>,
+) -> PyResult<()> {
+    for batch in batches {
+        add(crate::arrow_input::write_batch_from_pyarrow(&batch?)?)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -920,9 +934,10 @@ impl UpdateContext {
         keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let batches = upsert_batches(self.table.schema(), data, &keys)?;
+        let mut writer = self.inner.new_upsert(keys.clone()).map_err(to_py_err)?;
+        add_upsert_input(self.table.schema(), data, &keys, &mut writer)?;
         let messages = py
-            .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
+            .detach(|| runtime().block_on(writer.prepare_commit()))
             .map_err(to_callback_error)?;
         Ok(self.origin.wrap(messages))
     }
@@ -3381,10 +3396,13 @@ batches = source.to_batches()
             .unwrap();
             let table = locals.get_item("source").unwrap().unwrap();
             let batches = locals.get_item("batches").unwrap().unwrap();
-            for imported in [
-                arrow_table_batches(&table).unwrap(),
-                arrow_upsert_batches(batches.try_iter().unwrap()).unwrap(),
-            ] {
+            let mut imported_batches = Vec::new();
+            add_arrow_batches(batches.try_iter().unwrap(), |batch| {
+                imported_batches.push(batch);
+                Ok(())
+            })
+            .unwrap();
+            for imported in [arrow_table_batches(&table).unwrap(), imported_batches] {
                 assert_eq!(imported.len(), 1);
                 let batch = &imported[0];
                 assert_eq!(batch.num_rows(), 2);

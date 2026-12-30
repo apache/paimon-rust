@@ -365,6 +365,15 @@ class MergeProjection:
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
     @staticmethod
+    def prepare_clauses(
+        target_columns: Sequence[str], on: Mapping[str, str],
+        when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
+        when_not_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"]]]],
+        *, partition_keys: Sequence[str] = (), self_merge: bool = False,
+    ) -> Tuple[List[WhenMatched], List[WhenNotMatched], set[str]]:
+        """Resolve (condition, spec) pairs. A missing matched spec means DELETE."""
+        ...
+    @staticmethod
     def for_join(
         target_schema: pyarrow.Schema, source_columns: Sequence[str],
         on: Mapping[str, str], when_matched: Sequence[WhenMatched],

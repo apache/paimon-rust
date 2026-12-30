@@ -17,7 +17,9 @@
 
 //! Immutable Python descriptions of core MERGE clauses and assignments.
 
-use pyo3::exceptions::PyTypeError;
+use std::collections::{BTreeSet, HashMap};
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyMapping;
 use pyo3::{PyTraverseError, PyVisit};
@@ -110,6 +112,130 @@ fn assignments(values: &Bound<'_, PyMapping>) -> PyResult<Assignments> {
             Ok((name, assignment))
         })
         .collect()
+}
+
+pub(crate) type ClauseInput<'py> = (Option<String>, Bound<'py, PyAny>);
+pub(crate) type PreparedClauses = (Vec<PyWhenMatched>, Vec<PyWhenNotMatched>, BTreeSet<String>);
+
+/// Resolve the public SET syntax once for both local and distributed plans.
+/// DELETE is represented by a missing matched spec. An identity UPDATE must
+/// remain in the ordered list even when it writes no columns.
+pub(crate) fn prepare_clauses(
+    target: Vec<String>,
+    on: HashMap<String, String>,
+    matched: Vec<ClauseInput<'_>>,
+    inserts: Vec<ClauseInput<'_>>,
+    partitions: Vec<String>,
+    self_merge: bool,
+) -> PyResult<PreparedClauses> {
+    if matched.is_empty() && inserts.is_empty() {
+        return Err(PyValueError::new_err(
+            "At least one of when_matched or when_not_matched must be non-empty.",
+        ));
+    }
+    for (label, clauses) in [("when_matched", &matched), ("when_not_matched", &inserts)] {
+        if let Some(index) = clauses
+            .iter()
+            .take(clauses.len().saturating_sub(1))
+            .position(|(c, _)| c.is_none())
+        {
+            return Err(PyValueError::new_err(format!("Only the last {label} clause may omit its condition. Clause at index {index} has no condition, making subsequent clauses unreachable.")));
+        }
+    }
+    if self_merge && !inserts.is_empty() {
+        return Err(PyValueError::new_err("Self-merge (source == target with ON _ROW_ID) does not support WHEN NOT MATCHED clauses."));
+    }
+    let mut required = BTreeSet::new();
+    let names = target.iter().collect::<BTreeSet<_>>();
+    let mut resolve = |spec: Bound<'_, PyAny>, insert: bool| -> PyResult<Assignments> {
+        let py = spec.py();
+        let mut values = if spec.cast::<pyo3::types::PyString>().is_ok() && spec.eq("*")? {
+            target
+                .iter()
+                .map(|name| {
+                    let src = on.get(name).unwrap_or(name);
+                    Ok((
+                        name.clone(),
+                        Py::new(py, PyMergeAssignment::source_column(src.clone()))?,
+                    ))
+                })
+                .collect::<PyResult<Assignments>>()?
+        } else {
+            let mapping = spec
+                .cast::<PyMapping>()
+                .map_err(|_| PyTypeError::new_err("SET spec must be '*' or a mapping"))?;
+            let values = assignments(mapping)?;
+            if values.is_empty() {
+                return Err(PyValueError::new_err("SET spec must not be empty"));
+            }
+            values
+        };
+        if insert {
+            for name in &target {
+                if let Some(source) = on.get(name) {
+                    if !values.iter().any(|(key, _)| key == name) {
+                        values.push((
+                            name.clone(),
+                            Py::new(py, PyMergeAssignment::source_column(source.clone()))?,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut result = Vec::with_capacity(values.len());
+        for (name, value) in values {
+            let check = |key: &String| {
+                if names.contains(key) {
+                    Ok(())
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "SET spec references unknown target column '{key}'"
+                    )))
+                }
+            };
+            check(&name)?;
+            match &value.borrow(py).value {
+                AssignmentValue::SourceColumn(column) => {
+                    required.insert(column.clone());
+                }
+                AssignmentValue::TargetColumn(column) => {
+                    if insert {
+                        return Err(PyValueError::new_err(format!("INSERT spec must not reference target columns (t.*), but found: 't.{column}'")));
+                    }
+                    check(column)?;
+                    if *column == name {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            if !insert && partitions.contains(&name) {
+                return Err(PyValueError::new_err(format!("merge_into does not support updating partition columns ['{name}']; cross-partition row movement is not implemented.")));
+            }
+            result.push((name, value));
+        }
+        Ok(result)
+    };
+    let mut updates = Vec::with_capacity(matched.len());
+    for (condition, spec) in matched {
+        updates.push(if spec.is_none() {
+            PyWhenMatched::delete(condition)
+        } else {
+            PyWhenMatched {
+                condition,
+                delete: false,
+                assignments: resolve(spec, false)?,
+            }
+        });
+    }
+    let mut appends = Vec::with_capacity(inserts.len());
+    for (condition, spec) in inserts {
+        appends.push(PyWhenNotMatched {
+            condition,
+            assignments: resolve(spec, true)?,
+        });
+    }
+    Ok((updates, appends, required))
 }
 
 /// An ordered WHEN MATCHED UPDATE or DELETE branch.
