@@ -373,6 +373,7 @@ fn invalid_input(message: impl Into<String>) -> *mut paimon_error {
 fn validate_batch_schema(
     input: &RecordBatch,
     target: &ArrowSchema,
+    check_not_null: bool,
 ) -> Result<(), *mut paimon_error> {
     let input_schema = input.schema();
     if input_schema.fields().len() != target.fields().len() {
@@ -393,7 +394,7 @@ fn validate_batch_schema(
                 "Input schema is not consistent with the table schema. input: {input_schema:?}, table: {target:?}"
             )));
         }
-        if !target_field.is_nullable() && input.column(index).null_count() != 0 {
+        if check_not_null && !target_field.is_nullable() && input.column(index).null_count() != 0 {
             return Err(invalid_input(format!(
                 "Column '{}' is NOT NULL but the Arrow batch contains {} null value(s)",
                 target_field.name(),
@@ -630,11 +631,12 @@ unsafe fn import_write_batch(
     array: *mut c_void,
     schema: *mut c_void,
     target_schema: &ArrowSchema,
+    check_not_null: bool,
 ) -> Result<RecordBatch, *mut paimon_error> {
     check_non_null(array, "array")?;
     check_non_null(schema, "schema")?;
     let batch = import_record_batch(array, schema)?;
-    validate_batch_schema(&batch, target_schema)?;
+    validate_batch_schema(&batch, target_schema, check_not_null)?;
     Ok(batch)
 }
 
@@ -668,6 +670,85 @@ pub unsafe extern "C" fn paimon_table_write_write_arrow_batch_with_bucket(
     write_arrow_batch(tw, array, schema, Some(bucket))
 }
 
+/// Write DELETE markers for one Arrow record batch with a standard TableWrite.
+/// Rows are routed to their partition and bucket automatically using canonical
+/// partition encoding from the Arrow column values (use
+/// `paimon_table_write_delete_arrow_batch_with_bucket` when deleting rows read
+/// from fixed-bucket source splits whose manifest entries may use non-canonical
+/// `BinaryRow` partition bytes).
+/// Column names and Arrow data types are validated at the C boundary, while
+/// RowKind-aware nullability (e.g. allowing NULL non-key columns on deduplicate
+/// DELETEs) is enforced by the Rust core writer.
+/// For `merge-engine=partial-update` / `aggregation` (`remove-record-on-delete=true`),
+/// matching Java `MergeTreeWriter`, flush/commit separately before reinserting a
+/// deleted key so the write buffer does not collapse `-D` and `+I`; for
+/// `partial-update`, set nullable non-key, non-sequence payload columns to NULL
+/// (preserving primary keys and `sequence.field` values) if subsequent partial
+/// reinserts before full compaction must not resurrect old values from the DELETE row.
+/// For postpone-bucket tables (`bucket = -2`), DELETE markers are written to the
+/// postpone bucket and become visible only after postpone-bucket compaction.
+/// Ownership of `array` and `schema` is transferred once Arrow import starts.
+///
+/// # Safety
+/// `tw` must be a live writer. `array` and `schema` must point to valid Arrow C Data structures.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_table_write_delete_arrow_batch(
+    tw: *mut paimon_table_write,
+    array: *mut c_void,
+    schema: *mut c_void,
+) -> *mut paimon_error {
+    if let Err(error) = check_non_null(tw, "tw") {
+        return error;
+    }
+    let state = &mut *((*tw).inner as *mut TableWriteState);
+    let batch = match import_write_batch(array, schema, &state.target_schema, false) {
+        Ok(batch) => batch,
+        Err(error) => return error,
+    };
+    match runtime().block_on(state.write.delete_arrow_batch(&batch)) {
+        Ok(()) => ptr::null_mut(),
+        Err(error) => paimon_error::from_paimon(error),
+    }
+}
+
+/// Write DELETE markers for rows read from one fixed-bucket source split.
+/// Wraps Rust's `TableWrite::delete_from_bucket` (not `delete_arrow_batch_with_bucket`):
+/// requires a fixed-bucket table and verifies that every row routes back to
+/// `(partition, bucket)` before writing.
+/// RowKind-aware nullability is enforced by the Rust core writer.
+/// See `paimon_table_write_delete_arrow_batch` for `partial-update` value semantics.
+/// Ownership of `array` and `schema` is transferred once Arrow import starts.
+///
+/// # Safety
+/// As for `paimon_table_write_write_arrow_batch_with_bucket`. `partition` must
+/// point to `partition_len` readable bytes for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_table_write_delete_arrow_batch_with_bucket(
+    tw: *mut paimon_table_write,
+    array: *mut c_void,
+    schema: *mut c_void,
+    partition: *const u8,
+    partition_len: usize,
+    bucket: i32,
+) -> *mut paimon_error {
+    if let Err(error) = check_non_null(tw, "tw") {
+        return error;
+    }
+    if partition.is_null() || partition_len < 4 || partition_len > isize::MAX as usize {
+        return invalid_input("Missing serialized DELETE source partition");
+    }
+    let state = &mut *((*tw).inner as *mut TableWriteState);
+    let batch = match import_write_batch(array, schema, &state.target_schema, false) {
+        Ok(batch) => batch,
+        Err(error) => return error,
+    };
+    let source = std::slice::from_raw_parts(partition, partition_len);
+    match runtime().block_on(state.write.delete_from_bucket(&batch, source, bucket)) {
+        Ok(()) => ptr::null_mut(),
+        Err(error) => paimon_error::from_paimon(error),
+    }
+}
+
 unsafe fn write_arrow_batch(
     tw: *mut paimon_table_write,
     array: *mut c_void,
@@ -678,7 +759,7 @@ unsafe fn write_arrow_batch(
         return error;
     }
     let table_write = &mut *((*tw).inner as *mut TableWriteState);
-    let batch = match import_write_batch(array, schema, &table_write.target_schema) {
+    let batch = match import_write_batch(array, schema, &table_write.target_schema, true) {
         Ok(batch) => batch,
         Err(error) => return error,
     };
@@ -705,7 +786,7 @@ pub unsafe extern "C" fn paimon_postpone_fixed_bucket_table_write_write_arrow_ba
         return error;
     }
     let table_write = &mut *((*tw).inner as *mut PostponeFixedBucketTableWriteState);
-    let batch = match import_write_batch(array, schema, &table_write.target_schema) {
+    let batch = match import_write_batch(array, schema, &table_write.target_schema, true) {
         Ok(batch) => batch,
         Err(error) => return error,
     };
@@ -1673,6 +1754,19 @@ const _: unsafe extern "C" fn(
     *mut c_void,
     i32,
 ) -> *mut paimon_error = paimon_table_write_write_arrow_batch_with_bucket;
+const _: unsafe extern "C" fn(
+    *mut paimon_table_write,
+    *mut c_void,
+    *mut c_void,
+) -> *mut paimon_error = paimon_table_write_delete_arrow_batch;
+const _: unsafe extern "C" fn(
+    *mut paimon_table_write,
+    *mut c_void,
+    *mut c_void,
+    *const u8,
+    usize,
+    i32,
+) -> *mut paimon_error = paimon_table_write_delete_arrow_batch_with_bucket;
 const _: unsafe extern "C" fn(
     *mut paimon_postpone_fixed_bucket_table_write,
     *mut c_void,
