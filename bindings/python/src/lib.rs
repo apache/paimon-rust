@@ -149,7 +149,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableRead>()?;
     m.add_class::<read::PyRecordBatchReader>()?;
     m.add_class::<read::PySplit>()?;
-    m.add_class::<read::PySplitSelection>()?;
     m.add_class::<read::PyTableQueryAuthResult>()?;
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;

@@ -91,7 +91,6 @@ from . import (
     Snapshot as Snapshot,
     Split as Split,
     SplitFile as SplitFile,
-    SplitSelection as SplitSelection,
     StreamTableCommit as StreamTableCommit,
     StreamTableScan as StreamTableScan,
     StreamTableUpdate as StreamTableUpdate,

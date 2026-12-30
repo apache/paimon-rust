@@ -584,72 +584,25 @@ pub async fn prepare_commit_with_identifier(
         .await
 }
 
-/// A deferred intersection with a captured physical split. Each layer combines
-/// inclusive row ranges and half-open per-file slices in the consumer's coordinates.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct SplitSelection {
+/// Narrow a captured split in the table's read coordinates, retaining its snapshot and files.
+pub fn select_split(
+    table: &Table,
     split: super::DataSplit,
     ranges: Option<Vec<super::RowRange>>,
-    // Different column files can cover the same row IDs. Intersect each
-    // layer after translating its file-local slices to reader coordinates.
-    slices: Vec<std::collections::HashMap<String, (i64, i64)>>,
-}
-
-impl SplitSelection {
-    pub fn new(split: super::DataSplit) -> Self {
-        Self {
-            split,
-            ranges: None,
-            slices: Vec::new(),
-        }
+    slices: &std::collections::HashMap<String, (i64, i64)>,
+) -> crate::Result<super::DataSplit> {
+    if table.object_table().is_some() || table.is_format_table() {
+        return Err(crate::Error::Unsupported {
+            message: "Row selection is unsupported for object and format tables".into(),
+        });
     }
-
-    pub fn intersect(
-        mut self,
-        ranges: Option<Vec<super::RowRange>>,
-        slices: std::collections::HashMap<String, (i64, i64)>,
-    ) -> Self {
-        if let Some(ranges) = ranges {
-            self.ranges = Some(super::row_position_selection::selected_ranges_for_split(
-                ranges,
-                self.ranges.as_deref(),
-            ));
-        }
-        if !slices.is_empty() {
-            self.slices.push(slices);
-        }
-        self
-    }
-
-    pub fn resolve(&self, table: &Table) -> crate::Result<super::DataSplit> {
-        if table.object_table().is_some() || table.is_format_table() {
-            return Err(crate::Error::Unsupported {
-                message: "Row selection is unsupported for object and format tables".into(),
-            });
-        }
-        let options = table.schema().core_options();
-        self.apply(options.row_tracking_enabled() || options.data_evolution_enabled())
-    }
-
-    /// RowIdReadIndex always uses stable row IDs, even before a reader is built.
-    pub fn resolve_row_ids(&self) -> crate::Result<super::DataSplit> {
-        self.apply(true)
-    }
-
-    fn apply(&self, use_row_ids: bool) -> crate::Result<super::DataSplit> {
-        use super::row_position_selection::select_split;
-        let mut layers = self.slices.iter();
-        let mut split = select_split(
-            self.split.clone(),
-            self.ranges.as_deref(),
-            layers.next().unwrap_or(&Default::default()),
-            use_row_ids,
-        )?;
-        for slices in layers {
-            split = select_split(split, None, slices, use_row_ids)?;
-        }
-        Ok(split)
-    }
+    let options = table.schema().core_options();
+    super::row_position_selection::select_split(
+        split,
+        ranges,
+        slices,
+        options.row_tracking_enabled() || options.data_evolution_enabled(),
+    )
 }
 
 /// Resolve named partitions with the schema and options used by the scan.

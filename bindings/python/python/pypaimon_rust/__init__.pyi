@@ -119,10 +119,6 @@ class TableQueryAuthResult:
     def column_masking(self) -> Optional[Dict[str, str]]: ...
 
 class Split:
-    def with_selection(self, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-                       file_slices: Dict[str, Tuple[int, int]] = ...) -> "SplitSelection":
-        """Intersect inclusive row ranges and half-open file slices when consumed."""
-        ...
     def snapshot_id(self) -> int: ...
     def bucket(self) -> int: ...
     def bucket_path(self) -> str: ...
@@ -159,16 +155,6 @@ class Split:
     # Java SplitSerializer v1 binary: DataSplit v8/v9, or IndexedSplit with
     # selected row ranges and optional aligned scores.
     def serialize(self) -> bytes: ...
-
-class SplitSelection:
-    """Deferred selection of captured files. RowIdReadIndex uses stable row IDs."""
-    def with_selection(self, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-                       file_slices: Dict[str, Tuple[int, int]] = ...) -> "SplitSelection":
-        """Intersect inclusive row ranges and half-open file slices when consumed."""
-        ...
-    def resolve(self, table: "Table") -> Split:
-        """Resolve the table's coordinate system before counting or serializing a Split."""
-        ...
 
 class PlanSummary:
     def to_dict(self) -> Dict[str, Any]:
@@ -242,7 +228,7 @@ class Plan:
 
 class RowIdReadIndex:
     """Narrow row-tracked splits in memory, retaining their original selection and order."""
-    def __init__(self, splits: Union[Plan, Sequence[Union[Split, SplitSelection]]]) -> None: ...
+    def __init__(self, splits: Union[Plan, Sequence[Split]]) -> None: ...
     def __contains__(self, row_id: int) -> bool: ...
     def position_count(self) -> Optional[int]: ...
     def row_ids_at(self, positions: Sequence[int]) -> pyarrow.Int64Array:
@@ -659,7 +645,7 @@ class TableRead:
         Set parallelism to a positive split worker count per reader.
         """
         ...
-    def read_arrow(self, splits: Union[Plan, Sequence[Union[Split, SplitSelection]]], *, parallelism: int | None = None,
+    def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
 
@@ -669,7 +655,7 @@ class TableRead:
         and disable background Parquet prefetch. close() cancels pending reads.
         """
         ...
-    def read(self, splits: Union[Plan, Sequence[Union[Split, SplitSelection]]], *, parallelism: int | None = None,
+    def read(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
         """Collect read_arrow() batches into a list."""
         ...
@@ -1022,6 +1008,15 @@ class Table:
         ...
     def data_file_paths(self, entries: Sequence["ManifestEntry"]) -> List[str]:
         """Resolve physical data paths in entry order, preserving external paths and duplicates."""
+        ...
+    def select_split(self, split: Split, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+                     file_slices: Dict[str, Tuple[int, int]] = ...) -> Split:
+        """Return a new Split intersected with its files and existing selection, preserving aligned scores.
+
+        Ranges are inclusive, in tracked row IDs or physical positions according to the table.
+        None leaves ranges unrestricted and [] selects no rows. File slices are half-open offsets
+        by file name. Omitted files keep their full extent. The input split remains unchanged.
+        """
         ...
     def bucket_path(self, partition: bytes, bucket: int, *, relative: bool = False) -> str:
         """Resolve a serialized partition like a manifest entry. Relative paths include the data directory."""

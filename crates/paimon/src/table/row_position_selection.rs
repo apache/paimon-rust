@@ -236,7 +236,7 @@ impl RowPositionSelection {
     }
 }
 
-pub(super) fn selected_ranges_for_split(
+fn selected_ranges_for_split(
     ranges: Vec<RowRange>,
     existing: Option<&[RowRange]>,
 ) -> Vec<RowRange> {
@@ -284,7 +284,7 @@ fn file_slice_range(
 #[cfg(any(test, feature = "internal-api"))]
 pub(super) fn select_split(
     split: DataSplit,
-    ranges: Option<&[RowRange]>,
+    ranges: Option<Vec<RowRange>>,
     slices: &HashMap<String, (i64, i64)>,
     use_row_ids: bool,
 ) -> Result<DataSplit> {
@@ -312,7 +312,8 @@ pub(super) fn select_split(
     }
     let mut selected = selected_ranges_for_split(coverage, split.row_ranges());
     if let Some(ranges) = ranges {
-        selected = super::row_id_predicate::intersect_sorted_ranges(&selected, ranges);
+        selected =
+            super::row_id_predicate::intersect_sorted_ranges(&selected, &merge_row_ranges(ranges));
     }
     if split.row_ranges() == Some(selected.as_slice()) {
         return Ok(split);
@@ -499,7 +500,7 @@ mod tests {
         assert_eq!(pairs(local.row_ranges()), Some(vec![(4, 6)]));
         let tracked = select_split(
             input.clone(),
-            Some(&ranges(&[(200, 201), (203, 203)])),
+            Some(ranges(&[(203, 203), (200, 201), (201, 201)])),
             &slices,
             true,
         )
@@ -525,7 +526,7 @@ mod tests {
         .unwrap();
         let selected = select_split(
             original.clone(),
-            Some(&ranges(&[(101, 105)])),
+            Some(ranges(&[(101, 105)])),
             &HashMap::new(),
             true,
         )
@@ -541,7 +542,7 @@ mod tests {
             DataSplit::deserialize_split_v1(&narrowed.serialize_split_v1().unwrap()).unwrap();
         assert_eq!(restored.scores().unwrap(), &[2., 3., 5.]);
         assert_eq!(original.scores().unwrap(), &[5., 6., 0., 1., 2., 3.]);
-        let empty = select_split(narrowed, Some(&[]), &HashMap::new(), true).unwrap();
+        let empty = select_split(narrowed, Some(vec![]), &HashMap::new(), true).unwrap();
         assert_eq!(empty.scores(), Some([].as_slice()));
     }
 
@@ -556,7 +557,7 @@ mod tests {
         );
         assert!(select_split(
             input.clone(),
-            Some(&ranges(&[(0, 1)])),
+            Some(ranges(&[(0, 1)])),
             &HashMap::new(),
             true
         )
