@@ -166,6 +166,9 @@ class Split:
     def serialize(self) -> bytes: ...
 
 class PlanSummary:
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a copy of the split summary, preserving integer level keys and unknown counts."""
+        ...
     @property
     def split_count(self) -> int: ...
     @property
@@ -391,7 +394,9 @@ class MergeBatchExecution:
 
 class ScanStats:
     """Read-only counters from normal metadata planning."""
-    def to_dict(self) -> Dict[str, Optional[int]]: ...
+    def to_dict(self) -> Dict[str, int | bool | None]:
+        """Return a copy of all planning counters, including the optional limit."""
+        ...
     @property
     def base_manifest_files(self) -> int: ...
     @property

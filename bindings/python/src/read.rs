@@ -1133,56 +1133,121 @@ pub struct PyScanStats {
     inner: paimon::table::ScanStats,
 }
 
-// Keep the read-only properties and the bulk export in lockstep.
-macro_rules! scan_stats {
-    ($($name:ident: $ty:ty),+ $(,)?) => {
-        #[pymethods]
-        impl PyScanStats {
-            $(
-                #[getter]
-                fn $name(&self) -> $ty {
-                    self.inner.$name
-                }
-            )+
+#[pymethods]
+impl PyScanStats {
+    /// Export the planning counters together, including an unset limit as None.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.inner)?)
+    }
 
-            /// Copy the planning counters in one call, preserving bool and optional limits.
-            fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-                let counters = PyDict::new(py);
-                $(counters.set_item(stringify!($name), self.inner.$name)?;)+
-                Ok(counters)
-            }
-        }
-    };
-}
-
-scan_stats! {
-    base_manifest_files: usize,
-    delta_manifest_files: usize,
-    manifest_files_before_partition_pruning: usize,
-    manifest_files_after_partition_pruning: usize,
-    manifest_files_pruned_by_row_ranges: usize,
-    manifest_entries_read: usize,
-    manifest_entries_pruned_by_bucket: usize,
-    manifest_entries_pruned_by_partition: usize,
-    manifest_entries_after_entry_pruning: usize,
-    manifest_entries_pruned_by_level: usize,
-    manifest_entries_pruned_by_row_ranges: usize,
-    manifest_entries_pruned_by_data_stats: usize,
-    manifest_entries_after_manifest_filters: usize,
-    manifest_entries_after_merge: usize,
-    manifest_entries_pruned_by_cross_schema_stats: usize,
-    manifest_entries_after_cross_schema_stats: usize,
-    data_evolution_groups_before_stats: usize,
-    data_evolution_groups_pruned_by_stats: usize,
-    data_evolution_groups_pruned_by_row_ranges: usize,
-    split_candidates_built: usize,
-    limit_early_stopped: bool,
-    splits_before_limit: usize,
-    splits_after_limit: usize,
-    final_splits: usize,
-    final_files: usize,
-    planned_data_file_bytes: u64,
-    limit: Option<usize>,
+    #[getter]
+    fn base_manifest_files(&self) -> usize {
+        self.inner.base_manifest_files
+    }
+    #[getter]
+    fn delta_manifest_files(&self) -> usize {
+        self.inner.delta_manifest_files
+    }
+    #[getter]
+    fn manifest_files_before_partition_pruning(&self) -> usize {
+        self.inner.manifest_files_before_partition_pruning
+    }
+    #[getter]
+    fn manifest_files_after_partition_pruning(&self) -> usize {
+        self.inner.manifest_files_after_partition_pruning
+    }
+    #[getter]
+    fn manifest_files_pruned_by_row_ranges(&self) -> usize {
+        self.inner.manifest_files_pruned_by_row_ranges
+    }
+    #[getter]
+    fn manifest_entries_read(&self) -> usize {
+        self.inner.manifest_entries_read
+    }
+    #[getter]
+    fn manifest_entries_pruned_by_bucket(&self) -> usize {
+        self.inner.manifest_entries_pruned_by_bucket
+    }
+    #[getter]
+    fn manifest_entries_pruned_by_partition(&self) -> usize {
+        self.inner.manifest_entries_pruned_by_partition
+    }
+    #[getter]
+    fn manifest_entries_after_entry_pruning(&self) -> usize {
+        self.inner.manifest_entries_after_entry_pruning
+    }
+    #[getter]
+    fn manifest_entries_pruned_by_level(&self) -> usize {
+        self.inner.manifest_entries_pruned_by_level
+    }
+    #[getter]
+    fn manifest_entries_pruned_by_row_ranges(&self) -> usize {
+        self.inner.manifest_entries_pruned_by_row_ranges
+    }
+    #[getter]
+    fn manifest_entries_pruned_by_data_stats(&self) -> usize {
+        self.inner.manifest_entries_pruned_by_data_stats
+    }
+    #[getter]
+    fn manifest_entries_after_manifest_filters(&self) -> usize {
+        self.inner.manifest_entries_after_manifest_filters
+    }
+    #[getter]
+    fn manifest_entries_after_merge(&self) -> usize {
+        self.inner.manifest_entries_after_merge
+    }
+    #[getter]
+    fn manifest_entries_pruned_by_cross_schema_stats(&self) -> usize {
+        self.inner.manifest_entries_pruned_by_cross_schema_stats
+    }
+    #[getter]
+    fn manifest_entries_after_cross_schema_stats(&self) -> usize {
+        self.inner.manifest_entries_after_cross_schema_stats
+    }
+    #[getter]
+    fn data_evolution_groups_before_stats(&self) -> usize {
+        self.inner.data_evolution_groups_before_stats
+    }
+    #[getter]
+    fn data_evolution_groups_pruned_by_stats(&self) -> usize {
+        self.inner.data_evolution_groups_pruned_by_stats
+    }
+    #[getter]
+    fn data_evolution_groups_pruned_by_row_ranges(&self) -> usize {
+        self.inner.data_evolution_groups_pruned_by_row_ranges
+    }
+    #[getter]
+    fn split_candidates_built(&self) -> usize {
+        self.inner.split_candidates_built
+    }
+    #[getter]
+    fn limit_early_stopped(&self) -> bool {
+        self.inner.limit_early_stopped
+    }
+    #[getter]
+    fn splits_before_limit(&self) -> usize {
+        self.inner.splits_before_limit
+    }
+    #[getter]
+    fn splits_after_limit(&self) -> usize {
+        self.inner.splits_after_limit
+    }
+    #[getter]
+    fn final_splits(&self) -> usize {
+        self.inner.final_splits
+    }
+    #[getter]
+    fn final_files(&self) -> usize {
+        self.inner.final_files
+    }
+    #[getter]
+    fn planned_data_file_bytes(&self) -> u64 {
+        self.inner.planned_data_file_bytes
+    }
+    #[getter]
+    fn limit(&self) -> Option<usize> {
+        self.inner.limit
+    }
 }
 
 #[pyclass(name = "TableRead", module = "pypaimon_rust")]
