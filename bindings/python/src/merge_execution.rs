@@ -189,7 +189,7 @@ impl PyMergeBatchExecution {
         sql: &str,
         source_keys: Option<std::collections::HashMap<String, String>>,
     ) -> PyResult<(String, Vec<String>)> {
-        paimon_datafusion::bind_merge_condition(sql, &source_keys.unwrap_or_default())
+        paimon_datafusion::internal::bind_merge_condition(sql, &source_keys.unwrap_or_default())
             .map_err(to_py_err)
     }
 

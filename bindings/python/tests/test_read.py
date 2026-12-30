@@ -37,6 +37,18 @@ def test_merge_condition_preserves_literals_and_binds_join_key():
     assert sql == '"t.key" = "t.key" AND "s.val" = \'s.id\''
 
 
+@pytest.mark.parametrize("alias", ["s", "t"])
+def test_merge_subquery_alias_does_not_capture_outer_rows(alias):
+    from pypaimon_rust import MergeBatchExecution, WhenMatched
+
+    rows = pa.table({"t._ROW_ID": [11, 22], "t.id": [2, 1], "s.id": [1, 2]})
+    sql = f"EXISTS (SELECT 1 FROM (VALUES (1)) AS {alias}(id) WHERE {alias}.id = 2)"
+    delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
+    assert delete.execute(rows).num_rows == 0
+    _, columns = MergeBatchExecution._bind_condition(sql, {"id": "key"})
+    assert columns == []
+
+
 def test_read_arrow_schema_preserves_declared_nullability():
     fields = [
         {"id": 0, "name": "id", "type": "INT NOT NULL"},

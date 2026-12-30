@@ -114,7 +114,14 @@ pub use error::{to_datafusion_error, ViewSchemaMismatch};
 pub use full_text_match::register_full_text_match;
 pub use full_text_search::{register_full_text_search, FullTextSearchFunction};
 pub use hybrid_search::{register_hybrid_search, HybridSearchFunction};
-pub use merge_condition::{bind_merge_condition, compile_merge_condition};
+pub use merge_condition::compile_merge_condition;
+
+/// Implementation details shared with the Python bindings.
+#[doc(hidden)]
+pub mod internal {
+    pub use crate::merge_condition::bind_merge_condition;
+}
+
 pub use physical_plan::PaimonTableScan;
 pub use procedures::execute_procedure;
 pub use relation_planner::PaimonRelationPlanner;
