@@ -2181,9 +2181,9 @@ impl PyRowIdPlan {
         self.for_group(index)
     }
 
-    fn shard(&self, index: usize, count: usize) -> PyResult<PyPlan> {
+    fn shard(&self, index: usize, count: usize) -> PyResult<Self> {
         let range = self.inner.shard_range(index, count).map_err(to_py_err)?;
-        self.group_plan(range.start, range.end)
+        self.for_groups(range.start, range.end)
     }
 
     fn for_group(&self, index: usize) -> PyResult<Self> {
@@ -2901,7 +2901,8 @@ assert len(routing.shard(0, 1)) == 2
 for i in range(2):
     part = routing.shard(i, 3)
     assert part.snapshot_id() == 2
-    assert part.file_paths() == routing.group_plan(i, i + 1).file_paths()
+    assert part.plan().file_paths() == routing.group_plan(i, i + 1).file_paths()
+    assert part.first_row_ids() == routing.first_row_ids()[i:i + 1]
 assert len(routing.shard(2, 3)) == 0
 assert routing.shard(2, 3).snapshot_id() == 2
 try:
