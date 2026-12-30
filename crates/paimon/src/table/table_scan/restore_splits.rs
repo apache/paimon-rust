@@ -194,6 +194,9 @@ impl RestoreSource {
             }
         }
         let mode = options.incremental_event_mode()?.resolve(&base.table);
+        if mode == crate::table::IncrementalScanMode::Diff {
+            return Err(mismatch());
+        }
         // Walk backwards to the oldest supplied event. All commits strictly
         // after the lower timestamp must still participate in PK merging.
         let mut pending: HashSet<_> = splits

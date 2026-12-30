@@ -1035,7 +1035,15 @@ impl FormatFileReader for ParquetFormatReader {
         batch_size: Option<usize>,
         row_selection: Option<Vec<RowRange>>,
     ) -> crate::Result<ArrowRecordBatchStream> {
-        let shared_reader: Arc<dyn FileRead> = reader.into();
+        let mut shared_reader: Arc<dyn FileRead> = reader.into();
+        let small_file = if self.metadata_cache_enabled && row_selection.is_some() {
+            SmallParquetFile::try_wrap(&shared_reader, file_size)
+        } else {
+            None
+        };
+        if let Some(file) = &small_file {
+            shared_reader = file.clone();
+        }
         let arrow_file_reader = ArrowFileReader::new(file_size, Arc::clone(&shared_reader))
             .with_metadata_cache_enabled(self.metadata_cache_enabled);
 
@@ -1065,6 +1073,9 @@ impl FormatFileReader for ParquetFormatReader {
             arrow_options.clone(),
         )
         .await?;
+        if let Some(file) = small_file {
+            file.publish();
+        }
         // Only extraction reads keep Variant metadata dictionary-encoded.
         let variant_schema =
             dictionary_variant_metadata_schema(batch_stream_builder.schema(), read_fields);
@@ -3271,6 +3282,82 @@ fn page_index_policy_tag(policy: PageIndexPolicy) -> u8 {
     }
 }
 
+fn metadata_cache(reader: &dyn FileRead) -> Option<Arc<FileMetadataCache<FormatKey>>> {
+    reader
+        .file_format_metadata_cache()?
+        .downcast_ref::<crate::io::FileFormatMetadataCacheContext>()?
+        .metadata_cache()
+}
+
+/// Sparse reads of small files can already have fetched every page with the
+/// footer. Keep only complete, successfully parsed fetches. Never widen a
+/// column read to populate the cache, even if the metadata is still cached.
+struct SmallParquetFile {
+    source: Arc<dyn FileRead>,
+    size: u64,
+    key: FormatKey,
+    fetched: Mutex<Option<Bytes>>,
+}
+
+impl SmallParquetFile {
+    fn try_wrap(source: &Arc<dyn FileRead>, size: u64) -> Option<Arc<Self>> {
+        if size > METADATA_SIZE_HINT as u64 {
+            return None;
+        }
+        let cache = metadata_cache(source.as_ref())?;
+        let file = cache.format_file_key(source.as_ref())?;
+        // Providers with no storage namespace may use a path fallback for
+        // parsed metadata. Do not retain file contents under that key.
+        if file.starts_with("path:") || size > cache.max_bytes() as u64 {
+            return None;
+        }
+        Some(Arc::new(Self {
+            source: Arc::clone(source),
+            size,
+            key: FormatKey::ParquetFile { file, size },
+            fetched: Mutex::new(None),
+        }))
+    }
+
+    fn publish(&self) {
+        let Some(bytes) = self.fetched.lock().unwrap().take() else {
+            return;
+        };
+        let Some(cache) = metadata_cache(self.source.as_ref()) else {
+            return;
+        };
+        let key_bytes = self.cache_key().map_or(0, str::len);
+        cache.insert_file_bytes(self.key.clone(), key_bytes, bytes);
+    }
+}
+
+#[async_trait]
+impl FileRead for SmallParquetFile {
+    async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+        if range.start <= range.end && range.end <= self.size {
+            if let Some(bytes) =
+                metadata_cache(self.source.as_ref()).and_then(|cache| cache.file_bytes(&self.key))
+            {
+                return Ok(bytes.slice(range.start as usize..range.end as usize));
+            }
+        }
+        let full = range == (0..self.size);
+        let bytes = self.source.read(range).await?;
+        if full && bytes.len() as u64 == self.size {
+            *self.fetched.lock().unwrap() = Some(bytes.clone());
+        }
+        Ok(bytes)
+    }
+
+    fn cache_key(&self) -> Option<&str> {
+        self.source.cache_key()
+    }
+
+    fn file_format_metadata_cache(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.source.file_format_metadata_cache()
+    }
+}
+
 /// ArrowFileReader is a wrapper around a FileRead that impls parquets AsyncFileReader.
 ///
 /// # TODO
@@ -3557,12 +3644,7 @@ impl AsyncFileReader for ArrowFileReader {
             if !metadata_cache_enabled {
                 return self.load_metadata(options.as_ref()).await;
             }
-            let Some(context) = self.r.file_format_metadata_cache().and_then(|cache| {
-                cache.downcast_ref::<crate::io::FileFormatMetadataCacheContext>()
-            }) else {
-                return self.load_metadata(options.as_ref()).await;
-            };
-            let Some(cache) = context.metadata_cache() else {
+            let Some(cache) = metadata_cache(self.r.as_ref()) else {
                 return self.load_metadata(options.as_ref()).await;
             };
             load_cached_parquet_metadata(&cache, self, options.as_ref()).await
@@ -6666,6 +6748,170 @@ mod tests {
                 .as_ref()
                 .map(|cache| cache.as_ref() as &(dyn std::any::Any + Send + Sync))
         }
+    }
+
+    async fn read_selected_ids(reader: &ParquetFormatReader, tracker: &TrackingFileRead) {
+        let mut stream = reader
+            .read_batch_stream(
+                Box::new(tracker.clone()),
+                tracker.data.len() as u64,
+                &[int_field("id")],
+                None,
+                None,
+                Some(vec![RowRange::new(13, 13), RowRange::new(42, 42)]),
+            )
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        while let Some(batch) = stream.try_next().await.unwrap() {
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            ids.extend_from_slice(values.values());
+        }
+        assert_eq!(ids, [13, 42]);
+    }
+
+    #[tokio::test]
+    async fn parquet_small_file_reuses_full_footer_fetch_for_selected_rows() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let tracker = TrackingFileRead::new(data.clone()).with_cache_key("storage-a\0file.parquet");
+        let reader = ParquetFormatReader::default();
+        let parallel = ParquetFormatReader::with_read_budget(Arc::new(
+            ReadBudget::new(4, 1024 * 1024).unwrap(),
+        ));
+        read_selected_ids(&reader, &tracker).await;
+        read_selected_ids(&reader, &tracker).await;
+        read_selected_ids(&parallel, &tracker).await;
+        assert_eq!(tracker.read_count(), 1);
+        assert_eq!(tracker.bytes_read(), data.len() as u64);
+
+        let isolated =
+            TrackingFileRead::new(data.clone()).with_cache_key("storage-a\0file.parquet");
+        read_selected_ids(&reader, &isolated).await;
+        assert_eq!(isolated.read_count(), 1);
+        let other = TrackingFileRead::new(data)
+            .with_cache_key("storage-b\0file.parquet")
+            .with_metadata_cache(tracker.metadata_cache.clone().unwrap());
+        read_selected_ids(&parallel, &other).await;
+        assert_eq!(other.read_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn parquet_small_file_bypasses_ineligible_readers() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let reader = ParquetFormatReader::default();
+        let tracker = TrackingFileRead::new(data.clone()).with_cache_key("storage-a\0file.parquet");
+        for candidate in [
+            TrackingFileRead::new(data.clone()),
+            TrackingFileRead::new(data.clone()).with_cache_key("path:custom://table/file.parquet"),
+            tracker.clone().with_metadata_cache_max_bytes(0),
+            tracker.clone().with_metadata_cache_max_bytes(1),
+            tracker.clone().with_metadata_cache_max_bytes(data.len()),
+        ] {
+            candidate.reset();
+            read_selected_ids(&reader, &candidate).await;
+            assert!(candidate.read_count() > 1);
+        }
+        read_selected_ids(&reader, &tracker).await;
+        tracker.reset();
+        let format = ParquetFormatReader::with_options(
+            &HashMap::from([("type".to_string(), "format-table".to_string())]),
+            None,
+        )
+        .unwrap();
+        read_selected_ids(&format, &tracker).await;
+        assert!(tracker.read_count() > 1);
+
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8192, 65_536, EnabledStatistics::Chunk, false).await,
+        );
+        assert!(data.len() > super::METADATA_SIZE_HINT);
+        let large = TrackingFileRead::new(data).with_cache_key("storage-a\0large.parquet");
+        read_selected_ids(&reader, &large).await;
+        assert!(large.read_count() > 1);
+        assert!(large
+            .ranges
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|r| r.end - r.start <= super::METADATA_SIZE_HINT as u64));
+    }
+
+    #[tokio::test]
+    async fn parquet_small_files_never_displace_cached_footers() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(4096, 8192, EnabledStatistics::Chunk, false).await,
+        );
+        assert!(data.len() < super::METADATA_SIZE_HINT);
+        let budget = data.len() * 2;
+        let context = TrackingFileRead::new(data.clone())
+            .with_metadata_cache_max_bytes(budget)
+            .metadata_cache
+            .unwrap();
+        let cache = context.metadata_cache().unwrap();
+        let files: Vec<_> = (0..4)
+            .map(|n| {
+                TrackingFileRead::new(data.clone())
+                    .with_cache_key(&format!("storage-a\0{n}.parquet"))
+                    .with_metadata_cache(context.clone())
+            })
+            .collect();
+        let reader = ParquetFormatReader::default();
+        for file in &files {
+            read_selected_ids(&reader, file).await;
+            assert_eq!(file.bytes_read(), data.len() as u64);
+            file.reset();
+        }
+        // The four footers fit, but their full files do not. In a cyclic
+        // workload every read would fetch the whole file if both used one LRU.
+        for file in &files {
+            read_selected_ids(&reader, file).await;
+            assert!(file.bytes_read() < data.len() as u64);
+            assert!(cache.retained_bytes() <= budget);
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_small_file_never_widens_reads_on_a_metadata_hit() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let size = data.len() as u64;
+        let tracker = TrackingFileRead::new(data).with_cache_key("storage-a\0file.parquet");
+        let mut input = super::ArrowFileReader::new(size, Arc::new(tracker.clone()));
+        let options =
+            super::ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional);
+        input.get_metadata(Some(&options)).await.unwrap();
+        tracker.reset();
+        read_selected_ids(&ParquetFormatReader::default(), &tracker).await;
+        assert!(tracker.bytes_read() > 0 && tracker.bytes_read() < size);
+    }
+
+    #[tokio::test]
+    async fn parquet_small_file_does_not_publish_a_failed_footer_read() {
+        let tracker = TrackingFileRead::new(Bytes::from_static(b"invalid footer"))
+            .with_cache_key("storage-a\0bad.parquet");
+        for _ in 0..2 {
+            assert!(ParquetFormatReader::default()
+                .read_batch_stream(
+                    Box::new(tracker.clone()),
+                    tracker.data.len() as u64,
+                    &[int_field("id")],
+                    None,
+                    None,
+                    Some(vec![RowRange::new(0, 0)]),
+                )
+                .await
+                .is_err());
+        }
+        assert_eq!(tracker.read_count(), 2);
     }
 
     async fn assert_metadata_upgrade_reuses_footer(offset_index_disabled: bool) {

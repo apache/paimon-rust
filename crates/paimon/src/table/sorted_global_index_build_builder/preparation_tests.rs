@@ -21,7 +21,7 @@ use crate::io::FileIOBuilder;
 use crate::spec::{
     IntType, PredicateBuilder, Schema, TableSchema, VarCharType, SCALAR_INDEX_MAX_SELECTION_RANGES,
 };
-use crate::table::{GlobalIndexResult, TableWrite};
+use crate::table::{GlobalIndexResult, TableCommit, TableWrite};
 use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use futures::TryStreamExt;
@@ -1376,6 +1376,90 @@ async fn equivalent_empty_partition_encodings_share_source_checks() {
 }
 
 #[tokio::test]
+async fn sorted_build_validates_parallelism_before_planning() {
+    let key = "global-index.build.parallelism";
+    let table = table(false, false).copy_with_options(HashMap::from([(key.into(), "0".into())]));
+    for kind in ["btree", "bitmap"] {
+        let mut builder = table.new_global_index_build_builder();
+        builder.with_index_column("id").with_index_type(kind);
+        assert!(builder.build().await.unwrap_err().to_string().contains(key));
+        for value in ["-1", "invalid"] {
+            builder.with_options(HashMap::from([(key.into(), value.into())]));
+            assert!(builder.build().await.unwrap_err().to_string().contains(key));
+        }
+        builder.with_options(HashMap::from([(key.into(), "1".into())]));
+        assert!(builder.build().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn parallel_sorted_build_overlaps_index_writes_and_preserves_plan_order() {
+    use opendal::{services::MemoryConfig, Operator};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    #[derive(Debug)]
+    struct Storage {
+        op: Operator,
+        opens: AtomicUsize,
+        writers: Barrier,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::io::FileIOProvider for Storage {
+        async fn create(&self, path: &str) -> Result<(Operator, String)> {
+            if path.ends_with(".index") && self.opens.fetch_add(1, Ordering::SeqCst) < 2 {
+                // The first writer can't finish until a second shard starts writing.
+                self.writers.wait().await;
+            }
+            Ok((
+                self.op.clone(),
+                path.strip_prefix("memory:/").unwrap().into(),
+            ))
+        }
+    }
+
+    for kind in ["btree", "bitmap"] {
+        let base = table(false, true);
+        let storage = Arc::new(Storage {
+            op: Operator::from_config(MemoryConfig::default()).unwrap(),
+            opens: AtomicUsize::new(0),
+            writers: Barrier::new(2),
+        });
+        let table = Table::new(
+            base.file_io().clone().with_provider(storage.clone()),
+            base.identifier().clone(),
+            base.location().into(),
+            base.schema().clone(),
+            None,
+        );
+        append(&table, (0..6).collect(), vec![None; 6], vec![None; 6]).await;
+        let mut builder = table.new_global_index_build_builder();
+        builder
+            .with_index_column("id")
+            .with_index_type(kind)
+            .with_options(HashMap::from([(
+                "global-index.build.parallelism".into(),
+                "2".into(),
+            )]));
+        let messages = tokio::time::timeout(std::time::Duration::from_secs(10), builder.build())
+            .await
+            .expect("two index shards must run concurrently")
+            .unwrap();
+        assert!(storage.opens.load(Ordering::SeqCst) >= 2);
+        let starts: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                let file = &message.new_index_files[0];
+                assert!(file.external_path.is_some());
+                file.global_index_meta.as_ref().unwrap().row_range_start
+            })
+            .collect();
+        assert_eq!(starts, [0, 2, 4]);
+    }
+}
+
+#[tokio::test]
 async fn prepared_files_are_invisible_until_explicit_commit() {
     for kind in ["btree", "bitmap"] {
         let table = table(false, false);
@@ -1614,4 +1698,44 @@ async fn empty_and_disjoint_partition_builds_publish_nothing() {
         .new_global_index_build_builder()
         .with_partition_filter(filter)
         .is_err());
+}
+
+#[tokio::test]
+async fn single_sorted_shard_overlaps_source_reads_and_preserves_row_ids() {
+    use crate::table::maintenance_test_utils::table as counted_table;
+
+    for kind in ["btree", "bitmap"] {
+        let (table, counter) = counted_table(table(false, false).schema().clone()).await;
+        for id in [17, 3] {
+            append(&table, vec![id], vec![None], vec![None]).await;
+        }
+        let paths = counter
+            .observed_paths()
+            .into_iter()
+            .filter(|path| path.ends_with(".parquet"))
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        counter.watch(paths);
+        let paused = counter.pause_watched_reads();
+        let mut builder = table.new_global_index_build_builder();
+        builder.with_index_column("id").with_index_type(kind);
+        // Hold both files at open to distinguish overlap from serial reads.
+        let (built, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(builder.execute(), async {
+                paused.started.acquire_many(2).await.unwrap().forget();
+                assert!(counter.counts().values().all(|&count| count == 1));
+                counter.watch(vec![]);
+                paused.release.add_permits(2);
+            })
+        })
+        .await
+        .expect("one index shard should read independent source splits concurrently");
+        assert_eq!(built.unwrap(), 1);
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("id", Datum::Int(3))
+            .unwrap();
+        let (plan, ids) = plan_and_read_ids(&table, predicate).await;
+        assert_eq!(ids, [3]);
+        assert!(plan.splits().iter().all(|s| s.row_ranges().is_some()));
+    }
 }

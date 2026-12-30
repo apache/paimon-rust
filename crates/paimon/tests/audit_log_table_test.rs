@@ -447,7 +447,7 @@ async fn audit_log_current_scan_keeps_delete_and_sequence_number() {
 }
 
 #[tokio::test]
-async fn audit_log_accepts_append_but_rejects_pk_tag_diff() -> paimon::Result<()> {
+async fn audit_log_accepts_append_but_rejects_configured_pk_diff() -> paimon::Result<()> {
     use paimon::Error::Unsupported;
 
     let append = Schema::builder()
@@ -468,12 +468,27 @@ async fn audit_log_accepts_append_but_rejects_pk_tag_diff() -> paimon::Result<()
             table.tag_manager().create(name, &snapshot).await?;
         }
 
-        for (key, range, deleted) in [
-            ("incremental-between", "2026-02-01,2026-02-02", false),
-            ("incremental-between", "2026-02-02,2026-02-03", true),
-            ("incremental-to-auto-tag", "2026-02-03", true),
+        let diff = table
+            .copy_with_options([("incremental-between-scan-mode".into(), "diff".into())].into());
+        for (source, key, range, deleted) in [
+            (
+                &table,
+                "incremental-between",
+                "2026-02-01,2026-02-02",
+                false,
+            ),
+            (&table, "incremental-between", "2026-02-02,2026-02-03", true),
+            (&table, "incremental-to-auto-tag", "2026-02-03", true),
+            (&diff, "incremental-between", "1,2", false),
+            (&diff, "incremental-between", "2,3", true),
+            (
+                &diff,
+                "incremental-between-timestamp",
+                "0,9223372036854775807",
+                true,
+            ),
         ] {
-            let view = table.copy_with_options([(key.into(), range.into())].into());
+            let view = source.copy_with_options([(key.into(), range.into())].into());
             let system = view.new_system_read("audit_log")?.read().await;
             let inserted = [("+I".to_owned(), 1, 11)];
             if table.schema().primary_keys().is_empty() {
@@ -481,7 +496,9 @@ async fn audit_log_accepts_append_but_rejects_pk_tag_diff() -> paimon::Result<()
                 assert_eq!(collect_audit_rows(&[system?]), expected);
                 continue;
             }
-            assert!(matches!(system, Err(Unsupported { .. })));
+            assert!(
+                matches!(system, Err(Unsupported { message }) if message.contains("Primary-key DIFF"))
+            );
             let audit = AuditLogTable::new(view.clone());
             let scan = audit.new_scan();
             assert!(matches!(scan.plan().await, Err(Unsupported { .. })));

@@ -471,6 +471,30 @@ def test_write_chunked_table(tmp_path, streaming):
     assert result.to_pydict() == {"id": [1, 2, 3, 4], "name": ["a", "b", None, "d"]}
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_write_chunked_table_rejects_partial_commit(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT NOT NULL, name STRING)")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write()
+    good = _batch([1], ["ok"])
+    data = pa.Table.from_batches([good, _batch([None], ["bad"])])
+    try:
+        with pytest.raises(ValueError, match="non-null"):
+            writer.write_arrow(data)
+        with pytest.raises(ValueError, match="write failure"):
+            writer.write_arrow(good)
+        with pytest.raises(ValueError, match="write failure"):
+            writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
+    finally:
+        writer.close()
+    assert table.latest_snapshot() is None
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
 def test_write_multiple_batches():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = _make_empty_table(warehouse)

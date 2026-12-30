@@ -26,7 +26,7 @@ use datafusion::arrow::datatypes::{
     DataType as ArrowDataType, Field, Schema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::catalog::Session;
-use datafusion::common::DFSchemaRef;
+use datafusion::common::{DFSchemaRef, ScalarValue};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
@@ -145,6 +145,7 @@ pub struct PaimonTableProvider {
     selected_read_fields: Option<Vec<DataField>>,
     schema_force_view_types: bool,
     table_definition: Option<String>,
+    column_defaults: HashMap<String, Expr>,
 }
 
 impl PaimonTableProvider {
@@ -168,6 +169,7 @@ impl PaimonTableProvider {
             &table,
             datafusion_arrow_schema(&fields, schema_force_view_types)?,
         );
+        let column_defaults = insert_column_defaults(&table);
         Ok(Self {
             table,
             snapshot: None,
@@ -175,6 +177,7 @@ impl PaimonTableProvider {
             schema,
             schema_force_view_types,
             table_definition,
+            column_defaults,
         })
     }
 
@@ -261,6 +264,37 @@ impl PaimonTableProvider {
     }
 }
 
+fn is_sparse_update(table: &Table) -> bool {
+    let schema = table.schema();
+    !schema.primary_keys().is_empty()
+        && schema
+            .core_options()
+            .merge_engine()
+            .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate)
+}
+
+/// Defaults the INSERT planner fills in for omitted columns.
+///
+/// The sink checks NOT NULL before the Paimon writer applies its defaults, so
+/// an omitted NOT NULL column needs its default in the plan. Sparse-update
+/// tables are left out because they must know which columns were omitted.
+fn insert_column_defaults(table: &Table) -> HashMap<String, Expr> {
+    if is_sparse_update(table) {
+        return HashMap::new();
+    }
+    table
+        .schema()
+        .fields()
+        .iter()
+        .filter_map(|field| {
+            // The writer handles stored defaults that cannot be decoded here.
+            let value = paimon::table::column_default_value(field).ok()??;
+            let value = ScalarValue::try_from_array(&value, 0).ok()?;
+            Some((field.name().to_string(), Expr::Literal(value, None)))
+        })
+        .collect()
+}
+
 /// Build a `CREATE TABLE` DDL string for a Paimon table.
 ///
 /// Mirrors the syntax accepted by `SQLContext::handle_create_table`:
@@ -268,11 +302,6 @@ impl PaimonTableProvider {
 pub(crate) fn build_table_definition(table: &Table) -> DFResult<String> {
     let identifier = table.identifier();
     let schema = table.schema();
-    let sparse_update = !schema.primary_keys().is_empty()
-        && schema
-            .core_options()
-            .merge_engine()
-            .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate);
     let mut ddl = String::new();
     let _ = write!(
         ddl,
@@ -299,7 +328,7 @@ pub(crate) fn build_table_definition(table: &Table) -> DFResult<String> {
         } else {
             let _ = write!(ddl, "{} {} NOT NULL", quote_identifier(field.name()), ty);
         }
-        if let Some(default) = field.default_value().filter(|_| sparse_update) {
+        if let Some(default) = field.default_value() {
             let default = default
                 .strip_prefix('\'')
                 .and_then(|text| text.strip_suffix('\''))
@@ -570,6 +599,10 @@ impl TableProvider for PaimonTableProvider {
         self.table_definition.as_deref()
     }
 
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.column_defaults.get(column)
+    }
+
     async fn scan(
         &self,
         state: &dyn Session,
@@ -683,14 +716,7 @@ impl TableProvider for PaimonTableProvider {
                 )));
             }
         };
-        let sparse_update = !self.table.schema().primary_keys().is_empty()
-            && self
-                .table
-                .schema()
-                .core_options()
-                .merge_engine()
-                .is_ok_and(|engine| engine == paimon::spec::MergeEngine::SparseUpdate);
-        let write_schema = if sparse_update {
+        let write_schema = if is_sparse_update(&self.table) {
             input.schema()
         } else {
             self.schema.clone()

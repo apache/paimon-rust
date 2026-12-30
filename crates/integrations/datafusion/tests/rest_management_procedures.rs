@@ -65,6 +65,127 @@ async fn connect(server: &RESTServer) -> (Arc<RESTCatalog>, SQLContext) {
     (catalog, context)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_update_preserves_quoted_table_name_after_rest_lookup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_server(tmp.path()).await;
+    register_rest_table(&tmp, &server, &[]);
+    server.add_table_lookup_alias(DATABASE, TABLE, "Orders");
+    let (_, context) = connect(&server).await;
+    common::exec(&context, "INSERT INTO paimon.sales.orders VALUES (1)").await;
+
+    common::exec(
+        &context,
+        r#"UPDATE paimon.sales."Orders" SET "Orders".id = 19 WHERE id = 1"#,
+    )
+    .await;
+    let select = "SELECT CAST(id AS VARCHAR) FROM paimon.sales.orders";
+    assert_eq!(rows(&call(&context, select).await), id_rows(&["19"]));
+    common::assert_sql_error(
+        &context,
+        r#"UPDATE paimon.sales."Orders" SET orders.id = 20"#,
+        "must reference a top-level column",
+    )
+    .await;
+    assert_eq!(rows(&call(&context, select).await), id_rows(&["19"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_update_binds_table_qualifiers_before_nested_fields() {
+    use paimon::spec::{DataField, RowType};
+
+    for data_evolution in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = start_server(tmp.path()).await;
+        let int = DataType::Int(IntType::new());
+        let schema = Schema::builder()
+            .column("id", int.clone())
+            .column("value", int.clone())
+            .column(
+                "orders",
+                DataType::Row(RowType::new(vec![
+                    DataField::new(3, "id".into(), int.clone()),
+                    DataField::new(4, "value".into(), int),
+                ])),
+            )
+            .option("row-tracking.enabled", "true")
+            .option("data-evolution.enabled", data_evolution.to_string())
+            .build()
+            .unwrap();
+        server.add_table_with_schema(DATABASE, TABLE, schema, tmp.path().to_str().unwrap());
+        server.add_table_lookup_alias(DATABASE, TABLE, "Orders");
+        let (_, ctx) = connect(&server).await;
+        // Reverse the nested ids so a wrong binding also changes which row is updated.
+        common::exec(
+            &ctx,
+            "INSERT INTO paimon.sales.orders (id, value, orders) VALUES
+             (1, 10, named_struct('id', CAST(2 AS INT), 'value', CAST(90 AS INT))),
+             (2, 20, named_struct('id', CAST(1 AS INT), 'value', CAST(80 AS INT)))",
+        )
+        .await;
+        let select = "SELECT id, value FROM paimon.sales.orders";
+        for (assignment, expected) in [
+            ("value = Orders.value + 1 WHERE id = 1", 11),
+            ("value = 12 WHERE Orders.id = 1", 12),
+            ("value = 13 ORDER BY Orders.id LIMIT 1", 13),
+        ] {
+            let sql = format!("UPDATE paimon.sales.Orders SET {assignment}");
+            common::exec(&ctx, &sql).await;
+            assert_eq!(
+                common::collect_id_value(&ctx, select).await,
+                [(1, expected), (2, 20)],
+                "{sql}, data_evolution={data_evolution}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_evolution_update_resolves_qualified_expressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let server = start_server(tmp.path()).await;
+    register_rest_table(
+        &tmp,
+        &server,
+        &[
+            ("row-tracking.enabled", "true"),
+            ("data-evolution.enabled", "true"),
+        ],
+    );
+    server.add_table_lookup_alias(DATABASE, TABLE, "Orders");
+    let (_, ctx) = connect(&server).await;
+    common::exec(&ctx, "INSERT INTO paimon.sales.orders (id) VALUES (1)").await;
+    let select = "SELECT CAST(id AS VARCHAR) FROM paimon.sales.orders";
+    for qualifier in ["other.sales.Orders", "paimon.other.Orders"] {
+        common::assert_sql_error(
+            &ctx,
+            &format!("UPDATE sales.Orders SET id = 99 WHERE {qualifier}.id = 1"),
+            "No field named",
+        )
+        .await;
+    }
+    assert_eq!(rows(&call(&ctx, select).await), id_rows(&["1"]));
+    common::exec(
+        &ctx,
+        r#"UPDATE paimon.sales.Orders SET id = paimon.sales.Orders.id + 1
+           WHERE paimon.sales.Orders.id IN (SELECT "Orders".id FROM paimon.sales."Orders")"#,
+    )
+    .await;
+    assert_eq!(rows(&call(&ctx, select).await), id_rows(&["2"]));
+
+    common::exec(
+        &ctx,
+        "SET datafusion.sql_parser.enable_ident_normalization = false",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "UPDATE paimon.sales.Orders SET Orders.id = Orders.id + 1 WHERE Orders.id = 2",
+    )
+    .await;
+    assert_eq!(rows(&call(&ctx, select).await), id_rows(&["3"]));
+}
+
 async fn check_update_after_lost_response(data_evolution: bool, message: &str) {
     let dir = tempfile::tempdir().unwrap();
     let server = start_server(dir.path()).await;

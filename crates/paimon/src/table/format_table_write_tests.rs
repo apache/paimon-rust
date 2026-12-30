@@ -872,6 +872,87 @@ async fn schema_error_preserves_accepted_rows_and_writer_recovery() {
 }
 
 #[tokio::test]
+async fn chunked_schema_error_preserves_only_prior_writes() {
+    let table = memory_table(
+        "format_chunked_schema",
+        true,
+        &[("target-file-row-num", "1")],
+    );
+    let builder = table.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    write.write_arrow_batch(&batch(&[("a", 1)])).await.unwrap();
+    let next = batch(&[("b", 2)]);
+    let error = write
+        .write_arrow(std::slice::from_ref(&next), Some(0))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("HASH_FIXED or HASH_DYNAMIC"));
+    let error = write
+        .write_arrow(&[next, unpartitioned_batch(&[])], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("expects 2 columns"), "{error}");
+    let staging = format!("{}/_temporary", table.location());
+    let files = table
+        .file_io()
+        .list_status_recursive(&staging)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    write.write_arrow_batch(&batch(&[("a", 3)])).await.unwrap();
+    builder
+        .new_commit()
+        .commit(write.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ids(&table).await, [1, 3]);
+}
+
+#[tokio::test]
+async fn chunked_null_error_preserves_prior_writes_and_writer_recovery() {
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::with_nullable(false)))
+        .option("type", "format-table")
+        .option("file.format", "parquet")
+        .option("target-file-row-num", "1")
+        .build()
+        .unwrap();
+    let table = Table::new(
+        FileIOBuilder::new("memory").build().unwrap(),
+        Identifier::new("default", "format_chunked_value"),
+        "memory:/format_chunked_value".into(),
+        TableSchema::new(0, &schema),
+        None,
+    );
+    let builder = table.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    let first = unpartitioned_batch(&[1]);
+    let skipped = unpartitioned_batch(&[9]);
+    let bad =
+        RecordBatch::try_new(first.schema(), vec![Arc::new(Int32Array::new_null(1))]).unwrap();
+    write.write_arrow_batch(&first).await.unwrap();
+    let error = write.write_arrow(&[skipped, bad], None).await.unwrap_err();
+    assert!(error.to_string().contains("non-null column(id)"), "{error}");
+    let staging = format!("{}/_temporary", table.location());
+    let files = table
+        .file_io()
+        .list_status_recursive(&staging)
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    write
+        .write_arrow_batch(&unpartitioned_batch(&[2]))
+        .await
+        .unwrap();
+    builder
+        .new_commit()
+        .commit(write.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ids(&table).await, [1, 2]);
+}
+
+#[tokio::test]
 async fn one_writer_can_prepare_more_than_one_append() {
     let table = memory_table("format_writer_reuse", true, &[]);
     let builder = table.new_write_builder();

@@ -311,7 +311,7 @@ fn test_bsi_rejects_bad_headers_without_pruning() {
 
 #[test]
 fn test_bsi_java_v1_fixture_round_trip() {
-    // BitSliceIndexBitmapFileIndex.Writer in Java Paimon, for
+    // BitSliceIndexBitmapFileIndex.Writer in Java Paimon 1.x, for
     // [null, -5, -2, 0, 3, 8, null] as INT. Keep a genuine Java payload here
     // so both the outer framing and Roaring bitmap encoding are checked.
     let java_bytes = base64::engine::general_purpose::STANDARD
@@ -336,6 +336,65 @@ fn test_bsi_java_v1_fixture_round_trip() {
         writer.write(datum.as_ref()).unwrap();
     }
     assert_eq!(writer.serialized_bytes().unwrap().as_ref(), java_bytes);
+}
+
+#[test]
+fn test_bsi_java_fixture_with_min_offset() {
+    // Written by BitSliceIndexBitmapFileIndex.Writer in Java Paimon since
+    // apache/paimon#12325, which stores the values minus the smallest one.
+    let read = |payload: &str| {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .unwrap();
+        BsiFileIndexReader::try_new(int_type(), Bytes::from(bytes)).unwrap()
+    };
+    use PredicateOperator::*;
+
+    let values = [
+        None,
+        Some(-1005),
+        Some(-1002),
+        Some(1000),
+        Some(1003),
+        Some(1008),
+        None,
+    ];
+    let reader = read(concat!(
+        "AQAAAAcBAQAAAAAAAAPoAAAAAAAAA/A6MAAAAQAAAAAAAgAQAAAAAwAEAAUAAAAABDowAAABAAAAAAAAABAAAAAEADowAAAB",
+        "AAAAAAAAABAAAAAEADowAAAAAAAAOjAAAAEAAAAAAAAAEAAAAAUAAQEAAAAAAAAD6gAAAAAAAAPtOjAAAAEAAAAAAAEAEAAAAAEA",
+        "AgAAAAACOjAAAAEAAAAAAAAAEAAAAAEAOjAAAAEAAAAAAAAAEAAAAAEA"
+    ));
+    assert_eq!(eval(&reader, IsNull, &[]), selection([0, 6]));
+    for literal in [
+        -1006, -1005, -1003, -1002, -1001, 0, 999, 1000, 1001, 1003, 1008, 1009,
+    ] {
+        for operator in [Eq, NotEq, Lt, LtEq, Gt, GtEq] {
+            let expected = (0..).zip(values).filter_map(|(row, value)| {
+                let value = value?;
+                let matches = match operator {
+                    Eq => value == literal,
+                    NotEq => value != literal,
+                    Lt => value < literal,
+                    LtEq => value <= literal,
+                    Gt => value > literal,
+                    _ => value >= literal,
+                };
+                matches.then_some(row)
+            });
+            assert_eq!(
+                eval(&reader, operator, &[literal]),
+                selection(expected),
+                "{operator:?} {literal}"
+            );
+        }
+    }
+
+    // Two rows of 7 need no slice.
+    let reader = read("AQAAAAIBAQAAAAAAAAAHAAAAAAAAAAc6MAAAAQAAAAAAAQAQAAAAAAABAAAAAAAA");
+    assert_eq!(eval(&reader, Eq, &[7]), selection([0, 1]));
+    assert_eq!(eval(&reader, Eq, &[0]), selection([]));
+    assert_eq!(eval(&reader, Gt, &[6]), selection([0, 1]));
+    assert_eq!(eval(&reader, Lt, &[7]), selection([]));
 }
 
 #[test]

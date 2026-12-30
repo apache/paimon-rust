@@ -310,17 +310,28 @@ impl TableWrite {
         if self.partition_keys.is_empty() {
             return Ok(vec![EMPTY_SERIALIZED_ROW.clone(); physical.num_rows()]);
         }
-        // PK input may have been filtered by RowKind. Prefer its already
-        // normalized rows; append-only partial input has no row filtering.
-        let input = if self
+        // When `physical` already contains all partition columns, it has already
+        // been schema-normalized and had RowKind-aware column defaults applied
+        // (skipping defaults on DELETE/UPDATE_BEFORE). Serialize directly instead
+        // of re-running `normalize_routing_columns`, which would re-apply defaults
+        // onto NULL partition keys of retract rows.
+        if self
             .partition_keys
             .iter()
             .all(|name| physical.column_by_name(name).is_some())
         {
-            physical
-        } else {
-            input
-        };
+            let fields = if self.sparse_write.is_some() {
+                self.table.schema().fields()
+            } else {
+                &self.write_fields
+            };
+            let indices = self
+                .partition_keys
+                .iter()
+                .map(|name| physical.schema().index_of(name).unwrap())
+                .collect::<Vec<_>>();
+            return batch_to_serialized_bytes(physical, &indices, fields);
+        }
         let routing = self.normalize_routing_columns(input, &self.partition_keys)?;
         batch_to_serialized_bytes(
             &routing.batch,
