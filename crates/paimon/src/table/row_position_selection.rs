@@ -236,7 +236,7 @@ impl RowPositionSelection {
     }
 }
 
-fn selected_ranges_for_split(
+pub(super) fn selected_ranges_for_split(
     ranges: Vec<RowRange>,
     existing: Option<&[RowRange]>,
 ) -> Vec<RowRange> {
@@ -312,12 +312,42 @@ pub(super) fn select_split(
     }
     let mut selected = selected_ranges_for_split(coverage, split.row_ranges());
     if let Some(ranges) = ranges {
-        selected = super::row_id_predicate::intersect_sorted_ranges(
-            &selected,
-            &merge_row_ranges(ranges.to_vec()),
-        );
+        selected = super::row_id_predicate::intersect_sorted_ranges(&selected, ranges);
     }
-    Ok(split.with_selected_row_ranges(selected))
+    if split.row_ranges() == Some(selected.as_slice()) {
+        return Ok(split);
+    }
+    if split.scores().is_none() {
+        return Ok(split.with_selected_row_ranges(selected));
+    }
+
+    // Java stores scores in range order. Walk both sorted lists once, copying
+    // only retained runs, even when adjacent source ranges have been merged.
+    let mut retained = Vec::new();
+    {
+        let ordered = split.ordered_for_score_projection()?;
+        let scores = ordered.scores().unwrap();
+        let mut offset = 0;
+        let mut remaining = selected.as_slice();
+        for span in ordered.row_ranges().unwrap() {
+            while let Some(keep) = remaining.first() {
+                if keep.from() > span.to() {
+                    break;
+                }
+                let start = offset + (keep.from().max(span.from()) - span.from()) as usize;
+                let end = offset + (keep.to().min(span.to()) - span.from()) as usize + 1;
+                retained.extend_from_slice(&scores[start..end]);
+                if keep.to() > span.to() {
+                    break;
+                }
+                remaining = &remaining[1..];
+            }
+            offset += span.count() as usize;
+        }
+    }
+    split
+        .with_selected_row_ranges(selected)
+        .with_scores(retained)
 }
 
 #[cfg(test)]
@@ -469,7 +499,7 @@ mod tests {
         assert_eq!(pairs(local.row_ranges()), Some(vec![(4, 6)]));
         let tracked = select_split(
             input.clone(),
-            Some(&ranges(&[(203, 203), (200, 201)])),
+            Some(&ranges(&[(200, 201), (203, 203)])),
             &slices,
             true,
         )
@@ -481,6 +511,38 @@ mod tests {
         assert_eq!(tracked.snapshot_id(), 7);
         assert_eq!(tracked.data_files().len(), 2);
         assert!(input.row_ranges().is_none());
+    }
+
+    #[test]
+    fn selecting_scored_ranges_keeps_scores_in_position_order() {
+        let original = split(
+            7,
+            vec![file("a", 8, Some(100))],
+            None,
+            Some(ranges(&[(105, 106), (100, 101), (102, 103)])),
+        )
+        .with_scores(vec![5., 6., 0., 1., 2., 3.])
+        .unwrap();
+        let selected = select_split(
+            original.clone(),
+            Some(&ranges(&[(101, 105)])),
+            &HashMap::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            pairs(selected.row_ranges()),
+            Some(vec![(101, 103), (105, 105)])
+        );
+        assert_eq!(selected.scores().unwrap(), &[1., 2., 3., 5.]);
+        let slices = HashMap::from([("a".into(), (2, 6))]);
+        let narrowed = select_split(selected, None, &slices, true).unwrap();
+        let restored =
+            DataSplit::deserialize_split_v1(&narrowed.serialize_split_v1().unwrap()).unwrap();
+        assert_eq!(restored.scores().unwrap(), &[2., 3., 5.]);
+        assert_eq!(original.scores().unwrap(), &[5., 6., 0., 1., 2., 3.]);
+        let empty = select_split(narrowed, Some(&[]), &HashMap::new(), true).unwrap();
+        assert_eq!(empty.scores(), Some([].as_slice()));
     }
 
     #[test]

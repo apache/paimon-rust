@@ -589,20 +589,18 @@ pub async fn prepare_commit_with_identifier(
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct SplitSelection {
     split: super::DataSplit,
-    filters: Vec<SplitFilter>,
-}
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct SplitFilter {
     ranges: Option<Vec<super::RowRange>>,
-    slices: std::collections::HashMap<String, (i64, i64)>,
+    // Different column files can cover the same row IDs. Intersect each
+    // layer after translating its file-local slices to reader coordinates.
+    slices: Vec<std::collections::HashMap<String, (i64, i64)>>,
 }
 
 impl SplitSelection {
     pub fn new(split: super::DataSplit) -> Self {
         Self {
             split,
-            filters: Vec::new(),
+            ranges: None,
+            slices: Vec::new(),
         }
     }
 
@@ -611,7 +609,15 @@ impl SplitSelection {
         ranges: Option<Vec<super::RowRange>>,
         slices: std::collections::HashMap<String, (i64, i64)>,
     ) -> Self {
-        self.filters.push(SplitFilter { ranges, slices });
+        if let Some(ranges) = ranges {
+            self.ranges = Some(super::row_position_selection::selected_ranges_for_split(
+                ranges,
+                self.ranges.as_deref(),
+            ));
+        }
+        if !slices.is_empty() {
+            self.slices.push(slices);
+        }
         self
     }
 
@@ -631,16 +637,18 @@ impl SplitSelection {
     }
 
     fn apply(&self, use_row_ids: bool) -> crate::Result<super::DataSplit> {
-        self.filters
-            .iter()
-            .try_fold(self.split.clone(), |split, filter| {
-                super::row_position_selection::select_split(
-                    split,
-                    filter.ranges.as_deref(),
-                    &filter.slices,
-                    use_row_ids,
-                )
-            })
+        use super::row_position_selection::select_split;
+        let mut layers = self.slices.iter();
+        let mut split = select_split(
+            self.split.clone(),
+            self.ranges.as_deref(),
+            layers.next().unwrap_or(&Default::default()),
+            use_row_ids,
+        )?;
+        for slices in layers {
+            split = select_split(split, None, slices, use_row_ids)?;
+        }
+        Ok(split)
     }
 }
 

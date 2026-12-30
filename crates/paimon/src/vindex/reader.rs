@@ -280,6 +280,19 @@ impl VindexVectorGlobalIndexReader {
         self.search_loaded(vector_searches, nprobe_override)
     }
 
+    /// Collect shard-local hits directly into maps for dictionary consumers.
+    #[cfg(any(test, feature = "internal-api"))]
+    pub fn search_maps(
+        &mut self,
+        vectors: Vec<Vec<f32>>,
+        limit: usize,
+        filter: Option<roaring::RoaringTreemap>,
+        options: HashMap<String, String>,
+    ) -> crate::Result<Vec<Option<HashMap<u64, f32>>>> {
+        let searches = shard_queries(vectors, limit, filter, options)?;
+        self.search_loaded_batch(&searches, None)
+    }
+
     /// Search an open shard with one candidate bitmap shared by all queries.
     /// Returned IDs are relative to the shard.
     pub fn search_scored(
@@ -2154,6 +2167,47 @@ mod tests {
                 .all(|range| range.start != 0 || range.end != index_size as u64),
             "range search unexpectedly read the entire index"
         );
+    }
+
+    #[test]
+    fn map_and_scored_shard_search_share_filter_and_query_order() {
+        let index = build_ivf_flat_index();
+        let meta =
+            GlobalIndexIOMeta::new("batch.index".to_string(), index.len() as u64, Vec::new());
+        let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
+        reader.load(|_| Ok(Cursor::new(index))).unwrap();
+        let vectors = vec![
+            query_for_cluster(0, 10).vector,
+            query_for_cluster(5, 10).vector,
+        ];
+        for filter in [
+            None,
+            Some(roaring::RoaringTreemap::new()),
+            Some([0, 16, 32].into_iter().collect()),
+        ] {
+            let options = HashMap::from([(NPROBE_PARAMETER.to_string(), "1".to_string())]);
+            let maps = reader
+                .search_maps(vectors.clone(), 10, filter.clone(), options.clone())
+                .unwrap();
+            let scored = reader
+                .search_scored(vectors.clone(), 10, filter.clone(), options)
+                .unwrap();
+            assert_eq!(maps.len(), vectors.len());
+            assert_eq!(
+                maps,
+                scored
+                    .into_iter()
+                    .map(|hits| {
+                        hits.map(|hits| hits.row_ids.into_iter().zip(hits.scores).collect())
+                    })
+                    .collect::<Vec<_>>()
+            );
+            if filter.as_ref().is_some_and(|f| f.is_empty()) {
+                assert!(maps.iter().all(Option::is_none));
+            } else {
+                assert!(maps[0].is_some());
+            }
+        }
     }
 
     #[test]

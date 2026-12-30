@@ -128,6 +128,33 @@ pub struct PyVindexVectorGlobalIndexReader {
 }
 
 impl PyVindexVectorGlobalIndexReader {
+    fn run_search<T: Send>(
+        &self,
+        py: Python<'_>,
+        filter_bytes: Option<Vec<u8>>,
+        search: impl FnOnce(
+                &mut VindexVectorGlobalIndexReader,
+                Option<roaring::RoaringTreemap>,
+            ) -> paimon::Result<T>
+            + Send,
+    ) -> PyResult<T> {
+        self.ensure_process()?;
+        py.detach(|| {
+            let filter = filter_bytes
+                .as_deref()
+                .map(crate::global_index_result::decode_bitmap)
+                .transpose()?;
+            let mut guard = self
+                .reader
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Vector-index reader lock was poisoned"))?;
+            let reader = guard
+                .as_mut()
+                .ok_or_else(|| PyValueError::new_err("Vector-index reader is closed"))?;
+            search(reader, filter).map_err(to_callback_error)
+        })
+    }
+
     fn ensure_process(&self) -> PyResult<()> {
         if self.process_id != std::process::id() {
             return Err(to_py_err(paimon::Error::ProcessForkUnsupported {
@@ -193,19 +220,9 @@ impl PyVindexVectorGlobalIndexReader {
         filter_bytes: Option<Vec<u8>>,
         options: Option<HashMap<String, String>>,
     ) -> PyResult<Vec<Option<HashMap<u64, f32>>>> {
-        Ok(self
-            .search_scored(py, vectors, limit, filter_bytes, options)?
-            .into_iter()
-            .map(|hits| {
-                hits.map(|hits| {
-                    hits.inner
-                        .row_ids
-                        .into_iter()
-                        .zip(hits.inner.scores)
-                        .collect()
-                })
-            })
-            .collect())
+        self.run_search(py, filter_bytes, |reader, filter| {
+            reader.search_maps(vectors, limit, filter, options.unwrap_or_default())
+        })
     }
 
     /// Keep scores and shard-local IDs in Rust for offset and ranking.
@@ -218,26 +235,13 @@ impl PyVindexVectorGlobalIndexReader {
         filter_bytes: Option<Vec<u8>>,
         options: Option<HashMap<String, String>>,
     ) -> PyResult<Vec<Option<PyScoredRowIds>>> {
-        self.ensure_process()?;
-        py.detach(|| {
-            let filter = filter_bytes
-                .as_deref()
-                .map(crate::global_index_result::decode_bitmap)
-                .transpose()?;
-            let mut reader = self
-                .reader
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("Vector-index reader lock was poisoned"))?;
-            let hits = reader
-                .as_mut()
-                .ok_or_else(|| PyValueError::new_err("Vector-index reader is closed"))?
-                .search_scored(vectors, limit, filter, options.unwrap_or_default())
-                .map_err(to_callback_error)?;
-            Ok(hits
-                .into_iter()
-                .map(|hit| hit.map(|inner| PyScoredRowIds { inner }))
-                .collect())
-        })
+        let hits = self.run_search(py, filter_bytes, |reader, filter| {
+            reader.search_scored(vectors, limit, filter, options.unwrap_or_default())
+        })?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| hit.map(|inner| PyScoredRowIds { inner }))
+            .collect())
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
