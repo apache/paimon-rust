@@ -547,7 +547,8 @@ pub(crate) fn dict_to_system_predicate(
 }
 
 #[derive(Clone, Copy)]
-enum PredicateSource {
+enum PredicateSource<'a> {
+    Partition(&'a [String]),
     Table { case_sensitive: bool },
     System,
 }
@@ -555,7 +556,7 @@ enum PredicateSource {
 fn parse_predicate(
     node: &Bound<'_, PyDict>,
     fields: &[DataField],
-    source: PredicateSource,
+    source: PredicateSource<'_>,
 ) -> PyResult<Predicate> {
     let method: String = node
         .get_item("method")?
@@ -613,13 +614,26 @@ pub(crate) fn dict_to_table_predicate(
     dict_to_predicate(node, &schema.fields_with_read_metadata(), case_sensitive)
 }
 
+/// Validate each original field before IN/NOT IN or a compound expression
+/// can fold away its references. Constants have no fields to validate.
+pub(crate) fn dict_to_partition_predicate(
+    node: &Bound<'_, PyDict>,
+    schema: &TableSchema,
+) -> PyResult<Predicate> {
+    parse_predicate(
+        node,
+        schema.fields(),
+        PredicateSource::Partition(schema.partition_keys()),
+    )
+}
+
 /// Convert a single leaf dict (already known not to be `and`/`or`) into a
 /// [`Predicate`], resolving the field type from the schema.
 fn leaf_to_predicate(
     method: &str,
     node: &Bound<'_, PyDict>,
     fields: &[DataField],
-    source: PredicateSource,
+    source: PredicateSource<'_>,
 ) -> PyResult<Predicate> {
     let field_name: String = node
         .get_item("field")?
@@ -627,7 +641,12 @@ fn leaf_to_predicate(
         .extract()?;
     let case_sensitive = match source {
         PredicateSource::Table { case_sensitive } => case_sensitive,
-        PredicateSource::System => true,
+        PredicateSource::Partition(keys) if !keys.contains(&field_name) => {
+            return Err(PyNotImplementedError::new_err(format!(
+                "Partition filter references non-partition field '{field_name}'"
+            )));
+        }
+        PredicateSource::Partition(_) | PredicateSource::System => true,
     };
     let pb = PredicateBuilder::new_with_case_sensitive(fields, case_sensitive);
     let field = if let Some(path) = node.get_item("nested_path")? {
