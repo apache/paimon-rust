@@ -614,7 +614,7 @@ pub struct PyTableScan {
     row_position_shard: Option<(u64, u64)>,
     chunk_shuffle: Option<PyChunkShuffle>,
     shard: Option<(usize, usize)>,
-    file_filters: Option<(bool, bool)>,
+    file_filters: Option<(Option<bool>, Option<bool>)>,
 }
 
 #[derive(Clone)]
@@ -924,12 +924,12 @@ impl PyStreamTableScan {
 
 #[pymethods]
 impl PyTableScan {
-    /// Configure independent file filters for plan() and plan_files().
-    /// plan_all() includes L0 while retaining the configured bucket policy.
+    /// Apply batch file visibility, optionally overriding each filter.
+    #[pyo3(signature = (skip_level0=None, only_read_real_buckets=None))]
     fn with_file_filters(
         mut slf: PyRefMut<'_, Self>,
-        skip_level0: bool,
-        only_read_real_buckets: bool,
+        skip_level0: Option<bool>,
+        only_read_real_buckets: Option<bool>,
     ) -> PyResult<PyRefMut<'_, Self>> {
         if slf.incremental_scan.is_some() {
             return Err(PyValueError::new_err(

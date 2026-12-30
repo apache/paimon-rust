@@ -274,6 +274,17 @@ impl TableSchema {
         &self.options
     }
 
+    /// Validate sequence fields after applying dynamic options to an existing schema.
+    pub(crate) fn validate_sequence_field(&self) -> crate::Result<()> {
+        validate_no_aggregation_on_sequence_field(self.options())?;
+        Schema::validate_sequence_field(
+            self.options(),
+            self.fields(),
+            self.partition_keys(),
+            self.primary_keys(),
+        )
+    }
+
     /// Typed view over this schema's table options.
     pub fn core_options(&self) -> CoreOptions<'_> {
         CoreOptions::new(&self.options)

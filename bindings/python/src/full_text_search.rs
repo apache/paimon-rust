@@ -103,6 +103,10 @@ impl PyFullTextSearchBuilder {
         slf.inner.with_partition_filter(filter).map_err(to_py_err)?;
         Ok(slf)
     }
+    fn is_primary_key_search(&self) -> bool {
+        self.inner.is_primary_key_search()
+    }
+
     fn new_full_text_scan(&self) -> PyResult<PyFullTextScan> {
         Ok(PyFullTextScan {
             inner: self.inner.new_scan().map_err(to_py_err)?,
