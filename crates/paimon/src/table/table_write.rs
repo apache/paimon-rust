@@ -1018,7 +1018,9 @@ impl TableWrite {
             batch,
             vec![RowKind::Delete.to_value(); batch.num_rows()],
         )?;
-        self.write_precomputed_bucket(&tagged, bucket).await
+        self.write_precomputed_bucket(&tagged, bucket)
+            .await
+            .map(|_| ())
     }
 
     /// Write DELETE markers for rows read from one fixed-bucket source split.
