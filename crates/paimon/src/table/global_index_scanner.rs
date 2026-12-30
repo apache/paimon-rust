@@ -32,7 +32,7 @@ mod row_ranges;
 
 pub(crate) use deletion_vectors::deleted_row_ranges_for_data_evolution_dvs;
 use entry::{validate_fm_file_sets, GlobalIndexEntry, GlobalIndexEntryMeta, GlobalIndexFileKind};
-pub(super) use row_ranges::{intersect_sorted_ranges, IndexRows};
+pub(super) use row_ranges::{bitmap_to_ranges, intersect_sorted_ranges, IndexRows};
 pub(crate) use row_ranges::{
     search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
     unindexed_ranges_for_indexed_coverage, RowRangeIndex,

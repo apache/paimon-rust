@@ -1849,10 +1849,17 @@ impl CommitContext {
                             .to_string(),
                     ));
                 }
-            } else if overwrite {
-                // The Java body has no operation flag. Apply the target committer's
-                // mode to imported messages without changing the Python object.
-                inner.mark_fixed_bucket_overwrite();
+            } else {
+                paimon::table::internal::validate_unpartitioned_input(
+                    &self.table,
+                    &inner.partition,
+                )
+                .map_err(to_py_err)?;
+                if overwrite {
+                    // The Java body has no operation flag. Apply the target committer's
+                    // mode to imported messages without changing the Python object.
+                    inner.mark_fixed_bucket_overwrite();
+                }
             }
             inner_messages.push(inner);
         }

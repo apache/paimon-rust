@@ -702,6 +702,17 @@ def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_pa
     assert table.data_file_paths([entry]) == [restored.bucket_path() + "/" + file.file_name]
 
 
+def test_imported_partition_cannot_commit_to_an_unpartitioned_table(tmp_path):
+    source = _table(tmp_path / "source", partitioned=True)
+    target = _table(tmp_path / "target", options={"data-file.path-directory": source.location() + "/pt=1"})
+    messages = _roundtrip(_prepare(source.new_batch_write_builder(), [2], [1]))
+    with pytest.raises(ValueError, match="partitioned schema"):
+        target.new_batch_write_builder().new_commit().commit(messages)
+    assert target.latest_snapshot() is None
+    source.new_batch_write_builder().new_commit().commit(messages)
+    assert _rows(source) == [2]
+
+
 def test_static_deserialize_uses_committer_overwrite_mode(tmp_path):
     table = _table(tmp_path)
     _append(table, [1], [10])
