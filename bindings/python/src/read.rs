@@ -1874,10 +1874,7 @@ impl PyPlan {
                 let items = (0..indices.slicelength)
                     .map(|i| splits[(indices.start + i as isize * indices.step) as usize].clone())
                     .collect();
-                Self::from(paimon::table::Plan::from_splits(
-                    self.inner.snapshot_id(),
-                    items,
-                ))
+                Self::from(self.inner.with_splits(items))
             });
             return Ok(Bound::new(py, plan)?.into_any());
         }
@@ -2191,6 +2188,15 @@ impl PyRowIdPlan {
             pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")
         })?;
         Ok(Self { inner })
+    }
+
+    /// Capture a worker's complete groups in row-ID order, without exporting individual splits.
+    fn plan_for_groups(&self, start: usize, end: usize) -> PyResult<PyPlan> {
+        let groups = self.inner.groups().get(start..end).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err("Row-ID group range out of bounds")
+        })?;
+        let splits = groups.iter().map(|(_, _, split)| split.clone()).collect();
+        Ok(self.inner.plan().with_splits(splits).into())
     }
 
     fn plan(&self) -> PyPlan {

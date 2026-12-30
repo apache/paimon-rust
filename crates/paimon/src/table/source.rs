@@ -2112,6 +2112,12 @@ impl Plan {
         self.scan_stats.planned_data_file_bytes = bytes;
     }
 
+    /// Derive a selection from this scan, retaining its snapshot and planning work.
+    /// Only the output split, file and byte totals describe the new selection.
+    pub fn with_splits(&self, splits: Vec<DataSplit>) -> Self {
+        Self::from_splits(self.snapshot_id, splits).with_scan_stats(self.scan_stats.clone())
+    }
+
     /// Transform splits without dropping the snapshot or collected statistics.
     pub(crate) fn map_splits(
         mut self,

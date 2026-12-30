@@ -70,6 +70,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert routing.snapshot_id() == plan.snapshot_id()
     assert len(routing) == 2
     assert routing.bucket_count() == 1
+    assert plan.stats().manifest_entries_read > 0
     assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
     groups = routing.groups()
     assert len(groups) == 2
@@ -80,6 +81,9 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     for invalid in (-1, 1, 3):
         with pytest.raises(KeyError):
             routing.for_first_row_id(invalid)
+    with pytest.raises(IndexError):
+        routing.plan_for_groups(1, 3)
+    assert not routing.plan_for_groups(0, 0)
     keys = routing.route(pa.array([1, 2])).to_pylist()
     workers = [pickle.loads(pickle.dumps(routing.for_first_row_id(key))) for key in keys]
     for index, (worker, (start, end, split)) in enumerate(zip(workers, groups)):
@@ -88,6 +92,13 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         assert len(worker) == worker.bucket_count() == 1
         assert worker.snapshot_id() == plan.snapshot_id()
         assert worker.plan().splits()[0].serialize() == split.serialize()
+        shard = pickle.loads(pickle.dumps(routing.plan_for_groups(index, index + 1)))
+        assert shard.splits()[0].serialize() == split.serialize()
+        for subset in (worker.plan(), shard, routing.select(pa.array([start]))):
+            stats = subset.stats()
+            assert stats.manifest_entries_read == plan.stats().manifest_entries_read
+            assert stats.final_files == stats.final_splits == stats.splits_after_limit == 1
+            assert stats.planned_data_file_bytes == split.files()[0].file_size
         assert worker.route(pa.array([end])).to_pylist() == [start]
         assert worker.route_by_bucket(pa.array([end])).to_pylist() == [start]
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')

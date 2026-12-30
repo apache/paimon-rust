@@ -377,6 +377,14 @@ def test_scan_statistics_preserve_normal_planning(limit, split_count):
         assert stats.manifest_entries_read == (0 if limit == 0 else 1)
         assert stats.final_splits == stats.final_files == split_count
         assert stats.limit == limit
+        empty = pickle.loads(pickle.dumps(plan[:0]))
+        assert empty.stats().manifest_entries_read == stats.manifest_entries_read
+        assert empty.stats().limit == limit
+        assert empty.stats().final_splits == empty.stats().splits_after_limit == 0
+        assert empty.stats().final_files == empty.stats().planned_data_file_bytes == 0
+        if split_count:
+            task, = plan.split_by_size(2)
+            assert task.stats().to_dict() == stats.to_dict()
         counters = stats.to_dict()
         assert counters == _public_fields(stats)
         assert counters["limit_early_stopped"] is stats.limit_early_stopped

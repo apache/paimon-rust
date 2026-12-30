@@ -307,6 +307,11 @@ Combined incremental scans expose
 the same API for their selected Delta or Changelog window. Snapshot metadata is
 available from `plan.snapshot_id()`.
 
+`plan.splits()` returns a fresh list. A slice such as `plan[:2]` returns another
+plan. Slices, `plan.split_by_size(n)` tasks and row-ID selections retain the
+original snapshot and scan counters, including manifest entries read. Output
+split, file and byte totals reflect each selection, including empty selections.
+
 ### Data Evolution snapshot differences
 
 `builder.new_incremental_scan(1, 5, "diff").plan()` selects rows inserted or
@@ -362,13 +367,12 @@ To reuse a coordinator's captured plan, configure `with_plan` before creating
 the updater. Core balances only those supplied groups and keeps their snapshot;
 it reauthorizes the worker without scanning data manifests. If the coordinator
 has already assigned complete file groups to this worker, use `(0, 1)`.
-Transport the snapshot ID together with the picklable splits, then reconstruct
-`Plan` in the worker:
+Use `routing.plan_for_groups(start, end)` to assign complete groups in row-ID
+order. Send the resulting plan to the worker directly. The group range includes
+`start` and excludes `end`.
 
 ```python
-from pypaimon_rust import Plan
-
-worker_plan = Plan(captured_snapshot_id, assigned_complete_splits)
+worker_plan = routing.plan_for_groups(start, end)
 update = table.new_batch_write_builder().new_update().with_update_type(["result"])
 shard = update.with_plan(worker_plan).new_shard_updator(0, 1)
 ```

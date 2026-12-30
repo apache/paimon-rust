@@ -140,7 +140,7 @@ impl RowIdPlan {
     pub fn for_group(&self, index: usize) -> Option<Self> {
         let group = self.groups.get(index)?;
         Some(Self {
-            plan: Plan::from_splits(self.snapshot_id(), vec![group.2.clone()]),
+            plan: self.plan.with_splits(vec![group.2.clone()]),
             groups: vec![group.clone()],
             bucket_first_row_ids: vec![group.0],
             bucket_count: 1,
@@ -208,7 +208,7 @@ impl RowIdPlan {
                     .with_selected_row_ranges(super::source::merge_row_ranges(ranges))
             })
             .collect();
-        self.plan.clone().map_splits(|_| Ok(splits))
+        Ok(self.plan.with_splits(splits))
     }
 
     fn group_indices(&self, row_ids: &Int64Array) -> crate::Result<Vec<usize>> {
