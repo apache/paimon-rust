@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Any, BinaryIO, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple,
-    TypeAlias, Union, overload,
+    Generic, TypeAlias, TypeVar, Union, overload,
 )
 
 import pyarrow
@@ -356,7 +356,9 @@ class MergePlan:
         """Optional self-merge predicate in the ReadBuilder.with_filter format."""
         ...
 
-class MergeBatchExecution:
+_ActionResult = TypeVar("_ActionResult")
+
+class MergeBatchExecution(Generic[_ActionResult]):
     """Evaluate ordered MERGE actions over already joined Arrow batches.
 
     Input fields use the ``t.<column>`` and ``s.<column>`` aliases. This
@@ -367,22 +369,32 @@ class MergeBatchExecution:
     contains only ``_ROW_ID``. Insert output uses the target schema.
     """
     @staticmethod
+    def for_matched(
+        input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
+        when_matched: Sequence[WhenMatched],
+    ) -> "MergeBatchExecution[Tuple[pyarrow.Table, pyarrow.Int64Array]]":
+        """Return updates and deleted row IDs together for a complete group of joined rows.
+
+        Reject repeated target IDs across selected actions within each execute call.
+        """
+        ...
+    @staticmethod
     def for_updates(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched],
-    ) -> "MergeBatchExecution": ...
+    ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(
         input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched],
-    ) -> "MergeBatchExecution":
+    ) -> "MergeBatchExecution[pyarrow.Table]":
         """Keep all matched conditions; skip UPDATE assignment conversion and evaluation."""
         ...
     @staticmethod
     def for_inserts(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_not_matched: Sequence[WhenNotMatched],
-    ) -> "MergeBatchExecution": ...
-    def execute(self, batch: Union[pyarrow.Table, pyarrow.RecordBatch]) -> pyarrow.Table:
+    ) -> "MergeBatchExecution[pyarrow.Table]": ...
+    def execute(self, batch: Union[pyarrow.Table, pyarrow.RecordBatch]) -> _ActionResult:
         """Return selected actions; unselected assignments are never evaluated."""
         ...
 
