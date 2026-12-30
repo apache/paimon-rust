@@ -201,9 +201,6 @@ class PlanSummary:
 
 class Plan:
     def summary(self) -> PlanSummary: ...
-    def split_bounds(self, table: "Table", column: str) -> List[Optional[Tuple[Any, Any]]]:
-        """Return inclusive manifest bounds in split order, or None for unknown ranges."""
-        ...
     def __init__(self, snapshot_id: Optional[int], splits: Iterable[Split]) -> None:
         """Capture typed split metadata; constructing a plan does not authorize execution."""
         ...
@@ -529,6 +526,9 @@ class TableScan:
     def with_shard(self, index: int, count: int) -> "TableScan":
         """Select a Java file-name or bucket shard; chunk shuffle uses balanced
         ranges of shuffled chunks. Row-position sharding is a separate API."""
+        ...
+    def plan_with_bounds(self, column: str) -> Tuple[Plan, List[Optional[Tuple[Any, Any]]]]:
+        """Return the scan plan and inclusive bounds in split order, or None for each unknown range."""
         ...
     def plan(self) -> Plan: ...
     def _plan_for_bucket_join(self, bucket_count: int) -> Plan:

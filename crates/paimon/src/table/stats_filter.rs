@@ -282,7 +282,7 @@ pub(super) fn data_file_matches_predicates(
 
 /// Conservative bounds over the already planned files. Resolve the field by ID
 /// in each writer schema, just as for cross-schema predicate pruning.
-#[cfg(feature = "internal-api")]
+#[cfg(any(feature = "internal-api", test))]
 pub async fn split_bounds(
     table: &Table,
     plan: &super::Plan,
@@ -331,7 +331,7 @@ pub async fn split_bounds(
     Ok(result)
 }
 
-#[cfg(feature = "internal-api")]
+#[cfg(any(feature = "internal-api", test))]
 fn file_bounds(
     file: &DataFileMeta,
     schema: &ResolvedStatsSchema,
@@ -340,7 +340,7 @@ fn file_bounds(
 ) -> Option<(Datum, Datum)> {
     let old = schema.field_mapping[index]?;
     let field = schema.file_fields.get(old)?;
-    if field.data_type() != ty {
+    if field.data_type() != ty || !super::file_pruning::can_use_file_bounds(file, field) {
         return None;
     }
     let bounds = |stats: FileStatsRows| {

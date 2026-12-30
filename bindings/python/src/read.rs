@@ -596,6 +596,8 @@ impl PyReadBuilder {
     }
 }
 
+type PySplitBounds<'py> = Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>;
+
 #[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
     full_scan: bool,
@@ -1114,6 +1116,34 @@ impl PyTableScan {
                 })
                 .collect())
         })
+    }
+
+    /// Plan once and resolve conservative manifest bounds against this scan's schema.
+    fn plan_with_bounds<'py>(
+        &self,
+        py: Python<'py>,
+        column: &str,
+    ) -> PyResult<(PyPlan, PySplitBounds<'py>)> {
+        let plan = self.plan(py)?;
+        let pairs = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::split_bounds(
+                    &self.table,
+                    &plan.inner,
+                    column,
+                ))
+            })
+            .map_err(to_py_err)?;
+        let bounds = pairs
+            .into_iter()
+            .map(|pair| {
+                let Some((lo, hi)) = pair else {
+                    return Ok(None);
+                };
+                Ok(plan_summary::bound_value(py, lo)?.zip(plan_summary::bound_value(py, hi)?))
+            })
+            .collect::<PyResult<_>>()?;
+        Ok((plan, bounds))
     }
 
     fn plan(&self, py: Python<'_>) -> PyResult<PyPlan> {
@@ -1870,40 +1900,6 @@ impl PyPlan {
             plan_distribution::split_by_size(&self.inner, count)
                 .map(|plans| plans.into_iter().map(Self::from).collect())
         })
-    }
-
-    /// Conservative manifest bounds in split order, with unknown pairs left absent.
-    fn split_bounds<'py>(
-        &self,
-        py: Python<'py>,
-        table: &crate::table::PyTable,
-        column: &str,
-    ) -> PyResult<Vec<Option<Bound<'py, pyo3::types::PyTuple>>>> {
-        let table = table.native()?;
-        let pairs = py
-            .detach(|| {
-                runtime().block_on(paimon::table::internal::split_bounds(
-                    table,
-                    &self.inner,
-                    column,
-                ))
-            })
-            .map_err(to_py_err)?;
-        pairs
-            .into_iter()
-            .map(|pair| {
-                let Some((lo, hi)) = pair else {
-                    return Ok(None);
-                };
-                match (
-                    plan_summary::bound_value(py, lo)?,
-                    plan_summary::bound_value(py, hi)?,
-                ) {
-                    (Some(lo), Some(hi)) => Ok(Some(pyo3::types::PyTuple::new(py, [lo, hi])?)),
-                    _ => Ok(None),
-                }
-            })
-            .collect()
     }
 
     /// Summarize the current slice without exporting individual splits or files.
