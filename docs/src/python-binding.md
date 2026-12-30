@@ -119,6 +119,25 @@ Omit both access key options to use environment credentials, OIDC or an ECS
 RAM role. BLOB URL signing uses the same credential precedence and refreshes
 role credentials when their remaining lifetime is too short for the URL.
 
+### JDBC Catalog
+
+The wheel includes native drivers for SQLite, MySQL and PostgreSQL.
+Use the same warehouse and catalog key as Java Paimon.
+
+```python
+catalog = PaimonCatalog({
+    "metastore": "jdbc",
+    "uri": "jdbc:sqlite:/tmp/paimon.db",
+    "warehouse": "/tmp/warehouse",
+    "catalog-key": "jdbc",
+})
+catalog.create_database("example", ignore_if_exists=True)
+```
+
+For MySQL or PostgreSQL, use `jdbc:mysql://host:3306/db` or
+`jdbc:postgresql://host:5432/db` with `jdbc.user` and `jdbc.password`.
+Dropping a database with cascade keeps table files in the warehouse.
+
 ### Hive Catalog
 
 Read Paimon tables registered in a Hive Metastore over plain Thrift. Catalog DDL is unsupported.

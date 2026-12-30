@@ -438,6 +438,95 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
 
 
+def test_jdbc_catalog_round_trip(tmp_path):
+    import sqlite3
+
+    import pyarrow as pa
+
+    db = tmp_path / "catalog.db"
+    options = {"metastore": "jdbc", "uri": f"jdbc:sqlite:{db}",
+               "warehouse": (tmp_path / "warehouse space").as_uri(),
+               "catalog-key": "test", "lock.enabled": "true"}
+    catalog = PaimonCatalog(options)
+    catalog.create_database("d", properties={"owner": "alice"})
+    catalog.alter_database("d", ["owner"], {"comment": "shared"})
+    assert catalog.get_database("d")["comment"] == "shared"
+    fields = [{"id": 0, "name": "id", "type": "INT"}]
+    catalog.create_table("d.t", json.dumps(dict(fields=fields, primaryKeys=[],
+                                                partitionKeys=[], options={"bucket": "-1"})))
+    table = catalog.get_table("d.t")
+    assert table.location() == catalog.get_table_path("d.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    try:
+        writer.write_arrow(pa.record_batch({"id": pa.array([1, 2], pa.int32())}))
+        write.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    reloaded = PaimonCatalog(options)
+    reloaded.alter_table("d.t", json.dumps([dict(action="setOption", key="k", value="v")]))
+    restored = pickle.loads(pickle.dumps(table))
+    assert json.loads(restored.schema_json())["id"] == 0
+    read = restored.new_read_builder()
+    batches = read.new_read().read_arrow(read.new_scan().plan().splits())
+    assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1, 2]
+    change = json.dumps([dict(action="setOption", key="k", value="updated")])
+    restored.schema_manager().commit_changes(change)
+    with sqlite3.connect(db) as connection:
+        assert connection.execute(
+            "SELECT property_value FROM paimon_table_properties WHERE catalog_key='test' "
+            "AND database_name='d' AND table_name='t' AND property_key='k'"
+        ).fetchone() == ("updated",)
+    assert reloaded.list_partitions_paged("d.t", -1, "ignored")[1] is None
+    catalog.create_view("d.v", json.dumps(dict(fields=fields, query="SELECT id FROM d.t")))
+    assert reloaded.list_views_paged("d", 1) == (["v"], None)
+    assert json.loads(reloaded.get_view("d.v"))["schema"]["query"] == "SELECT id FROM d.t"
+    reloaded.drop_view("d.v")
+    reloaded.drop_table("d.t")
+    with pytest.raises(CatalogError) as missing:
+        table.schema_manager().commit_changes(change)
+    assert missing.value.code == 404
+    reloaded.drop_database("d")
+
+
+def test_jdbc_table_and_view_share_legacy_database_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import uuid
+
+    # Run against InnoDB or PostgreSQL by supplying a dedicated test database.
+    uri = os.getenv("PAIMON_TEST_JDBC_URI", f"jdbc:sqlite:{tmp_path}/catalog.db")
+    options = {"metastore": "jdbc", "uri": uri, "warehouse": str(tmp_path / "warehouse"),
+               "catalog-key": uuid.uuid4().hex, "lock.enabled": "false"}
+    tables, views = PaimonCatalog(options), PaimonCatalog(options)
+    fields = [dict(id=0, name="id", type="INT")]
+    schema = json.dumps(dict(fields=fields, primaryKeys=[], partitionKeys=[], options={}))
+    view = json.dumps(dict(fields=fields, query="SELECT 1 AS id"))
+    start = threading.Barrier(2)
+
+    def create(fn, definition):
+        start.wait(timeout=10)
+        try:
+            fn("d.same", definition)
+            return "created"
+        except CatalogError as error:
+            assert error.code == 409
+            return "conflict"
+
+    tables.create_database("d")
+    try:
+        views.create_view("d.original", view)
+        # Some Java catalogs only have a view row for the database.
+        tables.alter_database("d", ["exists", "location"], {})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            table = pool.submit(create, tables.create_table, schema)
+            other = pool.submit(create, views.create_view, view)
+            assert sorted([table.result(), other.result()]) == ["conflict", "created"]
+        assert (tables.list_tables("d") + views.list_views("d")).count("same") == 1
+    finally:
+        tables.drop_database("d", cascade=True)
+
+
 def test_invalid_field_ids_never_publish_a_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")

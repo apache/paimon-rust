@@ -1942,6 +1942,16 @@ impl Schema {
         })
     }
 
+    #[cfg(feature = "jdbc")]
+    pub(crate) fn with_table_defaults(mut self, defaults: &HashMap<String, String>) -> Self {
+        for (key, value) in defaults {
+            self.options
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        self
+    }
+
     /// Apply the same normalization to wire schemas as to builder-created schemas.
     pub fn into_validated(self) -> crate::Result<Self> {
         Self::new(

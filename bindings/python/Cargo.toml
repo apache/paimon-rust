@@ -28,6 +28,7 @@ crate-type = ["cdylib"]
 doc = false
 
 [features]
+jdbc = ["paimon/jdbc"]
 vortex = ["paimon-datafusion/vortex"]
 
 [dependencies]

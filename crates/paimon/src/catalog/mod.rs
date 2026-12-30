@@ -27,6 +27,8 @@ mod filesystem;
 mod function;
 #[cfg(feature = "hive")]
 mod hive;
+#[cfg(feature = "jdbc")]
+mod jdbc;
 mod rest;
 mod view;
 
@@ -41,6 +43,8 @@ pub use filesystem::*;
 pub use function::*;
 #[cfg(feature = "hive")]
 pub use hive::HiveCatalog;
+#[cfg(feature = "jdbc")]
+pub use jdbc::JdbcCatalog;
 pub use rest::*;
 use serde::{Deserialize, Serialize};
 pub use view::*;

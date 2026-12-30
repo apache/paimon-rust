@@ -135,9 +135,35 @@ impl PaimonCatalog {
         self.catalog.as_any()?.downcast_ref::<FileSystemCatalog>()
     }
 
+    fn warehouse(&self) -> Option<&str> {
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = self.as_jdbc() {
+            return Some(jdbc.warehouse());
+        }
+        self.as_filesystem().map(FileSystemCatalog::warehouse)
+    }
+
     pub(crate) fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
         self.as_filesystem()
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
+    }
+
+    pub(crate) fn restore_warehouse_table(
+        &self,
+        id: Identifier,
+        location: String,
+        schema: paimon::spec::TableSchema,
+        branch: String,
+    ) -> PyResult<paimon::Table> {
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = self.as_jdbc() {
+            return jdbc
+                .table_from_resolved_schema(id, location, schema, branch)
+                .map_err(to_catalog_py_err);
+        }
+        self.filesystem()?
+            .table_from_resolved_schema(id, location, schema, branch)
+            .map_err(to_catalog_py_err)
     }
 
     fn filesystem_table(
@@ -161,13 +187,17 @@ impl PaimonCatalog {
         if !root.starts_with("file:/") || !root.contains('%') {
             return None;
         }
-        let suffix =
-            location.strip_prefix(self.as_filesystem()?.warehouse().trim_end_matches('/'))?;
+        let suffix = location.strip_prefix(self.warehouse()?.trim_end_matches('/'))?;
         Some(format!("{}{suffix}", root.trim_end_matches('/')))
     }
 
     pub(crate) fn as_hive(&self) -> Option<&HiveCatalog> {
         self.catalog.as_any()?.downcast_ref::<HiveCatalog>()
+    }
+
+    #[cfg(feature = "jdbc")]
+    pub(crate) fn as_jdbc(&self) -> Option<&paimon::JdbcCatalog> {
+        self.catalog.as_any()?.downcast_ref::<paimon::JdbcCatalog>()
     }
 
     fn as_rest(&self) -> Option<&RESTCatalog> {
@@ -191,12 +221,22 @@ fn build_paimon_catalog(catalog_options: Properties) -> PyResult<Arc<dyn Catalog
     let mut catalog_options = complete_storage_options(catalog_options);
     if matches!(
         catalog_options.get("metastore").map(String::as_str),
-        None | Some("filesystem")
+        None | Some("filesystem" | "jdbc")
     ) {
         let warehouse = catalog_options
             .remove("warehouse")
             .filter(|p| !p.is_empty())
-            .ok_or_else(|| PyValueError::new_err("Filesystem catalog requires a warehouse"))?;
+            .ok_or_else(|| {
+                let kind = if catalog_options
+                    .get("metastore")
+                    .is_some_and(|v| v == "jdbc")
+                {
+                    "JDBC"
+                } else {
+                    "Filesystem"
+                };
+                PyValueError::new_err(format!("{kind} catalog requires a warehouse"))
+            })?;
         catalog_options.insert("warehouse".to_owned(), file_uri_path(warehouse)?);
     }
     runtime()
@@ -409,8 +449,7 @@ impl PaimonCatalog {
             return PyTable::from_rest(py, slf, metadata, None);
         }
         let catalog = slf.get();
-        if catalog.as_filesystem().is_some() && catalog.options.contains_key("scan.fallback-branch")
-        {
+        if catalog.warehouse().is_some() && catalog.options.contains_key("scan.fallback-branch") {
             return Err(PyValueError::new_err(
                 "Unsupported CoreOption scan.fallback-branch",
             ));
@@ -425,8 +464,12 @@ impl PaimonCatalog {
         Ok(PyTable::from_catalog(table, slf))
     }
 
-    /// Warehouse storage shared by the filesystem catalog.
+    /// Warehouse storage shared by file-backed catalogs.
     fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = self.as_jdbc() {
+            return Ok(crate::file_io::PyFileIO(jdbc.file_io().clone()));
+        }
         Ok(crate::file_io::PyFileIO(
             self.filesystem()?.file_io().clone(),
         ))
@@ -474,11 +517,13 @@ impl PaimonCatalog {
             let view = table.bind_view(py, branch, Some(schema_json))?;
             return Ok(view.unwrap_or(table));
         }
-        let catalog = slf.get().filesystem()?;
         let (id, branch) = resolved_table_identifier(&identifier.0, branch)?;
-        let table = catalog
-            .table_from_resolved_schema(id, file_uri_path(location)?, decode(schema_json)?, branch)
-            .map_err(to_catalog_py_err)?;
+        let table = slf.get().restore_warehouse_table(
+            id,
+            file_uri_path(location)?,
+            decode(schema_json)?,
+            branch,
+        )?;
         Ok(PyTable::from_catalog(table, slf))
     }
 
@@ -535,6 +580,10 @@ impl PaimonCatalog {
         removals: Vec<String>,
         updates: Properties,
     ) -> PyResult<()> {
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = self.as_jdbc() {
+            return execute(py, jdbc.alter_database(name, removals, updates));
+        }
         execute(py, self.rest()?.alter_database(name, removals, updates))
     }
 
@@ -691,7 +740,7 @@ impl PaimonCatalog {
         partition_name_pattern: Option<&str>,
     ) -> PyResult<Page<PyPartition>> {
         let id = identifier.into_table()?;
-        if self.as_filesystem().is_some() {
+        if self.warehouse().is_some() {
             if partition_name_pattern.is_some() {
                 return Err(PyNotImplementedError::new_err(
                     "Filesystem catalog does not support partition name patterns.",
@@ -881,6 +930,14 @@ impl PaimonCatalog {
         page_token: Option<&str>,
         view_name_pattern: Option<&str>,
     ) -> PyResult<StringPage> {
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = self.as_jdbc() {
+            let page = execute(
+                py,
+                jdbc.list_views_paged(database_name, max_results, page_token, view_name_pattern),
+            )?;
+            return Ok((page.elements, page.next_page_token));
+        }
         let page = execute(
             py,
             self.rest()?.list_views_paged(
@@ -935,6 +992,11 @@ impl PaimonCatalog {
 
     fn get_view(&self, py: Python<'_>, identifier: PyIdentifier) -> PyResult<String> {
         let id = identifier.0;
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = self.as_jdbc() {
+            let view = execute(py, jdbc.get_view(&id))?;
+            return encode(&serde_json::json!({"name": view.name(), "schema": view.schema()}));
+        }
         encode(&execute(py, self.rest()?.get_view(&id))?)
     }
 

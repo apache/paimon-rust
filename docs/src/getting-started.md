@@ -380,6 +380,46 @@ options.set(CatalogOptions::WAREHOUSE, "my_warehouse");
 let catalog = CatalogFactory::create(options).await?;
 ```
 
+Enable the `jdbc` feature to share a JDBC catalog with Java Paimon.
+Rust connects to SQLite, MySQL or PostgreSQL through native drivers. No JVM is required.
+
+```rust
+let mut options = Options::new();
+options.set("metastore", "jdbc");
+options.set("uri", "jdbc:sqlite:/tmp/paimon.db");
+options.set("warehouse", "/tmp/warehouse");
+let catalog = CatalogFactory::create(options).await?;
+```
+
+For a server, use `jdbc:mysql://host:3306/db` or `jdbc:postgresql://host:5432/db`
+with `jdbc.user` (or `jdbc.username`) and `jdbc.password`. The SQL database must already
+exist. PostgreSQL's `currentSchema` selects the metadata schema. The catalog
+initializes missing metadata tables. Use the same `catalog-key`
+(default `jdbc`) and warehouse across clients. Separate catalog keys isolate SQL
+rows, so use separate warehouses when tables with identical names must stay independent.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `client-pool-size` | `2` | Maximum SQL connections. In-memory SQLite uses one connection. |
+| `sync-all-properties` | `true` | Mirror options and key columns into `paimon_table_properties`. Reads always use the warehouse schema. |
+| `table-default.<option>` | unset | Supply a table option when a new table omits it. |
+| `lock.enabled` | enabled for object stores | Coordinate DDL and snapshot publication with Java through `paimon_distributed_locks`. Rust reserves lock keys in the SQL transaction. |
+| `lock-acquire-timeout` | `8 min` | Maximum wait for a JDBC lock. |
+| `lock-check-max-sleep` | `8 s` | Maximum pause between lock attempts. |
+
+On MySQL, if the default property table exceeds InnoDB's key length limit,
+Rust uses the shorter keys recommended for utf8mb4 (64 characters for
+`catalog_key` and 194 for `property_key`). Existing tables are reused unchanged.
+
+JDBC catalog operations target the main branch. Tables and views share a name
+within a database. Dropping a table removes its warehouse directory.
+External data and index directories outside the warehouse are retained.
+As in Java, dropping a database with cascade removes SQL metadata and keeps
+the warehouse files. SQL commits and warehouse file changes are separate
+operations. If a commit fails after a schema is published, use
+`JdbcCatalog::repair_table`, `repair_database` or `repair_catalog` to restore
+registrations and properties from existing schema files.
+
 Enable the `hive` feature to read Paimon tables registered in a Hive Metastore over plain Thrift.
 Use `location-in-properties=true` when Hive stores the path in `paimon_location`.
 Use `table$branch_dev` to read the `dev` branch. Primary/fallback scans are unsupported.

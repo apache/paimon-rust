@@ -151,7 +151,13 @@ impl PySchemaManager {
             ));
         }
         let changes = crate::catalog::decode(changes_json)?;
-        if let Origin::Rest(catalog, _) = self.origin.as_ref() {
+        let owner = match self.origin.as_ref() {
+            Origin::Rest(catalog, _) => Some(catalog),
+            #[cfg(feature = "jdbc")]
+            Origin::Filesystem(catalog) if catalog.get().as_jdbc().is_some() => Some(catalog),
+            _ => None,
+        };
+        if let Some(catalog) = owner {
             let catalog = catalog.borrow(py).catalog.clone();
             let id = self
                 .table
@@ -335,13 +341,12 @@ impl PyTable {
                         let io = paimon::table::internal::hive_table_file_io(hive, &location)
                             .map_err(to_py_err)?;
                         paimon::table::Table::from_resolved_schema(io, id, location, schema, branch)
+                            .map_err(to_py_err)?
                     } else {
                         catalog
                             .get()
-                            .filesystem()?
-                            .table_from_resolved_schema(id, location, schema, branch)
-                    }
-                    .map_err(to_py_err)?;
+                            .restore_warehouse_table(id, location, schema, branch)?
+                    };
                     Self::from_catalog(table, catalog)
                 } else {
                     Self::from_path_schema(id, location, schema, branch, options)?

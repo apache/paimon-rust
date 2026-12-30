@@ -23,6 +23,18 @@ use crate::spec::DataField;
 
 use super::Identifier;
 
+/// Ordered changes to a persistent view, matching Java ViewChange.
+#[cfg(feature = "jdbc")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewChange {
+    SetOption { key: String, value: String },
+    RemoveOption { key: String },
+    UpdateComment { comment: Option<String> },
+    AddDialect { dialect: String, query: String },
+    UpdateDialect { dialect: String, query: String },
+    DropDialect { dialect: String },
+}
+
 /// A persistent catalog view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
@@ -76,6 +88,41 @@ pub struct ViewSchema {
 }
 
 impl ViewSchema {
+    #[cfg(feature = "jdbc")]
+    pub(super) fn apply_changes(&mut self, changes: Vec<ViewChange>) -> crate::Result<()> {
+        for change in changes {
+            match change {
+                ViewChange::SetOption { key, value } => {
+                    self.options.insert(key, value);
+                }
+                ViewChange::RemoveOption { key } => {
+                    self.options.remove(&key);
+                }
+                ViewChange::UpdateComment { comment } => self.comment = comment,
+                ViewChange::AddDialect { dialect, query } => {
+                    if self.dialects.contains_key(&dialect) {
+                        return Err(crate::Error::ConfigInvalid {
+                            message: format!("View dialect '{dialect}' already exists"),
+                        });
+                    }
+                    self.dialects.insert(dialect, query);
+                }
+                ViewChange::UpdateDialect { dialect, query } => {
+                    *self
+                        .dialects
+                        .get_mut(&dialect)
+                        .ok_or_else(|| missing_dialect(&dialect))? = query;
+                }
+                ViewChange::DropDialect { dialect } => {
+                    self.dialects
+                        .remove(&dialect)
+                        .ok_or_else(|| missing_dialect(&dialect))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Create a persistent view schema.
     pub fn new(
         fields: Vec<DataField>,
@@ -119,5 +166,12 @@ impl ViewSchema {
     /// View options.
     pub fn options(&self) -> &HashMap<String, String> {
         &self.options
+    }
+}
+
+#[cfg(feature = "jdbc")]
+fn missing_dialect(dialect: &str) -> crate::Error {
+    crate::Error::ConfigInvalid {
+        message: format!("View dialect '{dialect}' does not exist"),
     }
 }
