@@ -591,6 +591,8 @@ impl PyReadBuilder {
     }
 }
 
+type PySplitMinMax<'py> = Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>;
+
 #[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
     full_scan: bool,
@@ -1901,6 +1903,32 @@ impl PyPlan {
             plan_distribution::split_by_size(&self.inner, count)
                 .map(|plans| plans.into_iter().map(|part| self.derived(part)).collect())
         })
+    }
+
+    /// Return the inclusive (min, max) for each split in plan order, or None if unknown.
+    fn split_min_max<'py>(&self, py: Python<'py>, column: &str) -> PyResult<PySplitMinMax<'py>> {
+        let table = self
+            .table
+            .as_deref()
+            .ok_or_else(|| PyValueError::new_err("split_min_max requires a live scan plan"))?;
+        let pairs = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::split_min_max(
+                    table,
+                    &self.inner,
+                    column,
+                ))
+            })
+            .map_err(to_py_err)?;
+        pairs
+            .into_iter()
+            .map(|pair| {
+                let Some((lo, hi)) = pair else {
+                    return Ok(None);
+                };
+                Ok(plan_summary::bound_value(py, lo)?.zip(plan_summary::bound_value(py, hi)?))
+            })
+            .collect()
     }
 
     /// Summarize the current slice without exporting individual splits or files.

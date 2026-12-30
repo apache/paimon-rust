@@ -2410,7 +2410,10 @@ impl<'a> PaimonTableScan<'a> {
         let (plan, snapshot) = self
             .plan_selection_with_snapshot(&mut stats, consumer)
             .await?;
-        Ok((plan.with_scan_stats(stats), snapshot))
+        Ok((
+            plan.with_scan_stats(stats).with_row_id_source(&self.table),
+            snapshot,
+        ))
     }
 
     fn attach_index_scores(&self, plan: Plan) -> crate::Result<Plan> {
@@ -6705,6 +6708,14 @@ mod tests {
             .collect();
         assert_eq!(kept, ["part.orc"]);
         assert_eq!(plan.stats().manifest_entries_pruned_by_data_stats, 2);
+
+        // Range joins must keep the ORC split eligible for a decoded "AB" key.
+        use crate::table::stats_filter::split_min_max;
+        assert_eq!(split_min_max(&table, &plan, "v").await.unwrap(), [None]);
+        assert_eq!(
+            split_min_max(&table, &plan, "id").await.unwrap(),
+            [Some((Datum::Int(12), Datum::Int(12)))]
+        );
     }
 
     #[tokio::test]

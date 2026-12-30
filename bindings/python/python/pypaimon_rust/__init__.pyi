@@ -219,6 +219,10 @@ class Plan:
     """A captured scan. Slices and worker plans retain the original planning
     counters and snapshot, with output totals for the selected splits.
     """
+
+    def split_min_max(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
+        """Return (min, max) in split order, or None for unknown values. Requires a live scan plan."""
+        ...
     def snapshot(self) -> Optional["Snapshot"]: ...
     def summary(self) -> PlanSummary: ...
     def __init__(self, snapshot_id: Optional[int], splits: Iterable[Split]) -> None:
@@ -273,7 +277,11 @@ class RowIdReadIndex:
         ...
 
 class RowIdPlan:
-    """Route integer Arrow arrays or chunks within one captured file index."""
+    """Route integer Arrow arrays or chunks within one captured file index.
+
+    Worker plans retain the source table, branch and schema of a row-tracked
+    scan. Updates reject a plan captured from a different source.
+    """
     def __init__(self, plan: Plan) -> None:
         """Route the full file groups of a scan without changing its read selection."""
         ...
