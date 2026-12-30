@@ -62,6 +62,21 @@ def _append(table, ids, partitions):
     builder.new_commit().commit(_prepare(builder, ids, partitions))
 
 
+def test_commit_validates_resolved_partition_directory_after_pickle(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    source = table.copy({"partition.default-name": "other"})
+    builder = source.new_batch_write_builder()
+    messages = pickle.loads(pickle.dumps(_prepare(builder, [1], [None])))
+    with pytest.raises(ValueError, match="different bucket path"):
+        table.new_batch_write_builder().new_commit().commit(messages)
+    assert table.latest_snapshot() is None
+    builder.new_commit().commit(messages)
+
+    # The null marker has no effect on the path of a non-null partition.
+    messages = _prepare(source.new_batch_write_builder(), [2], [42])
+    table.new_batch_write_builder().new_commit().commit(messages)
+
+
 @pytest.mark.parametrize("key", [
     "manifest.compression", "manifest.target-file-size", "manifest.target-size",
     "commit.timeout", "commit.max-retries", "commit.min-retry-wait", "commit.max-retry-wait",
@@ -265,9 +280,10 @@ def test_static_deserialize_checks_version_and_payload():
     assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage
     assert not hasattr(message, "target_path")
-    with pytest.raises(TypeError):
-        pickle.dumps(message)
-    assert message.serialize() == body
+    restored = pickle.loads(pickle.dumps(message))
+    assert restored.serialize() == message.serialize() == body
+    with pytest.raises(ValueError, match="Prepared file-store"):
+        restored.partition_fields()
     assert CommitMessage.deserialize(body, version=14).serialize() == body
 
 
@@ -281,6 +297,9 @@ def test_commit_increment_views_retain_java_index_metadata():
         "AAAAAAABAAAAAAAAAAc=")
     message = CommitMessage.deserialize(body)
     assert message.total_buckets() == 5
+    assert message.written_files() == []
+    assert message.added_index_count() == 1
+    assert message.deleted_index_count() == 0
     assert message.compact_increment().is_empty()
     data = message.new_files_increment()
     assert isinstance(data, pypaimon_rust.DataIncrement)
@@ -631,6 +650,56 @@ def test_explicit_none_disables_overwrite_and_context_is_copied(tmp_path):
     assert _rows(table) == [1, 2]
     overwrite.commit([])
     assert _rows(table) == []
+
+
+def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"),
+                          dict(id=1, name="pt", type="STRING NOT NULL")],
+                  primaryKeys=["pt", "id"], partitionKeys=["pt"],
+                  options={"bucket": "1", "data-file.path-directory": "data",
+                           "custom.setting": "unrelated-table-option"})
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    writer = table.new_batch_write_builder().new_write()
+    try:
+        writer.write_arrow(pa.record_batch([pa.array([7, 9], type=pa.int32()), ["a/b%", "a/b%"]],
+                                           names=["id", "pt"]))
+        message, = writer.prepare_commit()
+    finally:
+        writer.close()
+
+    body = message.serialize()
+    state = pickle.dumps(message)
+    assert b"unrelated-table-option" not in state
+    restored = pickle.loads(state)
+    for current in (message, restored):
+        assert current.serialize() == body
+        assert current.partition() == message.partition()
+        pt, = current.partition_fields()
+        assert (pt["name"], pt["type"]) == ("pt", "STRING NOT NULL")
+        assert current.bucket_path().endswith("/data/pt=a%2Fb%25/bucket-0")
+        file, = current.new_files_increment().new_files()
+        written, = current.written_files()
+        assert (written.file_name, written.row_count, written.file_size) == (file.file_name, 2, file.file_size)
+        assert current.added_index_count() == current.deleted_index_count() == 0
+        key, = file.key_stats.fields
+        assert (key["name"], key["type"]) == ("id", "INT NOT NULL")
+        assert file.min_key != file.max_key
+
+    raw = CommitMessage.deserialize(body)
+    assert raw.new_files_increment().new_files()[0].key_stats.fields is None
+
+    contexts = []
+    commit = table.new_batch_write_builder().new_commit()
+    commit.add_commit_callback(contexts.append)
+    commit.commit([restored])
+    commit.close()
+    entry, = contexts[0].commit_entries
+    assert entry.file.key_stats.fields == [key]
+    assert (entry.file.min_key, entry.file.max_key) == (file.min_key, file.max_key)
+    assert table.data_file_paths([entry]) == [restored.bucket_path() + "/" + file.file_name]
 
 
 def test_imported_partition_cannot_commit_to_an_unpartitioned_table(tmp_path):

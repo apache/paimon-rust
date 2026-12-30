@@ -1579,6 +1579,9 @@ def test_physical_manifest_readers(branch_tables):
             assert after.key_stats.max_values == before.key_stats.max_values
             assert after.value_stats.null_counts == []
             assert after.value_stats_cols == []
+            assert after.value_stats.fields == []
+            assert before.physical_columns == after.physical_columns
+            assert before.write_cols == after.write_cols
         assert read(arg)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):

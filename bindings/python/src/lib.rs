@@ -181,6 +181,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyBatchTableCommit>()?;
     m.add_class::<write::PyStreamTableCommit>()?;
     m.add_class::<write::PyCommitMessage>()?;
+    m.add_class::<write::PyWrittenFile>()?;
     m.add_class::<write::PyDataIncrement>()?;
     m.add_class::<write::PyCompactIncrement>()?;
     m.add_class::<write::PyTwoPhaseCommitMessage>()?;

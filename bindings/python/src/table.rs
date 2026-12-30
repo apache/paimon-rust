@@ -930,13 +930,12 @@ impl PyTable {
         name: &str,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
-        )?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        let table = self.native()?;
+        execute(py, async {
+            let entries =
+                paimon::table::internal::read_manifest(table, name, None, drop_stats).await?;
+            crate::commit_callback::manifest_entries(table, entries).await
+        })
     }
 
     fn data_file_paths(
@@ -985,17 +984,13 @@ impl PyTable {
         snapshot: &PySnapshot,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_snapshot_entries(
-                self.native()?,
-                &snapshot.inner,
-                drop_stats,
-            ),
-        )?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        let table = self.native()?;
+        execute(py, async {
+            let entries =
+                paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
+                    .await?;
+            crate::commit_callback::manifest_entries(table, entries).await
+        })
     }
 
     fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {

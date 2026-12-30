@@ -61,6 +61,11 @@ pub struct GlobalIndexBuildPlan {
     replacements: Vec<IndexManifestEntry>,
 }
 
+#[cfg(feature = "internal-api")]
+pub fn index_build_source(plan: &GlobalIndexBuildPlan) -> (&str, &TableSchema) {
+    (&plan.context.location, &plan.context.schema)
+}
+
 impl GlobalIndexBuildPlan {
     pub(crate) fn new(
         table: &Table,

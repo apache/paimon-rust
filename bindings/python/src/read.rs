@@ -136,7 +136,7 @@ pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSpli
 #[pyclass(name = "IndexedLookup", module = "pypaimon_rust")]
 pub struct PyIndexedLookup {
     inner: paimon::table::IndexedLookup,
-    partitions: SplitPartitions,
+    table: Arc<Table>,
 }
 
 #[pymethods]
@@ -167,11 +167,10 @@ impl PyIndexedLookup {
                 .map(|key| crate::predicate::py_to_datum(&key?, data_type))
                 .collect::<PyResult<Vec<_>>>()?
         };
-        let plan = crate::catalog::execute(py, self.inner.plan(values))?;
-        self.partitions
-            .capture_plan(plan)
-            .map(PyPlan::from)
-            .map_err(to_py_err)
+        crate::catalog::execute(py, async {
+            let plan = self.inner.plan(values).await?;
+            PyPlan::capture(&self.table, plan).await
+        })
     }
 }
 
@@ -352,7 +351,7 @@ impl PyReadBuilder {
         }
         Ok(PyIndexedLookup {
             inner: crate::catalog::execute(py, builder.new_indexed_lookup(key))?,
-            partitions: SplitPartitions::new(self.table.schema()).map_err(to_py_err)?,
+            table: self.table.clone(),
         })
     }
 
@@ -525,13 +524,20 @@ impl PyReadBuilder {
     /// Create a stateful Java-compatible stream scan. Its first plan resolves
     /// the start from `scan.mode`, so selectors need not resolve here.
     pub(crate) fn new_stream_scan(&self) -> PyResult<PyStreamTableScan> {
+        // The Python streaming API rejects batch-only scans at construction,
+        // even when a later restore would skip startup option resolution.
+        if self.table.schema().core_options().latest_delta() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "scan.mode 'latest-delta' is only supported for batch reads.",
+            ));
+        }
         Ok(PyStreamTableScan {
             scan: self
                 .table_scan()
                 .read_builder()?
                 .new_stream_scan()
                 .map_err(to_py_err)?,
-            partitions: SplitPartitions::new(self.table.schema()).map_err(to_py_err)?,
+            table: self.table.clone(),
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState::default())),
         })
     }
@@ -749,7 +755,7 @@ impl PyTableScan {
 #[pyclass(name = "StreamTableScan", module = "pypaimon_rust")]
 pub struct PyStreamTableScan {
     scan: StreamTableScan,
-    partitions: SplitPartitions,
+    table: Arc<Table>,
     bucket_filter: Arc<Mutex<PyBucketFilterState>>,
 }
 
@@ -827,7 +833,7 @@ impl PyStreamTableScan {
             .map(|filter| filter.clone_ref(py));
         let mut copy = Self {
             scan: self.scan.clone(),
-            partitions: self.partitions.clone(),
+            table: self.table.clone(),
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState {
                 filter,
                 error: None,
@@ -898,16 +904,18 @@ impl PyStreamTableScan {
 
     fn plan(&mut self, py: Python<'_>) -> PyResult<Option<PyPlan>> {
         let plan = py.detach(|| {
-            runtime()
-                .block_on(self.scan.plan())?
-                .map(|plan| self.partitions.capture_plan(plan))
-                .transpose()
+            runtime().block_on(async {
+                match self.scan.plan().await? {
+                    Some(plan) => PyPlan::capture(&self.table, plan).await.map(Some),
+                    None => Ok(None),
+                }
+            })
         });
         let error = self.bucket_filter.lock().unwrap().error.take();
         if let Some(error) = error {
             return Err(PyErr::from_value(error.into_bound(py).into_any()));
         }
-        plan.map(|plan| plan.map(PyPlan::from)).map_err(to_py_err)
+        plan.map_err(to_py_err)
     }
 }
 
@@ -1017,14 +1025,13 @@ impl PyTableScan {
             ));
         }
         py.detach(|| {
-            runtime()
-                .block_on(paimon::table::internal::plan_for_bucket_join(
-                    self.core_scan()?,
-                    bucket_count,
-                ))
-                .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                .map(PyPlan::from)
-                .map_err(to_py_err)
+            runtime().block_on(async {
+                let plan =
+                    paimon::table::internal::plan_for_bucket_join(self.core_scan()?, bucket_count)
+                        .await
+                        .map_err(to_py_err)?;
+                PyPlan::capture(&self.table, plan).await.map_err(to_py_err)
+            })
         })
     }
 
@@ -1033,12 +1040,12 @@ impl PyTableScan {
             return Err(PyValueError::new_err("MERGE requires a snapshot scan"));
         }
         py.detach(|| {
-            let scan = self.core_scan()?;
-            runtime()
-                .block_on(paimon::table::internal::plan_for_merge(&scan))
-                .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                .map(PyPlan::from)
-                .map_err(to_py_err)
+            runtime().block_on(async {
+                let plan = paimon::table::internal::plan_for_merge(&self.core_scan()?)
+                    .await
+                    .map_err(to_py_err)?;
+                PyPlan::capture(&self.table, plan).await.map_err(to_py_err)
+            })
         })
     }
 
@@ -1055,12 +1062,8 @@ impl PyTableScan {
         }
         py.detach(|| {
             runtime().block_on(async {
-                self.core_scan()?
-                    .plan_all()
-                    .await
-                    .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                    .map(PyPlan::from)
-                    .map_err(to_py_err)
+                let plan = self.core_scan()?.plan_all().await.map_err(to_py_err)?;
+                PyPlan::capture(&self.table, plan).await.map_err(to_py_err)
             })
         })
     }
@@ -1068,10 +1071,18 @@ impl PyTableScan {
     /// Return filtered file metadata before split packing or row selection.
     fn plan_files(&self, py: Python<'_>) -> PyResult<PyFileScanPlan> {
         py.detach(|| {
-            runtime()
-                .block_on(self.file_scan()?.plan_files())
-                .map(|inner| PyFileScanPlan { inner })
-                .map_err(to_py_err)
+            runtime().block_on(async {
+                let plan = self.file_scan()?.plan_files().await.map_err(to_py_err)?;
+                Ok(PyFileScanPlan {
+                    snapshot_id: plan.snapshot_id(),
+                    files: crate::commit_callback::manifest_entries(
+                        &self.table,
+                        plan.files().to_vec(),
+                    )
+                    .await
+                    .map_err(to_py_err)?,
+                })
+            })
         })
     }
 
@@ -1119,10 +1130,9 @@ impl PyTableScan {
                         .await
                     }
                     None => self.core_scan()?.plan().await,
-                };
-                plan.and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                    .map(PyPlan::from)
-                    .map_err(to_py_err)
+                }
+                .map_err(to_py_err)?;
+                PyPlan::capture(&self.table, plan).await.map_err(to_py_err)
             })
         })
     }
@@ -1331,6 +1341,17 @@ impl PyTableRead {
         Ok(builder)
     }
 
+    fn read_parallelism(&self, explicit: Option<usize>) -> PyResult<Option<usize>> {
+        if explicit.is_some() {
+            return Ok(explicit);
+        }
+        self.table
+            .schema()
+            .core_options()
+            .read_parallelism()
+            .map_err(to_py_err)
+    }
+
     fn configured_read(&self) -> PyResult<TableRead<'_>> {
         let read = self.builder(&self.table)?.new_read().map_err(to_py_err)?;
         Ok(if self.for_merge {
@@ -1371,6 +1392,7 @@ impl PyTableRead {
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
             let read = self.configured_read()?;
+            let parallelism = self.read_parallelism(parallelism)?;
             let (read, parallelism) = if let Some(workers) = parallelism {
                 (read, workers)
             } else {
@@ -1477,7 +1499,7 @@ impl PyTableRead {
         let plans: Vec<_> = plans.iter().map(|plan| &plan.inner).collect();
         let streams = py.detach(|| {
             let mut read = self.configured_read()?.with_ordered(true);
-            if let Some(workers) = parallelism {
+            if let Some(workers) = self.read_parallelism(parallelism)? {
                 read = read.with_parallelism(workers).map_err(to_py_err)?;
             }
             runtime()
@@ -1743,17 +1765,25 @@ pub struct PyPlan {
 
 #[pyclass(name = "FileScanPlan", module = "pypaimon_rust", frozen)]
 pub struct PyFileScanPlan {
-    inner: paimon::table::FileScanPlan,
+    snapshot_id: Option<i64>,
+    files: Vec<crate::commit_callback::PyManifestEntry>,
 }
 
 #[pymethods]
 impl PyFileScanPlan {
     fn snapshot_id(&self) -> Option<i64> {
-        self.inner.snapshot_id()
+        self.snapshot_id
     }
 
     fn files(&self) -> Vec<crate::commit_callback::PyManifestEntry> {
-        self.inner.files().iter().cloned().map(Into::into).collect()
+        self.files.clone()
+    }
+}
+
+impl PyPlan {
+    async fn capture(table: &Table, mut plan: paimon::table::Plan) -> paimon::Result<Self> {
+        paimon::table::internal::capture_plan(table, &mut plan).await?;
+        Ok(Self::from(plan))
     }
 }
 
@@ -2126,13 +2156,41 @@ impl PyRowIdPlan {
         })
     }
 
-    /// Resolve a legacy split by identity and return the original captured group.
+    /// Match a split or its physical identity and return the original captured group.
+    #[pyo3(signature = (partition, bucket=None, files=None))]
     fn for_split(
         &self,
-        partition: &Bound<'_, PyBytes>,
-        bucket: i32,
-        files: std::collections::HashSet<String>,
+        partition: &Bound<'_, PyAny>,
+        bucket: Option<i32>,
+        files: Option<std::collections::HashSet<String>>,
     ) -> PyResult<Self> {
+        let (partition, bucket, files) = match (bucket, files) {
+            (Some(bucket), Some(files)) => (partition.extract::<Vec<u8>>()?, bucket, files),
+            (None, None) => {
+                let split = partition.extract::<PyRef<'_, PySplit>>()?;
+                let split = &split.inner;
+                let names: std::collections::HashSet<_> = split
+                    .data_files()
+                    .iter()
+                    .map(|file| file.file_name.clone())
+                    .collect();
+                if names.len() != split.data_files().len() {
+                    return Err(PyValueError::new_err(
+                        "Split is not a complete captured row-ID group",
+                    ));
+                }
+                (
+                    split.partition().to_serialized_bytes(),
+                    split.bucket(),
+                    names,
+                )
+            }
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "Expected a split or partition, bucket and files",
+                ))
+            }
+        };
         let mut matches = self
             .inner
             .groups()
@@ -2145,7 +2203,7 @@ impl PyRowIdPlan {
                         .data_files()
                         .iter()
                         .all(|file| files.contains(&file.file_name))
-                    && split.partition().to_serialized_bytes() == partition.as_bytes()
+                    && split.partition().to_serialized_bytes() == partition
             });
         match (matches.next(), matches.next()) {
             (Some((index, _)), None) => self.for_group(index),
@@ -2231,6 +2289,8 @@ impl PyRowIdPlan {
 pub struct PySplitFile {
     path: String,
     file_size: i64,
+    row_count: i64,
+    schema_id: i64,
 }
 
 #[pyclass(name = "Split", module = "pypaimon_rust")]
@@ -2293,8 +2353,22 @@ impl PySplit {
     fn partition_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.inner.partition().to_serialized_bytes())
     }
+    fn partition_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let fields =
+            paimon::table::internal::split_partition_fields(&self.inner).ok_or_else(|| {
+                PyValueError::new_err(
+                    "Partition fields require the source schema when decoding a split",
+                )
+            })?;
+        Ok(pythonize::pythonize(py, &fields)?)
+    }
     fn data_files(&self) -> Vec<crate::commit_callback::PyDataFileMeta> {
-        crate::commit_callback::data_files(self.inner.data_files())
+        paimon::table::internal::split_data_files(&self.inner)
+            .map(|(file, columns)| crate::commit_callback::PyDataFileMeta {
+                inner: file.clone(),
+                columns,
+            })
+            .collect()
     }
     fn deletion_files(&self) -> Option<Vec<Option<SplitDeletion>>> {
         self.inner.data_deletion_files().map(|files| {
@@ -2330,6 +2404,8 @@ impl PySplit {
             .map(|file| PySplitFile {
                 path: self.inner.data_file_path(file),
                 file_size: file.file_size,
+                row_count: file.row_count,
+                schema_id: file.schema_id,
             })
             .collect()
     }
@@ -2337,6 +2413,11 @@ impl PySplit {
     /// Sum of known data file sizes in bytes, including whole files for row selections.
     fn total_size(&self) -> u64 {
         self.inner.total_size()
+    }
+
+    /// Estimate selected bytes using the same policy as Plan.split_by_size.
+    fn estimated_size(&self) -> u64 {
+        plan_distribution::estimated_size(&self.inner)
     }
 
     /// Named partition values in key order, or an empty dict for unpartitioned splits.
@@ -2369,8 +2450,21 @@ impl PySplit {
 
     /// Serialize to Java SplitSerializer v1, using IndexedSplit for row ranges.
     /// Preserves the streaming flag for physical change-event reads.
-    fn serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let bytes = self.inner.serialize_split_v1().map_err(to_py_err)?;
+    #[pyo3(signature = (*, include_scores=true))]
+    fn serialize<'py>(
+        &self,
+        py: Python<'py>,
+        include_scores: bool,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let scores = if include_scores {
+            self.inner.scores()
+        } else {
+            None
+        };
+        let bytes = self
+            .inner
+            .serialize_split_v1_with_scores(scores)
+            .map_err(to_py_err)?;
         Ok(PyBytes::new(py, &bytes))
     }
 
@@ -2380,7 +2474,7 @@ impl PySplit {
     /// This is deliberately separate from the constructor used by pickle:
     /// pickle bytes are an opaque Rust JSON encoding, while this method accepts
     /// Java/Python-compatible DataSplit and IndexedSplit frames, including scores.
-    /// Pass the source schema to enable partition() on partitioned splits.
+    /// Pass the source schema to recover typed partition and file metadata.
     #[staticmethod]
     #[pyo3(signature = (state, *, schema=None))]
     fn deserialize(
@@ -2389,9 +2483,11 @@ impl PySplit {
     ) -> PyResult<Self> {
         let mut inner = DataSplit::deserialize_split_v1(state.as_bytes()).map_err(to_py_err)?;
         if let Some(schema) = schema {
-            SplitPartitions::new(&schema.inner)
-                .and_then(|partitions| partitions.capture(&mut inner))
-                .map_err(to_py_err)?;
+            paimon::table::internal::capture_split_schema(
+                &schema.inner,
+                std::slice::from_mut(&mut inner),
+            )
+            .map_err(to_py_err)?;
         }
         Ok(Self { inner })
     }

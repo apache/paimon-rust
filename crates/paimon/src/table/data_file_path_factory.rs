@@ -21,7 +21,7 @@ use super::external_path::ExternalPathProvider;
 use super::Table;
 use crate::spec::{
     bucket_path_under, data_file_path, relative_bucket_path, BinaryRow, CoreOptions, ManifestEntry,
-    PartitionComputer,
+    PartitionComputer, TableSchema,
 };
 use crate::Result;
 use std::collections::hash_map::Entry;
@@ -45,7 +45,7 @@ impl Table {
         &self,
         entries: impl IntoIterator<Item = &'a ManifestEntry>,
     ) -> Result<Vec<String>> {
-        let paths = BucketPaths::new(self)?;
+        let paths = BucketPaths::for_schema(self.location(), self.schema())?;
         let mut parents = HashMap::new();
         entries
             .into_iter()
@@ -68,12 +68,13 @@ impl Table {
     }
 
     pub(super) fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
-        BucketPaths::new(self)?.resolve(partition, bucket)
+        BucketPaths::new(self.data_file_location(), self.schema())?.resolve(partition, bucket)
     }
 }
 
-pub(super) struct BucketPaths<'a> {
-    table: &'a Table,
+/// The data directory and partition rules, independent of the table's FileIO.
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BucketPaths {
     location: String,
     computer: Option<PartitionComputer>,
 }
@@ -96,7 +97,14 @@ pub(super) fn partition_computer(
 
 /// Check serialized worker input before resolving a path or importing an unpartitioned commit.
 pub fn validate_unpartitioned_input(table: &Table, partition: &[u8]) -> Result<()> {
-    if table.schema().partition_keys().is_empty() && !super::source::is_empty_partition(partition) {
+    if table.schema().partition_keys().is_empty() {
+        validate_empty_partition(partition)?;
+    }
+    Ok(())
+}
+
+fn validate_empty_partition(partition: &[u8]) -> Result<()> {
+    if !super::source::is_empty_partition(partition) {
         return Err(crate::Error::DataInvalid {
             message: "A non-empty partition requires a partitioned schema".into(),
             source: None,
@@ -105,20 +113,27 @@ pub fn validate_unpartitioned_input(table: &Table, partition: &[u8]) -> Result<(
     Ok(())
 }
 
-impl<'a> BucketPaths<'a> {
-    pub(super) fn new(table: &'a Table) -> Result<Self> {
-        Ok(Self {
-            table,
-            location: table.data_file_location(),
-            computer: partition_computer(table.schema())?,
-        })
+impl BucketPaths {
+    pub fn for_schema(location: &str, schema: &TableSchema) -> Result<Self> {
+        let root = data_file_path(location, schema.core_options().data_file_path_directory());
+        Self::new(java_file_path(&root), schema)
+    }
+
+    fn new(location: String, schema: &TableSchema) -> Result<Self> {
+        let computer = partition_computer(schema)?;
+        Ok(Self { location, computer })
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub fn partition_fields(&self) -> &[crate::spec::DataField] {
+        self.computer.as_ref().map_or(&[], |c| &c.partition_fields)
     }
 
     fn partition(&self, bytes: &[u8]) -> Result<Option<(&PartitionComputer, BinaryRow)>> {
         match &self.computer {
             Some(computer) => Ok(Some((computer, BinaryRow::from_serialized_bytes(bytes)?))),
             None => {
-                validate_unpartitioned_input(self.table, bytes)?;
+                validate_empty_partition(bytes)?;
                 Ok(None)
             }
         }
@@ -140,18 +155,20 @@ impl<'a> BucketPaths<'a> {
     }
 
     #[cfg(feature = "internal-api")]
-    pub(super) fn relative(&self, partition: &[u8], bucket: i32) -> Result<String> {
+    pub(super) fn relative(
+        &self,
+        partition: &[u8],
+        bucket: i32,
+        directory: Option<&str>,
+    ) -> Result<String> {
         Ok(relative_bucket_path(
             &self.partition_path(partition)?,
             bucket,
-            self.table
-                .schema()
-                .core_options()
-                .data_file_path_directory(),
+            directory,
         ))
     }
 
-    pub(super) fn resolve(&self, partition: &[u8], bucket: i32) -> Result<String> {
+    pub fn resolve(&self, partition: &[u8], bucket: i32) -> Result<String> {
         Ok(bucket_path_under(
             &self.location,
             &self.partition_path(partition)?,

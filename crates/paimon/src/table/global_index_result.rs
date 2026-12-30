@@ -205,6 +205,12 @@ impl GlobalIndexResult {
                 }
             })
             .collect::<crate::Result<Vec<_>>>()?;
+        #[cfg(feature = "internal-api")]
+        let splits = {
+            let mut splits = splits;
+            super::internal::capture_split_schema(table.schema(), &mut splits)?;
+            splits
+        };
         Ok(Self {
             selection: GlobalIndexSelection::Splits {
                 splits,

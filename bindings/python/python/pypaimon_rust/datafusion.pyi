@@ -115,6 +115,7 @@ from . import (
     VindexVectorGlobalIndexReader as VindexVectorGlobalIndexReader,
     WhenMatched as WhenMatched,
     WhenNotMatched as WhenNotMatched,
+    WrittenFile as WrittenFile,
 )
 
 ArrowTypeLike: TypeAlias = Union[pyarrow.DataType, pyarrow.Field, str]
