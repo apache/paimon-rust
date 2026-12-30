@@ -1934,11 +1934,22 @@ impl PyBatchTableCommit {
             .messages(messages, "plan_row_id_rewrite", false)?;
         let plan = py
             .detach(|| {
-                runtime().block_on(
-                    self.context
+                runtime().block_on(async {
+                    let mut plan = self
+                        .context
                         .inner
-                        .plan_row_id_rewrite(&messages, &snapshot.inner),
-                )
+                        .plan_row_id_rewrite(&messages, &snapshot.inner)
+                        .await?;
+                    if let Some(plan) = &mut plan {
+                        for group in &mut plan.groups {
+                            for scan in [&mut group.staged, &mut group.current] {
+                                paimon::table::internal::capture_plan(&self.context.table, scan)
+                                    .await?;
+                            }
+                        }
+                    }
+                    Ok(plan)
+                })
             })
             .map_err(to_py_err)?;
         let Some(plan) = plan else { return Ok(None) };

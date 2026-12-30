@@ -1753,10 +1753,9 @@ impl PyFileScanPlan {
 }
 
 impl PyPlan {
-    async fn capture(table: &Table, plan: paimon::table::Plan) -> paimon::Result<Self> {
-        paimon::table::internal::capture_plan(table, plan)
-            .await
-            .map(Self::from)
+    async fn capture(table: &Table, mut plan: paimon::table::Plan) -> paimon::Result<Self> {
+        paimon::table::internal::capture_plan(table, &mut plan).await?;
+        Ok(Self::from(plan))
     }
 }
 
@@ -2211,6 +2210,15 @@ impl PySplit {
     fn partition_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.inner.partition().to_serialized_bytes())
     }
+    fn partition_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let fields =
+            paimon::table::internal::split_partition_fields(&self.inner).ok_or_else(|| {
+                PyValueError::new_err(
+                    "Partition fields require the source schema when decoding a split",
+                )
+            })?;
+        Ok(pythonize::pythonize(py, &fields)?)
+    }
     fn data_files(&self) -> Vec<crate::commit_callback::PyDataFileMeta> {
         paimon::table::internal::split_data_files(&self.inner)
             .map(|(file, columns)| crate::commit_callback::PyDataFileMeta {
@@ -2303,7 +2311,7 @@ impl PySplit {
     /// This is deliberately separate from the constructor used by pickle:
     /// pickle bytes are an opaque Rust JSON encoding, while this method accepts
     /// Java/Python-compatible DataSplit and IndexedSplit frames, including scores.
-    /// Pass the source schema to enable partition() on partitioned splits.
+    /// Pass the source schema to recover typed partition and file metadata.
     #[staticmethod]
     #[pyo3(signature = (state, *, schema=None))]
     fn deserialize(
@@ -2312,9 +2320,11 @@ impl PySplit {
     ) -> PyResult<Self> {
         let mut inner = DataSplit::deserialize_split_v1(state.as_bytes()).map_err(to_py_err)?;
         if let Some(schema) = schema {
-            SplitPartitions::new(&schema.inner)
-                .and_then(|partitions| partitions.capture(&mut inner))
-                .map_err(to_py_err)?;
+            paimon::table::internal::capture_split_schema(
+                &schema.inner,
+                std::slice::from_mut(&mut inner),
+            )
+            .map_err(to_py_err)?;
         }
         Ok(Self { inner })
     }

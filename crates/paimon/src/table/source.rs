@@ -586,7 +586,7 @@ pub struct DataSplit {
     /// The reader and the Java wire format only use the binary partition.
     #[cfg(feature = "internal-api")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) partition_spec: Option<Arc<Vec<(String, String)>>>,
+    pub(super) partition_spec: Option<Arc<super::internal::SplitPartition>>,
     /// Only the schema versions used by this split travel with binding pickles.
     #[cfg(feature = "internal-api")]
     #[serde(default, skip_serializing_if = "Option::is_none")]

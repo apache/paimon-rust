@@ -30,7 +30,7 @@ use std::sync::Arc;
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileColumns {
     pub keys: Vec<crate::spec::DataField>,
-    pub values: Vec<String>,
+    pub values: Option<Vec<String>>,
     fields: HashMap<String, crate::spec::DataField>,
 }
 
@@ -44,19 +44,31 @@ impl FileColumns {
         if let Some(columns) = schemas.get(&schema_id) {
             return Ok(columns.clone());
         }
-        let historical;
-        let schema = if table.schema().id() == schema_id {
-            table.schema()
+        let columns = if table.schema().id() == schema_id {
+            Some(Arc::new(Self::from_schema(table.schema())?))
+        } else if let Some(schema) = table.schema_manager().schema_if_exists(schema_id).await? {
+            Some(Arc::new(Self::from_schema(&schema)?))
         } else {
-            // A catalog can supply a branch schema without the older schema files.
-            // Keep raw metadata for unknown versions to avoid mislabeling renamed fields.
-            let Some(schema) = table.schema_manager().schema_if_exists(schema_id).await? else {
-                schemas.insert(schema_id, None);
-                return Ok(None);
-            };
-            historical = schema;
-            historical.as_ref()
+            Self::keys_only(table.schema())
         };
+        schemas.insert(schema_id, columns.clone());
+        Ok(columns)
+    }
+
+    // Primary-key types are stable across schema versions. Never infer historical
+    // value columns from the scan schema when the file schema is unavailable.
+    pub(super) fn keys_only(schema: &crate::spec::TableSchema) -> Option<Arc<Self>> {
+        let keys = schema.data_file_fields(Some(&schema.trimmed_primary_keys()));
+        (!keys.is_empty()).then(|| {
+            Arc::new(Self {
+                keys,
+                values: None,
+                fields: HashMap::new(),
+            })
+        })
+    }
+
+    pub(super) fn from_schema(schema: &crate::spec::TableSchema) -> crate::Result<Self> {
         let mut fields = schema
             .fields()
             .iter()
@@ -71,21 +83,22 @@ impl FileColumns {
             fields.insert(metadata.name().to_owned(), metadata.clone());
             values.push(metadata);
         }
-        let columns = Some(Arc::new(Self {
+        Ok(Self {
             fields,
             keys,
-            values: values
-                .into_iter()
-                .map(|field| field.name().to_owned())
-                .collect(),
-        }));
-        schemas.insert(schema_id, columns.clone());
-        Ok(columns)
+            values: Some(
+                values
+                    .into_iter()
+                    .map(|field| field.name().to_owned())
+                    .collect(),
+            ),
+        })
     }
 
     pub fn project(&self, names: Option<&[String]>) -> Vec<&crate::spec::DataField> {
         names
-            .unwrap_or(&self.values)
+            .or(self.values.as_deref())
+            .unwrap_or_default()
             .iter()
             .filter_map(|name| self.fields.get(name))
             .collect()

@@ -248,7 +248,7 @@ impl PyDataFileMeta {
         self.inner
             .write_cols
             .clone()
-            .or_else(|| self.columns.as_ref().map(|columns| columns.values.clone()))
+            .or_else(|| self.columns.as_ref()?.values.clone())
     }
 
     #[getter]
@@ -289,7 +289,11 @@ impl PyDataFileMeta {
 
     #[getter]
     fn value_stats(&self) -> PyResult<PyBinaryTableStats> {
-        let fields = if let Some(columns) = &self.columns {
+        let fields = if let Some(columns) = self
+            .columns
+            .as_ref()
+            .filter(|columns| columns.values.is_some())
+        {
             let stats = self.inner.value_stats_cols.as_deref();
             let projected = columns.project(stats.or(self.inner.write_cols.as_deref()));
             if stats.is_some_and(|names| names.len() != projected.len()) {

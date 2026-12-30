@@ -593,25 +593,39 @@ pub async fn prepare_commit_with_identifier(
 /// Resolve named partitions with the schema and options used by the scan.
 /// Only the resulting values travel with a split, never a table or its credentials.
 #[derive(Clone)]
-pub struct SplitPartitions(Option<crate::spec::PartitionComputer>);
+pub struct SplitPartitions {
+    computer: Option<crate::spec::PartitionComputer>,
+    fields: std::sync::Arc<[crate::spec::DataField]>,
+}
+
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SplitPartition {
+    fields: std::sync::Arc<[crate::spec::DataField]>,
+    values: Vec<(String, String)>,
+}
 
 impl SplitPartitions {
     pub fn new(schema: &crate::spec::TableSchema) -> crate::Result<Self> {
-        if schema.partition_keys().is_empty() {
-            return Ok(Self(None));
-        }
         let options = schema.core_options();
-        Ok(Self(Some(crate::spec::PartitionComputer::new(
-            schema.partition_keys(),
-            schema.fields(),
-            options.partition_default_name(),
-            options.legacy_partition_name(),
-        )?)))
+        let computer = if schema.partition_keys().is_empty() {
+            None
+        } else {
+            Some(crate::spec::PartitionComputer::new(
+                schema.partition_keys(),
+                schema.fields(),
+                options.partition_default_name(),
+                options.legacy_partition_name(),
+            )?)
+        };
+        Ok(Self {
+            computer,
+            fields: schema.partition_fields().into(),
+        })
     }
 
     /// Partition names and formatted values in schema order.
     pub fn values(&self, row: &crate::spec::BinaryRow) -> crate::Result<Vec<(String, String)>> {
-        match &self.0 {
+        match &self.computer {
             Some(computer) => computer.generate_part_values(row),
             None if row.arity() == 0 => Ok(Vec::new()),
             None => Err(crate::Error::DataInvalid {
@@ -621,10 +635,13 @@ impl SplitPartitions {
         }
     }
 
-    pub fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
+    fn capture(&self, split: &mut super::DataSplit) -> crate::Result<()> {
         let values = self.values(split.partition())?;
         if !values.is_empty() {
-            split.partition_spec = Some(values.into());
+            split.partition_spec = Some(std::sync::Arc::new(SplitPartition {
+                fields: self.fields.clone(),
+                values,
+            }));
         }
         Ok(())
     }
@@ -632,11 +649,43 @@ impl SplitPartitions {
 
 pub(super) type SplitFileColumns = std::collections::BTreeMap<i64, std::sync::Arc<FileColumns>>;
 
+/// Rebuild typed metadata for Java split frames and primary-key search results
+/// when only the supplied schema is available. This never reads schema files.
+pub fn capture_split_schema(
+    schema: &crate::spec::TableSchema,
+    splits: &mut [super::DataSplit],
+) -> crate::Result<()> {
+    let partitions = SplitPartitions::new(schema)?;
+    if splits.is_empty() {
+        return Ok(());
+    }
+    let current = std::sync::Arc::new(FileColumns::from_schema(schema)?);
+    let keys = FileColumns::keys_only(schema);
+    for split in splits {
+        partitions.capture(split)?;
+        let mut columns = SplitFileColumns::new();
+        for file in split.data_files() {
+            if file.schema_id == schema.id() {
+                columns
+                    .entry(file.schema_id)
+                    .or_insert_with(|| current.clone());
+            } else if let Some(keys) = &keys {
+                columns
+                    .entry(file.schema_id)
+                    .or_insert_with(|| keys.clone());
+            }
+        }
+        if !columns.is_empty() {
+            split.file_columns = Some(columns.into());
+        }
+    }
+    Ok(())
+}
+
 /// Attach partition values and the file schemas needed to inspect a plan on a worker.
 /// The splits retain neither the table nor its options.
-pub async fn capture_plan(table: &Table, mut plan: super::Plan) -> crate::Result<super::Plan> {
-    capture_splits(table, &mut plan.splits).await?;
-    Ok(plan)
+pub async fn capture_plan(table: &Table, plan: &mut super::Plan) -> crate::Result<()> {
+    capture_splits(table, &mut plan.splits).await
 }
 
 async fn capture_splits<'a>(
@@ -661,7 +710,7 @@ async fn capture_splits<'a>(
 }
 
 /// Return planned files together with the schema used for their statistics.
-/// Splits decoded from Java frames carry only the raw file metadata.
+/// Java frames without a source schema carry only the raw file metadata.
 pub fn split_data_files(
     split: &super::DataSplit,
 ) -> impl Iterator<
@@ -684,7 +733,22 @@ pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> 
     if split.partition().arity() == 0 {
         Some(&[])
     } else {
-        split.partition_spec.as_deref().map(Vec::as_slice)
+        split
+            .partition_spec
+            .as_ref()
+            .map(|part| part.values.as_slice())
+    }
+}
+
+/// Typed fields for the binary partition row, before path formatting.
+pub fn split_partition_fields(split: &super::DataSplit) -> Option<&[crate::spec::DataField]> {
+    if split.partition().arity() == 0 {
+        Some(&[])
+    } else {
+        split
+            .partition_spec
+            .as_ref()
+            .map(|part| part.fields.as_ref())
     }
 }
 

@@ -90,7 +90,11 @@ def test_format_split_keeps_the_planned_partition_and_file(tmp_path):
     assert decoded.files()[0].path == file.path
     with pytest.raises(ValueError, match="schema"):
         decoded.partition()
+    with pytest.raises(ValueError, match="schema"):
+        decoded.partition_fields()
     decoded = Split.deserialize(wire, schema=table.schema())
+    assert decoded.partition_fields() == restored.partition_fields() == split.partition_fields()
+    assert [field["name"] for field in decoded.partition_fields()] == ["pt"]
     assert decoded.partition() == split.partition()
     assert decoded.serialize() == wire
 
@@ -117,6 +121,7 @@ def test_unpartitioned_format_file(tmp_path):
     [file] = split.files()
     assert (file.path, file.file_size) == (str(path), path.stat().st_size)
     assert split.partition() == {}
+    assert split.partition_fields() == []
     assert Split.deserialize(split.serialize()).partition() == {}
 
 
@@ -162,6 +167,37 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
             for file in part.data_files():
                 assert file.physical_columns == ["id", "dt", "hr"]
                 assert [field["name"] for field in file.value_stats.fields] == ["id", "dt", "hr"]
+
+
+def test_java_split_restores_partition_and_trimmed_key_fields(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (pt INT, id BIGINT, v STRING, PRIMARY KEY (pt, id)) "
+            "PARTITIONED BY (pt) WITH ('bucket'='1')")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (2, 7, 'x'), (2, 9, 'y')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    split, = table.new_read_builder().new_scan().plan().splits()
+    wire = split.serialize()
+    raw, = Split.deserialize(wire).data_files()
+    assert raw.key_stats.fields is None
+    restored = Split.deserialize(wire, schema=table.schema())
+    for current in (split, restored, pickle.loads(pickle.dumps(restored))):
+        assert current.serialize() == wire
+        assert current.partition() == {"pt": "2"}
+        pt, = current.partition_fields()
+        assert (pt["name"], pt["type"]) == ("pt", "INT NOT NULL")
+        file, = current.data_files()
+        key, = file.key_stats.fields
+        assert (key["name"], key["type"]) == ("id", "BIGINT NOT NULL")
+        assert file.physical_columns == ["pt", "id", "v"]
+        assert (file.min_key, file.max_key) == (raw.min_key, raw.max_key)
+    ctx.sql("ALTER TABLE paimon.db.t ADD COLUMN extra INT")
+    later = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    old, = Split.deserialize(wire, schema=later.schema()).data_files()
+    assert old.key_stats.fields == file.key_stats.fields
+    assert old.physical_columns is None
+    assert old.value_stats.fields is None
 
 
 def test_plan_captures_each_files_schema_before_worker_handoff(tmp_path):
@@ -214,12 +250,13 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
 
     def text():
-        return table.new_full_text_search_builder().with_query("body", "text").with_limit(5)
+        return table.new_full_text_search_builder().with_query("body", '{"match":{"query":"text"}}').with_limit(5)
 
     def partitions(scan):
         plan = pickle.loads(pickle.dumps(scan.scan()))
         splits = [source.data_split() for source in plan.splits()]
         for split in splits:
+            assert [field["name"] for field in split.partition_fields()] == ["pt"]
             for file in split.data_files():
                 assert [field["name"] for field in file.key_stats.fields] == ["id"]
         return sorted(split.partition()["pt"] for split in splits)
@@ -228,6 +265,12 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
               .with_query_vector([1, 2]).with_limit(5))
     assert partitions(vector.new_vector_search_scan()) == ["a", "b"]
     assert partitions(text().new_full_text_scan()) == ["a", "b"]
+    for result in (vector.execute(), text().execute()):
+        selected = pickle.loads(pickle.dumps(result)).data_splits()
+        assert selected
+        for split in selected:
+            assert [field["name"] for field in split.partition_fields()] == ["pt"]
+            assert [field["name"] for field in split.data_files()[0].key_stats.fields] == ["id"]
 
     pt = {"method": "equal", "field": "pt", "literals": ["a"]}
     folded = {"method": "notIn", "field": "id", "literals": [1, None]}
