@@ -38,13 +38,76 @@ def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
          WhenMatched.update({"a": A.literal(0)})],
         [WhenNotMatched({"a": A.source_column("new")}, "s.key > 0")],
     )
-    assert plan.update_columns == ["b", "a"]
-    assert plan.update_target == ["_ROW_ID", "id", "a", "b", "limit"]
-    assert plan.update_source == ["key", "flag", "val"]
-    assert plan.delete_target == ["_ROW_ID", "id", "limit"]
-    assert plan.delete_source == ["key", "flag"]
-    assert plan.insert_source == ["key", "new"]
+    assert plan.updates.output_schema.names == ["_ROW_ID", "b", "a"]
+    assert plan.updates.target_columns == ["_ROW_ID", "id", "a", "b", "limit"]
+    assert plan.updates.source_columns == ["key", "flag", "val"]
+    assert plan.deletes.target_columns == ["_ROW_ID", "id", "limit"]
+    assert plan.deletes.source_columns == ["key", "flag"]
+    assert plan.inserts.target_columns == ["id"]
+    assert plan.inserts.source_columns == ["key", "new"]
     assert plan.source_projection == ["key", "flag", "val", "new"]
+
+
+def test_merge_projections_drive_prejoined_execution():
+    from pypaimon_rust.datafusion import (
+        MergeAssignment as A, MergeBatchExecution, MergePlan, MergeProjection, WhenMatched, WhenNotMatched,
+    )
+
+    value = pa.field("value", pa.int32(), nullable=False, metadata={"field": "keep"})
+    target = pa.schema([("id", pa.int64()), value], metadata={"table": "keep"})
+    matched = [WhenMatched.update({"value": A.source_column("v")}, "s.v > 0"), WhenMatched.delete()]
+    inserts = [WhenNotMatched({"id": A.source_column("k"), "value": A.source_column("v")})]
+    plan = MergePlan.for_join(target, ["k", "v", "unused"], {"id": "k"}, matched, inserts)
+    row_id = pa.field("_ROW_ID", pa.int64(), nullable=False)
+    assert isinstance(plan.updates, MergeProjection)
+    assert plan.updates.output_schema.equals(pa.schema([row_id, value]), check_metadata=True)
+    assert plan.deletes.output_schema == pa.schema([row_id])
+    assert plan.inserts.output_schema.equals(target, check_metadata=True)
+    assert plan.inserts.target_columns == ["id"]
+    assert plan.deletes.source_columns == ["k", "v"]
+    assert plan.source_projection == ["k", "v"]
+
+    joined = pa.table({"t._ROW_ID": [10, 11], "t.id": [1, 2], "s.k": [1, 2],
+                       "s.v": pa.array([3, -1], pa.int32())})
+    source = pa.table({"s.k": [42], "s.v": pa.array([8], pa.int32())})
+    updated = MergeBatchExecution.for_updates(
+        input_schema=joined.schema, output_schema=plan.updates.output_schema, when_matched=matched,
+    ).execute(joined)
+    deleted = MergeBatchExecution.for_deletes(input_schema=joined.schema, when_matched=matched).execute(joined)
+    inserted = MergeBatchExecution.for_inserts(
+        input_schema=source.schema, output_schema=plan.inserts.output_schema, when_not_matched=inserts,
+    ).execute(source)
+    for rows, projection in [(updated, plan.updates), (deleted, plan.deletes), (inserted, plan.inserts)]:
+        assert rows.schema.equals(projection.output_schema, check_metadata=True)
+    assert updated.to_pylist() == [{"_ROW_ID": 10, "value": 3}]
+    assert deleted.to_pylist() == [{"_ROW_ID": 11}]
+    assert inserted.to_pylist() == [{"id": 42, "value": 8}]
+
+
+def test_merge_plan_omits_inactive_branches():
+    from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched, WhenNotMatched
+
+    schema = pa.schema([("a", pa.int32()), ("b", pa.int64())])
+    update = MergePlan.for_self_merge(schema, [WhenMatched.update({"b": A.literal(1)})])
+    assert update.deletes is update.inserts is None
+    assert update.updates.target_columns == ["_ROW_ID"]
+    delete = MergePlan.for_join(schema, ["k"], {"a": "k"}, [WhenMatched.delete()], [])
+    assert delete.updates is delete.inserts is None
+    insert = MergePlan.for_join(schema, ["k", "v"], {"a": "k"}, [],
+                                [WhenNotMatched({"b": A.source_column("v")})])
+    assert insert.updates is insert.deletes is None
+    assert insert.inserts.source_columns == ["k", "v"]
+
+
+def test_merge_empty_update_still_precedes_delete():
+    from pypaimon_rust import MergeBatchExecution, MergePlan, WhenMatched
+
+    matched = [WhenMatched.update({}, "t.v = 1"), WhenMatched.delete()]
+    plan = MergePlan.for_self_merge(pa.schema([("v", pa.int64())]), matched)
+    assert plan.updates is None
+    assert plan.deletes.target_columns == ["_ROW_ID", "v"]
+    batch = pa.table({"t._ROW_ID": [10, 11], "t.v": [1, 2]})
+    assert MergeBatchExecution.for_deletes(batch.schema, matched).execute(batch).to_pylist() == [{"_ROW_ID": 11}]
 
 
 def test_merge_plan_validates_references_at_planning_time():
@@ -55,6 +118,7 @@ def test_merge_plan_validates_references_at_planning_time():
         ({}, WhenMatched.delete(), "join keys"),
         ({"missing": "k"}, WhenMatched.delete(), "target column"),
         ({"id": "missing"}, WhenMatched.delete(), "source column"),
+        ({"id": "k"}, WhenMatched.update({}, "s.missing > 1"), "source column"),
         ({"id": "k"}, WhenMatched.update({"v": A.source_column("missing")}), "source column"),
         ({"id": "k"}, WhenMatched.delete("t.missing > 1"), "target column"),
     ]:
@@ -65,13 +129,20 @@ def test_merge_plan_validates_references_at_planning_time():
 
 
 def test_merge_join_can_target_virtual_row_id():
-    from pypaimon_rust import MergePlan, WhenMatched, WhenNotMatched, MergeAssignment
+    from pypaimon_rust import MergeAssignment, MergeBatchExecution, MergePlan, WhenMatched, WhenNotMatched
 
-    schema = pa.schema([("v", pa.int64())])
+    schema = pa.schema([("v", pa.int64())], metadata={"table": "keep"})
+    inserts = [WhenNotMatched({"v": MergeAssignment.literal(1)})]
     for target in [schema, schema.append(pa.field("_ROW_ID", pa.int64()))]:
-        plan = MergePlan.for_join(target, ["r"], {"_ROW_ID": "r"}, [WhenMatched.delete()], [])
-        assert plan.delete_target == ["_ROW_ID"]
-        assert plan.delete_source == ["r"]
+        plan = MergePlan.for_join(target, ["r"], {"_ROW_ID": "r"}, [WhenMatched.delete()], inserts)
+        assert plan.deletes.target_columns == ["_ROW_ID"]
+        assert plan.deletes.source_columns == ["r"]
+        assert plan.inserts.output_schema.equals(schema, check_metadata=True)
+        rows = pa.table({"s.r": [3]})
+        insert = MergeBatchExecution.for_inserts(rows.schema, plan.inserts.output_schema, inserts)
+        assert insert.execute(rows).to_pylist() == [{"v": 1}]
+        with pytest.raises(ValueError, match="_ROW_ID"):
+            MergePlan.for_self_merge(target, [WhenMatched.update({"_ROW_ID": MergeAssignment.literal(1)})])
     with pytest.raises(ValueError, match="source column"):
         MergePlan.for_join(schema, ["r"], {"v": "_ROW_ID"}, [WhenMatched.delete()], [])
     with pytest.raises(ValueError, match="unknown"):
@@ -104,9 +175,11 @@ def test_merge_plan_self_scan_combines_aliases_without_calling_functions():
     matched = [WhenMatched.update({"b": A.function(callback), "a": A.source_column("b")},
                                   "s.flag AND t._ROW_ID > 0"), WhenMatched.delete()]
     plan = MergePlan.for_self_merge(schema, matched, ["input"])
-    assert plan.update_target == ["_ROW_ID", "b", "input", "flag"]
-    assert plan.delete_target == ["_ROW_ID", "flag"]
-    assert MergePlan.for_self_merge(schema, matched).update_target == ["_ROW_ID"] + fields
+    assert plan.inserts is None
+    assert plan.source_projection == plan.updates.source_columns == plan.deletes.source_columns == []
+    assert plan.updates.target_columns == ["_ROW_ID", "b", "input", "flag"]
+    assert plan.deletes.target_columns == ["_ROW_ID", "flag"]
+    assert MergePlan.for_self_merge(schema, matched).updates.target_columns == ["_ROW_ID"] + fields
 
 
 def test_merge_plan_prunes_only_fully_translatable_self_scans():
@@ -139,8 +212,8 @@ def test_merge_nested_inputs_and_escaped_literals():
         plan = MergePlan.for_join(pa.schema([(c, pa.int32()) for c in ("id", "addr", "text")]),
                          ["key", "arr"], {"id": "key"},
                          [WhenMatched.delete(sql)], [])
-        assert plan.delete_target == ["_ROW_ID", "id"] + ([column[2:]] if column.startswith("t.") else [])
-        assert plan.delete_source == (["key", "arr"] if column == "s.arr" else ["key"])
+        assert plan.deletes.target_columns == ["_ROW_ID", "id"] + ([column[2:]] if column.startswith("t.") else [])
+        assert plan.deletes.source_columns == (["key", "arr"] if column == "s.arr" else ["key"])
         delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
         assert delete.execute(rows)["_ROW_ID"].to_pylist() == [22]
 
@@ -152,7 +225,7 @@ def test_merge_subquery_alias_does_not_capture_outer_rows(alias):
     rows = pa.table({"t._ROW_ID": [11, 22], "t.key": [2, 1]})
     sql = f"EXISTS (SELECT 1 FROM (VALUES (1)) AS {alias}(id) WHERE {alias}.id = 2)"
     plan = MergePlan.for_join(pa.schema([("key", pa.int64())]), ["id"], {"key": "id"}, [WhenMatched.delete(sql)], [])
-    assert plan.delete_target == ["_ROW_ID", "key"]
+    assert plan.deletes.target_columns == ["_ROW_ID", "key"]
     delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(sql)])
     assert delete.execute(rows).num_rows == 0
 

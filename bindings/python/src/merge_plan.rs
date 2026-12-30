@@ -19,9 +19,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use arrow::datatypes::Schema;
-use arrow::pyarrow::FromPyArrow;
-use paimon::spec::{Datum, Predicate, PredicateOperator as Op};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema};
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
+use paimon::spec::{Datum, Predicate, PredicateOperator as Op, ROW_ID_FIELD_NAME as ROW_ID};
 use paimon_datafusion::MergePlan;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -30,17 +30,29 @@ use pyo3::types::{PyDict, PyList, PyMapping};
 use crate::error::to_py_err;
 use crate::merge_types::{AssignmentValue, Assignments, PyWhenMatched, PyWhenNotMatched};
 
-const ROW_ID: &str = "_ROW_ID";
+/// Input columns and the exact Arrow output of one distributed MERGE branch.
+#[pyclass(name = "MergeProjection", module = "pypaimon_rust", frozen, get_all)]
+pub struct PyMergeProjection {
+    target_columns: Vec<String>,
+    source_columns: Vec<String>,
+    output_schema: Py<PyAny>,
+}
 
-/// Input projections for the UPDATE, DELETE and INSERT joins.
+pub(crate) fn matched_output_schema(fields: Vec<FieldRef>) -> Schema {
+    let row_id = Field::new(ROW_ID, DataType::Int64, false);
+    Schema::new(
+        std::iter::once(row_id.into())
+            .chain(fields)
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// The source scan and the active branches of an ordered MERGE.
 #[pyclass(name = "MergePlan", module = "pypaimon_rust", frozen, get_all)]
 pub struct PyMergePlan {
-    update_columns: Vec<String>,
-    update_target: Vec<String>,
-    update_source: Vec<String>,
-    delete_target: Option<Vec<String>>,
-    delete_source: Vec<String>,
-    insert_source: Vec<String>,
+    updates: Option<Py<PyMergeProjection>>,
+    deletes: Option<Py<PyMergeProjection>>,
+    inserts: Option<Py<PyMergeProjection>>,
     source_projection: Vec<String>,
     scan_predicate: Option<Py<PyDict>>,
 }
@@ -118,13 +130,22 @@ fn assignments(
 impl PyMergePlan {
     fn plan(
         py: Python<'_>,
-        schema: Schema,
+        mut schema: Schema,
         source: Option<Vec<String>>,
         on: Vec<(String, String)>,
         matched: Vec<Py<PyWhenMatched>>,
         inserts: Vec<Py<PyWhenNotMatched>>,
         read_columns: Vec<String>,
     ) -> PyResult<Self> {
+        // A scan may include the virtual row ID. It is a join key, never a writable field.
+        if schema.column_with_name(ROW_ID).is_some() {
+            schema.fields = schema
+                .fields
+                .iter()
+                .filter(|f| f.name() != ROW_ID)
+                .cloned()
+                .collect();
+        }
         let target: Vec<_> = schema.fields.iter().map(|f| f.name().clone()).collect();
         let self_merge = source.is_none();
         let source = source.as_deref().unwrap_or(&target);
@@ -137,7 +158,13 @@ impl PyMergePlan {
         .map_err(to_py_err)?;
         let mut insert = MergePlan::new(inserts.iter().map(|c| c.condition.as_deref()), None)
             .map_err(to_py_err)?;
+        let join_target: Vec<_> = on.iter().map(|(t, _)| t.clone()).collect();
         for (t, s) in on {
+            if t != ROW_ID && schema.column_with_name(&t).is_none() {
+                return Err(PyValueError::new_err(format!(
+                    "unknown target column '{t}'"
+                )));
+            }
             update.target_columns.insert(t);
             insert.source_columns.insert(s.clone());
             update.source_columns.insert(s);
@@ -159,7 +186,7 @@ impl PyMergePlan {
             }
             Ok(selected)
         };
-        let target_projection = |plan: &MergePlan| {
+        let matched_projection = |plan: &MergePlan, fields: Vec<FieldRef>| {
             let mut needed = plan.target_columns.clone();
             if self_merge {
                 needed.extend(plan.source_columns.iter().cloned());
@@ -167,31 +194,40 @@ impl PyMergePlan {
             // The target scan always supplies its virtual row ID, including
             // when a different source joins on it.
             needed.remove(ROW_ID);
-            let mut result = vec![ROW_ID.to_owned()];
-            result.extend(project(&target, &needed, "target")?);
-            PyResult::Ok(result)
-        };
-        // A DELETE consumes preceding UPDATE conditions, never their SET values.
-        let (delete_target, delete_source) = if matched.iter().any(|c| c.delete) {
-            (
-                Some(target_projection(&update)?),
-                project(source, &update.source_columns, "source")?,
+            let mut target_columns = vec![ROW_ID.to_owned()];
+            target_columns.extend(project(&target, &needed, "target")?);
+            let source_columns = if self_merge {
+                Vec::new()
+            } else {
+                project(source, &plan.source_columns, "source")?
+            };
+            Py::new(
+                py,
+                PyMergeProjection {
+                    target_columns,
+                    source_columns,
+                    output_schema: matched_output_schema(fields).to_pyarrow(py)?.unbind(),
+                },
             )
-        } else {
-            (None, Vec::new())
         };
-        let mut update_columns = Vec::new();
+        // DELETE consumes the same ordered conditions, but no UPDATE assignments.
+        let deletes = matched
+            .iter()
+            .any(|c| c.delete)
+            .then(|| matched_projection(&update, Vec::new()))
+            .transpose()?;
+        let mut fields = Vec::new();
         let mut assigned = HashMap::new();
-        let mut updates = 0;
+        let mut update_count = 0;
         for clause in matched.iter().filter(|c| !c.delete) {
-            updates += 1;
+            update_count += 1;
             for (name, _) in &clause.assignments {
-                schema
-                    .index_of(name)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
                 let count = assigned.entry(name).or_insert(0);
                 if *count == 0 {
-                    update_columns.push(name.clone());
+                    let index = schema
+                        .index_of(name)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                    fields.push(schema.fields()[index].clone());
                 }
                 *count += 1;
             }
@@ -202,7 +238,7 @@ impl PyMergePlan {
             }
         }
         for (name, count) in assigned {
-            if count < updates {
+            if count < update_count {
                 update.target_columns.insert(name.clone());
             }
         }
@@ -219,26 +255,44 @@ impl PyMergePlan {
                 "WhenNotMatched cannot reference target columns (t.*)",
             ));
         }
-        let update_target = target_projection(&update)?;
-        let update_source = project(source, &update.source_columns, "source")?;
-        let insert_source = project(source, &insert.source_columns, "source")?;
-        let source_projection = source
-            .iter()
-            .filter(|n| update.source_columns.contains(*n) || insert.source_columns.contains(*n))
-            .cloned()
-            .collect();
+        // Validate even an identity UPDATE. It can win a WHEN, but writes no column files.
+        let has_assignments = !fields.is_empty();
+        let updates = (update_count > 0)
+            .then(|| matched_projection(&update, fields))
+            .transpose()?
+            .filter(|_| has_assignments);
+        let inserts = if inserts.is_empty() {
+            None
+        } else {
+            Some(Py::new(
+                py,
+                PyMergeProjection {
+                    target_columns: join_target,
+                    source_columns: project(source, &insert.source_columns, "source")?,
+                    output_schema: schema.to_pyarrow(py)?.unbind(),
+                },
+            )?)
+        };
+        let source_projection = if self_merge {
+            Vec::new()
+        } else {
+            source
+                .iter()
+                .filter(|n| {
+                    update.source_columns.contains(*n) || insert.source_columns.contains(*n)
+                })
+                .cloned()
+                .collect()
+        };
         let scan_predicate = update
             .scan_predicate
             .as_ref()
             .and_then(|p| scan_filter(py, p))
             .map(Bound::unbind);
         Ok(Self {
-            update_columns,
-            update_target,
-            update_source,
-            delete_target,
-            delete_source,
-            insert_source,
+            updates,
+            deletes,
+            inserts,
             source_projection,
             scan_predicate,
         })
