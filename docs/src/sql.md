@@ -4567,6 +4567,29 @@ Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET
 | `'bucket-key' = 'col'` | Explicit bucket key column |
 | `'bucket-function.type' = 'default' \| 'mod' \| 'hive'` | Function used to map fixed bucket keys to bucket ids |
 
+**Bucket key parsing compatibility.** `bucket-key` now follows Java's trimming rules
+(only `U+0000`–`U+0020` are trimmed). Older Rust builds trimmed Unicode whitespace
+instead, so values containing only ordinary `U+0020` spaces parse identically in both
+versions. If `bucket-key` contains other characters, such as non-breaking space
+(`U+00A0`) or control characters like `U+001C`, old Rust tables and the Java-aligned
+parser can bind different columns. Changing the bound column changes which buckets
+rows hash to, so equality predicates on the bucket key can miss existing rows.
+
+Do not upgrade readers and writers separately on such tables: a rolling upgrade mixes
+two bucket layouts. Before switching readers and writers:
+
+1. Check your tables' `bucket-key` options. Only values containing characters other
+   than `U+0020` that are trimmed by either Rust `str::trim` or Java `String.trim` are
+   affected.
+2. Create a new table with the same schema and options; the new parser resolves its
+   `bucket-key`.
+3. Copy every row from the old table into the new table without predicates on the
+   bucket key columns. Only predicates that reference the bucket key prune buckets,
+   so a full-table scan (or a filter on other columns only) reads every bucket. Do
+   not filter on bucket-key equality during this copy.
+4. Switch readers and writers to the new table together and check row counts before
+   dropping the old table.
+
 ### Merge Engine
 
 | Option | Description |
