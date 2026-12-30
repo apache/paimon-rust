@@ -627,10 +627,10 @@ creating a catalog. A limit of `0` disables that cache.
 | `cache.file-format-metadata.max-size` | `64 MiB` | Limit manifest bytes, parsed Parquet and ROW metadata and decoded BLOB indexes. |
 
 The file-format cache can reuse manifest lists, manifests and index manifests
-with immutable UUID names on static storage backends. This reuses raw bytes
-within a catalog. Each scan still resolves its own snapshot and applies
-its own filters. Dynamic storage providers continue to load these objects
-through the provider.
+with immutable UUID names on static remote storage backends. This reuses
+raw bytes within a catalog. Each scan still resolves its own snapshot and
+applies its own filters. Local files, in-memory storage, dynamic providers
+and backends with an explicit block cache keep their existing read policy.
 
 The caches grow on demand. The default budgets add up to 224 MiB per
 catalog. Any index family can use the full capacity of either index cache.

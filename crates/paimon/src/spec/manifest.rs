@@ -237,30 +237,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn immutable_manifest_reads_reuse_bytes_but_not_failures_or_length_hints() {
-        let path = "memory:/manifest-list-8ded1f09-fcda-489e-9167-582ac0f9f846-0";
+    async fn in_memory_manifest_reads_observe_replacements() {
+        let path = "memory:/index-manifest-8ded1f09-fcda-489e-9167-582ac0f9f846-0";
         let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
-        assert!(Manifest::read_bytes(&io, path, Some(4)).await.is_err());
-        io.new_output(path)
-            .unwrap()
-            .write(b"Obj\x01".as_slice().into())
-            .await
-            .unwrap();
-        let first = Manifest::read_bytes(&io, path, Some(4)).await.unwrap();
-        assert_eq!(first.as_ref(), b"Obj\x01");
-
-        // Remove the backing object to distinguish a hit from an in-memory
-        // storage read that happens to return the same allocation.
-        io.delete_file(path).await.unwrap();
-        let again = Manifest::read_bytes(&io.clone(), path, Some(4))
-            .await
-            .unwrap();
-        assert_eq!(first, again);
-        assert!(Manifest::read_bytes(&io, path, Some(5)).await.is_err());
-        let isolated = crate::io::FileIOBuilder::new("memory").build().unwrap();
-        assert!(Manifest::read_bytes(&isolated, path, Some(4))
-            .await
-            .is_err());
+        for value in ["old", "new"] {
+            io.new_output(path)
+                .unwrap()
+                .write(bytes::Bytes::from_static(value.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(Manifest::read_bytes(&io, path, None).await.unwrap(), value);
+        }
     }
 
     #[tokio::test]
@@ -281,29 +268,6 @@ mod tests {
         );
         io.delete_file(path).await.unwrap();
         assert!(Manifest::read_bytes(&io, path, Some(4)).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn manifest_cache_respects_disabled_budget_and_mutable_names() {
-        let name = "memory:/index-manifest-8ded1f09-fcda-489e-9167-582ac0f9f846";
-        for (path, budget) in [
-            (name, "0"),
-            (name, "1 b"),
-            ("memory:/manifest-latest", "1 mb"),
-        ] {
-            let io = crate::io::FileIOBuilder::new("memory")
-                .with_prop("cache.file-format-metadata.max-size", budget)
-                .build()
-                .unwrap();
-            io.new_output(path)
-                .unwrap()
-                .write(b"one".as_slice().into())
-                .await
-                .unwrap();
-            assert_eq!(Manifest::read_bytes(&io, path, None).await.unwrap(), "one");
-            io.delete_file(path).await.unwrap();
-            assert!(Manifest::read_bytes(&io, path, None).await.is_err());
-        }
     }
 
     #[test]
