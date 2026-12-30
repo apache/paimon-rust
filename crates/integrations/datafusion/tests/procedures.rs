@@ -1247,19 +1247,13 @@ async fn test_global_index_procedures_ignore_surrounding_whitespace() {
 /// An unsupported type must be echoed back exactly as written, not lowercased,
 /// so a typo stays recognizable in the error message.
 #[tokio::test]
-async fn test_global_index_procedures_echo_raw_unsupported_type() {
+async fn test_create_global_index_echoes_raw_unsupported_type() {
     let (_tmp, sql_context) = setup_btree_global_index_table("btree_echo").await;
 
     assert_sql_error(
         &sql_context,
         "CALL sys.create_global_index(table => 'test_db.btree_echo', index_column => 'id', index_type => 'Ivf-Hnsw-Flat')",
         "Unsupported global index type: 'Ivf-Hnsw-Flat'",
-    )
-    .await;
-    assert_sql_error(
-        &sql_context,
-        "CALL sys.drop_global_index(table => 'test_db.btree_echo', index_column => 'id', index_type => 'Ivf-Hnsw-Flat')",
-        "unsupported global index type 'Ivf-Hnsw-Flat'",
     )
     .await;
 }
@@ -2883,18 +2877,6 @@ async fn test_drop_global_index_requires_index_column() {
 }
 
 #[tokio::test]
-async fn test_drop_global_index_rejects_unsupported_index_type() {
-    let (_tmp, sql_context) = setup_btree_global_index_table("global_index_drop_bad_type").await;
-
-    assert_sql_error(
-        &sql_context,
-        "CALL sys.drop_global_index(table => 'test_db.global_index_drop_bad_type', index_column => 'id', index_type => 'hash')",
-        "unsupported global index type",
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn test_drop_global_index_accepts_diskann_type() {
     let (_tmp, sql_context) = setup_btree_global_index_table("diskann_drop_accepted").await;
     exec(
@@ -2930,18 +2912,22 @@ async fn test_drop_global_index_accepts_vindex_type() {
 
 #[tokio::test]
 async fn test_drop_global_index_without_match_succeeds() {
-    let (_tmp, sql_context) = setup_btree_global_index_table("btree_drop_no_match").await;
+    let (tmp, sql_context) = setup_btree_global_index_table("btree_drop_no_match").await;
     exec(
         &sql_context,
         "INSERT INTO paimon.test_db.btree_drop_no_match (id, name) VALUES (1, 'alice')",
     )
     .await;
 
-    exec(
-        &sql_context,
-        "CALL sys.drop_global_index(table => 'test_db.btree_drop_no_match', index_column => 'id')",
-    )
-    .await;
+    let before = table_files(tmp.path());
+    for suffix in ["", ", index_type => 'Unregistered-Index'"] {
+        exec(
+            &sql_context,
+            &format!("CALL sys.drop_global_index(table => 'test_db.btree_drop_no_match', index_column => 'id'{suffix})"),
+        )
+        .await;
+    }
+    assert_eq!(table_files(tmp.path()), before);
 
     let rows = collect_id_name(
         &sql_context,

@@ -107,6 +107,18 @@ fn test_table(options: HashMap<String, String>) -> Table {
     )
 }
 
+fn native_options(
+    builder: &super::VindexIndexBuildBuilder<'_>,
+    field: &DataField,
+) -> crate::vindex::VindexVectorIndexOptions {
+    let (_, super::BuildIndexer::Native(options, _), _) =
+        builder.resolve_options(field, false).unwrap()
+    else {
+        panic!("expected a built-in index");
+    };
+    options
+}
+
 #[test]
 fn echoed_schema_keeps_table_semantics_and_procedure_overrides() {
     for kind in ["ivf-flat", "diskann"] {
@@ -122,9 +134,9 @@ fn echoed_schema_keeps_table_semantics_and_procedure_overrides() {
         let table = test_table(options.clone());
         let field = find_index_field(&table, "embedding").unwrap();
         let mut builder = super::VindexIndexBuildBuilder::new(&table, kind);
-        let (_, expected, _) = builder.configured_options("embedding", field).unwrap();
+        let expected = native_options(&builder, field);
         builder.with_options(options.clone());
-        let (_, actual, _) = builder.configured_options("embedding", field).unwrap();
+        let actual = native_options(&builder, field);
         assert_eq!(actual.native_options, expected.native_options);
         assert!(!actual.native_options.contains_key("nlist"));
         assert_eq!(actual.native_options["metric"], "cosine");
@@ -135,16 +147,12 @@ fn echoed_schema_keeps_table_semantics_and_procedure_overrides() {
         );
         builder.with_options(options.clone());
         assert_eq!(
-            builder
-                .configured_options("embedding", field)
-                .unwrap()
-                .1
-                .native_options["metric"],
+            native_options(&builder, field).native_options["metric"],
             "cosine"
         );
         options.insert(format!("{kind}.metric"), "l2".into());
         builder.with_options(options);
-        let (_, actual, _) = builder.configured_options("embedding", field).unwrap();
+        let actual = native_options(&builder, field);
         assert_eq!(actual.native_options["metric"], "l2");
         assert!(!actual.native_options.contains_key("nlist"));
         // Direct SDK calls keep native aliases, including values equal to schema properties.
@@ -153,11 +161,7 @@ fn echoed_schema_keeps_table_semantics_and_procedure_overrides() {
             ("dimension".into(), "2".into()),
         ]));
         assert_eq!(
-            builder
-                .configured_options("embedding", field)
-                .unwrap()
-                .1
-                .native_options["metric"],
+            native_options(&builder, field).native_options["metric"],
             "l2"
         );
         if kind == "ivf-flat" {
@@ -166,11 +170,7 @@ fn echoed_schema_keeps_table_semantics_and_procedure_overrides() {
                 "ignored table property".into(),
             )]));
             assert_eq!(
-                builder
-                    .configured_options("embedding", field)
-                    .unwrap()
-                    .1
-                    .native_options["nlist"],
+                native_options(&builder, field).native_options["nlist"],
                 "ignored table property"
             );
         }
@@ -198,30 +198,18 @@ fn procedure_legacy_family_keeps_its_metric_default_and_flat_override() {
     ]);
     builder.with_options(options.clone());
     assert_eq!(
-        builder
-            .configured_options("embedding", field)
-            .unwrap()
-            .1
-            .native_options["metric"],
+        native_options(&builder, field).native_options["metric"],
         "inner_product"
     );
     options.insert("ivf-flat.metric".into(), "l2".into());
     builder.with_options(options);
     assert_eq!(
-        builder
-            .configured_options("embedding", field)
-            .unwrap()
-            .1
-            .native_options["metric"],
+        native_options(&builder, field).native_options["metric"],
         "inner_product"
     );
     builder.with_options(HashMap::from([("ivf-flat.metric".into(), "l2".into())]));
     assert_eq!(
-        builder
-            .configured_options("embedding", field)
-            .unwrap()
-            .1
-            .native_options["metric"],
+        native_options(&builder, field).native_options["metric"],
         "l2"
     );
 }

@@ -21,7 +21,7 @@ use super::planning::VindexIndexShard;
 use super::timing::{vector_index_build_timing_enabled, VectorIndexBuildTiming};
 use super::validation::checked_row_count;
 use super::VindexIndexBuildBuilder;
-use crate::spec::{GlobalIndexMeta, IndexFileMeta, ROW_ID_FIELD_NAME};
+use crate::spec::{IndexFileMeta, ROW_ID_FIELD_NAME};
 use crate::table::data_file_reader::DataFileReadTiming;
 use crate::table::table_read::configured_parquet_read_budget;
 use crate::vindex::{VindexVectorIndexOptions, DISKANN_IDENTIFIER};
@@ -32,10 +32,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::table::index_build::{
-    vector::{serialize_writer, TrainedVectors, VectorSpill},
-    IndexFileWriter, IndexPayload,
+    vector::{serialize_writer, IndexOutputs, TrainedVectors, VectorSpill},
+    IndexPayload,
 };
-use crate::table::index_file_path::{new_global_index_file_name, IndexFileLocation};
 use crate::table::RowRange;
 
 pub(super) struct BuiltIndexFile {
@@ -224,40 +223,44 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         index_field_id: i32,
         row_count: i64,
     ) -> Result<IndexFileMeta> {
-        let file_name = new_global_index_file_name(&format!("vector-{}", self.index_type));
-        let meta = GlobalIndexMeta {
-            row_range_start: shard.row_range_start,
-            row_range_end: shard.row_range_end,
-            index_field_id,
-            extra_field_ids: None,
-            source_meta: Some(
-                crate::spec::DataEvolutionIndexSourceMeta::new_with_schema_id(
-                    shard.snapshot_id,
-                    self.table.schema().id(),
-                )?
-                .serialize(),
-            ),
-            index_meta: None,
-        };
-        IndexFileWriter::new(
-            self.table,
-            &self.index_type,
-            file_name,
-            IndexFileLocation::Global {
-                table_path: self.table.location().trim_end_matches('/'),
-            },
-            "",
-            meta,
-        )
-        .await?
-        .write(self.table, |output| async move {
-            serialize_writer(writer, output).await?;
-            Ok(Some(IndexPayload {
-                row_count,
-                index_meta: b"{}".to_vec(),
-            }))
-        })
-        .await
-        .map(|file| file.expect("trained vector payload"))
+        IndexOutputs::new(self.table, &self.index_type, shard, index_field_id)?
+            .new_file()
+            .await?
+            .write(self.table, |output| async move {
+                serialize_writer(writer, output).await?;
+                Ok(Some(IndexPayload {
+                    row_count,
+                    index_meta: b"{}".to_vec(),
+                }))
+            })
+            .await
+            .map(|file| file.expect("trained vector payload"))
+    }
+
+    pub(super) async fn build_custom_index(
+        &self,
+        shard: &VindexIndexShard,
+        field: &crate::spec::DataField,
+        indexer: &dyn crate::vector_index::VectorGlobalIndexer,
+    ) -> Result<Vec<IndexFileMeta>> {
+        let split = data_split_for_shard(shard)?;
+        let mut read = self.table.new_read_builder();
+        read.with_projection(&[field.name(), ROW_ID_FIELD_NAME])?;
+        let batches = self.read.to_arrow(read.new_read()?, vec![split])?;
+        let mut outputs = IndexOutputs::new(self.table, &self.index_type, shard, field.id())?;
+        let result = async {
+            let mut writer = indexer.create_writer(&mut outputs)?;
+            writer.write(batches, shard.row_range_start).await?;
+            writer.finish().await
+        }
+        .await;
+        let mut files = outputs.finish(result).await?;
+        let metric =
+            crate::vindex::pkvector::metric::VectorSearchMetric::from_vindex(indexer.metric());
+        let count = files.len();
+        for (ordinal, file) in files.iter_mut().enumerate() {
+            crate::vector_index::RangeMeta::write(file, metric.as_str(), ordinal, count);
+        }
+        Ok(files)
     }
 }

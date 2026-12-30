@@ -34,9 +34,16 @@ use crate::spec::{CoreOptions, GlobalIndexColumnUpdateAction, Predicate};
 use crate::table::global_index_build_common::vector::VectorIndexShard;
 use crate::table::global_index_build_plan::GlobalIndexBuildPlan;
 use crate::table::{CommitMessage, RowRange, Table};
-use crate::vindex::{is_vindex_index_type, VindexVectorIndexOptions};
+use crate::vector_index::VectorGlobalIndexer;
+use crate::vindex::pkvector::metric::VectorSearchMetric;
+use crate::vindex::VindexVectorIndexOptions;
 use crate::{Error, Result};
 use std::collections::{HashMap, HashSet};
+
+enum BuildIndexer {
+    Native(VindexVectorIndexOptions, i32),
+    Custom(Box<dyn VectorGlobalIndexer>),
+}
 
 pub(super) struct VindexIndexBuildBuilder<'a> {
     table: &'a Table,
@@ -71,28 +78,29 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         self
     }
 
-    fn configured_options(
-        &self,
-        column: &str,
-        field: &crate::spec::DataField,
-    ) -> Result<(
-        HashMap<String, String>,
-        VindexVectorIndexOptions,
-        Option<centroid::CentroidBuildOptions>,
-    )> {
-        self.resolve_options(column, field, false)
+    fn index_field(&self) -> Result<&crate::spec::DataField> {
+        let index_column = self
+            .index_column
+            .as_deref()
+            .ok_or_else(|| Error::DataInvalid {
+                message: "vindex index column is required".to_string(),
+                source: None,
+            })?;
+
+        find_index_field(self.table, index_column)
     }
 
     fn resolve_options(
         &self,
-        column: &str,
         field: &crate::spec::DataField,
         append_centroid: bool,
     ) -> Result<(
         HashMap<String, String>,
-        VindexVectorIndexOptions,
+        BuildIndexer,
         Option<centroid::CentroidBuildOptions>,
     )> {
+        let column = field.name();
+        let multi_vector = crate::vindex::multi_vector::embedding_type(field.data_type()).is_some();
         let procedure = super::global_index_options::build_procedure_options(
             self.table.schema().options(),
             &self.options,
@@ -102,7 +110,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             &procedure,
             column,
         );
-        let multi_vector = crate::vindex::multi_vector::embedding_type(field.data_type()).is_some();
         let defaults = super::global_index_options::declared_options(
             &effective,
             column,
@@ -122,6 +129,32 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             &self.index_type,
             column,
         )?;
+        if !crate::vindex::is_vindex_index_type(&self.index_type) {
+            let factory = crate::vector_index::factory(&self.index_type).ok_or_else(|| {
+                Error::DataInvalid {
+                    message: format!("Unsupported vector index type: {}", self.index_type),
+                    source: None,
+                }
+            })?;
+            super::global_index_build_common::vector::validate_vector_field(
+                field,
+                &self.index_type,
+            )?;
+            effective.extend(defaults);
+            effective.extend(user);
+            if !self.table.schema().core_options().data_evolution_enabled()
+                || effective.contains_key("extra_fields")
+                || centroid.is_some()
+            {
+                return Err(Error::Unsupported {
+                    message: "Custom vector indexes require range-sharded Data Evolution tables"
+                        .into(),
+                });
+            }
+            let indexer = factory.create(std::slice::from_ref(field), &effective)?;
+            return Ok((effective, BuildIndexer::Custom(indexer), None));
+        }
+        validate_vector_field(field)?;
         if multi_vector {
             if !self.table.schema().core_options().data_evolution_enabled() {
                 return Err(crate::vindex::multi_vector::invalid(
@@ -170,56 +203,44 @@ impl<'a> VindexIndexBuildBuilder<'a> {
                 ));
             }
         }
-        Ok((effective, native, centroid))
+        let dimension = checked_i32(
+            native.dimension() as u64,
+            "vindex dimension is too large for Rust builder",
+        )?;
+        Ok((effective, BuildIndexer::Native(native, dimension), centroid))
     }
 
     pub(super) async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
+        Ok(self.plan_with_parallelism().await?.0)
+    }
+
+    async fn plan_with_parallelism(&self) -> Result<(GlobalIndexBuildPlan, usize)> {
         self.table.ensure_not_branch_reference_for_write()?;
-
-        if !is_vindex_index_type(&self.index_type) {
-            return Err(Error::DataInvalid {
-                message: format!("Unsupported vindex index type: {}", self.index_type),
-                source: None,
-            });
-        }
-
-        let index_column = self
-            .index_column
-            .as_deref()
-            .ok_or_else(|| Error::DataInvalid {
-                message: "vindex index column is required".to_string(),
-                source: None,
-            })?;
-
         super::global_index_build_common::validate_build_table(self.table)?;
-        let index_field = find_index_field(self.table, index_column)?;
-        validate_vector_field(index_field)?;
-        let (merged_options, options, centroid) =
-            self.configured_options(index_column, index_field)?;
+        let index_field = self.index_field()?;
+        let index_column = index_field.name();
+        let (merged_options, indexer, centroid) = self.resolve_options(index_field, false)?;
         if let Some(centroid) = &centroid {
             centroid.validate_table(self.table)?;
         }
         let core_options = CoreOptions::new(&merged_options);
         let rows_per_shard = core_options.global_index_row_count_per_shard()?;
-        core_options.global_index_build_parallelism()?;
-        checked_i32(
-            options.dimension() as u64,
-            "vindex dimension is too large for Rust builder",
-        )?;
+        let parallelism = core_options.global_index_build_parallelism()?;
         let view = super::global_index_build_common::GlobalIndexBuildView::resolve(
             self.table,
             self.view.as_ref(),
         )
         .await?;
         let Some(snapshot) = view.snapshot() else {
-            return Ok(GlobalIndexBuildPlan::new(
+            let plan = GlobalIndexBuildPlan::new(
                 self.table,
                 None,
                 index_column.into(),
                 self.index_type.clone(),
                 self.options.clone(),
                 vec![],
-            ));
+            );
+            return Ok((plan, parallelism));
         };
 
         let manifest_entries = view
@@ -294,8 +315,47 @@ impl<'a> VindexIndexBuildBuilder<'a> {
                     .collect::<Vec<_>>(),
             )?;
         }
+        if !shards.is_empty() && self.table.schema().core_options().data_evolution_enabled() {
+            for entry in retained() {
+                let file = &entry.index_file;
+                if entry.kind != crate::spec::FileKind::Add
+                    || file
+                        .global_index_meta
+                        .as_ref()
+                        .is_none_or(|m| m.index_field_id != index_field.id())
+                    || !CoreOptions::is_vector_index_type(&file.index_type)
+                {
+                    continue;
+                }
+                if matches!(indexer, BuildIndexer::Native(..))
+                    && super::global_index_types::builtin_vector_index_type(&file.index_type)
+                        .is_some()
+                {
+                    continue;
+                }
+                if !file.index_type.eq_ignore_ascii_case(&self.index_type) {
+                    return Err(Error::ConfigInvalid {
+                        message: format!(
+                            "Vector column '{index_column}' already has a {} index",
+                            file.index_type
+                        ),
+                    });
+                }
+                if let BuildIndexer::Custom(provider) = &indexer {
+                    let Some(meta) = crate::vector_index::RangeMeta::read(file) else {
+                        continue;
+                    };
+                    if meta.scoring_metric()? != VectorSearchMetric::from_vindex(provider.metric())
+                    {
+                        return Err(Error::ConfigInvalid {
+                            message: format!("Cannot change the metric of an existing {} index on {index_column}", self.index_type),
+                        });
+                    }
+                }
+            }
+        }
 
-        Ok(GlobalIndexBuildPlan::new(
+        let plan = GlobalIndexBuildPlan::new(
             self.table,
             Some(snapshot.clone()),
             index_column.into(),
@@ -303,23 +363,31 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             self.options.clone(),
             shards,
         )
-        .with_replacements(replacements))
+        .with_replacements(replacements);
+        Ok((plan, parallelism))
     }
 
     pub(super) async fn build_planned_shard(
         &self,
         shard: &VectorIndexShard,
     ) -> Result<Option<(CommitMessage, Option<timing::VectorIndexBuildTiming>)>> {
-        let index_column = self
-            .index_column
-            .as_deref()
-            .ok_or_else(|| Error::DataInvalid {
-                message: "vindex index column is required".into(),
-                source: None,
-            })?;
-        let index_field = find_index_field(self.table, index_column)?;
-        validate_vector_field(index_field)?;
-        let (_, options, centroid) = self.configured_options(index_column, index_field)?;
+        let index_field = self.index_field()?;
+        let index_column = index_field.name();
+        let (_, indexer, centroid) = self.resolve_options(index_field, false)?;
+        let (options, dimension) = match indexer {
+            BuildIndexer::Native(options, dimension) => (options, dimension),
+            BuildIndexer::Custom(indexer) => {
+                let files = self
+                    .build_custom_index(shard, index_field, indexer.as_ref())
+                    .await?;
+                if files.is_empty() {
+                    return Ok(None);
+                }
+                let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
+                message.new_index_files = files;
+                return Ok(Some((message, None)));
+            }
+        };
         if let Some(layout) = centroid {
             layout.validate_table(self.table)?;
             let extra_fields = layout
@@ -338,10 +406,6 @@ impl<'a> VindexIndexBuildBuilder<'a> {
                 .await?;
             return Ok(Some((message, None)));
         }
-        let dimension = checked_i32(
-            options.dimension() as u64,
-            "vindex dimension is too large for Rust builder",
-        )?;
         let built = self
             .build_index_file(shard, index_column, dimension, index_field.id(), &options)
             .await?;
@@ -359,14 +423,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         Vec<CommitMessage>,
         Vec<timing::VectorIndexBuildTiming>,
     )> {
-        let plan = self.plan().await?;
-        let column = self
-            .index_column
-            .as_deref()
-            .expect("plan validates index column");
-        let (options, _, _) =
-            self.configured_options(column, find_index_field(self.table, column)?)?;
-        let parallelism = CoreOptions::new(&options).global_index_build_parallelism()?;
+        let (plan, parallelism) = self.plan_with_parallelism().await?;
         let prepared = super::global_index_build_common::preparation::prepare_shards(
             self.table,
             plan.shards(),
