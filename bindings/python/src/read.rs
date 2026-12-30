@@ -2202,6 +2202,26 @@ impl PySplit {
             .row_ranges()
             .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect())
     }
+    fn select_row_ranges(&self, ranges: Vec<(i64, i64)>) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .select_row_ranges(crate::search_plan::ranges(ranges)?),
+        })
+    }
+    #[pyo3(signature = (slices, *, row_tracking_enabled))]
+    fn select_file_slices(
+        &self,
+        slices: HashMap<String, (i64, i64)>,
+        row_tracking_enabled: bool,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            inner: self
+                .inner
+                .select_file_slices(&slices, row_tracking_enabled)
+                .map_err(to_py_err)?,
+        })
+    }
     fn scores(&self) -> Option<Vec<f32>> {
         self.inner.scores().map(<[_]>::to_vec)
     }

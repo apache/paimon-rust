@@ -29,6 +29,15 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
 
+pub(crate) fn decode_bitmap(mut bytes: &[u8]) -> PyResult<roaring::RoaringTreemap> {
+    let bitmap = roaring::RoaringTreemap::deserialize_from(&mut bytes)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if !bytes.is_empty() {
+        return Err(PyValueError::new_err("Trailing bytes after row-ID bitmap"));
+    }
+    Ok(bitmap)
+}
+
 type ResultPickle = (Py<PyAny>, (Py<PyBytes>,));
 
 #[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust")]
@@ -69,6 +78,13 @@ impl PyGlobalIndexResult {
         Ok(Self {
             inner: GlobalIndexResult::from_row_ranges(ranges),
         })
+    }
+
+    #[staticmethod]
+    fn from_bitmap(bitmap: &[u8]) -> PyResult<Self> {
+        GlobalIndexResult::from_bitmap(&decode_bitmap(bitmap)?)
+            .map(Self::new)
+            .map_err(to_py_err)
     }
 
     #[staticmethod]

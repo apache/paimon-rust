@@ -144,6 +144,18 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     assert split.total_size() == sum(path.stat().st_size for path in paths)
     assert split.total_size() == plan.stats().planned_data_file_bytes
     assert list(split.partition().items()) == [("dt", "a/b"), ("hr", "7")]
+    first, second = split.data_files()
+    selection = split.select_file_slices({first.file_name: (-1, -1)}, row_tracking_enabled=False)
+    assert selection.row_ranges() == [(1, 1)]
+    assert selection.select_row_ranges([(0, 0)]).row_ranges() == []
+    assert selection.select_row_ranges([(1, 3), (0, 2)]).row_ranges() == [(1, 1)]
+    assert selection.snapshot_id() == split.snapshot_id()
+    assert selection.partition() == split.partition()
+    assert split.row_ranges() is None
+    assert split.select_file_slices({second.file_name: (-1, 9)}, row_tracking_enabled=False).row_ranges() == [(0, 1)]
+    with pytest.raises(ValueError, match="first row id"):
+        split.select_file_slices({}, row_tracking_enabled=True)
+
     [restored] = Plan(plan.snapshot_id(), [pickle.loads(pickle.dumps(split))]).splits()
     assert restored.partition() == split.partition()
     assert [f.path for f in restored.files()] == [f.path for f in split.files()]

@@ -1208,6 +1208,21 @@ def test_partial_or_centroid_deduplicates_before_limit(tmp_path):
     assert rows.column('id').to_pylist() == [10, 30]
 
 
+def test_unscored_selection_from_portable_bitmap():
+    # pyroaring.BitMap64([0, 2, 3, 2**32 - 1, 2**32, 2**32 + 1]).serialize()
+    bitmap = bytes.fromhex(
+        "0200000000000000000000003a3000000200000000000200ffff0000180000001e000000000002000300ffff"
+        "010000003a30000001000000000001001000000000000100")
+    assert len(GlobalIndexResult.from_bitmap(bitmap)) == 6
+    assert len(GlobalIndexResult.from_bitmap(bytes(8))) == 0
+    with pytest.raises(ValueError, match="Trailing bytes"):
+        GlobalIndexResult.from_bitmap(bitmap + b"extra")
+    with pytest.raises(ValueError):
+        GlobalIndexResult.from_bitmap(bitmap[:-1])
+    with pytest.raises(ValueError, match="exceeds i64"):
+        GlobalIndexResult.from_bitmap(bytes.fromhex("0100000000000000000000803a3000000100000000000000100000000000"))
+
+
 def test_raw_split_prefilters_follow_edited_sources(table):
     from pypaimon_rust import RawVectorSearchSplit
 

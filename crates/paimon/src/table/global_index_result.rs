@@ -82,6 +82,19 @@ impl GlobalIndexResult {
         }
     }
 
+    /// Turn compressed global row IDs into a scan selection without expanding individual rows.
+    pub fn from_bitmap(bitmap: &roaring::RoaringTreemap) -> crate::Result<Self> {
+        if bitmap.max().is_some_and(|id| id > i64::MAX as u64) {
+            return Err(crate::Error::DataInvalid {
+                message: "Global row ID exceeds i64".into(),
+                source: None,
+            });
+        }
+        Ok(Self::from_row_ranges(
+            super::global_index_scanner::bitmap_to_ranges(bitmap),
+        ))
+    }
+
     pub fn from_scored_row_ids(hits: ScoredRowIds) -> Self {
         Self {
             selection: GlobalIndexSelection::ScoredRowIds(hits),

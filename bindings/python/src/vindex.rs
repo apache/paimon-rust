@@ -24,9 +24,8 @@ use paimon::vindex::reader::VindexVectorGlobalIndexReader;
 use paimon_vindex_core::io::{ReadRequest, SeekRead};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use roaring::RoaringTreemap;
 use std::collections::HashMap;
-use std::io::{self, Cursor};
+use std::io;
 use std::sync::Mutex;
 
 struct PythonIndexInput(Py<PyAny>);
@@ -141,17 +140,8 @@ impl PyVindexVectorGlobalIndexReader {
     ) -> PyResult<Vec<Option<HashMap<u64, f32>>>> {
         self.ensure_process()?;
         let filter = filter_bytes
-            .map(|bytes| {
-                let mut input = Cursor::new(&bytes);
-                let filter = RoaringTreemap::deserialize_from(&mut input)
-                    .map_err(|error| PyValueError::new_err(error.to_string()))?;
-                if input.position() != bytes.len() as u64 {
-                    return Err(PyValueError::new_err(
-                        "Trailing bytes after vector-index row-ID filter",
-                    ));
-                }
-                Ok(filter)
-            })
+            .as_deref()
+            .map(crate::global_index_result::decode_bitmap)
             .transpose()?;
         let options = options.unwrap_or_default();
         let searches = vectors
