@@ -220,6 +220,10 @@ class Plan:
     counters and snapshot, with output totals for the selected splits.
     """
 
+    @staticmethod
+    def group_by_range(inputs: Sequence[Tuple["Plan", str]], count: int) -> List[Tuple[Optional[Any], Optional[Any], List["Plan"]]]:
+        """Half-open key intervals and one captured subplan per input, in input order."""
+        ...
     def split_min_max(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
         """Return (min, max) in split order, or None for unknown values. Requires a live scan plan."""
         ...

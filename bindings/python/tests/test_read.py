@@ -389,6 +389,19 @@ def test_split_min_max_keeps_unknown_splits_in_plan_order(tmp_path):
     partitions = [read.read([split])[0].column("p")[0].as_py() for split in plan.splits()]
     expected = {1: (7, 9), 2: None, 3: (4, 4)}
     assert plan.split_min_max("v") == [expected[p] for p in partitions]
+    groups = type(plan).group_by_range([(plan, "v"), (plan, "v")], 2)
+    assert len(groups) == 2
+    assert groups[0][0] is None and groups[-1][1] is None
+    assert groups[0][1] == groups[1][0]
+    for lo, hi, sides in groups:
+        assert len(sides) == 2
+        for side in sides:
+            assert side.snapshot_id() == plan.snapshot_id()
+            assert side.split_min_max("v") == [
+                pair for pair in plan.split_min_max("v")
+                if pair is None or ((lo is None or pair[1] >= lo) and (hi is None or pair[0] < hi))]
+    with pytest.raises(ValueError, match="positive"):
+        type(plan).group_by_range([(plan, "v")], 0)
 
 
 def test_split_min_max_preserves_types_and_unknown_ranges(tmp_path):
