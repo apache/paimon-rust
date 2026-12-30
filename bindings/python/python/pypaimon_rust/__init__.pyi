@@ -260,6 +260,9 @@ class RowIdPlan:
     def for_first_row_id(self, first_row_id: int) -> "RowIdPlan":
         """Return the complete group identified by a key from route()."""
         ...
+    def shard(self, index: int, count: int) -> Plan:
+        """Select a balanced shard of complete file groups in row-ID order."""
+        ...
     def for_group(self, index: int) -> "RowIdPlan":
         """Return one complete group by its zero-based position in row-ID order."""
         ...

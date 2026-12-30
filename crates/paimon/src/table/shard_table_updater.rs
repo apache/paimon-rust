@@ -109,7 +109,9 @@ impl ShardTableUpdater {
                     .0
             }
         };
-        let splits = select_shard(plan, shard, shard_count)?;
+        let splits = RowIdPlan::from_plan(plan)?
+            .shard(shard, shard_count)?
+            .into_splits();
         let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
         let read_type = read_type.unwrap_or_else(|| table.schema().fields().to_vec());
         // Validate the same canonical request used by ordinary table readers.
@@ -353,21 +355,6 @@ fn with_row_id(read_type: &[DataField]) -> crate::Result<Vec<DataField>> {
     let mut fields = read_type.to_vec();
     fields.push(row_id);
     Ok(fields)
-}
-
-fn select_shard(plan: Plan, shard: usize, count: usize) -> crate::Result<Vec<DataSplit>> {
-    let routing = RowIdPlan::from_plan(plan)?;
-    let groups = routing.groups();
-    let size = groups.len() / count;
-    let remainder = groups.len() % count;
-    let begin = shard * size + shard.min(remainder);
-    let end = begin + size + usize::from(shard < remainder);
-    // Select complete groups physically, retaining dedicated files, deletion
-    // metadata and worker-local grants without row-range trimming.
-    Ok(groups[begin..end]
-        .iter()
-        .map(|(_, _, split)| split.clone())
-        .collect())
 }
 
 fn record_rows(

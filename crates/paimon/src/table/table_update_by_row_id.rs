@@ -147,6 +147,28 @@ impl RowIdPlan {
         })
     }
 
+    /// Divide the captured groups into contiguous, balanced shards for positional updates.
+    /// Each worker receives complete files and their deletion and authorization metadata.
+    pub fn shard(&self, index: usize, count: usize) -> crate::Result<Plan> {
+        if index >= count {
+            return Err(invalid(
+                "Shard index must be smaller than a positive shard count",
+            ));
+        }
+        let size = self.groups.len() / count;
+        let remainder = self.groups.len() % count;
+        let begin = index * size + index.min(remainder);
+        let end = begin + size + usize::from(index < remainder);
+        let splits = self.groups[begin..end]
+            .iter()
+            .map(|(_, _, split)| split.clone())
+            .collect();
+        Ok(
+            Plan::from_splits(self.snapshot_id(), splits)
+                .with_scan_stats(self.plan.stats().clone()),
+        )
+    }
+
     /// The first group in each partition/bucket is its routing representative.
     pub fn bucket_count(&self) -> usize {
         self.bucket_count
