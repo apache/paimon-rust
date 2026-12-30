@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from types import SimpleNamespace
+
 import pyarrow as pa
 import pytest
 
@@ -165,9 +167,10 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     for worker_plan in [*workers, Plan(plan.snapshot_id(), [])]:
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1, projection=['id', 'value'])
-        reader = shard.arrow_reader()
         if stream:
-            reader.project({'key': 'id', 'value': 'value'})
+            shard.with_pyarrow_reader({'key': 'id', 'value': 'value'})
+        reader = shard.arrow_reader()
+        assert isinstance(reader, pa.RecordBatchReader if stream else pypaimon_rust.RecordBatchReader)
         schema = reader.schema
         assert schema.names == ['key' if stream else 'id', 'value']
         for batch in reader:
@@ -661,6 +664,53 @@ def test_row_updates_expand_only_selected_values_and_share_arrow_state(tmp_path,
         commit.commit(messages)
     result = pa.Table.from_batches(context.sql('SELECT * FROM paimon.row_updates.t ORDER BY id'))
     assert result.to_pydict() == {'id': [1, 2, 3], 'name': ['both', None, 'both'], 'v': [1, 20, 3]}
+
+
+def test_row_updates_read_only_selected_fields_and_preserve_input(tmp_path):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.rows')
+    context.sql("""CREATE TABLE paimon.rows.t (id INT, name STRING, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    context.sql("INSERT INTO paimon.rows.t (id, name, v) VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('rows.t')
+    builder = table.new_batch_write_builder()
+
+    class Projected:
+        fields = [SimpleNamespace(name='v'), SimpleNamespace(name='id')]
+
+        def get_field(self, index):
+            assert index == 0
+            return 10
+
+    class Positional:
+        def __len__(self):
+            return 3
+
+        def get_field(self, index):
+            assert index == 2
+            return 20
+
+    def encode(rows):
+        for row in rows:
+            assert list(row) == ['v']
+            row['v'] += 1
+
+    writer = builder.new_update().new_update_by_row_id(blob_row_encoder=encode)
+    with pytest.raises(ValueError, match='arity'):
+        writer.update_row_columns([0], [0], ['v'])
+    assert writer.update_row_columns(object(), [], ['v']) == []
+    original = {'v': 30, 'id': object()}
+    messages = writer.update_rows_columns([Projected(), Positional(), original], [[0], [1], [2]], ['v'])
+    assert original['v'] == 30
+    assert writer.update_row_columns({'name': 'new'}, [], ['name']) == []
+    builder.new_commit().commit(messages)
+    builder = table.new_batch_write_builder()
+    writer = builder.new_update().new_update_by_row_id()
+    messages = writer.update_row_columns({'name': 'new'}, [0, 2], ['name'])
+    builder.new_commit().commit(messages)
+    result = pa.Table.from_batches(context.sql('SELECT * FROM paimon.rows.t ORDER BY id'))
+    assert result.to_pydict() == {'id': [1, 2, 3], 'name': ['new', 'b', 'new'], 'v': [11, 21, 31]}
 
 
 def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):

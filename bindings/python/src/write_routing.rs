@@ -53,6 +53,7 @@ fn join_ids(mut parts: Vec<Int32Array>) -> Int32Array {
 pub struct PyBucketRouter {
     schema: TableSchema,
     inner: BucketRouter,
+    plan: Option<RecordBatch>,
 }
 
 #[pymethods]
@@ -63,7 +64,23 @@ impl PyBucketRouter {
         Ok(Self {
             schema: schema.inner.clone(),
             inner,
+            plan: None,
         })
+    }
+
+    fn __getnewargs__(&self) -> (PyTableSchema,) {
+        (PyTableSchema::new(self.schema.clone()),)
+    }
+
+    fn __getstate__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.plan
+            .as_ref()
+            .map(|batch| batch.to_pyarrow(py).map(Bound::unbind))
+            .transpose()
+    }
+
+    fn __setstate__(slf: PyRefMut<'_, Self>, plan: &Bound<'_, PyAny>) -> PyResult<()> {
+        Self::with_bucket_plan(slf, plan).map(drop)
     }
 
     fn with_bucket_plan<'py>(
@@ -77,6 +94,7 @@ impl PyBucketRouter {
             .clone()
             .with_bucket_plan(plan)
             .map_err(to_py_err)?;
+        slf.plan = Some(batch);
         Ok(slf)
     }
 
@@ -97,17 +115,39 @@ impl PyBucketRouter {
 
 #[pyclass(name = "DynamicBucketAssignerRouter", module = "pypaimon_rust")]
 pub struct PyDynamicBucketAssignerRouter {
+    schema: Py<PyTableSchema>,
+    num_channels: i32,
+    num_assigners: i32,
     inner: DynamicBucketAssignerRouter,
 }
 
 #[pymethods]
 impl PyDynamicBucketAssignerRouter {
     #[new]
-    fn new(schema: &PyTableSchema, num_channels: i32, num_assigners: i32) -> PyResult<Self> {
+    fn new(
+        schema: &Bound<'_, PyTableSchema>,
+        num_channels: i32,
+        num_assigners: i32,
+    ) -> PyResult<Self> {
         Ok(Self {
-            inner: DynamicBucketAssignerRouter::new(&schema.inner, num_channels, num_assigners)
-                .map_err(to_py_err)?,
+            schema: schema.clone().unbind(),
+            num_channels,
+            num_assigners,
+            inner: DynamicBucketAssignerRouter::new(
+                &schema.borrow().inner,
+                num_channels,
+                num_assigners,
+            )
+            .map_err(to_py_err)?,
         })
+    }
+
+    fn __getnewargs__(&self, py: Python<'_>) -> (Py<PyTableSchema>, i32, i32) {
+        (
+            self.schema.clone_ref(py),
+            self.num_channels,
+            self.num_assigners,
+        )
     }
 
     fn route(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -260,6 +300,13 @@ impl PyPostponeBucketPlanner {
             schema: schema.inner.clone(),
             inner,
         })
+    }
+
+    fn __getnewargs__(&self, py: Python<'_>) -> PyResult<(PyTableSchema, Py<PyAny>)> {
+        Ok((
+            PyTableSchema::new(self.schema.clone()),
+            self.current_plan(py)?,
+        ))
     }
 
     fn current_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

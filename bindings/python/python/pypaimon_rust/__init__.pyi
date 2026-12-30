@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Any, BinaryIO, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple,
-    Generic, TypeAlias, TypeVar, Union, overload,
+    Generic, Protocol, TypeAlias, TypeVar, Union, overload,
 )
 
 import pyarrow
@@ -1358,6 +1358,13 @@ class BatchTableWrite:
         """Prepare once per instance, including empty or failed attempts."""
         ...
 
+class _PositionalRow(Protocol):
+    def __len__(self) -> int: ...
+    def get_field(self, pos: int, /) -> Any: ...
+
+_UpdateRow: TypeAlias = Union[Dict[str, Any], _PositionalRow]
+_BlobRowEncoder: TypeAlias = Callable[[List[Dict[str, Any]]], Optional[UriReaderFactory]]
+
 class BatchTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "BatchTableUpdate": ...
     def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "BatchTableUpdate":
@@ -1395,7 +1402,11 @@ class BatchTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(self) -> TableUpdateByRowId: ...
+    def new_update_by_row_id(
+        self, *, blob_row_encoder: Optional[_BlobRowEncoder] = None
+    ) -> TableUpdateByRowId:
+        """The encoder can replace live BLOBs in projected row copies and return a reader for this call."""
+        ...
     def update_by_arrow_with_row_id(self, table: pyarrow.Table) -> List[CommitMessage]: ...
     def update_by_arrow_batches_with_row_id(
         self, tables: Iterable[pyarrow.Table]
@@ -1443,11 +1454,17 @@ class TableUpdateByRowId:
     def update_columns(self, data: pyarrow.Table, column_names: List[str]) -> List[CommitMessage]:
         """Stage one input table; return the cumulative messages to commit once."""
         ...
+    def update_row_columns(
+        self, row: _UpdateRow, row_ids: Sequence[int], column_names: List[str],
+    ) -> List[CommitMessage]: ...
     def update_rows_columns(
-        self, rows: Sequence[Dict[str, Any]], row_ids_by_row: Sequence[Sequence[int]],
+        self, rows: Sequence[_UpdateRow], row_ids_by_row: Sequence[Sequence[int]],
         column_names: List[str],
     ) -> List[CommitMessage]:
-        """Apply each named row to its target IDs using the same snapshot as update_columns.
+        """Apply each row to its target IDs using the same snapshot as update_columns.
+
+        Dictionaries use field names. Positional rows use get_field and the names
+        in row.fields, or the full table order when fields are absent.
 
         Only selected fields are encoded. With no targets, return an empty list
         and leave the cumulative commit messages unchanged.
@@ -1495,7 +1512,9 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         commit_identifier: int, read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(self, commit_identifier: int) -> TableUpdateByRowId: ...
+    def new_update_by_row_id(
+        self, commit_identifier: int, *, blob_row_encoder: Optional[_BlobRowEncoder] = None
+    ) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...
@@ -2415,7 +2434,12 @@ class FullTextRead:
     def read_plan(self, plan: FullTextScanPlan) -> GlobalIndexResult: ...
 
 class ShardTableUpdator:
-    def arrow_reader(self) -> RecordBatchReader:
+    def with_pyarrow_reader(
+        self, projection: Optional[List[str] | Dict[str, str | Tuple[str, ...]]] = None,
+    ) -> ShardTableUpdator:
+        """Return a PyArrow reader from arrow_reader(), optionally applying a final output projection."""
+        ...
+    def arrow_reader(self) -> RecordBatchReader | pyarrow.RecordBatchReader:
         """Read one captured shard once; values supplied later follow this reader's order."""
         ...
     def update_by_arrow_batch(self, data: pyarrow.RecordBatch) -> None: ...
