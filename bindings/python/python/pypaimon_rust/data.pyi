@@ -42,8 +42,8 @@ def shuffle_rows(rows: Iterable[_T], buffer_size: int, seed: Union[int, str]) ->
     """Stream objects in the same seeded order as shuffle_batches."""
     ...
 
-def contains_blob_descriptor(column: pyarrow.Array) -> bool:
-    """Whether any binary value has a BLOB or video-frame descriptor header."""
+def contains_blob_descriptor(column: Union[bytes, pyarrow.Array]) -> bool:
+    """Check a byte string or any element of a binary array for a BLOB or video-frame header."""
     ...
 
 def deserialize_blob_descriptors(column: pyarrow.Array) -> pyarrow.StructArray:

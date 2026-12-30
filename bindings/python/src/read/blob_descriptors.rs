@@ -47,6 +47,9 @@ pub(crate) fn contains_blob_descriptor(
     py: Python<'_>,
     column: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
+    if let Ok(value) = column.cast::<PyBytes>() {
+        return Ok(is_serialized_descriptor(value.as_bytes()));
+    }
     let column = crate::arrow_input::array_from_pyarrow(column)?;
     py.detach(|| {
         Ok(binary_values(&column)?
