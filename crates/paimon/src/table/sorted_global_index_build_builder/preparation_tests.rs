@@ -1615,3 +1615,43 @@ async fn empty_and_disjoint_partition_builds_publish_nothing() {
         .with_partition_filter(filter)
         .is_err());
 }
+
+#[tokio::test]
+async fn single_sorted_shard_overlaps_source_reads_and_preserves_row_ids() {
+    use crate::table::maintenance_test_utils::table as counted_table;
+
+    for kind in ["btree", "bitmap"] {
+        let (table, counter) = counted_table(table(false, false).schema().clone()).await;
+        for id in [17, 3] {
+            append(&table, vec![id], vec![None], vec![None]).await;
+        }
+        let paths = counter
+            .observed_paths()
+            .into_iter()
+            .filter(|path| path.ends_with(".parquet"))
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        counter.watch(paths);
+        let paused = counter.pause_watched_reads();
+        let mut builder = table.new_global_index_build_builder();
+        builder.with_index_column("id").with_index_type(kind);
+        // Hold both files at open to distinguish overlap from serial reads.
+        let (built, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(builder.execute(), async {
+                paused.started.acquire_many(2).await.unwrap().forget();
+                assert!(counter.counts().values().all(|&count| count == 1));
+                counter.watch(vec![]);
+                paused.release.add_permits(2);
+            })
+        })
+        .await
+        .expect("one index shard should read independent source splits concurrently");
+        assert_eq!(built.unwrap(), 1);
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("id", Datum::Int(3))
+            .unwrap();
+        let (plan, ids) = plan_and_read_ids(&table, predicate).await;
+        assert_eq!(ids, [3]);
+        assert!(plan.splits().iter().all(|s| s.row_ranges().is_some()));
+    }
+}
