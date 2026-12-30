@@ -4047,6 +4047,7 @@ Read data as of a specific point in time. The format is `YYYY-MM-DD HH:MM:SS`:
 
 ```sql
 SELECT * FROM paimon.default.my_table TIMESTAMP AS OF '2024-01-01 00:00:00';
+SELECT * FROM paimon.default.my_table FOR TIMESTAMP AS OF '2024-01-01 00:00:00';
 ```
 
 This finds the latest snapshot whose commit time is less than or equal to the given timestamp. The timestamp is interpreted in the local timezone.
