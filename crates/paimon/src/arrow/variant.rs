@@ -28,7 +28,7 @@ use crate::variant::VariantFloat32Projection;
 use crate::{Error, Result};
 
 mod exact;
-pub use exact::variant_get;
+pub use exact::{variant_get, variant_get_many};
 
 /// Extracts literal top-level numeric fields from an Arrow Variant column.
 ///

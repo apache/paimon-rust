@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from typing import Any, Dict, List, overload
 from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, TypeVar, Union
 
 import pyarrow
@@ -130,12 +131,19 @@ def cast_array_for_schema_evolution(
     """Cast historical Paimon types (JSON) using the core table-reader rules."""
     ...
 
+def variant_to_pylist(column: pyarrow.Array, fields: Sequence[str]) -> List[Optional[Dict[str, Any]]]:
+    """Project literal top-level field names, preserving absent fields and SQL nulls."""
+    ...
+
 def variant_get_numeric_fields(
     column: pyarrow.Array, fields: Sequence[str]
 ) -> pyarrow.FixedSizeListArray:
     """Extract literal top-level numeric fields as float32 in the requested order."""
     ...
 
+@overload
+def variant_get(column: pyarrow.Array, path: Dict[str, pyarrow.DataType]) -> Dict[str, pyarrow.Array]: ...
+@overload
 def variant_get(
     column: pyarrow.Array, path: str, data_type: pyarrow.DataType
 ) -> pyarrow.Array:

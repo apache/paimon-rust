@@ -379,3 +379,26 @@ def test_variant_get_numeric_fields_returns_ordered_fixed_size_lists():
         variant_get_numeric_fields(column, ["city"])
     with pytest.raises(ValueError, match="must not be empty"):
         variant_get_numeric_fields(column, [])
+
+
+def test_project_literal_fields():
+    from pypaimon_rust.data import variant_to_pylist
+
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x02\x01\x00\x00\x02\x0c\x07", None]),
+        pa.array([b"\x01\x01\x00\x03a.b", None]),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    assert variant_to_pylist(array, ["a.b", "absent"]) == [{"a.b": 7}, None]
+
+
+def test_extract_paths_in_one_pass():
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x0c\x07", None], type=pa.binary()),
+        pa.array([b"\x01\x00\x00", None], type=pa.binary()),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    result = variant_get(array, {"$": pa.int64(), "$.absent": pa.string()})
+    assert list(result) == ["$", "$.absent"]
+    assert result["$"].to_pylist() == [7, None]
+    assert result["$.absent"].to_pylist() == [None, None]
+    with pytest.raises(TypeError, match="omitted"):
+        variant_get(array, {"$": pa.int64()}, pa.int64())

@@ -344,6 +344,10 @@ impl<'a> VariantRef<'a> {
         get_string(self.value, self.pos)
     }
 
+    pub fn get_uuid(&self) -> Result<uuid::Uuid> {
+        get_uuid(self.value, self.pos)
+    }
+
     pub fn get_decimal(&self) -> Result<VariantDecimal> {
         get_decimal(self.value, self.pos)
     }
@@ -4271,6 +4275,15 @@ impl<'a> VariantRef<'a> {
         Ok(fields)
     }
 
+    /// Borrow the child values of an object in field order.
+    pub fn fields(&self) -> Result<Vec<(&'a str, VariantRef<'a>)>> {
+        Ok(self
+            .object_fields_borrowed()?
+            .into_iter()
+            .map(|f| (f.key, f.value))
+            .collect())
+    }
+
     pub(crate) fn object_fields(&self) -> Result<Vec<ObjectFieldRef<'a>>> {
         Ok(self
             .object_fields_borrowed()?
@@ -4283,7 +4296,7 @@ impl<'a> VariantRef<'a> {
             .collect())
     }
 
-    pub(crate) fn array_elements(&self) -> Result<Vec<VariantRef<'a>>> {
+    pub fn array_elements(&self) -> Result<Vec<VariantRef<'a>>> {
         let layout = array_layout(self.value, self.pos)?;
         let mut elements = Vec::with_capacity(layout.size);
         for i in 0..layout.size {

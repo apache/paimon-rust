@@ -41,14 +41,28 @@ use crate::{Error, Result};
 /// may introduce nulls, regardless of the requested field annotations. The
 /// Python binding restores those annotations when exporting to PyArrow.
 pub fn variant_get(column: &StructArray, path: &str, data_type: &DataType) -> Result<ArrayRef> {
-    validate_type(data_type)?;
-    let path = parse_path(path)?;
+    Ok(variant_get_many(column, &[(path, data_type)])?.remove(0))
+}
+
+/// Read multiple exact paths from the same validated roots. Keep only one
+/// column of selected references in memory at a time.
+pub fn variant_get_many(
+    column: &StructArray,
+    paths: &[(&str, &DataType)],
+) -> Result<Vec<ArrayRef>> {
+    let paths = paths
+        .iter()
+        .map(|(path, target)| {
+            validate_type(target)?;
+            Ok((parse_path(path)?, *target))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let values = VariantBinaryColumn::new(column, 0, "value")?;
     let metadata = VariantMetadataColumn::new(column)?;
-    let mut selected = Vec::with_capacity(column.len());
+    let mut roots = Vec::with_capacity(column.len());
     for row in 0..column.len() {
         if column.is_null(row) {
-            selected.push(None);
+            roots.push(None);
             continue;
         }
         if values.is_null(row) || metadata.is_null(row) {
@@ -57,9 +71,21 @@ pub fn variant_get(column: &StructArray, path: &str, data_type: &DataType) -> Re
             ));
         }
         let (metadata, _) = metadata.value(row);
-        selected.push(VariantRef::new(values.value(row), metadata, 0)?.get_path_segments(&path)?);
+        roots.push(Some(VariantRef::new(values.value(row), metadata, 0)?));
     }
-    extract_array(&selected, &nullable_type(data_type))
+    paths
+        .into_iter()
+        .map(|(path, target)| {
+            let selected = roots
+                .iter()
+                .map(|root| match root {
+                    Some(root) => root.get_path_segments(&path),
+                    None => Ok(None),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            extract_array(&selected, &nullable_type(target))
+        })
+        .collect()
 }
 
 // Only field nullability changes; names, metadata and all physical layouts stay

@@ -129,6 +129,43 @@ impl VariantFloat32Projection {
             return Ok(());
         }
 
+        self.visit(value, metadata, offsets, |projected, child| {
+            let numeric = match mode {
+                Float32ProjectionMode::Numeric => numeric_to_float32(child, &projected.name)?,
+                Float32ProjectionMode::Cast { fail_on_error } => {
+                    if child.is_null()? {
+                        return Ok(());
+                    }
+                    let numeric = cast_variant_to_f32(child);
+                    if numeric.is_none()
+                        && projected
+                            .outputs
+                            .iter()
+                            .any(|output_index| fail_on_error[*output_index])
+                    {
+                        return data_invalid(format!(
+                            "Cannot cast Variant value to {:?}",
+                            DataType::Float(FloatType::new())
+                        ));
+                    }
+                    numeric
+                }
+            };
+            for output_index in &projected.outputs {
+                output[*output_index] = numeric;
+            }
+
+            Ok(())
+        })
+    }
+
+    fn visit<'a>(
+        &mut self,
+        value: &'a [u8],
+        metadata: &'a [u8],
+        offsets: &mut Vec<usize>,
+        mut visit: impl FnMut(&ProjectedField, VariantRef<'a>) -> Result<()>,
+    ) -> Result<()> {
         let layout = object_layout(value, 0)?;
         offsets.clear();
         offsets.reserve(layout.size + 1);
@@ -207,30 +244,7 @@ impl VariantFloat32Projection {
                 return data_invalid("Malformed Variant child size");
             }
             let child = VariantRef::new_at(value, metadata, child_pos)?;
-            let numeric = match mode {
-                Float32ProjectionMode::Numeric => numeric_to_float32(child, &projected.name)?,
-                Float32ProjectionMode::Cast { fail_on_error } => {
-                    if child.is_null()? {
-                        continue;
-                    }
-                    let numeric = cast_variant_to_f32(child);
-                    if numeric.is_none()
-                        && projected
-                            .outputs
-                            .iter()
-                            .any(|output_index| fail_on_error[*output_index])
-                    {
-                        return data_invalid(format!(
-                            "Cannot cast Variant value to {:?}",
-                            DataType::Float(FloatType::new())
-                        ));
-                    }
-                    numeric
-                }
-            };
-            for output_index in &projected.outputs {
-                output[*output_index] = numeric;
-            }
+            visit(projected, child)?;
         }
         Ok(())
     }
@@ -287,6 +301,31 @@ impl VariantFloat32Projection {
             selected,
         });
         Ok(())
+    }
+}
+
+impl<'a> VariantRef<'a> {
+    /// Project literal top-level keys without decoding unselected siblings.
+    /// Non-object roots have no projection. Missing fields and Variant nulls
+    /// remain distinct in the returned slots.
+    pub fn project_fields(
+        value: &'a [u8],
+        metadata: &'a [u8],
+        fields: &[String],
+    ) -> Result<Option<Vec<Option<Self>>>> {
+        if value_kind(value, 0)? != VariantKind::Object {
+            validate_payload(value, metadata)?;
+            return Ok(None);
+        }
+        let mut selection = VariantFloat32Projection::new(metadata, fields)?;
+        let mut output = vec![None; fields.len()];
+        selection.visit(value, metadata, &mut Vec::new(), |projected, child| {
+            for &index in &projected.outputs {
+                output[index] = Some(child);
+            }
+            Ok(())
+        })?;
+        Ok(Some(output))
     }
 }
 

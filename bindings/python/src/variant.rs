@@ -27,22 +27,50 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::error::to_py_err;
 
-/// Extract a path with PyPaimon's exact Arrow type semantics, without casts.
+mod projection;
+
+/// Extract one exact path or a mapping of paths to requested Arrow types.
 #[pyfunction]
+#[pyo3(signature=(column,path,data_type=None))]
 fn variant_get(
     py: Python<'_>,
     column: &Bound<'_, PyAny>,
-    path: &str,
-    data_type: &Bound<'_, PyAny>,
+    path: &Bound<'_, PyAny>,
+    data_type: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let pa = py.import("pyarrow")?;
-    if !data_type.is_instance(&pa.getattr("DataType")?)? {
-        return Err(PyTypeError::new_err(
-            "VARIANT data_type must be a PyArrow data type",
-        ));
-    }
     let types = pa.getattr("types")?;
-    let target = representable_target(&pa, &types, data_type)?;
+    let mapping = path.cast::<PyDict>().ok();
+    let requests = if let Some(dict) = mapping {
+        if data_type.is_some() {
+            return Err(PyTypeError::new_err(
+                "VARIANT data_type must be omitted for path mappings",
+            ));
+        }
+        dict.iter()
+            .map(|(key, dtype)| Ok((key.extract::<String>()?, dtype)))
+            .collect::<PyResult<Vec<_>>>()?
+    } else {
+        vec![(
+            path.extract::<String>()?,
+            data_type
+                .ok_or_else(|| {
+                    PyTypeError::new_err("VARIANT data_type must be a PyArrow data type")
+                })?
+                .clone(),
+        )]
+    };
+    let targets = requests
+        .iter()
+        .map(|(name, dtype)| {
+            if !dtype.is_instance(&pa.getattr("DataType")?)? {
+                return Err(PyTypeError::new_err(
+                    "VARIANT data_type must be a PyArrow data type",
+                ));
+            }
+            Ok((name.clone(), representable_target(&pa, &types, dtype)?))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
     let data = import_variant_array(&pa, &types, column)?;
     data.validate_full()
         .map_err(|error| PyValueError::new_err(format!("Invalid Arrow Variant input: {error}")))?;
@@ -56,7 +84,11 @@ fn variant_get(
                     message: "Expected a PyArrow Variant StructArray".to_string(),
                     source: None,
                 })?;
-            paimon::arrow::variant_get(column, path, &target)
+            let paths = targets
+                .iter()
+                .map(|(path, target)| (path.as_str(), target))
+                .collect::<Vec<_>>();
+            paimon::arrow::variant_get_many(column, &paths)
         })
         .map_err(|error| match error {
             paimon::Error::Unsupported { .. } | paimon::Error::DataTypeInvalid { .. } => {
@@ -64,6 +96,23 @@ fn variant_get(
             }
             _ => to_py_err(error),
         })?;
+    let fields = PyDict::new(py);
+    for ((name, dtype), array) in requests.iter().zip(output) {
+        let item = export_array(&pa, &types, &array, dtype)?;
+        if mapping.is_none() {
+            return Ok(item);
+        }
+        fields.set_item(name, item)?;
+    }
+    Ok(fields.into_any().unbind())
+}
+
+fn export_array(
+    pa: &Bound<'_, PyModule>,
+    types: &Bound<'_, PyAny>,
+    output: &arrow::array::ArrayRef,
+    data_type: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
     // Field names containing NUL cannot cross C strings. Export a schema with
     // safe names, then restore all original annotations using the same buffers.
     let array = FFI_ArrowArray::new(&output.to_data());
@@ -73,7 +122,7 @@ fn variant_get(
         "_import_from_c",
         (&raw const array as usize, &raw const schema as usize),
     )?;
-    Ok(restore_target(&pa, &types, &output, data_type)?.unbind())
+    Ok(restore_target(pa, types, &output, data_type)?.unbind())
 }
 
 /// Check logical field identities before C strings can truncate names, and keep
@@ -336,6 +385,7 @@ fn variant_get_numeric_fields(
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let this = PyModule::new(py, "data")?;
     this.add_function(wrap_pyfunction!(variant_get, &this)?)?;
+    this.add_function(wrap_pyfunction!(projection::variant_to_pylist, &this)?)?;
     this.add_function(wrap_pyfunction!(variant_get_numeric_fields, &this)?)?;
     m.add_submodule(&this)?;
     py.import("sys")?
