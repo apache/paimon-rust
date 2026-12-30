@@ -93,6 +93,25 @@ pub async fn setup_sql_context() -> (TempDir, SQLContext) {
     (tmp, sql_context)
 }
 
+/// Primary-key compaction with deletion vectors requires a local cache.
+#[allow(dead_code)]
+pub async fn setup_cached_sql_context() -> (TempDir, SQLContext) {
+    let tmp = TempDir::new().unwrap();
+    let mut options = Options::new();
+    options.set(
+        CatalogOptions::WAREHOUSE,
+        format!("file://{}", tmp.path().join("warehouse").display()),
+    );
+    options.set("local-cache.enabled", "true");
+    options.set(
+        "local-cache.dir",
+        tmp.path().join("cache").to_str().unwrap(),
+    );
+    let ctx = create_sql_context(Arc::new(FileSystemCatalog::new(options).unwrap())).await;
+    exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    (tmp, ctx)
+}
+
 #[allow(dead_code)]
 pub async fn collect_id_name(sql_context: &SQLContext, sql: &str) -> Vec<(i32, String)> {
     let mut rows = collect_id_name_in_batch_order(sql_context, sql).await;

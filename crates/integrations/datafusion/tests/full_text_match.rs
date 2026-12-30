@@ -17,15 +17,12 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::{
     assert_sql_error, collect_id_name_from_batches_in_order, collect_id_name_in_batch_order,
-    create_sql_context, dml_count, exec, setup_sql_context,
+    dml_count, exec, setup_cached_sql_context, setup_sql_context,
 };
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::datatypes::{Float32Type, Int32Type, Int64Type};
-use paimon::{CatalogOptions, FileSystemCatalog, Options};
 use paimon_datafusion::SQLContext;
 
 const BUILD_INDEX: &str = "CALL sys.create_global_index(
@@ -467,19 +464,7 @@ async fn sql_full_text_search_applies_match_before_ranking() {
 }
 
 async fn setup_pk_docs() -> (tempfile::TempDir, SQLContext) {
-    let tmp = tempfile::TempDir::new().unwrap();
-    let mut options = Options::new();
-    options.set(
-        CatalogOptions::WAREHOUSE,
-        format!("file://{}", tmp.path().join("warehouse").display()),
-    );
-    options.set("local-cache.enabled", "true");
-    options.set(
-        "local-cache.dir",
-        tmp.path().join("cache").to_str().unwrap(),
-    );
-    let ctx = create_sql_context(Arc::new(FileSystemCatalog::new(options).unwrap())).await;
-    exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    let (tmp, ctx) = setup_cached_sql_context().await;
     ctx.set_current_database("test_db").await.unwrap();
     exec(
         &ctx,
