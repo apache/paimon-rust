@@ -30,7 +30,10 @@ use datafusion::arrow::compute::{cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::{Column, TableReference};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan};
+use datafusion::logical_expr::planner::{
+    PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning,
+};
+use datafusion::logical_expr::{Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder};
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::planner::object_name_to_table_reference;
 use datafusion::sql::sqlparser::ast::{AssignmentTarget, ObjectName, TableFactor, Update};
@@ -209,6 +212,35 @@ async fn execute_data_evolution_update(
     .await
 }
 
+/// Expose the SQL target name to WHERE and ORDER BY without changing the scan.
+/// A plain SQL alias is unqualified, so it would also match other catalogs and schemas.
+#[derive(Debug)]
+struct UpdateTargetAlias {
+    marker: String,
+    name: TableReference,
+}
+
+impl RelationPlanner for UpdateTargetAlias {
+    fn plan_relation(
+        &self,
+        mut relation: TableFactor,
+        context: &mut dyn RelationPlannerContext,
+    ) -> DFResult<RelationPlanning> {
+        if let TableFactor::Table { alias, .. } = &mut relation {
+            if alias.as_ref().is_some_and(|a| a.name.value == self.marker) {
+                *alias = None;
+                let plan = LogicalPlanBuilder::from(context.plan(relation)?)
+                    .alias(self.name.clone())?
+                    .build()?;
+                return Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(
+                    plan, None,
+                ))));
+            }
+        }
+        Ok(RelationPlanning::Original(Box::new(relation)))
+    }
+}
+
 /// Single attempt of UPDATE execution.
 async fn execute_update_once(
     ctx: &SQLContext,
@@ -223,7 +255,7 @@ async fn execute_update_once(
 
     // 2. Plan the target rows with filtering, ordering, and limit.
     // Quote every component to preserve case and catalog names such as "table".
-    let table_ref = target
+    let mut table_ref = target
         .to_vec()
         .iter()
         .map(|part| quote_identifier(part))
@@ -243,12 +275,31 @@ async fn execute_update_once(
         update.limit.as_ref(),
     );
 
-    let alias = quote_identifier(target.table());
+    let TableFactor::Table { name, .. } = &update.table.relation else {
+        unreachable!("handle_update requires a table name")
+    };
+    let sql_name = object_name_to_table_reference(name.clone(), enable_ident_normalization)?;
+    let alias = quote_identifier(sql_name.table());
+    let session = if sql_name.resolved_eq(target) {
+        ctx.ctx().clone()
+    } else {
+        // Mark only the generated FROM item, leaving expression subqueries alone.
+        let marker = format!("__paimon_update_{}", uuid::Uuid::new_v4().simple());
+        table_ref.push_str(&format!(" AS {marker}"));
+        let mut state = ctx.ctx().state();
+        let defaults = &state.config_options().catalog;
+        let name = sql_name.resolve(&defaults.default_catalog, &defaults.default_schema);
+        state.register_relation_planner(Arc::new(UpdateTargetAlias {
+            marker,
+            name: name.into(),
+        }))?;
+        SessionContext::new_with_state(state)
+    };
     let select_clause = select_parts.join(", ");
     let query_sql = format!(
         "SELECT {select_clause} FROM (SELECT * FROM {table_ref}{selection_clause}) AS {alias}"
     );
-    let mut input = plan_data_evolution_rows(ctx.ctx(), table, &query_sql).await?;
+    let mut input = plan_data_evolution_rows(&session, table, &query_sql).await?;
     let mut columns = columns;
     let views = table.schema().core_options().blob_view_fields();
     // Drop identity assignments after SQL name resolution. The partial writer
