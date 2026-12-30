@@ -625,16 +625,6 @@ impl PaimonCatalog {
     ) -> PyResult<()> {
         let id = identifier.into_table()?;
         let schema: Schema = decode(schema_json)?;
-        if self.as_filesystem().is_some()
-            && schema
-                .options()
-                .get("auto-create")
-                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        {
-            return Err(PyValueError::new_err(
-                "The value of auto-create property should be False.",
-            ));
-        }
         execute(py, self.catalog.create_table(&id, schema, ignore_if_exists))
     }
 

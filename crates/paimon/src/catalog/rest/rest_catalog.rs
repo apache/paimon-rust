@@ -34,7 +34,7 @@ use crate::api::{
 };
 use crate::catalog::{
     list_partitions_from_file_system, Catalog, Database, Function, FunctionChange, Identifier,
-    LoadedTable, DB_LOCATION_PROP,
+    LoadedTable, DB_LOCATION_PROP, TABLE_DEFAULT_OPTION_PREFIX,
 };
 use crate::common::{CatalogOptions, Options};
 use crate::error::Error;
@@ -58,6 +58,7 @@ pub struct RESTCatalog {
     api: Arc<RESTApi>,
     /// Catalog configuration options.
     options: Options,
+    table_defaults: HashMap<String, String>,
     /// Warehouse path.
     warehouse: String,
     /// Whether data token is enabled for FileIO construction.
@@ -98,6 +99,7 @@ impl RESTCatalog {
         Ok(Self {
             fuse_resolver,
             api,
+            table_defaults: api_options.extract_prefix_map(TABLE_DEFAULT_OPTION_PREFIX),
             options: api_options,
             warehouse,
             data_token_enabled,
@@ -490,6 +492,7 @@ impl Catalog for RESTCatalog {
         ignore_if_exists: bool,
     ) -> Result<()> {
         identifier.validate_new_table_name()?;
+        let creation = creation.with_table_defaults(&self.table_defaults)?;
         let creation = self.infer_schema_if_external_table(creation).await?;
         let request = match RESTApi::prepare_create_table(identifier, creation) {
             Ok(request) => request,
@@ -1370,6 +1373,72 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn create_table_applies_merged_rest_defaults_before_sending() {
+        use crate::spec::{DataType, IntType};
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::{json, Value};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/v1/config",
+                get(|| async {
+                    Json(json!({
+                        "defaults": {
+                            "table-default.file.format": "parquet",
+                            "table-default.owner": "server"
+                        },
+                        "overrides": {
+                            "table-default.bucket": "-1",
+                            "table-default.target-file-row-num": "0",
+                            "table-default.removed": null
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/v1/databases/db/tables",
+                post(move |Json(body): Json<Value>| async move {
+                    tx.send(body["schema"]["options"].clone()).unwrap();
+                    Json(json!({}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut options = Options::new();
+        options.set(CatalogOptions::URI, format!("http://{address}"));
+        options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
+        options.set(CatalogOptions::TOKEN, "test-token");
+        options.set("table-default.owner", "client");
+        options.set("table-default.bucket", "8");
+        options.set("table-default.removed", "client");
+        let catalog = RESTCatalog::new(options, true).await.unwrap();
+        let id = Identifier::new("db", "t");
+        let schema = || Schema::builder().column("id", DataType::Int(IntType::new()));
+        let err = catalog
+            .create_table(&id, schema().build().unwrap(), false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("target-file-row-num"), "{err}");
+        assert!(rx.try_recv().is_err());
+
+        let explicit = schema().option("target-file-row-num", "5").build().unwrap();
+        catalog.create_table(&id, explicit, false).await.unwrap();
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            json!({
+                "file.format": "parquet",
+                "owner": "client",
+                "bucket": "-1",
+                "target-file-row-num": "5"
+            })
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn register_external_table_uses_latest_schema_without_writing_it() {
         use crate::spec::{DataField, DataType, IntType, RowType, TableSchema};
         use axum::routing::post;
@@ -1417,12 +1486,14 @@ mod tests {
         options.set(CatalogOptions::URI, format!("http://{address}"));
         options.set(CatalogOptions::TOKEN_PROVIDER, "bear");
         options.set(CatalogOptions::TOKEN, "test-token");
+        options.set("table-default.owner", "catalog");
         let catalog = RESTCatalog::new(options, false).await.unwrap();
         let id = Identifier::new("db", "external");
         let request = Schema::builder().option("path", path).build().unwrap();
         catalog.create_table(&id, request, false).await.unwrap();
         let mut expected = serde_json::to_value(&stored).unwrap();
         expected["options"]["path"] = json!(path);
+        expected["options"]["owner"] = json!("catalog");
         assert_eq!(rx.recv().await.unwrap(), expected);
 
         let mut explicit = expected.clone();

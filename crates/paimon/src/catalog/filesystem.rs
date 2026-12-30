@@ -136,6 +136,7 @@ pub struct FileSystemCatalog {
     file_io: FileIO,
     warehouse: String,
     options: Options,
+    pub(super) table_defaults: HashMap<String, String>,
     local_cache: Option<std::sync::Arc<LocalCache>>,
 }
 
@@ -185,6 +186,7 @@ impl FileSystemCatalog {
         Ok(Self {
             file_io,
             warehouse,
+            table_defaults: options.extract_prefix_map(super::TABLE_DEFAULT_OPTION_PREFIX),
             options,
             local_cache,
         })
@@ -578,6 +580,8 @@ impl Catalog for FileSystemCatalog {
     ) -> Result<()> {
         identifier.validate()?;
         identifier.validate_new_table_name()?;
+        // Like Java AbstractCatalog, check explicit options even for IF NOT EXISTS.
+        creation.validate_create_options()?;
         if !self.database_exists(identifier.database()).await? {
             return Err(Error::DatabaseNotExist {
                 database: identifier.database().to_string(),
@@ -586,6 +590,7 @@ impl Catalog for FileSystemCatalog {
 
         let table_path = self.table_path(identifier);
         if !self.table_exists(identifier).await? {
+            let creation = creation.with_table_defaults(&self.table_defaults)?;
             let schema = self.initial_schema(identifier, creation)?;
             self.file_io.mkdirs(&table_path).await?;
             if self.save_table_schema(&table_path, &schema).await? {
@@ -1099,6 +1104,81 @@ mod tests {
             )
             .build()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn table_defaults_only_fill_missing_options_on_create() {
+        let mut options = Options::new();
+        options.set(CatalogOptions::WAREHOUSE, "memory:/warehouse");
+        options.set("table-default.file.format", "parquet");
+        options.set("table-default.target-file-row-num", "0");
+        let catalog = FileSystemCatalog::new(options).unwrap();
+        let schema = Schema::builder()
+            .column(
+                "id",
+                crate::spec::DataType::Int(crate::spec::IntType::new()),
+            )
+            .option("target-file-row-num", "5")
+            .build()
+            .unwrap();
+        let id = setup_table(&catalog, schema).await;
+        let table = catalog.get_table(&id).await.unwrap();
+        let stored = table.schema().options();
+        assert_eq!(stored["file.format"], "parquet");
+        assert_eq!(stored["target-file-row-num"], "5");
+        assert!(!stored.keys().any(|key| key.starts_with("table-default.")));
+
+        catalog
+            .alter_table(
+                &id,
+                vec![SchemaChange::remove_option("file.format".into())],
+                false,
+            )
+            .await
+            .unwrap();
+        catalog
+            .create_table(&id, testing_schema(), true)
+            .await
+            .unwrap();
+        let table = catalog.get_table(&id).await.unwrap();
+        assert!(!table.schema().options().contains_key("file.format"));
+
+        let invalid = Schema::builder()
+            .option("auto-create", "true")
+            .build()
+            .unwrap();
+        assert!(matches!(
+            catalog.create_table(&id, invalid, true).await,
+            Err(Error::ConfigInvalid { message }) if message.contains("auto-create")
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_table_defaults_do_not_publish_a_schema() {
+        for (key, value) in [
+            ("scan.snapshot-id", "1"),
+            ("auto-create", "true"),
+            ("target-file-row-num", "0"),
+        ] {
+            let mut options = Options::new();
+            options.set(CatalogOptions::WAREHOUSE, "memory:/warehouse");
+            options.set(format!("table-default.{key}"), value);
+            let catalog = FileSystemCatalog::new(options).unwrap();
+            catalog
+                .create_database("db", false, HashMap::new())
+                .await
+                .unwrap();
+            let id = Identifier::new("db", "t");
+            let err = catalog
+                .create_table(&id, testing_schema(), false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::ConfigInvalid { .. }) && err.to_string().contains(key),
+                "{err}"
+            );
+            assert!(!catalog.table_exists(&id).await.unwrap());
+        }
     }
 
     #[tokio::test]

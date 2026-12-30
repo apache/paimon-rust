@@ -63,6 +63,8 @@ pub const DB_LOCATION_PROP: &str = "location";
 /// Suffix for database directory names in the filesystem (e.g. `mydb.db`).
 /// See [Catalog.DB_SUFFIX](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/Catalog.java).
 pub const DB_SUFFIX: &str = ".db";
+/// Catalog options with this prefix supply missing options when a table is created.
+const TABLE_DEFAULT_OPTION_PREFIX: &str = "table-default.";
 
 // ======================= Identifier ===============================
 

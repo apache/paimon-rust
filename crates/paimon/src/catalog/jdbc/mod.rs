@@ -32,7 +32,7 @@ use sqlx::query::Query;
 use sqlx::{Any, AnyConnection, AnyPool, Row};
 
 use self::lock::LockOptions;
-use self::sql::{boolean, duplicate, invalid, positive, Dialect};
+use self::sql::{boolean, duplicate, positive, Dialect};
 use super::{
     Catalog, Database, FileSystemCatalog, Identifier, LoadedTable, View, ViewChange, ViewSchema,
     DB_LOCATION_PROP, DB_SUFFIX, DEFAULT_MAIN_BRANCH,
@@ -55,7 +55,6 @@ pub struct JdbcCatalog {
     key: String,
     sync: bool,
     locks: Option<LockOptions>,
-    defaults: Arc<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for JdbcCatalog {
@@ -127,7 +126,6 @@ impl JdbcCatalog {
         let size = positive(&options, CatalogOptions::CLIENT_POOL_SIZE, 2)?;
         let sync = boolean(&options, CatalogOptions::SYNC_ALL_PROPERTIES, true)?;
         let key = options.get_or_default(CATALOG_KEY, "jdbc");
-        let defaults = Arc::new(options.extract_prefix_map("table-default."));
         // Avoid propagating SQL credentials into FileIO or resolved tables.
         let storage = Options::from_map(
             options
@@ -153,7 +151,6 @@ impl JdbcCatalog {
             key,
             sync,
             locks,
-            defaults,
         })
     }
 
@@ -580,7 +577,7 @@ impl Catalog for JdbcCatalog {
 
     async fn create_table(&self, id: &Identifier, creation: Schema, ignore: bool) -> Result<()> {
         check_object(id)?;
-        let creation = creation.with_table_defaults(&self.defaults);
+        let creation = creation.with_table_defaults(&self.fs.table_defaults)?;
         let opts = CoreOptions::new(creation.options());
         let kind = opts.table_type()?;
         if !matches!(
@@ -595,13 +592,6 @@ impl Catalog for JdbcCatalog {
             return Err(Error::Unsupported {
                 message: "JDBC catalog does not support custom table paths".into(),
             });
-        }
-        if creation
-            .options()
-            .get("auto-create")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
-        {
-            return Err(invalid("The value of auto-create should be false"));
         }
         let mut write = self.write(&[id]).await?;
         if self.occupied(&mut write.tx, id).await? {

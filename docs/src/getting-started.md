@@ -380,6 +380,12 @@ options.set(CatalogOptions::WAREHOUSE, "my_warehouse");
 let catalog = CatalogFactory::create(options).await?;
 ```
 
+Filesystem, JDBC and REST catalogs accept `table-default.<option>` settings.
+For example, `options.set("table-default.file.format", "parquet")` sets
+`file.format` for new tables that omit it. Explicit table options take precedence.
+REST uses the catalog settings after merging the client and server configuration.
+Changing these defaults leaves existing tables unchanged.
+
 Enable the `jdbc` feature to share a JDBC catalog with Java Paimon.
 Rust connects to SQLite, MySQL or PostgreSQL through native drivers. No JVM is required.
 
@@ -402,7 +408,6 @@ rows, so use separate warehouses when tables with identical names must stay inde
 | --- | --- | --- |
 | `client-pool-size` | `2` | Maximum SQL connections. In-memory SQLite uses one connection. |
 | `sync-all-properties` | `true` | Mirror options and key columns into `paimon_table_properties`. Reads always use the warehouse schema. |
-| `table-default.<option>` | unset | Supply a table option when a new table omits it. |
 | `lock.enabled` | enabled for object stores | Coordinate DDL and snapshot publication with Java through `paimon_distributed_locks`. Rust reserves lock keys in the SQL transaction. |
 | `lock-acquire-timeout` | `8 min` | Maximum wait for a JDBC lock. |
 | `lock-check-max-sleep` | `8 s` | Maximum pause between lock attempts. |

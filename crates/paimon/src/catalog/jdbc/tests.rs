@@ -476,8 +476,13 @@ async fn java_table_type_and_rename_guards() {
         .await
         .unwrap();
     let id = Identifier::new("d", "t");
-    let with_option =
-        |k, v| schema().with_table_defaults(&HashMap::from([(String::from(k), String::from(v))]));
+    let with_option = |k: &str, v: &str| {
+        Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .option(k, v)
+            .build()
+            .unwrap()
+    };
     let format = with_option("type", "format-table");
     assert!(matches!(
         catalog.create_table(&id, format, false).await,
