@@ -26,7 +26,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust.data import VideoFormatWriter, VideoFrameDescriptor
+from pypaimon_rust.data import VideoFormatWriter, VideoFrameDescriptor, video_frame_descriptors
 from pypaimon_rust import PaimonCatalog
 from pypaimon_rust.datafusion import SQLContext
 from test_blob_uri_reader import ReaderFactory
@@ -50,6 +50,29 @@ def fixture(name):
     text = (root / 'crates/paimon/testdata/video' / name).read_text()
     return bytes.fromhex(next(line for line in text.splitlines()
                               if line and not line.startswith('#')))
+
+
+def test_video_frame_descriptors_preserve_sliced_order_and_wire_layout():
+    payload = ("file:///片段.mp4", 12, 1234)
+    indices = pa.array([None, 7, 3, 7, 0, 2**40, None]).slice(1, 5)
+    encoded = video_frame_descriptors(*payload, indices)
+    assert encoded.type == pa.large_binary()
+    assert encoded.to_pylist() == [
+        VideoFrameDescriptor(*payload, i).serialize() for i in indices.to_pylist()
+    ]
+    assert video_frame_descriptors(*payload, indices.slice(0, 0)).equals(pa.array([], pa.large_binary()))
+
+
+@pytest.mark.parametrize("indices", [pa.array([1.5]), pa.array([1, None]), pa.array([0, -1])])
+def test_video_frame_descriptors_reject_invalid_indices(indices):
+    with pytest.raises(ValueError):
+        video_frame_descriptors("file:///scene.mp4", 0, 42, indices)
+
+
+@pytest.mark.parametrize("offset,length", [(-1, 3), (1, -2)])
+def test_video_frame_descriptors_validate_payload_ranges(offset, length):
+    with pytest.raises(ValueError):
+        video_frame_descriptors("file:///scene.mp4", offset, length, pa.array([0, 2]))
 
 
 def test_descriptor_matches_pypaimon_wire_layout_and_java_fixture():

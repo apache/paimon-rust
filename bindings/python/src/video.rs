@@ -21,7 +21,11 @@ use crate::blob_uri_reader::{
     callback_error, to_callback_error, PythonUriReaderFactory, PythonUriReferences,
 };
 use crate::error::to_py_err;
-use arrow::array::{ArrayRef, LargeBinaryArray, RecordBatch};
+use arrow::array::{
+    Array, ArrayData, ArrayRef, Int64Array, LargeBinaryArray, LargeBinaryBuilder, RecordBatch,
+};
+use arrow::datatypes::DataType;
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use bytes::Bytes;
 use paimon::io::{FileIOBuilder, FileWrite, UriReaderFactory};
 use paimon::spec::VideoFrameDescriptor;
@@ -96,6 +100,38 @@ impl PyVideoFrameDescriptor {
             inner: VideoFrameDescriptor::deserialize(value).map_err(to_py_err)?,
         })
     }
+}
+
+/// Encode the requested frame ordinals of a single payload in Arrow row order.
+#[pyfunction]
+fn video_frame_descriptors(
+    py: Python<'_>,
+    uri: String,
+    offset: i64,
+    length: i64,
+    frame_indices: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
+    let data = ArrayData::from_pyarrow_bound(frame_indices)?;
+    if data.data_type() != &DataType::Int64 || data.null_count() != 0 {
+        return Err(PyValueError::new_err(
+            "Expected non-null int64 frame indices",
+        ));
+    }
+    let indices = Int64Array::from(data);
+    let frames = py
+        .detach(|| -> paimon::Result<_> {
+            let mut builder = LargeBinaryBuilder::new();
+            for (position, &index) in indices.values().iter().enumerate() {
+                let frame = VideoFrameDescriptor::new(uri.clone(), offset, length, index)?;
+                if position == 0 {
+                    frame.payload_descriptor().validate()?;
+                }
+                builder.append_value(frame.serialize());
+            }
+            Ok(builder.finish())
+        })
+        .map_err(to_py_err)?;
+    frames.to_data().to_pyarrow(py).map(Bound::unbind)
 }
 
 type OutputSlot = Arc<Mutex<Option<Py<PyAny>>>>;
@@ -327,7 +363,6 @@ fn lerobot_video_spans(
 ) -> PyResult<Vec<LeRobotVideoSpan>> {
     use arrow::array::{Array, AsArray, Int64Array};
     use arrow::datatypes::DataType;
-    use arrow::pyarrow::FromPyArrow;
     let batch = RecordBatch::from_pyarrow_bound(batch)?;
     let column = |name: &str| {
         batch
@@ -407,5 +442,6 @@ pub(crate) fn register_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     data.add_class::<LeRobotVideoSpan>()?;
     data.add_function(wrap_pyfunction!(lerobot_video_spans, &data)?)?;
     data.add_class::<PyVideoFrameDescriptor>()?;
+    data.add_function(wrap_pyfunction!(video_frame_descriptors, &data)?)?;
     data.add_class::<PyVideoFormatWriter>()
 }

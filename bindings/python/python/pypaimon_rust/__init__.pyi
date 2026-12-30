@@ -19,7 +19,7 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Any, BinaryIO, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple,
-    TypeAlias, Union, overload,
+    Generic, TypeAlias, TypeVar, Union, overload,
 )
 
 import pyarrow
@@ -263,6 +263,9 @@ class RowIdPlan:
     def groups(self) -> List[Tuple[int, int, Split]]:
         """Inclusive row-ID bounds and all physical files of each logical group."""
         ...
+    def for_first_row_id(self, first_row_id: int) -> "RowIdPlan":
+        """Return the complete group identified by a key from route()."""
+        ...
     def for_group(self, index: int) -> "RowIdPlan":
         """Return one complete group by its zero-based position in row-ID order."""
         ...
@@ -359,7 +362,9 @@ class MergePlan:
         """Optional self-merge predicate in the ReadBuilder.with_filter format."""
         ...
 
-class MergeBatchExecution:
+_ActionResult = TypeVar("_ActionResult")
+
+class MergeBatchExecution(Generic[_ActionResult]):
     """Evaluate ordered MERGE actions over already joined Arrow batches.
 
     Input fields use the ``t.<column>`` and ``s.<column>`` aliases. This
@@ -370,22 +375,32 @@ class MergeBatchExecution:
     contains only ``_ROW_ID``. Insert output uses the target schema.
     """
     @staticmethod
+    def for_matched(
+        input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
+        when_matched: Sequence[WhenMatched],
+    ) -> "MergeBatchExecution[Tuple[pyarrow.Table, pyarrow.Int64Array]]":
+        """Return updates and deleted row IDs together for a complete group of joined rows.
+
+        Reject repeated target IDs across selected actions within each execute call.
+        """
+        ...
+    @staticmethod
     def for_updates(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched],
-    ) -> "MergeBatchExecution": ...
+    ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(
         input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched],
-    ) -> "MergeBatchExecution":
+    ) -> "MergeBatchExecution[pyarrow.Table]":
         """Keep all matched conditions; skip UPDATE assignment conversion and evaluation."""
         ...
     @staticmethod
     def for_inserts(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_not_matched: Sequence[WhenNotMatched],
-    ) -> "MergeBatchExecution": ...
-    def execute(self, batch: Union[pyarrow.Table, pyarrow.RecordBatch]) -> pyarrow.Table:
+    ) -> "MergeBatchExecution[pyarrow.Table]": ...
+    def execute(self, batch: Union[pyarrow.Table, pyarrow.RecordBatch]) -> _ActionResult:
         """Return selected actions; unselected assignments are never evaluated."""
         ...
 
@@ -605,6 +620,13 @@ class TableRead:
     def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:
         """Cache projected scalars and one managed BLOB as a nullable struct of file, offset and length.
         File paths are dictionary encoded. Raises MemoryError if projected metadata exceeds max_bytes.
+        """
+        ...
+    def read_plans(self, plans: Sequence[Plan], *, parallelism: int | None = None) -> List[RecordBatchReader]:
+        """Return one reader per plan in input order, with a separate limit per plan.
+
+        Compatible primary-key lookups can share reads of the same file.
+        Set parallelism to a positive split worker count per reader.
         """
         ...
     def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
@@ -873,11 +895,13 @@ class FileIO:
     def open_blob(self, descriptor: bytes) -> BinaryIO: ...
     @overload
     def read_blobs(self, descriptors: Union[pyarrow.Array, Sequence[pyarrow.Array]], *,
-                   parallelism: Optional[int] = None) -> List[Optional[bytes]]:
-        """Read binary BLOB columns or decoded location structs in input order.
+                   parallelism: Optional[int] = None,
+                   descriptor_columns: Optional[Sequence[int]] = None) -> List[Any]:
+        """Read binary BLOBs, decoded locations, ARRAYs and MAPs in column order.
 
-        Binary columns resolve tagged descriptors and preserve inline data and nulls.
-        Multiple arrays are read together and returned as one flat list.
+        Each input row yields one item. MAPs retain ordered (key, value) pairs.
+        Binary leaves can mix inline data and tagged descriptors. Specify the
+        zero-based indices of descriptor-only columns for headerless encodings.
         """
         ...
     @overload
@@ -997,8 +1021,11 @@ class Table:
     def new_compact_builder(self) -> "CompactBuilder": ...
     def new_postpone_fixed_bucket_write_builder(self) -> "PostponeFixedBucketWriteBuilder": ...
     def new_stream_write_builder(self) -> "StreamWriteBuilder": ...
-    def snapshot_for_scan(self, selectors: Dict[str, str]) -> Optional[Snapshot]:
-        """Resolve explicit time travel or creation-time options on this branch."""
+    def resolve_snapshot(self) -> Optional[Snapshot]:
+        """Resolve this table's batch read snapshot, or None for an empty branch.
+
+        Use table.copy(options).resolve_snapshot() to select a different view.
+        """
         ...
     def latest_snapshot(self, *, branch: Optional[str] = None) -> Optional[Snapshot]:
         """

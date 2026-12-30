@@ -557,6 +557,22 @@ def test_commit_cross_table_messages_raises():
             t2.new_batch_write_builder().new_commit().commit(messages)
 
 
+def test_commit_equivalent_file_uris(tmp_path):
+    from pathlib import Path
+    from pypaimon_rust import Table
+
+    _make_empty_table(str(tmp_path))
+    uri = Path(_get_table(str(tmp_path)).location()).as_uri()
+    source = Table.from_path(uri)
+    target = Table.from_path(uri.replace("file:///", "file:/", 1))
+    writer = source.new_batch_write_builder().new_write()
+    writer.write_arrow(_batch([1], ["a"]))
+    target.new_batch_write_builder().new_commit().commit(writer.prepare_commit())
+    builder = target.new_read_builder()
+    batch, = builder.new_read().read(builder.new_scan().plan())
+    assert batch.column("id").to_pylist() == [1]
+
+
 def test_commit_different_builder_same_table(tmp_path):
     ctx = _make_empty_table(str(tmp_path))
     table = _get_table(str(tmp_path))

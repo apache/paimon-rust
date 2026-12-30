@@ -1342,6 +1342,15 @@ impl PyTableRead {
         Ok(builder)
     }
 
+    fn configured_read(&self) -> PyResult<TableRead<'_>> {
+        let read = self.builder(&self.table)?.new_read().map_err(to_py_err)?;
+        Ok(if self.for_merge {
+            paimon::table::internal::read_for_merge(read)
+        } else {
+            read
+        })
+    }
+
     fn read_stream(
         &self,
         py: Python<'_>,
@@ -1369,11 +1378,10 @@ impl PyTableRead {
         ordered: bool,
     ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         py.detach(|| {
-            let builder = self.builder(&self.table)?;
             // Validate config (e.g. projection) before the empty-splits fast
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
-            let read = builder.new_read().map_err(to_py_err)?;
+            let read = self.configured_read()?;
             let (read, parallelism) = if let Some(workers) = parallelism {
                 (read, workers)
             } else {
@@ -1393,11 +1401,6 @@ impl PyTableRead {
                 .with_parallelism(parallelism)
                 .map_err(to_py_err)?
                 .with_ordered(ordered);
-            let read = if self.for_merge {
-                paimon::table::internal::read_for_merge(read)
-            } else {
-                read
-            };
             let splits = runtime()
                 .block_on(read.authorize_splits(splits))
                 .map_err(to_py_err)?;
@@ -1472,6 +1475,34 @@ impl PyTableRead {
             schema,
             Box::pin(futures::stream::iter(batches.into_iter().map(Ok))),
         ))
+    }
+
+    /// Read each plan in input order with a separate limit and output stream.
+    #[pyo3(signature = (plans, *, parallelism = None))]
+    fn read_plans(
+        &self,
+        py: Python<'_>,
+        plans: Vec<PyRef<'_, PyPlan>>,
+        parallelism: Option<usize>,
+    ) -> PyResult<Vec<PyRecordBatchReader>> {
+        let plans: Vec<_> = plans.iter().map(|plan| &plan.inner).collect();
+        let streams = py.detach(|| {
+            let mut read = self.configured_read()?.with_ordered(true);
+            if let Some(workers) = parallelism {
+                read = read.with_parallelism(workers).map_err(to_py_err)?;
+            }
+            runtime()
+                .block_on(paimon::table::internal::read_plans(
+                    read,
+                    &plans,
+                    self.include_row_kind,
+                ))
+                .map_err(to_py_err)
+        })?;
+        Ok(streams
+            .into_iter()
+            .map(PyRecordBatchReader::from_stream)
+            .collect())
     }
 
     /// Stream PyArrow RecordBatches with a shared row limit.
@@ -2126,6 +2157,16 @@ impl PyRowIdPlan {
                 )
             })
             .collect()
+    }
+
+    /// Look up a file group by the routing key without materializing the split list in Python.
+    fn for_first_row_id(&self, first_row_id: i64) -> PyResult<Self> {
+        let index = self
+            .inner
+            .groups()
+            .binary_search_by_key(&first_row_id, |group| group.0)
+            .map_err(|_| pyo3::exceptions::PyKeyError::new_err(first_row_id))?;
+        self.for_group(index)
     }
 
     fn for_group(&self, index: usize) -> PyResult<Self> {
