@@ -312,6 +312,7 @@ def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     assert sorted(path for part in buckets.values() for path in part.file_paths()) == sorted(plan.file_paths())
     for bucket, part in buckets.items():
         assert part.snapshot_id() == plan.snapshot_id()
+        assert part.snapshot().id() == plan.snapshot_id()
         assert part.stats().final_splits == len(part)
         assert part.stats().split_candidates_built == plan.stats().split_candidates_built
         assert all(split.bucket() == bucket for split in part.splits())

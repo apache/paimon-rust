@@ -228,18 +228,6 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
 }
 
 impl super::Plan {
-    /// Select existing splits without losing the snapshot's physical bucket layout.
-    pub fn select_splits(&self, indices: impl IntoIterator<Item = usize>) -> Self {
-        let splits = indices
-            .into_iter()
-            .map(|i| self.splits()[i].clone())
-            .collect();
-        let mut part =
-            Self::from_splits(self.snapshot_id(), splits).with_scan_stats(self.stats().clone());
-        part.snapshot_bucket_count = self.snapshot_bucket_count;
-        part
-    }
-
     /// Regroup complete splits without re-planning or changing the captured read.
     pub async fn group_by_bucket(
         &self,
@@ -279,12 +267,15 @@ impl super::Plan {
             });
         }
         let mut buckets: HashMap<i32, Vec<_>> = HashMap::new();
-        for (index, split) in self.splits().iter().enumerate() {
-            buckets.entry(split.bucket()).or_default().push(index);
+        for split in self.splits() {
+            buckets
+                .entry(split.bucket())
+                .or_default()
+                .push(split.clone());
         }
         Ok(buckets
             .into_iter()
-            .map(|(bucket, indices)| (bucket, self.select_splits(indices)))
+            .map(|(bucket, splits)| (bucket, self.with_splits(splits)))
             .collect())
     }
 }
@@ -769,8 +760,26 @@ pub async fn copy_with_dynamic_options(
     table: &Table,
     changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
+    // Preserve a point-in-time view for read-only overrides. An explicit selector
+    // (even the same ID), a branch change or a mutable tag/version must resolve again.
+    let preserve_id = !changes.contains_key("branch")
+        && !crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .any(|&key| changes.contains_key(key));
     let view = copy_without_time_travel(table, changes).await?;
     if view.object_table.is_some() {
+        return Ok(view);
+    }
+    if preserve_id
+        && view.travel_snapshot().is_some_and(|snapshot| {
+            snapshot.schema_id() == view.schema().id()
+                && matches!(
+                    view.schema().core_options().try_time_travel_selector(),
+                    Ok(Some(crate::spec::TimeTravelSelector::SnapshotId { value, .. }))
+                        if value.parse::<i64>() == Ok(snapshot.id())
+                )
+        })
+    {
         return Ok(view);
     }
     // Java Table.copy keeps unresolved selectors for scan planning.

@@ -1809,9 +1809,10 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
-        self.plan_all_with_snapshot(SplitConsumer::TableRead)
-            .await
-            .map(|(plan, _)| plan)
+        let (plan, snapshot) = self
+            .plan_all_with_snapshot(SplitConsumer::TableRead)
+            .await?;
+        Ok(plan.with_snapshot(snapshot))
     }
 
     async fn plan_all_with_snapshot(
@@ -1827,11 +1828,27 @@ impl<'a> TableScan<'a> {
                     .selected_bucket = Some(bucket);
             }
         }
-        let source = source.authorize_all_files().await?.with_scan_all_files();
-        match &source.0 {
+        let mut source = source.authorize_all_files().await?.with_scan_all_files();
+        match &mut source.0 {
             TableScanKind::Paimon(scan) => {
                 scan.validate_global_index_result()?;
-                Box::pin(scan.plan_authorized_with_snapshot(consumer)).await
+                // Incremental plans identify the last event. Pin the scan head
+                // separately so a worker can reproduce the same window.
+                let incremental = matches!(consumer, SplitConsumer::TableRead)
+                    && !scan.full_scan
+                    && scan.table.schema().core_options().has_incremental_scan();
+                if incremental && scan.read_snapshot().is_none() {
+                    let (head, _) = scan.batch_snapshot().await?;
+                    scan.snapshot = Some(super::ReadSnapshot::new(head.as_ref()));
+                }
+                let (plan, snapshot) =
+                    Box::pin(scan.plan_authorized_with_snapshot(consumer)).await?;
+                let snapshot = if incremental {
+                    scan.read_snapshot().and_then(|s| s.snapshot().cloned())
+                } else {
+                    snapshot
+                };
+                Ok((plan, snapshot))
             }
             TableScanKind::Format(scan) => Ok((scan.plan().await?, None)),
             TableScanKind::Object { .. } => Err(unsupported_object_scan("snapshot planning")),
@@ -2349,8 +2366,8 @@ impl<'a> PaimonTableScan<'a> {
     /// `scan.snapshot-id` / `scan.tag-name` handling.
     async fn plan(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
         let scan = self.authorized_scan().await?;
-        let (plan, _) = scan.plan_authorized_with_snapshot(consumer).await?;
-        self.attach_index_scores(plan)
+        let (plan, snapshot) = scan.plan_authorized_with_snapshot(consumer).await?;
+        self.attach_index_scores(plan.with_snapshot(snapshot))
     }
 
     fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
@@ -2422,7 +2439,7 @@ impl<'a> PaimonTableScan<'a> {
             if incremental.is_de_diff() {
                 return Ok((incremental.plan_de_diff(stats).await?, None));
             }
-            if let Some((before, after)) = incremental.diff_snapshots() {
+            if let Some((before, after)) = incremental.diff_endpoints() {
                 let options = self.table.schema().core_options();
                 options.ensure_read_authorized()?;
                 if self.row_ranges.is_some() {
@@ -2432,13 +2449,22 @@ impl<'a> PaimonTableScan<'a> {
                     });
                 }
                 if self.table.schema().primary_keys().is_empty() {
-                    let plan = self.plan_append_diff(before, after, stats).await?;
+                    let plan = match before {
+                        Some(before) if before.id() == after.id() => {
+                            self.validate_read_options()?;
+                            Plan::new(Vec::new()).with_snapshot_id(after.id())
+                        }
+                        Some(before) => self.plan_append_diff(before, after, stats).await?,
+                        None => self.plan_snapshot(after, None, stats).await?,
+                    };
                     return Ok((self.finish_plan(plan).await?, None));
                 }
                 // Reject the resolved window before diff_bucket drops deleted buckets.
                 if !matches!(consumer, SplitConsumer::TableRead) {
                     return Err(crate::Error::Unsupported {
-                        message: "Primary-key tag DIFF does not support audit log reads or index searches".into(),
+                        message:
+                            "Primary-key DIFF does not support audit log reads or index searches"
+                                .into(),
                     });
                 }
                 // File-name sharding can separate versions of a key across snapshots.
@@ -2449,6 +2475,16 @@ impl<'a> PaimonTableScan<'a> {
                     return Err(crate::Error::Unsupported {
                         message: "Primary-key DIFF cannot combine with sharding, row-position selection or chunk_shuffle".into(),
                     });
+                }
+                incremental.validate_pk_diff_options()?;
+                self.validate_diff_row_id_filters()?;
+                let Some(before) = before else {
+                    let plan = self.plan_snapshot(after, None, stats).await?;
+                    return Ok((self.finish_plan(plan).await?, None));
+                };
+                if before.id() == after.id() {
+                    self.validate_read_options()?;
+                    return Ok((Plan::new(Vec::new()).with_snapshot_id(after.id()), None));
                 }
                 let splits = incremental
                     .plan_pk_pairs(before, after)
@@ -3385,6 +3421,22 @@ impl<'a> PaimonTableScan<'a> {
             .await
     }
 
+    fn validate_diff_row_id_filters(&self) -> crate::Result<()> {
+        // Both forms: without `first_row_id` a filter stays an ordinary data
+        // predicate instead of becoming a row range.
+        if self.row_ranges.is_some()
+            || self
+                .data_predicates
+                .iter()
+                .any(super::row_id_predicate::references_row_id)
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Batch incremental Diff does not support _ROW_ID filters".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Plan before/after full-snapshot states for Diff incremental scan.
     ///
     /// Loads full manifest entries for both snapshots, rejects bucket rescale,
@@ -3398,18 +3450,7 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<(Plan, Plan)> {
         self.validate_read_options()?;
         let core_options = CoreOptions::new(self.table.schema().options());
-        // Both forms: without `first_row_id` a filter stays an ordinary data
-        // predicate instead of becoming a row range.
-        if self.row_ranges.is_some()
-            || self
-                .data_predicates
-                .iter()
-                .any(super::row_id_predicate::references_row_id)
-        {
-            return Err(crate::Error::Unsupported {
-                message: "Batch incremental Diff does not support _ROW_ID filters".to_string(),
-            });
-        }
+        self.validate_diff_row_id_filters()?;
         // A limit hint cannot be pushed into either side of a Diff: truncating
         // the states independently can both hide changes and invent them.
         let mut full_state_scan = self.clone();
@@ -9171,6 +9212,10 @@ mod tests {
         let plan = builder.new_scan().plan().await.unwrap();
         assert!(plan.splits().is_empty());
         assert_eq!(plan.snapshot_id(), Some(1));
+        assert_eq!(plan.snapshot().unwrap().id(), 1);
+        let plan = builder.new_scan().plan_all().await.unwrap();
+        assert!(plan.splits().is_empty());
+        assert_eq!(plan.snapshot().unwrap().id(), 1);
         let plan = builder.new_scan().plan().await.unwrap();
         let scan_stats = plan.stats().clone();
         assert!(plan.splits().is_empty());

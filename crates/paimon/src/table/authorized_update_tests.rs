@@ -475,6 +475,10 @@ async fn local_index_builds_authorize_once_before_reading_any_shard() {
         fixture.append("seed-two", &[(2, "b", 20)], false).await;
         let mut builder = fixture.table.new_global_index_build_builder();
         builder.with_index_type(kind).with_index_column(field);
+        builder.with_options(std::collections::HashMap::from([(
+            "global-index.build.parallelism".into(),
+            "2".into(),
+        )]));
         let state = &fixture.state;
         let files = || {
             fixture

@@ -44,7 +44,7 @@ const JINDO_IMPL: &str = "jindo";
 const JINDO_LIBRARY_PATH: &str = "fs.jindo.library.path";
 const JINDO_USER: &str = "fs.jindo.user";
 const JINDO_MAX_CONCURRENT_READS: &str = "fs.jindo.max.concurrent.reads";
-const DEFAULT_JINDO_MAX_CONCURRENT_READS: usize = 8;
+const REQUESTS_PER_CPU: usize = 8;
 const DEFAULT_JINDO_USER: &str = "root";
 const OSS_ENDPOINT: &str = "fs.oss.endpoint";
 const OSS_HTTPS_ENABLE: &str = "fs.oss.https.enable";
@@ -152,6 +152,11 @@ pub(crate) fn use_jindo(props: &HashMap<String, String>) -> Result<bool> {
     }
 }
 
+// All files share this gate. Bound the number of blocking SDK calls per operator.
+fn default_request_limit(available_cpus: usize) -> usize {
+    available_cpus.clamp(1, 8) * REQUESTS_PER_CPU
+}
+
 pub(crate) fn jindo_config_parse(mut props: HashMap<String, String>) -> Result<JindoStorageConfig> {
     let library_path = props.remove(JINDO_LIBRARY_PATH).map(PathBuf::from);
     let user = props
@@ -168,7 +173,7 @@ pub(crate) fn jindo_config_parse(mut props: HashMap<String, String>) -> Result<J
                     Semaphore::MAX_PERMITS
                 ),
             })?,
-        None => DEFAULT_JINDO_MAX_CONCURRENT_READS,
+        None => default_request_limit(std::thread::available_parallelism().map_or(1, usize::from)),
     };
     props.remove(OSS_IMPL);
     configure_jindo_user_agent(&mut props);
@@ -1496,10 +1501,8 @@ mod tests {
             Some(Path::new("/path/to/libjindosdk_c.so"))
         );
         assert_eq!(config.user, DEFAULT_JINDO_USER);
-        assert_eq!(
-            config.max_concurrent_reads,
-            DEFAULT_JINDO_MAX_CONCURRENT_READS
-        );
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(config.max_concurrent_reads, cpus.min(8) * 8);
         assert_eq!(
             config.properties.get("fs.oss.endpoint").map(String::as_str),
             Some("oss-cn-hangzhou.aliyuncs.com")
@@ -1602,17 +1605,27 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_max_concurrent_reads() {
-        let config = jindo_config_parse(HashMap::from([(
-            JINDO_MAX_CONCURRENT_READS.to_string(),
-            "6".to_string(),
-        )]))
-        .unwrap();
-        assert_eq!(config.max_concurrent_reads, 6);
-        assert!(!config.properties.contains_key(JINDO_MAX_CONCURRENT_READS));
+    fn test_default_request_limit_is_bounded() {
+        assert_eq!(default_request_limit(1), 8);
+        assert_eq!(default_request_limit(2), 16);
+        assert_eq!(default_request_limit(8), 64);
+        assert_eq!(default_request_limit(usize::MAX), 64);
+    }
 
-        let client = LazyJindoClient::new(config, "bucket".to_string());
-        assert_eq!(client.request_gate.available_permits(), 6);
+    #[test]
+    fn test_parse_max_concurrent_reads() {
+        for limit in [6, 128] {
+            let config = jindo_config_parse(HashMap::from([(
+                JINDO_MAX_CONCURRENT_READS.to_string(),
+                limit.to_string(),
+            )]))
+            .unwrap();
+            assert_eq!(config.max_concurrent_reads, limit);
+            assert!(!config.properties.contains_key(JINDO_MAX_CONCURRENT_READS));
+
+            let client = LazyJindoClient::new(config, "bucket".to_string());
+            assert_eq!(client.request_gate.available_permits(), limit);
+        }
 
         for invalid in ["0", "-1", "invalid", "18446744073709551615"] {
             assert!(jindo_config_parse(HashMap::from([(
@@ -1822,7 +1835,7 @@ mod tests {
         let config = JindoStorageConfig {
             library_path: Some(PathBuf::from("/missing/libjindosdk_c.so")),
             user: DEFAULT_JINDO_USER.to_string(),
-            max_concurrent_reads: DEFAULT_JINDO_MAX_CONCURRENT_READS,
+            max_concurrent_reads: 1,
             properties: HashMap::new(),
         };
         let operator = jindo_config_build(&config, "bucket").unwrap();

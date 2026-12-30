@@ -40,7 +40,7 @@ impl TableWrite {
         &mut self,
         batch: &RecordBatch,
         bucket: i32,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.ensure_active()?;
         let dynamic = matches!(self.bucket_assigner, BucketAssignerEnum::Dynamic(_));
         let total_buckets = CoreOptions::new(self.table.schema().options()).bucket();
@@ -66,7 +66,7 @@ impl TableWrite {
         let filtered = self.filter_write_input(batch)?;
         let input = filtered.as_ref().unwrap_or(batch);
         let Some(batch) = self.normalize_filtered_write_batch(input)? else {
-            return Ok(());
+            return Ok(false);
         };
         let partitions = self.precomputed_partition_bytes(input, &batch)?;
         let partition = &partitions[0];
@@ -85,6 +85,7 @@ impl TableWrite {
                 return Err(error);
             }
         }
-        self.write_bucket(partition.clone(), bucket, batch).await
+        self.write_bucket(partition.clone(), bucket, batch).await?;
+        Ok(true)
     }
 }

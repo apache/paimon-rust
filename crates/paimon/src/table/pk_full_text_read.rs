@@ -244,14 +244,13 @@ pub(crate) fn build_full_text_indexed_splits(
 /// later materialization (or a hybrid fusion across routes) needs. `candidates`
 /// are the best-score-first survivors; `splits` are the planned per-bucket source
 /// splits their `split_index` refers into; `snapshot_id` is the snapshot the plan
-/// resolved. The splits are borrowed from the originating plan (kept alive by the
-/// caller) because `split_index` is only meaningful against that plan. Produced by
-/// [`PrimaryKeyFullTextRead::search_route`].
-pub(crate) struct PrimaryKeyFullTextRouteResult<'a> {
+/// resolved. [`PrimaryKeyFullTextRead::search_route`] moves the splits from the
+/// plan so the candidates keep their source mapping through hybrid fusion.
+pub(crate) struct PrimaryKeyFullTextRouteResult {
     pub(crate) candidates: Vec<PrimaryKeyFullTextCandidate>,
     // Both shared results and hybrid routes retain the selected snapshot.
     pub(crate) snapshot_id: i64,
-    pub(crate) splits: &'a [PrimaryKeyFullTextSearchSplit],
+    pub(crate) splits: Vec<PrimaryKeyFullTextSearchSplit>,
 }
 
 /// FAST-only primary-key full-text search. Given a planned set of
@@ -298,12 +297,12 @@ impl PrimaryKeyFullTextRead {
     /// them with another route before materializing through GlobalIndexResult.
     /// `query` is passed verbatim to the archive reader
     /// (spec D2).
-    pub(crate) async fn search_route<'p>(
+    pub(crate) async fn search_route(
         &self,
-        plan: &'p PrimaryKeyFullTextScanPlan,
+        plan: PrimaryKeyFullTextScanPlan,
         query: &str,
         limit: usize,
-    ) -> crate::Result<PrimaryKeyFullTextRouteResult<'p>> {
+    ) -> crate::Result<PrimaryKeyFullTextRouteResult> {
         // Every planned split must belong to the plan's resolved snapshot; mixing
         // snapshots would search/materialize physical rows against the wrong
         // version. The scan already pins one snapshot, so a mismatch is malformed
@@ -372,7 +371,7 @@ impl PrimaryKeyFullTextRead {
         Ok(PrimaryKeyFullTextRouteResult {
             candidates: survivors,
             snapshot_id: plan.snapshot_id,
-            splits: &plan.splits,
+            splits: plan.splits,
         })
     }
 }
@@ -529,7 +528,7 @@ mod read_tests {
     impl PrimaryKeyFullTextRead {
         async fn read(
             &self,
-            plan: &PrimaryKeyFullTextScanPlan,
+            plan: PrimaryKeyFullTextScanPlan,
             query: &str,
             limit: usize,
         ) -> crate::Result<ArrowRecordBatchStream> {
@@ -548,7 +547,7 @@ mod read_tests {
                 Arc::new(crate::table::SnapshotRead::new(table)),
                 route.snapshot_id,
                 route.candidates,
-                route.splits,
+                &route.splits,
             )?
             .new_read_builder()
             .read()
@@ -894,7 +893,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let batches = collect(
-            read.read(&plan, r#"{"match":{"query":"alpha"}}"#, 10)
+            read.read(plan, r#"{"match":{"query":"alpha"}}"#, 10)
                 .await
                 .unwrap(),
         )
@@ -956,7 +955,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let batches = collect(
-            read.read(&plan, r#"{"match":{"query":"alpha"}}"#, 10)
+            read.read(plan, r#"{"match":{"query":"alpha"}}"#, 10)
                 .await
                 .unwrap(),
         )
@@ -986,7 +985,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let batches = collect(
-            read.read(&plan, r#"{"match":{"query":"zeta"}}"#, 10)
+            read.read(plan, r#"{"match":{"query":"zeta"}}"#, 10)
                 .await
                 .unwrap(),
         )
@@ -1022,7 +1021,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let route = read
-            .search_route(&plan, r#"{"match":{"query":"alpha"}}"#, 10)
+            .search_route(plan, r#"{"match":{"query":"alpha"}}"#, 10)
             .await
             .unwrap();
 
@@ -1073,7 +1072,7 @@ mod read_tests {
         let read =
             PrimaryKeyFullTextRead::new(file_io.clone(), reader, table_path.to_string(), false);
         let route = read
-            .search_route(&plan, r#"{"match":{"query":"zeta"}}"#, 10)
+            .search_route(plan, r#"{"match":{"query":"zeta"}}"#, 10)
             .await
             .unwrap();
 

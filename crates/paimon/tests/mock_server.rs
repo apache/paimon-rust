@@ -2497,6 +2497,13 @@ impl RESTServer {
         );
     }
 
+    /// Return the same canonical table metadata for a differently cased lookup.
+    pub fn add_table_lookup_alias(&self, database: &str, table: &str, alias: &str) {
+        let mut s = self.inner.lock().unwrap();
+        let response = s.tables[&format!("{database}.{table}")].clone();
+        s.tables.insert(format!("{database}.{alias}"), response);
+    }
+
     pub fn clear_table_identity(&self, database: &str, table: &str) {
         let mut s = self.inner.lock().unwrap();
         if let Some(existing) = s.tables.get_mut(&format!("{database}.{table}")) {
