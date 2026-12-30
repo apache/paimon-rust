@@ -660,7 +660,11 @@ def test_primary_key_sequence_metadata_does_not_require_row_tracking():
         result = pa.Table.from_batches(builder.new_read().read(builder.new_scan().plan().splits()))
         assert result.to_pylist() == [{"id": 2, "_SEQUENCE_NUMBER": 1}]
         ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 33)")
-        overlap = table.new_read_builder().new_scan().plan().splits()[0]
+        plan = table.new_read_builder().new_scan().plan()
+        assert plan.row_count_upper_bound() == 3
+        assert plan.merged_row_count() is None
+        assert plan[:0].row_count_upper_bound() == 0
+        overlap = plan.splits()[0]
         assert overlap.row_count() == 3
         assert overlap.merged_row_count() is None
 
