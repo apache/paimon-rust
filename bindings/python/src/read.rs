@@ -1021,6 +1021,24 @@ impl PyTableScan {
         Ok(slf)
     }
 
+    fn _plan_for_bucket_join(&self, py: Python<'_>, bucket_count: i32) -> PyResult<PyPlan> {
+        if self.incremental_scan.is_some() {
+            return Err(PyValueError::new_err(
+                "Bucket join requires a snapshot scan",
+            ));
+        }
+        py.detach(|| {
+            runtime()
+                .block_on(paimon::table::internal::plan_for_bucket_join(
+                    self.core_scan()?,
+                    bucket_count,
+                ))
+                .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
+                .map(PyPlan::from)
+                .map_err(to_py_err)
+        })
+    }
+
     fn _plan_for_merge(&self, py: Python<'_>) -> PyResult<PyPlan> {
         if self.incremental_scan.is_some() {
             return Err(PyValueError::new_err("MERGE requires a snapshot scan"));
