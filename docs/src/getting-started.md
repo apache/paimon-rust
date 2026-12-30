@@ -624,7 +624,13 @@ creating a catalog. A limit of `0` disables that cache.
 | --- | --- | --- |
 | `cache.global-index-metadata.max-size` | `32 MiB` | Limit global index footers and directories, FM partition metadata and R-tree branch pages. |
 | `cache.global-index-content.max-size` | `128 MiB` | Limit decoded BTree and FM blocks, Bitmap/multivalue dictionary blocks and Roaring bitmaps, and R-tree leaf pages and row-ID bitmaps. |
-| `cache.file-format-metadata.max-size` | `64 MiB` | Limit parsed Parquet and ROW metadata and decoded BLOB indexes. |
+| `cache.file-format-metadata.max-size` | `64 MiB` | Limit manifest bytes, parsed Parquet and ROW metadata and decoded BLOB indexes. |
+
+The file-format cache can reuse manifest lists, manifests and index manifests
+with immutable UUID names on static storage backends. This reuses raw bytes
+within a catalog. Each scan still resolves its own snapshot and applies
+its own filters. Dynamic storage providers continue to load these objects
+through the provider.
 
 The caches grow on demand. The default budgets add up to 224 MiB per
 catalog. Any index family can use the full capacity of either index cache.

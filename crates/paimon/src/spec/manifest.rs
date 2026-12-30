@@ -53,10 +53,35 @@ impl Manifest {
         size: Option<i64>,
     ) -> Result<bytes::Bytes> {
         let input = file_io.new_input(path)?;
+        if Self::has_immutable_name(path) {
+            // Keep the cache loader out of the enclosing scan and commit futures.
+            let length = size.filter(|n| *n > 0).map(|n| n as u64);
+            return Box::pin(input.read_manifest(length)).await;
+        }
         match size {
             Some(size) if size > 0 => input.read_with_size(size as u64).await,
             _ => input.read().await,
         }
+    }
+
+    // Older writers may omit the sequence number. Never assume that an
+    // arbitrary caller-supplied filename is immutable.
+    fn has_immutable_name(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let Some(rest) = ["manifest-list-", "index-manifest-", "manifest-"]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+        else {
+            return false;
+        };
+        let Some(id) = rest.get(..36) else {
+            return false;
+        };
+        uuid::Uuid::try_parse(id).is_ok()
+            && (rest.len() == 36
+                || rest[36..]
+                    .strip_prefix('-')
+                    .is_some_and(|n| n.parse::<u64>().is_ok()))
     }
 
     /// Read manifest entries from bytes.
@@ -209,5 +234,60 @@ mod tests {
         ]);
         assert_eq!(compacted.len(), 1);
         assert_eq!(compacted[0].file().level, 1);
+    }
+
+    #[tokio::test]
+    async fn immutable_manifest_reads_reuse_bytes_but_not_failures_or_length_hints() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("manifest-list-8ded1f09-fcda-489e-9167-582ac0f9f846-0");
+        let path = path.to_str().unwrap();
+        let io = FileIO::from_url("file://").unwrap().build().unwrap();
+        assert!(Manifest::read_bytes(&io, path, Some(4)).await.is_err());
+        std::fs::write(path, b"Obj\x01").unwrap();
+        let first = Manifest::read_bytes(&io, path, Some(4)).await.unwrap();
+        let again = Manifest::read_bytes(&io.clone(), path, Some(4))
+            .await
+            .unwrap();
+        assert_eq!(first.as_ptr(), again.as_ptr());
+        assert!(Manifest::read_bytes(&io, path, Some(5)).await.is_err());
+        let isolated = FileIO::from_url("file://").unwrap().build().unwrap();
+        let other = Manifest::read_bytes(&isolated, path, Some(4))
+            .await
+            .unwrap();
+        assert_ne!(first.as_ptr(), other.as_ptr());
+    }
+
+    #[tokio::test]
+    async fn manifest_cache_respects_disabled_budget_and_mutable_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "index-manifest-8ded1f09-fcda-489e-9167-582ac0f9f846";
+        for (file, budget) in [(name, "0"), (name, "1 b"), ("manifest-latest", "1 mb")] {
+            let path = dir.path().join(file);
+            let path = path.to_str().unwrap();
+            let io = FileIO::from_url("file://")
+                .unwrap()
+                .with_prop("cache.file-format-metadata.max-size", budget)
+                .build()
+                .unwrap();
+            std::fs::write(path, b"one").unwrap();
+            assert_eq!(Manifest::read_bytes(&io, path, None).await.unwrap(), "one");
+            std::fs::write(path, b"two").unwrap();
+            assert_eq!(Manifest::read_bytes(&io, path, None).await.unwrap(), "two");
+        }
+    }
+
+    #[test]
+    fn only_generated_manifest_names_are_immutable() {
+        let uuid = "8ded1f09-fcda-489e-9167-582ac0f9f846";
+        for name in ["manifest", "manifest-list", "index-manifest"] {
+            let path = format!("oss://bucket/db/table/manifest/{name}-{uuid}");
+            assert!(Manifest::has_immutable_name(&path));
+            assert!(Manifest::has_immutable_name(&format!("{path}-4")));
+            assert!(!Manifest::has_immutable_name(&format!("{path}-4.tmp")));
+        }
+        assert!(!Manifest::has_immutable_name("manifest-list-LATEST"));
+        assert!(!Manifest::has_immutable_name("snapshot-123"));
     }
 }

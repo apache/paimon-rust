@@ -2363,6 +2363,39 @@ impl InputFile {
         Ok(bytes)
     }
 
+    /// Reuse only complete objects published under immutable manifest names.
+    /// The snapshot and applicable predicates are resolved by each reader.
+    pub(crate) async fn read_manifest(&self, size: Option<u64>) -> crate::Result<Bytes> {
+        let load = || async {
+            match size {
+                Some(len) => self.read_with_size(len).await,
+                None => self.read().await,
+            }
+        };
+        let Some(cache) = self.file_format_metadata_cache.metadata_cache() else {
+            return load().await;
+        };
+        if size.is_some_and(|len| len > cache.max_bytes() as u64) {
+            return load().await;
+        }
+        // A dynamic provider may change the resolved namespace between calls.
+        // Keep its normal read path instead of resolving a second time on a miss.
+        let FileSource::Static { cache_path, .. } = &self.source else {
+            return load().await;
+        };
+        let file = self.file_format_metadata_cache.scoped_key(cache_path);
+        let key_bytes = file.capacity();
+        let bytes = cache
+            .get_or_try_insert_with(
+                Some(FormatKey::Manifest { file, size }),
+                key_bytes,
+                || async { load().await.map(Arc::new) },
+                Bytes::len,
+            )
+            .await?;
+        Ok((*bytes).clone())
+    }
+
     /// Open an immutable file using the length recorded in its manifest.
     pub(crate) async fn reader_with_size(&self, size: u64) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(Some(size)).await

@@ -103,7 +103,7 @@ impl CatalogOptions {
     /// Comma-separated file types eligible for local caching.
     pub const LOCAL_CACHE_WHITELIST: &'static str = "local-cache.whitelist";
 
-    /// Budget for parsed Parquet and ROW metadata and decoded BLOB indexes (default 64 MiB).
+    /// Budget for manifest bytes, parsed Parquet and ROW metadata and decoded BLOB indexes (default 64 MiB).
     pub const FILE_FORMAT_METADATA_CACHE_MAX_SIZE: &'static str =
         "cache.file-format-metadata.max-size";
 
