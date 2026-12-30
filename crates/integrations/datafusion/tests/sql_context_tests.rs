@@ -2457,8 +2457,17 @@ async fn test_alter_table_rename_qualified_target() {
     assert_eq!(rows, 1);
 
     for target in ["missing.t5", "other.archive.t5", "a.b.c.d"] {
-        let sql = format!("ALTER TABLE paimon.archive.t4 RENAME TO {target}");
-        assert!(sql_context.sql(&sql).await.is_err(), "{sql}");
+        for if_exists in ["", "IF EXISTS "] {
+            let sql = format!("ALTER TABLE {if_exists}paimon.archive.t4 RENAME TO {target}");
+            assert!(sql_context.sql(&sql).await.is_err(), "{sql}");
+        }
+    }
+    // IF EXISTS skips a missing source, also if the new database does not exist
+    for source in ["archive.no_table", "no_db.no_table"] {
+        for target in ["missing.t5", "mydb.t5"] {
+            let sql = format!("ALTER TABLE IF EXISTS paimon.{source} RENAME TO {target}");
+            exec(&sql_context, &sql).await;
+        }
     }
     assert_eq!(catalog.list_tables("archive").await.unwrap(), ["t4"]);
 }
