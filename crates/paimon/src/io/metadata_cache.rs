@@ -25,6 +25,10 @@ use tokio::sync::OnceCell;
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) enum FormatKey {
+    Manifest {
+        file: String,
+        size: Option<u64>,
+    },
     Parquet {
         file: String,
         size: u64,
