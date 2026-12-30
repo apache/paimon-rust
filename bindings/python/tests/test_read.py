@@ -34,7 +34,21 @@ def test_merge_condition_preserves_literals_and_binds_join_key():
         "s.id = t.key AND s.val = 's.id' /* t.absent */", {"id": "key"}
     )
     assert columns == ["s.id", "s.val", "t.key"]
-    assert sql == '"t.key" = "t.key" AND "s.val" = \'s.id\''
+    assert sql == '"t.key" = "t.key" AND "s.val" = \'s.id\' /* t.absent */'
+
+
+def test_merge_nested_inputs_and_escaped_literals():
+    from pypaimon_rust import MergeBatchExecution, WhenMatched
+
+    rows = pa.table({"t._ROW_ID": [11, 22], "t.addr": [{"city": 1}, {"city": 2}],
+                     "s.arr": [[1], [2]], "t.text": ["a'b", "a''b"]})
+    for sql, column in [('t.addr.city = 2', 't.addr'), ('"t.addr".city = 2', 't.addr'),
+                        ('s.arr[1] = 2', 's.arr'), ("t.text = 'a''''b'", 't.text')]:
+        bound, names = MergeBatchExecution._bind_condition(sql)
+        assert names == [column]
+        for condition in (sql, bound):
+            delete = MergeBatchExecution.for_deletes(rows.schema, [WhenMatched.delete(condition)])
+            assert delete.execute(rows)["_ROW_ID"].to_pylist() == [22]
 
 
 @pytest.mark.parametrize("alias", ["s", "t"])

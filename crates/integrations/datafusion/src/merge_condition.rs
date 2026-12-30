@@ -27,15 +27,15 @@ use datafusion::prelude::SessionContext;
 use datafusion::sql::parser::Statement;
 use datafusion::sql::sqlparser::{
     ast::{
-        Expr as SqlExpr, Ident, Query, Select, SelectItem, SetExpr, Statement as SqlStatement,
-        TableFactor, TableWithJoins, VisitMut, VisitorMut,
+        AccessExpr, Expr as SqlExpr, Ident, Query, Select, SelectItem, SetExpr,
+        Statement as SqlStatement, TableFactor, TableWithJoins, VisitMut, VisitorMut,
     },
     dialect::GenericDialect,
     parser::Parser,
-    tokenizer::Token,
+    tokenizer::{Location, Span, Token},
 };
 use paimon::table::MergeCondition;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
@@ -100,6 +100,7 @@ async fn evaluate_query(statement: Statement, batch: RecordBatch) -> paimon::Res
 struct MergeInputs<'a> {
     keys: Option<&'a HashMap<String, String>>,
     columns: BTreeSet<String>,
+    replacements: BTreeMap<Span, String>,
     scopes: Vec<Scope>,
 }
 
@@ -228,41 +229,66 @@ impl VisitorMut for MergeInputs<'_> {
     }
 
     fn pre_visit_expr(&mut self, expr: &mut SqlExpr) -> ControlFlow<()> {
-        let name = match expr {
-            SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
-                let relation = normalized(&parts[0]);
-                if self
-                    .scopes
-                    .iter()
-                    .any(|scope| scope.names.contains(&relation))
-                {
-                    return ControlFlow::Continue(());
-                }
-                format!("{relation}.{}", parts[1].value)
-            }
-            SqlExpr::Identifier(id)
-                if id.quote_style.is_some()
-                    && !self
-                        .scopes
-                        .iter()
-                        .any(|scope| scope.names.contains(&id.value)) =>
+        // With a subscript, sqlparser represents s.arr[1] as a root s and
+        // two access nodes. Visit s.arr as a unit and leave the index intact.
+        if let SqlExpr::CompoundFieldAccess { root, access_chain } = expr {
+            if let (SqlExpr::Identifier(id), Some(AccessExpr::Dot(SqlExpr::Identifier(field)))) =
+                (root.as_ref(), access_chain.first())
             {
-                id.value.clone()
+                if self.is_input(id) {
+                    **root = SqlExpr::CompoundIdentifier(vec![id.clone(), field.clone()]);
+                    access_chain.remove(0);
+                }
             }
+            return ControlFlow::Continue(());
+        }
+        let (mut field, span, consumed) = match expr {
+            SqlExpr::CompoundIdentifier(parts) if parts.len() >= 2 && self.is_input(&parts[0]) => (
+                format!("{}.{}", normalized(&parts[0]), parts[1].value),
+                Span::new(parts[0].span.start, parts[1].span.end),
+                2,
+            ),
+            SqlExpr::CompoundIdentifier(parts)
+                if !parts.is_empty() && self.is_flat_input(&parts[0]) =>
+            {
+                (parts[0].value.clone(), parts[0].span, 1)
+            }
+            SqlExpr::Identifier(id) if self.is_flat_input(id) => (id.value.clone(), id.span, 1),
             _ => return ControlFlow::Continue(()),
         };
-        if name.starts_with("t.") || name.starts_with("s.") {
-            let mut field = name;
-            if let Some(keys) = self.keys {
-                // Ray prunes by original input and retains only the target copy of join keys.
-                self.columns.insert(field.clone());
-                if let Some(target) = field.strip_prefix("s.").and_then(|s| keys.get(s)) {
-                    field = format!("t.{target}");
+        if let Some(keys) = self.keys {
+            self.columns.insert(field.clone());
+            if let Some(target) = field.strip_prefix("s.").and_then(|s| keys.get(s)) {
+                field = format!("t.{target}");
+            }
+            self.replacements.insert(span, field);
+        } else {
+            let id = Ident::with_quote('"', field);
+            // Only the root is an Arrow column. DataFusion resolves the rest
+            // against the struct type of that column.
+            if let SqlExpr::CompoundIdentifier(parts) = expr {
+                if parts.len() > consumed {
+                    parts.splice(..consumed, [id]);
+                    return ControlFlow::Continue(());
                 }
             }
-            *expr = SqlExpr::Identifier(Ident::with_quote('"', field));
+            *expr = SqlExpr::Identifier(id);
         }
         ControlFlow::Continue(())
+    }
+}
+
+impl MergeInputs<'_> {
+    fn is_input(&self, id: &Ident) -> bool {
+        let relation = normalized(id);
+        matches!(relation.as_str(), "s" | "t")
+            && !self.scopes.iter().any(|s| s.names.contains(&relation))
+    }
+
+    fn is_flat_input(&self, id: &Ident) -> bool {
+        id.quote_style.is_some()
+            && (id.value.starts_with("s.") || id.value.starts_with("t."))
+            && !self.scopes.iter().any(|s| s.names.contains(&id.value))
     }
 }
 
@@ -285,8 +311,32 @@ pub fn bind_merge_condition(
         keys: Some(keys),
         ..Default::default()
     };
-    let expression = parse_condition(sql, &mut inputs)?;
-    Ok((expression.to_string(), inputs.columns.into_iter().collect()))
+    parse_condition(sql, &mut inputs)?;
+    // Preserve original literals and comments. Token spans use character
+    // positions, so translate them to byte offsets in a single forward pass.
+    let mut chars = sql.chars();
+    let mut cursor = Location::new(1, 1);
+    let mut offset = |position: Location| -> paimon::Result<usize> {
+        while cursor < position {
+            match chars.next() {
+                Some('\n') => cursor = Location::new(cursor.line + 1, 1),
+                Some(_) => cursor.column += 1,
+                None => return Err(invalid("Invalid identifier span")),
+            }
+        }
+        Ok(sql.len() - chars.as_str().len())
+    };
+    let mut bound = String::with_capacity(sql.len());
+    let mut previous = 0;
+    for (span, field) in inputs.replacements {
+        bound.push_str(&sql[previous..offset(span.start)?]);
+        bound.push('"');
+        bound.push_str(&field.replace('"', "\"\""));
+        bound.push('"');
+        previous = offset(span.end)?;
+    }
+    bound.push_str(&sql[previous..]);
+    Ok((bound, inputs.columns.into_iter().collect()))
 }
 
 /// Compile a SQL condition over `t.<column>` and `s.<column>` Arrow fields.
@@ -439,7 +489,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(columns, ["s.Text", "s.id", "t.key"]);
-        assert_eq!(sql, r#""t.key" = "t.key" AND "s.Text" = 's.id'"#);
+        assert_eq!(
+            sql,
+            r#""t.key" = "t.key" AND "s.Text" = 's.id' /* t.absent */"#
+        );
+        let escaped = "/* 城市 */\ns.\"a\"\"\"\"b\" = 'a\x27\x27\x27\x27b'";
+        let (sql, columns) = bind_merge_condition(escaped, &keys).unwrap();
+        assert_eq!(columns, ["s.a\"\"b"]);
+        assert_eq!(sql, escaped.replace("s.\"", "\"s."));
         assert!(super::bind_merge_condition("s.id > 0; SELECT 1", &keys).is_err());
     }
 
