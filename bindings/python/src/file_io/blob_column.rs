@@ -17,7 +17,9 @@
 
 use std::ops::Range;
 
-use arrow::array::{Array, ArrayRef, AsArray, GenericListViewArray, OffsetSizeTrait, UInt64Array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, GenericListViewArray, OffsetSizeTrait, StructArray, UInt64Array,
+};
 use arrow::compute::{cast, take};
 use arrow::datatypes::DataType;
 use arrow::pyarrow::ToPyArrow;
@@ -30,7 +32,7 @@ use pyo3::types::{PyBytes, PyList};
 pub(super) struct BlobColumn {
     pub values: ArrayRef,
     sizes: Option<Vec<Option<usize>>>,
-    keys: Option<ArrayRef>,
+    keys: Option<StructArray>,
 }
 
 fn list_ranges<O: OffsetSizeTrait>(offsets: &[O]) -> Vec<Range<usize>> {
@@ -51,7 +53,7 @@ fn view_ranges<O: OffsetSizeTrait>(list: &GenericListViewArray<O>) -> Vec<Range<
 
 impl BlobColumn {
     pub fn new(array: &ArrayRef) -> PyResult<Self> {
-        let (values, keys, ranges) = match array.data_type() {
+        let (values, map, ranges) = match array.data_type() {
             DataType::List(_) => {
                 let list = array.as_list::<i32>();
                 (list.values(), None, list_ranges(list.value_offsets()))
@@ -78,11 +80,7 @@ impl BlobColumn {
             }
             DataType::Map(_, _) => {
                 let map = array.as_map();
-                (
-                    map.values(),
-                    Some(map.keys()),
-                    list_ranges(map.value_offsets()),
-                )
+                (map.values(), Some(map), list_ranges(map.value_offsets()))
             }
             _ => {
                 return Ok(Self {
@@ -129,10 +127,19 @@ impl BlobColumn {
             }
             None => Ok(child.slice(start, len)),
         };
+        // Extension types (e.g. UUID) live on the key field, not its storage
+        // array. Keep that field through the Arrow C Data round trip.
+        let keys = match map {
+            Some(map) => Some(StructArray::from(vec![(
+                map.entries().fields()[0].clone(),
+                visible(map.keys())?,
+            )])),
+            None => None,
+        };
         Ok(Self {
             values: binary_or_locations(visible(values)?)?,
             sizes: Some(sizes),
-            keys: keys.map(visible).transpose()?,
+            keys,
         })
     }
 
@@ -151,7 +158,12 @@ impl BlobColumn {
         let keys = self
             .keys
             .as_ref()
-            .map(|keys| keys.to_data().to_pyarrow(py)?.call_method0("to_pylist"))
+            .map(|keys| {
+                keys.to_data()
+                    .to_pyarrow(py)?
+                    .call_method1("field", (0,))?
+                    .call_method0("to_pylist")
+            })
             .transpose()?;
         let mut index = 0;
         for size in sizes {
