@@ -23,7 +23,7 @@ use paimon::table::DataSplit;
 use pyo3::prelude::*;
 
 #[pyclass(name = "PlanSummary", module = "pypaimon_rust", frozen, get_all)]
-#[derive(Default)]
+#[derive(Default, serde::Serialize)]
 pub(crate) struct PyPlanSummary {
     split_count: usize,
     file_count: usize,
@@ -44,6 +44,14 @@ pub(crate) struct PyPlanSummary {
     split_size_p50: u64,
     split_size_p95: u64,
     has_auth: bool,
+}
+
+#[pymethods]
+impl PyPlanSummary {
+    /// Export the summary without materializing individual splits in Python.
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, self)?)
+    }
 }
 
 impl PyPlanSummary {
