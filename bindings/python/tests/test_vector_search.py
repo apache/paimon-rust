@@ -1073,6 +1073,24 @@ def test_builders_have_no_separate_type_setter(table):
         assert not hasattr(builder, 'with_vector_index_type')
 
 
+def test_top_k_retains_ranked_read_context(table):
+    found = _single(table).execute()
+    best = found.top_k(1)
+    assert best.snapshot_id() == found.snapshot_id()
+    expected = _single(table).with_limit(1).execute()
+    first = min(row_id for row_id, score in found.row_ids().items() if score == 1.0)
+    assert best.row_ids() == expected.row_ids() == {first: 1.0}
+    rows = pa.Table.from_batches(expected.new_read_builder().with_projection(['id']).read())
+    _assert_ranked_hits(best, rows.column('id').to_pylist(), [1.0])
+    assert len(found) == 3
+    assert len(found.top_k(0)) == 0
+    ties = GlobalIndexResult.from_scored_row_ids({9: 1.0, 2: 1.0, 1: 0.5})
+    assert ties.top_k(1).row_ids() == {2: 1.0}
+    for result in (GlobalIndexResult.from_row_ranges([]), GlobalIndexResult.from_splits(1, [])):
+        with pytest.raises(NotImplementedError, match="Scored global row IDs"):
+            result.top_k(1)
+
+
 def test_pickle_search_selections(table):
     import pickle
 

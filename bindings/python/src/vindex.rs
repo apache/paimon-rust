@@ -19,6 +19,7 @@
 
 use crate::blob_uri_reader::{callback_error, to_callback_error};
 use crate::error::to_py_err;
+use crate::global_index_result::PyGlobalIndexResult;
 use paimon::vector_search::{GlobalIndexIOMeta, VectorSearch};
 use paimon::vindex::reader::VindexVectorGlobalIndexReader;
 use paimon_vindex_core::io::{ReadRequest, SeekRead};
@@ -169,6 +170,27 @@ impl PyVindexVectorGlobalIndexReader {
                 })
                 .map_err(to_callback_error)
         })
+    }
+
+    /// Keep scores in Rust for downstream scans and ranking.
+    #[pyo3(signature = (vectors, limit, filter_bytes=None, options=None))]
+    fn search_results(
+        &self,
+        py: Python<'_>,
+        vectors: Vec<Vec<f32>>,
+        limit: usize,
+        filter_bytes: Option<Vec<u8>>,
+        options: Option<HashMap<String, String>>,
+    ) -> PyResult<Vec<Option<PyGlobalIndexResult>>> {
+        let hits = self.search(py, vectors, limit, filter_bytes, options)?;
+        Ok(hits
+            .into_iter()
+            .map(|scores| {
+                scores
+                    .filter(|s| !s.is_empty())
+                    .map(PyGlobalIndexResult::from_scored_row_ids)
+            })
+            .collect())
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

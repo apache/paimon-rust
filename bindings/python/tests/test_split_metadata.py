@@ -142,7 +142,15 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
         str(path): path.stat().st_size for path in paths
     }
     assert split.total_size() == sum(path.stat().st_size for path in paths)
-    assert split.total_size() == plan.stats().planned_data_file_bytes
+    stats = plan.stats()
+    counters = stats.to_dict()
+    assert counters == {name: getattr(stats, name) for name in dir(stats)
+                        if not name.startswith("_") and name != "to_dict"}
+    assert counters["limit"] is None
+    assert counters["limit_early_stopped"] is False
+    assert split.total_size() == counters["planned_data_file_bytes"]
+    counters.clear()
+    assert stats.to_dict()["planned_data_file_bytes"] == split.total_size()
     assert list(split.partition().items()) == [("dt", "a/b"), ("hr", "7")]
     first, second = split.data_files()
     selection = split.select_file_slices({first.file_name: (-1, -1)}, row_tracking_enabled=False)

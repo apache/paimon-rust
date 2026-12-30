@@ -88,7 +88,7 @@ impl PyGlobalIndexResult {
     }
 
     #[staticmethod]
-    fn from_scored_row_ids(scores: HashMap<u64, f32>) -> Self {
+    pub(crate) fn from_scored_row_ids(scores: HashMap<u64, f32>) -> Self {
         Self {
             inner: GlobalIndexResult::from_scored_row_ids(
                 paimon::vector_search::ScoredRowIds::from_scored_map(scores),
@@ -226,6 +226,11 @@ impl PyGlobalIndexResult {
     }
     fn __len__(&self) -> usize {
         self.inner.len()
+    }
+    fn top_k(&self, py: Python<'_>, k: usize) -> PyResult<Self> {
+        py.detach(|| self.inner.top_k(k))
+            .map(Self::new)
+            .map_err(to_py_err)
     }
     fn row_ids(&self) -> PyResult<HashMap<u64, f32>> {
         let hits = self.inner.row_ids().map_err(to_py_err)?;
