@@ -1532,25 +1532,84 @@ async fn transported_creation_time_keeps_snapshot_after_earliest_advances() {
 }
 
 #[tokio::test]
-async fn tag_diff_rejects_restricted_query_authorization() {
+async fn configured_diff_rejects_restricted_query_authorization() {
     for (name, schema) in [
         ("tag_diff_append", people as fn(&[(&str, &str)]) -> Schema),
         ("tag_diff_pk", pk_people),
+        ("diff_evolution", |options| {
+            let mut options = options.to_vec();
+            options.extend([
+                ("data-evolution.enabled", "true"),
+                ("row-tracking.enabled", "true"),
+            ]);
+            people(&options)
+        }),
     ] {
         let g = written(name, schema, vec![people_rows(1..=1), people_rows(2..=2)]).await;
         let writer = writer_table(&g).await;
         for (tag, id) in [("A", 1), ("B", 2)] {
+            set_snapshot_time(&writer, id, id * 100).await;
             let snapshot = writer.snapshot_manager().get_snapshot(id).await.unwrap();
             writer.tag_manager().create(tag, &snapshot).await.unwrap();
         }
         g.set_rules(&[int_leaf(0, "id", "EQUAL", 2)], &[]);
         let diff = g.table.copy_with_options(HashMap::from([(
-            "incremental-between".into(),
-            "A,B".into(),
+            "incremental-between-scan-mode".into(),
+            "diff".into(),
         )]));
-        let scan = diff.new_read_builder().new_scan();
-        assert_refused(scan.plan().await.unwrap_err());
-        assert_refused(scan.plan_files().await.unwrap_err());
+        for (source, key, range) in [
+            (&g.table, "incremental-between", "A,B"),
+            (&diff, "incremental-between", "1,2"),
+            (&diff, "incremental-between-timestamp", "100,200"),
+            (&diff, "incremental-between-timestamp", "110,190"),
+            (&diff, "incremental-between-timestamp", "0,200"),
+        ] {
+            let view = source.copy_with_options([(key.into(), range.into())].into());
+            let scan = view.new_read_builder().new_scan();
+            assert_refused(scan.plan().await.unwrap_err());
+            assert_refused(scan.plan_files().await.unwrap_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn transported_batch_events_cannot_restore_as_diff() {
+    let g = written(
+        "diff_restore",
+        people,
+        vec![people_rows(1..=1), people_rows(2..=2)],
+    )
+    .await;
+    let writer = writer_table(&g).await;
+    set_snapshot_time(&writer, 1, 100).await;
+    set_snapshot_time(&writer, 2, 200).await;
+    let head = writer.snapshot_manager().get_snapshot(2).await.unwrap();
+    for (key, range) in [
+        ("incremental-between", "1,2"),
+        ("incremental-between-timestamp", "0,200"),
+    ] {
+        let events = g
+            .table
+            .copy_with_options([(key.into(), range.into())].into());
+        let mut builder = events.new_read_builder();
+        builder.with_snapshot(Some(&head));
+        let plan = builder.new_scan().plan().await.unwrap();
+        let splits = transport(&plan);
+        assert!(!splits.is_empty() && splits.iter().all(DataSplit::is_streaming));
+        builder
+            .new_read()
+            .unwrap()
+            .authorize_splits(&splits)
+            .await
+            .unwrap();
+
+        let diff = events
+            .copy_with_options([("incremental-between-scan-mode".into(), "diff".into())].into());
+        let mut builder = diff.new_read_builder();
+        builder.with_snapshot(Some(&head));
+        let read = builder.new_read().unwrap();
+        let err = read.authorize_splits(&splits).await.unwrap_err();
+        assert!(err.to_string().contains("incremental window"), "{err}");
     }
 }
 

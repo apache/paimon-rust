@@ -415,8 +415,23 @@ async fn pk_full_text_uses_the_original_batch_selection() {
     let future = view("scan.file-creation-time-millis", &i64::MAX.to_string());
     assert!(scan(&future).await.unwrap().splits().is_empty());
 
-    let result = scan(&tag_diff(&table).await).await;
-    assert!(matches!(result, Err(paimon::Error::Unsupported { .. })));
+    let diff = view("incremental-between-scan-mode", "diff");
+    for selected in [
+        tag_diff(&table).await,
+        diff.copy_with_options([("incremental-between".into(), "1,2".into())].into()),
+        diff.copy_with_options(
+            [(
+                "incremental-between-timestamp".into(),
+                format!("0,{}", i64::MAX),
+            )]
+            .into(),
+        ),
+    ] {
+        let result = scan(&selected).await;
+        assert!(
+            matches!(result, Err(paimon::Error::Unsupported { message }) if message.contains("Primary-key DIFF"))
+        );
+    }
 }
 
 #[tokio::test]

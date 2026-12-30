@@ -168,10 +168,8 @@ impl PaimonTableScan<'_> {
                 });
             };
             // IncrementalDiffStartingScanner.scanPartitions lists the full end
-            // state for a tag pair, including files shared with the start.
-            let tag_window = options.incremental_to_auto_tag().is_some()
-                || options.incremental_between()?.is_some();
-            if let Some((_, end)) = incremental.diff_snapshots().filter(|_| tag_window) {
+            // state, including files shared with the start.
+            if let Some((_, end)) = incremental.diff_endpoints() {
                 let files = self
                     .read_file_entries(
                         ManifestListSource::Snapshot(end, None),

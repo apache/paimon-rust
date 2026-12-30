@@ -2477,7 +2477,7 @@ impl<'a> PaimonTableScan<'a> {
             if incremental.is_de_diff() {
                 return Ok((incremental.plan_de_diff(stats).await?, None));
             }
-            if let Some((before, after)) = incremental.diff_snapshots() {
+            if let Some((before, after)) = incremental.diff_endpoints() {
                 let options = self.table.schema().core_options();
                 options.ensure_read_authorized()?;
                 if self.row_ranges.is_some() {
@@ -2487,13 +2487,22 @@ impl<'a> PaimonTableScan<'a> {
                     });
                 }
                 if self.table.schema().primary_keys().is_empty() {
-                    let plan = self.plan_append_diff(before, after, stats).await?;
+                    let plan = match before {
+                        Some(before) if before.id() == after.id() => {
+                            self.validate_read_options()?;
+                            Plan::new(Vec::new()).with_snapshot_id(after.id())
+                        }
+                        Some(before) => self.plan_append_diff(before, after, stats).await?,
+                        None => self.plan_snapshot(after, None, stats).await?,
+                    };
                     return Ok((self.finish_plan(plan).await?, None));
                 }
                 // Reject the resolved window before diff_bucket drops deleted buckets.
                 if !matches!(consumer, SplitConsumer::TableRead) {
                     return Err(crate::Error::Unsupported {
-                        message: "Primary-key tag DIFF does not support audit log reads or index searches".into(),
+                        message:
+                            "Primary-key DIFF does not support audit log reads or index searches"
+                                .into(),
                     });
                 }
                 // File-name sharding can separate versions of a key across snapshots.
@@ -2504,6 +2513,16 @@ impl<'a> PaimonTableScan<'a> {
                     return Err(crate::Error::Unsupported {
                         message: "Primary-key DIFF cannot combine with sharding, row-position selection or chunk_shuffle".into(),
                     });
+                }
+                incremental.validate_pk_diff_options()?;
+                self.validate_diff_row_id_filters()?;
+                let Some(before) = before else {
+                    let plan = self.plan_snapshot(after, None, stats).await?;
+                    return Ok((self.finish_plan(plan).await?, None));
+                };
+                if before.id() == after.id() {
+                    self.validate_read_options()?;
+                    return Ok((Plan::new(Vec::new()).with_snapshot_id(after.id()), None));
                 }
                 let splits = incremental
                     .plan_pk_pairs(before, after)
@@ -3440,6 +3459,22 @@ impl<'a> PaimonTableScan<'a> {
             .await
     }
 
+    fn validate_diff_row_id_filters(&self) -> crate::Result<()> {
+        // Both forms: without `first_row_id` a filter stays an ordinary data
+        // predicate instead of becoming a row range.
+        if self.row_ranges.is_some()
+            || self
+                .data_predicates
+                .iter()
+                .any(super::row_id_predicate::references_row_id)
+        {
+            return Err(crate::Error::Unsupported {
+                message: "Batch incremental Diff does not support _ROW_ID filters".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Plan before/after full-snapshot states for Diff incremental scan.
     ///
     /// Loads full manifest entries for both snapshots, rejects bucket rescale,
@@ -3453,18 +3488,7 @@ impl<'a> PaimonTableScan<'a> {
     ) -> crate::Result<(Plan, Plan)> {
         self.validate_read_options()?;
         let core_options = CoreOptions::new(self.table.schema().options());
-        // Both forms: without `first_row_id` a filter stays an ordinary data
-        // predicate instead of becoming a row range.
-        if self.row_ranges.is_some()
-            || self
-                .data_predicates
-                .iter()
-                .any(super::row_id_predicate::references_row_id)
-        {
-            return Err(crate::Error::Unsupported {
-                message: "Batch incremental Diff does not support _ROW_ID filters".to_string(),
-            });
-        }
+        self.validate_diff_row_id_filters()?;
         // A limit hint cannot be pushed into either side of a Diff: truncating
         // the states independently can both hide changes and invent them.
         let mut full_state_scan = self.clone();
