@@ -253,6 +253,10 @@ impl TableUpdate {
         let Some(columns) = self.columns_for_input(&batches)? else {
             return Ok(Vec::new());
         };
+        // Validate the input layout, but avoid capturing a file index for an empty update.
+        if batches.iter().all(|batch| batch.num_rows() == 0) {
+            return Ok(Vec::new());
+        }
         self.new_update_by_row_id()
             .await?
             .update_columns(batches, columns)

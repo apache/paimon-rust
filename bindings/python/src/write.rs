@@ -87,13 +87,13 @@ fn delete_row_id_arrays(row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>>
             .map(|chunk| crate::arrow_input::array_from_pyarrow(&chunk?))
             .collect::<PyResult<Vec<_>>>()?
     };
-    py.detach(|| {
+    if arrays.iter().any(|array| array.null_count() != 0) {
+        return Err(PyValueError::new_err("_ROW_ID must not be null"));
+    }
+    let converted = py.detach(|| {
         arrays
             .into_iter()
             .map(|array| {
-                if array.null_count() != 0 {
-                    return Err(PyValueError::new_err("_ROW_ID must not be null"));
-                }
                 let converted = cast_with_options(
                     array.as_ref(),
                     &ArrowDataType::Int64,
@@ -101,20 +101,23 @@ fn delete_row_id_arrays(row_ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>>
                         safe: false,
                         ..Default::default()
                     },
-                )
-                .map_err(|error| {
-                    PyValueError::new_err(format!(
-                        "_ROW_ID cannot be represented as Int64: {error}"
-                    ))
-                })?;
+                )?;
                 Ok(converted
                     .as_any()
                     .downcast_ref::<Int64Array>()
                     .expect("cast to Int64 returned an Int64Array")
                     .clone())
             })
-            .collect()
-    })
+            .collect::<Result<Vec<_>, arrow::error::ArrowError>>()
+    });
+    match converted {
+        Ok(arrays) => Ok(arrays),
+        // Preserve the safe PyArrow cast error exposed by PyPaimon.
+        Err(error) => Err(PyErr::from_value(
+            pa.getattr("ArrowInvalid")?
+                .call1((format!("_ROW_ID cannot be represented as Int64: {error}"),))?,
+        )),
+    }
 }
 
 /// Shared implementation state; public builders keep batch and stream contracts separate.
@@ -914,7 +917,7 @@ impl UpdateContext {
             .map_err(to_py_err)?;
         Ok(PyTableUpdateByRowId {
             inner,
-            table_location: self.table_location.clone(),
+            table: self.table.clone(),
             commit_user: self.commit_user.clone(),
         })
     }
@@ -930,7 +933,11 @@ impl UpdateContext {
             && !data.is_empty()?
             && data.get_item(0)?.is_instance_of::<PyDict>()
         {
-            crate::upsert::batches(self.table.schema(), &data.extract::<Vec<_>>()?, &keys)?
+            crate::row_input::upsert_batches(
+                self.table.schema(),
+                &data.extract::<Vec<_>>()?,
+                &keys,
+            )?
         } else {
             arrow_upsert_batches(data)?
         };
@@ -1241,8 +1248,26 @@ pub struct PyBatchTableUpdate {
 #[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust")]
 pub struct PyTableUpdateByRowId {
     inner: TableUpdateByRowId,
-    table_location: String,
+    table: Arc<Table>,
     commit_user: String,
+}
+
+impl PyTableUpdateByRowId {
+    fn stage(
+        &mut self,
+        py: Python<'_>,
+        batches: Vec<RecordBatch>,
+        column_names: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let messages = py
+            .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
+            .map_err(to_callback_error)?;
+        Ok(wrap_messages(
+            messages,
+            self.table.location(),
+            &self.commit_user,
+        ))
+    }
 }
 
 #[pymethods]
@@ -1263,22 +1288,33 @@ impl PyTableUpdateByRowId {
         data: &Bound<'_, PyAny>,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let batches = arrow_table_batches(data)?;
-        let messages = py
-            .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
-            .map_err(to_callback_error)?;
-        Ok(wrap_messages(
-            messages,
-            &self.table_location,
-            &self.commit_user,
-        ))
+        self.stage(py, arrow_table_batches(data)?, column_names)
+    }
+
+    fn update_rows_columns(
+        &mut self,
+        py: Python<'_>,
+        rows: Vec<Bound<'_, PyDict>>,
+        row_ids_by_row: Vec<Vec<i64>>,
+        column_names: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let batch = crate::row_input::update_batch(
+            self.table.schema(),
+            rows,
+            row_ids_by_row,
+            &column_names,
+        )?;
+        match batch {
+            Some(batch) => self.stage(py, vec![batch], column_names),
+            None => Ok(Vec::new()),
+        }
     }
 
     #[getter]
     fn commit_messages(&self) -> Vec<PyCommitMessage> {
         wrap_messages(
             self.inner.commit_messages().to_vec(),
-            &self.table_location,
+            self.table.location(),
             &self.commit_user,
         )
     }

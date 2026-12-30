@@ -202,8 +202,8 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
         (pa.chunked_array([], type=pa.float64()), TypeError),
         (pa.array([], type=pa.bool_()), TypeError),
         (pa.array([], type=pa.string()), TypeError),
-        (pa.array([2 ** 63], type=pa.uint64()), ValueError),
-        (pa.chunked_array([[0], [2 ** 63]], type=pa.uint64()), ValueError),
+        (pa.array([2 ** 63], type=pa.uint64()), pa.ArrowInvalid),
+        (pa.chunked_array([[0], [2 ** 63]], type=pa.uint64()), pa.ArrowInvalid),
         (pa.array([-1], type=pa.int64()), ValueError),
         ([1.5], TypeError),
         ([None], TypeError),
@@ -523,6 +523,10 @@ def test_batch_update_row_ids_commits_through_write_builder(tmp_path):
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('updates.t')
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['id'])
+    empty = pa.table({'_ROW_ID': [], 'id': []})
+    assert update.update_by_arrow_with_row_id(empty) == []
+    with pytest.raises(ValueError, match='_ROW_ID column'):
+        update.update_by_arrow_with_row_id(empty.select(['id']))
     row_ids = update.new_update_by_row_id()
     messages = row_ids.update_columns(pa.table({
         '_ROW_ID': [0, 2], 'name': ['A', 'C'],
@@ -536,6 +540,47 @@ def test_batch_update_row_ids_commits_through_write_builder(tmp_path):
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, name FROM paimon.updates.t')).sort_by('id').to_pydict()
     assert actual == {'id': [1, 2, 3], 'name': ['A', 'b', 'C']}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_row_updates_expand_only_selected_values_and_share_arrow_state(tmp_path, stream):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.row_updates')
+    context.sql("""CREATE TABLE paimon.row_updates.t (id INT, name STRING, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    context.sql("""INSERT INTO paimon.row_updates.t (id, name, v)
+        VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('row_updates.t')
+    builder = (table.new_stream_write_builder().with_commit_user('stream')
+               if stream else table.new_batch_write_builder())
+    update = builder.new_update()
+    writer = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
+    with pytest.raises(ValueError, match='same length'):
+        writer.update_rows_columns([{'name': 'x'}], [], ['name'])
+    with pytest.raises(ValueError, match='column_names cannot be empty'):
+        writer.update_rows_columns([{}], [[0]], [])
+    with pytest.raises(ValueError, match='name'):
+        writer.update_rows_columns([{}], [[0]], ['name'])
+    with pytest.raises(ValueError, match='duplicate _ROW_ID'):
+        writer.update_rows_columns([{'name': 'x'}], [[1, 1]], ['name'])
+    assert writer.commit_messages == []
+    first = writer.update_columns(pa.table({'_ROW_ID': [1], 'v': [20]}), ['v'])
+    assert writer.update_rows_columns([{'name': object()}], [[]], ['name']) == []
+    messages = writer.update_rows_columns(
+        [{'name': 'both', 'v': object()}, {'name': object()}, {'name': None}],
+        [[2, 0], [], [1]], ['name', 'name'])
+    assert len(messages) > len(first) > 0
+    with pytest.raises(ValueError, match='overlapping first_row_ids'):
+        writer.update_columns(pa.table({'_ROW_ID': [0], 'name': ['new']}), ['name'])
+    assert [m.serialize() for m in messages] == [m.serialize() for m in writer.commit_messages]
+    commit = builder.new_commit()
+    if stream:
+        commit.commit(7, messages)
+    else:
+        commit.commit(messages)
+    result = pa.Table.from_batches(context.sql('SELECT * FROM paimon.row_updates.t ORDER BY id'))
+    assert result.to_pydict() == {'id': [1, 2, 3], 'name': ['both', None, 'both'], 'v': [1, 20, 3]}
 
 
 def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):

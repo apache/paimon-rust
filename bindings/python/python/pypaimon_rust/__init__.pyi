@@ -1299,6 +1299,16 @@ class TableUpdateByRowId:
     def update_columns(self, data: pyarrow.Table, column_names: List[str]) -> List[CommitMessage]:
         """Stage one input table; return the cumulative messages to commit once."""
         ...
+    def update_rows_columns(
+        self, rows: Sequence[Dict[str, Any]], row_ids_by_row: Sequence[Sequence[int]],
+        column_names: List[str],
+    ) -> List[CommitMessage]:
+        """Apply each named row to its target IDs using the same snapshot as update_columns.
+
+        Only selected fields are encoded. With no targets, return an empty list
+        and leave the cumulative commit messages unchanged.
+        """
+        ...
     @property
     def commit_messages(self) -> List[CommitMessage]: ...
     def _abort(self) -> None: ...
