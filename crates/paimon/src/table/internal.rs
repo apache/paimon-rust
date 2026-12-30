@@ -630,6 +630,8 @@ impl SplitPartitions {
     }
 }
 
+pub(super) type SplitFileColumns = std::collections::BTreeMap<i64, std::sync::Arc<FileColumns>>;
+
 /// Attach partition values and the file schemas needed to inspect a plan on a worker.
 /// The splits retain neither the table nor its options.
 pub async fn capture_plan(table: &Table, mut plan: super::Plan) -> crate::Result<super::Plan> {
@@ -645,14 +647,15 @@ async fn capture_splits<'a>(
     let mut schemas = std::collections::HashMap::new();
     for split in splits {
         partitions.capture(split)?;
-        let mut columns = std::collections::BTreeMap::new();
+        let mut columns = SplitFileColumns::new();
         for file in split.data_files() {
-            if let std::collections::btree_map::Entry::Vacant(entry) = columns.entry(file.schema_id)
-            {
-                entry.insert(FileColumns::resolve(table, file.schema_id, &mut schemas).await?);
+            if let Some(fields) = FileColumns::resolve(table, file.schema_id, &mut schemas).await? {
+                columns.entry(file.schema_id).or_insert(fields);
             }
         }
-        split.file_columns = columns;
+        if !columns.is_empty() {
+            split.file_columns = Some(columns.into());
+        }
     }
     Ok(())
 }
@@ -667,10 +670,13 @@ pub fn split_data_files(
         Option<std::sync::Arc<FileColumns>>,
     ),
 > {
-    split
-        .data_files()
-        .iter()
-        .map(|file| (file, split.file_columns.get(&file.schema_id).cloned()))
+    split.data_files().iter().map(|file| {
+        let columns = split
+            .file_columns
+            .as_ref()
+            .and_then(|schemas| schemas.get(&file.schema_id));
+        (file, columns.cloned())
+    })
 }
 
 /// Java split frames carry the binary row without partition field names or types.
@@ -678,7 +684,7 @@ pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> 
     if split.partition().arity() == 0 {
         Some(&[])
     } else {
-        split.partition_spec.as_deref()
+        split.partition_spec.as_deref().map(Vec::as_slice)
     }
 }
 

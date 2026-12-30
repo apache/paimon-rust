@@ -104,10 +104,7 @@ pub(crate) async fn manifest_entries(
     let mut result = Vec::with_capacity(entries.len());
     for inner in entries {
         let columns = FileColumns::resolve(table, inner.file().schema_id, &mut schemas).await?;
-        result.push(PyManifestEntry {
-            inner,
-            columns: Some(columns),
-        });
+        result.push(PyManifestEntry { inner, columns });
     }
     Ok(result)
 }

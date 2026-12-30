@@ -39,8 +39,8 @@ impl FileColumns {
     pub async fn resolve(
         table: &Table,
         schema_id: i64,
-        schemas: &mut HashMap<i64, Arc<Self>>,
-    ) -> crate::Result<Arc<Self>> {
+        schemas: &mut HashMap<i64, Option<Arc<Self>>>,
+    ) -> crate::Result<Option<Arc<Self>>> {
         if let Some(columns) = schemas.get(&schema_id) {
             return Ok(columns.clone());
         }
@@ -48,7 +48,13 @@ impl FileColumns {
         let schema = if table.schema().id() == schema_id {
             table.schema()
         } else {
-            historical = table.schema_manager().schema(schema_id).await?;
+            // A catalog can supply a branch schema without the older schema files.
+            // Keep raw metadata for unknown versions to avoid mislabeling renamed fields.
+            let Some(schema) = table.schema_manager().schema_if_exists(schema_id).await? else {
+                schemas.insert(schema_id, None);
+                return Ok(None);
+            };
+            historical = schema;
             historical.as_ref()
         };
         let mut fields = schema
@@ -65,14 +71,14 @@ impl FileColumns {
             fields.insert(metadata.name().to_owned(), metadata.clone());
             values.push(metadata);
         }
-        let columns = Arc::new(Self {
+        let columns = Some(Arc::new(Self {
             fields,
             keys,
             values: values
                 .into_iter()
                 .map(|field| field.name().to_owned())
                 .collect(),
-        });
+        }));
         schemas.insert(schema_id, columns.clone());
         Ok(columns)
     }
