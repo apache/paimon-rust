@@ -2345,17 +2345,24 @@ impl SQLContext {
         Ok(())
     }
 
-    async fn resolve_dml_target(&self, name: &ObjectName, operation: &str) -> DFResult<Table> {
+    async fn resolve_dml_target(
+        &self,
+        name: &ObjectName,
+        operation: &str,
+    ) -> DFResult<(Table, TableReference)> {
         self.ensure_main_branch_session(operation)?;
         Self::ensure_main_branch_write_target(name, operation)?;
         self.reject_temporary_write_target(name, operation).await?;
-        let (catalog, _, identifier) = self.resolve_catalog_and_table(name)?;
+        let (catalog, catalog_name, identifier) = self.resolve_catalog_and_table(name)?;
         let table = catalog
             .get_table(&identifier)
             .await
             .map_err(to_datafusion_error)?;
         Self::ensure_main_branch_head(&table, operation)?;
-        Ok(table)
+        // REST catalogs can return a different canonical case. Preserve the
+        // lookup spelling for UPDATE qualifiers and the Data Evolution scan.
+        let target = TableReference::full(catalog_name, identifier.database(), identifier.object());
+        Ok((table, target))
     }
 
     async fn handle_update(
@@ -2371,8 +2378,9 @@ impl SQLContext {
                 )))
             }
         };
-        let table = self.resolve_dml_target(table_name, "UPDATE").await?;
-        crate::update::execute_update(self, update, table, enable_ident_normalization).await
+        let (table, target) = self.resolve_dml_target(table_name, "UPDATE").await?;
+        crate::update::execute_update(self, update, table, &target, enable_ident_normalization)
+            .await
     }
 
     async fn handle_delete(&self, delete: &Delete) -> DFResult<DataFrame> {
@@ -2391,7 +2399,7 @@ impl SQLContext {
                 )))
             }
         };
-        let table = self.resolve_dml_target(table_name, "DELETE").await?;
+        let (table, _) = self.resolve_dml_target(table_name, "DELETE").await?;
         let table_ref = table_name.to_string();
         crate::delete::execute_delete(self, delete, table, &table_ref).await
     }
@@ -2434,7 +2442,7 @@ impl SQLContext {
                 )))
             }
         };
-        let table = self
+        let (table, _) = self
             .resolve_dml_target(table_name, "INSERT OVERWRITE")
             .await?;
 
