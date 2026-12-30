@@ -336,19 +336,21 @@ class WhenMatched:
     """An immutable, ordered UPDATE or DELETE clause with an optional SQL condition.
 
     Conditions reference quoted Arrow names, such as ``"s.value" > "t.value"``.
-    The first matching clause consumes a row; NULL conditions fall through.
+    The first matching clause consumes a row. NULL conditions fall through.
+    Assignments accept MergeAssignment, s./t. column references and literals.
+    Use MergeAssignment.literal() to escape a reference.
     """
     @staticmethod
     def update(
-        assignments: Mapping[str, MergeAssignment], condition: Optional[str] = None,
+        assignments: Mapping[str, Any], condition: Optional[str] = None,
     ) -> "WhenMatched": ...
     @staticmethod
     def delete(condition: Optional[str] = None) -> "WhenMatched": ...
 
 class WhenNotMatched:
-    """An immutable, ordered INSERT clause."""
+    """An ordered INSERT clause accepting MergeAssignment, s. references and literals."""
     def __init__(
-        self, assignments: Mapping[str, MergeAssignment], condition: Optional[str] = None,
+        self, assignments: Mapping[str, Any], condition: Optional[str] = None,
     ) -> None: ...
 
 class MergeProjection:
@@ -1286,6 +1288,9 @@ class CommitMessage:
     def written_files(self) -> List[WrittenFile]:
         """Lightweight statistics for newly written data files."""
         ...
+    def new_files_row_count(self) -> int:
+        """Rows in new data files excluding BLOB, video and vector sidecars."""
+        ...
     def added_index_count(self) -> int: ...
     def deleted_index_count(self) -> int: ...
     @staticmethod
@@ -1416,7 +1421,8 @@ class BatchTableUpdate:
         """Prepare partition metadata deletes or matching row deletion vectors in core."""
         ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch], Sequence[Dict[str, Any]]],
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
+                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
         upsert_keys: List[str]
     ) -> List[CommitMessage]:
         """Match named rows or Arrow batches by key. Commit the returned messages once."""
@@ -1508,7 +1514,8 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
     ) -> List[CommitMessage]: ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch], Sequence[Dict[str, Any]]],
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
+                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
         upsert_keys: List[str]
     ) -> List[CommitMessage]:
         """Match named rows or Arrow batches by key. Commit the returned messages once."""
@@ -1702,6 +1709,7 @@ class StreamTableCommit:
         ...
 
 class BatchWriteBuilder:
+    def commit_user(self) -> str: ...
     def with_commit_user(self, commit_user: str) -> "BatchWriteBuilder":
         """Set the commit identity shared by this builder's writers and committers."""
         ...
@@ -1790,6 +1798,7 @@ class PostponeFixedBucketWriteBuilder:
     Unknown partitions buffer until preparation; known layouts write directly.
     Rescaling and compaction are not performed.
     """
+    def commit_user(self) -> str: ...
     def with_commit_user(self, commit_user: str) -> "PostponeFixedBucketWriteBuilder": ...
     def resolve_bucket_plan(self) -> pyarrow.RecordBatch:
         """Known partition layouts from the latest writer snapshot, without SELECT.

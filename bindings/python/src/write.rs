@@ -66,8 +66,13 @@ impl WriteContext {
     }
 
     fn commit_user(&self) -> &str {
-        self.commit_user
-            .get_or_init(|| self.table.new_write_builder().commit_user().to_owned())
+        self.commit_user.get_or_init(|| {
+            let user = self.table.new_write_builder().commit_user().to_owned();
+            match self.table.schema().options().get("commit.user-prefix") {
+                Some(prefix) => format!("{prefix}_{user}"),
+                None => user,
+            }
+        })
     }
 
     fn set_commit_user(&mut self, user: String) -> PyResult<()> {
@@ -183,6 +188,10 @@ impl PyBatchWriteBuilder {
 
 #[pymethods]
 impl PyBatchWriteBuilder {
+    fn commit_user(&self) -> &str {
+        self.context.commit_user()
+    }
+
     /// Set the commit identity shared by this builder's writers and committers.
     fn with_commit_user(
         mut slf: PyRefMut<'_, Self>,
@@ -417,6 +426,10 @@ impl PyPostponeFixedBucketWriteBuilder {
 
 #[pymethods]
 impl PyPostponeFixedBucketWriteBuilder {
+    fn commit_user(&self) -> &str {
+        self.batch.commit_user()
+    }
+
     /// Existing partitions and their bucket counts, using writer metadata access.
     fn resolve_bucket_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let table = &self.batch.context.table;
@@ -609,6 +622,12 @@ fn upsert_batches(
     if input.hasattr("to_batches")? {
         return arrow_table_batches(input);
     }
+    if let Ok(row) = input.cast::<PyDict>() {
+        return crate::row_input::upsert_batches(schema, std::slice::from_ref(row), keys);
+    }
+    if input.hasattr("__arrow_c_array__")? {
+        return Ok(vec![crate::arrow_input::write_batch_from_pyarrow(input)?]);
+    }
     let mut items = input.try_iter()?;
     let first = items
         .next()
@@ -616,10 +635,25 @@ fn upsert_batches(
         .ok_or_else(|| PyValueError::new_err("rows must not be empty."))?;
     let rows = std::iter::once(Ok(first.clone())).chain(items);
     if first.is_instance_of::<PyDict>() {
-        let rows = rows
-            .map(|row| row?.cast_into::<PyDict>().map_err(Into::into))
-            .collect::<PyResult<Vec<_>>>()?;
-        crate::row_input::upsert_batches(schema, &rows, keys)
+        // Bound the lifetime of Python rows while preserving global deduplication
+        // across Arrow batches. Live BLOB values require validating all keys first.
+        let has_blobs = schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type().is_blob_file_field());
+        let mut pending = Vec::new();
+        let mut batches = Vec::new();
+        for row in rows {
+            pending.push(row?.cast_into::<PyDict>()?);
+            if !has_blobs && pending.len() == 4096 {
+                batches.extend(crate::row_input::upsert_batches(schema, &pending, keys)?);
+                pending.clear();
+            }
+        }
+        if !pending.is_empty() {
+            batches.extend(crate::row_input::upsert_batches(schema, &pending, keys)?);
+        }
+        Ok(batches)
     } else {
         arrow_upsert_batches(rows)
     }
@@ -3837,6 +3871,10 @@ impl PyCommitMessage {
                 file_size: file.file_size,
             })
             .collect()
+    }
+
+    fn new_files_row_count(&self) -> i128 {
+        self.inner.new_files_row_count()
     }
 
     fn added_index_count(&self) -> usize {

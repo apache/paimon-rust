@@ -35,6 +35,23 @@ pub struct PyMergeAssignment {
     pub(crate) value: AssignmentValue,
 }
 
+impl PyMergeAssignment {
+    /// Resolve a SET value without wrapping each column reference in Python.
+    /// Use literal() for a literal string starting with "s." or "t.".
+    fn from_value(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(text) = value.cast::<pyo3::types::PyString>() {
+            let text = text.to_cow()?;
+            if let Some(name) = text.strip_prefix("s.") {
+                return Ok(Self::source_column(name.to_owned()));
+            }
+            if let Some(name) = text.strip_prefix("t.") {
+                return Ok(Self::target_column(name.to_owned()));
+            }
+        }
+        Ok(Self::literal(value.clone().unbind()))
+    }
+}
+
 #[pymethods]
 impl PyMergeAssignment {
     #[staticmethod]
@@ -81,7 +98,18 @@ impl PyMergeAssignment {
 pub(crate) type Assignments = Vec<(String, Py<PyMergeAssignment>)>;
 
 fn assignments(values: &Bound<'_, PyMapping>) -> PyResult<Assignments> {
-    values.items()?.extract()
+    let entries: Vec<(String, Bound<'_, PyAny>)> = values.items()?.extract()?;
+    entries
+        .into_iter()
+        .map(|(name, value)| {
+            let assignment = if let Ok(typed) = value.cast::<PyMergeAssignment>() {
+                typed.clone().unbind()
+            } else {
+                Py::new(values.py(), PyMergeAssignment::from_value(&value)?)?
+            };
+            Ok((name, assignment))
+        })
+        .collect()
 }
 
 /// An ordered WHEN MATCHED UPDATE or DELETE branch.

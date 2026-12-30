@@ -115,6 +115,16 @@ pub struct CommitMessage {
 }
 
 impl CommitMessage {
+    /// Count rows written to ordinary data files. BLOB, video and vector files
+    /// carry columns for the same rows and must not contribute a second time.
+    pub fn new_files_row_count(&self) -> i128 {
+        self.new_files
+            .iter()
+            .filter(|file| super::source::is_data_evolution_normal_file(file))
+            .map(|file| i128::from(file.row_count))
+            .sum()
+    }
+
     pub fn new(partition: Vec<u8>, bucket: i32, new_files: Vec<DataFileMeta>) -> Self {
         Self {
             format_file: None,

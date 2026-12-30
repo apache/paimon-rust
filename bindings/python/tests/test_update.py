@@ -427,6 +427,36 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
     ]
 
 
+def test_upsert_direct_inputs_and_last_row_across_chunks(tmp_path):
+    import weakref
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+
+    class Row(dict):
+        pass
+
+    def rows():
+        for i in range(4096):
+            row = Row(id=1, v=i)
+            if i == 1:
+                earlier = weakref.ref(row)
+            yield row
+        assert earlier() is None
+        yield {'id': 1, 'v': 4096}
+
+    batch = pa.record_batch([pa.array([2], pa.int32()), pa.array([3], pa.int32())], names=['id', 'v'])
+    for data in (rows(), batch, {'id': 2, 'v': 4}):
+        builder = table.new_batch_write_builder()
+        builder.new_commit().commit(builder.new_update().upsert_by_key(data, ['id']))
+    assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.upserts.t ORDER BY id')).to_pylist() == [
+        {'id': 1, 'v': 4096}, {'id': 2, 'v': 4}]
+
+
 def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     for name in ('_match_upsert_keys', 'UpsertKeyMatcher', 'BatchTableDelete'):
         assert not hasattr(pypaimon_rust, name)
@@ -886,6 +916,25 @@ def test_update_can_transfer_and_be_collected_on_another_thread(tmp_path, kind, 
                 gc.enable()
 
 
+def test_merge_mapping_references_and_escaped_literals(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.assignments')
+    ctx.sql("""CREATE TABLE paimon.assignments.t (id INT, v STRING, old STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.assignments.t (id, v, old) VALUES (1, 'original', 'initial')")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('assignments.t')
+    builder = table.new_batch_write_builder()
+    source = pa.table({'id': pa.array([1, 2], pa.int32()), 'v': ['updated', 'inserted']})
+    messages = builder.new_update().merge_into(
+        source, on=[('id', 'id')],
+        when_matched=[WhenMatched.update({'v': 's.v', 'old': 't.v'})],
+        when_not_matched=[WhenNotMatched({'id': 's.id', 'v': 's.v', 'old': MergeAssignment.literal('t.v')})])
+    builder.new_commit().commit(messages)
+    assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.assignments.t ORDER BY id')).to_pylist() == [
+        {'id': 1, 'v': 'updated', 'old': 'original'}, {'id': 2, 'v': 'inserted', 'old': 't.v'}]
+
+
 @pytest.mark.parametrize('stream', [False, True])
 def test_prepared_merge_conditions_chunks_and_lazy_literals(tmp_path, stream):
     context = SQLContext()
@@ -905,7 +954,7 @@ def test_prepared_merge_conditions_chunks_and_lazy_literals(tmp_path, stream):
     update = builder.new_update()
     kwargs = dict(commit_identifier=42) if stream else {}
     false_clause = WhenMatched.update(
-        {'value': MergeAssignment.literal('invalid int')}, condition='"s.value" < 0')
+        {'value': 'invalid int'}, condition='"s.value" < 0')
     assert update.merge_into(source, on=[('id', 'id')], when_matched=[false_clause],
                              when_not_matched=[], **kwargs) == []
     messages = update.merge_into(source, on=[('id', 'id')], when_matched=[
