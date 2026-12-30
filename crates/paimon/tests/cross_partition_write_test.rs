@@ -366,7 +366,11 @@ async fn cross_partition_rejects_unsupported_index_configuration() {
     let table = table(false, &[]).await;
     for (key, value, message) in [
         ("bucket-key", "id", "Cannot define 'bucket-key'"),
-        ("sequence.field", "v", "Cannot define 'sequence.field'"),
+        (
+            "sequence.field",
+            "v",
+            "sequence.field in cross partition update",
+        ),
         ("cross-partition-upsert.index-ttl", "1 h", "index-ttl"),
     ] {
         let configured = table.copy_with_options([(key.into(), value.into())].into());
