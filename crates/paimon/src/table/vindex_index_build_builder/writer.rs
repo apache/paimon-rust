@@ -254,6 +254,13 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             writer.finish().await
         }
         .await;
-        outputs.finish(result).await
+        let mut files = outputs.finish(result).await?;
+        let metric =
+            crate::vindex::pkvector::metric::VectorSearchMetric::from_vindex(indexer.metric());
+        let count = files.len();
+        for (ordinal, file) in files.iter_mut().enumerate() {
+            crate::vector_index::RangeMeta::write(file, metric.as_str(), ordinal, count);
+        }
+        Ok(files)
     }
 }

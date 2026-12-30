@@ -316,8 +316,43 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             )?;
         }
         if !shards.is_empty() && self.table.schema().core_options().data_evolution_enabled() {
-            validation::validate_incremental_metric(self.table, &indexer, index_field, retained())
-                .await?;
+            for entry in retained() {
+                let file = &entry.index_file;
+                if entry.kind != crate::spec::FileKind::Add
+                    || file
+                        .global_index_meta
+                        .as_ref()
+                        .is_none_or(|m| m.index_field_id != index_field.id())
+                    || !CoreOptions::is_vector_index_type(&file.index_type)
+                {
+                    continue;
+                }
+                if matches!(indexer, BuildIndexer::Native(..))
+                    && super::global_index_types::builtin_vector_index_type(&file.index_type)
+                        .is_some()
+                {
+                    continue;
+                }
+                if !file.index_type.eq_ignore_ascii_case(&self.index_type) {
+                    return Err(Error::ConfigInvalid {
+                        message: format!(
+                            "Vector column '{index_column}' already has a {} index",
+                            file.index_type
+                        ),
+                    });
+                }
+                if let BuildIndexer::Custom(provider) = &indexer {
+                    let Some(meta) = crate::vector_index::RangeMeta::read(file) else {
+                        continue;
+                    };
+                    if meta.scoring_metric()? != VectorSearchMetric::from_vindex(provider.metric())
+                    {
+                        return Err(Error::ConfigInvalid {
+                            message: format!("Cannot change the metric of an existing {} index on {index_column}", self.index_type),
+                        });
+                    }
+                }
+            }
         }
 
         let plan = GlobalIndexBuildPlan::new(
@@ -339,37 +374,18 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         let index_field = self.index_field()?;
         let index_column = index_field.name();
         let (_, indexer, centroid) = self.resolve_options(index_field, false)?;
-        let metric = match &indexer {
-            BuildIndexer::Native(options, _) => {
-                VectorSearchMetric::parse(&options.native_options["metric"])?
-            }
-            BuildIndexer::Custom(indexer) => VectorSearchMetric::from_vindex(indexer.metric()),
-        };
-        let custom = matches!(indexer, BuildIndexer::Custom(..));
-        let message = |mut files: Vec<crate::spec::IndexFileMeta>| {
-            if self.table.schema().core_options().data_evolution_enabled() {
-                let count = files.len();
-                for (ordinal, file) in files.iter_mut().enumerate() {
-                    crate::vector_index::RangeMeta::write(
-                        file,
-                        metric.as_str(),
-                        custom,
-                        ordinal,
-                        count,
-                    );
-                }
-            }
-            let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
-            message.new_index_files = files;
-            message
-        };
         let (options, dimension) = match indexer {
             BuildIndexer::Native(options, dimension) => (options, dimension),
             BuildIndexer::Custom(indexer) => {
                 let files = self
                     .build_custom_index(shard, index_field, indexer.as_ref())
                     .await?;
-                return Ok((!files.is_empty()).then(|| (message(files), None)));
+                if files.is_empty() {
+                    return Ok(None);
+                }
+                let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
+                message.new_index_files = files;
+                return Ok(Some((message, None)));
             }
         };
         if let Some(layout) = centroid {
@@ -393,7 +409,11 @@ impl<'a> VindexIndexBuildBuilder<'a> {
         let built = self
             .build_index_file(shard, index_column, dimension, index_field.id(), &options)
             .await?;
-        Ok(built.map(|built| (message(vec![built.meta]), built.timing)))
+        Ok(built.map(|built| {
+            let mut message = CommitMessage::new(shard.partition_bytes.clone(), 0, vec![]);
+            message.new_index_files = vec![built.meta];
+            (message, built.timing)
+        }))
     }
 
     pub(super) async fn prepare(

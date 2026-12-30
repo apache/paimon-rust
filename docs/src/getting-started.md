@@ -786,7 +786,7 @@ Planning search splits and dropping indexes require no registered factory.
 The default metric is `inner_product`. Return one `ResultEntry` per output file from
 `finish`. Each reader receives all files for one index type and row range and uses shard-local row IDs.
 Restore the shard metric in `for_read` and apply `effective_include_row_ids()` before Top-K.
-All vector indexes and shards on a column must use the same metric.
+Use a separate column for each custom index type. All shards of a custom index must use the same metric.
 
 The [example provider](https://github.com/apache/paimon-rust/blob/main/crates/paimon/tests/vector_index_provider_test.rs)
 shows how to write a shard and filter shard-local row IDs before ranking.

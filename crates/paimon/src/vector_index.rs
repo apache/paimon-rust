@@ -223,25 +223,15 @@ impl RangeMeta {
         serde_json::from_slice(bytes).ok()
     }
 
-    pub(crate) fn write(
-        file: &mut IndexFileMeta,
-        metric: &str,
-        custom: bool,
-        ordinal: usize,
-        count: usize,
-    ) {
+    pub(crate) fn write(file: &mut IndexFileMeta, metric: &str, ordinal: usize, count: usize) {
         let meta = file.global_index_meta.as_mut().expect("vector shard");
-        let payload = meta
-            .index_meta
-            .as_ref()
-            .filter(|_| custom)
-            .map(|b| STANDARD.encode(b));
+        let payload = meta.index_meta.as_ref().map(|b| STANDARD.encode(b));
         meta.index_meta = Some(
             serde_json::to_vec(&RangeMeta {
                 metric: metric.into(),
                 provider_meta: payload,
-                file_count: (custom && count > 1).then(|| count.to_string()),
-                file_ordinal: (custom && count > 1).then(|| ordinal.to_string()),
+                file_count: (count > 1).then(|| count.to_string()),
+                file_ordinal: (count > 1).then(|| ordinal.to_string()),
             })
             .expect("string metadata"),
         );

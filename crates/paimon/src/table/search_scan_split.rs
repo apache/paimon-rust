@@ -124,15 +124,11 @@ pub(super) async fn global_search_splits(
         })
         .cloned()
         .collect::<Vec<_>>();
-    let mut grouped = BTreeMap::<(i64, i64, &str), Vec<IndexFileMeta>>::new();
+    let mut grouped = BTreeMap::<(i64, i64), Vec<IndexFileMeta>>::new();
     for entry in selected {
         let meta = entry.index_file.global_index_meta.as_ref().unwrap();
         grouped
-            .entry((
-                meta.row_range_start,
-                meta.row_range_end,
-                entry.index_file.index_type.as_str(),
-            ))
+            .entry((meta.row_range_start, meta.row_range_end))
             .or_default()
             .push(entry.index_file.clone());
     }
@@ -154,7 +150,7 @@ pub(super) async fn global_search_splits(
     };
     let mut result = grouped
         .iter()
-        .map(|(&(from, to, _), files)| {
+        .map(|(&(from, to), files)| {
             let row_range = RowRange::new(from, to);
             SearchScanSplit::Index {
                 column: column.into(),
@@ -209,7 +205,7 @@ pub(super) async fn global_search_splits(
                 let indexed = merge_row_ranges(
                     grouped
                         .keys()
-                        .map(|&(from, to, _)| RowRange::new(from, to))
+                        .map(|&(from, to)| RowRange::new(from, to))
                         .collect(),
                 );
                 scalar_ranges = intersect_sorted_ranges(&scalar_ranges, &indexed);
@@ -229,13 +225,13 @@ pub(super) async fn global_search_splits(
     }
     let raw_ranges = merge_row_ranges(raw_ranges);
     if !raw_ranges.is_empty() {
-        let populated_type = grouped
-            .values()
-            .flatten()
-            .filter(|file| full_text || !Descriptor::is_router(file))
-            .map(|file| &file.index_type)
-            .min()
-            .cloned();
+        let mut populated_type = None;
+        for file in grouped.values().flatten() {
+            if full_text || !Descriptor::is_router(file) {
+                populated_type = Some(file.index_type.clone());
+                break;
+            }
+        }
         let index_type = match populated_type {
             Some(kind) => Some(kind),
             None if full_text => None,

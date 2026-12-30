@@ -107,12 +107,9 @@ pub(super) struct ResolvedIndexes {
 
 impl TableCommit {
     // Once flattened, files from two competing builds look like siblings.
-    pub(super) async fn validate_shard_owners(&self, messages: &[CommitMessage]) -> Result<()> {
+    pub(super) fn validate_shard_owners(&self, messages: &[CommitMessage]) -> Result<()> {
         if self.direct_index_domain() != IndexDomain::GlobalRowIds {
             return Ok(());
-        }
-        if self.table.schema().core_options().data_evolution_enabled() {
-            validate_vector_metrics(&self.table, messages).await?;
         }
         let mut owners = HashMap::new();
         for (owner, message) in messages.iter().enumerate() {
@@ -222,6 +219,13 @@ impl TableCommit {
             } => (entries, true, partition_filter, check_from_snapshot),
             IndexChanges::Compact { .. } => unreachable!("compaction handled above"),
         };
+        self.check_global_index_sources(
+            latest_snapshot,
+            data_entries,
+            explicit,
+            check_from_snapshot,
+        )
+        .await?;
         let mut updates = Cow::Borrowed(explicit);
         if let IndexChanges::Direct { row_id_updates, .. } = changes {
             let invalidated = self
@@ -248,17 +252,11 @@ impl TableCommit {
         }
         let domain = self.direct_index_domain();
         let sorted_runs = domain.validate_added_global_index_overlap(&updates)?;
-        let retained = Self::retire_index_entries(retained, &updates, domain)?;
-        self.check_global_index_sources(
-            latest_snapshot,
-            data_entries,
-            explicit,
-            &retained,
-            check_from_snapshot,
-        )
-        .await?;
-        let mut merged = Self::add_index_entries(retained, &updates, domain)?;
+        let mut merged = Self::merge_index_entries(retained, &updates, domain)?;
         if domain == IndexDomain::GlobalRowIds {
+            if self.table.schema().core_options().data_evolution_enabled() {
+                validate_vector_indexes(&self.table, &updates, &merged)?;
+            }
             self.check_sorted_index_coverage(
                 sorted_runs,
                 latest_snapshot,
@@ -309,15 +307,6 @@ impl TableCommit {
     /// Apply a validated index delta. PK ordinals belong to a source level;
     /// global row IDs share a table-wide coordinate space.
     pub(super) fn merge_index_entries(
-        all: Vec<IndexManifestEntry>,
-        new_index_entries: &[IndexManifestEntry],
-        domain: IndexDomain,
-    ) -> Result<Vec<IndexManifestEntry>> {
-        let retained = Self::retire_index_entries(all, new_index_entries, domain)?;
-        Self::add_index_entries(retained, new_index_entries, domain)
-    }
-
-    fn retire_index_entries(
         mut all: Vec<IndexManifestEntry>,
         new_index_entries: &[IndexManifestEntry],
         domain: IndexDomain,
@@ -410,14 +399,6 @@ impl TableCommit {
             }
         }
 
-        Ok(all)
-    }
-
-    fn add_index_entries(
-        mut all: Vec<IndexManifestEntry>,
-        new_index_entries: &[IndexManifestEntry],
-        domain: IndexDomain,
-    ) -> Result<Vec<IndexManifestEntry>> {
         let additions = new_index_entries
             .iter()
             .filter(|entry| entry.kind == FileKind::Add)
@@ -627,7 +608,7 @@ impl IndexDomain {
     }
 }
 
-pub(super) fn is_vector_column(table: &Table, id: i32) -> bool {
+fn is_vector_column(table: &Table, id: i32) -> bool {
     table
         .schema()
         .fields()
@@ -639,80 +620,68 @@ pub(super) fn is_vector_column(table: &Table, id: i32) -> bool {
         })
 }
 
-pub(super) async fn vector_metric(
+// Distributed tasks may have planned against the same snapshot. Compare only
+// columns receiving new indexes, after removing files replaced by this commit.
+fn validate_vector_indexes(
     table: &Table,
-    file: &IndexFileMeta,
-) -> Result<Option<crate::vindex::pkvector::metric::VectorSearchMetric>> {
-    use crate::vindex::pkvector::metric::VectorSearchMetric;
-    if Descriptor::is_router(file) {
-        return Ok(Some(VectorSearchMetric::from_vindex(
-            Descriptor::parse(file)?.unwrap().router_metric()?,
-        )));
-    }
-    // Older Rust v14 range shards stored an empty JSON object. The native
-    // header still distinguishes independently planned builds on the same snapshot.
-    if builtin_vector_index_type(&file.index_type).is_some()
-        && file.global_index_meta.as_ref().is_some_and(|meta| {
-            meta.index_meta.as_deref() == Some(b"{}")
-                && DataEvolutionIndexSourceMeta::is_data_evolution_meta(meta.source_meta.as_deref())
+    updates: &[IndexManifestEntry],
+    merged: &[IndexManifestEntry],
+) -> Result<()> {
+    let fields: HashSet<_> = updates
+        .iter()
+        .filter(|e| {
+            e.kind == FileKind::Add && CoreOptions::is_vector_index_type(&e.index_file.index_type)
         })
-    {
-        let location = crate::table::index_file_path::IndexFileLocation::Global {
-            table_path: table.location().trim_end_matches('/'),
-        };
-        let path = location.resolve(&file.file_name, file.external_path.as_deref());
-        let header = crate::table::vector_search_common::read_vector_index_header(
-            table.file_io(),
-            &path,
-            file.file_size.max(0) as u64,
-        )
-        .await?;
-        return Ok(Some(VectorSearchMetric::from_vindex(header.metric)));
+        .filter_map(|e| {
+            e.index_file
+                .global_index_meta
+                .as_ref()
+                .map(|meta| meta.index_field_id)
+        })
+        .filter(|&id| is_vector_column(table, id))
+        .collect();
+    if fields.is_empty() {
+        return Ok(());
     }
-    crate::vector_index::RangeMeta::read(file)
-        .map(|m| m.scoring_metric())
-        .transpose()
-}
-
-// Independently planned builds cannot see each other's scoring metric.
-async fn validate_vector_metrics(table: &Table, messages: &[CommitMessage]) -> Result<()> {
-    let mut metrics = HashMap::new();
-    for message in messages {
-        for file in &message.new_index_files {
-            let Some(meta) = &file.global_index_meta else {
-                continue;
-            };
-            let kind = builtin_global_index_type(&file.index_type).unwrap_or(&file.index_type);
-            if !CoreOptions::is_vector_index_type(kind)
-                || !is_vector_column(table, meta.index_field_id)
-                || (Descriptor::is_wrapped(file) && !Descriptor::is_router(file))
+    let mut columns = HashMap::new();
+    for entry in merged {
+        let file = &entry.index_file;
+        let Some(meta) = &file.global_index_meta else {
+            continue;
+        };
+        let id = meta.index_field_id;
+        let kind = global_index_identity_type(&file.index_type);
+        if !fields.contains(&id) || !CoreOptions::is_vector_index_type(kind) {
+            continue;
+        }
+        let metric = if builtin_vector_index_type(kind).is_none() {
+            crate::vector_index::RangeMeta::read(file)
+                .map(|m| m.scoring_metric())
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some((previous, old_metric)) = columns.insert(id, (kind, metric)) {
+            // Preserve existing build semantics when both formats are built in.
+            if builtin_vector_index_type(previous).is_some()
+                && builtin_vector_index_type(kind).is_some()
             {
                 continue;
             }
-            let id = meta.index_field_id;
-            let current = vector_metric(table, file).await?;
-            let Some((prior, metric)) = metrics.insert(id, (file, current)) else {
-                continue;
-            };
-            let previous = &prior.index_type;
-            let reason = match (metric, current) {
-                (Some(a), Some(b)) if a != b => "different metrics",
-                (Some(_), Some(_)) => continue,
-                // Legacy metadata can only identify siblings of the same shard.
-                (None, None)
-                    if crate::vector_index::shard_range(prior)
-                        == crate::vector_index::shard_range(file) =>
-                {
-                    continue
-                }
-                _ => "unknown metrics",
-            };
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "Cannot combine {previous} and {kind} with {reason} on field {id}"
-                ),
-                source: None,
-            });
+            if previous != kind {
+                return Err(crate::Error::CommitConflict {
+                    message: format!(
+                        "Vector field {id} has multiple index types: {previous} and {kind}"
+                    ),
+                });
+            }
+            if old_metric != metric {
+                return Err(crate::Error::CommitConflict {
+                    message: format!(
+                        "Cannot merge vector indexes with different metrics on field {id}"
+                    ),
+                });
+            }
         }
     }
     Ok(())

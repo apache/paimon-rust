@@ -123,7 +123,6 @@ async fn external_scalar_index_cannot_publish_overlapping_files() {
         if message.new_index_files.len() == 1 {
             commit
                 .validate_shard_owners(std::slice::from_ref(&message))
-                .await
                 .unwrap();
         }
     }

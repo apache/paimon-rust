@@ -450,7 +450,7 @@ impl TableCommit {
 
     async fn check_recovery_files(&self, messages: &[CommitMessage]) -> Result<()> {
         reject_compact_increment(messages)?;
-        self.validate_shard_owners(messages).await?;
+        self.validate_shard_owners(messages)?;
         self.check_recovery_entries(
             &self.messages_to_entries(messages),
             &self.messages_to_changelog_entries(messages),
@@ -595,7 +595,7 @@ impl TableCommit {
         // already committed names files a snapshot references.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
         reject_compact_increment(&commit_messages)?;
-        self.validate_shard_owners(&commit_messages).await?;
+        self.validate_shard_owners(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, false)?;
         validate_bucket_ownership(&commit_messages)?;
 
@@ -645,7 +645,7 @@ impl TableCommit {
         // A commit validates against the existing snapshot.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
         reject_compact_increment(&commit_messages)?;
-        self.validate_shard_owners(&commit_messages).await?;
+        self.validate_shard_owners(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, false)?;
         validate_bucket_ownership(&commit_messages)?;
 
@@ -731,7 +731,7 @@ impl TableCommit {
         // A commit validates against the existing snapshot.
         super::write_builder::ensure_table_write_authorized(&self.table)?;
         reject_compact_increment(&commit_messages)?;
-        self.validate_shard_owners(&commit_messages).await?;
+        self.validate_shard_owners(&commit_messages)?;
         validate_fixed_bucket_commit_mode(&commit_messages, true)?;
         validate_bucket_ownership(&commit_messages)?;
 
