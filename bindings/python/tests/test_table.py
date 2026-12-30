@@ -1683,3 +1683,18 @@ def test_row_ranges_use_selected_snapshot_without_opening_data(tmp_path):
 def test_row_ranges_require_data_evolution(branch_tables):
     with pytest.raises(ValueError, match="requires a Data Evolution table"):
         branch_tables[0].new_system_read("row_ranges")
+
+
+def test_source_file_io_without_a_table(tmp_path):
+    from pypaimon_rust import FileIO
+
+    source = tmp_path / "external data"
+    source.write_bytes(b"abcdef")
+    io = FileIO.from_path(str(tmp_path), options={})
+    assert io.get_file_status(str(tmp_path)).is_dir
+    assert len(io.list_status(str(tmp_path))) == 1
+    with io.new_input_stream(str(source)) as stream:
+        stream.seek(2)
+        assert stream.read(3) == b"cde"
+    with pytest.raises(FileNotFoundError):
+        io.get_file_status(str(tmp_path / "absent"))
