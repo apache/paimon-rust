@@ -22,17 +22,28 @@ use crate::spec::{
     ManifestFileMeta, ManifestList, Snapshot,
 };
 use futures::{stream, StreamExt, TryStreamExt};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Physical columns shared by files of the same schema version. Keep the raw
 /// manifest column lists untouched, including omitted and empty projections.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileColumns {
     pub keys: Vec<crate::spec::DataField>,
-    pub values: Vec<crate::spec::DataField>,
-    fields: std::collections::HashMap<String, crate::spec::DataField>,
+    pub values: Vec<String>,
+    fields: HashMap<String, crate::spec::DataField>,
 }
 
 impl FileColumns {
-    pub async fn load(table: &Table, schema_id: i64) -> crate::Result<Self> {
+    /// A scan or manifest read resolves each schema version once.
+    pub async fn resolve(
+        table: &Table,
+        schema_id: i64,
+        schemas: &mut HashMap<i64, Arc<Self>>,
+    ) -> crate::Result<Arc<Self>> {
+        if let Some(columns) = schemas.get(&schema_id) {
+            return Ok(columns.clone());
+        }
         let historical;
         let schema = if table.schema().id() == schema_id {
             table.schema()
@@ -44,7 +55,7 @@ impl FileColumns {
             .fields()
             .iter()
             .map(|f| (f.name().to_owned(), f.clone()))
-            .collect::<std::collections::HashMap<_, _>>();
+            .collect::<HashMap<_, _>>();
         let keys = schema.data_file_fields(Some(&schema.trimmed_primary_keys()));
         let mut values = schema.data_file_fields(None);
         if !schema.primary_keys().is_empty()
@@ -54,21 +65,24 @@ impl FileColumns {
             fields.insert(metadata.name().to_owned(), metadata.clone());
             values.push(metadata);
         }
-        Ok(Self {
+        let columns = Arc::new(Self {
             fields,
             keys,
-            values,
-        })
+            values: values
+                .into_iter()
+                .map(|field| field.name().to_owned())
+                .collect(),
+        });
+        schemas.insert(schema_id, columns.clone());
+        Ok(columns)
     }
 
     pub fn project(&self, names: Option<&[String]>) -> Vec<&crate::spec::DataField> {
-        match names {
-            Some(names) => names
-                .iter()
-                .filter_map(|name| self.fields.get(name))
-                .collect(),
-            None => self.values.iter().collect(),
-        }
+        names
+            .unwrap_or(&self.values)
+            .iter()
+            .filter_map(|name| self.fields.get(name))
+            .collect()
     }
 }
 

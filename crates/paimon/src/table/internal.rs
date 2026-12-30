@@ -628,15 +628,49 @@ impl SplitPartitions {
         }
         Ok(())
     }
+}
 
-    pub fn capture_plan(&self, mut plan: super::Plan) -> crate::Result<super::Plan> {
-        if self.0.is_some() {
-            for split in &mut plan.splits {
-                self.capture(split)?;
+/// Attach partition values and the file schemas needed to inspect a plan on a worker.
+/// The splits retain neither the table nor its options.
+pub async fn capture_plan(table: &Table, mut plan: super::Plan) -> crate::Result<super::Plan> {
+    capture_splits(table, &mut plan.splits).await?;
+    Ok(plan)
+}
+
+async fn capture_splits<'a>(
+    table: &Table,
+    splits: impl IntoIterator<Item = &'a mut super::DataSplit>,
+) -> crate::Result<()> {
+    let partitions = SplitPartitions::new(table.schema())?;
+    let mut schemas = std::collections::HashMap::new();
+    for split in splits {
+        partitions.capture(split)?;
+        let mut columns = std::collections::BTreeMap::new();
+        for file in split.data_files() {
+            if let std::collections::btree_map::Entry::Vacant(entry) = columns.entry(file.schema_id)
+            {
+                entry.insert(FileColumns::resolve(table, file.schema_id, &mut schemas).await?);
             }
         }
-        Ok(plan)
+        split.file_columns = columns;
     }
+    Ok(())
+}
+
+/// Return planned files together with the schema used for their statistics.
+/// Splits decoded from Java frames carry only the raw file metadata.
+pub fn split_data_files(
+    split: &super::DataSplit,
+) -> impl Iterator<
+    Item = (
+        &crate::spec::DataFileMeta,
+        Option<std::sync::Arc<FileColumns>>,
+    ),
+> {
+    split
+        .data_files()
+        .iter()
+        .map(|file| (file, split.file_columns.get(&file.schema_id).cloned()))
 }
 
 /// Java split frames carry the binary row without partition field names or types.
@@ -667,24 +701,22 @@ pub fn split_authorization(
 }
 
 // Only primary-key search sources expose a nested data split.
-fn capture_search_partitions(
+async fn capture_search_splits(
     table: &Table,
     sources: &mut [super::SearchScanSplit],
 ) -> crate::Result<()> {
-    let partitions = SplitPartitions::new(table.schema())?;
-    for source in sources {
-        if let super::SearchScanSplit::PrimaryKey { data_split, .. } = source {
-            partitions.capture(data_split)?;
-        }
-    }
-    Ok(())
+    let splits = sources.iter_mut().filter_map(|source| match source {
+        super::SearchScanSplit::PrimaryKey { data_split, .. } => Some(data_split),
+        _ => None,
+    });
+    capture_splits(table, splits).await
 }
 
 pub async fn plan_vector_with_partitions(
     scan: &super::VectorScan,
 ) -> crate::Result<VectorScanPlan> {
     let mut plan = scan.plan().await?;
-    capture_search_partitions(&scan.table, &mut plan.splits)?;
+    capture_search_splits(&scan.table, &mut plan.splits).await?;
     Ok(plan)
 }
 
@@ -692,7 +724,7 @@ pub async fn plan_full_text_with_partitions(
     scan: &super::FullTextScan,
 ) -> crate::Result<super::FullTextScanPlan> {
     let mut plan = scan.scan().await?;
-    capture_search_partitions(&scan.table, &mut plan.splits)?;
+    capture_search_splits(&scan.table, &mut plan.splits).await?;
     Ok(plan)
 }
 

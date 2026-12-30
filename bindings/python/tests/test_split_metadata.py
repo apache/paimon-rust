@@ -151,12 +151,51 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     assert sorted(row["id"] for row in rows) == [1, 2]
 
     for other in (
+        pickle.loads(pickle.dumps(plan)),
         builder.new_scan().plan_all(),
         builder.new_stream_scan().plan(),
         builder.new_incremental_scan(0, 2).plan(),
     ):
         assert other.splits()
         assert all(s.partition() == split.partition() for s in other.splits())
+        for part in other.splits():
+            for file in part.data_files():
+                assert file.physical_columns == ["id", "dt", "hr"]
+                assert [field["name"] for field in file.value_stats.fields] == ["id", "dt", "hr"]
+
+
+def test_plan_captures_each_files_schema_before_worker_handoff(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT) WITH ('write-only'='true')")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1)")
+    ctx.sql("ALTER TABLE paimon.db.t ADD COLUMN v INT")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (2, 20)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    scan = table.new_read_builder().new_scan()
+    plan = scan.plan()
+    file_plan = scan.plan_files()
+    # A worker inspecting the plan has no access to the table's schema directory.
+    (Path(table.location()) / "schema").rename(tmp_path / "saved-schema")
+    restored = pickle.loads(pickle.dumps(plan))
+    splits = [pickle.loads(pickle.dumps(s)) for s in plan.splits()]
+    for split in splits:
+        wire = split.serialize()
+        decoded = Split.deserialize(wire)
+        assert decoded.serialize() == wire
+        assert [(f.write_cols, f.value_stats_cols) for f in decoded.data_files()] == [
+            (f.write_cols, f.value_stats_cols) for f in split.data_files()
+        ]
+    for files in (
+        [entry.file for entry in file_plan.files()],
+        [file for split in restored.splits() for file in split.data_files()],
+        [file for split in splits for file in split.data_files()],
+    ):
+        assert {file.schema_id: file.physical_columns for file in files} == {0: ["id"], 1: ["id", "v"]}
+        for file in files:
+            assert file.write_cols is None
+            assert [field["name"] for field in file.value_stats.fields] == file.physical_columns
 
 
 def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
@@ -179,7 +218,11 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
 
     def partitions(scan):
         plan = pickle.loads(pickle.dumps(scan.scan()))
-        return sorted(source.data_split().partition()["pt"] for source in plan.splits())
+        splits = [source.data_split() for source in plan.splits()]
+        for split in splits:
+            for file in split.data_files():
+                assert [field["name"] for field in file.key_stats.fields] == ["id"]
+        return sorted(split.partition()["pt"] for split in splits)
 
     vector = (table.new_vector_search_builder().with_vector_column("embedding")
               .with_query_vector([1, 2]).with_limit(5))

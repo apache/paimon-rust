@@ -75,7 +75,13 @@ impl PyCommitCallbackContext {
     }
 }
 
-#[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
+#[pyclass(
+    name = "ManifestEntry",
+    module = "pypaimon_rust",
+    frozen,
+    skip_from_py_object
+)]
+#[derive(Clone)]
 pub struct PyManifestEntry {
     pub(crate) inner: ManifestEntry,
     columns: Option<Arc<FileColumns>>,
@@ -90,19 +96,6 @@ impl From<ManifestEntry> for PyManifestEntry {
     }
 }
 
-async fn resolve_columns(
-    table: &Table,
-    schema_id: i64,
-    schemas: &mut HashMap<i64, Arc<FileColumns>>,
-) -> paimon::Result<Arc<FileColumns>> {
-    if let Some(columns) = schemas.get(&schema_id) {
-        return Ok(columns.clone());
-    }
-    let columns = Arc::new(FileColumns::load(table, schema_id).await?);
-    schemas.insert(schema_id, columns.clone());
-    Ok(columns)
-}
-
 pub(crate) async fn manifest_entries(
     table: &Table,
     entries: Vec<ManifestEntry>,
@@ -110,25 +103,9 @@ pub(crate) async fn manifest_entries(
     let mut schemas = HashMap::new();
     let mut result = Vec::with_capacity(entries.len());
     for inner in entries {
-        let columns = resolve_columns(table, inner.file().schema_id, &mut schemas).await?;
+        let columns = FileColumns::resolve(table, inner.file().schema_id, &mut schemas).await?;
         result.push(PyManifestEntry {
             inner,
-            columns: Some(columns),
-        });
-    }
-    Ok(result)
-}
-
-pub(crate) async fn split_files(
-    table: &Table,
-    files: &[DataFileMeta],
-) -> paimon::Result<Vec<PyDataFileMeta>> {
-    let mut schemas = HashMap::new();
-    let mut result = Vec::with_capacity(files.len());
-    for file in files {
-        let columns = resolve_columns(table, file.schema_id, &mut schemas).await?;
-        result.push(PyDataFileMeta {
-            inner: file.clone(),
             columns: Some(columns),
         });
     }
@@ -182,7 +159,7 @@ impl PyManifestEntry {
 #[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyDataFileMeta {
     pub(crate) inner: DataFileMeta,
-    columns: Option<Arc<FileColumns>>,
+    pub(crate) columns: Option<Arc<FileColumns>>,
 }
 
 pub(crate) fn data_files(files: &[DataFileMeta]) -> Vec<PyDataFileMeta> {
@@ -271,11 +248,10 @@ impl PyDataFileMeta {
     /// Ordered physical columns, even when the manifest omits write_cols.
     #[getter]
     fn physical_columns(&self) -> Option<Vec<String>> {
-        self.inner.write_cols.clone().or_else(|| {
-            self.columns
-                .as_ref()
-                .map(|columns| columns.values.iter().map(|f| f.name().to_owned()).collect())
-        })
+        self.inner
+            .write_cols
+            .clone()
+            .or_else(|| self.columns.as_ref().map(|columns| columns.values.clone()))
     }
 
     #[getter]

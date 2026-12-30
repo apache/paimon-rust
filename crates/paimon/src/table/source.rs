@@ -587,6 +587,10 @@ pub struct DataSplit {
     #[cfg(feature = "internal-api")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) partition_spec: Option<Arc<[(String, String)]>>,
+    /// Only the schema versions used by this split travel with binding pickles.
+    #[cfg(feature = "internal-api")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) file_columns: std::collections::BTreeMap<i64, Arc<super::internal::FileColumns>>,
     bucket: i32,
     bucket_path: Arc<str>,
     total_buckets: Option<i32>,
@@ -1953,6 +1957,8 @@ impl DataSplitBuilder {
             partition: Arc::new(partition),
             #[cfg(feature = "internal-api")]
             partition_spec: None,
+            #[cfg(feature = "internal-api")]
+            file_columns: Default::default(),
             bucket: self.bucket,
             bucket_path: bucket_path.into(),
             total_buckets: Some(self.total_buckets),
