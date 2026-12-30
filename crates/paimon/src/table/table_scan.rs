@@ -1307,6 +1307,23 @@ fn bucket_shard_conflict() -> crate::Error {
 }
 
 impl<'a> TableScan<'a> {
+    pub(super) fn ensure_not_update_scan(&self) -> crate::Result<()> {
+        if matches!(&self.0, TableScanKind::Paimon(scan) if scan.update_read) {
+            return Err(crate::Error::DataInvalid {
+                message: "Update reads require a snapshot scan".into(),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_update_read(mut self, enabled: bool) -> Self {
+        if let TableScanKind::Paimon(scan) = &mut self.0 {
+            scan.update_read = enabled;
+        }
+        self
+    }
+
     pub(super) fn with_read_snapshot(
         mut self,
         snapshot: Option<super::ReadSnapshot>,
@@ -1343,6 +1360,7 @@ impl<'a> TableScan<'a> {
             table: ScanTable::Owned(std::sync::Arc::new((*scan.table).clone())),
             snapshot: scan.snapshot,
             full_scan: scan.full_scan,
+            update_read: scan.update_read,
             partition_filter: scan.partition_filter,
             data_predicates: scan.data_predicates,
             bucket_predicate: scan.bucket_predicate,
@@ -1786,6 +1804,19 @@ impl<'a> TableScan<'a> {
     }
 
     pub async fn plan(&self) -> crate::Result<Plan> {
+        if let TableScanKind::Paimon(scan) = &self.0 {
+            if scan.update_read {
+                if !scan.full_scan && scan.table.schema().core_options().has_incremental_scan() {
+                    self.ensure_not_update_scan()?;
+                }
+                return self
+                    .authorized_update_scan()
+                    .await?
+                    .with_scan_all_files()
+                    .plan_for(SplitConsumer::TableRead)
+                    .await;
+            }
+        }
         self.plan_for(SplitConsumer::TableRead).await
     }
 
@@ -1863,6 +1894,9 @@ impl<'a> TableScan<'a> {
     /// Existing scan filters and limits still apply. Query authorization must
     /// be unrestricted, as required by writer restore, overwrite and indexing.
     pub async fn plan_all(&self) -> crate::Result<Plan> {
+        if matches!(&self.0, TableScanKind::Paimon(scan) if scan.update_read) {
+            return self.plan().await;
+        }
         self.plan_all_with_snapshot(SplitConsumer::TableRead)
             .await
             .map(|(plan, _)| plan)
@@ -1941,15 +1975,6 @@ impl<'a> TableScan<'a> {
     /// Mutation predicates can refer to canonical row-tracking metadata only
     /// after the REST server authorizes the entire table without restrictions.
     /// Keep public scans' system-column and row-range refusals unchanged.
-    #[cfg(any(test, feature = "internal-api"))]
-    pub(super) async fn plan_for_update(&self) -> crate::Result<Plan> {
-        self.authorized_update_scan()
-            .await?
-            .with_scan_all_files()
-            .plan()
-            .await
-    }
-
     pub(super) async fn plan_for_update_at_snapshot(&self) -> crate::Result<Plan> {
         let (plan, _) = self
             .authorized_update_scan()
@@ -2152,6 +2177,7 @@ struct PaimonTableScan<'a> {
     table: ScanTable<'a>,
     pub(super) snapshot: Option<super::ReadSnapshot>,
     pub(super) full_scan: bool,
+    update_read: bool,
     partition_filter: Option<PartitionFilter>,
     data_predicates: Vec<Predicate>,
     bucket_predicate: Option<Predicate>,
@@ -2325,6 +2351,7 @@ impl<'a> PaimonTableScan<'a> {
             table: ScanTable::Borrowed(table),
             snapshot: None,
             full_scan: false,
+            update_read: false,
             partition_filter,
             data_predicates,
             bucket_predicate,

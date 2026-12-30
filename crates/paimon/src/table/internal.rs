@@ -235,11 +235,6 @@ pub async fn plan_for_bucket_join(
     scan.plan_for_bucket_join(expected).await
 }
 
-/// Distributed MERGE uses the same physical-row scan as the local writer.
-pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super::Plan> {
-    scan.plan_for_update().await
-}
-
 /// Open a table stream and describe its output without polling any batches.
 pub fn read_arrow(
     read: &super::TableRead<'_>,
@@ -284,11 +279,6 @@ pub fn shard_arrow_reader(
 ) -> crate::Result<(arrow_schema::SchemaRef, super::ArrowRecordBatchStream)> {
     let schema = crate::arrow::build_target_arrow_schema(&updater.read_type)?;
     Ok((schema, updater.arrow_reader()?))
-}
-
-/// Only the mutation reader may consume the canonical row ID under a whole-table grant.
-pub fn read_for_merge<'a>(read: super::TableRead<'a>) -> super::TableRead<'a> {
-    read.for_update()
 }
 
 /// Read system metadata using the catalog URI for managed file paths when the

@@ -583,6 +583,7 @@ impl<'a> IncrementalScan<'a> {
     }
 
     pub async fn plan(&self) -> crate::Result<IncrementalPlan> {
+        self.scan.ensure_not_update_scan()?;
         let mode = self.mode;
         self.validate_per_snapshot_plan(mode).await?;
         if self.outside_captured_history() || self.start_exclusive == self.end_inclusive {
@@ -622,6 +623,7 @@ impl<'a> IncrementalScan<'a> {
     /// every row kind. `Auto` resolves from `changelog-producer`. Data Evolution
     /// Diff returns changed end rows. PK Diff requires before/after split pairs.
     pub async fn plan_combined(&self) -> crate::Result<Plan> {
+        self.scan.ensure_not_update_scan()?;
         let mut stats = ScanStats {
             limit: self.scan.limit_hint(),
             ..Default::default()

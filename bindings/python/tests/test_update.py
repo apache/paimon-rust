@@ -923,9 +923,14 @@ def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_pa
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('merge_inputs.t')
     table._authorize_update()
     builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
-    plan = builder.new_scan()._plan_for_merge()
+    builder.for_update()
+    plan = builder.new_scan().plan()
+    with pytest.raises(ValueError, match="snapshot scan"):
+        builder.new_incremental_scan(0, 1)
+    with pytest.raises(ValueError, match="snapshot scan"):
+        builder.new_stream_scan()
     splits = pickle.loads(pickle.dumps(plan.splits()))
     context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (3, 30)')
-    reader = builder._new_merge_read()
+    reader = builder.new_read()
     assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
         '_ROW_ID': [0, 1], 'id': [1, 2]}
