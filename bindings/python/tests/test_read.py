@@ -478,13 +478,15 @@ def test_index_captured_row_id_selections():
         result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
         assert list(reader.read_row_ids(index, ids.slice(0, 0))) == []
-        with pytest.raises(KeyError, match="outside Dataset"):
+        with pytest.raises(KeyError, match="outside Dataset: 1"):
             reader.read_row_ids(index, pa.array([0, 1]))
         # The captured index contains row 0 but the reader can still filter it out.
         filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
                     .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
-        with pytest.raises(RuntimeError, match="disappeared"):
-            filtered.new_read().read_row_ids(index, pa.array([0, 2]))
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
+            filtered.new_read().read_row_ids(index, pa.array([0, 2, 0]))
+        with pytest.raises(KeyError, match="outside Dataset: 9"):
+            reader.read_row_ids(index, pa.array([9, 9]))
         with pytest.raises(ValueError, match="projection"):
             builder.new_read().read_row_ids(index, ids)
         assert index.position_count() == 3
@@ -532,6 +534,20 @@ def test_index_captured_row_id_selections():
         assert pickle.loads(pickle.dumps(deleted)).position_count() is None
 
 
+def test_indexed_read_checks_membership_before_opening_data_files(tmp_path):
+    table = _make_append_position_table(str(tmp_path), row_tracking=True)
+    builder = table.new_read_builder().with_projection(["id", "_ROW_ID"])
+    plan = builder.new_scan().plan()
+    index = RowIdReadIndex(plan)
+    assert 0 in index and 9 not in index
+    files = list(tmp_path.rglob("*.parquet"))
+    assert files
+    for path in files:
+        path.rename(path.with_suffix(".hidden"))
+    with pytest.raises(KeyError, match="outside Dataset: 9"):
+        builder.new_read().read_row_ids(index, pa.array([0, 9]))
+
+
 def test_row_id_take_indices():
     take = RowIdReadIndex.take_indices
     found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
@@ -539,8 +555,8 @@ def test_row_id_take_indices():
     assert found.take(take(found, requested)).equals(requested)
     empty = pa.array([], type=pa.int64())
     assert take(empty, empty).equals(empty)
-    with pytest.raises(RuntimeError, match="disappeared"):
-        take(found, pa.array([0]))
+    with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
+        take(pa.array([2]), pa.array([9, 0, 2, 9, 1, 0]))
     with pytest.raises(RuntimeError, match="Duplicate"):
         take(pa.array([4, 4]), pa.array([4]))
     with pytest.raises(RuntimeError, match="Null"):
