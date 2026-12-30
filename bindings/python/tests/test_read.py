@@ -329,6 +329,27 @@ def test_split_bounds_follow_plan_order_and_ignore_unusable_stats(tmp_path):
         plan.split_bounds(table, "missing")
 
 
+def test_split_bounds_preserve_types_and_unknown_ranges(tmp_path):
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (d DATE, n DECIMAL(9,2), t TIMESTAMP(6), absent INT) "
+            "WITH ('metadata.stats-mode'='full')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES "
+            "(DATE '2025-08-22', 1234.56, TIMESTAMP '2026-01-01 00:00:01.123456', NULL)")
+    table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
+    plan = table.new_read_builder().new_scan().plan()
+    for column, value in [("d", date(2025, 8, 22)), ("n", Decimal("1234.56")),
+                          ("t", datetime(2026, 1, 1, 0, 0, 1, 123456))]:
+        assert plan.split_bounds(table, column) == [(value, value)]
+    assert plan.split_bounds(table, "absent") == [None]
+    assert plan[:0].split_bounds(table, "d") == []
+
+
 def test_split_bounds_skip_non_key_merge_values(tmp_path):
     warehouse = str(tmp_path)
     ctx = SQLContext()

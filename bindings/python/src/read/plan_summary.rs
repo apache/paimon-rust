@@ -121,7 +121,7 @@ pub(super) fn bound_value(
     py: Python<'_>,
     datum: paimon::spec::Datum,
 ) -> PyResult<Option<Bound<'_, PyAny>>> {
-    use chrono::{DateTime, NaiveDate, NaiveTime};
+    use chrono::{DateTime, Datelike, NaiveDate, NaiveTime};
     use paimon::spec::Datum;
     use pyo3::types::PyBytes;
     use pyo3::IntoPyObjectExt;
@@ -144,6 +144,9 @@ pub(super) fn bound_value(
             let Some(day) = NaiveDate::from_epoch_days(days) else {
                 return Ok(None);
             };
+            if !(1..=9999).contains(&day.year()) {
+                return Ok(None);
+            }
             day.into_bound_py_any(py)?
         }
         Datum::Time(ms) if ms >= 0 => {
@@ -165,6 +168,9 @@ pub(super) fn bound_value(
             let Some(timestamp) = DateTime::from_timestamp_micros(micros) else {
                 return Ok(None);
             };
+            if !(1..=9999).contains(&timestamp.year()) {
+                return Ok(None);
+            }
             timestamp.naive_utc().into_bound_py_any(py)?
         }
         _ => return Ok(None),
