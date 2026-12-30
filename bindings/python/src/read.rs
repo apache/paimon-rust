@@ -1925,6 +1925,22 @@ impl PyPlan {
             .collect()
     }
 
+    /// True if every split has an explicit row-range selection, including an empty plan.
+    fn is_indexed(&self) -> bool {
+        self.inner
+            .splits()
+            .iter()
+            .all(|split| split.row_ranges().is_some())
+    }
+
+    /// Whether any split carries row filters or column masks.
+    fn has_query_auth_rules(&self) -> bool {
+        self.inner
+            .splits()
+            .iter()
+            .any(|split| split.has_query_auth_rules())
+    }
+
     /// Summarize the current slice without exporting individual splits or files.
     fn summary(&self, py: Python<'_>) -> PyResult<plan_summary::PyPlanSummary> {
         py.detach(|| plan_summary::PyPlanSummary::from_splits(self.inner.splits()))

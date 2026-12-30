@@ -358,6 +358,9 @@ def test_split_min_max_reuses_one_captured_plan(tmp_path):
 
     table = _make_table_with_data(str(tmp_path))
     plan = table.new_read_builder().new_scan().plan()
+    assert not plan.is_indexed()
+    assert not plan.has_query_auth_rules()
+    assert plan[:0].is_indexed()
     assert plan.split_min_max("id") == [(1, 3)]
     assert len(plan.splits()) == 1
     ctx = SQLContext()
@@ -3033,6 +3036,7 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     lookup = table.new_read_builder().new_indexed_lookup(key)
     pinned = lookup.snapshot().id()
     assert not lookup.plan([]).splits()
+    assert lookup.plan([needle]).is_indexed()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
     ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
     with pytest.raises(ValueError, match="incomplete"):
