@@ -23,7 +23,7 @@ use super::{
     BLOB_MAP_MAGIC_NUMBER, BLOB_MAP_VERSION,
 };
 use crate::arrow::format::{FormatFileWriter, FormatWriteResult, FormatWriterFactory};
-use crate::io::uri_reader::ReusingBlobRefStreamProvider;
+use crate::io::uri_reader::{ReusingBlobRefStreamProvider, UriInput};
 use crate::io::{FileIO, FileRead, FileWrite, OutputFile, UriInputStream, UriReaderFactory};
 use crate::spec::{BlobConsumer, BlobDescriptor, CoreOptions, DataField, DataType};
 use crate::{Error, Result};
@@ -35,6 +35,7 @@ use arrow_array::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use crc32fast::Hasher;
+use futures::TryStreamExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -342,8 +343,20 @@ impl BlobFormatWriter {
         let file_io = self.file_io.as_ref().ok_or_else(|| {
             invalid("BlobFormatWriter received a BlobDescriptor but has no FileIO to resolve it")
         })?;
-        let input = crate::io::uri_reader::UriInput::new(file_io, descriptor.uri())?;
+        let input = UriInput::new(file_io, descriptor.uri())?;
         let offset = range.offset();
+        // Java copies an open-ended HTTP reference from one response to EOF.
+        // A size probe would consume a second, potentially different entity.
+        if range.length().is_none() && matches!(input, UriInput::Http(_)) {
+            let start = self.bytes_written;
+            let chunks = input.payload_chunks(offset, None, self.copy_buffer_size as u64);
+            futures::pin_mut!(chunks);
+            while let Some(chunk) = chunks.try_next().await? {
+                self.write_bytes(chunk, hasher).await?;
+            }
+            return i64::try_from(self.bytes_written - start)
+                .map_err(|_| invalid("BLOB payload exceeds i64"));
+        }
         let length = match range.length() {
             Some(length) => length,
             None => input
