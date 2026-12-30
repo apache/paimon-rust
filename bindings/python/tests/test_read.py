@@ -301,7 +301,13 @@ def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     ctx.sql("INSERT INTO paimon.rdb.t VALUES (1), (2), (3)")
     table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
     scan = table.new_read_builder().new_scan()
-    assert len(scan._plan_for_bucket_join(2).splits()) == len(scan.plan().splits()) > 0
+    plan = scan.plan()
+    buckets = scan._plan_for_bucket_join(2)
+    assert sum(map(len, buckets.values())) == len(plan) > 0
+    assert sorted(path for part in buckets.values() for path in part.file_paths()) == sorted(plan.file_paths())
+    for bucket, part in buckets.items():
+        assert part.snapshot_id() == plan.snapshot_id()
+        assert all(split.bucket() == bucket for split in part.splits())
     with pytest.raises(ValueError, match="rescale in progress"):
         scan._plan_for_bucket_join(3)
 

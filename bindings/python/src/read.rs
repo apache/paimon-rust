@@ -1021,7 +1021,11 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    fn _plan_for_bucket_join(&self, py: Python<'_>, bucket_count: i32) -> PyResult<PyPlan> {
+    fn _plan_for_bucket_join(
+        &self,
+        py: Python<'_>,
+        bucket_count: i32,
+    ) -> PyResult<HashMap<i32, PyPlan>> {
         if self.incremental_scan.is_some() {
             return Err(PyValueError::new_err(
                 "Bucket join requires a snapshot scan",
@@ -1034,7 +1038,24 @@ impl PyTableScan {
                     bucket_count,
                 ))
                 .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
-                .map(PyPlan::from)
+                .map(|plan| {
+                    // The scan validates the physical bucket count before grouping.
+                    // Move each complete split (including its grant) into one worker plan.
+                    let snapshot = plan.snapshot_id();
+                    let mut buckets: HashMap<i32, Vec<DataSplit>> = HashMap::new();
+                    for split in plan.into_splits() {
+                        buckets.entry(split.bucket()).or_default().push(split);
+                    }
+                    buckets
+                        .into_iter()
+                        .map(|(bucket, splits)| {
+                            (
+                                bucket,
+                                paimon::table::Plan::from_splits(snapshot, splits).into(),
+                            )
+                        })
+                        .collect()
+                })
                 .map_err(to_py_err)
         })
     }
