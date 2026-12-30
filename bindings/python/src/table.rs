@@ -149,7 +149,13 @@ impl PySchemaManager {
             ));
         }
         let changes = crate::catalog::decode(changes_json)?;
-        if let Origin::Rest(catalog, _) = self.origin.as_ref() {
+        let owner = match self.origin.as_ref() {
+            Origin::Rest(catalog, _) => Some(catalog),
+            #[cfg(feature = "jdbc")]
+            Origin::Filesystem(catalog) if catalog.get().as_jdbc().is_some() => Some(catalog),
+            _ => None,
+        };
+        if let Some(catalog) = owner {
             let catalog = catalog.borrow(py).catalog.clone();
             let id = self
                 .table
@@ -182,6 +188,37 @@ impl PyTable {
             write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Filesystem(catalog)),
         }
+    }
+
+    pub(crate) fn from_catalog_schema(
+        catalog: Py<PaimonCatalog>,
+        id: Identifier,
+        location: String,
+        schema: TableSchema,
+        branch: String,
+    ) -> PyResult<Self> {
+        let owner = catalog.get();
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = owner.as_jdbc() {
+            let table = jdbc
+                .table_from_resolved_schema(id, location, schema, branch)
+                .map_err(crate::error::to_catalog_py_err)?;
+            return Ok(Self::from_catalog(table, catalog));
+        }
+        let table = if let Some(hive) = owner.as_hive() {
+            let io =
+                paimon::table::internal::hive_table_file_io(hive, &location).map_err(to_py_err)?;
+            paimon::Table::from_resolved_schema(io, id, location, schema, branch)
+                .map_err(to_py_err)?
+        } else if let Some(fs) = owner.as_filesystem() {
+            fs.table_from_resolved_schema(id, location, schema, branch)
+                .map_err(crate::error::to_catalog_py_err)?
+        } else {
+            return Err(PyNotImplementedError::new_err(
+                "Expected a filesystem catalog",
+            ));
+        };
+        Ok(Self::from_catalog(table, catalog))
     }
 
     pub(crate) fn from_rest(
@@ -329,18 +366,7 @@ impl PyTable {
                 options,
             } => {
                 if let Some(catalog) = catalog {
-                    let table = if let Some(hive) = catalog.get().as_hive() {
-                        let io = paimon::table::internal::hive_table_file_io(hive, &location)
-                            .map_err(to_py_err)?;
-                        paimon::table::Table::from_resolved_schema(io, id, location, schema, branch)
-                    } else {
-                        catalog
-                            .get()
-                            .filesystem()?
-                            .table_from_resolved_schema(id, location, schema, branch)
-                    }
-                    .map_err(to_py_err)?;
-                    Self::from_catalog(table, catalog)
+                    Self::from_catalog_schema(catalog, id, location, schema, branch)?
                 } else {
                     Self::from_path_schema(id, location, schema, branch, options)?
                 }

@@ -133,6 +133,18 @@ pub(crate) fn to_catalog_py_err(error: paimon::Error) -> PyErr {
             Some(full_name.as_str()),
             error.to_string(),
         ),
+        Error::DialectNotExist { dialect, .. } => (
+            404,
+            Some("DIALECT"),
+            Some(dialect.as_str()),
+            error.to_string(),
+        ),
+        Error::DialectAlreadyExist { dialect, .. } => (
+            409,
+            Some("DIALECT"),
+            Some(dialect.as_str()),
+            error.to_string(),
+        ),
         Error::TableNotExist { full_name } => (
             404,
             Some("TABLE"),

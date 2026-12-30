@@ -686,6 +686,20 @@ functions and persistent SQL views delegate to core. See the
 [Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
 and the JSON parameters of the Java REST objects.
 
+On REST and JDBC catalogs, `alter_view` accepts an ordered JSON array of Java
+`ViewChange` actions. Set `comment` to `None` to clear it. Use `rename_view` to
+rename a view or move it to another database.
+
+```python
+import json
+
+catalog.alter_view("db.active_ids", json.dumps([
+    {"action": "updateComment", "comment": "Active users"},
+    {"action": "addDialect", "dialect": "spark", "query": "SELECT id FROM users WHERE active"},
+]))
+catalog.rename_view("db.active_ids", "db.active_users")
+```
+
 ### Tables resolved outside the Rust catalog
 
 `Table.from_resolved_schema(location, schema_json, *, database="default",

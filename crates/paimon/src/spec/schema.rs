@@ -1942,6 +1942,34 @@ impl Schema {
         })
     }
 
+    /// Fill missing options and check the effective values before catalog-specific DDL.
+    pub(crate) fn with_table_defaults(
+        mut self,
+        defaults: &HashMap<String, String>,
+    ) -> crate::Result<Self> {
+        for (key, value) in defaults {
+            self.options
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+        self.validate_create_options()?;
+        Ok(self)
+    }
+
+    pub(crate) fn validate_create_options(&self) -> crate::Result<()> {
+        if self
+            .options
+            .get("auto-create")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        {
+            return Err(crate::Error::ConfigInvalid {
+                message: "The value of auto-create property should be false.".into(),
+            });
+        }
+        CoreOptions::new(&self.options).target_file_row_num()?;
+        Ok(())
+    }
+
     /// Apply the same normalization to wire schemas as to builder-created schemas.
     pub fn into_validated(self) -> crate::Result<Self> {
         Self::new(

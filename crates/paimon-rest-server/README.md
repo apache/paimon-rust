@@ -73,10 +73,17 @@ Served under the configured prefix (`/v1/...` by default):
 | GET / POST | `/databases/{db}/tables` | list / create table |
 | GET / POST / DELETE | `/databases/{db}/tables/{table}` | get / alter / drop table |
 | POST | `/tables/rename` | rename table |
+| GET / POST | `/databases/{db}/views` | list / create view |
+| GET / POST / DELETE | `/databases/{db}/views/{view}` | get / alter / drop view |
+| POST | `/views/rename` | rename a view or move it between databases |
 | POST | `/databases/{db}/tables/{table}/commit` | commit a snapshot |
 | GET | `/databases/{db}/tables/{table}/partitions` | list partitions |
 | GET / POST | `/databases/{db}/tables/{table}/tags` | returns `501` (tags unsupported) |
 | GET / DELETE | `/databases/{db}/tables/{table}/tags/{tag}` | returns `501` (tags unsupported) |
+
+Views share names with tables within a database. Each test server keeps its
+views in memory and discards them on shutdown. Listing returns all view names
+in one sorted page.
 
 The data-token endpoint returns `501`; it is never called when
 `data-token.enabled=false` (the default).

@@ -27,6 +27,8 @@ mod filesystem;
 mod function;
 #[cfg(feature = "hive")]
 mod hive;
+#[cfg(feature = "jdbc")]
+mod jdbc;
 mod rest;
 mod view;
 
@@ -41,6 +43,8 @@ pub use filesystem::*;
 pub use function::*;
 #[cfg(feature = "hive")]
 pub use hive::HiveCatalog;
+#[cfg(feature = "jdbc")]
+pub use jdbc::JdbcCatalog;
 pub use rest::*;
 use serde::{Deserialize, Serialize};
 pub use view::*;
@@ -59,6 +63,8 @@ pub const DB_LOCATION_PROP: &str = "location";
 /// Suffix for database directory names in the filesystem (e.g. `mydb.db`).
 /// See [Catalog.DB_SUFFIX](https://github.com/apache/paimon/blob/release-1.3/paimon-core/src/main/java/org/apache/paimon/catalog/Catalog.java).
 pub const DB_SUFFIX: &str = ".db";
+/// Catalog options with this prefix supply missing options when a table is created.
+const TABLE_DEFAULT_OPTION_PREFIX: &str = "table-default.";
 
 // ======================= Identifier ===============================
 
@@ -755,6 +761,31 @@ pub trait Catalog: Send + Sync {
     ) -> Result<()> {
         Err(Error::Unsupported {
             message: "Catalog does not support views".to_string(),
+        })
+    }
+
+    /// Apply option, comment and SQL dialect changes in order.
+    /// `ignore_if_not_exists` applies only to the view, never to missing dialects.
+    async fn alter_view(
+        &self,
+        _identifier: &Identifier,
+        _changes: Vec<ViewChange>,
+        _ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        Err(Error::Unsupported {
+            message: "Catalog does not support altering views".to_string(),
+        })
+    }
+
+    /// Rename a persistent view, optionally moving it into another database.
+    async fn rename_view(
+        &self,
+        _source: &Identifier,
+        _destination: &Identifier,
+        _ignore_if_not_exists: bool,
+    ) -> Result<()> {
+        Err(Error::Unsupported {
+            message: "Catalog does not support renaming views".to_string(),
         })
     }
 
