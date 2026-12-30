@@ -23,37 +23,53 @@ use crate::spec::{
 };
 use futures::{stream, StreamExt, TryStreamExt};
 
-/// Column names are ordered as stored in the manifest's binary statistics.
-/// Explicit value_stats_cols and write_cols can also reference dedicated fields.
-#[derive(serde::Serialize)]
-pub struct FileLayout {
-    fields: Vec<crate::spec::DataField>,
-    keys: Vec<String>,
-    values: Vec<String>,
+/// Physical columns shared by files of the same schema version. Keep the raw
+/// manifest column lists untouched, including omitted and empty projections.
+pub struct FileColumns {
+    pub keys: Vec<crate::spec::DataField>,
+    pub values: Vec<crate::spec::DataField>,
+    fields: std::collections::HashMap<String, crate::spec::DataField>,
 }
 
-pub async fn file_layout(table: &Table, schema_id: i64) -> crate::Result<FileLayout> {
-    let historical;
-    let schema = if table.schema().id() == schema_id {
-        table.schema()
-    } else {
-        historical = table.schema_manager().schema(schema_id).await?;
-        historical.as_ref()
-    };
-    let mut fields = schema.fields().to_vec();
-    let mut values = schema.data_file_fields(None);
-    if !schema.primary_keys().is_empty()
-        && schema.core_options().merge_engine()? == crate::spec::MergeEngine::SparseUpdate
-    {
-        let metadata = super::super::sparse_update::storage_field();
-        fields.push(metadata.clone());
-        values.push(metadata);
+impl FileColumns {
+    pub async fn load(table: &Table, schema_id: i64) -> crate::Result<Self> {
+        let historical;
+        let schema = if table.schema().id() == schema_id {
+            table.schema()
+        } else {
+            historical = table.schema_manager().schema(schema_id).await?;
+            historical.as_ref()
+        };
+        let mut fields = schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().to_owned(), f.clone()))
+            .collect::<std::collections::HashMap<_, _>>();
+        let keys = schema.data_file_fields(Some(&schema.trimmed_primary_keys()));
+        let mut values = schema.data_file_fields(None);
+        if !schema.primary_keys().is_empty()
+            && schema.core_options().merge_engine()? == crate::spec::MergeEngine::SparseUpdate
+        {
+            let metadata = super::super::sparse_update::storage_field();
+            fields.insert(metadata.name().to_owned(), metadata.clone());
+            values.push(metadata);
+        }
+        Ok(Self {
+            fields,
+            keys,
+            values,
+        })
     }
-    Ok(FileLayout {
-        fields,
-        keys: schema.trimmed_primary_keys(),
-        values: values.iter().map(|field| field.name().to_owned()).collect(),
-    })
+
+    pub fn project(&self, names: Option<&[String]>) -> Vec<&crate::spec::DataField> {
+        match names {
+            Some(names) => names
+                .iter()
+                .filter_map(|name| self.fields.get(name))
+                .collect(),
+            None => self.values.iter().collect(),
+        }
+    }
 }
 
 fn path(table: &Table, name: &str) -> crate::Result<String> {

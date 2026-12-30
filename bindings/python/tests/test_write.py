@@ -80,10 +80,22 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
                   primaryKeys=["id"], partitionKeys=[], options={"bucket": "1", "merge-engine": "sparse-update"})
     catalog.create_table("db.t", json.dumps(schema))
     table = catalog.get_table("db.t")
-    layout = table._file_layout(0)
-    assert layout["keys"] == ["id"]
-    assert layout["values"] == ["id", "v", "_SPARSE_UPDATE"]
-    assert [field["name"] for field in layout["fields"]] == layout["values"]
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.record_batch([[1], [5]], schema=pa.schema([("id", pa.int32()), ("v", pa.int32())])))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    entry, = table.read_snapshot_entries(table.latest_snapshot())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    raw, = split.data_files()
+    file, = split.data_files(table)
+    for resolved in [entry.file, file]:
+        assert resolved.physical_columns == ["id", "v", "_SPARSE_UPDATE"]
+        assert resolved.write_cols == raw.write_cols
+        assert [field["name"] for field in resolved.key_stats.fields] == ["id"]
+    assert file.value_stats_cols == raw.value_stats_cols
     assert [field.name() for field in table.schema().fields()] == ["id", "v"]
 
 

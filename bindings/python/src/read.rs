@@ -1088,7 +1088,10 @@ impl PyTableScan {
         py.detach(|| {
             runtime()
                 .block_on(self.file_scan()?.plan_files())
-                .map(|inner| PyFileScanPlan { inner })
+                .map(|inner| PyFileScanPlan {
+                    inner,
+                    table: self.table.clone(),
+                })
                 .map_err(to_py_err)
         })
     }
@@ -1735,6 +1738,7 @@ pub struct PyPlan {
 #[pyclass(name = "FileScanPlan", module = "pypaimon_rust", frozen)]
 pub struct PyFileScanPlan {
     inner: paimon::table::FileScanPlan,
+    table: Arc<Table>,
 }
 
 #[pymethods]
@@ -1743,8 +1747,11 @@ impl PyFileScanPlan {
         self.inner.snapshot_id()
     }
 
-    fn files(&self) -> Vec<crate::commit_callback::PyManifestEntry> {
-        self.inner.files().iter().cloned().map(Into::into).collect()
+    fn files(&self, py: Python<'_>) -> PyResult<Vec<crate::commit_callback::PyManifestEntry>> {
+        crate::catalog::execute(
+            py,
+            crate::commit_callback::manifest_entries(&self.table, self.inner.files().to_vec()),
+        )
     }
 }
 
@@ -2199,8 +2206,20 @@ impl PySplit {
     fn partition_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.inner.partition().to_serialized_bytes())
     }
-    fn data_files(&self) -> Vec<crate::commit_callback::PyDataFileMeta> {
-        crate::commit_callback::data_files(self.inner.data_files())
+    #[pyo3(signature = (table=None))]
+    fn data_files(
+        &self,
+        py: Python<'_>,
+        table: Option<&crate::table::PyTable>,
+    ) -> PyResult<Vec<crate::commit_callback::PyDataFileMeta>> {
+        let files = self.inner.data_files();
+        match table {
+            Some(table) => crate::catalog::execute(
+                py,
+                crate::commit_callback::split_files(table.native()?, files),
+            ),
+            None => Ok(crate::commit_callback::data_files(files)),
+        }
     }
     fn deletion_files(&self) -> Option<Vec<Option<SplitDeletion>>> {
         self.inner.data_deletion_files().map(|files| {

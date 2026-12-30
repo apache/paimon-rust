@@ -930,22 +930,12 @@ impl PyTable {
         name: &str,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_manifest(self.native()?, name, None, drop_stats),
-        )?
-        .into_iter()
-        .map(Into::into)
-        .collect())
-    }
-
-    /// Resolve the key and value layout once per file schema for metadata readers.
-    fn _file_layout<'py>(&self, py: Python<'py>, schema_id: i64) -> PyResult<Bound<'py, PyAny>> {
-        let layout = execute(
-            py,
-            paimon::table::internal::file_layout(self.native()?, schema_id),
-        )?;
-        Ok(pythonize::pythonize(py, &layout)?)
+        let table = self.native()?;
+        execute(py, async {
+            let entries =
+                paimon::table::internal::read_manifest(table, name, None, drop_stats).await?;
+            crate::commit_callback::manifest_entries(table, entries).await
+        })
     }
 
     fn data_file_paths(
@@ -965,17 +955,13 @@ impl PyTable {
         snapshot: &PySnapshot,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_snapshot_entries(
-                self.native()?,
-                &snapshot.inner,
-                drop_stats,
-            ),
-        )?
-        .into_iter()
-        .map(Into::into)
-        .collect())
+        let table = self.native()?;
+        execute(py, async {
+            let entries =
+                paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
+                    .await?;
+            crate::commit_callback::manifest_entries(table, entries).await
+        })
     }
 
     fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {

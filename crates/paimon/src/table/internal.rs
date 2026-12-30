@@ -24,8 +24,7 @@
 
 mod manifest;
 pub use manifest::{
-    file_layout, read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries,
-    FileLayout,
+    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
 };
 
 mod split_output;

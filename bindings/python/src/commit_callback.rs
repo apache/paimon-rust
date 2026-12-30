@@ -18,8 +18,12 @@
 //! Typed views of core commit notifications. Wire conversion is private to the
 //! PyPaimon adapter; callback users receive domain objects.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use chrono::{DateTime, Utc};
 use paimon::spec::{BinaryTableStats, DataFileMeta, FileKind, ManifestEntry};
+use paimon::table::{internal::FileColumns, Table};
 use paimon::table::{CommitCallbackContext, CommitMessage};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -52,7 +56,7 @@ impl PyCommitCallbackContext {
             .commit_entries
             .iter()
             .cloned()
-            .map(|inner| PyManifestEntry { inner })
+            .map(Into::into)
             .collect()
     }
 
@@ -74,12 +78,61 @@ impl PyCommitCallbackContext {
 #[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
     pub(crate) inner: ManifestEntry,
+    columns: Option<Arc<FileColumns>>,
 }
 
 impl From<ManifestEntry> for PyManifestEntry {
     fn from(inner: ManifestEntry) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            columns: None,
+        }
     }
+}
+
+async fn resolve_columns(
+    table: &Table,
+    schema_id: i64,
+    schemas: &mut HashMap<i64, Arc<FileColumns>>,
+) -> paimon::Result<Arc<FileColumns>> {
+    if let Some(columns) = schemas.get(&schema_id) {
+        return Ok(columns.clone());
+    }
+    let columns = Arc::new(FileColumns::load(table, schema_id).await?);
+    schemas.insert(schema_id, columns.clone());
+    Ok(columns)
+}
+
+pub(crate) async fn manifest_entries(
+    table: &Table,
+    entries: Vec<ManifestEntry>,
+) -> paimon::Result<Vec<PyManifestEntry>> {
+    let mut schemas = HashMap::new();
+    let mut result = Vec::with_capacity(entries.len());
+    for inner in entries {
+        let columns = resolve_columns(table, inner.file().schema_id, &mut schemas).await?;
+        result.push(PyManifestEntry {
+            inner,
+            columns: Some(columns),
+        });
+    }
+    Ok(result)
+}
+
+pub(crate) async fn split_files(
+    table: &Table,
+    files: &[DataFileMeta],
+) -> paimon::Result<Vec<PyDataFileMeta>> {
+    let mut schemas = HashMap::new();
+    let mut result = Vec::with_capacity(files.len());
+    for file in files {
+        let columns = resolve_columns(table, file.schema_id, &mut schemas).await?;
+        result.push(PyDataFileMeta {
+            inner: file.clone(),
+            columns: Some(columns),
+        });
+    }
+    Ok(result)
 }
 
 #[pymethods]
@@ -112,6 +165,7 @@ impl PyManifestEntry {
     fn file(&self) -> PyDataFileMeta {
         PyDataFileMeta {
             inner: self.inner.file().clone(),
+            columns: self.columns.clone(),
         }
     }
 
@@ -128,13 +182,17 @@ impl PyManifestEntry {
 #[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyDataFileMeta {
     pub(crate) inner: DataFileMeta,
+    columns: Option<Arc<FileColumns>>,
 }
 
 pub(crate) fn data_files(files: &[DataFileMeta]) -> Vec<PyDataFileMeta> {
     files
         .iter()
         .cloned()
-        .map(|inner| PyDataFileMeta { inner })
+        .map(|inner| PyDataFileMeta {
+            inner,
+            columns: None,
+        })
         .collect()
 }
 
@@ -210,6 +268,16 @@ impl PyDataFileMeta {
         self.inner.first_row_id
     }
 
+    /// Ordered physical columns, even when the manifest omits write_cols.
+    #[getter]
+    fn physical_columns(&self) -> Option<Vec<String>> {
+        self.inner.write_cols.clone().or_else(|| {
+            self.columns
+                .as_ref()
+                .map(|columns| columns.values.iter().map(|f| f.name().to_owned()).collect())
+        })
+    }
+
     #[getter]
     fn write_cols(&self) -> Option<Vec<String>> {
         self.inner.write_cols.clone()
@@ -242,24 +310,45 @@ impl PyDataFileMeta {
     fn key_stats(&self) -> PyBinaryTableStats {
         PyBinaryTableStats {
             inner: self.inner.key_stats.clone(),
+            fields: self.columns.as_ref().map(|c| c.keys.clone()),
         }
     }
 
     #[getter]
-    fn value_stats(&self) -> PyBinaryTableStats {
-        PyBinaryTableStats {
+    fn value_stats(&self) -> PyResult<PyBinaryTableStats> {
+        let fields = if let Some(columns) = &self.columns {
+            let stats = self.inner.value_stats_cols.as_deref();
+            let projected = columns.project(stats.or(self.inner.write_cols.as_deref()));
+            if stats.is_some_and(|names| names.len() != projected.len()) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Unknown value statistics column in file schema",
+                ));
+            }
+            Some(projected.into_iter().cloned().collect())
+        } else {
+            None
+        };
+        Ok(PyBinaryTableStats {
             inner: self.inner.value_stats.clone(),
-        }
+            fields,
+        })
     }
 }
 
 #[pyclass(name = "BinaryTableStats", module = "pypaimon_rust", frozen)]
 pub struct PyBinaryTableStats {
     inner: BinaryTableStats,
+    fields: Option<Vec<paimon::spec::DataField>>,
 }
 
 #[pymethods]
 impl PyBinaryTableStats {
+    /// Field descriptors in the same order as the binary statistics.
+    #[getter]
+    fn fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.fields)?)
+    }
+
     #[getter]
     fn min_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.inner.min_values())
