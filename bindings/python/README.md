@@ -367,12 +367,12 @@ To reuse a coordinator's captured plan, configure `with_plan` before creating
 the updater. Core balances only those supplied groups and keeps their snapshot;
 it reauthorizes the worker without scanning data manifests. If the coordinator
 has already assigned complete file groups to this worker, use `(0, 1)`.
-Use `routing.plan_for_groups(start, end)` to assign complete groups in row-ID
+Use `routing.group_plan(start, end)` to assign complete groups in row-ID
 order. Send the resulting plan to the worker directly. The group range includes
 `start` and excludes `end`.
 
 ```python
-worker_plan = routing.plan_for_groups(start, end)
+worker_plan = routing.group_plan(start, end)
 update = table.new_batch_write_builder().new_update().with_update_type(["result"])
 shard = update.with_plan(worker_plan).new_shard_updator(0, 1)
 ```

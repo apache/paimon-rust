@@ -1845,6 +1845,11 @@ impl PyPlan {
         self.inner.snapshot_id()
     }
 
+    /// Read view selected during planning, if this plan originated from a scan.
+    fn snapshot(&self) -> Option<PySnapshot> {
+        self.inner.snapshot().cloned().map(PySnapshot::new)
+    }
+
     fn stats(&self) -> PyScanStats {
         PyScanStats {
             inner: self.inner.stats().clone(),
@@ -1956,7 +1961,7 @@ impl PyPlan {
 /// Row-tracking routing metadata; constructing it performs no I/O.
 #[pyclass(name = "RowIdPlan", module = "pypaimon_rust")]
 pub struct PyRowIdPlan {
-    inner: paimon::table::RowIdPlan,
+    pub(crate) inner: Arc<paimon::table::RowIdPlan>,
 }
 
 fn row_id_positions<T: Copy>(
@@ -2103,8 +2108,10 @@ impl PyRowIdPlan {
     #[new]
     fn new(plan: &PyPlan) -> PyResult<Self> {
         Ok(Self {
-            inner: paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
-                .map_err(to_py_err)?,
+            inner: Arc::new(
+                paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
+                    .map_err(to_py_err)?,
+            ),
         })
     }
 
@@ -2120,7 +2127,88 @@ impl PyRowIdPlan {
         self.inner.bucket_count()
     }
 
-    // Plan owns the opaque split serialization, including the captured snapshot.
+    /// Return only the anchors, without cloning any files or split metadata.
+    fn first_row_ids(&self) -> Vec<i64> {
+        self.inner.groups().iter().map(|group| group.0).collect()
+    }
+
+    /// Send a worker its complete groups, including the captured grants.
+    fn group_plan(&self, start: usize, end: usize) -> PyResult<PyPlan> {
+        let groups = self.inner.groups().get(start..end).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err("Row-ID group range out of bounds")
+        })?;
+        let splits = groups.iter().map(|group| group.2.clone()).collect();
+        Ok(self.inner.plan().with_splits(splits).into())
+    }
+
+    /// Return a worker's routing index without the rest of the driver's plan.
+    fn for_groups(&self, start: usize, end: usize) -> PyResult<Self> {
+        let inner = self.inner.for_groups(start..end).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err("Row-ID group range out of bounds")
+        })?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Match a split or its physical identity and return the original captured group.
+    #[pyo3(signature = (partition, bucket=None, files=None))]
+    fn for_split(
+        &self,
+        partition: &Bound<'_, PyAny>,
+        bucket: Option<i32>,
+        files: Option<std::collections::HashSet<String>>,
+    ) -> PyResult<Self> {
+        let (partition, bucket, files) = match (bucket, files) {
+            (Some(bucket), Some(files)) => (partition.extract::<Vec<u8>>()?, bucket, files),
+            (None, None) => {
+                let split = partition.extract::<PyRef<'_, PySplit>>()?;
+                let split = &split.inner;
+                let names: std::collections::HashSet<_> = split
+                    .data_files()
+                    .iter()
+                    .map(|file| file.file_name.clone())
+                    .collect();
+                if names.len() != split.data_files().len() {
+                    return Err(PyValueError::new_err(
+                        "Split is not a complete captured row-ID group",
+                    ));
+                }
+                (
+                    split.partition().to_serialized_bytes(),
+                    split.bucket(),
+                    names,
+                )
+            }
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "Expected a split or partition, bucket and files",
+                ))
+            }
+        };
+        let mut matches = self
+            .inner
+            .groups()
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, split))| {
+                split.bucket() == bucket
+                    && split.data_files().len() == files.len()
+                    && split
+                        .data_files()
+                        .iter()
+                        .all(|file| files.contains(&file.file_name))
+                    && split.partition().to_serialized_bytes() == partition
+            });
+        match (matches.next(), matches.next()) {
+            (Some((index, _)), None) => self.for_group(index),
+            _ => Err(PyValueError::new_err(
+                "Split is not a complete captured row-ID group",
+            )),
+        }
+    }
+
+    // Plan owns the opaque split serialization, including the captured snapshot ID.
     fn __reduce__(slf: &Bound<'_, Self>) -> (Py<PyAny>, (PyPlan,)) {
         (slf.get_type().unbind().into_any(), (slf.borrow().plan(),))
     }
@@ -2151,52 +2239,13 @@ impl PyRowIdPlan {
         self.for_group(index)
     }
 
-    /// Match physical files, then return the captured group with its original policy.
-    fn for_split(&self, split: &PySplit) -> PyResult<Self> {
-        let split = &split.inner;
-        let names: std::collections::HashSet<_> = split
-            .data_files()
-            .iter()
-            .map(|file| &file.file_name)
-            .collect();
-        let mut matches = self
-            .inner
-            .groups()
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, _, group))| {
-                group.bucket() == split.bucket()
-                    && group.partition() == split.partition()
-                    && group.data_files().len() == names.len()
-                    && group
-                        .data_files()
-                        .iter()
-                        .all(|file| names.contains(&file.file_name))
-            });
-        match (matches.next(), matches.next()) {
-            (Some((index, _)), None) if names.len() == split.data_files().len() => {
-                self.for_group(index)
-            }
-            _ => Err(PyValueError::new_err(
-                "Split is not a complete captured row-ID group",
-            )),
-        }
-    }
-
     fn for_group(&self, index: usize) -> PyResult<Self> {
         let inner = self.inner.for_group(index).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")
         })?;
-        Ok(Self { inner })
-    }
-
-    /// Capture a worker's complete groups in row-ID order, without exporting individual splits.
-    fn plan_for_groups(&self, start: usize, end: usize) -> PyResult<PyPlan> {
-        let groups = self.inner.groups().get(start..end).ok_or_else(|| {
-            pyo3::exceptions::PyIndexError::new_err("Row-ID group range out of bounds")
-        })?;
-        let splits = groups.iter().map(|(_, _, split)| split.clone()).collect();
-        Ok(self.inner.plan().with_splits(splits).into())
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     fn plan(&self) -> PyPlan {
@@ -2205,26 +2254,26 @@ impl PyRowIdPlan {
 
     /// Return the owning file group's first row ID in input order.
     fn route(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = row_id_array(row_ids)?;
+        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
         let groups = py
-            .detach(|| self.inner.route(&row_ids))
+            .detach(|| self.inner.route_chunks(&row_ids))
             .map_err(to_py_err)?;
         groups.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
     /// Return one routing ID per captured partition/bucket, preserving order.
     fn route_by_bucket(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = row_id_array(row_ids)?;
+        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
         let groups = py
-            .detach(|| self.inner.route_by_bucket(&row_ids))
+            .detach(|| self.inner.route_by_bucket_chunks(&row_ids))
             .map_err(to_py_err)?;
         groups.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
     /// Select rows for reading while retaining complete groups and their grants.
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
-        let row_ids = row_id_array(row_ids)?;
-        py.detach(|| self.inner.select(&row_ids))
+        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
+        py.detach(|| self.inner.select_chunks(&row_ids))
             .map(Into::into)
             .map_err(to_py_err)
     }
@@ -2961,7 +3010,7 @@ for operation in [routing.route, routing.route_by_bucket, routing.select]:
     for invalid, error_type in [(pa.array([None], type=pa.int64()), ValueError),
                                 (pa.array([-1], type=pa.int64()), ValueError),
                                 (pa.array([3], type=pa.int64()), ValueError),
-                                (pa.array([0], type=pa.int32()), TypeError)]:
+                                (pa.array([0.5]), TypeError)]:
         try:
             operation(invalid)
         except error_type:

@@ -15,15 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use arrow::array::{Array, ArrayRef};
-use arrow::datatypes::{DataType, Schema, TimeUnit};
+use arrow::array::{Array, ArrayRef, Int64Array, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::pyarrow::ToPyArrow;
 use arrow::record_batch::RecordBatch;
-use paimon::spec::TableSchema;
+use paimon::spec::{TableSchema, ROW_ID_FIELD_NAME};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyInt, PyList};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::to_py_err;
@@ -124,7 +124,7 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
         .iter()
         .map(|row| {
             row.get_item(name)?.ok_or_else(|| {
-                PyValueError::new_err(format!("upsert_by_key requires row field(s) ['{name}']"))
+                PyValueError::new_err(format!("Missing required row field '{name}'"))
             })
         })
         .collect::<PyResult<Vec<_>>>()?;
@@ -163,9 +163,73 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
     crate::arrow_input::array_from_pyarrow(&input)
 }
 
+/// Encode each selected value once. Only repeat Arrow values for rows with
+/// multiple targets. Core orders the matches within each file group.
+pub(crate) fn update_batch(
+    schema: &TableSchema,
+    rows: Vec<Bound<'_, PyDict>>,
+    row_ids_by_row: Vec<Vec<i64>>,
+    names: &[String],
+) -> PyResult<Option<RecordBatch>> {
+    if names.is_empty() {
+        return Err(PyValueError::new_err("column_names cannot be empty"));
+    }
+    if rows.len() != row_ids_by_row.len() {
+        return Err(PyValueError::new_err(
+            "rows and row_ids_by_row must have the same length",
+        ));
+    }
+    let mut selected = Vec::with_capacity(rows.len());
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut indices = row_ids_by_row
+        .iter()
+        .any(|group| group.len() > 1)
+        .then(Vec::new);
+    for (row, targets) in rows.into_iter().zip(row_ids_by_row) {
+        if targets.is_empty() {
+            continue;
+        }
+        if let Some(indices) = &mut indices {
+            indices.extend(std::iter::repeat_n(selected.len() as u64, targets.len()));
+        }
+        ids.extend(targets);
+        selected.push(row);
+    }
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let indices = indices.map(UInt64Array::from);
+    let mut fields = vec![Field::new(ROW_ID_FIELD_NAME, DataType::Int64, false)];
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids))];
+    let mut seen = HashSet::new();
+    for name in names {
+        if !seen.insert(name) {
+            continue;
+        }
+        let field = schema
+            .fields()
+            .iter()
+            .find(|f| f.name() == name)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!("Column {name} not found in table schema"))
+            })?;
+        let ty = paimon::arrow::paimon_type_to_arrow(field.data_type()).map_err(to_py_err)?;
+        let mut values = column(&selected, name, &ty, false)?;
+        if let Some(indices) = &indices {
+            values = arrow::compute::take(values.as_ref(), indices, None)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        fields.push(Field::new(name, values.data_type().clone(), true));
+        columns.push(values);
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
+        .map(Some)
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
+
 /// Encode successive rows of the same shape together. Missing columns must
 /// remain absent until core resolves duplicate keys and picks the winners.
-pub(crate) fn batches(
+pub(crate) fn upsert_batches(
     schema: &TableSchema,
     rows: &[Bound<'_, PyDict>],
     keys: &[String],

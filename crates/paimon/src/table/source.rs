@@ -1991,6 +1991,9 @@ pub struct Plan {
     pub(super) splits: Vec<DataSplit>,
     snapshot_id: Option<i64>,
     scan_stats: super::ScanStats,
+    // A split transport carries its snapshot ID. The driver owns the read view.
+    #[cfg_attr(feature = "internal-api", serde(skip))]
+    snapshot: Option<Arc<crate::spec::Snapshot>>,
 }
 
 /// Route mutations against complete file groups, as with Java IndexedSplit.dataSplit().
@@ -2059,6 +2062,7 @@ impl Plan {
             splits,
             snapshot_id: None,
             scan_stats: super::ScanStats::default(),
+            snapshot: None,
         };
         plan.refresh_final_stats();
         plan.scan_stats.split_candidates_built = plan.splits.len();
@@ -2069,6 +2073,18 @@ impl Plan {
     pub(crate) fn with_snapshot_id(mut self, snapshot_id: i64) -> Self {
         self.snapshot_id = Some(snapshot_id);
         self
+    }
+
+    pub(super) fn with_snapshot(mut self, snapshot: Option<crate::spec::Snapshot>) -> Self {
+        self.snapshot = snapshot.map(Arc::new);
+        self
+    }
+
+    /// The read view used by the planner, when available. For incremental
+    /// scans the pinned head can differ from the last event's snapshot ID.
+    /// A plan restored from split metadata alone has no attached read view.
+    pub fn snapshot(&self) -> Option<&crate::spec::Snapshot> {
+        self.snapshot.as_deref()
     }
 
     /// Snapshot selected by the scan, even when pruning leaves no splits.
@@ -2112,10 +2128,17 @@ impl Plan {
         self.scan_stats.planned_data_file_bytes = bytes;
     }
 
-    /// Derive a selection from this scan, retaining its snapshot and planning work.
-    /// Only the output split, file and byte totals describe the new selection.
+    /// Derive a selection from this scan. Keep the original planning work and
+    /// refresh only the output counters, without copying discarded splits.
     pub fn with_splits(&self, splits: Vec<DataSplit>) -> Self {
-        Self::from_splits(self.snapshot_id, splits).with_scan_stats(self.scan_stats.clone())
+        let mut plan = Self {
+            splits,
+            snapshot_id: self.snapshot_id,
+            snapshot: self.snapshot.clone(),
+            scan_stats: self.scan_stats.clone(),
+        };
+        plan.refresh_final_stats();
+        plan
     }
 
     /// Transform splits without dropping the snapshot or collected statistics.

@@ -31,21 +31,26 @@ use pyo3::types::PyBytes;
 use crate::snapshot::PySnapshot;
 use crate::write::PyCommitMessage;
 
-/// Own a copy of the core notification so Python can retain it after call().
+/// Retain the shared notification and materialize only the requested fields.
 #[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
 pub struct PyCommitCallbackContext {
-    inner: CommitCallbackContext,
+    inner: Arc<CommitCallbackContext>,
     keys: Option<Arc<FileColumns>>,
 }
 
 impl PyCommitCallbackContext {
-    pub(crate) fn new(inner: CommitCallbackContext, keys: Option<Arc<FileColumns>>) -> Self {
+    pub(crate) fn new(inner: Arc<CommitCallbackContext>, keys: Option<Arc<FileColumns>>) -> Self {
         Self { inner, keys }
     }
 }
 
 #[pymethods]
 impl PyCommitCallbackContext {
+    #[getter]
+    fn snapshot_id(&self) -> i64 {
+        self.inner.snapshot.id()
+    }
+
     #[getter]
     fn snapshot(&self) -> PySnapshot {
         PySnapshot::new(self.inner.snapshot.clone())

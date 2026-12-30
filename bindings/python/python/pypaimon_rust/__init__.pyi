@@ -219,6 +219,7 @@ class Plan:
     """A captured scan. Slices and worker plans retain the original planning
     counters and snapshot, with output totals for the selected splits.
     """
+    def snapshot(self) -> Optional["Snapshot"]: ...
     def summary(self) -> PlanSummary: ...
     def __init__(self, snapshot_id: Optional[int], splits: Iterable[Split]) -> None:
         """Capture typed split metadata; constructing a plan does not authorize execution."""
@@ -269,39 +270,45 @@ class RowIdReadIndex:
         ...
 
 class RowIdPlan:
+    """Route integer Arrow arrays or chunks within one captured file index."""
     def __init__(self, plan: Plan) -> None:
         """Route the full file groups of a scan without changing its read selection."""
         ...
     def snapshot_id(self) -> Optional[int]: ...
     def __len__(self) -> int: ...
     def bucket_count(self) -> int: ...
+    def first_row_ids(self) -> List[int]: ...
+    def for_groups(self, start: int, end: int) -> "RowIdPlan": ...
+    def group_plan(self, start: int, end: int) -> Plan:
+        """Return complete groups at positions in [start, end) for one worker."""
+        ...
     def groups(self) -> List[Tuple[int, int, Split]]:
         """Inclusive row-ID bounds and all physical files of each logical group."""
         ...
     def for_first_row_id(self, first_row_id: int) -> "RowIdPlan":
         """Return the complete group identified by a key from route()."""
         ...
-    def for_split(self, split: Split) -> "RowIdPlan":
+    @overload
+    def for_split(self, partition: bytes, bucket: int, files: set[str]) -> "RowIdPlan": ...
+    @overload
+    def for_split(self, partition: Split) -> "RowIdPlan":
         """Find the captured group with the same partition, bucket and complete file set."""
         ...
     def for_group(self, index: int) -> "RowIdPlan":
         """Return one complete group by its zero-based position in row-ID order."""
         ...
     def plan(self) -> Plan: ...
-    def plan_for_groups(self, start: int, end: int) -> Plan:
-        """Return a worker plan for complete groups in [start, end) in row-ID order."""
-        ...
-    def route(self, row_ids: pyarrow.Int64Array) -> pyarrow.Int64Array:
+    def route(self, row_ids: Union[pyarrow.Array, pyarrow.ChunkedArray]) -> pyarrow.Int64Array:
         """Return each row's owning file-group first row ID, preserving input order."""
         ...
-    def route_by_bucket(self, row_ids: pyarrow.Int64Array) -> pyarrow.Int64Array:
+    def route_by_bucket(self, row_ids: Union[pyarrow.Array, pyarrow.ChunkedArray]) -> pyarrow.Int64Array:
         """Return one opaque routing ID per captured partition/bucket.
 
         IDs are stable within this plan. Multiple file groups in the same
         partition/bucket share an ID so one worker can publish their DV index.
         """
         ...
-    def select(self, row_ids: pyarrow.Int64Array) -> Plan:
+    def select(self, row_ids: Union[pyarrow.Array, pyarrow.ChunkedArray]) -> Plan:
         """Build a read-only plan with sorted, deduplicated row selections.
 
         Complete file groups, deletion metadata, grants, paths and the captured
@@ -1244,6 +1251,8 @@ class CommitMessage:
         ...
     def added_index_count(self) -> int: ...
     def deleted_index_count(self) -> int: ...
+    @staticmethod
+    def _non_empty_mask(messages: List["CommitMessage"]) -> List[bool]: ...
     def partition(self) -> bytes: ...
     def partition_fields(self) -> List[Dict[str, Any]]:
         """Partition types of a prepared file-store message, in key order."""
@@ -1281,6 +1290,7 @@ class BatchTableWrite:
         """Use custom source streams for Blob references; Rust copies bounded
         ranges, reuses consecutive sources and closes them on completion."""
         ...
+    def input_schema(self) -> pyarrow.Schema: ...
     def with_write_type(self, columns: List[str]) -> "BatchTableWrite": ...
     def with_blob_consumer(
         self, callback: Optional[Callable[[str, Optional[bytes]], bool]]
@@ -1299,7 +1309,7 @@ class BatchTableWrite:
 
 class BatchTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "BatchTableUpdate": ...
-    def with_plan(self, plan: Plan) -> "BatchTableUpdate":
+    def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "BatchTableUpdate":
         """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
@@ -1340,9 +1350,10 @@ class BatchTableUpdate:
         self, tables: Iterable[pyarrow.Table]
     ) -> List[CommitMessage]: ...
     def new_shard_updator(
-        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None
+        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None,
+        projection: Optional[List[str]] = None,
     ) -> ShardTableUpdator:
-        """Create a shard operation with a Paimon ROW read type encoded as JSON.
+        """Select top-level columns by name or pass a Paimon ROW read type encoded as JSON.
 
         None reads all table fields; an empty ROW reads zero columns while
         preserving row counts. Read fields are independent of with_update_type.
@@ -1350,6 +1361,9 @@ class BatchTableUpdate:
         use shard_num=0, total_shard_count=1 for already assigned worker groups.
         """
         ...
+    def __copy__(self) -> "BatchTableUpdate": ...
+    @property
+    def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "BatchTableUpdate": ...
     def delete_by_row_id(
         self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray]
@@ -1378,13 +1392,23 @@ class TableUpdateByRowId:
     def update_columns(self, data: pyarrow.Table, column_names: List[str]) -> List[CommitMessage]:
         """Stage one input table; return the cumulative messages to commit once."""
         ...
+    def update_rows_columns(
+        self, rows: Sequence[Dict[str, Any]], row_ids_by_row: Sequence[Sequence[int]],
+        column_names: List[str],
+    ) -> List[CommitMessage]:
+        """Apply each named row to its target IDs using the same snapshot as update_columns.
+
+        Only selected fields are encoded. With no targets, return an empty list
+        and leave the cumulative commit messages unchanged.
+        """
+        ...
     @property
     def commit_messages(self) -> List[CommitMessage]: ...
     def _abort(self) -> None: ...
 
 class StreamTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "StreamTableUpdate": ...
-    def with_plan(self, plan: Plan) -> "StreamTableUpdate":
+    def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "StreamTableUpdate":
         """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
@@ -1425,9 +1449,10 @@ class StreamTableUpdate:
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...
     def new_shard_updator(
-        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None
+        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None,
+        projection: Optional[List[str]] = None,
     ) -> ShardTableUpdator:
-        """Create a shard operation with a Paimon ROW read type encoded as JSON.
+        """Select top-level columns by name or pass a Paimon ROW read type encoded as JSON.
 
         None reads all table fields; an empty ROW reads zero columns while
         preserving row counts. Read fields are independent of with_update_type.
@@ -1435,6 +1460,9 @@ class StreamTableUpdate:
         use shard_num=0, total_shard_count=1 for already assigned worker groups.
         """
         ...
+    def __copy__(self) -> "StreamTableUpdate": ...
+    @property
+    def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "StreamTableUpdate": ...
     def delete_by_row_id(
         self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int
@@ -1453,6 +1481,7 @@ class StreamTableWrite:
     def with_blob_uri_reader_factory(
         self, factory: Optional[UriReaderFactory]
     ) -> "StreamTableWrite": ...
+    def input_schema(self) -> pyarrow.Schema: ...
     def with_write_type(self, columns: List[str]) -> "StreamTableWrite": ...
     def with_blob_consumer(
         self, callback: Optional[Callable[[str, Optional[bytes]], bool]]
@@ -1547,6 +1576,8 @@ class ManifestEntry:
 
 class CommitCallbackContext:
     """Read-only core notification, retainable after the callback returns."""
+    @property
+    def snapshot_id(self) -> int: ...
     @property
     def snapshot(self) -> Snapshot: ...
     @property

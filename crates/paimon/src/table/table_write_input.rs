@@ -26,16 +26,13 @@ pub(super) struct RoutingInput {
 }
 
 impl TableWrite {
-    fn routing_columns(&self) -> Vec<String> {
-        let mut names = self.partition_keys.clone();
-        if self.table.schema().core_options().bucket() > 1 {
-            names.extend(self.table.schema().bucket_keys());
-        }
-        names
-    }
-
     fn routing_and_event_columns(&self) -> HashSet<String> {
-        let mut names: HashSet<_> = self.routing_columns().into_iter().collect();
+        let mut names: HashSet<_> = self
+            .table
+            .schema()
+            .write_routing_columns()
+            .into_iter()
+            .collect();
         if let Some(generator) = &self.row_kind_generator {
             names.insert(generator.field_name().to_owned());
         }
@@ -76,6 +73,11 @@ impl TableWrite {
             return Ok(None);
         }
 
+        Ok(Some((kind, self.input_fields())))
+    }
+
+    #[cfg(feature = "internal-api")]
+    fn input_fields(&self) -> Vec<&DataField> {
         let mut fields: Vec<_> = self.write_fields.iter().collect();
         let schema = self.table.schema();
         if fields.len() < schema.fields().len() {
@@ -85,7 +87,39 @@ impl TableWrite {
                     && self.write_schema.column_with_name(field.name()).is_none()
             }));
         }
-        Ok(Some((kind, fields)))
+        fields
+    }
+
+    /// Input projection for row and DataFrame conversion. Only enforce nullability
+    /// that is valid for every event before the writer filters ignored row kinds.
+    #[cfg(feature = "internal-api")]
+    pub fn input_schema(&self) -> Result<arrow_schema::Schema> {
+        let options = self.table.schema().core_options();
+        let required = if !self.table.schema().primary_keys().is_empty()
+            && options.rowkind_field().is_some()
+            && (options.ignore_delete() || options.ignore_update_before())
+        {
+            Some(HashSet::new())
+        } else {
+            self.table.delete_not_null_fields()?
+        };
+        let mut fields = self.write_schema.fields().to_vec();
+        if let Some(names) = required {
+            for field in &mut fields {
+                if !field.is_nullable() && !names.contains(field.name()) {
+                    *field = Arc::new(field.as_ref().clone().with_nullable(true));
+                }
+            }
+        }
+        if self.write_fields.len() < self.table.schema().fields().len() {
+            let inputs = self.input_fields();
+            for field in &inputs[self.write_fields.len()..] {
+                let arrow =
+                    crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?;
+                fields.push(Arc::new(arrow.with_nullable(true)));
+            }
+        }
+        Ok(arrow_schema::Schema::new(fields))
     }
 
     /// Accept the declared table layout or the selected write layout with
@@ -244,7 +278,7 @@ impl TableWrite {
             // The sparse write projection already restored table positions.
             return Ok(None);
         }
-        let names = self.routing_columns();
+        let names = self.table.schema().write_routing_columns();
         if names
             .iter()
             .all(|name| self.write_fields.iter().any(|field| field.name() == name))

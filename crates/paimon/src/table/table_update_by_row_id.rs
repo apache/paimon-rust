@@ -41,6 +41,34 @@ pub struct RowIdPlan {
     bucket_count: usize,
 }
 
+// group_by_normal_row_id keeps the normal files first, followed by the
+// dedicated files overlapping the anchor. Dedicated files may span groups.
+fn complete_group(split: &DataSplit) -> Option<(i64, i64)> {
+    let files = split.data_files();
+    let anchor = files.first()?;
+    if !super::source::is_data_evolution_normal_file(anchor)
+        || split.raw_convertible() != (files.len() == 1)
+    {
+        return None;
+    }
+    let (first, last) = anchor.row_id_range()?;
+    let mut dedicated = false;
+    for file in &files[1..] {
+        let range = file.row_id_range()?;
+        if super::source::is_data_evolution_normal_file(file) {
+            if dedicated || range != (first, last) {
+                return None;
+            }
+        } else {
+            dedicated = true;
+            if range.0 > last || range.1 < first {
+                return None;
+            }
+        }
+    }
+    Some((first, last))
+}
+
 impl RowIdPlan {
     pub fn from_plan(plan: Plan) -> crate::Result<Self> {
         // Staged files are readable, but cannot establish a conflict baseline.
@@ -77,6 +105,13 @@ impl RowIdPlan {
                     ));
                 }
             }
+            // A worker receives one already grouped split per anchor. Check the
+            // serialized metadata before reusing it, without copying and sorting
+            // the file list or rebuilding the deletion-vector mapping.
+            if let Some((first, last)) = complete_group(split) {
+                groups.push((first, last, split.clone()));
+                continue;
+            }
             let file_groups = group_by_normal_row_id(split.data_files().to_vec());
             if file_groups.is_empty() {
                 return Err(invalid("A row-ID split requires a normal anchor file"));
@@ -105,10 +140,16 @@ impl RowIdPlan {
                 ));
             }
         }
-        groups.sort_by_key(|(first, _, _)| *first);
+        if !groups.is_sorted_by_key(|group| group.0) {
+            groups.sort_by_key(|group| group.0);
+        }
         if groups.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
             return Err(invalid("A row-ID plan contains overlapping file groups"));
         }
+        Ok(Self::ordered(plan, groups))
+    }
+
+    fn ordered(plan: Plan, groups: Vec<(i64, i64, DataSplit)>) -> Self {
         let mut buckets = HashMap::new();
         let bucket_first_row_ids = groups
             .iter()
@@ -120,12 +161,12 @@ impl RowIdPlan {
                     .or_insert(*first)
             })
             .collect();
-        Ok(Self {
+        Self {
             plan,
             groups,
             bucket_first_row_ids,
             bucket_count: buckets.len(),
-        })
+        }
     }
 
     pub fn snapshot_id(&self) -> Option<i64> {
@@ -147,6 +188,15 @@ impl RowIdPlan {
         })
     }
 
+    /// Slice complete groups for one worker. Bucket representatives are local
+    /// to the selected groups, and the original snapshot and grants travel with them.
+    pub fn for_groups(&self, range: std::ops::Range<usize>) -> Option<Self> {
+        let groups = self.groups.get(range)?;
+        let splits = groups.iter().map(|group| group.2.clone()).collect();
+        let plan = self.plan.with_splits(splits);
+        Some(Self::ordered(plan, groups.to_vec()))
+    }
+
     /// The first group in each partition/bucket is its routing representative.
     pub fn bucket_count(&self) -> usize {
         self.bucket_count
@@ -163,10 +213,12 @@ impl RowIdPlan {
     /// deletion vectors and row existence are checked by the eventual reader
     /// or mutation, which must authorize independently.
     pub fn route(&self, row_ids: &Int64Array) -> crate::Result<Int64Array> {
-        let groups = self.group_indices(row_ids)?;
-        Ok(Int64Array::from_iter_values(
-            groups.into_iter().map(|index| self.groups[index].0),
-        ))
+        self.route_chunks(std::slice::from_ref(row_ids))
+    }
+
+    /// Route Arrow chunks into one ordered result without concatenating the inputs.
+    pub fn route_chunks(&self, chunks: &[Int64Array]) -> crate::Result<Int64Array> {
+        self.owners(chunks, |index| self.groups[index].0)
     }
 
     /// Route each row ID to a stable representative of its partition/bucket.
@@ -176,12 +228,22 @@ impl RowIdPlan {
     /// rows for one partition/bucket to the same worker, including rows from
     /// different normal-file groups sharing that bucket's index file.
     pub fn route_by_bucket(&self, row_ids: &Int64Array) -> crate::Result<Int64Array> {
-        let groups = self.group_indices(row_ids)?;
-        Ok(Int64Array::from_iter_values(
-            groups
-                .into_iter()
-                .map(|index| self.bucket_first_row_ids[index]),
-        ))
+        self.route_by_bucket_chunks(std::slice::from_ref(row_ids))
+    }
+
+    /// Route all chunks using the same captured partition and bucket owners.
+    pub fn route_by_bucket_chunks(&self, chunks: &[Int64Array]) -> crate::Result<Int64Array> {
+        self.owners(chunks, |index| self.bucket_first_row_ids[index])
+    }
+
+    fn owners(
+        &self,
+        chunks: &[Int64Array],
+        owner: impl Fn(usize) -> i64,
+    ) -> crate::Result<Int64Array> {
+        let mut ids = Vec::with_capacity(chunks.iter().map(Int64Array::len).sum());
+        self.visit_groups(chunks, |index, _| ids.push(owner(index)))?;
+        Ok(Int64Array::from(ids))
     }
 
     /// Select row IDs for reading from the captured snapshot.
@@ -191,14 +253,18 @@ impl RowIdPlan {
     /// narrowed; input duplicates and order do not duplicate or reorder rows.
     /// The returned plan is a read selection, not a complete mutation plan.
     pub fn select(&self, row_ids: &Int64Array) -> crate::Result<Plan> {
-        let groups = self.group_indices(row_ids)?;
+        self.select_chunks(std::slice::from_ref(row_ids))
+    }
+
+    /// Merge selections across chunks before narrowing each captured split.
+    pub fn select_chunks(&self, chunks: &[Int64Array]) -> crate::Result<Plan> {
         let mut selections: BTreeMap<usize, Vec<RowRange>> = BTreeMap::new();
-        for (index, row_id) in groups.into_iter().zip(row_ids.values()) {
+        self.visit_groups(chunks, |index, row_id| {
             selections
                 .entry(index)
                 .or_default()
-                .push(RowRange::new(*row_id, *row_id));
-        }
+                .push(RowRange::new(row_id, row_id));
+        })?;
         let splits = selections
             .into_iter()
             .map(|(index, ranges)| {
@@ -211,25 +277,31 @@ impl RowIdPlan {
         Ok(self.plan.with_splits(splits))
     }
 
-    fn group_indices(&self, row_ids: &Int64Array) -> crate::Result<Vec<usize>> {
-        if row_ids.null_count() != 0 {
-            return Err(invalid("_ROW_ID must not be null"));
-        }
-        row_ids
-            .values()
-            .iter()
-            .map(|row_id| {
-                let position = self.groups.partition_point(|(first, _, _)| first <= row_id);
-                position
+    fn visit_groups(
+        &self,
+        chunks: &[Int64Array],
+        mut visit: impl FnMut(usize, i64),
+    ) -> crate::Result<()> {
+        for chunk in chunks {
+            if chunk.null_count() != 0 {
+                return Err(invalid("_ROW_ID must not be null"));
+            }
+            for &row_id in chunk.values() {
+                let position = self
+                    .groups
+                    .partition_point(|(first, _, _)| *first <= row_id);
+                let index = position
                     .checked_sub(1)
-                    .filter(|index| *row_id >= 0 && *row_id <= self.groups[*index].1)
+                    .filter(|index| row_id >= 0 && row_id <= self.groups[*index].1)
                     .ok_or_else(|| {
                         invalid(format!(
                             "_ROW_ID {row_id} does not belong to any valid range in the captured plan"
                         ))
-                    })
-            })
-            .collect()
+                    })?;
+                visit(index, row_id);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -251,7 +323,7 @@ impl TableUpdateByRowId {
         Self::with_index(table, RowIdFileIndex::load(table, None).await?)
     }
 
-    pub(super) async fn with_plan(table: &Table, plan: &Plan) -> crate::Result<Self> {
+    pub(super) async fn with_plan(table: &Table, plan: &RowIdPlan) -> crate::Result<Self> {
         Self::with_index(table, RowIdFileIndex::load_plan(table, plan).await?)
     }
 
