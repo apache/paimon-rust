@@ -153,7 +153,9 @@ impl FileWriter {
 ///
 /// Call `prepare_commit()` to close all writers and collect
 /// `CommitMessage`s for use with `TableCommit`.
-/// A failed write discards pending output; create a new `TableWrite` before retrying.
+/// Input validation errors can be recoverable before a call accepts any rows.
+/// Routing or write failures, including rejection of a later batch after accepting
+/// rows in the same call, discard all pending output and require a new `TableWrite`.
 ///
 /// Reference: [pypaimon BatchTableWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/table_write.py)
 pub struct TableWrite {
@@ -942,11 +944,15 @@ impl TableWrite {
         if let Some(writer) = self.format_writer.as_mut() {
             return writer.write_batches(std::slice::from_ref(batch)).await;
         }
+        self.write_arrow_batch_inner(batch).await.map(|_| ())
+    }
+
+    async fn write_arrow_batch_inner(&mut self, batch: &RecordBatch) -> Result<bool> {
         self.ensure_active()?;
         let filtered = self.filter_write_input(batch)?;
         let input = filtered.as_ref().unwrap_or(batch);
         let Some(batch) = self.normalize_filtered_write_batch(input)? else {
-            return Ok(());
+            return Ok(false);
         };
         let routing = self.normalize_automatic_routing_input(input)?;
         self.written = true;
@@ -958,11 +964,14 @@ impl TableWrite {
                 return Err(error);
             }
         };
+        if grouped.is_empty() {
+            return Ok(false);
+        }
         for ((partition_bytes, bucket), sub_batch) in grouped {
             self.write_bucket(partition_bytes, bucket, sub_batch)
                 .await?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Write DELETE markers for rows in `batch`. Rows are routed to the correct
@@ -1914,8 +1923,8 @@ impl TableWrite {
     /// Routing can update persistent bucket-index state before it fails, just
     /// as file writes can produce output. Neither failure permits a later commit.
     async fn fail_write(&mut self) {
-        self.close().await;
         self.failed = true;
+        self.close().await;
     }
 
     fn ensure_active(&self) -> Result<()> {
@@ -1939,10 +1948,21 @@ impl TableWrite {
         if let (Some(writer), None) = (self.format_writer.as_mut(), bucket) {
             return writer.write_batches(batches).await;
         }
+        self.ensure_active()?;
+        let mut written_any = false;
         for batch in batches {
-            match bucket {
-                Some(bucket) => self.write_precomputed_bucket(batch, bucket).await?,
-                None => self.write_arrow_batch(batch).await?,
+            let result = match bucket {
+                Some(bucket) => self.write_precomputed_bucket(batch, bucket).await,
+                None => self.write_arrow_batch_inner(batch).await,
+            };
+            match result {
+                Ok(wrote) => written_any |= wrote,
+                Err(error) => {
+                    if written_any && !self.failed {
+                        self.fail_write().await;
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(())
