@@ -18,8 +18,10 @@
 //! Select balanced row-position slices for data-evolution and append scans.
 
 use super::source::{merge_row_ranges, DataSplit, DataSplitBuilder, RowRange};
-use crate::spec::ManifestEntry;
+use crate::spec::{DataFileMeta, ManifestEntry};
 use crate::{Error, Result};
+#[cfg(any(test, feature = "internal-api"))]
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum RowPositionSelection {
@@ -123,25 +125,7 @@ impl RowPositionSelection {
                 break;
             }
         }
-        if let Some(selected) = selected_ranges {
-            let selected = merge_row_ranges(selected.to_vec());
-            let mut intersection = Vec::new();
-            let (mut left, mut right) = (0, 0);
-            while left < result.len() && right < selected.len() {
-                if let Some(range) =
-                    result[left].intersect_inclusive(selected[right].from(), selected[right].to())
-                {
-                    intersection.push(range);
-                }
-                if result[left].to() <= selected[right].to() {
-                    left += 1;
-                } else {
-                    right += 1;
-                }
-            }
-            result = intersection;
-        }
-        merge_row_ranges(result)
+        selected_ranges_for_split(result, selected_ranges)
     }
 
     /// Select physical append rows after stats pruning and split packing.
@@ -201,56 +185,13 @@ impl RowPositionSelection {
                         selected.push(source[file_index].clone());
                     }
 
-                    let range = if row_tracking_enabled {
-                        let first_row_id = file.first_row_id.ok_or_else(|| Error::DataInvalid {
-                            message: format!(
-                                "Row-position selection requires a valid first row id for '{}'",
-                                file.file_name
-                            ),
-                            source: None,
-                        })?;
-                        let from = first_row_id.checked_add(from as i64).ok_or_else(|| {
-                            Error::DataInvalid {
-                                message: "Row-position selection row id overflow".to_string(),
-                                source: None,
-                            }
-                        })?;
-                        let to = first_row_id.checked_add(to as i64 - 1).ok_or_else(|| {
-                            Error::DataInvalid {
-                                message: "Row-position selection row id overflow".to_string(),
-                                source: None,
-                            }
-                        })?;
-                        RowRange::new(from, to)
-                    } else {
-                        let from =
-                            kept_position
-                                .checked_add(from)
-                                .ok_or_else(|| Error::DataInvalid {
-                                    message: "Row-position selection split offset overflow"
-                                        .to_string(),
-                                    source: None,
-                                })?;
-                        let to = kept_position.checked_add(to - 1).ok_or_else(|| {
-                            Error::DataInvalid {
-                                message: "Row-position selection split offset overflow".to_string(),
-                                source: None,
-                            }
-                        })?;
-                        RowRange::new(
-                            i64::try_from(from).map_err(|_| Error::DataInvalid {
-                                message: "Row-position selection split offset exceeds i64"
-                                    .to_string(),
-                                source: None,
-                            })?,
-                            i64::try_from(to).map_err(|_| Error::DataInvalid {
-                                message: "Row-position selection split offset exceeds i64"
-                                    .to_string(),
-                                source: None,
-                            })?,
-                        )
-                    };
-                    ranges.push(range);
+                    ranges.push(file_slice_range(
+                        file,
+                        from as i64,
+                        to as i64,
+                        kept_position,
+                        row_tracking_enabled,
+                    )?);
                     kept_position += count;
                 }
                 position = next;
@@ -263,11 +204,7 @@ impl RowPositionSelection {
                 continue;
             }
 
-            let ranges = if let Some(existing) = split.row_ranges() {
-                intersect_ranges(&ranges, existing)
-            } else {
-                merge_row_ranges(ranges)
-            };
+            let ranges = selected_ranges_for_split(ranges, split.row_ranges());
             if ranges.is_empty() {
                 if position >= end {
                     break;
@@ -299,24 +236,119 @@ impl RowPositionSelection {
     }
 }
 
-fn intersect_ranges(left: &[RowRange], right: &[RowRange]) -> Vec<RowRange> {
-    let left = merge_row_ranges(left.to_vec());
-    let right = merge_row_ranges(right.to_vec());
-    let mut result = Vec::new();
-    let (mut left_index, mut right_index) = (0, 0);
-    while left_index < left.len() && right_index < right.len() {
-        if let Some(range) =
-            left[left_index].intersect_inclusive(right[right_index].from(), right[right_index].to())
-        {
-            result.push(range);
+fn selected_ranges_for_split(
+    ranges: Vec<RowRange>,
+    existing: Option<&[RowRange]>,
+) -> Vec<RowRange> {
+    let ranges = merge_row_ranges(ranges);
+    match existing {
+        Some(existing) => super::row_id_predicate::intersect_sorted_ranges(
+            &ranges,
+            &merge_row_ranges(existing.to_vec()),
+        ),
+        None => ranges,
+    }
+}
+
+/// Translate a nonempty half-open file slice into the reader's inclusive coordinates.
+fn file_slice_range(
+    file: &DataFileMeta,
+    start: i64,
+    end: i64,
+    split_offset: u64,
+    row_tracking_enabled: bool,
+) -> Result<RowRange> {
+    let overflow = || Error::DataInvalid {
+        message: "Row-position selection exceeds i64".into(),
+        source: None,
+    };
+    let base = if row_tracking_enabled {
+        file.first_row_id.ok_or_else(|| Error::DataInvalid {
+            message: format!(
+                "Row-position selection requires a valid first row id for '{}'",
+                file.file_name
+            ),
+            source: None,
+        })?
+    } else {
+        i64::try_from(split_offset).map_err(|_| overflow())?
+    };
+    Ok(RowRange::new(
+        base.checked_add(start).ok_or_else(overflow)?,
+        base.checked_add(end - 1).ok_or_else(overflow)?,
+    ))
+}
+
+/// Intersect all selectors with the files the captured split can actually read.
+/// Omitted files keep their extent and skipped files still occupy their offsets.
+#[cfg(any(test, feature = "internal-api"))]
+pub(super) fn select_split(
+    split: DataSplit,
+    ranges: Option<Vec<RowRange>>,
+    slices: &HashMap<String, (i64, i64)>,
+    use_row_ids: bool,
+) -> Result<DataSplit> {
+    if ranges.is_none() && slices.is_empty() {
+        return Ok(split);
+    }
+    let mut offset = 0u64;
+    let mut coverage = Vec::new();
+    for file in split.data_files() {
+        let (start, end) = slices
+            .get(&file.file_name)
+            .copied()
+            .unwrap_or((0, file.row_count));
+        let (start, end) = (start.max(0), end.min(file.row_count));
+        if start < end {
+            coverage.push(file_slice_range(file, start, end, offset, use_row_ids)?);
         }
-        if left[left_index].to() <= right[right_index].to() {
-            left_index += 1;
-        } else {
-            right_index += 1;
+        offset = u64::try_from(file.row_count)
+            .ok()
+            .and_then(|count| offset.checked_add(count))
+            .ok_or_else(|| Error::DataInvalid {
+                message: format!("Invalid row count for '{}'", file.file_name),
+                source: None,
+            })?;
+    }
+    let mut selected = selected_ranges_for_split(coverage, split.row_ranges());
+    if let Some(ranges) = ranges {
+        selected =
+            super::row_id_predicate::intersect_sorted_ranges(&selected, &merge_row_ranges(ranges));
+    }
+    if split.row_ranges() == Some(selected.as_slice()) {
+        return Ok(split);
+    }
+    if split.scores().is_none() {
+        return Ok(split.with_selected_row_ranges(selected));
+    }
+
+    // Java stores scores in range order. Walk both sorted lists once, copying
+    // only retained runs, even when adjacent source ranges have been merged.
+    let mut retained = Vec::new();
+    {
+        let ordered = split.ordered_for_score_projection()?;
+        let scores = ordered.scores().unwrap();
+        let mut offset = 0;
+        let mut remaining = selected.as_slice();
+        for span in ordered.row_ranges().unwrap() {
+            while let Some(keep) = remaining.first() {
+                if keep.from() > span.to() {
+                    break;
+                }
+                let start = offset + (keep.from().max(span.from()) - span.from()) as usize;
+                let end = offset + (keep.to().min(span.to()) - span.from()) as usize + 1;
+                retained.extend_from_slice(&scores[start..end]);
+                if keep.to() > span.to() {
+                    break;
+                }
+                remaining = &remaining[1..];
+            }
+            offset += span.count() as usize;
         }
     }
-    merge_row_ranges(result)
+    split
+        .with_selected_row_ranges(selected)
+        .with_scores(retained)
 }
 
 #[cfg(test)]
@@ -457,6 +489,79 @@ mod tests {
             pairs(restored.row_ranges()),
             pairs(selected[0].row_ranges())
         );
+    }
+
+    #[test]
+    fn file_slices_keep_physical_offsets_and_intersect_prior_selections() {
+        let files = vec![file("a", 3, Some(100)), file("b", 4, Some(200))];
+        let input = split(7, files, None, None);
+        let slices = HashMap::from([("a".into(), (-1, -1)), ("b".into(), (1, 8))]);
+        let local = select_split(input.clone(), None, &slices, false).unwrap();
+        assert_eq!(pairs(local.row_ranges()), Some(vec![(4, 6)]));
+        let tracked = select_split(
+            input.clone(),
+            Some(ranges(&[(203, 203), (200, 201), (201, 201)])),
+            &slices,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            pairs(tracked.row_ranges()),
+            Some(vec![(201, 201), (203, 203)])
+        );
+        assert_eq!(tracked.snapshot_id(), 7);
+        assert_eq!(tracked.data_files().len(), 2);
+        assert!(input.row_ranges().is_none());
+    }
+
+    #[test]
+    fn selecting_scored_ranges_keeps_scores_in_position_order() {
+        let original = split(
+            7,
+            vec![file("a", 8, Some(100))],
+            None,
+            Some(ranges(&[(105, 106), (100, 101), (102, 103)])),
+        )
+        .with_scores(vec![5., 6., 0., 1., 2., 3.])
+        .unwrap();
+        let selected = select_split(
+            original.clone(),
+            Some(ranges(&[(101, 105)])),
+            &HashMap::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            pairs(selected.row_ranges()),
+            Some(vec![(101, 103), (105, 105)])
+        );
+        assert_eq!(selected.scores().unwrap(), &[1., 2., 3., 5.]);
+        let slices = HashMap::from([("a".into(), (2, 6))]);
+        let narrowed = select_split(selected, None, &slices, true).unwrap();
+        let restored =
+            DataSplit::deserialize_split_v1(&narrowed.serialize_split_v1().unwrap()).unwrap();
+        assert_eq!(restored.scores().unwrap(), &[2., 3., 5.]);
+        assert_eq!(original.scores().unwrap(), &[5., 6., 0., 1., 2., 3.]);
+        let empty = select_split(narrowed, Some(vec![]), &HashMap::new(), true).unwrap();
+        assert_eq!(empty.scores(), Some([].as_slice()));
+    }
+
+    #[test]
+    fn file_slices_can_select_the_last_row_id_without_overflow() {
+        let input = split(1, vec![file("a", 2, Some(i64::MAX))], None, None);
+        let first = HashMap::from([("a".into(), (0, 1))]);
+        let selected = select_split(input.clone(), None, &first, true).unwrap();
+        assert_eq!(
+            pairs(selected.row_ranges()),
+            Some(vec![(i64::MAX, i64::MAX)])
+        );
+        assert!(select_split(
+            input.clone(),
+            Some(ranges(&[(0, 1)])),
+            &HashMap::new(),
+            true
+        )
+        .is_err());
     }
 
     #[test]

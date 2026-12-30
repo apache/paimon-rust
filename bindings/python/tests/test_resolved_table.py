@@ -280,7 +280,12 @@ def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
     # No branch schema file: the catalog has already provided the complete schema.
     branch = resolved.copy_with_resolved_schema(json.dumps(schema), branch="dev")
     assert branch.branch() == "dev"
-    assert branch.new_read_builder().new_scan().plan().snapshot_id() == 1
+    plan = branch.new_read_builder().new_scan().plan()
+    assert plan.snapshot_id() == 1
+    file, = plan[0].data_files()
+    assert file.schema_id == 0
+    assert file.physical_columns is None
+    assert file.value_stats.fields is None
     assert branch.copy_with_resolved_schema(json.dumps(schema)).branch() == "dev"
     assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id() == 2
 

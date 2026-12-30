@@ -86,6 +86,7 @@ from . import (
     RowIdPlan as RowIdPlan,
     RowIdReadIndex as RowIdReadIndex,
     ScanStats as ScanStats,
+    ScoredRowIds as ScoredRowIds,
     ShardTableUpdator as ShardTableUpdator,
     Snapshot as Snapshot,
     Split as Split,
@@ -114,6 +115,7 @@ from . import (
     VindexVectorGlobalIndexReader as VindexVectorGlobalIndexReader,
     WhenMatched as WhenMatched,
     WhenNotMatched as WhenNotMatched,
+    WrittenFile as WrittenFile,
 )
 
 ArrowTypeLike: TypeAlias = Union[pyarrow.DataType, pyarrow.Field, str]

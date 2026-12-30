@@ -27,7 +27,7 @@ use paimon::table::{
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
@@ -337,13 +337,18 @@ impl PyVectorScan {
         let inner = py
             .detach(|| runtime().block_on(plan_vector_with_partitions(&self.inner)))
             .map_err(to_py_err)?;
-        Ok(PyVectorScanPlan { inner })
+        Ok(PyVectorScanPlan {
+            inner,
+            sources: None,
+        })
     }
 }
 
 #[pyclass(name = "VectorScanPlan", module = "pypaimon_rust")]
 pub struct PyVectorScanPlan {
     inner: VectorScanPlan,
+    // Preserve the original frozen sources when overlap changes the plan-wide coverage.
+    sources: Option<Py<PyTuple>>,
 }
 
 #[pymethods]
@@ -355,15 +360,37 @@ impl PyVectorScanPlan {
         snapshot: Option<PyRef<'_, PySnapshot>>,
         scalar_prefilter_ranges: Option<Vec<(i64, i64)>>,
     ) -> PyResult<Self> {
-        let inner = VectorScanPlan::new(
+        use crate::search_plan::{split_sequence, PyRawVectorSearchSplit};
+        use paimon::table::SearchScanSplit;
+
+        let original = split_sequence(splits)?.to_tuple()?;
+        let mut inner = VectorScanPlan::new(
             snapshot.map(|snapshot| snapshot.inner.clone()),
-            vector_splits_from_python(splits)?,
+            vector_splits_from_python(original.as_any())?,
         )
         .map_err(to_py_err)?;
-        let ranges = crate::search_plan::ranges(scalar_prefilter_ranges.unwrap_or_default())?;
-        Ok(Self {
-            inner: inner.with_scalar_prefilter_ranges(ranges),
-        })
+        let mut sources = None;
+        if let Some(ranges) = scalar_prefilter_ranges {
+            inner = inner.with_scalar_prefilter_ranges(crate::search_plan::ranges(ranges)?);
+        } else {
+            let raw: Vec<_> = original
+                .iter()
+                .filter_map(|s| s.cast_into::<PyRawVectorSearchSplit>().ok())
+                .collect();
+            if raw.iter().any(|s| !s.get().scalar_only.is_empty()) {
+                let scalar =
+                    paimon::table::internal::merge_scalar_only_ranges(raw.iter().map(|s| {
+                        let split = s.get();
+                        let SearchScanSplit::Raw { row_ranges, .. } = &split.inner else {
+                            unreachable!()
+                        };
+                        (row_ranges.as_slice(), split.scalar_only.as_slice())
+                    }));
+                inner = inner.with_scalar_prefilter_ranges(scalar);
+                sources = Some(original.unbind());
+            }
+        }
+        Ok(Self { inner, sources })
     }
 
     fn scalar_prefilter_ranges(&self) -> Vec<(i64, i64)> {
@@ -375,7 +402,14 @@ impl PyVectorScanPlan {
     }
 
     fn splits(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        vector_splits_to_python(py, self.inner.splits())
+        if let Some(sources) = &self.sources {
+            return Ok(sources.bind(py).iter().map(Bound::unbind).collect());
+        }
+        vector_splits_to_python(
+            py,
+            self.inner.splits(),
+            self.inner.scalar_prefilter_ranges(),
+        )
     }
 
     #[staticmethod]
@@ -383,15 +417,23 @@ impl PyVectorScanPlan {
         let inner = serde_json::from_str(value).map_err(|error| {
             PyValueError::new_err(format!("Invalid vector search plan: {error}"))
         })?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            sources: None,
+        })
     }
 
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (String,))> {
-        let value = serde_json::to_string(&slf.borrow().inner).map_err(|error| {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let plan = slf.borrow();
+        if let Some(sources) = &plan.sources {
+            let args = (sources.bind(slf.py()), plan.snapshot()).into_pyobject(slf.py())?;
+            return Ok((slf.get_type().into_any().unbind(), args.unbind()));
+        }
+        let value = serde_json::to_string(&plan.inner).map_err(|error| {
             PyValueError::new_err(format!("Cannot serialize vector search plan: {error}"))
         })?;
         let restore = slf.get_type().getattr("_from_json")?.unbind();
-        Ok((restore, (value,)))
+        Ok((restore, (value,).into_pyobject(slf.py())?.unbind()))
     }
 }
 
@@ -582,7 +624,7 @@ mod source_plan_tests {
                 let objects = if full_text {
                     full_text_splits_to_python(py, &sources).unwrap()
                 } else {
-                    vector_splits_to_python(py, &sources).unwrap()
+                    vector_splits_to_python(py, &sources, &[]).unwrap()
                 };
                 let values = PyList::new(py, &objects).unwrap();
                 let restored = if full_text {

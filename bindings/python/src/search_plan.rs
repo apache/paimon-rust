@@ -183,13 +183,11 @@ fn position_values(values: &HashMap<String, Vec<RowRange>>) -> HashMap<String, V
         .collect()
 }
 
-fn decode_split(state: &Bound<'_, PyBytes>) -> PyResult<SearchScanSplit> {
-    let split: SearchScanSplit = serde_json::from_slice(state.as_bytes())
-        .map_err(|error| PyValueError::new_err(format!("Invalid search split state: {error}")))?;
+fn validate_split(split: &SearchScanSplit) -> PyResult<()> {
     // Pickle is an internal encoding, but reconstruction still preserves the
     // public constructors' range invariants.
     let check = |value: &RowRange| range(value.from(), value.to()).map(|_| ());
-    match &split {
+    match split {
         SearchScanSplit::Index { row_range, .. } => check(row_range)?,
         SearchScanSplit::Raw { row_ranges, .. } => {
             for value in row_ranges {
@@ -204,30 +202,35 @@ fn decode_split(state: &Bound<'_, PyBytes>) -> PyResult<SearchScanSplit> {
             }
         }
     }
-    Ok(split)
+    Ok(())
 }
 
 // Pickle only uses private factories; the public constructors and getters
 // remain typed domain APIs and carry no scheduling protocol.
 macro_rules! split_methods {
-    ($class:ident, $kind:pat, { $($methods:item)* }) => {
+    ($class:ident, $kind:pat, $($extra:ident,)? { $($methods:item)* }) => {
         #[pymethods]
         impl $class {
             $($methods)*
 
             fn _serialize<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-                let bytes = serde_json::to_vec(&self.inner)
+                let bytes = serde_json::to_vec(self)
                     .map_err(|error| PyValueError::new_err(error.to_string()))?;
                 Ok(PyBytes::new(py, &bytes))
             }
 
             #[staticmethod]
             fn _deserialize(state: &Bound<'_, PyBytes>) -> PyResult<Self> {
-                let inner = decode_split(state)?;
-                if !matches!(&inner, $kind) {
+                let split: Self = serde_json::from_slice(state.as_bytes())
+                    .map_err(|error| PyValueError::new_err(format!("Invalid search split state: {error}")))?;
+                validate_split(&split.inner)?;
+                if !matches!(&split.inner, $kind) {
                     return Err(PyValueError::new_err("Search split state has the wrong source kind"));
                 }
-                Ok(Self { inner })
+                $(
+                    let split = split.$extra()?;
+                )?
+                Ok(split)
             }
 
             fn __reduce__<'py>(
@@ -242,6 +245,8 @@ macro_rules! split_methods {
 }
 
 #[pyclass(name = "IndexVectorSearchSplit", module = "pypaimon_rust", frozen)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct PyIndexVectorSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -295,51 +300,85 @@ split_methods!(PyIndexVectorSearchSplit, SearchScanSplit::Index { .. }, {
 });
 
 #[pyclass(name = "RawVectorSearchSplit", module = "pypaimon_rust", frozen)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct PyRawVectorSearchSplit {
+    #[serde(flatten)]
     pub(crate) inner: SearchScanSplit,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) scalar_only: Vec<RowRange>,
 }
 
-split_methods!(PyRawVectorSearchSplit, SearchScanSplit::Raw { .. }, {
-    #[new]
-    #[pyo3(signature = (row_ranges, scalar_index_files=Vec::new(), index_type=None))]
-    fn new(
-        py: Python<'_>,
-        row_ranges: Vec<(i64, i64)>,
-        scalar_index_files: Vec<Py<PyIndexFileMeta>>,
-        index_type: Option<String>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            inner: SearchScanSplit::Raw {
-                row_ranges: ranges(row_ranges)?,
-                scalar_index_files: index_files(py, scalar_index_files),
-                index_type,
-            },
-        })
-    }
-    fn row_ranges(&self) -> Vec<(i64, i64)> {
+impl PyRawVectorSearchSplit {
+    fn validate_scalar_only(mut self) -> PyResult<Self> {
         let SearchScanSplit::Raw { row_ranges, .. } = &self.inner else {
             unreachable!()
         };
-        range_values(row_ranges)
+        for value in &self.scalar_only {
+            range(value.from(), value.to())?;
+        }
+        self.scalar_only =
+            paimon::table::internal::scalar_only_ranges(row_ranges, &self.scalar_only);
+        Ok(self)
     }
-    fn scalar_index_files(&self) -> Vec<PyIndexFileMeta> {
-        let SearchScanSplit::Raw {
-            scalar_index_files, ..
-        } = &self.inner
-        else {
-            unreachable!()
-        };
-        file_values(scalar_index_files)
+}
+
+split_methods!(
+    PyRawVectorSearchSplit,
+    SearchScanSplit::Raw { .. },
+    validate_scalar_only,
+    {
+        #[new]
+        #[pyo3(signature = (row_ranges, scalar_index_files=Vec::new(), index_type=None, *, scalar_only_ranges=Vec::new()))]
+        fn new(
+            py: Python<'_>,
+            row_ranges: Vec<(i64, i64)>,
+            scalar_index_files: Vec<Py<PyIndexFileMeta>>,
+            index_type: Option<String>,
+            scalar_only_ranges: Vec<(i64, i64)>,
+        ) -> PyResult<Self> {
+            let row_ranges = ranges(row_ranges)?;
+            Ok(Self {
+                scalar_only: paimon::table::internal::scalar_only_ranges(
+                    &row_ranges,
+                    &ranges(scalar_only_ranges)?,
+                ),
+                inner: SearchScanSplit::Raw {
+                    row_ranges,
+                    scalar_index_files: index_files(py, scalar_index_files),
+                    index_type,
+                },
+            })
+        }
+        fn row_ranges(&self) -> Vec<(i64, i64)> {
+            let SearchScanSplit::Raw { row_ranges, .. } = &self.inner else {
+                unreachable!()
+            };
+            range_values(row_ranges)
+        }
+        fn scalar_index_files(&self) -> Vec<PyIndexFileMeta> {
+            let SearchScanSplit::Raw {
+                scalar_index_files, ..
+            } = &self.inner
+            else {
+                unreachable!()
+            };
+            file_values(scalar_index_files)
+        }
+        fn scalar_only_ranges(&self) -> Vec<(i64, i64)> {
+            range_values(&self.scalar_only)
+        }
+        fn index_type(&self) -> Option<String> {
+            let SearchScanSplit::Raw { index_type, .. } = &self.inner else {
+                unreachable!()
+            };
+            index_type.clone()
+        }
     }
-    fn index_type(&self) -> Option<String> {
-        let SearchScanSplit::Raw { index_type, .. } = &self.inner else {
-            unreachable!()
-        };
-        index_type.clone()
-    }
-});
+);
 
 #[pyclass(name = "PrimaryKeyVectorSearchSplit", module = "pypaimon_rust", frozen)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct PyPrimaryKeyVectorSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -402,6 +441,8 @@ split_methods!(
 );
 
 #[pyclass(name = "IndexFullTextSearchSplit", module = "pypaimon_rust", frozen)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct PyIndexFullTextSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -467,6 +508,8 @@ split_methods!(PyIndexFullTextSearchSplit, SearchScanSplit::Index { .. }, {
 });
 
 #[pyclass(name = "RawFullTextSearchSplit", module = "pypaimon_rust", frozen)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct PyRawFullTextSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -495,6 +538,8 @@ split_methods!(PyRawFullTextSearchSplit, SearchScanSplit::Raw { .. }, {
     module = "pypaimon_rust",
     frozen
 )]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct PyPrimaryKeyFullTextSearchSplit {
     pub(crate) inner: SearchScanSplit,
 }
@@ -556,7 +601,9 @@ split_methods!(
     }
 );
 
-fn split_sequence<'a, 'py>(values: &'a Bound<'py, PyAny>) -> PyResult<&'a Bound<'py, PySequence>> {
+pub(crate) fn split_sequence<'a, 'py>(
+    values: &'a Bound<'py, PyAny>,
+) -> PyResult<&'a Bound<'py, PySequence>> {
     if values.is_instance_of::<PyString>()
         || values.is_instance_of::<PyBytes>()
         || values.is_instance_of::<PyByteArray>()
@@ -619,6 +666,7 @@ pub(crate) fn full_text_splits_from_python(
 pub(crate) fn vector_splits_to_python(
     py: Python<'_>,
     sources: &[SearchScanSplit],
+    scalar: &[RowRange],
 ) -> PyResult<Vec<Py<PyAny>>> {
     sources
         .iter()
@@ -630,10 +678,11 @@ pub(crate) fn vector_splits_to_python(
                 },
             )
             .map(Py::into_any),
-            SearchScanSplit::Raw { .. } => Py::new(
+            SearchScanSplit::Raw { row_ranges, .. } => Py::new(
                 py,
                 PyRawVectorSearchSplit {
                     inner: source.clone(),
+                    scalar_only: paimon::table::internal::scalar_only_ranges(row_ranges, scalar),
                 },
             )
             .map(Py::into_any),

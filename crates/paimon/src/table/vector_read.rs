@@ -301,28 +301,38 @@ fn validate_list_queries(
     queries: &[&[f32]],
     matrix: bool,
 ) -> crate::Result<()> {
-    use crate::vindex::multi_vector::{embedding_type, invalid, validate_queries};
+    use crate::vindex::multi_vector::validate_queries;
+    if let Some(inner) = embedding_list_type(table, column, matrix)? {
+        let width = match inner {
+            crate::spec::DataType::Vector(v) => Some(v.length() as usize),
+            _ => None,
+        };
+        validate_queries(queries, width)?;
+    }
+    Ok(())
+}
+
+pub(super) fn embedding_list_type<'a>(
+    table: &'a Table,
+    column: &str,
+    matrix: bool,
+) -> crate::Result<Option<&'a crate::spec::DataType>> {
+    use crate::vindex::multi_vector::{embedding_type, invalid};
     let list = table
         .schema()
         .fields()
         .iter()
         .find(|field| field.name() == column)
         .and_then(|field| embedding_type(field.data_type()));
-    if let Some(inner) = list {
+    if list.is_some() {
         let schema = table.schema();
         if !schema.core_options().data_evolution_enabled() || !schema.primary_keys().is_empty() {
             return Err(invalid(
                 "MultiVector search requires a Data Evolution append table",
             ));
         }
-        let width = match inner {
-            crate::spec::DataType::Vector(v) => Some(v.length() as usize),
-            _ => None,
-        };
-        validate_queries(queries, width)
     } else if matrix {
-        Err(invalid("MaxSim queries require an embedding-list column"))
-    } else {
-        Ok(())
+        return Err(invalid("A query matrix requires a MultiVector column (embedding-list column) on a Data Evolution table."));
     }
+    Ok(list)
 }

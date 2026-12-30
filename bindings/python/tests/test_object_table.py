@@ -41,6 +41,9 @@ def test_object_table_load_read_and_restore(tmp_path):
     assert json.loads(schema)["comment"] == "objects"
     splits = table.new_read_builder().new_scan().plan().splits()
     assert len(splits) == 1 and not splits[0].files()
+    for selection in ({"row_ranges": []}, {"file_slices": {"b": (0, 1)}}):
+        with pytest.raises(NotImplementedError, match="object"):
+            table.select_split(splits[0], **selection)
     splits = pickle.loads(pickle.dumps(splits))
     (root / "nested").mkdir(parents=True)
     (root / "nested" / "a.txt").write_bytes(b"abc")

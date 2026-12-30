@@ -235,6 +235,22 @@ impl ScoredRowIds {
         self.row_ids.is_empty()
     }
 
+    /// Convert local IDs to signed table row IDs without saturation or collisions.
+    pub fn checked_offset(&self, offset: i64) -> crate::Result<Self> {
+        if offset < 0
+            || self
+                .row_ids
+                .iter()
+                .any(|&id| id > (i64::MAX - offset) as u64)
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Row ID offset is outside the non-negative int64 range".into(),
+                source: None,
+            });
+        }
+        Ok(self.offset(offset))
+    }
+
     pub fn offset(&self, offset: i64) -> Self {
         if offset == 0 {
             return self.clone();
