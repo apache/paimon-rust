@@ -830,6 +830,52 @@ async fn configured_diff_compares_endpoints_and_respects_the_captured_head() -> 
 }
 
 #[tokio::test]
+async fn timestamp_diff_keeps_the_captured_first_snapshot_after_expiration() -> Result<()> {
+    async fn assert_only_first(reader: &ReadBuilder<'_>) -> Result<()> {
+        assert_eq!(read_batch(reader, false).await, (Some(1), vec![(1, 10)]));
+        let files = reader.new_scan().plan_files().await?;
+        assert_eq!((files.snapshot_id(), files.files().len()), (Some(1), 1));
+        Ok(())
+    }
+
+    for kind in ["append", "pk", "evolution"] {
+        let t = table(&format!("pinned-first-{kind}"), kind, "none").await;
+        append(&t, 100, vec![1], vec![10]).await;
+        let first = tag(&t, "keep", 1).await;
+        append(&t, 200, vec![2], vec![20]).await;
+
+        let diff = diff_mode(&t);
+        let full = window(&diff, 0, 250);
+        let mut reader = full.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        assert_only_first(&reader).await?;
+        t.snapshot_manager().delete_snapshot(1).await?;
+        assert_only_first(&reader).await?;
+
+        let same = window(&diff, 100, 250);
+        let mut reader = same.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        assert_same_snapshot_diff(&reader, 1, 1).await?;
+
+        for empty in [window(&diff, 150, 250), window(&diff, 0, 50)] {
+            let mut reader = empty.new_read_builder();
+            reader.with_snapshot(Some(&first));
+            assert_eq!(read_batch(&reader, false).await, (None, vec![]));
+            let files = reader.new_scan().plan_files().await?;
+            assert_eq!((files.snapshot_id(), files.files().len()), (None, 0));
+        }
+
+        let reversed = window(&diff, 250, 0);
+        let mut reader = reversed.new_read_builder();
+        reader.with_snapshot(Some(&first));
+        let scan = reader.new_scan();
+        assert!(matches!(scan.plan().await, Err(DataInvalid { .. })));
+        assert!(matches!(scan.plan_files().await, Err(DataInvalid { .. })));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn configured_diff_checks_retention_and_empty_windows() -> Result<()> {
     async fn assert_empty(view: &Table) -> Result<()> {
         let scan = view.new_read_builder().new_scan();

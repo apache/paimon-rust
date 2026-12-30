@@ -56,8 +56,15 @@ async fn timestamp_snapshot_range(
     end: i64,
     mode: IncrementalScanMode,
 ) -> crate::Result<Option<Window>> {
-    let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
-        return Ok(None);
+    // A captured first snapshot is the entire DIFF history even after its file expires.
+    let diff_at_first_snapshot = mode == IncrementalScanMode::Diff && latest.id() == 1;
+    let earliest = if diff_at_first_snapshot {
+        latest.clone()
+    } else {
+        let Some(earliest) = manager.earliest_snapshot_through(latest.id()).await? else {
+            return Ok(None);
+        };
+        earliest
     };
     if end < start {
         return Err(crate::Error::DataInvalid {
@@ -70,7 +77,11 @@ async fn timestamp_snapshot_range(
     }
     // Fast-forward can leave a prefix of old snapshots on disk. Search the
     // same retained history for both bounds, including ties at EARLIEST.
-    let mut ids = manager.retained_ids(earliest.id(), latest.id()).await?;
+    let mut ids = if diff_at_first_snapshot {
+        vec![latest.id()]
+    } else {
+        manager.retained_ids(earliest.id(), latest.id()).await?
+    };
     if mode == IncrementalScanMode::Diff {
         // Keep the captured head in the search even if its file has expired.
         if ids.last() != Some(&latest.id()) {
