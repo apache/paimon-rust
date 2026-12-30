@@ -1224,3 +1224,24 @@ def test_shared_result_selection_and_explicit_prefilter_ranges():
     assert plan.scalar_prefilter_ranges() == [(1, 5)]
     with pytest.raises(ValueError, match="ordered"):
         VectorScanPlan([], scalar_prefilter_ranges=[(2, 1)])
+
+
+@pytest.mark.parametrize('limit', [None, 1])
+def test_read_overlapping_primary_key_results(pk_table, limit):
+    builder = pk_table.new_read_builder().with_projection(['id', 'embedding'])
+    if limit:
+        builder.with_limit(limit)
+    first, second = (pk_table.new_batch_vector_search_builder().with_query_vectors([[0, 0], [4, 0]])
+                     .with_vector_column('embedding').with_limit(3).execute())
+    empty = GlobalIndexResult.from_splits(first.snapshot_id(), [])
+    results = [first, second, empty, first]
+    plans = [builder.new_scan().with_global_index_result(result).plan() for result in results]
+    read = builder.new_read()
+    expected = [[row for batch in read.read(plan) for row in batch.to_pylist()] for plan in plans]
+    readers = read.read_plans(plans)
+    assert [reader.schema.names for reader in readers] == [['id', 'embedding']] * 4
+    batches = [list(reader) for reader in readers]
+    assert [[row for batch in query for row in batch.to_pylist()] for query in batches] == expected
+    # Two independent scans would allocate different Arrow buffers.
+    assert batches[0][0].column(0).buffers()[1].address == batches[3][0].column(0).buffers()[1].address
+    assert read.read_plans([]) == []

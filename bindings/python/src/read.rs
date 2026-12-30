@@ -1337,6 +1337,15 @@ impl PyTableRead {
         Ok(builder)
     }
 
+    fn configured_read(&self) -> PyResult<TableRead<'_>> {
+        let read = self.builder(&self.table)?.new_read().map_err(to_py_err)?;
+        Ok(if self.for_merge {
+            paimon::table::internal::read_for_merge(read)
+        } else {
+            read
+        })
+    }
+
     fn read_stream(
         &self,
         py: Python<'_>,
@@ -1364,11 +1373,10 @@ impl PyTableRead {
         ordered: bool,
     ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         py.detach(|| {
-            let builder = self.builder(&self.table)?;
             // Validate config (e.g. projection) before the empty-splits fast
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
-            let read = builder.new_read().map_err(to_py_err)?;
+            let read = self.configured_read()?;
             let (read, parallelism) = if let Some(workers) = parallelism {
                 (read, workers)
             } else {
@@ -1388,11 +1396,6 @@ impl PyTableRead {
                 .with_parallelism(parallelism)
                 .map_err(to_py_err)?
                 .with_ordered(ordered);
-            let read = if self.for_merge {
-                paimon::table::internal::read_for_merge(read)
-            } else {
-                read
-            };
             let splits = runtime()
                 .block_on(read.authorize_splits(splits))
                 .map_err(to_py_err)?;
@@ -1467,6 +1470,24 @@ impl PyTableRead {
             schema,
             Box::pin(futures::stream::iter(batches.into_iter().map(Ok))),
         ))
+    }
+
+    /// Read each plan in input order with a separate limit and output stream.
+    fn read_plans(
+        &self,
+        py: Python<'_>,
+        plans: Vec<PyRef<'_, PyPlan>>,
+    ) -> PyResult<Vec<PyRecordBatchReader>> {
+        let plans: Vec<_> = plans.iter().map(|plan| &plan.inner).collect();
+        let read = self.configured_read()?.with_ordered(true);
+        let streams = crate::catalog::execute(
+            py,
+            paimon::table::internal::read_plans(&read, &plans, self.include_row_kind),
+        )?;
+        Ok(streams
+            .into_iter()
+            .map(PyRecordBatchReader::from_stream)
+            .collect())
     }
 
     /// Stream PyArrow RecordBatches with a shared row limit.

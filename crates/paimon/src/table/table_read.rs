@@ -46,6 +46,10 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+#[cfg(feature = "internal-api")]
+#[path = "index_batch.rs"]
+pub(super) mod index_batch;
+
 #[path = "scored_split_read.rs"]
 mod scored_split;
 

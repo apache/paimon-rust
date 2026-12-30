@@ -843,6 +843,13 @@ impl DataSplit {
         self
     }
 
+    /// The caller already removed positions masked by the deletion vector.
+    #[cfg(feature = "internal-api")]
+    pub(super) fn with_visible_positions(mut self, ranges: Vec<RowRange>) -> Self {
+        self.data_deletion_files = None;
+        self.with_selected_row_ranges(ranges)
+    }
+
     /// Select one data-evolution file group from a live plan. Retain its
     /// authorization and the deletion vector associated with each selected
     /// file; rebuilding a split from metadata would discard the live grant.
