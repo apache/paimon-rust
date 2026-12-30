@@ -762,14 +762,7 @@ impl<'a> CoreOptions<'a> {
         if self.incremental_to_auto_tag().is_some() {
             return Ok(IncrementalScanMode::Diff);
         }
-        let mode = self.incremental_between_scan_mode()?;
-        if mode == IncrementalScanMode::Diff && !self.data_evolution_enabled() {
-            return Err(crate::Error::Unsupported {
-                message: "Unsupported incremental-between-scan-mode 'diff' for batch event scans"
-                    .into(),
-            });
-        }
-        Ok(mode)
+        self.incremental_between_scan_mode()
     }
 
     /// Parse the configured mode before applying restrictions specific to the resolved bounds.
@@ -4459,7 +4452,7 @@ mod tests {
         options.insert("incremental-between-scan-mode".into(), "diff".into());
         assert!(matches!(
             CoreOptions::new(&options).incremental_event_mode(),
-            Err(crate::Error::Unsupported { .. })
+            Ok(crate::table::IncrementalScanMode::Diff)
         ));
     }
 
