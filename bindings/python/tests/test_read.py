@@ -357,6 +357,20 @@ def test_split_bounds_preserve_types_and_unknown_ranges(tmp_path):
     assert bounds == []
 
 
+def test_split_bounds_keep_trimmed_orc_char_primary_key(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (c CHAR(4) PRIMARY KEY, v INT) WITH ('bucket'='1', 'file.format'='orc')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES ('AB  ', 1)")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder()
+    plan, bounds = builder.new_scan().plan_with_bounds("c")
+    assert bounds == [None]
+    values = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+    assert values["c"].to_pylist() == ["AB"]
+
+
 def test_split_bounds_skip_non_key_merge_values(tmp_path):
     warehouse = str(tmp_path)
     ctx = SQLContext()
