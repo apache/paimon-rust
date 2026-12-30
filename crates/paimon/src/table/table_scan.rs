@@ -1036,7 +1036,7 @@ fn should_use_global_index_row_range_optimization(
 
 impl crate::spec::TableSchema {
     /// Level visibility for a batch file scan, including incremental windows.
-    pub fn batch_scan_skip_level_zero(&self) -> bool {
+    pub(super) fn batch_scan_skip_level_zero(&self) -> bool {
         let options = self.core_options();
         should_skip_level_zero_for_scan(
             options.has_incremental_scan(),

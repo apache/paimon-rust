@@ -572,19 +572,15 @@ impl PyReadBuilder {
     }
 
     /// Private bridge for the worker side of a distributed MERGE.
-    fn _new_merge_read(&self) -> PyResult<PyTableRead> {
-        Ok(PyTableRead {
+    fn _new_merge_read(&self) -> PyTableRead {
+        PyTableRead {
             for_merge: true,
-            ..self.new_read()?
-        })
+            ..self.new_read()
+        }
     }
 
-    fn new_read(&self) -> PyResult<PyTableRead> {
-        self.table
-            .schema()
-            .validate_sequence_field()
-            .map_err(to_py_err)?;
-        Ok(PyTableRead {
+    fn new_read(&self) -> PyTableRead {
+        PyTableRead {
             for_merge: false,
             full_scan: self.full_scan,
             table: Arc::clone(&self.table),
@@ -596,7 +592,7 @@ impl PyReadBuilder {
             case_sensitive: self.case_sensitive,
             blob_parallelism: self.blob_parallelism,
             include_row_kind: self.include_row_kind,
-        })
+        }
     }
 }
 
@@ -618,7 +614,7 @@ pub struct PyTableScan {
     row_position_shard: Option<(u64, u64)>,
     chunk_shuffle: Option<PyChunkShuffle>,
     shard: Option<(usize, usize)>,
-    file_filters: Option<(bool, bool)>,
+    file_filters: Option<(Option<bool>, Option<bool>)>,
 }
 
 #[derive(Clone)]
@@ -928,12 +924,12 @@ impl PyStreamTableScan {
 
 #[pymethods]
 impl PyTableScan {
-    /// Configure independent file filters for plan() and plan_files().
-    /// plan_all() includes L0 while retaining the configured bucket policy.
+    /// Apply batch file visibility, optionally overriding each filter.
+    #[pyo3(signature = (skip_level0=None, only_read_real_buckets=None))]
     fn with_file_filters(
         mut slf: PyRefMut<'_, Self>,
-        skip_level0: bool,
-        only_read_real_buckets: bool,
+        skip_level0: Option<bool>,
+        only_read_real_buckets: Option<bool>,
     ) -> PyResult<PyRefMut<'_, Self>> {
         if slf.incremental_scan.is_some() {
             return Err(PyValueError::new_err(
@@ -3104,7 +3100,7 @@ assert reference() is None
                 TableSchema::new(0, &schema),
                 None,
             ));
-            let read = Py::new(py, PyReadBuilder::new(table).new_read().unwrap()).unwrap();
+            let read = Py::new(py, PyReadBuilder::new(table).new_read()).unwrap();
             for method in ["read", "read_arrow"] {
                 for ordered in [false, true] {
                     let kwargs = PyDict::new(py);

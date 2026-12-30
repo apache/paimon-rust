@@ -1747,8 +1747,8 @@ impl<'a> CoreOptions<'a> {
             .is_some_and(|v| v.eq_ignore_ascii_case("true"))
     }
 
-    /// Reject invalid overrides before a caller stages data for a lazy commit.
-    pub fn validate_commit_options(&self) -> crate::Result<()> {
+    /// Reject malformed overrides when constructing a fallible committer.
+    pub(crate) fn validate_commit_options(&self) -> crate::Result<()> {
         super::objects_file::avro_codec(self.manifest_compression()).map_err(|err| {
             crate::Error::ConfigInvalid {
                 message: format!("{MANIFEST_COMPRESSION_OPTION}: {err}"),
@@ -1783,7 +1783,6 @@ impl<'a> CoreOptions<'a> {
                 });
             }
         }
-        self.row_id_conflict_rewrite_max_size()?;
         Ok(())
     }
 

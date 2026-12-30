@@ -68,10 +68,9 @@ def _append(table, ids, partitions):
 ])
 def test_invalid_dynamic_commit_options(tmp_path, key):
     table = _table(tmp_path).copy({key: "invalid"})
-    for validate in (table.validate_commit_options, table.new_batch_write_builder().new_commit,
-                     table.new_stream_write_builder().new_commit):
+    for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
         with pytest.raises(ValueError, match=key):
-            validate()
+            builder.new_commit()
 
 
 @pytest.mark.parametrize("options, message", [
@@ -82,20 +81,33 @@ def test_invalid_dynamic_commit_options(tmp_path, key):
 ])
 def test_dynamic_sequence_fields(tmp_path, options, message):
     table = _table(tmp_path, primary_key=True, options={"bucket": "1"}).copy(options)
-    for validate in (table.validate_sequence_field, table.new_read_builder().new_read,
-                     table.new_batch_write_builder().new_write, table.new_stream_write_builder().new_write):
+    with pytest.raises(ValueError, match=message):
+        table.new_read_builder().new_read().read([])
+    for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
         with pytest.raises(ValueError, match=message):
-            validate()
+            builder.new_write()
 
 
-def test_file_scan_defaults(tmp_path):
-    table = _table(tmp_path, primary_key=True, options={"bucket": "1"})
-    assert table.file_scan_defaults() == (False, False, False)
-    first = table.copy({"merge-engine": "first-row"})
-    assert first.file_scan_defaults() == (False, True, False)
-    assert first.copy({"scan.mode": "latest-delta"}).file_scan_defaults() == (True, False, False)
+def test_batch_file_filters_apply_independently(tmp_path):
+    # Keep the first write at level zero instead of compacting it on commit.
+    table = _table(tmp_path, primary_key=True, options={
+        "bucket": "1", "merge-engine": "first-row", "write-only": "true",
+    })
+    _append(table, [1], [2])
+    scan = table.new_read_builder().new_scan()
+    assert [entry.file.level for entry in scan.plan_files().files()] == [0]
+    assert not scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
+    assert len(scan.with_file_filters(skip_level0=False).plan_files().files()) == 1
+
+    delta = table.copy({"scan.mode": "latest-delta"})
+    assert len(delta.new_read_builder().new_scan().with_file_filters().plan_files().files()) == 1
+
     postpone = _table(tmp_path / "postpone", primary_key=True, options={"bucket": "-2"})
-    assert postpone.file_scan_defaults() == (False, False, True)
+    _append(postpone, [1], [2])
+    scan = postpone.new_read_builder().new_scan()
+    assert not scan.with_file_filters(skip_level0=False).plan_files().files()
+    files = scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
+    assert [entry.bucket for entry in files] == [-2]
 
 
 def test_plan_pickle_and_direct_read(tmp_path):

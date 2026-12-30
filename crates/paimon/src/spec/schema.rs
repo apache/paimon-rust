@@ -275,7 +275,7 @@ impl TableSchema {
     }
 
     /// Validate sequence fields after applying dynamic options to an existing schema.
-    pub fn validate_sequence_field(&self) -> crate::Result<()> {
+    pub(crate) fn validate_sequence_field(&self) -> crate::Result<()> {
         validate_no_aggregation_on_sequence_field(self.options())?;
         Schema::validate_sequence_field(
             self.options(),
