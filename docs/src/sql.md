@@ -3888,6 +3888,31 @@ The function searches across all Tantivy full-text index files for the target co
 
 For Data Evolution tables, build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)) or with Java Paimon.
 
+### Data Evolution full-text filters
+
+On Data Evolution tables, `full_text_search` applies eligible scalar `WHERE`
+conditions before selecting the top k. Previously, a scalar filter without
+[`MATCH_ANY` or `MATCH_ALL`](#boolean-term-filters) only filtered the top-k hits.
+With a bitmap index on `category`, this query now returns the highest-scoring
+matching news article even if another category has the highest score overall.
+
+```sql
+SELECT id FROM full_text_search('paimon.my_db.docs', 'content', 'paimon', 1)
+WHERE category = 'news';
+```
+
+The default `scalar-index.prefilter.search-mode=fast` can omit rows outside
+scalar index coverage. Without a usable index on `category`, the example can
+return no rows. Build a scalar index or run
+`SET 'paimon.scalar-index.prefilter.search-mode' = 'full'` to check uncovered
+rows against the data. Filtering preserves the original BM25 scores.
+
+Only conditions that translate to equivalent Paimon predicates qualify.
+DataFusion considers each `AND` conjunct independently. An `OR` requires both
+branches to qualify. DataFusion rechecks pushed filters and evaluates
+unsupported expressions after ranking, so fewer than k rows may remain.
+On tables without Data Evolution, an outer `WHERE` still filters the top-k hits.
+
 ### Primary-key full-text search
 
 On primary-key tables, compaction builds the full-text index. The following
@@ -3973,7 +3998,8 @@ and preserves the original index corpus for BM25 scoring.
 
 The existing `with_text_column()` / `with_query_text()` API continues to
 accept plain text for the SQL table function. Set prefilters through the Rust
-core builder's `with_filter()` or use an eligible [SQL MATCH filter](#boolean-term-filters).
+core builder's `with_filter()` or use eligible
+[Data Evolution full-text filters](#data-evolution-full-text-filters) in SQL.
 For primary-key tables, use `execute_read()` to retrieve all columns or
 `result.new_read_builder().with_projection(&["id"]).read().await?` to read
 selected columns and the score in relevance order.
