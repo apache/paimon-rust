@@ -300,7 +300,7 @@ impl KeyValueFileWriter {
             !CoreOptions::new(&self.config.table_options).sequence_field_sort_order_is_ascending();
         for &idx in &self.config.sequence_field_indices {
             sort_columns.push(SortColumn {
-                values: combined.column(idx).clone(),
+                values: super::sequence_order::key(combined.column(idx))?,
                 options: Some(SortOptions {
                     descending: user_sequence_descending,
                     nulls_first: true,

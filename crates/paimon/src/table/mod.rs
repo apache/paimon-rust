@@ -182,6 +182,7 @@ pub(crate) use search_task::SearchTaskResult;
 #[cfg(feature = "internal-api")]
 #[doc(hidden)]
 pub mod internal;
+mod sequence_order;
 mod shard_table_updater;
 pub(crate) mod snapshot_commit;
 mod snapshot_manager;
