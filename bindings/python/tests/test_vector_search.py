@@ -1089,6 +1089,21 @@ def test_top_k_retains_ranked_read_context(table):
     found = _single(table).execute()
     best = found.top_k(1)
     assert best.snapshot_id() == found.snapshot_id()
+    from pypaimon_rust import GlobalIndexResult
+    combined = best.or_(found)
+    assert combined.row_ids() == found.row_ids()
+    assert combined.score(-1) is None
+    assert GlobalIndexResult.union_row_ids([found, best]).snapshot_id() == found.snapshot_id()
+    restored = combined.select_row_ids(best.bitmap())
+    assert restored.row_ids() == best.row_ids()
+    assert restored.snapshot_id() == found.snapshot_id()
+    left = GlobalIndexResult.from_scored_row_ids({5: 0.25})
+    right = GlobalIndexResult.from_scored_row_ids({5: 0.75, 6: 1.0})
+    assert left.or_(right).score(5) == 0.25
+    assert left.or_(right).score(6) == 1.0
+    assert GlobalIndexResult.union_row_ids([left, found, found]).snapshot_id() is None
+    with pytest.raises(ValueError, match="Missing score"):
+        left.select_row_ids(right.bitmap())
     expected = _single(table).with_limit(1).execute()
     first = min(row_id for row_id, score in found.row_ids().items() if score == 1.0)
     assert best.row_ids() == expected.row_ids() == {first: 1.0}

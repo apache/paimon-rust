@@ -43,11 +43,15 @@ type ResultPickle = (Py<PyAny>, (Py<PyBytes>,));
 #[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust")]
 pub struct PyGlobalIndexResult {
     pub(crate) inner: GlobalIndexResult,
+    scores: std::sync::OnceLock<HashMap<u64, f32>>,
 }
 
 impl PyGlobalIndexResult {
     pub(crate) fn new(inner: GlobalIndexResult) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            scores: Default::default(),
+        }
     }
 }
 
@@ -58,9 +62,10 @@ type PySearchPosition = (Py<PyBytes>, i32, String, i64, f32);
 impl PyGlobalIndexResult {
     #[staticmethod]
     fn from_splits(snapshot_id: Option<i64>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Ok(Self {
-            inner: GlobalIndexResult::from_splits(snapshot_id, extract_splits(splits)?),
-        })
+        Ok(Self::new(GlobalIndexResult::from_splits(
+            snapshot_id,
+            extract_splits(splits)?,
+        )))
     }
 
     #[staticmethod]
@@ -75,9 +80,7 @@ impl PyGlobalIndexResult {
                 }
             })
             .collect::<PyResult<Vec<_>>>()?;
-        Ok(Self {
-            inner: GlobalIndexResult::from_row_ranges(ranges),
-        })
+        Ok(Self::new(GlobalIndexResult::from_row_ranges(ranges)))
     }
 
     #[staticmethod]
@@ -89,11 +92,9 @@ impl PyGlobalIndexResult {
 
     #[staticmethod]
     pub(crate) fn from_scored_row_ids(scores: HashMap<u64, f32>) -> Self {
-        Self {
-            inner: GlobalIndexResult::from_scored_row_ids(
-                paimon::vector_search::ScoredRowIds::from_scored_map(scores),
-            ),
-        }
+        Self::new(GlobalIndexResult::from_scored_row_ids(
+            paimon::vector_search::ScoredRowIds::from_scored_map(scores),
+        ))
     }
 
     #[staticmethod]
@@ -115,17 +116,44 @@ impl PyGlobalIndexResult {
     /// Shared scan selection for a batch of scored queries.
     #[staticmethod]
     fn union_row_ids(results: Vec<PyRef<'_, Self>>) -> PyResult<Self> {
-        let mut ranges = Vec::new();
-        for result in results {
-            ranges.extend(
-                result
-                    .inner
-                    .row_ids()
-                    .and_then(|hits| hits.to_row_ranges())
-                    .map_err(to_py_err)?,
-            );
-        }
-        Ok(Self::new(GlobalIndexResult::from_row_ranges(ranges)))
+        GlobalIndexResult::union_row_ids(results.iter().map(|r| &r.inner))
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
+
+    fn or_(&self, other: &Self) -> PyResult<Self> {
+        self.inner
+            .or(&other.inner)
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
+
+    fn score(&self, row_id: i64) -> PyResult<Option<f32>> {
+        let hits = self.inner.row_ids().map_err(to_py_err)?;
+        let scores = self.scores.get_or_init(|| {
+            hits.row_ids
+                .iter()
+                .copied()
+                .zip(hits.scores.iter().copied())
+                .collect()
+        });
+        Ok(scores.get(&(row_id as u64)).copied())
+    }
+
+    fn bitmap<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let hits = self.inner.row_ids().map_err(to_py_err)?;
+        let bitmap: roaring::RoaringTreemap = hits.row_ids.iter().copied().collect();
+        let mut bytes = Vec::with_capacity(bitmap.serialized_size());
+        bitmap.serialize_into(&mut bytes)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    #[pyo3(signature=(bitmap, *, default_score=None))]
+    fn select_row_ids(&self, bitmap: &[u8], default_score: Option<f32>) -> PyResult<Self> {
+        self.inner
+            .select_row_ids(&decode_bitmap(bitmap)?, default_score)
+            .map(Self::new)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     /// Align each result with a shared physical read. Limit precedes optional score ordering.
