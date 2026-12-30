@@ -20,7 +20,6 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
-use paimon::io::FileIO;
 use paimon::spec::{TableSchema, TableType};
 use paimon::table::internal::{cached_table_token, TableView};
 use paimon::table::RestTableMetadata;
@@ -34,7 +33,6 @@ use pyo3::types::PyDict;
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
-use crate::context::complete_storage_options;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
@@ -378,16 +376,6 @@ impl PyTable {
         }
     }
 
-    fn path_file_io(location: &str, options: &Properties) -> PyResult<FileIO> {
-        FileIO::from_path(location)
-            .and_then(|builder| {
-                builder
-                    .with_props(complete_storage_options(options.clone()))
-                    .build()
-            })
-            .map_err(to_py_err)
-    }
-
     fn from_path_schema(
         id: Identifier,
         location: String,
@@ -395,8 +383,10 @@ impl PyTable {
         branch: String,
         options: Properties,
     ) -> PyResult<Self> {
-        let file_io =
-            Self::path_file_io(Self::resolved_file_io_path(&schema, &location), &options)?;
+        let file_io = crate::file_io::path_file_io(
+            Self::resolved_file_io_path(&schema, &location),
+            &options,
+        )?;
         let table =
             paimon::table::Table::from_resolved_schema(file_io, id, location, schema, branch)
                 .map_err(to_py_err)?;
@@ -522,13 +512,13 @@ impl PyTable {
             .map(crate::read::extract_options)
             .transpose()?
             .unwrap_or_default();
-        let file_io = Self::path_file_io(&location, &options)?;
+        let file_io = crate::file_io::path_file_io(&location, &options)?;
         let schemas = paimon::table::SchemaManager::new(file_io.clone(), location.clone());
         let schema = execute(py, schemas.latest())?
             .ok_or_else(|| PyValueError::new_err(format!("No schema found at path: {location}")))?;
         let io_path = Self::resolved_file_io_path(&schema, &location);
         let file_io = if io_path != location {
-            Self::path_file_io(io_path, &options)?
+            crate::file_io::path_file_io(io_path, &options)?
         } else {
             file_io
         };

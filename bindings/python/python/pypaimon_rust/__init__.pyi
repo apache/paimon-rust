@@ -788,6 +788,10 @@ class PresignedBlob:
     def close(self) -> None: ...
 
 class FileIO:
+    @staticmethod
+    def from_path(path: str, *, options: Optional[Dict[str, str]] = None) -> "FileIO":
+        """Create storage for an external source without loading a table."""
+        ...
     def stream_blobs(self, descriptors: Sequence[bytes], *,
                      max_buffered_bytes: Optional[int] = None,
                      parallelism: Optional[int] = None) -> BlobBatchReader:
