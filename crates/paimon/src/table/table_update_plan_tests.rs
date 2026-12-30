@@ -241,10 +241,11 @@ async fn planned_shards_publish_only_assigned_groups_and_check_conflicts() {
         .await
         .unwrap();
     let routing = RowIdPlan::from_plan(plan).unwrap();
-    let plan = Plan::from_splits(Some(2), vec![routing.groups()[0].2.clone()]);
+    let worker = Arc::new(routing.for_group(0).unwrap());
     append(&table, 30).await;
     let mut update = table.new_write_builder().new_update().unwrap();
-    update.with_plan(plan).unwrap();
+    update.with_row_id_plan(worker.clone()).unwrap();
+    assert!(Arc::ptr_eq(update.plan.as_ref().unwrap(), &worker));
     let mut prepared = Vec::new();
     for value in [99, 100] {
         let mut shard = update.new_shard_updater(0, 1, Some(vec![])).await.unwrap();

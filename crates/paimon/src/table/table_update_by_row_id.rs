@@ -273,7 +273,7 @@ impl TableUpdateByRowId {
         Self::with_index(table, RowIdFileIndex::load(table, None).await?)
     }
 
-    pub(super) async fn with_plan(table: &Table, plan: &Plan) -> crate::Result<Self> {
+    pub(super) async fn with_plan(table: &Table, plan: &RowIdPlan) -> crate::Result<Self> {
         Self::with_index(table, RowIdFileIndex::load_plan(table, plan).await?)
     }
 

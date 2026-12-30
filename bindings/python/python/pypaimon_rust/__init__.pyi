@@ -897,7 +897,7 @@ class FileIO:
     def copy_file(self, src: str, dst: str, overwrite: bool = False) -> None: ...
 
 class Table:
-    def _pandas_write_layout(self) -> Tuple[List[str], Optional[List[str]]]: ...
+    def _write_input_layout(self) -> Tuple[List[str], Optional[List[str]]]: ...
     @staticmethod
     def from_path(location: str, *, options: Optional[Dict[str, str]] = None) -> "Table":
         """Open a filesystem table directly. Options configure storage access."""
@@ -1179,6 +1179,8 @@ class CompactIncrement:
 
 class CommitMessage:
     @staticmethod
+    def _non_empty_mask(messages: List["CommitMessage"]) -> List[bool]: ...
+    @staticmethod
     def _from_file_rows(
         partition: bytes, bucket: int,
         data: Tuple[List[bytes], List[bytes], List[bytes]],
@@ -1234,7 +1236,7 @@ class BatchTableWrite:
 
 class BatchTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "BatchTableUpdate": ...
-    def with_plan(self, plan: Plan) -> "BatchTableUpdate":
+    def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "BatchTableUpdate":
         """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
@@ -1275,9 +1277,10 @@ class BatchTableUpdate:
         self, tables: Iterable[pyarrow.Table]
     ) -> List[CommitMessage]: ...
     def new_shard_updator(
-        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None
+        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None,
+        projection: Optional[List[str]] = None,
     ) -> ShardTableUpdator:
-        """Create a shard operation with a Paimon ROW read type encoded as JSON.
+        """Select top-level columns by name or pass a Paimon ROW read type encoded as JSON.
 
         None reads all table fields; an empty ROW reads zero columns while
         preserving row counts. Read fields are independent of with_update_type.
@@ -1329,7 +1332,7 @@ class TableUpdateByRowId:
 
 class StreamTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "StreamTableUpdate": ...
-    def with_plan(self, plan: Plan) -> "StreamTableUpdate":
+    def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "StreamTableUpdate":
         """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
@@ -1370,9 +1373,10 @@ class StreamTableUpdate:
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...
     def new_shard_updator(
-        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None
+        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None,
+        projection: Optional[List[str]] = None,
     ) -> ShardTableUpdator:
-        """Create a shard operation with a Paimon ROW read type encoded as JSON.
+        """Select top-level columns by name or pass a Paimon ROW read type encoded as JSON.
 
         None reads all table fields; an empty ROW reads zero columns while
         preserving row counts. Read fields are independent of with_update_type.

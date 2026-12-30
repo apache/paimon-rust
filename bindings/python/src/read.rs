@@ -1893,7 +1893,7 @@ impl PyPlan {
 /// Row-tracking routing metadata; constructing it performs no I/O.
 #[pyclass(name = "RowIdPlan", module = "pypaimon_rust")]
 pub struct PyRowIdPlan {
-    inner: paimon::table::RowIdPlan,
+    pub(crate) inner: Arc<paimon::table::RowIdPlan>,
 }
 
 fn row_id_positions<T: Copy>(
@@ -2040,8 +2040,10 @@ impl PyRowIdPlan {
     #[new]
     fn new(plan: &PyPlan) -> PyResult<Self> {
         Ok(Self {
-            inner: paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
-                .map_err(to_py_err)?,
+            inner: Arc::new(
+                paimon::table::internal::row_id_plan_for_scan(plan.inner.clone())
+                    .map_err(to_py_err)?,
+            ),
         })
     }
 
@@ -2125,7 +2127,9 @@ impl PyRowIdPlan {
         let inner = self.inner.for_group(index).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")
         })?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     fn plan(&self) -> PyPlan {

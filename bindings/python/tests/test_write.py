@@ -60,21 +60,22 @@ def test_import_commit_file_rows():
     assert restored.total_buckets() == 5
     assert restored.check_from_snapshot() == 7
     assert restored.is_empty()
+    assert CommitMessage._non_empty_mask([message, restored]) == [False, False]
     for files, index in [(([b"bad"], [], []), indexes), (empty, ([], [b"bad"]))]:
         with pytest.raises(ValueError):
             CommitMessage._from_file_rows(
                 partition, 3, files, index, total_buckets=None, check_from_snapshot=None)
 
 
-def test_pandas_write_layout_tracks_routing_and_delete_fields(tmp_path):
+def test_write_input_layout_tracks_routing_and_delete_fields(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.wdb")
     ctx.sql("CREATE TABLE paimon.wdb.t (id INT, seq BIGINT, op STRING, PRIMARY KEY (id)) "
             "WITH ('bucket' = '2', 'sequence.field' = 'seq', 'rowkind.field' = 'op')")
     table = _get_table(str(tmp_path))
-    assert table._pandas_write_layout() == (["id", "op"], ["id", "seq"])
-    assert table.copy({"ignore-delete": "true"})._pandas_write_layout() == (["id", "op"], [])
+    assert table._write_input_layout() == (["id", "op"], ["id", "seq"])
+    assert table.copy({"ignore-delete": "true"})._write_input_layout() == (["id", "op"], [])
 
 
 @pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
@@ -123,6 +124,7 @@ def test_write_commit_read_roundtrip():
         write.write_arrow(batch)
         messages = write.prepare_commit()
         assert len(messages) >= 1                # cover API shape in the first test
+        assert CommitMessage._non_empty_mask(messages) == [True] * len(messages)
         wb.new_commit().commit(messages)   # same wb → shared commit_user
         batches = ctx.sql("SELECT id, name FROM paimon.wdb.t")
         assert batches[0].schema.field("name").type == pa.string()

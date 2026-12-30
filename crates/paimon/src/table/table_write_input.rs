@@ -26,16 +26,13 @@ pub(super) struct RoutingInput {
 }
 
 impl TableWrite {
-    fn routing_columns(&self) -> Vec<String> {
-        let mut names = self.partition_keys.clone();
-        if self.table.schema().core_options().bucket() > 1 {
-            names.extend(self.table.schema().bucket_keys());
-        }
-        names
-    }
-
     fn routing_and_event_columns(&self) -> HashSet<String> {
-        let mut names: HashSet<_> = self.routing_columns().into_iter().collect();
+        let mut names: HashSet<_> = self
+            .table
+            .schema()
+            .write_routing_columns()
+            .into_iter()
+            .collect();
         if let Some(generator) = &self.row_kind_generator {
             names.insert(generator.field_name().to_owned());
         }
@@ -222,7 +219,7 @@ impl TableWrite {
             // The sparse write projection already restored table positions.
             return Ok(None);
         }
-        let names = self.routing_columns();
+        let names = self.table.schema().write_routing_columns();
         if names
             .iter()
             .all(|name| self.write_fields.iter().any(|field| field.name() == name))

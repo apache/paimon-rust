@@ -106,9 +106,9 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
                if stream else table.new_batch_write_builder())
     messages, seen = [], []
     # Include an empty worker after the table has advanced beyond the plan.
-    for worker_plan in [worker.plan() for worker in workers] + [Plan(plan.snapshot_id(), [])]:
+    for worker_plan in [*workers, Plan(plan.snapshot_id(), [])]:
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
-        shard = update.new_shard_updator(0, 1)
+        shard = update.new_shard_updator(0, 1, projection=['id', 'value'])
         reader = shard.arrow_reader()
         if stream:
             reader.project({'key': 'id', 'value': 'value'})
@@ -345,10 +345,13 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
         update.upsert_by_key([{'id': 1, 'score': ArrayCell([10, 11])},
                               {'id': 2, 'score': ArrayCell([])}], ['id'])
 
+    with pytest.raises(ValueError, match='rows must not be empty'):
+        update.upsert_by_key(iter(()), ['id'])
+
     def upsert(writer, batches):
         if rows:
-            return writer.upsert_by_key([row for b in batches for row in b.to_pylist()], ['id'])
-        return writer.upsert_by_key(batches, ['id'])
+            return writer.upsert_by_key((row for b in batches for row in b.to_pylist()), ['id'])
+        return writer.upsert_by_key(iter(batches), ['id'])
 
     messages = upsert(update, [
         batch({'id': [1], 'score': [999]}),

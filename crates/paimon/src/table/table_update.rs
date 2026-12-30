@@ -21,13 +21,13 @@
 //! and creates a [`TableUpdateByRowId`](super::TableUpdateByRowId) only when
 //! matched rows need to be written.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 
 use crate::spec::DataField;
-use crate::table::{CommitMessage, Table, TableUpdateByRowId};
+use crate::table::{CommitMessage, RowIdPlan, Table, TableUpdateByRowId};
 
 const ROW_ID: &str = "_ROW_ID";
 
@@ -57,7 +57,7 @@ pub struct TableUpdate {
     target: super::SnapshotRead,
     commit_user: String,
     update_cols: Option<Vec<String>>,
-    plan: Option<super::Plan>,
+    plan: Option<Arc<RowIdPlan>>,
     blob_uri_reader_factory: Option<std::sync::Arc<dyn crate::io::UriReaderFactory>>,
 }
 
@@ -84,9 +84,9 @@ impl TableUpdate {
         Ok(self)
     }
 
-    async fn row_id_plan(&self) -> crate::Result<Option<Cow<'_, super::Plan>>> {
+    async fn row_id_plan(&self) -> crate::Result<Option<Arc<RowIdPlan>>> {
         if self.target.selection.is_none() {
-            return Ok(self.plan.as_ref().map(Cow::Borrowed));
+            return Ok(self.plan.clone());
         }
         let (plan, _) = self
             .target
@@ -94,7 +94,7 @@ impl TableUpdate {
             .new_scan()
             .plan_full_snapshot()
             .await?;
-        Ok(Some(Cow::Owned(plan)))
+        Ok(Some(Arc::new(RowIdPlan::from_plan(plan)?)))
     }
 
     /// Reuse a captured `plan_all` result for row-ID updates, deletes and shards.
@@ -116,7 +116,15 @@ impl TableUpdate {
         if self.target.selection.is_some() {
             return Err(invalid("with_plan already supplies the target snapshot"));
         }
-        super::RowIdPlan::from_plan(plan.clone())?;
+        self.with_row_id_plan(Arc::new(RowIdPlan::from_plan(plan)?))
+    }
+
+    /// Share a validated routing index across operations. Each worker still
+    /// authorizes its mutation against this table and the captured snapshot.
+    pub fn with_row_id_plan(&mut self, plan: Arc<RowIdPlan>) -> crate::Result<&mut Self> {
+        if self.target.selection.is_some() {
+            return Err(invalid("with_plan already supplies the target snapshot"));
+        }
         self.plan = Some(plan);
         Ok(self)
     }

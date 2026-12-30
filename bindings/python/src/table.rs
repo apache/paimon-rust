@@ -873,33 +873,23 @@ impl PyTable {
 
     /// Columns used for routing/events and the optional set whose nullability
     /// Pandas must enforce before the writer can filter row kinds.
-    fn _pandas_write_layout(&self) -> PyResult<(Vec<String>, Option<Vec<String>>)> {
+    fn _write_input_layout(&self) -> PyResult<(Vec<String>, Option<Vec<String>>)> {
         let schema = self.table_schema();
         let options = schema.core_options();
-        let mut routing = schema.partition_keys().to_vec();
-        if options.bucket() > 1 {
-            routing.extend(schema.bucket_keys());
-        }
+        let mut routing = schema.write_routing_columns();
         if let Some(field) = options.rowkind_field() {
             routing.push(field.to_owned());
         }
-        let keys = schema.primary_keys();
-        let required = if keys.is_empty() {
-            None
-        } else if options.rowkind_field().is_some()
+        let required = if !schema.primary_keys().is_empty()
+            && options.rowkind_field().is_some()
             && (options.ignore_delete() || options.ignore_update_before())
         {
             // Defer top-level validation of ignored events to the writer.
             Some(Vec::new())
-        } else if schema.partition_keys().iter().all(|key| keys.contains(key))
-            && options.merge_engine().map_err(crate::error::to_py_err)?
-                == paimon::spec::MergeEngine::Deduplicate
-        {
-            let mut fields = keys.to_vec();
-            fields.extend(options.sequence_fields().into_iter().map(str::to_owned));
-            Some(fields)
         } else {
-            None
+            schema
+                .delete_required_fields()
+                .map_err(crate::error::to_py_err)?
         };
         Ok((routing, required))
     }
