@@ -56,8 +56,8 @@ use crate::table::merge_tree_split_generator::{
 };
 use crate::table::schema_manager::SchemaManager;
 use crate::table::source::{
-    any_range_overlaps_file, intersect_ranges_with_file, merge_row_ranges, DataSplit,
-    DataSplitBuilder, DeletionFile, PartitionBucket, Plan, RowRange,
+    intersect_ranges_with_file, merge_row_ranges, DataSplit, DataSplitBuilder, DeletionFile,
+    PartitionBucket, Plan, RowRange,
 };
 use crate::table::ScanStats;
 use futures::{StreamExt, TryStreamExt};
@@ -609,7 +609,7 @@ fn retain_manifest_entry_row_ranges(
 
 fn data_evolution_row_range_groups(
     data_files: Vec<DataFileMeta>,
-    row_ranges: Option<&[RowRange]>,
+    row_ranges: Option<&RowRangeIndex>,
     group_candidates: Option<&IndexRows>,
 ) -> crate::Result<(Vec<Vec<DataFileMeta>>, usize)> {
     if data_files.is_empty() {
@@ -633,7 +633,7 @@ fn data_evolution_row_range_groups(
             row_ranges.is_none_or(|ranges| {
                 group
                     .iter()
-                    .any(|file| any_range_overlaps_file(ranges, file))
+                    .any(|file| data_file_overlaps_row_range_index(file, ranges))
             }) && group_candidates.is_none_or(|rows| {
                 group.iter().any(|file| {
                     file.row_id_range()
@@ -647,7 +647,7 @@ fn data_evolution_row_range_groups(
 }
 
 fn split_row_ranges_for_files(
-    effective_row_ranges: Option<&[RowRange]>,
+    effective_row_ranges: Option<&RowRangeIndex>,
     files: &[DataFileMeta],
 ) -> crate::Result<Option<Vec<RowRange>>> {
     let Some(ranges) = effective_row_ranges else {
@@ -3028,8 +3028,11 @@ impl<'a> PaimonTableScan<'a> {
         .await
     }
 
-    fn can_push_down_limit_hint(&self, row_ranges: Option<&[RowRange]>) -> bool {
-        can_push_down_limit_hint_for_scan(&self.data_predicates, row_ranges)
+    fn can_push_down_limit_hint(&self, row_ranges: Option<&RowRangeIndex>) -> bool {
+        can_push_down_limit_hint_for_scan(
+            &self.data_predicates,
+            row_ranges.map(RowRangeIndex::ranges),
+        )
     }
 
     fn global_index_scan_settings(
@@ -3643,12 +3646,12 @@ impl<'a> PaimonTableScan<'a> {
         }
         if !deleted.is_empty() {
             let base = match selection {
-                Some(ScalarSelection::Ranges(selected)) => selected.as_slice(),
+                Some(ScalarSelection::Ranges(selected)) => selected.ranges(),
                 _ => &ranges,
             };
-            *selection = Some(ScalarSelection::Ranges(super::source::exclude_row_ranges(
-                base, &deleted,
-            )));
+            *selection = Some(ScalarSelection::from_ranges(
+                super::source::exclude_row_ranges(base, &deleted),
+            ));
         }
         Ok(kept)
     }
@@ -3695,9 +3698,9 @@ impl<'a> PaimonTableScan<'a> {
                 self.evaluate_global_index(snapshot, files, settings, &[])
                     .await?
             }
-            _ => self.row_ranges.clone().map(ScalarSelection::Ranges),
+            _ => self.row_ranges.clone().map(ScalarSelection::from_ranges),
         };
-        if matches!(&selection, Some(ScalarSelection::Ranges(ranges)) if ranges.is_empty()) {
+        if matches!(&selection, Some(ScalarSelection::Ranges(index)) if index.ranges().is_empty()) {
             scan_stats.record_split_planning(0, false);
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
@@ -3705,10 +3708,10 @@ impl<'a> PaimonTableScan<'a> {
         // manifest or file here would renumber the surviving rows; intersect
         // explicit/global-index ranges after assigning positions instead.
         let row_range_index = match &selection {
-            Some(ScalarSelection::Ranges(ranges))
+            Some(ScalarSelection::Ranges(index))
                 if data_evolution_enabled && self.row_position_selection().is_none() =>
             {
-                Some(RowRangeIndex::create(ranges.clone()))
+                Some(index)
             }
             _ => None,
         };
@@ -3720,7 +3723,7 @@ impl<'a> PaimonTableScan<'a> {
             source
         };
         let mut entries = self
-            .read_filtered_manifest_entries(source, row_range_index.as_ref(), scan_stats)
+            .read_filtered_manifest_entries(source, row_range_index, scan_stats)
             .await?;
         if let (Some(since), Some(files)) = (deferred, index_entries.as_deref()) {
             entries = self
@@ -3774,7 +3777,7 @@ impl<'a> PaimonTableScan<'a> {
 
         // On overflow only prune complete overlapping groups. Data splits
         // retain the original snapshot, deletion vectors and residual filter.
-        let (effective_row_ranges, group_candidates) = match selection {
+        let (requested_row_ranges, group_candidates) = match &selection {
             Some(ScalarSelection::Ranges(ranges)) => (Some(ranges), None),
             Some(ScalarSelection::FileGroups(rows)) => (None, Some(rows)),
             None => (None, None),
@@ -3789,24 +3792,23 @@ impl<'a> PaimonTableScan<'a> {
         // after stats pruning and packing establish their physical order.
         let positional_ranges = row_position_selection
             .filter(|_| data_evolution_enabled)
-            .map(|selection| selection.select(&entries, effective_row_ranges.as_deref()))
-            .transpose()?;
-        let requested_row_ranges = effective_row_ranges.as_deref();
+            .map(|selection| {
+                selection.select(&entries, requested_row_ranges.map(RowRangeIndex::ranges))
+            })
+            .transpose()?
+            .map(RowRangeIndex::create);
         // The early manifest filter was deferred until positions were
         // assigned. Now remove files outside the user selection, but keep
         // files outside an internal slice for sequence planning.
         if positional_ranges.is_some() && self.is_streaming() {
             if let Some(ranges) = requested_row_ranges {
                 let before = entries.len();
-                entries = retain_manifest_entry_row_ranges(
-                    entries,
-                    &RowRangeIndex::create(ranges.to_vec()),
-                );
+                entries = retain_manifest_entry_row_ranges(entries, ranges);
                 scan_stats.manifest_entries_pruned_by_row_ranges += before - entries.len();
             }
         }
-        let effective_row_ranges = positional_ranges.as_deref().or(requested_row_ranges);
-        if effective_row_ranges.is_some_and(<[RowRange]>::is_empty) {
+        let effective_row_ranges = positional_ranges.as_ref().or(requested_row_ranges);
+        if effective_row_ranges.is_some_and(|index| index.ranges().is_empty()) {
             scan_stats.record_split_planning(0, false);
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
@@ -3964,7 +3966,7 @@ impl<'a> PaimonTableScan<'a> {
                 let (row_id_groups, groups_pruned_by_row_ranges) = data_evolution_row_range_groups(
                     data_files,
                     effective_row_ranges,
-                    group_candidates.as_ref(),
+                    group_candidates,
                 )?;
                 scan_stats.data_evolution_groups_before_stats += row_id_groups.len();
                 scan_stats.data_evolution_groups_pruned_by_row_ranges +=
@@ -4565,9 +4567,9 @@ mod tests {
             make_evo_file("left.blob", 1, 2, 0, Some(0)),
             make_evo_file("right.blob", 1, 2, 0, Some(4)),
         ];
-        let ranges = [RowRange::new(2, 2)];
+        let ranges = RowRangeIndex::create(vec![RowRange::new(2, 2)]);
 
-        for row_ranges in [None, Some(ranges.as_slice())] {
+        for row_ranges in [None, Some(&ranges)] {
             let error =
                 data_evolution_row_range_groups(files.clone(), row_ranges, None).unwrap_err();
             assert!(matches!(error, Error::DataInvalid { message, .. }
@@ -4576,12 +4578,42 @@ mod tests {
     }
 
     #[test]
+    fn test_split_row_ranges_clip_selected_intervals_per_file() {
+        let index = RowRangeIndex::create(vec![
+            RowRange::new(12, 17),
+            RowRange::new(2, 4),
+            RowRange::new(0, 10),
+            RowRange::new(16, 20),
+            RowRange::new(i64::MAX - 1, i64::MAX),
+        ]);
+        let files = [
+            make_evo_file("last", 1, 1, 0, Some(i64::MAX)),
+            make_evo_file("right", 1, 10, 0, Some(9)),
+            make_evo_file("left", 1, 3, 0, Some(4)),
+            make_evo_file("left.blob", 1, 3, 0, Some(4)),
+        ];
+        assert_eq!(
+            split_row_ranges_for_files(Some(&index), &files).unwrap(),
+            Some(vec![
+                RowRange::new(4, 6),
+                RowRange::new(9, 10),
+                RowRange::new(12, 18),
+                RowRange::new(i64::MAX, i64::MAX),
+            ])
+        );
+    }
+
+    #[test]
     fn test_split_row_ranges_rejects_unknown_or_non_overlapping_files() {
-        let ranges = [RowRange::new(2, 2)];
-        let unknown = make_evo_file("unknown", 1, 6, 0, None);
-        let error = split_row_ranges_for_files(Some(&ranges), &[unknown]).unwrap_err();
-        assert!(matches!(error, Error::DataInvalid { message, .. }
-            if message.contains("missing or invalid row-id range")));
+        let ranges = RowRangeIndex::create(vec![RowRange::new(2, 2)]);
+        for invalid in [
+            make_evo_file("unknown", 1, 6, 0, None),
+            make_evo_file("overflow", 1, 2, 0, Some(i64::MAX)),
+        ] {
+            let error = split_row_ranges_for_files(Some(&ranges), &[invalid]).unwrap_err();
+            assert!(matches!(error, Error::DataInvalid { message, .. }
+                if message.contains("missing or invalid row-id range")));
+        }
 
         let outside = make_evo_file("outside", 1, 2, 0, Some(10));
         assert_eq!(

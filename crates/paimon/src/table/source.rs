@@ -21,6 +21,7 @@
 
 use crate::spec::{BinaryRow, DataFileMeta, DataFileMetaRowLayout};
 use crate::table::dedicated_format_file_writer::is_blob_or_video_file_name;
+use crate::table::global_index_scanner::RowRangeIndex;
 use crate::table::query_auth::QueryAuthGrant;
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use serde::{Deserialize, Serialize};
@@ -158,13 +159,10 @@ pub fn any_range_overlaps_file(ranges: &[RowRange], file: &DataFileMeta) -> bool
     }
 }
 
-pub fn intersect_ranges_with_file(ranges: &[RowRange], file: &DataFileMeta) -> Vec<RowRange> {
+pub fn intersect_ranges_with_file(ranges: &RowRangeIndex, file: &DataFileMeta) -> Vec<RowRange> {
     match file.row_id_range() {
         None => Vec::new(),
-        Some((file_start, file_end)) => ranges
-            .iter()
-            .filter_map(|r| r.intersect_inclusive(file_start, file_end))
-            .collect(),
+        Some((file_start, file_end)) => ranges.intersected_ranges(file_start, file_end),
     }
 }
 
@@ -437,8 +435,8 @@ mod row_range_tests {
     fn test_intersect_ranges_with_file_partial_overlap() {
         // file row_id_range = [10, 19]
         let file = file_meta_with_row_id(Some(10), 10);
-        let result =
-            intersect_ranges_with_file(&[RowRange::new(5, 14), RowRange::new(18, 25)], &file);
+        let ranges = RowRangeIndex::create(vec![RowRange::new(5, 14), RowRange::new(18, 25)]);
+        let result = intersect_ranges_with_file(&ranges, &file);
         assert_eq!(result, vec![RowRange::new(10, 14), RowRange::new(18, 19)]);
     }
 
@@ -446,18 +444,17 @@ mod row_range_tests {
     fn test_intersect_ranges_with_file_no_overlap() {
         // file row_id_range = [10, 14]
         let file = file_meta_with_row_id(Some(10), 5);
-        assert!(
-            intersect_ranges_with_file(&[RowRange::new(0, 5), RowRange::new(20, 30)], &file)
-                .is_empty()
-        );
+        let ranges = RowRangeIndex::create(vec![RowRange::new(0, 5), RowRange::new(20, 30)]);
+        assert!(intersect_ranges_with_file(&ranges, &file).is_empty());
     }
 
     #[test]
     fn test_intersect_ranges_with_file_full_overlap() {
         // file row_id_range = [10, 14]
         let file = file_meta_with_row_id(Some(10), 5);
+        let ranges = RowRangeIndex::create(vec![RowRange::new(0, 100)]);
         assert_eq!(
-            intersect_ranges_with_file(&[RowRange::new(0, 100)], &file),
+            intersect_ranges_with_file(&ranges, &file),
             vec![RowRange::new(10, 14)]
         );
     }
@@ -465,7 +462,8 @@ mod row_range_tests {
     #[test]
     fn test_intersect_ranges_with_file_no_first_row_id() {
         let file = file_meta_with_row_id(None, 5);
-        assert!(intersect_ranges_with_file(&[RowRange::new(0, 100)], &file).is_empty());
+        let ranges = RowRangeIndex::create(vec![RowRange::new(0, 100)]);
+        assert!(intersect_ranges_with_file(&ranges, &file).is_empty());
     }
 
     #[test]

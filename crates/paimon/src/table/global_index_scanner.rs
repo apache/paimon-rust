@@ -774,8 +774,15 @@ pub(crate) async fn evaluate_global_index(
 }
 
 pub(super) enum ScalarSelection {
-    Ranges(Vec<RowRange>),
+    Ranges(RowRangeIndex),
     FileGroups(IndexRows),
+}
+
+impl ScalarSelection {
+    /// Reuse the normalized selection for manifest pruning, group pruning and split planning.
+    pub(super) fn from_ranges(ranges: Vec<RowRange>) -> Self {
+        Self::Ranges(RowRangeIndex::create(ranges))
+    }
 }
 
 pub(super) async fn evaluate_global_index_with_options(
@@ -788,10 +795,10 @@ pub(super) async fn evaluate_global_index_with_options(
         return Ok(None);
     };
     if limit == 0 {
-        return Ok(Some(ScalarSelection::Ranges(rows.ranges)));
+        return Ok(Some(ScalarSelection::from_ranges(rows.ranges)));
     }
     Ok(match rows.try_ranges(limit) {
-        Some(ranges) => Some(ScalarSelection::Ranges(ranges)),
+        Some(ranges) => Some(ScalarSelection::from_ranges(ranges)),
         // FAST candidates cannot safely prune groups outside index coverage.
         None if mode == GlobalIndexSearchMode::Fast => None,
         None => Some(ScalarSelection::FileGroups(rows)),
