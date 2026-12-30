@@ -1345,6 +1345,10 @@ impl DataEvolutionReader {
         let read_type = self.wide_file_read_type.clone();
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
+        let filter_after_merge = self
+            .predicates
+            .iter()
+            .any(|p| !matches!(p, Predicate::AlwaysTrue));
         let blob_as_descriptor = self.blob_as_descriptor;
         let blob_read_limiter = self.blob_read_limiter.clone();
         let batch_size = self.effective_batch_size();
@@ -1443,6 +1447,7 @@ impl DataEvolutionReader {
                             batch_size,
                             blob_as_descriptor,
                             blob_read_limiter.clone(),
+                            filter_after_merge,
                             source_parquet_read_budget.clone(),
                             Arc::clone(&table_options),
                             nested_enabled,
@@ -2242,6 +2247,7 @@ fn open_source_stream(
     batch_size: Option<usize>,
     blob_as_descriptor: bool,
     blob_read_limiter: BlobReadLimiter,
+    filter_after_merge: bool,
     parquet_read_budget: Option<Arc<ReadBudget>>,
     table_options: Arc<HashMap<String, String>>,
     nested_field_enabled: bool,
@@ -2300,6 +2306,7 @@ fn open_source_stream(
     )
     .with_batch_size(batch_size)
     .with_blob_as_descriptor(blob_as_descriptor)
+    .with_filter_after_merge(filter_after_merge)
     .with_blob_parallelism(blob_read_limiter.parallelism())
     .with_parquet_read_budget(parquet_read_budget)
     .with_table_options(table_options)
@@ -5488,6 +5495,71 @@ mod tests {
 
         data.extra_files.push("data.parquet.row".into());
         assert!(!supports(vec![data, blob]));
+    }
+
+    #[tokio::test]
+    async fn descriptor_merge_only_reuses_small_parquet_files_for_filtered_reads() {
+        use crate::io::metadata_cache::FormatKey;
+
+        let (_dir, table, splits) = blob_budget_fixture(false);
+        let table = table.copy_with_options(HashMap::from([(
+            "blob-as-descriptor".to_string(),
+            "true".to_string(),
+        )]));
+        let fields = table.schema().fields();
+        let cache = table
+            .file_io()
+            .file_format_metadata_cache()
+            .metadata_cache()
+            .unwrap();
+        for selected in [None, Some(2), Some(1)] {
+            // Use a separate file for the unfiltered scan so the filtered scan
+            // starts with a cold footer and needs no prior scalar-only query.
+            let split = &splits[usize::from(selected.is_none())];
+            let predicates = selected
+                .map(|id| {
+                    PredicateBuilder::new(fields)
+                        .equal("id", Datum::Int(id))
+                        .unwrap()
+                })
+                .into_iter()
+                .collect();
+            let batches = TableRead::new(
+                &table,
+                vec![fields[0].clone(), fields[2].clone()],
+                predicates,
+            )
+            .to_arrow(std::slice::from_ref(split))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+            let expected = selected.map_or_else(|| vec![1, 2], |id| vec![id]);
+            assert_eq!(collect_int_values(&batches, "id"), expected);
+            for (id, value) in expected
+                .into_iter()
+                .zip(collect_binary_values(&batches, "payload"))
+            {
+                if id == 1 {
+                    BlobDescriptor::deserialize(value.as_deref().unwrap()).unwrap();
+                } else {
+                    assert!(value.is_none());
+                }
+            }
+
+            let data = &split.data_files()[0];
+            let size = data.file_size as u64;
+            let reader = table
+                .file_io()
+                .new_input(&split.data_file_path(data))
+                .unwrap()
+                .reader_with_size(size)
+                .await
+                .unwrap();
+            let file = cache.format_file_key(&reader).unwrap();
+            let key = FormatKey::ParquetFile { file, size };
+            assert_eq!(cache.file_bytes(&key).is_some(), selected.is_some());
+        }
     }
 
     fn blob_budget_fixture(streaming: bool) -> (tempfile::TempDir, Table, [DataSplit; 2]) {

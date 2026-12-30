@@ -138,6 +138,7 @@ pub(crate) struct DataFileReader {
     read_type: Vec<DataField>,
     predicates: Vec<Predicate>,
     file_index_read_enabled: bool,
+    filter_after_merge: bool,
     row_filter_factory: Option<Arc<dyn crate::arrow::RowFilterFactory>>,
     blob_as_descriptor: bool,
     blob_parallelism: usize,
@@ -169,6 +170,7 @@ impl DataFileReader {
             read_type,
             predicates,
             file_index_read_enabled: false,
+            filter_after_merge: false,
             row_filter_factory: None,
             blob_as_descriptor: false,
             blob_parallelism: DEFAULT_BLOB_READ_PARALLELISM,
@@ -179,6 +181,11 @@ impl DataFileReader {
             mosaic_prefetch: MosaicPrefetchOptions::default(),
             read_timing: None,
         }
+    }
+
+    pub(super) fn with_filter_after_merge(mut self, enabled: bool) -> Self {
+        self.filter_after_merge = enabled;
+        self
     }
 
     pub(crate) fn with_blob_as_descriptor(mut self, blob_as_descriptor: bool) -> Self {
@@ -730,6 +737,7 @@ impl DataFileReader {
         let split = split.clone();
         let batch_size = self.batch_size;
         let blob_as_descriptor = self.blob_as_descriptor;
+        let filter_after_merge = self.filter_after_merge;
         let blob_parallelism = self.blob_parallelism;
         let parquet_read_budget = self.parquet_read_budget.clone();
         let table_options = Arc::clone(&self.table_options);
@@ -818,7 +826,10 @@ impl DataFileReader {
                 )?
             };
             let format_read_fields = configured_reader.read_fields;
-            let format_reader = configured_reader.reader;
+            let mut format_reader = configured_reader.reader;
+            if filter_after_merge {
+                format_reader.set_filter_after_merge();
+            }
             // The decoded batch is described by `format_read_fields`, so map
             // `read_type` onto *that* list: its entries carry the types the columns
             // actually come back as, which is what reconciling them needs.

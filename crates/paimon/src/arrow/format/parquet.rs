@@ -66,6 +66,7 @@ pub(crate) struct ParquetFormatReader {
     read_budget: Option<Arc<ReadBudget>>,
     page_index_enabled: bool,
     metadata_cache_enabled: bool,
+    filter_after_merge: bool,
 }
 
 impl Default for ParquetFormatReader {
@@ -74,6 +75,7 @@ impl Default for ParquetFormatReader {
             read_budget: None,
             page_index_enabled: true,
             metadata_cache_enabled: true,
+            filter_after_merge: false,
         }
     }
 }
@@ -89,6 +91,7 @@ impl ParquetFormatReader {
             page_index_enabled: core_options.parquet_filter_column_index_enabled()?,
             // Format-table files may be replaced in place.
             metadata_cache_enabled: !core_options.is_format_table(),
+            filter_after_merge: false,
         })
     }
 
@@ -1022,6 +1025,10 @@ fn dictionary_variant_metadata_schema(
 
 #[async_trait]
 impl FormatFileReader for ParquetFormatReader {
+    fn set_filter_after_merge(&mut self) {
+        self.filter_after_merge = true;
+    }
+
     fn supports_nested_projection(&self) -> bool {
         true
     }
@@ -1036,7 +1043,12 @@ impl FormatFileReader for ParquetFormatReader {
         row_selection: Option<Vec<RowRange>>,
     ) -> crate::Result<ArrowRecordBatchStream> {
         let mut shared_reader: Arc<dyn FileRead> = reader.into();
-        let small_file = if self.metadata_cache_enabled && row_selection.is_some() {
+        // Aligned column reads defer predicates until the merge. Reuse the
+        // same complete footer fetches without filtering the source itself.
+        let selective = self.filter_after_merge
+            || row_selection.is_some()
+            || predicates.is_some_and(|fp| !fp.predicates.is_empty());
+        let small_file = if self.metadata_cache_enabled && selective {
             SmallParquetFile::try_wrap(&shared_reader, file_size)
         } else {
             None
@@ -6772,6 +6784,123 @@ mod tests {
             ids.extend_from_slice(values.values());
         }
         assert_eq!(ids, [13, 42]);
+    }
+
+    #[tokio::test]
+    async fn parquet_merge_filter_reuses_complete_fetch_without_dropping_rows() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let mut reader = ParquetFormatReader::default();
+        reader.set_filter_after_merge();
+        let tracker =
+            TrackingFileRead::new(data.clone()).with_cache_key("storage-a\0merge.parquet");
+        for name in ["id", "value"] {
+            let batches = reader
+                .read_batch_stream(
+                    Box::new(tracker.clone()),
+                    data.len() as u64,
+                    &[int_field(name)],
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 64);
+            assert_eq!(batches[0].schema().field(0).name(), name);
+            assert_eq!(tracker.read_count(), 1);
+            assert_eq!(tracker.bytes_read(), data.len() as u64);
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_unfiltered_scans_do_not_admit_whole_files() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        for enabled in [false, true] {
+            let reader = ParquetFormatReader::with_options(
+                &HashMap::from([("data-evolution.enabled".to_string(), enabled.to_string())]),
+                None,
+            )
+            .unwrap();
+            let tracker =
+                TrackingFileRead::new(data.clone()).with_cache_key("storage-a\0projection.parquet");
+            for name in ["id", "value"] {
+                let batches = reader
+                    .read_batch_stream(
+                        Box::new(tracker.clone()),
+                        data.len() as u64,
+                        &[int_field(name)],
+                        None,
+                        Some(16),
+                        None,
+                    )
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 64);
+                assert_eq!(batches[0].schema().field(0).name(), name);
+            }
+            assert!(tracker.read_count() > 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn parquet_small_file_reuses_bytes_across_distinct_predicates() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(8, 64, EnabledStatistics::Chunk, false).await,
+        );
+        let reader = ParquetFormatReader::with_options(
+            &HashMap::from([("data-evolution.enabled".to_string(), "true".to_string())]),
+            None,
+        )
+        .unwrap();
+        let tracker =
+            TrackingFileRead::new(data.clone()).with_cache_key("storage-a\0filtered.parquet");
+        let fields = vec![int_field("id"), int_field("value")];
+        for id in [13, 42] {
+            let predicates = FilePredicates {
+                predicates: vec![id_leaf(PredicateOperator::Eq, vec![Datum::Int(id)])],
+                row_filter_factory: None,
+                file_fields: fields.clone(),
+            };
+            let batches = reader
+                .read_batch_stream(
+                    Box::new(tracker.clone()),
+                    data.len() as u64,
+                    &fields[..1],
+                    Some(&predicates),
+                    Some(16),
+                    None,
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            let result = batches
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_any()
+                        .downcast_ref::<Int32Array>()
+                        .unwrap()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(result, [id]);
+        }
+        assert_eq!(tracker.read_count(), 1);
+        assert_eq!(tracker.bytes_read(), data.len() as u64);
     }
 
     #[tokio::test]
