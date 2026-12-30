@@ -36,10 +36,11 @@ use crate::table::commit_message::CommitMessage;
 use crate::table::data_file_index_writer::FileIndexOptions;
 use crate::table::data_file_writer::DataFileWriter;
 use crate::table::deletion_vector_index;
+use crate::table::query_auth::QueryAuthGrant;
 use crate::table::source::{data_evolution_anchor_file, is_data_evolution_normal_file};
 use crate::table::stats_filter::group_by_overlapping_row_id;
 use crate::table::Table;
-use crate::table::{DataSplit, Plan, RowRange};
+use crate::table::{DataSplit, RowIdPlan, RowRange};
 use crate::Result;
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StructArray};
 use arrow_buffer::NullBuffer;
@@ -640,11 +641,17 @@ impl DataEvolutionDeleteWriter {
         self.prepare_commit_inner(None).await
     }
 
-    pub(super) async fn prepare_commit_with_plan(self, plan: &Plan) -> Result<Vec<CommitMessage>> {
+    pub(super) async fn prepare_commit_with_plan(
+        self,
+        plan: &RowIdPlan,
+    ) -> Result<Vec<CommitMessage>> {
         self.prepare_commit_inner(Some(plan)).await
     }
 
-    async fn prepare_commit_inner(mut self, captured: Option<&Plan>) -> Result<Vec<CommitMessage>> {
+    async fn prepare_commit_inner(
+        mut self,
+        captured: Option<&RowIdPlan>,
+    ) -> Result<Vec<CommitMessage>> {
         dedup_i64_in_place(&mut self.row_ids);
         if self.row_ids.is_empty() {
             self.table
@@ -657,7 +664,10 @@ impl DataEvolutionDeleteWriter {
 
         // A row filter or mask cannot authorize a physical file mutation.
         let (snapshot, plan) = match captured {
-            Some(plan) => authorize_row_id_plan(&self.table, plan).await?,
+            Some(routing) => {
+                let (snapshot, grant) = authorize_row_id_plan(&self.table, routing).await?;
+                (snapshot, routing.plan().clone().planned(grant))
+            }
             None => {
                 let mut read = self.table.new_read_builder();
                 if let Some(head) = self.snapshot.take() {
@@ -1130,9 +1140,40 @@ pub(super) struct RowIdFileIndex {
 }
 
 impl RowIdFileIndex {
-    pub(super) async fn load_plan(table: &Table, plan: &Plan) -> Result<Self> {
-        let (_, plan) = authorize_row_id_plan(table, plan).await?;
-        Self::from_splits(table.clone(), plan.splits())
+    pub(super) async fn load_plan(table: &Table, plan: &RowIdPlan) -> Result<Self> {
+        let (_, grant) = authorize_row_id_plan(table, plan).await?;
+        Self::from_groups(table.clone(), plan.groups(), grant)
+    }
+
+    /// The routing index already owns sorted, complete groups and their bounds.
+    pub(super) fn from_groups(
+        read_table: Table,
+        groups: &[(i64, i64, DataSplit)],
+        grant: Option<Arc<QueryAuthGrant>>,
+    ) -> Result<Self> {
+        let mut files = Vec::with_capacity(groups.len());
+        for (first, last, split) in groups {
+            let mut split = split.clone();
+            if grant.is_some() {
+                split = split.planned(grant.clone());
+            }
+            Self::check_grant(&read_table, &split)?;
+            files.push(FileRowRange {
+                first_row_id: *first,
+                last_row_id: *last,
+                row_count: split.data_files()[0].row_count,
+                partition: split.partition().to_serialized_bytes(),
+                bucket: split.bucket(),
+                snapshot_id: split.snapshot_id(),
+                files: split.data_files().to_vec(),
+                split,
+            });
+        }
+        Ok(Self { read_table, files })
+    }
+
+    pub(super) fn splits(&self) -> Vec<DataSplit> {
+        self.files.iter().map(|file| file.split.clone()).collect()
     }
 
     pub(super) async fn load(table: &Table, snapshot_id: Option<i64>) -> Result<Self> {
@@ -1160,18 +1201,23 @@ impl RowIdFileIndex {
         Self::from_splits(table.clone(), plan.splits())
     }
 
+    fn check_grant(read_table: &Table, split: &DataSplit) -> Result<()> {
+        if read_table.schema().core_options().query_auth_enabled()
+            && !split.query_auth_grant().is_some_and(|grant| {
+                grant.matches_table(read_table) && grant.is_unrestricted_whole_table()
+            })
+        {
+            return Err(super::query_auth::unsupported(
+                "row-ID updates require an unrestricted whole-table grant",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn from_splits(read_table: Table, splits: &[DataSplit]) -> Result<Self> {
         let mut file_index: Vec<FileRowRange> = Vec::new();
         for split in splits {
-            if read_table.schema().core_options().query_auth_enabled()
-                && !split.query_auth_grant().is_some_and(|grant| {
-                    grant.matches_table(&read_table) && grant.is_unrestricted_whole_table()
-                })
-            {
-                return Err(super::query_auth::unsupported(
-                    "row-ID updates require an unrestricted whole-table grant",
-                ));
-            }
+            Self::check_grant(&read_table, split)?;
             let partition_bytes = split.partition().to_serialized_bytes();
             let bucket = split.bucket();
             let snapshot_id = split.snapshot_id();
@@ -1280,8 +1326,9 @@ impl RowIdFileIndex {
 /// re-read to rediscover metadata already captured by the coordinator.
 pub(super) async fn authorize_row_id_plan(
     table: &Table,
-    plan: &Plan,
-) -> Result<(Option<Snapshot>, Plan)> {
+    routing: &RowIdPlan,
+) -> Result<(Option<Snapshot>, Option<Arc<QueryAuthGrant>>)> {
+    let plan = routing.plan();
     let required = table.schema().core_options().query_auth_enabled()
         || plan.splits().iter().any(DataSplit::query_auth_required);
     let grant = table.authorize_read(required, None).await?;
@@ -1298,7 +1345,6 @@ pub(super) async fn authorize_row_id_plan(
             "row-ID updates require an unrestricted whole-table grant",
         ));
     }
-    super::RowIdPlan::from_plan(plan.clone())?;
     if plan.splits().iter().any(|split| {
         split
             .query_auth_response()
@@ -1373,7 +1419,7 @@ pub(super) async fn authorize_row_id_plan(
             }
         }
     }
-    Ok((snapshot, plan.clone().planned(grant)))
+    Ok((snapshot, grant))
 }
 
 /// Dedicated column files can cross normal-file boundaries. They provide
