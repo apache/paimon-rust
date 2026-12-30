@@ -82,6 +82,16 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
                 operation(invalid)
     groups = routing.groups()
     assert len(groups) == 2
+    assert routing.first_row_ids() == [0, 2]
+    assert len(routing.group_plan(1, 2)) == 1
+    assert len(routing.group_plan(2, 2)) == 0
+    with pytest.raises(IndexError):
+        routing.group_plan(0, 3)
+    split = groups[1][2]
+    names = {file.file_name for file in split.data_files()}
+    assert routing.for_split(split.partition_bytes(), split.bucket(), names).first_row_ids() == [2]
+    with pytest.raises(ValueError, match="complete captured"):
+        routing.for_split(split.partition_bytes(), split.bucket(), set())
     with pytest.raises(IndexError):
         routing.for_group(len(routing))
     workers = [pickle.loads(pickle.dumps(routing.for_group(i))) for i in range(len(routing))]

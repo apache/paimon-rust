@@ -3670,6 +3670,51 @@ impl PyCommitMessage {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    /// Import edited Python file metadata without framing and parsing a v14 body.
+    /// Only the data increment is accepted by the PyPaimon file-store adapter.
+    #[staticmethod]
+    #[pyo3(signature = (partition, bucket, data, indexes, *, total_buckets, check_from_snapshot))]
+    fn _from_file_rows(
+        partition: &Bound<'_, PyBytes>,
+        bucket: i32,
+        data: [Vec<Bound<'_, PyBytes>>; 3],
+        indexes: [Vec<Bound<'_, PyBytes>>; 2],
+        total_buckets: Option<i32>,
+        check_from_snapshot: Option<i64>,
+    ) -> PyResult<Self> {
+        use paimon::spec::{BinaryRow, DataFileMeta, DataFileMetaRowLayout, IndexFileMeta};
+        let partition = partition.as_bytes();
+        BinaryRow::from_serialized_bytes(partition).map_err(to_py_err)?;
+        let files = |rows: Vec<Bound<'_, PyBytes>>| {
+            rows.into_iter()
+                .map(|row| {
+                    DataFileMeta::from_serialized_row_data(
+                        row.as_bytes(),
+                        DataFileMetaRowLayout::CURRENT,
+                    )
+                    .map_err(to_py_err)
+                })
+                .collect::<PyResult<Vec<_>>>()
+        };
+        let index_files = |rows: Vec<Bound<'_, PyBytes>>| {
+            rows.into_iter()
+                .map(|row| {
+                    IndexFileMeta::from_serialized_row_data(row.as_bytes()).map_err(to_py_err)
+                })
+                .collect::<PyResult<Vec<_>>>()
+        };
+        let [added, deleted, changelog] = data;
+        let [index_adds, index_deletes] = indexes;
+        let mut message = CommitMessage::new(partition.to_vec(), bucket, files(added)?);
+        message.deleted_files = files(deleted)?;
+        message.new_changelog_files = files(changelog)?;
+        message.new_index_files = index_files(index_adds)?;
+        message.deleted_index_files = index_files(index_deletes)?;
+        message.total_buckets = total_buckets;
+        message.check_from_snapshot = check_from_snapshot;
+        Ok(Self::new(message))
+    }
+
     /// Decode a Java body independently of a table or write builder.
     #[staticmethod]
     #[pyo3(signature = (data, *, version=COMMIT_MESSAGE_SERIALIZER_VERSION))]

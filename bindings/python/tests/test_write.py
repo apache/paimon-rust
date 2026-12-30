@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog
+from pypaimon_rust import CommitMessage, PaimonCatalog
 from pypaimon_rust.datafusion import SQLContext
 
 # The table created by _make_empty_table is (id INT, name STRING). Paimon INT maps
@@ -46,6 +46,35 @@ def _make_empty_table(warehouse):
 
 def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
+
+
+def test_import_commit_file_rows():
+    partition = bytes(12)
+    empty = ([], [], [])
+    indexes = ([], [])
+    message = CommitMessage._from_file_rows(
+        partition, 3, empty, indexes, total_buckets=5, check_from_snapshot=7)
+    restored = CommitMessage.deserialize(message.serialize())
+    assert restored.partition() == partition
+    assert restored.bucket() == 3
+    assert restored.total_buckets() == 5
+    assert restored.check_from_snapshot() == 7
+    assert restored.is_empty()
+    for files, index in [(([b"bad"], [], []), indexes), (empty, ([], [b"bad"]))]:
+        with pytest.raises(ValueError):
+            CommitMessage._from_file_rows(
+                partition, 3, files, index, total_buckets=None, check_from_snapshot=None)
+
+
+def test_pandas_write_layout_tracks_routing_and_delete_fields(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, seq BIGINT, op STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket' = '2', 'sequence.field' = 'seq', 'rowkind.field' = 'op')")
+    table = _get_table(str(tmp_path))
+    assert table._pandas_write_layout() == (["id", "op"], ["id", "seq"])
+    assert table.copy({"ignore-delete": "true"})._pandas_write_layout() == (["id", "op"], [])
 
 
 @pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
