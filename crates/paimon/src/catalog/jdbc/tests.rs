@@ -89,7 +89,7 @@ async fn database_properties_reload_and_catalog_key_isolation() {
     assert_eq!(db.options["owner"], "a'b");
     assert_eq!(
         db.options["location"],
-        format!("{}/db'1.db", catalog.warehouse())
+        dir.path().join("warehouse/db'1.db").to_str().unwrap()
     );
     assert!(!db.options.contains_key("exists"));
     catalog

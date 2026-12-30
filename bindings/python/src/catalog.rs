@@ -135,35 +135,17 @@ impl PaimonCatalog {
         self.catalog.as_any()?.downcast_ref::<FileSystemCatalog>()
     }
 
-    fn warehouse(&self) -> Option<&str> {
+    fn uses_filesystem_metadata(&self) -> bool {
         #[cfg(feature = "jdbc")]
-        if let Some(jdbc) = self.as_jdbc() {
-            return Some(jdbc.warehouse());
+        if self.as_jdbc().is_some() {
+            return true;
         }
-        self.as_filesystem().map(FileSystemCatalog::warehouse)
+        self.as_filesystem().is_some()
     }
 
     pub(crate) fn filesystem(&self) -> PyResult<&FileSystemCatalog> {
         self.as_filesystem()
             .ok_or_else(|| PyNotImplementedError::new_err("Expected a filesystem catalog"))
-    }
-
-    pub(crate) fn restore_warehouse_table(
-        &self,
-        id: Identifier,
-        location: String,
-        schema: paimon::spec::TableSchema,
-        branch: String,
-    ) -> PyResult<paimon::Table> {
-        #[cfg(feature = "jdbc")]
-        if let Some(jdbc) = self.as_jdbc() {
-            return jdbc
-                .table_from_resolved_schema(id, location, schema, branch)
-                .map_err(to_catalog_py_err);
-        }
-        self.filesystem()?
-            .table_from_resolved_schema(id, location, schema, branch)
-            .map_err(to_catalog_py_err)
     }
 
     fn filesystem_table(
@@ -184,10 +166,11 @@ impl PaimonCatalog {
         // Keep the original absolute file URI at the Python boundary. The
         // filesystem uses a decoded root and resolves relative roots itself.
         let root = self.options.get("warehouse")?;
-        if !root.starts_with("file:/") || !root.contains('%') {
+        if !root.starts_with("file:/") || !root.contains('%') || !self.uses_filesystem_metadata() {
             return None;
         }
-        let suffix = location.strip_prefix(self.warehouse()?.trim_end_matches('/'))?;
+        let decoded = file_uri_path(root.clone()).ok()?;
+        let suffix = location.strip_prefix(decoded.trim_end_matches('/'))?;
         Some(format!("{}{suffix}", root.trim_end_matches('/')))
     }
 
@@ -219,24 +202,16 @@ impl PaimonCatalog {
 
 fn build_paimon_catalog(catalog_options: Properties) -> PyResult<Arc<dyn Catalog>> {
     let mut catalog_options = complete_storage_options(catalog_options);
-    if matches!(
-        catalog_options.get("metastore").map(String::as_str),
-        None | Some("filesystem" | "jdbc")
-    ) {
+    let kind = match catalog_options.get("metastore").map(String::as_str) {
+        None | Some("filesystem") => Some("Filesystem"),
+        Some("jdbc") => Some("JDBC"),
+        _ => None,
+    };
+    if let Some(kind) = kind {
         let warehouse = catalog_options
             .remove("warehouse")
             .filter(|p| !p.is_empty())
-            .ok_or_else(|| {
-                let kind = if catalog_options
-                    .get("metastore")
-                    .is_some_and(|v| v == "jdbc")
-                {
-                    "JDBC"
-                } else {
-                    "Filesystem"
-                };
-                PyValueError::new_err(format!("{kind} catalog requires a warehouse"))
-            })?;
+            .ok_or_else(|| PyValueError::new_err(format!("{kind} catalog requires a warehouse")))?;
         catalog_options.insert("warehouse".to_owned(), file_uri_path(warehouse)?);
     }
     runtime()
@@ -449,7 +424,9 @@ impl PaimonCatalog {
             return PyTable::from_rest(py, slf, metadata, None);
         }
         let catalog = slf.get();
-        if catalog.warehouse().is_some() && catalog.options.contains_key("scan.fallback-branch") {
+        if catalog.uses_filesystem_metadata()
+            && catalog.options.contains_key("scan.fallback-branch")
+        {
             return Err(PyValueError::new_err(
                 "Unsupported CoreOption scan.fallback-branch",
             ));
@@ -518,13 +495,13 @@ impl PaimonCatalog {
             return Ok(view.unwrap_or(table));
         }
         let (id, branch) = resolved_table_identifier(&identifier.0, branch)?;
-        let table = slf.get().restore_warehouse_table(
+        PyTable::from_catalog_schema(
+            slf,
             id,
             file_uri_path(location)?,
             decode(schema_json)?,
             branch,
-        )?;
-        Ok(PyTable::from_catalog(table, slf))
+        )
     }
 
     #[pyo3(signature = (max_results=None, page_token=None, database_name_pattern=None))]
@@ -740,7 +717,7 @@ impl PaimonCatalog {
         partition_name_pattern: Option<&str>,
     ) -> PyResult<Page<PyPartition>> {
         let id = identifier.into_table()?;
-        if self.warehouse().is_some() {
+        if self.uses_filesystem_metadata() {
             if partition_name_pattern.is_some() {
                 return Err(PyNotImplementedError::new_err(
                     "Filesystem catalog does not support partition name patterns.",

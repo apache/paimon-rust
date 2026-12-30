@@ -455,7 +455,7 @@ def test_jdbc_catalog_round_trip(tmp_path):
     catalog.create_table("d.t", json.dumps(dict(fields=fields, primaryKeys=[],
                                                 partitionKeys=[], options={"bucket": "-1"})))
     table = catalog.get_table("d.t")
-    assert table.location() == catalog.get_table_path("d.t")
+    assert table.location() == catalog.get_table_path("d.t") == options["warehouse"] + "/d.db/t"
     write = table.new_batch_write_builder()
     writer = write.new_write()
     try:
@@ -465,12 +465,18 @@ def test_jdbc_catalog_round_trip(tmp_path):
         writer.close()
     reloaded = PaimonCatalog(options)
     reloaded.alter_table("d.t", json.dumps([dict(action="setOption", key="k", value="v")]))
+    resolved = reloaded.table_from_resolved_schema("d.t", table.location(), table.schema_json())
     restored = pickle.loads(pickle.dumps(table))
-    assert json.loads(restored.schema_json())["id"] == 0
+    for captured in (resolved, restored):
+        assert captured.location() == table.location()
+        assert json.loads(captured.schema_json())["id"] == 0
     read = restored.new_read_builder()
     batches = read.new_read().read_arrow(read.new_scan().plan().splits())
     assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1, 2]
     change = json.dumps([dict(action="setOption", key="k", value="updated")])
+    historical = pickle.loads(pickle.dumps(resolved.copy({"scan.snapshot-id": "1"})))
+    with pytest.raises(ValueError, match="historical"):
+        historical.schema_manager().commit_changes(change)
     restored.schema_manager().commit_changes(change)
     with sqlite3.connect(db) as connection:
         assert connection.execute(

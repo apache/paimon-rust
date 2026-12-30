@@ -35,7 +35,7 @@ use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::commit_callback::PyManifestEntry;
 use crate::context::complete_storage_options;
-use crate::error::to_py_err;
+use crate::error::{to_catalog_py_err, to_py_err};
 use crate::partition::PyPartitionStat;
 use crate::read::PyReadBuilder;
 use crate::schema::PyTableSchema;
@@ -192,6 +192,35 @@ impl PyTable {
         }
     }
 
+    pub(crate) fn from_catalog_schema(
+        catalog: Py<PaimonCatalog>,
+        id: Identifier,
+        location: String,
+        schema: TableSchema,
+        branch: String,
+    ) -> PyResult<Self> {
+        let owner = catalog.get();
+        #[cfg(feature = "jdbc")]
+        if let Some(jdbc) = owner.as_jdbc() {
+            let table = jdbc
+                .table_from_resolved_schema(id, location, schema, branch)
+                .map_err(to_catalog_py_err)?;
+            return Ok(Self::from_catalog(table, catalog));
+        }
+        let table = if let Some(hive) = owner.as_hive() {
+            let io =
+                paimon::table::internal::hive_table_file_io(hive, &location).map_err(to_py_err)?;
+            paimon::Table::from_resolved_schema(io, id, location, schema, branch)
+                .map_err(to_py_err)?
+        } else {
+            owner
+                .filesystem()?
+                .table_from_resolved_schema(id, location, schema, branch)
+                .map_err(to_catalog_py_err)?
+        };
+        Ok(Self::from_catalog(table, catalog))
+    }
+
     pub(crate) fn from_rest(
         py: Python<'_>,
         catalog: Py<PaimonCatalog>,
@@ -337,17 +366,7 @@ impl PyTable {
                 options,
             } => {
                 if let Some(catalog) = catalog {
-                    let table = if let Some(hive) = catalog.get().as_hive() {
-                        let io = paimon::table::internal::hive_table_file_io(hive, &location)
-                            .map_err(to_py_err)?;
-                        paimon::table::Table::from_resolved_schema(io, id, location, schema, branch)
-                            .map_err(to_py_err)?
-                    } else {
-                        catalog
-                            .get()
-                            .restore_warehouse_table(id, location, schema, branch)?
-                    };
-                    Self::from_catalog(table, catalog)
+                    Self::from_catalog_schema(catalog, id, location, schema, branch)?
                 } else {
                     Self::from_path_schema(id, location, schema, branch, options)?
                 }

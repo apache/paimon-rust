@@ -154,20 +154,18 @@ impl JdbcCatalog {
         })
     }
 
-    pub fn warehouse(&self) -> &str {
-        self.fs.warehouse()
-    }
-
-    /// Shared storage for table schemas, data and snapshots.
-    pub fn file_io(&self) -> &crate::io::FileIO {
-        self.fs.file_io()
-    }
-
     pub fn catalog_key(&self) -> &str {
         &self.key
     }
 
+    /// Shared storage for table schemas, data and snapshots.
+    #[cfg(feature = "internal-api")]
+    pub fn file_io(&self) -> &crate::io::FileIO {
+        self.fs.file_io()
+    }
+
     /// Restore a table captured by a worker without replacing its selected schema.
+    #[cfg(feature = "internal-api")]
     pub fn table_from_resolved_schema(
         &self,
         id: Identifier,
