@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import pickle
+import struct
 from pathlib import Path
 
 import pyarrow as pa
@@ -251,8 +252,15 @@ def test_static_deserialize_checks_version_and_payload():
             CommitMessage.deserialize(invalid)
     message = CommitMessage.deserialize(body)
     assert message.is_empty()
+    assert CommitMessage._non_empty_mask([message]) == [False]
     assert message.partition() == bytes(12)
     assert (message.bucket(), message.total_buckets(), message.check_from_snapshot()) == (3, None, 7)
+    # Replace one empty list in the Java fixture with a malformed file or index row.
+    increment = 4 + len(message.partition()) + 4 + 1
+    for offset in (increment, increment + 3 * 4):
+        invalid = body[:offset] + struct.pack(">ii", 1, 3) + b"bad" + body[offset + 4:]
+        with pytest.raises(ValueError):
+            CommitMessage.deserialize(invalid)
     assert message.new_files_increment().is_empty()
     assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage
@@ -877,6 +885,27 @@ def test_commit_callback_bridge_preserves_error_and_publication(tmp_path, stream
     assert _rows(table) == [1]
     assert table.latest_snapshot().id() == 1
     commit.close()
+
+
+def test_commit_context_and_pinned_mutation_plan(tmp_path):
+    table = _table(tmp_path, options={
+        'row-tracking.enabled': 'true', 'data-evolution.enabled': 'true'})
+    empty = table.new_read_builder().with_snapshot(None)
+    builder = table.new_batch_write_builder()
+    commit = builder.new_commit()
+    ids = []
+    commit.add_commit_callback(lambda context: ids.append(context.snapshot_id))
+    commit.commit(_prepare(builder, [1, 2], [10, 20]))
+    commit.close()
+    assert ids == [1]
+    plan = empty.new_scan().plan_all()
+    assert plan.snapshot() is None and plan.snapshot_id() is None and len(plan) == 0
+    captured = table.new_read_builder().with_snapshot(table.latest_snapshot())
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(_prepare(builder, [3], [30]))
+    plan = captured.new_scan().plan_all()
+    assert plan.snapshot().id() == plan.snapshot_id() == 1
+    assert len(plan) == 1
 
 
 def test_commit_callback_rejects_non_callable_before_publication(tmp_path):

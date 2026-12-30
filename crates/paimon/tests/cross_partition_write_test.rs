@@ -245,6 +245,26 @@ async fn merge_engines_route_updates_like_java_after_restart() {
 }
 
 #[tokio::test]
+async fn chunked_first_row_write_counts_only_routed_rows() {
+    let table = table(false, &[("merge-engine", "first-row")]).await;
+    write_batch(&table, &batch(&[("t", "a", 1, 10)])).await;
+    let mut writer = table.new_write_builder().new_write().unwrap();
+    let mixed = batch(&[("t", "b", 1, 20), ("t", "b", 2, 30)]);
+    let bad = mixed.project(&[0, 1, 2]).unwrap();
+
+    let error = writer
+        .write_arrow(&[mixed.slice(0, 1), bad.clone()], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("field count"), "{error}");
+    assert!(writer.prepare_commit().await.unwrap().is_empty());
+
+    let error = writer.write_arrow(&[mixed, bad], None).await.unwrap_err();
+    assert!(error.to_string().contains("field count"), "{error}");
+    assert!(writer.prepare_commit().await.is_err());
+}
+
+#[tokio::test]
 async fn historical_read_views_restore_the_latest_global_key_locations() {
     for engine in ["deduplicate", "first-row", "partial-update", "aggregation"] {
         for captured_empty in [false, true] {

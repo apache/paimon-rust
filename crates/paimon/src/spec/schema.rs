@@ -1088,6 +1088,32 @@ impl TableSchema {
         self.time_millis
     }
 
+    /// Extra columns required for partition and bucket routing of partial writes.
+    pub fn write_routing_columns(&self) -> Vec<String> {
+        let mut names = self.partition_keys.clone();
+        if self.core_options().bucket() > 1 {
+            names.extend(self.bucket_keys());
+        }
+        names
+    }
+
+    /// A deduplicating DELETE can omit non-key values except on cross-partition tables.
+    pub fn delete_required_fields(&self) -> crate::Result<Option<Vec<String>>> {
+        let options = self.core_options();
+        if self.primary_keys.is_empty()
+            || options.merge_engine()? != MergeEngine::Deduplicate
+            || self
+                .partition_keys
+                .iter()
+                .any(|key| !self.primary_keys.contains(key))
+        {
+            return Ok(None);
+        }
+        let mut fields = self.primary_keys.clone();
+        fields.extend(options.sequence_fields().into_iter().map(str::to_owned));
+        Ok(Some(fields))
+    }
+
     /// Compute the effective bucket key columns.
     ///
     /// Priority: explicit `bucket-key` option > primary keys > all non-partition fields.
@@ -1410,12 +1436,14 @@ fn rename_in_keys(keys: &mut [String], old: &str, new: &str) {
 /// the blank ones skipped by `CoreOptions::bucket_key`.
 fn rewrite_bucket_keys(value: &mut String, keys: &[String]) -> crate::Result<()> {
     let mut entries: Vec<_> = value.split(',').collect();
-    let non_empty = entries.iter_mut().filter(|entry| !entry.trim().is_empty());
+    let non_empty = entries
+        .iter_mut()
+        .filter(|entry| !java_trim(entry).is_empty());
     for (entry, name) in non_empty.zip(keys) {
-        if entry.trim() == name {
+        if java_trim(entry) == name {
             continue;
         }
-        if name.is_empty() || name.contains(',') || name.trim() != name {
+        if name.is_empty() || name.contains(',') || java_trim(name) != name {
             return Err(crate::Error::ConfigInvalid {
                 message: format!("Cannot represent column '{name}' in '{BUCKET_KEY_OPTION}'."),
             });
@@ -8591,6 +8619,87 @@ mod tests {
             .unwrap();
         assert_eq!(renamed.bucket_keys(), ["a", "c"]);
         assert_eq!(renamed.options()[BUCKET_KEY_OPTION], " a , ,c");
+    }
+
+    #[test]
+    fn test_bucket_key_parsing_follows_java_trim_and_whitespace() {
+        let options = |value: &str| HashMap::from([("bucket-key".to_string(), value.to_string())]);
+        // Java String.trim() strips U+0000..=U+0020 (e.g. U+001C) but keeps NBSP.
+        assert_eq!(
+            CoreOptions::new(&options("a,\u{001c}b")).bucket_key(),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(
+            CoreOptions::new(&options("\u{00a0}b")).bucket_key(),
+            Some(vec!["\u{00a0}b".to_string()])
+        );
+        // Java StringUtils.isNullOrWhitespaceOnly uses Character.isWhitespace:
+        // U+001C and U+2003 count as whitespace, NBSP does not.
+        assert_eq!(CoreOptions::new(&options("\u{001c}")).bucket_key(), None);
+        assert_eq!(CoreOptions::new(&options("\u{2003}")).bucket_key(), None);
+        assert_eq!(
+            CoreOptions::new(&options("\u{00a0}")).bucket_key(),
+            Some(vec!["\u{00a0}".to_string()])
+        );
+        // The whole-value blank check runs before per-entry String.trim().
+        assert_eq!(
+            CoreOptions::new(&options("\u{2003},b")).bucket_key(),
+            Some(vec!["\u{2003}".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_bucket_key_rename_and_binding_follow_java_trim() {
+        use crate::spec::SchemaChange;
+
+        // A rename target that Java String.trim() would shorten cannot be
+        // represented in bucket-key without binding a different column.
+        let schema = Schema::builder()
+            .column("a", DataType::Int(IntType::new()))
+            .column("b", DataType::Int(IntType::new()))
+            .column("other", DataType::Int(IntType::new()))
+            .option("bucket", "4")
+            .option("bucket-key", "a, b")
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        let err = table
+            .apply_changes(vec![SchemaChange::rename_column(
+                "b".into(),
+                "\u{001c}other".into(),
+            )])
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::ConfigInvalid { .. }), "{err:?}");
+
+        // NBSP is not trimmed by Java String.trim(): the entry binds '\u{00a0}b',
+        // and renaming 'b' must not rewrite it.
+        let schema = Schema::builder()
+            .column("b", DataType::Int(IntType::new()))
+            .column("\u{00a0}b", DataType::Int(IntType::new()))
+            .option("bucket", "4")
+            .option("bucket-key", "\u{00a0}b")
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        assert_eq!(table.bucket_keys(), ["\u{00a0}b".to_string()]);
+        let renamed = table
+            .apply_changes(vec![SchemaChange::rename_column("b".into(), "c".into())])
+            .unwrap();
+        assert_eq!(renamed.options()[BUCKET_KEY_OPTION], "\u{00a0}b");
+        assert_eq!(renamed.bucket_keys(), ["\u{00a0}b".to_string()]);
+
+        // Leading U+001C resolves to 'b' in Java, so the option binds 'b'.
+        let schema = Schema::builder()
+            .column("a", DataType::Int(IntType::new()))
+            .column("b", DataType::Int(IntType::new()))
+            .option("bucket", "4")
+            .option("bucket-key", "a,\u{001c}b")
+            .build()
+            .unwrap();
+        assert_eq!(
+            TableSchema::new(0, &schema).bucket_keys(),
+            ["a".to_string(), "b".to_string()]
+        );
     }
 
     #[test]

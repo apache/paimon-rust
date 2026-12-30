@@ -25,9 +25,9 @@ use crate::arrow::partition::partition_array;
 use crate::resource::ResourceContext;
 use crate::spec::PartitionComputer;
 use crate::spec::{
-    first_row_supports_changelog_producer, BinaryRow, ChangelogProducer, CoreOptions, DataField,
-    DataType, MergeEngine, PartialUpdateConfig, RowKind, RowKindFilter, EMPTY_SERIALIZED_ROW,
-    POSTPONE_BUCKET, VALUE_KIND_FIELD_NAME,
+    first_row_supports_changelog_producer, AggregationConfig, BinaryRow, ChangelogProducer,
+    CoreOptions, DataField, DataType, MergeEngine, PartialUpdateConfig, RowKind, RowKindFilter,
+    EMPTY_SERIALIZED_ROW, POSTPONE_BUCKET, VALUE_KIND_FIELD_NAME,
 };
 use crate::table::bucket_assigner::{BatchAssignOutput, BucketAssignerEnum, PartitionBucketKey};
 use crate::table::bucket_assigner_constant::ConstantBucketAssigner;
@@ -153,7 +153,9 @@ impl FileWriter {
 ///
 /// Call `prepare_commit()` to close all writers and collect
 /// `CommitMessage`s for use with `TableCommit`.
-/// A failed write discards pending output; create a new `TableWrite` before retrying.
+/// Input validation errors can be recoverable before a call accepts any rows.
+/// Routing or write failures, including rejection of a later batch after accepting
+/// rows in the same call, discard all pending output and require a new `TableWrite`.
 ///
 /// Reference: [pypaimon BatchTableWrite](https://github.com/apache/paimon/blob/master/paimon-python/pypaimon/write/table_write.py)
 pub struct TableWrite {
@@ -942,11 +944,15 @@ impl TableWrite {
         if let Some(writer) = self.format_writer.as_mut() {
             return writer.write_batches(std::slice::from_ref(batch)).await;
         }
+        self.write_arrow_batch_inner(batch).await.map(|_| ())
+    }
+
+    async fn write_arrow_batch_inner(&mut self, batch: &RecordBatch) -> Result<bool> {
         self.ensure_active()?;
         let filtered = self.filter_write_input(batch)?;
         let input = filtered.as_ref().unwrap_or(batch);
         let Some(batch) = self.normalize_filtered_write_batch(input)? else {
-            return Ok(());
+            return Ok(false);
         };
         let routing = self.normalize_automatic_routing_input(input)?;
         self.written = true;
@@ -958,9 +964,285 @@ impl TableWrite {
                 return Err(error);
             }
         };
+        if grouped.is_empty() {
+            return Ok(false);
+        }
         for ((partition_bytes, bucket), sub_batch) in grouped {
             self.write_bucket(partition_bytes, bucket, sub_batch)
                 .await?;
+        }
+        Ok(true)
+    }
+
+    /// Write DELETE markers for rows in `batch`. Rows are routed to the correct
+    /// partition and bucket according to the table's bucket assigner.
+    ///
+    /// Partition keys are encoded canonically from the Arrow column values (matching
+    /// [`Self::write_arrow_batch`]). When deleting rows scanned from fixed-bucket
+    /// splits whose manifest entries may use non-canonical `BinaryRow` partition
+    /// encodings, use [`Self::delete_from_bucket`] with the split's raw partition bytes.
+    ///
+    /// Note on `merge-engine=partial-update` / `aggregation` (`remove-record-on-delete=true`):
+    /// Matching Java `MergeTreeWriter`, flushing a DELETE and a subsequent write for the same
+    /// key in the same write buffer collapses them via the merge function; prepare/commit
+    /// separately before reinserting. For `partial-update`, `PartialUpdateMergeFunction`
+    /// initializes row state from the DELETE record (`initRow`), so set nullable non-key,
+    /// non-sequence payload columns to `NULL` while preserving primary keys and `sequence.field`
+    /// values if subsequent partial-column reinserts before full compaction must not resurrect
+    /// old values.
+    ///
+    /// Note on postpone-bucket tables (`bucket = -2`): DELETE markers are written to the postpone
+    /// bucket and become visible on standard scans only after postpone-bucket compaction/re-bucketing,
+    /// matching [`Self::write_arrow_batch`].
+    pub async fn delete_arrow_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.validate_delete_supported()?;
+        let tagged = Self::add_per_row_value_kind_column(
+            batch,
+            vec![RowKind::Delete.to_value(); batch.num_rows()],
+        )?;
+        self.write_arrow_batch(&tagged).await
+    }
+
+    /// Write DELETE markers for rows in `batch` whose bucket was precomputed upstream.
+    ///
+    /// Partition keys are encoded canonically from the Arrow column values. See
+    /// [`Self::delete_arrow_batch`] for `partial-update` / `aggregation` semantics
+    /// and [`Self::delete_from_bucket`] when preserving raw source-split partition bytes.
+    pub async fn delete_arrow_batch_with_bucket(
+        &mut self,
+        batch: &RecordBatch,
+        bucket: i32,
+    ) -> Result<()> {
+        self.validate_delete_supported()?;
+        let tagged = Self::add_per_row_value_kind_column(
+            batch,
+            vec![RowKind::Delete.to_value(); batch.num_rows()],
+        )?;
+        self.write_precomputed_bucket(&tagged, bucket)
+            .await
+            .map(|_| ())
+    }
+
+    /// Write DELETE markers for rows read from one fixed-bucket source split.
+    /// `partition` is the serialized `BinaryRow` from the source split, not a path.
+    /// Every row is verified to route back to `(partition, bucket)` before writing.
+    ///
+    /// See [`Self::delete_arrow_batch`] for `partial-update` / `aggregation` semantics.
+    pub async fn delete_from_bucket(
+        &mut self,
+        batch: &RecordBatch,
+        partition: &[u8],
+        bucket: i32,
+    ) -> Result<()> {
+        self.validate_delete_supported()?;
+        self.validate_fixed_delete_bucket(bucket)?;
+        let expected_partition = if self.partition_keys.is_empty() {
+            if partition != EMPTY_SERIALIZED_ROW.as_slice() {
+                return Err(crate::Error::DataInvalid {
+                    message: "DELETE input does not belong to its source partition and bucket"
+                        .into(),
+                    source: None,
+                });
+            }
+            EMPTY_SERIALIZED_ROW.clone()
+        } else {
+            if partition.len() < 4 || !(partition.len() - 4).is_multiple_of(8) {
+                return Err(crate::Error::DataInvalid {
+                    message: format!(
+                        "Invalid serialized DELETE source partition length: {} bytes",
+                        partition.len()
+                    ),
+                    source: None,
+                });
+            }
+            let map_invalid_partition = |error: crate::Error| match error {
+                crate::Error::DataInvalid { .. } | crate::Error::Unsupported { .. } => error,
+                other => crate::Error::DataInvalid {
+                    message: format!("Invalid serialized DELETE source partition: {other}"),
+                    source: None,
+                },
+            };
+            let partition_fields = self.table.schema().partition_fields();
+            let source_row =
+                BinaryRow::from_serialized_bytes(partition).map_err(&map_invalid_partition)?;
+            if source_row.arity() as usize != partition_fields.len() {
+                return Err(crate::Error::DataInvalid {
+                    message: "DELETE input does not belong to its source partition and bucket"
+                        .into(),
+                    source: None,
+                });
+            }
+            for (index, field) in partition_fields.iter().enumerate() {
+                let reserved = BinaryRow::reserved_bytes(field.data_type());
+                if reserved > 0 && source_row.is_null_at(index) {
+                    let raw = source_row.get_long(index).map_err(&map_invalid_partition)? as u64;
+                    if raw != 0 {
+                        let offset = (raw >> 32) as usize;
+                        if (raw as u32) != 0
+                            || offset
+                                .checked_add(reserved)
+                                .is_none_or(|end| end > source_row.data().len())
+                        {
+                            return Err(crate::Error::DataInvalid {
+                                message: "Invalid serialized DELETE source partition".into(),
+                                source: None,
+                            });
+                        }
+                    }
+                }
+            }
+            super::key_normalization::canonical_partition_key(&source_row, &partition_fields)
+                .map_err(&map_invalid_partition)?
+        };
+        let tagged = Self::add_per_row_value_kind_column(
+            batch,
+            vec![RowKind::Delete.to_value(); batch.num_rows()],
+        )?;
+        let Some(normalized) = self.normalize_write_batch(&tagged)? else {
+            if batch.num_rows() == 0 {
+                return Ok(());
+            }
+            return Err(crate::Error::DataInvalid {
+                message: "DELETE normalization discarded input rows".into(),
+                source: None,
+            });
+        };
+        if normalized.num_rows() != batch.num_rows() {
+            return Err(crate::Error::DataInvalid {
+                message: "DELETE normalization discarded input rows".into(),
+                source: None,
+            });
+        }
+        let routes = self
+            .bucket_assigner
+            .assign_batch(&normalized, &self.write_fields)
+            .await?;
+        if routes.buckets.iter().any(|&b| b != bucket)
+            || routes
+                .partition_bytes
+                .iter()
+                .any(|p| p != &expected_partition)
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "DELETE input does not belong to its source partition and bucket".into(),
+                source: None,
+            });
+        }
+        self.write_partition_bucket_batch(partition.to_vec(), bucket, normalized)
+            .await
+    }
+
+    fn validate_delete_supported(&self) -> Result<()> {
+        self.ensure_active()?;
+        if self.format_writer.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported for format tables".into(),
+            });
+        }
+        if self.is_overwrite {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported on an overwrite TableWrite".into(),
+            });
+        }
+        if self.primary_key_indices.is_empty() {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE requires a primary-key table".into(),
+            });
+        }
+        if matches!(self.bucket_assigner, BucketAssignerEnum::CrossPartition(_)) {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported for cross-partition dynamic bucket tables".into(),
+            });
+        }
+        if self.row_kind_generator.is_some() {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported when rowkind.field is configured".into(),
+            });
+        }
+        let schema = self.table.schema();
+        let options = CoreOptions::new(schema.options());
+        if options.query_auth_enabled() {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported on query-authorized primary-key tables".into(),
+            });
+        }
+        if options.ignore_delete() {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported when ignore-delete is enabled".into(),
+            });
+        }
+        if options.deletion_vectors_enabled() {
+            return Err(crate::Error::Unsupported {
+                message: "DELETE is not supported when deletion-vectors.enabled is enabled".into(),
+            });
+        }
+        match self.merge_engine {
+            MergeEngine::Deduplicate => Ok(()),
+            MergeEngine::PartialUpdate => {
+                if PartialUpdateConfig::new(schema.options()).remove_record_on_delete() {
+                    Ok(())
+                } else {
+                    Err(crate::Error::Unsupported {
+                        message: "DELETE on merge-engine=partial-update requires partial-update.remove-record-on-delete=true".into(),
+                    })
+                }
+            }
+            MergeEngine::Aggregation => {
+                if AggregationConfig::new(schema.options()).remove_record_on_delete() {
+                    Ok(())
+                } else {
+                    Err(crate::Error::Unsupported {
+                        message: "DELETE on merge-engine=aggregation requires aggregation.remove-record-on-delete=true".into(),
+                    })
+                }
+            }
+            MergeEngine::FirstRow => Err(crate::Error::Unsupported {
+                message: "DELETE is not supported for merge-engine=first-row".into(),
+            }),
+            MergeEngine::SparseUpdate => Err(crate::Error::Unsupported {
+                message: "DELETE is not supported for merge-engine=sparse-update".into(),
+            }),
+        }
+    }
+
+    fn validate_fixed_delete_bucket(&self, bucket: i32) -> Result<()> {
+        let schema = self.table.schema();
+        let total_buckets = CoreOptions::new(schema.options()).bucket();
+        if total_buckets < 1
+            || !matches!(
+                self.bucket_assigner,
+                BucketAssignerEnum::Fixed(_) | BucketAssignerEnum::Constant(_)
+            )
+        {
+            return Err(crate::Error::Unsupported {
+                message: "delete_from_bucket requires a fixed-bucket primary-key table".into(),
+            });
+        }
+        if !(0..total_buckets).contains(&bucket) {
+            return Err(crate::Error::DataInvalid {
+                message: format!(
+                    "Bucket id must be between 0 and {}, but was {bucket}",
+                    total_buckets - 1
+                ),
+                source: None,
+            });
+        }
+        let has_all_partition_keys = schema
+            .partition_keys()
+            .iter()
+            .all(|pk| self.write_fields.iter().any(|f| f.name() == pk));
+        let has_all_bucket_keys = total_buckets <= 1
+            || schema
+                .bucket_keys()
+                .iter()
+                .all(|bk| self.write_fields.iter().any(|f| f.name() == bk));
+        if !has_all_partition_keys || !has_all_bucket_keys {
+            return Err(crate::Error::DataInvalid {
+                message:
+                    "delete_from_bucket requires partition and bucket key columns in the write schema"
+                        .into(),
+                source: None,
+            });
         }
         Ok(())
     }
@@ -1031,29 +1313,7 @@ impl TableWrite {
             } else {
                 batch
             };
-            let schema = batch.schema();
-            let kind_index = schema.index_of(VALUE_KIND_FIELD_NAME).unwrap();
-            let mut columns = batch.columns().to_vec();
-            // Input changelogs require non-null kinds; NULL means Insert.
-            if columns[kind_index].null_count() > 0 {
-                let kinds = columns[kind_index]
-                    .as_any()
-                    .downcast_ref::<Int8Array>()
-                    .unwrap();
-                columns[kind_index] = Arc::new(Int8Array::from_iter_values(
-                    kinds
-                        .iter()
-                        .map(|kind| kind.unwrap_or(RowKind::Insert.to_value())),
-                ));
-            }
-            let mut schema = arrow_schema::SchemaBuilder::from(schema.as_ref());
-            Arc::make_mut(schema.field_mut(kind_index)).set_nullable(false);
-            RecordBatch::try_new(Arc::new(schema.finish()), columns).map_err(|error| {
-                crate::Error::DataInvalid {
-                    message: format!("Failed to normalize _VALUE_KIND: {error}"),
-                    source: Some(Box::new(error)),
-                }
-            })?
+            Self::normalize_value_kind_column(&batch)?
         } else {
             batch
         };
@@ -1573,6 +1833,37 @@ impl TableWrite {
         })
     }
 
+    fn normalize_value_kind_column(batch: &RecordBatch) -> Result<RecordBatch> {
+        let schema = batch.schema();
+        let Some((kind_index, kind_field)) = schema.column_with_name(VALUE_KIND_FIELD_NAME) else {
+            return Ok(batch.clone());
+        };
+        let has_nulls = batch.column(kind_index).null_count() > 0;
+        if !kind_field.is_nullable() && !has_nulls {
+            return Ok(batch.clone());
+        }
+        let mut columns = batch.columns().to_vec();
+        if has_nulls {
+            let kinds = columns[kind_index]
+                .as_any()
+                .downcast_ref::<Int8Array>()
+                .unwrap();
+            columns[kind_index] = Arc::new(Int8Array::from_iter_values(
+                kinds
+                    .iter()
+                    .map(|kind| kind.unwrap_or(RowKind::Insert.to_value())),
+            ));
+        }
+        let mut builder = arrow_schema::SchemaBuilder::from(schema.as_ref());
+        Arc::make_mut(builder.field_mut(kind_index)).set_nullable(false);
+        RecordBatch::try_new(Arc::new(builder.finish()), columns).map_err(|error| {
+            crate::Error::DataInvalid {
+                message: format!("Failed to normalize _VALUE_KIND: {error}"),
+                source: Some(Box::new(error)),
+            }
+        })
+    }
+
     /// Write a batch directly to the writer for the given (partition, bucket).
     async fn write_bucket(
         &mut self,
@@ -1583,6 +1874,15 @@ impl TableWrite {
         self.ensure_active()?;
         let result = async {
             self.ensure_branch_schema_exists().await?;
+
+            // Normalize nullable _VALUE_KIND (NULL means Insert) before buffering
+            // into KeyValueFileWriter so mixing DELETE batches with explicit
+            // nullable _VALUE_KIND batches never fails schema concatenation.
+            let batch = if !self.primary_key_indices.is_empty() {
+                Self::normalize_value_kind_column(&batch)?
+            } else {
+                batch
+            };
 
             let key = (partition_bytes, bucket);
             if !self.partition_writers.contains_key(&key) {
@@ -1625,8 +1925,8 @@ impl TableWrite {
     /// Routing can update persistent bucket-index state before it fails, just
     /// as file writes can produce output. Neither failure permits a later commit.
     async fn fail_write(&mut self) {
-        self.close().await;
         self.failed = true;
+        self.close().await;
     }
 
     fn ensure_active(&self) -> Result<()> {
@@ -1650,10 +1950,21 @@ impl TableWrite {
         if let (Some(writer), None) = (self.format_writer.as_mut(), bucket) {
             return writer.write_batches(batches).await;
         }
+        self.ensure_active()?;
+        let mut written_any = false;
         for batch in batches {
-            match bucket {
-                Some(bucket) => self.write_precomputed_bucket(batch, bucket).await?,
-                None => self.write_arrow_batch(batch).await?,
+            let result = match bucket {
+                Some(bucket) => self.write_precomputed_bucket(batch, bucket).await,
+                None => self.write_arrow_batch_inner(batch).await,
+            };
+            match result {
+                Ok(wrote) => written_any |= wrote,
+                Err(error) => {
+                    if written_any && !self.failed {
+                        self.fail_write().await;
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -5089,6 +5400,520 @@ pub(in crate::table) mod tests {
             builder = builder.option(*key, *value);
         }
         TableSchema::new(0, &builder.build().unwrap())
+    }
+
+    async fn commit_table_msgs(table: &Table, user: &str, msgs: Vec<CommitMessage>) {
+        TableCommit::new(table.clone(), user.into())
+            .commit(msgs)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_from_bucket_checks_source_partition_and_physical_kind() {
+        use crate::spec::{BinaryRowBuilder, DecimalType, TimestampType};
+        use arrow_array::{Decimal128Array, TimestampMicrosecondArray};
+
+        for algorithm in ["default", "mod", "hive"] {
+            let io = test_file_io();
+            let path = format!("memory:/fixed-bucket-delete-{algorithm}");
+            setup_dirs(&io, &path).await;
+            let table = Table::new(
+                io.clone(),
+                Identifier::new("db", "t"),
+                path.clone(),
+                pk_changelog_schema(&[("bucket", "4"), ("bucket-function.type", algorithm)]),
+                None,
+            );
+            let batch = make_batch((0..16).collect(), (100..116).collect());
+            let mut w = TableWrite::new(&table, "seed".into()).unwrap();
+            w.write_arrow_batch(&batch).await.unwrap();
+            commit_table_msgs(&table, "seed", w.prepare_commit().await.unwrap()).await;
+
+            let mut w = TableWrite::new(&table, "del".into()).unwrap();
+            let target = batch.slice(7, 1);
+            let src = w
+                .bucket_assigner
+                .assign_batch(&target, &w.write_fields)
+                .await
+                .unwrap();
+            let (bucket, part) = (src.buckets[0], &src.partition_bytes[0]);
+            let all = w
+                .bucket_assigner
+                .assign_batch(&batch, &w.write_fields)
+                .await
+                .unwrap();
+            let other = all.buckets.iter().position(|&b| b != bucket).unwrap();
+            assert!(w
+                .delete_from_bucket(&target, part, all.buckets[other])
+                .await
+                .is_err());
+            assert!(w.delete_from_bucket(&batch, part, bucket).await.is_err());
+            assert!(w.delete_from_bucket(&target, &[1], bucket).await.is_err());
+
+            w.delete_from_bucket(&target, part, bucket).await.unwrap();
+            let msgs = w.prepare_commit().await.unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert!(msgs[0].total_buckets.is_none());
+            let file = &msgs[0].new_files[0];
+            assert_eq!((file.row_count, file.delete_row_count), (1, Some(1)));
+            let file_path = format!("{path}/{}/{}", bucket_dir_name(bucket), file.file_name);
+            let phys = read_physical_key_value_batches(&io, &file_path, file.file_size).await;
+            assert_eq!(collect_i8(&phys, 1), vec![RowKind::Delete.to_value()]);
+
+            commit_table_msgs(&table, "del", msgs).await;
+            assert_eq!(
+                read_id_value_rows(&table).await,
+                (0..16)
+                    .filter(|&i| i != 7)
+                    .map(|i| (i, i + 100))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Partitioned canonical comparison, reordered BinaryRow preservation, and malformed partition checks.
+        let io = test_file_io();
+        let path = "memory:/canonical-partition-delete";
+        setup_dirs(&io, path).await;
+        let schema = Schema::builder()
+            .column("ts", DataType::Timestamp(TimestampType::new(6).unwrap()))
+            .column("dec", DataType::Decimal(DecimalType::new(20, 2).unwrap()))
+            .column("label", DataType::VarChar(VarCharType::new(100).unwrap()))
+            .column("id", DataType::Int(IntType::new()))
+            .partition_keys(["ts", "dec", "label"])
+            .primary_key(["ts", "dec", "label", "id"])
+            .option("primary-key.nullable", "true")
+            .option("bucket", "2")
+            .option("bucket-key", "id")
+            .build()
+            .unwrap();
+        let ts = TableSchema::new(0, &schema);
+        let pfields = ts.partition_fields();
+        let table = Table::new(io, Identifier::new("db", "t"), path.into(), ts, None);
+        let arrow = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new(
+                "ts",
+                ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                true,
+            ),
+            ArrowField::new("dec", ArrowDataType::Decimal128(20, 2), true),
+            ArrowField::new("label", ArrowDataType::Utf8, true),
+            ArrowField::new("id", ArrowDataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            arrow.clone(),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(vec![None])),
+                Arc::new(
+                    Decimal128Array::from(vec![None])
+                        .with_precision_and_scale(20, 2)
+                        .unwrap(),
+                ),
+                Arc::new(StringArray::from(vec![Some("after-null-fields")])),
+                Arc::new(Int32Array::from(vec![Some(7)])),
+            ],
+        )
+        .unwrap();
+        let mut reordered = BinaryRowBuilder::new(3);
+        reordered.write_string(2, "after-null-fields");
+        reordered.write_null(1, pfields[1].data_type());
+        reordered.write_null(0, pfields[0].data_type());
+        let reordered = reordered.build().to_serialized_bytes();
+
+        let mut w = TableWrite::new(&table, "del".into()).unwrap();
+        let bucket = w
+            .bucket_assigner
+            .assign_batch(&batch, &w.write_fields)
+            .await
+            .unwrap()
+            .buckets[0];
+        let empty = RecordBatch::new_empty(arrow);
+        for bad in [
+            &[0_u8; 12][..],
+            &[0_u8, 0, 0, 3][..],
+            &reordered[..reordered.len() - 1],
+            &reordered[..reordered.len() - 8],
+        ] {
+            assert!(matches!(
+                w.delete_from_bucket(&batch, bad, bucket).await,
+                Err(crate::Error::DataInvalid { .. })
+            ));
+            assert!(matches!(
+                w.delete_from_bucket(&empty, bad, bucket).await,
+                Err(crate::Error::DataInvalid { .. })
+            ));
+        }
+        w.delete_from_bucket(&batch, &reordered, bucket)
+            .await
+            .unwrap();
+        assert_eq!(w.prepare_commit().await.unwrap()[0].partition, reordered);
+    }
+
+    #[tokio::test]
+    async fn delete_arrow_batch_and_with_bucket_end_to_end() {
+        use futures::TryStreamExt;
+        let read_all = |t: Table| async move {
+            let rb = t.new_read_builder();
+            let plan = rb.new_scan().plan().await.unwrap();
+            TryStreamExt::try_collect::<Vec<RecordBatch>>(
+                rb.new_read().unwrap().to_arrow(plan.splits()).unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        // 1. Precomputed DELETE preserves NULL partition (not overwritten by DEFAULT) and non-leading partition index.
+        let io = test_file_io();
+        let path = "memory:/precomputed-delete-null-default";
+        setup_dirs(&io, path).await;
+        let table = Table::new(
+            io,
+            Identifier::new("db", "t"),
+            path.into(),
+            TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("id", DataType::Int(IntType::with_nullable(false)))
+                    .field(
+                        DataField::new(1, "pt".into(), DataType::Int(IntType::new()))
+                            .with_default_value(Some("42".into())),
+                    )
+                    .partition_keys(["pt"])
+                    .primary_key(["id", "pt"])
+                    .option("primary-key.nullable", "true")
+                    .option("bucket", "1")
+                    .build()
+                    .unwrap(),
+            ),
+            None,
+        );
+        let s_pt = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("pt", ArrowDataType::Int32, true),
+        ]));
+        let row_null = RecordBatch::try_new(
+            s_pt.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(Int32Array::from(vec![None])),
+            ],
+        )
+        .unwrap();
+        let row_42 = RecordBatch::try_new(
+            s_pt,
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(Int32Array::from(vec![Some(42)])),
+            ],
+        )
+        .unwrap();
+        let row_null_ua = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", ArrowDataType::Int32, false),
+                ArrowField::new("pt", ArrowDataType::Int32, true),
+                ArrowField::new(VALUE_KIND_FIELD_NAME, ArrowDataType::Int8, false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![7])),
+                Arc::new(Int32Array::from(vec![None])),
+                Arc::new(Int8Array::from(vec![RowKind::UpdateAfter.to_value()])),
+            ],
+        )
+        .unwrap();
+        let mut w = TableWrite::new(&table, "seed".into()).unwrap();
+        w.write_arrow_batch(&row_null_ua).await.unwrap();
+        w.write_arrow_batch(&row_42).await.unwrap();
+        commit_table_msgs(&table, "seed", w.prepare_commit().await.unwrap()).await;
+        let mut w = TableWrite::new(&table, "del".into()).unwrap();
+        w.delete_arrow_batch_with_bucket(&row_null, 0)
+            .await
+            .unwrap();
+        commit_table_msgs(&table, "del", w.prepare_commit().await.unwrap()).await;
+        let left: Vec<(i32, Option<i32>)> = read_all(table)
+            .await
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                let pts = b.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+                (0..b.num_rows()).map(|i| (ids.value(i), (!pts.is_null(i)).then(|| pts.value(i))))
+            })
+            .collect();
+        assert_eq!(left, vec![(7, Some(42))]);
+
+        // 2. partial-update (remove-record-on-delete=true) delete + partial reinsert.
+        let io = test_file_io();
+        let path = "memory:/partial-update-delete";
+        setup_dirs(&io, path).await;
+        let pu = Table::new(
+            io,
+            Identifier::new("db", "pu"),
+            path.into(),
+            TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("id", DataType::Int(IntType::with_nullable(false)))
+                    .column("a", DataType::Int(IntType::new()))
+                    .column("b", DataType::Int(IntType::new()))
+                    .primary_key(["id"])
+                    .option("bucket", "4")
+                    .option("merge-engine", "partial-update")
+                    .option("partial-update.remove-record-on-delete", "true")
+                    .build()
+                    .unwrap(),
+            ),
+            None,
+        );
+        let s_pu = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", ArrowDataType::Int32, false),
+            ArrowField::new("a", ArrowDataType::Int32, true),
+            ArrowField::new("b", ArrowDataType::Int32, true),
+        ]));
+        let mk_pu = |ids: Vec<i32>, a: Vec<Option<i32>>, b: Vec<Option<i32>>| {
+            RecordBatch::try_new(
+                s_pu.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(Int32Array::from(a)),
+                    Arc::new(Int32Array::from(b)),
+                ],
+            )
+            .unwrap()
+        };
+        let mut w = TableWrite::new(&pu, "s".into()).unwrap();
+        w.write_arrow_batch(&mk_pu(
+            vec![1, 2],
+            vec![Some(10), Some(20)],
+            vec![Some(100), Some(200)],
+        ))
+        .await
+        .unwrap();
+        commit_table_msgs(&pu, "s", w.prepare_commit().await.unwrap()).await;
+        let mut w = TableWrite::new(&pu, "d".into()).unwrap();
+        w.delete_arrow_batch(&mk_pu(vec![1], vec![None], vec![None]))
+            .await
+            .unwrap();
+        commit_table_msgs(&pu, "d", w.prepare_commit().await.unwrap()).await;
+        let mut w = TableWrite::new(&pu, "r".into()).unwrap();
+        w.write_arrow_batch(&mk_pu(vec![1], vec![Some(30)], vec![None]))
+            .await
+            .unwrap();
+        commit_table_msgs(&pu, "r", w.prepare_commit().await.unwrap()).await;
+        let mut pu_rows: Vec<(i32, Option<i32>, Option<i32>)> = read_all(pu)
+            .await
+            .iter()
+            .flat_map(|b| {
+                let ids = b.column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+                let a = b.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+                let bv = b.column(2).as_any().downcast_ref::<Int32Array>().unwrap();
+                (0..b.num_rows()).map(|i| {
+                    (
+                        ids.value(i),
+                        (!a.is_null(i)).then(|| a.value(i)),
+                        (!bv.is_null(i)).then(|| bv.value(i)),
+                    )
+                })
+            })
+            .collect();
+        pu_rows.sort_by_key(|r| r.0);
+        assert_eq!(pu_rows, vec![(1, Some(30), None), (2, Some(20), Some(200))]);
+
+        // 3. Dynamic bucket + input changelog + aggregation(remove-record-on-delete=true).
+        let io = test_file_io();
+        let path = "memory:/dynamic-agg-delete";
+        setup_dirs(&io, path).await;
+        let agg = Table::new(
+            io,
+            Identifier::new("db", "agg"),
+            path.into(),
+            pk_changelog_schema(&[
+                ("bucket", "-1"),
+                ("changelog-producer", "input"),
+                ("merge-engine", "aggregation"),
+                ("aggregation.remove-record-on-delete", "true"),
+                ("fields.value.aggregate-function", "sum"),
+            ]),
+            None,
+        );
+        let mut w = TableWrite::new(&agg, "s".into()).unwrap();
+        w.write_arrow_batch(&make_batch(vec![1, 2], vec![10, 20]))
+            .await
+            .unwrap();
+        commit_table_msgs(&agg, "s", w.prepare_commit().await.unwrap()).await;
+        let mut w = TableWrite::new(&agg, "d".into()).unwrap();
+        w.delete_arrow_batch(&make_batch(vec![1], vec![10]))
+            .await
+            .unwrap();
+        let msgs = w.prepare_commit().await.unwrap();
+        assert!(!msgs[0].new_changelog_files.is_empty());
+        commit_table_msgs(&agg, "d", msgs).await;
+        assert_eq!(read_id_value_rows(&agg).await, vec![(2, 20)]);
+
+        // 4. Deduplicate: mixing delete_arrow_batch with nullable _VALUE_KIND containing NULL.
+        let io = test_file_io();
+        let path = "memory:/dedup-nullable-vk-mix";
+        setup_dirs(&io, path).await;
+        let dedup = Table::new(
+            io,
+            Identifier::new("db", "d"),
+            path.into(),
+            pk_changelog_schema(&[("bucket", "1")]),
+            None,
+        );
+        let nullable_vk = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", ArrowDataType::Int32, false),
+                ArrowField::new("value", ArrowDataType::Int32, false),
+                ArrowField::new(VALUE_KIND_FIELD_NAME, ArrowDataType::Int8, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Int32Array::from(vec![99, 20])),
+                Arc::new(Int8Array::from(vec![None, Some(0)])),
+            ],
+        )
+        .unwrap();
+        let mut w = TableWrite::new(&dedup, "m".into()).unwrap();
+        w.delete_arrow_batch(&make_batch(vec![1], vec![10]))
+            .await
+            .unwrap();
+        w.write_arrow_batch(&nullable_vk).await.unwrap();
+        commit_table_msgs(&dedup, "m", w.prepare_commit().await.unwrap()).await;
+        assert_eq!(read_id_value_rows(&dedup).await, vec![(1, 99), (2, 20)]);
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_unsupported_table_modes() {
+        let batch = make_batch(vec![7], vec![100]);
+        let io = test_file_io();
+        let path = "memory:/delete-rejections";
+        setup_dirs(&io, path).await;
+
+        let append = Table::new(
+            io.clone(),
+            Identifier::new("db", "a"),
+            path.into(),
+            TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("id", DataType::Int(IntType::new()))
+                    .column("value", DataType::Int(IntType::new()))
+                    .build()
+                    .unwrap(),
+            ),
+            None,
+        );
+        assert!(TableWrite::new(&append, "d".into())
+            .unwrap()
+            .delete_arrow_batch(&batch)
+            .await
+            .is_err());
+
+        for opts in [
+            &[("deletion-vectors.enabled", "true")][..],
+            &[("ignore-delete", "true")],
+            &[("merge-engine", "partial-update")],
+            &[("merge-engine", "aggregation")],
+            &[("merge-engine", "first-row")],
+            &[("merge-engine", "sparse-update")],
+        ] {
+            let t = Table::new(
+                io.clone(),
+                Identifier::new("db", "t"),
+                path.into(),
+                pk_changelog_schema(opts),
+                None,
+            );
+            let mut w = TableWrite::new(&t, "d".into()).unwrap();
+            assert!(w.delete_arrow_batch(&batch).await.is_err(), "{opts:?}");
+            assert!(w.delete_from_bucket(&batch, &[0; 12], 0).await.is_err());
+        }
+
+        let pk = Table::new(
+            io.clone(),
+            Identifier::new("db", "pk"),
+            path.into(),
+            pk_changelog_schema(&[("bucket", "2")]),
+            None,
+        );
+        let mut ow = TableWrite::new(&pk, "d".into()).unwrap().with_overwrite();
+        assert!(ow.delete_arrow_batch(&batch).await.is_err());
+
+        let pretagged = make_batch_with_value_kind(vec![1], vec![10], vec![0]);
+        let mut w = TableWrite::new(&pk, "d".into()).unwrap();
+        assert!(w.delete_arrow_batch(&pretagged).await.is_err());
+        w.table = Table::new(
+            io.clone(),
+            Identifier::new("db", "qa"),
+            path.into(),
+            pk_changelog_schema(&[("bucket", "1"), ("query-auth.enabled", "true")]),
+            None,
+        );
+        assert!(w.delete_arrow_batch(&batch).await.is_err());
+
+        let rk = Table::new(
+            io.clone(),
+            Identifier::new("db", "rk"),
+            path.into(),
+            TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("id", DataType::Int(IntType::new()))
+                    .column("value", DataType::Int(IntType::new()))
+                    .column("op", DataType::VarChar(VarCharType::string_type()))
+                    .primary_key(["id"])
+                    .option("bucket", "1")
+                    .option("rowkind.field", "op")
+                    .build()
+                    .unwrap(),
+            ),
+            None,
+        );
+        let rk_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", ArrowDataType::Int32, false),
+                ArrowField::new("value", ArrowDataType::Int32, false),
+                ArrowField::new("op", ArrowDataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(StringArray::from(vec!["+I"])),
+            ],
+        )
+        .unwrap();
+        assert!(TableWrite::new(&rk, "d".into())
+            .unwrap()
+            .delete_arrow_batch(&rk_batch)
+            .await
+            .is_err());
+
+        let cp = Table::new(
+            io,
+            Identifier::new("db", "cp"),
+            path.into(),
+            TableSchema::new(
+                0,
+                &Schema::builder()
+                    .column("pt", DataType::Int(IntType::new()))
+                    .column("id", DataType::Int(IntType::with_nullable(false)))
+                    .partition_keys(["pt"])
+                    .primary_key(["id"])
+                    .option("bucket", "-1")
+                    .build()
+                    .unwrap(),
+            ),
+            None,
+        );
+        let cp_batch = RecordBatch::try_from_iter([
+            ("pt", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("id", Arc::new(Int32Array::from(vec![7])) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(TableWrite::new(&cp, "d".into())
+            .unwrap()
+            .delete_arrow_batch(&cp_batch)
+            .await
+            .is_err());
     }
 
     fn loaded_first_row_schema_with_changelog_producer(producer: &str) -> TableSchema {

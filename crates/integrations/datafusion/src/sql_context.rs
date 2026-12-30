@@ -80,10 +80,10 @@ use datafusion::sql::sqlparser::ast::{
     ColumnOption, CommentDef, CommentObject, CreateFunction, CreateFunctionBody, CreateTable,
     CreateTableOptions, CreateView, DataType as SqlDataType, Delete, ExcludeSelectItem,
     Expr as SqlExpr, ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert,
-    Merge, ObjectName, ObjectNamePart, ObjectType, OnInsert, Query, RenameTableNameKind, Reset,
-    ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject, SqlOption, Statement, TableFactor,
-    TableObject, Truncate, Update, Use, Value as SqlValue, Visit, Visitor,
-    WildcardAdditionalOptions,
+    Merge, MySQLColumnPosition, ObjectName, ObjectNamePart, ObjectType, OnInsert, Query,
+    RenameTableNameKind, Reset, ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject,
+    SqlOption, Statement, TableFactor, TableObject, Truncate, Update, Use, Value as SqlValue,
+    Visit, Visitor, WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::dialect::{GenericDialect, HiveDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -96,10 +96,11 @@ use paimon::catalog::{
 };
 use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
-    CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
-    DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType, MapType as PaimonMapType,
-    MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType,
-    TinyIntType, VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
+    ColumnMove, CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType,
+    Datum, DecimalType, DoubleType, FloatType, IntType, LocalZonedTimestampType,
+    MapType as PaimonMapType, MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType,
+    TableType, TimestampType, TinyIntType, VarBinaryType, VarCharType, VariantType,
+    ROW_ID_FIELD_NAME,
 };
 use paimon::table::Table;
 
@@ -1432,6 +1433,16 @@ impl SQLContext {
                 "CREATE TABLE AS SELECT is not yet supported for Paimon tables.".to_string(),
             ));
         }
+        if ct.like.is_some() {
+            return Err(DataFusionError::Plan(
+                "CREATE TABLE LIKE is not supported for Paimon tables.".to_string(),
+            ));
+        }
+        if ct.clone.is_some() {
+            return Err(DataFusionError::Plan(
+                "CREATE TABLE CLONE is not supported for Paimon tables.".to_string(),
+            ));
+        }
 
         let identifier = self.resolve_table_name(&ct.name)?;
 
@@ -1462,13 +1473,6 @@ impl SQLContext {
         }
         let table_options: HashMap<_, _> =
             extract_options(&ct.table_options)?.into_iter().collect();
-        let core_options = CoreOptions::new(&table_options);
-        let sparse = matches!(
-            core_options.table_type(),
-            Ok(TableType::Table | TableType::MaterializedTable)
-        ) && core_options
-            .merge_engine()
-            .is_ok_and(|engine| engine == MergeEngine::SparseUpdate);
         let column_names: Vec<String> = ct
             .columns
             .iter()
@@ -1479,11 +1483,7 @@ impl SQLContext {
         for (col, column_name) in ct.columns.iter().zip(&column_names) {
             let paimon_type = column_def_to_paimon_type(col)?;
             let comment = column_def_comment(col);
-            let default = if sparse {
-                sparse_column_default(col)?
-            } else {
-                None
-            };
+            let default = column_def_default(col)?;
             builder = builder.field(
                 PaimonDataField::new(0, column_name.clone(), paimon_type)
                     .with_description(comment)
@@ -2014,33 +2014,83 @@ impl SQLContext {
             ));
         }
 
+        // `ADD COLUMN IF NOT EXISTS` and `DROP COLUMN IF EXISTS` depend on the columns
+        // left by the preceding operations of the statement.
+        let has_column_guard = operations.iter().any(|operation| {
+            matches!(
+                operation,
+                AlterTableOperation::AddColumn {
+                    if_not_exists: true,
+                    ..
+                } | AlterTableOperation::DropColumn {
+                    if_exists: true,
+                    ..
+                }
+            )
+        });
+        let mut columns = HashSet::new();
+        if has_column_guard {
+            match catalog.get_table(&identifier).await {
+                Ok(table) => columns.extend(
+                    table
+                        .schema()
+                        .fields()
+                        .iter()
+                        .map(|field| field.name().to_string()),
+                ),
+                Err(error) if if_exists && is_table_not_exist(&error) => {
+                    return ok_result(&self.ctx);
+                }
+                Err(error) => return Err(to_datafusion_error(error)),
+            }
+        }
+
         let mut changes = Vec::new();
         let mut rename_to: Option<Identifier> = None;
 
         for op in operations {
             match op {
-                AlterTableOperation::AddColumn { column_def, .. } => {
+                AlterTableOperation::AddColumn {
+                    if_not_exists,
+                    column_def,
+                    column_position,
+                    ..
+                } => {
+                    let name =
+                        normalize_schema_identifier(&column_def.name, enable_ident_normalization);
+                    if !columns.insert(name) && *if_not_exists {
+                        continue;
+                    }
                     changes.push(column_def_to_add_column(
                         column_def,
+                        column_position.as_ref(),
                         enable_ident_normalization,
                     )?);
                 }
-                AlterTableOperation::DropColumn { column_names, .. } => {
+                AlterTableOperation::DropColumn {
+                    column_names,
+                    if_exists: column_if_exists,
+                    ..
+                } => {
                     for col in column_names {
-                        changes.push(SchemaChange::drop_column(normalize_schema_identifier(
-                            col,
-                            enable_ident_normalization,
-                        )));
+                        let name = normalize_schema_identifier(col, enable_ident_normalization);
+                        if !columns.remove(&name) && *column_if_exists {
+                            continue;
+                        }
+                        changes.push(SchemaChange::drop_column(name));
                     }
                 }
                 AlterTableOperation::RenameColumn {
                     old_column_name,
                     new_column_name,
                 } => {
-                    changes.push(SchemaChange::rename_column(
-                        normalize_schema_identifier(old_column_name, enable_ident_normalization),
-                        normalize_schema_identifier(new_column_name, enable_ident_normalization),
-                    ));
+                    let old_name =
+                        normalize_schema_identifier(old_column_name, enable_ident_normalization);
+                    let new_name =
+                        normalize_schema_identifier(new_column_name, enable_ident_normalization);
+                    columns.remove(&old_name);
+                    columns.insert(new_name.clone());
+                    changes.push(SchemaChange::rename_column(old_name, new_name));
                 }
                 AlterTableOperation::AlterColumn { column_name, op } => {
                     changes.push(alter_column_to_schema_change(
@@ -2295,17 +2345,24 @@ impl SQLContext {
         Ok(())
     }
 
-    async fn resolve_dml_target(&self, name: &ObjectName, operation: &str) -> DFResult<Table> {
+    async fn resolve_dml_target(
+        &self,
+        name: &ObjectName,
+        operation: &str,
+    ) -> DFResult<(Table, TableReference)> {
         self.ensure_main_branch_session(operation)?;
         Self::ensure_main_branch_write_target(name, operation)?;
         self.reject_temporary_write_target(name, operation).await?;
-        let (catalog, _, identifier) = self.resolve_catalog_and_table(name)?;
+        let (catalog, catalog_name, identifier) = self.resolve_catalog_and_table(name)?;
         let table = catalog
             .get_table(&identifier)
             .await
             .map_err(to_datafusion_error)?;
         Self::ensure_main_branch_head(&table, operation)?;
-        Ok(table)
+        // REST catalogs can return a different canonical case. Preserve the
+        // lookup spelling for UPDATE qualifiers and the Data Evolution scan.
+        let target = TableReference::full(catalog_name, identifier.database(), identifier.object());
+        Ok((table, target))
     }
 
     async fn handle_update(
@@ -2321,8 +2378,9 @@ impl SQLContext {
                 )))
             }
         };
-        let table = self.resolve_dml_target(table_name, "UPDATE").await?;
-        crate::update::execute_update(self, update, table, enable_ident_normalization).await
+        let (table, target) = self.resolve_dml_target(table_name, "UPDATE").await?;
+        crate::update::execute_update(self, update, table, &target, enable_ident_normalization)
+            .await
     }
 
     async fn handle_delete(&self, delete: &Delete) -> DFResult<DataFrame> {
@@ -2341,7 +2399,7 @@ impl SQLContext {
                 )))
             }
         };
-        let table = self.resolve_dml_target(table_name, "DELETE").await?;
+        let (table, _) = self.resolve_dml_target(table_name, "DELETE").await?;
         let table_ref = table_name.to_string();
         crate::delete::execute_delete(self, delete, table, &table_ref).await
     }
@@ -2384,7 +2442,7 @@ impl SQLContext {
                 )))
             }
         };
-        let table = self
+        let (table, _) = self
             .resolve_dml_target(table_name, "INSERT OVERWRITE")
             .await?;
 
@@ -4196,19 +4254,25 @@ pub(crate) fn normalize_schema_identifier(
 /// Convert a sqlparser [`ColumnDef`] to a Paimon [`SchemaChange::AddColumn`].
 fn column_def_to_add_column(
     col: &ColumnDef,
+    position: Option<&MySQLColumnPosition>,
     enable_ident_normalization: bool,
 ) -> DFResult<SchemaChange> {
     let paimon_type = column_def_to_paimon_type(col)?;
     let comment = column_def_comment(col);
+    let name = normalize_schema_identifier(&col.name, enable_ident_normalization);
+    let column_move = position.map(|position| match position {
+        MySQLColumnPosition::First => ColumnMove::move_first(name.clone()),
+        MySQLColumnPosition::After(reference) => ColumnMove::move_after(
+            name.clone(),
+            normalize_schema_identifier(reference, enable_ident_normalization),
+        ),
+    });
 
     Ok(SchemaChange::AddColumn {
-        field_names: vec![normalize_schema_identifier(
-            &col.name,
-            enable_ident_normalization,
-        )],
+        field_names: vec![name],
         data_type: paimon_type,
         comment,
-        column_move: None,
+        column_move,
     })
 }
 
@@ -4273,7 +4337,7 @@ fn column_def_comment(col: &ColumnDef) -> Option<String> {
     })
 }
 
-fn sparse_column_default(column: &ColumnDef) -> DFResult<Option<String>> {
+fn column_def_default(column: &ColumnDef) -> DFResult<Option<String>> {
     let Some(default) = column.options.iter().find_map(|opt| match &opt.option {
         ColumnOption::Default(expr) => Some(expr),
         _ => None,
@@ -4291,7 +4355,12 @@ fn sparse_column_default(column: &ColumnDef) -> DFResult<Option<String>> {
             )),
         },
         SqlExpr::TypedString(value) => Ok(Some(value.value.to_string())),
-        SqlExpr::UnaryOp { expr, .. } if matches!(expr.as_ref(), SqlExpr::Value(value) if matches!(value.value, SqlValue::Number(..))) => {
+        SqlExpr::UnaryOp {
+            op:
+                datafusion::sql::sqlparser::ast::UnaryOperator::Plus
+                | datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } if matches!(expr.as_ref(), SqlExpr::Value(value) if matches!(value.value, SqlValue::Number(..))) => {
             Ok(Some(default.to_string()))
         }
         _ => Err(plan_datafusion_err!(
@@ -5319,27 +5388,6 @@ enum TimeTravelClause {
     TimestampMillis(i64),
 }
 
-/// Locate the table before a time-travel keyword without treating delimiters
-/// inside quoted identifiers as boundaries.
-fn time_travel_table_before(prefix: &str) -> (usize, &str) {
-    let prefix = prefix.trim_end();
-    let mut quote = None;
-    for (index, ch) in prefix.char_indices().rev() {
-        if let Some(delimiter) = quote {
-            if ch == delimiter {
-                quote = None;
-            }
-        } else if matches!(ch, '"' | '`') {
-            // Adjacent escaped quotes toggle the quote state twice.
-            quote = Some(ch);
-        } else if ch.is_whitespace() || matches!(ch, ',' | '(') {
-            let start = index + ch.len_utf8();
-            return (start, &prefix[start..]);
-        }
-    }
-    (0, prefix)
-}
-
 /// Check for a time-travel keyword outside quoted strings, identifiers, and comments.
 fn contains_time_travel_keyword(sql: &str) -> bool {
     let bytes = sql.as_bytes();
@@ -5399,6 +5447,50 @@ fn contains_time_travel_keyword(sql: &str) -> bool {
 /// Extract **all** `VERSION AS OF <n>` or `VERSION AS OF '<tag>'` clauses from a
 /// SQL string, skipping quoted strings, identifiers, and comments.
 fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
+    extract_all_as_of(sql, Keyword::VERSION, |value| match value {
+        Token::SingleQuotedString(tag) => Some(tag.clone()),
+        Token::Number(n, false) if n.bytes().all(|c| c.is_ascii_digit()) => Some(n.clone()),
+        _ => None,
+    })
+    .into_iter()
+    .map(|clause| VersionAsOfInfo {
+        table_name: clause.table_name,
+        version: clause.value,
+        clause_range: clause.range,
+    })
+    .collect()
+}
+
+/// Extract **all** `TIMESTAMP AS OF '<timestamp>'` clauses from a SQL string,
+/// skipping quoted strings, identifiers, and comments.
+fn extract_all_timestamp_as_of(sql: &str) -> Vec<TimestampAsOfInfo> {
+    extract_all_as_of(sql, Keyword::TIMESTAMP, |value| match value {
+        Token::SingleQuotedString(timestamp) => Some(timestamp.clone()),
+        _ => None,
+    })
+    .into_iter()
+    .map(|clause| TimestampAsOfInfo {
+        table_name: clause.table_name,
+        timestamp: clause.value,
+        clause_range: clause.range,
+    })
+    .collect()
+}
+
+struct AsOfClause {
+    table_name: String,
+    value: String,
+    /// Byte range (start, end) from the table name to the value
+    range: (usize, usize),
+}
+
+/// Extract all `<table> [FOR] <kind> AS OF <value>` clauses whose value is
+/// accepted by `parse_value`.
+fn extract_all_as_of(
+    sql: &str,
+    kind: Keyword,
+    parse_value: impl Fn(&Token) -> Option<String>,
+) -> Vec<AsOfClause> {
     use datafusion::sql::sqlparser::tokenizer::Location;
 
     let Ok(mut tokens) = Tokenizer::new(&GenericDialect, sql).tokenize_with_location() else {
@@ -5425,17 +5517,12 @@ fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
 
     let mut results = Vec::new();
     for i in 1..tokens.len().saturating_sub(3) {
-        if !keyword(i, Keyword::VERSION)
-            || !keyword(i + 1, Keyword::AS)
-            || !keyword(i + 2, Keyword::OF)
-        {
+        if !keyword(i, kind) || !keyword(i + 1, Keyword::AS) || !keyword(i + 2, Keyword::OF) {
             continue;
         }
-        let value = &tokens[i + 3];
-        let version = match &value.token {
-            Token::SingleQuotedString(tag) => tag.clone(),
-            Token::Number(n, false) if n.bytes().all(|c| c.is_ascii_digit()) => n.clone(),
-            _ => continue,
+        let value_token = &tokens[i + 3];
+        let Some(value) = parse_value(&value_token.token) else {
+            continue;
         };
 
         // FOR can itself be a table name, e.g. FROM for or JOIN db.for.
@@ -5461,95 +5548,12 @@ fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
         }
         let start = offset(tokens[first].span.start);
         let end = offset(tokens[last].span.end);
-        results.push(VersionAsOfInfo {
+        results.push(AsOfClause {
             table_name: sql[start..end].to_string(),
-            version,
-            clause_range: (start, offset(value.span.end)),
+            value,
+            range: (start, offset(value_token.span.end)),
         });
     }
-    results
-}
-
-/// Extract all time-travel timestamp clauses outside quoted strings,
-/// identifiers, and comments.
-fn extract_all_timestamp_as_of(sql: &str) -> Vec<TimestampAsOfInfo> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut results = Vec::new();
-
-    while i < len {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                // Skip a quoted string or identifier, including doubled quotes.
-                i += 1;
-                while i < len {
-                    if bytes[i] == quote {
-                        i += 1;
-                        if i < len && bytes[i] == quote {
-                            i += 1; // escaped quote
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                // Skip line comment
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // Skip block comment
-                i += 2;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => {
-                if i + 16 <= len && bytes[i..i + 16].eq_ignore_ascii_case(b"timestamp as of ") {
-                    let kw_start = i;
-                    let val_start = i + 16;
-                    let remaining = &sql[val_start..];
-
-                    // Read the quoted timestamp string
-                    if !remaining.starts_with('\'') {
-                        i += 1;
-                        continue;
-                    }
-                    if let Some(close_quote) = remaining[1..].find('\'') {
-                        let timestamp = remaining[1..close_quote + 1].to_string();
-                        let val_end = val_start + close_quote + 2; // skip both quotes
-
-                        let (table_start, table_name) = time_travel_table_before(&sql[..kw_start]);
-
-                        if !table_name.is_empty() {
-                            results.push(TimestampAsOfInfo {
-                                table_name: table_name.to_string(),
-                                timestamp,
-                                clause_range: (table_start, val_end),
-                            });
-                        }
-
-                        i = val_end;
-                    } else {
-                        i += 1;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        }
-    }
-
     results
 }
 
@@ -12633,6 +12637,27 @@ mod tests {
             &sql[info.clause_range.1..]
         );
         assert_eq!(rewritten, "SELECT * FROM __uuid");
+    }
+
+    #[test]
+    fn test_for_timestamp_as_of_rewrite_range() {
+        let sql = r#"SELECT 'İ' FROM db."t$branch_rt$files" fOr /* old */
+                      TIMESTAMP  AS OF '2024-01-01 00:00:00' AS a
+                      JOIN "for" TIMESTAMP AS OF '2024-01-02 00:00:00' AS b ON true"#;
+        let infos = extract_all_timestamp_as_of(sql);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].table_name, r#"db."t$branch_rt$files""#);
+        assert_eq!(infos[0].timestamp, "2024-01-01 00:00:00");
+        assert_eq!(infos[1].table_name, r#""for""#);
+        assert_eq!(infos[1].timestamp, "2024-01-02 00:00:00");
+        let mut rewritten = sql.to_string();
+        for info in infos.iter().rev() {
+            rewritten.replace_range(info.clause_range.0..info.clause_range.1, "tmp");
+        }
+        assert_eq!(
+            rewritten.split_whitespace().collect::<Vec<_>>().join(" "),
+            "SELECT 'İ' FROM tmp AS a JOIN tmp AS b ON true"
+        );
     }
 
     #[test]

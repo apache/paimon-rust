@@ -730,4 +730,74 @@ mod tests {
             .unwrap()
             .is_some());
     }
+
+    #[test]
+    fn legacy_bucket_key_binding_changes_pruned_buckets_for_existing_tables() {
+        let build_table = |bucket_key: &str| {
+            let schema = Schema::builder()
+                .column("b", DataType::Int(IntType::new()))
+                .column("\u{00a0}b", DataType::Int(IntType::new()))
+                .primary_key(["b", "\u{00a0}b"])
+                .option("bucket", "8")
+                .option("bucket-key", bucket_key)
+                .build()
+                .unwrap();
+            Table::new(
+                FileIOBuilder::new("memory").build().unwrap(),
+                Identifier::new("db", "bucket"),
+                "memory:/buckets".into(),
+                TableSchema::new(0, &schema),
+                None,
+            )
+        };
+        let parse = |value: &str| {
+            let options =
+                std::collections::HashMap::from([("bucket-key".to_string(), value.to_string())]);
+            crate::spec::CoreOptions::new(&options)
+                .bucket_key()
+                .unwrap()
+        };
+        assert_eq!(parse("b"), ["b"]);
+        assert_eq!(parse("\u{00a0}b"), ["\u{00a0}b"]);
+
+        // Rows written under the old binding hashed `b` = 1; under the new binding,
+        // a filter on the second column (`\u{00a0}b` = 2) targets a different bucket.
+        let old_table = build_table(&parse("b")[0]);
+        let new_table = build_table(&parse("\u{00a0}b")[0]);
+        let old_fields = old_table.schema().fields();
+        let new_fields = new_table.schema().fields();
+        let mut old_selector = BucketSelector::new(
+            &old_table,
+            &PredicateBuilder::new(old_fields)
+                .equal("b", Datum::Int(1))
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let mut new_selector = BucketSelector::new(
+            &new_table,
+            &PredicateBuilder::new(new_fields)
+                .equal("\u{00a0}b", Datum::Int(2))
+                .unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let old_buckets: Vec<i32> = (0..8).filter(|&b| old_selector.test(&[], b, 8)).collect();
+        let new_buckets: Vec<i32> = (0..8).filter(|&b| new_selector.test(&[], b, 8)).collect();
+        assert_eq!(old_buckets.len(), 1);
+        assert_eq!(new_buckets.len(), 1);
+        assert_ne!(old_buckets[0], new_buckets[0]);
+
+        // A scan whose predicate does not reference the bucket key is not pruned
+        // by bucket, which is the safe read path when re-bucketing a table.
+        let other_predicate = PredicateBuilder::new(new_fields)
+            .equal("b", Datum::Int(999))
+            .unwrap();
+        let mut full_scan = BucketSelector::new(&new_table, &other_predicate)
+            .unwrap()
+            .unwrap();
+        for bucket in 0..8 {
+            assert!(full_scan.test(&[], bucket, 8));
+        }
+    }
 }

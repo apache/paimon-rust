@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use super::partition_utils::is_java_whitespace_only;
 use crate::spec::TableType;
 
 mod index_options;
@@ -762,14 +763,7 @@ impl<'a> CoreOptions<'a> {
         if self.incremental_to_auto_tag().is_some() {
             return Ok(IncrementalScanMode::Diff);
         }
-        let mode = self.incremental_between_scan_mode()?;
-        if mode == IncrementalScanMode::Diff && !self.data_evolution_enabled() {
-            return Err(crate::Error::Unsupported {
-                message: "Unsupported incremental-between-scan-mode 'diff' for batch event scans"
-                    .into(),
-            });
-        }
-        Ok(mode)
+        self.incremental_between_scan_mode()
     }
 
     /// Parse the configured mode before applying restrictions specific to the resolved bounds.
@@ -1723,11 +1717,15 @@ impl<'a> CoreOptions<'a> {
     /// mirroring Java `TableSchema#originalBucketKeys`, so callers fall back to
     /// the primary keys instead of treating `""` as a column name.
     pub fn bucket_key(&self) -> Option<Vec<String>> {
-        let keys: Vec<String> = self
-            .options
-            .get(BUCKET_KEY_OPTION)?
+        let value = self.options.get(BUCKET_KEY_OPTION)?;
+        // Java TableSchema.originalBucketKeys checks StringUtils.isNullOrWhitespaceOnly
+        // (Character.isWhitespace) before splitting, then applies String.trim().
+        if is_java_whitespace_only(value) {
+            return None;
+        }
+        let keys: Vec<String> = value
             .split(',')
-            .map(str::trim)
+            .map(java_trim)
             .filter(|key| !key.is_empty())
             .map(str::to_string)
             .collect();
@@ -4518,7 +4516,7 @@ mod tests {
         options.insert("incremental-between-scan-mode".into(), "diff".into());
         assert!(matches!(
             CoreOptions::new(&options).incremental_event_mode(),
-            Err(crate::Error::Unsupported { .. })
+            Ok(crate::table::IncrementalScanMode::Diff)
         ));
     }
 

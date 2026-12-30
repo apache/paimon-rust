@@ -30,7 +30,7 @@ use crate::spec::{row_id_data_field, DataField};
 use super::data_evolution_writer::{authorize_row_id_plan, RowIdFileIndex};
 use super::update_input::{cast_update_value, unique_column_index, CastMode};
 use super::{
-    ArrowRecordBatchStream, CommitMessage, DataEvolutionWriter, DataSplit, Plan, RowIdPlan, Table,
+    ArrowRecordBatchStream, CommitMessage, DataEvolutionWriter, DataSplit, RowIdPlan, Table,
 };
 
 const ROW_ID: &str = "_ROW_ID";
@@ -83,13 +83,8 @@ impl ShardTableUpdater {
         write_columns: Vec<String>,
         shard: usize,
         shard_count: usize,
-        plan: Option<&Plan>,
+        plan: Option<&RowIdPlan>,
     ) -> crate::Result<Self> {
-        if shard_count == 0 || shard >= shard_count {
-            return Err(invalid(
-                "Shard index must be smaller than a positive shard count",
-            ));
-        }
         if write_columns.is_empty() {
             return Err(invalid("Shard update columns must not be empty"));
         }
@@ -98,21 +93,23 @@ impl ShardTableUpdater {
             "scalar-index.search-mode".into(),
             "FULL".into(),
         )]));
-        let plan = match plan {
-            Some(plan) => authorize_row_id_plan(&table, plan).await?.1,
+        let scanned;
+        let (routing, grant) = match plan {
+            Some(plan) => (plan, authorize_row_id_plan(&table, plan).await?.1),
             None => {
-                table
+                let (plan, _) = table
                     .new_read_builder()
                     .new_scan()
                     .plan_full_snapshot()
-                    .await?
-                    .0
+                    .await?;
+                scanned = RowIdPlan::from_plan(plan)?;
+                (&scanned, None)
             }
         };
-        let splits = RowIdPlan::from_plan(plan)?
-            .shard(shard, shard_count)?
-            .into_splits();
-        let index = RowIdFileIndex::from_splits(table.clone(), &splits)?;
+        let groups = routing.groups();
+        let range = routing.shard_range(shard, shard_count)?;
+        let index = RowIdFileIndex::from_groups(table.clone(), &groups[range], grant)?;
+        let splits = index.splits();
         let read_type = read_type.unwrap_or_else(|| table.schema().fields().to_vec());
         // Validate the same canonical request used by ordinary table readers.
         table

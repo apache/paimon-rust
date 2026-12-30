@@ -53,10 +53,35 @@ impl Manifest {
         size: Option<i64>,
     ) -> Result<bytes::Bytes> {
         let input = file_io.new_input(path)?;
+        if Self::has_immutable_name(path) {
+            // Keep the cache loader out of the enclosing scan and commit futures.
+            let length = size.filter(|n| *n > 0).map(|n| n as u64);
+            return Box::pin(input.read_manifest(length)).await;
+        }
         match size {
             Some(size) if size > 0 => input.read_with_size(size as u64).await,
             _ => input.read().await,
         }
+    }
+
+    // Older writers may omit the sequence number. Never assume that an
+    // arbitrary caller-supplied filename is immutable.
+    fn has_immutable_name(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        let Some(rest) = ["manifest-list-", "index-manifest-", "manifest-"]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+        else {
+            return false;
+        };
+        let Some(id) = rest.get(..36) else {
+            return false;
+        };
+        uuid::Uuid::try_parse(id).is_ok()
+            && (rest.len() == 36
+                || rest[36..]
+                    .strip_prefix('-')
+                    .is_some_and(|n| n.parse::<u64>().is_ok()))
     }
 
     /// Read manifest entries from bytes.
@@ -209,5 +234,52 @@ mod tests {
         ]);
         assert_eq!(compacted.len(), 1);
         assert_eq!(compacted[0].file().level, 1);
+    }
+
+    #[tokio::test]
+    async fn in_memory_manifest_reads_observe_replacements() {
+        let path = "memory:/index-manifest-8ded1f09-fcda-489e-9167-582ac0f9f846-0";
+        let io = crate::io::FileIOBuilder::new("memory").build().unwrap();
+        for value in ["old", "new"] {
+            io.new_output(path)
+                .unwrap()
+                .write(bytes::Bytes::from_static(value.as_bytes()))
+                .await
+                .unwrap();
+            assert_eq!(Manifest::read_bytes(&io, path, None).await.unwrap(), value);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_manifest_reads_observe_deletions() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory
+            .path()
+            .join("manifest-list-8ded1f09-fcda-489e-9167-582ac0f9f846-0");
+        let path = file.to_str().unwrap();
+        let io = FileIO::from_url("file://").unwrap().build().unwrap();
+        std::fs::write(path, b"Obj\x01").unwrap();
+        assert_eq!(
+            Manifest::read_bytes(&io, path, Some(4))
+                .await
+                .unwrap()
+                .as_ref(),
+            b"Obj\x01"
+        );
+        io.delete_file(path).await.unwrap();
+        assert!(Manifest::read_bytes(&io, path, Some(4)).await.is_err());
+    }
+
+    #[test]
+    fn only_generated_manifest_names_are_immutable() {
+        let uuid = "8ded1f09-fcda-489e-9167-582ac0f9f846";
+        for name in ["manifest", "manifest-list", "index-manifest"] {
+            let path = format!("oss://bucket/db/table/manifest/{name}-{uuid}");
+            assert!(Manifest::has_immutable_name(&path));
+            assert!(Manifest::has_immutable_name(&format!("{path}-4")));
+            assert!(!Manifest::has_immutable_name(&format!("{path}-4.tmp")));
+        }
+        assert!(!Manifest::has_immutable_name("manifest-list-LATEST"));
+        assert!(!Manifest::has_immutable_name("snapshot-123"));
     }
 }

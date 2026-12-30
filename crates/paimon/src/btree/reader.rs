@@ -600,22 +600,10 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
     }
 
     pub async fn query_prefix(&self, prefix: &[u8]) -> io::Result<RoaringTreemap> {
-        match Self::prefix_successor(prefix) {
+        match prefix_successor(prefix) {
             Some(upper) => self.range_query(prefix, &upper, true, false).await,
             None => self.query_greater_or_equal(prefix).await,
         }
-    }
-
-    fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
-        let mut bound = prefix.to_vec();
-        while let Some(&last) = bound.last() {
-            if last != 0xFF {
-                *bound.last_mut().unwrap() = last + 1;
-                return Some(bound);
-            }
-            bound.pop();
-        }
-        None
     }
 
     /// Between query (inclusive on both ends).
@@ -623,7 +611,7 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         self.range_query(from, to, true, true).await
     }
 
-    /// IN query: group sorted target keys by data block, then seek each key within its block.
+    /// IN query: group sorted target keys by data block, then scan or seek within each block.
     /// This reads every target block at most once and skips unrelated blocks and entries between
     /// sparse target keys.
     pub async fn query_in(&self, keys: &[&[u8]]) -> io::Result<RoaringTreemap> {
@@ -696,6 +684,14 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         let mut result = RoaringTreemap::new();
         for (handle, block_keys) in target_blocks {
             let block = self.read_data_block(&handle).await?;
+            // Merging K sorted targets with N entries takes at most N + K comparisons.
+            // Compare the per-target bound with the estimated cost of a binary search.
+            let n = block.record_count();
+            let seek_cost = n.checked_ilog2().unwrap_or(0) as usize;
+            if n.div_ceil(block_keys.len()) + 1 < seek_cost {
+                self.scan_in_block(&block, &block_keys, &mut result)?;
+                continue;
+            }
             for key in block_keys {
                 let (found, mut entry_iter) = block.seek_and_iter(key, &cmp)?;
                 if let (true, Some((_entry_key, value))) = (found, entry_iter.next()) {
@@ -707,6 +703,30 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         Ok(result)
     }
 
+    fn scan_in_block(
+        &self,
+        block: &BlockReader,
+        keys: &[&[u8]],
+        result: &mut RoaringTreemap,
+    ) -> io::Result<()> {
+        let mut entries = block.iter();
+        let mut entry = entries.next();
+        let mut targets = keys.iter();
+        let mut target = targets.next();
+        while let (Some((key, value)), Some(wanted)) = (entry, target) {
+            match self.compare(key, wanted)? {
+                Ordering::Less => entry = entries.next(),
+                Ordering::Greater => target = targets.next(),
+                Ordering::Equal => {
+                    posting_list::add_to(value, self.index.footer.version, result)?;
+                    entry = entries.next();
+                    target = targets.next();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Not equal query.
     pub async fn query_not_equal(&self, key: &[u8]) -> io::Result<RoaringTreemap> {
         let mut result = self.all_non_null_rows().await?;
@@ -714,6 +734,20 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         result -= equal;
         Ok(result)
     }
+}
+
+/// Returns the smallest byte string greater than every string with the prefix,
+/// or `None` if there is none.
+pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut bound = prefix.to_vec();
+    while let Some(&last) = bound.last() {
+        if last != 0xFF {
+            *bound.last_mut().unwrap() = last + 1;
+            return Some(bound);
+        }
+        bound.pop();
+    }
+    None
 }
 
 fn null_bitmap_weight(bitmap: &RoaringTreemap) -> usize {

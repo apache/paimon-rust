@@ -51,7 +51,7 @@ pub(super) fn split_by_size(plan: &Plan, count: usize) -> PyResult<Vec<Plan>> {
     Ok(groups
         .into_iter()
         .filter(|g| !g.is_empty())
-        .map(|g| Plan::from_splits(plan.snapshot_id(), g))
+        .map(|g| plan.with_splits(g))
         .collect())
 }
 

@@ -1032,6 +1032,24 @@ CREATE TABLE paimon.my_db.preserved_example (ID INT);  -- stores `ID`
 Changing the option does not rename existing schema fields. Quote an existing
 mixed-case or uppercase field when normalization is enabled.
 
+A column can have a default value:
+
+```sql
+CREATE TABLE paimon.my_db.scores (
+    id INT,
+    name STRING DEFAULT 'unknown',
+    score INT NOT NULL DEFAULT 0
+);
+INSERT INTO paimon.my_db.scores (id) VALUES (1);  -- stores (1, 'unknown', 0)
+```
+
+The default must be a string, number, boolean or typed literal such as
+`DATE '2024-01-01'`, and its value must fit the column type. Functions, casts
+and other expressions return an error. `DEFAULT NULL` is the same as no default.
+As in Paimon Java, an explicit `NULL` in a nullable column is also replaced by
+the default, except in `sparse-update` tables. An explicit `NULL` in a
+`NOT NULL` column is rejected.
+
 Unsupported syntax (will return an error):
 - `CREATE EXTERNAL TABLE`
 - `LOCATION`
@@ -1188,9 +1206,15 @@ DROP TEMPORARY VIEW IF EXISTS paimon.my_db.active_users;
 ```sql
 -- Add a column
 ALTER TABLE paimon.my_db.users ADD COLUMN email STRING;
+ALTER TABLE paimon.my_db.users ADD COLUMN IF NOT EXISTS email STRING;
+
+-- Add a column at a position
+ALTER TABLE paimon.my_db.users ADD COLUMN region STRING FIRST;
+ALTER TABLE paimon.my_db.users ADD COLUMN city STRING AFTER name;
 
 -- Drop a column
 ALTER TABLE paimon.my_db.users DROP COLUMN age;
+ALTER TABLE paimon.my_db.users DROP COLUMN IF EXISTS age;
 
 -- Rename a column
 ALTER TABLE paimon.my_db.users RENAME COLUMN name TO username;
@@ -2342,12 +2366,13 @@ Invalid options are rejected before any data is read. NULL values are counted
 in a shard's row count but are not indexed. A later call indexes only rows
 that no `full-text` index on the column covers yet.
 
-Full-text and vindex builds honor `global-index.build.parallelism` from table
-or build options. The default is `1`; higher values bound the number of shards
-built concurrently. Each shard owns its writer and may also use native worker
-threads. Prepared commit messages retain shard plan order. On a build failure,
-all started shards finish before private outputs are cleaned. Files in messages
-already returned to a caller are retained, including after a failed commit.
+Local BTree, Bitmap, full-text and vindex builds honor the table or build
+option `global-index.build.parallelism`. The default is `1`. Higher values
+bound the number of shards built concurrently. Each shard owns its writer
+and may also use native worker threads. Prepared commit messages retain shard
+plan order. On a build failure, all started shards finish before private
+outputs are cleaned. Files in messages already returned to a caller are
+retained, including after a failed commit.
 
 Global-index builders require a non-primary-key table with row tracking enabled
 and unaware buckets (`bucket=-1`). Data evolution and query-side global-index
@@ -3869,6 +3894,31 @@ The function searches across all Tantivy full-text index files for the target co
 
 For Data Evolution tables, build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)) or with Java Paimon.
 
+### Data Evolution full-text filters
+
+On Data Evolution tables, `full_text_search` applies eligible scalar `WHERE`
+conditions before selecting the top k. Previously, a scalar filter without
+[`MATCH_ANY` or `MATCH_ALL`](#boolean-term-filters) only filtered the top-k hits.
+With a bitmap index on `category`, this query now returns the highest-scoring
+matching news article even if another category has the highest score overall.
+
+```sql
+SELECT id FROM full_text_search('paimon.my_db.docs', 'content', 'paimon', 1)
+WHERE category = 'news';
+```
+
+The default `scalar-index.prefilter.search-mode=fast` can omit rows outside
+scalar index coverage. Without a usable index on `category`, the example can
+return no rows. Build a scalar index or run
+`SET 'paimon.scalar-index.prefilter.search-mode' = 'full'` to check uncovered
+rows against the data. Filtering preserves the original BM25 scores.
+
+Only conditions that translate to equivalent Paimon predicates qualify.
+DataFusion considers each `AND` conjunct independently. An `OR` requires both
+branches to qualify. DataFusion rechecks pushed filters and evaluates
+unsupported expressions after ranking, so fewer than k rows may remain.
+On tables without Data Evolution, an outer `WHERE` still filters the top-k hits.
+
 ### Primary-key full-text search
 
 On primary-key tables, compaction builds the full-text index. The following
@@ -3954,7 +4004,8 @@ and preserves the original index corpus for BM25 scoring.
 
 The existing `with_text_column()` / `with_query_text()` API continues to
 accept plain text for the SQL table function. Set prefilters through the Rust
-core builder's `with_filter()` or use an eligible [SQL MATCH filter](#boolean-term-filters).
+core builder's `with_filter()` or use eligible
+[Data Evolution full-text filters](#data-evolution-full-text-filters) in SQL.
 For primary-key tables, use `execute_read()` to retrieve all columns or
 `result.new_read_builder().with_projection(&["id"]).read().await?` to read
 selected columns and the score in relevance order.
@@ -3996,6 +4047,7 @@ Read data as of a specific point in time. The format is `YYYY-MM-DD HH:MM:SS`:
 
 ```sql
 SELECT * FROM paimon.default.my_table TIMESTAMP AS OF '2024-01-01 00:00:00';
+SELECT * FROM paimon.default.my_table FOR TIMESTAMP AS OF '2024-01-01 00:00:00';
 ```
 
 This finds the latest snapshot whose commit time is less than or equal to the given timestamp. The timestamp is interpreted in the local timezone.
@@ -4514,6 +4566,29 @@ Set via `WITH ('key' = 'value')` at table creation time, or dynamically via `SET
 | `'bucket' = '-2'` | Postpone bucket mode (deferred assignment) |
 | `'bucket-key' = 'col'` | Explicit bucket key column |
 | `'bucket-function.type' = 'default' \| 'mod' \| 'hive'` | Function used to map fixed bucket keys to bucket ids |
+
+**Bucket key parsing compatibility.** `bucket-key` now follows Java's trimming rules
+(only `U+0000`–`U+0020` are trimmed). Older Rust builds trimmed Unicode whitespace
+instead, so values containing only ordinary `U+0020` spaces parse identically in both
+versions. If `bucket-key` contains other characters, such as non-breaking space
+(`U+00A0`) or control characters like `U+001C`, old Rust tables and the Java-aligned
+parser can bind different columns. Changing the bound column changes which buckets
+rows hash to, so equality predicates on the bucket key can miss existing rows.
+
+Do not upgrade readers and writers separately on such tables: a rolling upgrade mixes
+two bucket layouts. Before switching readers and writers:
+
+1. Check your tables' `bucket-key` options. Only values containing characters other
+   than `U+0020` that are trimmed by either Rust `str::trim` or Java `String.trim` are
+   affected.
+2. Create a new table with the same schema and options; the new parser resolves its
+   `bucket-key`.
+3. Copy every row from the old table into the new table without predicates on the
+   bucket key columns. Only predicates that reference the bucket key prune buckets,
+   so a full-table scan (or a filter on other columns only) reads every bucket. Do
+   not filter on bucket-key equality during this copy.
+4. Switch readers and writers to the new table together and check row counts before
+   dropping the old table.
 
 ### Merge Engine
 

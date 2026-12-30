@@ -24,6 +24,7 @@ use crate::resource::ResourceContext;
 use crate::table::{
     DataEvolutionDeleteWriter, DataEvolutionWriter, Table, TableCommit, TableUpdate, TableWrite,
 };
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 /// Builder for creating table writers and committers.
@@ -177,7 +178,7 @@ impl<'a> WriteBuilder<'a> {
 
 struct PaimonWriteBuilder<'a> {
     table: &'a Table,
-    commit_user: String,
+    commit_user: OnceLock<String>,
     overwrite: bool,
     resources: Option<ResourceContext>,
     restore_snapshot_id: Option<i64>,
@@ -187,7 +188,7 @@ impl<'a> PaimonWriteBuilder<'a> {
     pub fn new(table: &'a Table) -> Self {
         Self {
             table,
-            commit_user: Uuid::new_v4().to_string(),
+            commit_user: OnceLock::new(),
             overwrite: false,
             resources: None,
             restore_snapshot_id: None,
@@ -199,7 +200,7 @@ impl<'a> PaimonWriteBuilder<'a> {
     /// This value is persisted in snapshot metadata and used for duplicate
     /// commit detection.
     pub fn commit_user(&self) -> &str {
-        &self.commit_user
+        self.commit_user.get_or_init(|| Uuid::new_v4().to_string())
     }
 
     /// Set the commit user shared by writers and committers created by this builder.
@@ -211,7 +212,7 @@ impl<'a> PaimonWriteBuilder<'a> {
     pub fn with_commit_user(mut self, commit_user: impl Into<String>) -> crate::Result<Self> {
         let commit_user = commit_user.into();
         validate_commit_user(&commit_user)?;
-        self.commit_user = commit_user;
+        self.commit_user = commit_user.into();
         Ok(self)
     }
 
@@ -229,7 +230,7 @@ impl<'a> PaimonWriteBuilder<'a> {
 
     /// Create a new TableCommit for committing write results.
     pub fn new_commit(&self) -> TableCommit {
-        TableCommit::new(self.table.clone(), self.commit_user.clone())
+        TableCommit::new(self.table.clone(), self.commit_user().to_owned())
     }
 
     /// Try to create a new TableCommit for committing write results.
@@ -249,7 +250,7 @@ impl<'a> PaimonWriteBuilder<'a> {
     pub fn new_write(&self) -> crate::Result<TableWrite> {
         ensure_table_write_allowed(self.table)?;
         self.table.schema().validate_sequence_field()?;
-        let mut write = TableWrite::new(self.table, self.commit_user.clone())?;
+        let mut write = TableWrite::new(self.table, self.commit_user().to_owned())?;
         if let Some(resources) = &self.resources {
             write = write.with_resources(resources.clone());
         }
@@ -278,7 +279,7 @@ impl<'a> PaimonWriteBuilder<'a> {
                 message: "TableUpdate does not support overwrite".to_string(),
             });
         }
-        Ok(TableUpdate::new(self.table, self.commit_user.clone()))
+        Ok(TableUpdate::new(self.table, self.commit_user().to_owned()))
     }
 
     /// Create a writer for already matched row IDs.

@@ -2363,6 +2363,57 @@ impl InputFile {
         Ok(bytes)
     }
 
+    /// Reuse only complete objects published under immutable manifest names.
+    /// The snapshot and applicable predicates are resolved by each reader.
+    pub(crate) async fn read_manifest(&self, size: Option<u64>) -> crate::Result<Bytes> {
+        // Providers can change namespaces between reads. Local and memory
+        // stores allow replacing a manifest in place. An explicit block cache
+        // must retain control of its own read policy.
+        if let FileSource::Static {
+            op,
+            cache_path,
+            local_fs: false,
+            ..
+        } = &self.source
+        {
+            if self.cache.is_none() && op.info().scheme() != "memory" {
+                return self.read_cached_manifest(cache_path, size).await;
+            }
+        }
+        self.read_manifest_object(size).await
+    }
+
+    async fn read_manifest_object(&self, size: Option<u64>) -> crate::Result<Bytes> {
+        match size {
+            Some(len) => self.read_with_size(len).await,
+            None => self.read().await,
+        }
+    }
+
+    async fn read_cached_manifest(
+        &self,
+        cache_path: &str,
+        size: Option<u64>,
+    ) -> crate::Result<Bytes> {
+        let Some(cache) = self.file_format_metadata_cache.metadata_cache() else {
+            return self.read_manifest_object(size).await;
+        };
+        if size.is_some_and(|len| len > cache.max_bytes() as u64) {
+            return self.read_manifest_object(size).await;
+        }
+        let file = self.file_format_metadata_cache.scoped_key(cache_path);
+        let key_bytes = file.capacity();
+        let bytes = cache
+            .get_or_try_insert_with(
+                Some(FormatKey::Manifest { file, size }),
+                key_bytes,
+                || async { self.read_manifest_object(size).await.map(Arc::new) },
+                Bytes::len,
+            )
+            .await?;
+        Ok((*bytes).clone())
+    }
+
     /// Open an immutable file using the length recorded in its manifest.
     pub(crate) async fn reader_with_size(&self, size: u64) -> crate::Result<impl FileRead> {
         self.reader_with_size_hint(Some(size)).await
@@ -2803,6 +2854,40 @@ mod file_action_test {
                 opendal::ErrorKind::Unexpected,
                 "limited listing polled past the requested row",
             ))
+        }
+    }
+
+    #[tokio::test]
+    async fn manifest_cache_respects_size_hints_budgets_and_failed_loads() {
+        let path = "memory:/manifest-list-8ded1f09-fcda-489e-9167-582ac0f9f846-0";
+        for (budget, cached) in [("0", false), ("1 b", false), ("1 mb", true)] {
+            let io = FileIOBuilder::new("memory")
+                .with_prop("cache.file-format-metadata.max-size", budget)
+                .build()
+                .unwrap();
+            // Use the memory store to exercise the remote loader in isolation.
+            let input = io.new_input(path).unwrap();
+            assert!(input.read_cached_manifest(path, Some(3)).await.is_err());
+            io.new_output(path)
+                .unwrap()
+                .write(Bytes::from_static(b"one"))
+                .await
+                .unwrap();
+            assert_eq!(
+                input.read_cached_manifest(path, Some(3)).await.unwrap(),
+                "one"
+            );
+            io.delete_file(path).await.unwrap();
+            let other = io.clone().new_input(path).unwrap();
+            let again = other.read_cached_manifest(path, Some(3)).await;
+            if cached {
+                assert_eq!(again.unwrap(), "one");
+            } else {
+                assert!(again.is_err());
+            }
+            assert!(input.read_cached_manifest(path, Some(4)).await.is_err());
+            let isolated = setup_memory_file_io().new_input(path).unwrap();
+            assert!(isolated.read_cached_manifest(path, Some(3)).await.is_err());
         }
     }
 
