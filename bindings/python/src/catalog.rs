@@ -113,6 +113,21 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
 }
 
 impl PaimonCatalog {
+    pub(crate) fn fast_forward_table(
+        &self,
+        py: Python<'_>,
+        identifier: &Identifier,
+        branch_name: &str,
+    ) -> PyResult<()> {
+        if self.options.contains_key("scan.fallback-branch") {
+            return Err(PyValueError::new_err(
+                "Unsupported CoreOption scan.fallback-branch",
+            ));
+        }
+        py.detach(|| runtime().block_on(self.catalog.fast_forward(identifier, branch_name)))
+            .map_err(to_catalog_py_err)
+    }
+
     fn from_catalog(catalog: Arc<dyn Catalog>, options: Properties) -> Self {
         let provider = Arc::new(
             PaimonCatalogProvider::new(
@@ -1212,13 +1227,7 @@ impl PaimonCatalog {
         branch_name: &str,
     ) -> PyResult<()> {
         let identifier = identifier.into_table()?;
-        if self.options.contains_key("scan.fallback-branch") {
-            return Err(PyValueError::new_err(
-                "Unsupported CoreOption scan.fallback-branch",
-            ));
-        }
-        py.detach(|| runtime().block_on(self.catalog.fast_forward(&identifier, branch_name)))
-            .map_err(to_catalog_py_err)
+        self.fast_forward_table(py, &identifier, branch_name)
     }
 
     /// List branch names in catalog order.

@@ -203,6 +203,15 @@ def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables,
     assert blue.latest_snapshot().id() == 1
 
 
+def test_create_branch_if_absent(branch_tables):
+    table = branch_tables[0]
+    table.create_branch("work", ignore_if_exists=True)
+    table.create_branch("work", "unknown", ignore_if_exists=True)
+    assert table.list_branches().count("work") == 1
+    with pytest.raises(CatalogError):
+        table.create_branch("work")
+
+
 def test_catalog_tag_operations_and_branch_source(tmp_path, branch_tables):
     main, blue, _ = branch_tables
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})

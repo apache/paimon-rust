@@ -96,9 +96,9 @@ impl Table {
                         tag_name: tag.to_string(),
                     });
                 }
-                manager.create_branch_from_tag(branch_name, tag).await
+                manager.copy_tag(branch_name, tag).await
             }
-            None => manager.create_branch(branch_name).await,
+            None => manager.copy_latest_schema(branch_name).await,
         }
     }
 }
@@ -280,6 +280,10 @@ impl BranchManager {
     /// Create a new branch by copying the latest schema to the branch directory.
     pub async fn create_branch(&self, branch_name: &str) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
+        self.copy_latest_schema(branch_name).await
+    }
+
+    async fn copy_latest_schema(&self, branch_name: &str) -> crate::Result<()> {
         let schema_manager = self.source_schemas();
         let Some(latest) = schema_manager.latest().await? else {
             return Err(crate::Error::DataInvalid {
@@ -297,6 +301,10 @@ impl BranchManager {
         tag_name: &str,
     ) -> crate::Result<()> {
         self.validate_branch(branch_name).await?;
+        self.copy_tag(branch_name, tag_name).await
+    }
+
+    async fn copy_tag(&self, branch_name: &str, tag_name: &str) -> crate::Result<()> {
         let tag_manager = TagManager::new(self.file_io.clone(), self.table_path.clone())
             .with_branch(&self.source_branch);
         let Some((snapshot, tag_bytes)) = tag_manager.get_with_bytes(tag_name).await? else {

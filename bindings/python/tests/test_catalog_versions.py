@@ -1010,3 +1010,25 @@ def test_filesystem_pages_ignore_cursor_and_reject_filters(tmp_path):
         catalog.list_tables_paged("a", table_name_pattern="t*")
     with pytest.raises(NotImplementedError):
         catalog.list_tables_paged("a", table_type="TABLE")
+
+
+def test_table_branches_use_the_owning_catalog(transport, tmp_path):
+    server, catalog = transport
+    server.body = dict(id="u", database="db", name="t", schemaId=7, path=str(tmp_path),
+                       isExternal=False, schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                                     partitionKeys=[], primaryKeys=[], options={}))
+    table = pickle.loads(pickle.dumps(catalog.get_table("db.t")))
+    server.body = {"branches": ["dev"]}
+    assert table.list_branches() == ["dev"]
+    assert table.branch_exists("dev")
+    table.create_branch("dev", ignore_if_exists=True)
+    assert server.requests[-1][0] == "GET"
+    server.body = {}
+    table.create_branch("work", "v1")
+    assert server.requests[-1][0] == "POST"
+    table.fast_forward("work")
+    assert server.requests[-1][0] == "POST"
+    table.drop_branch("work")
+    assert server.requests[-1][0] == "DELETE"
+    with pytest.raises(NotImplementedError):
+        table.rename_branch("dev", "new")
