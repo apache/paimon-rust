@@ -38,7 +38,7 @@ def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
          WhenMatched.update({"a": A.literal(0)})],
         [WhenNotMatched({"a": A.source_column("new")}, "s.key > 0")],
     )
-    assert plan.updates.output_schema.names == ["_ROW_ID", "b", "a"]
+    assert plan.updates.output_schema.names == ["_ROW_ID", "a", "b"]
     assert plan.updates.target_columns == ["_ROW_ID", "id", "a", "b", "limit"]
     assert plan.updates.source_columns == ["key", "flag", "val"]
     assert plan.deletes.target_columns == ["_ROW_ID", "id", "limit"]
@@ -46,6 +46,20 @@ def test_merge_plan_separates_join_inputs_and_preserves_clause_order():
     assert plan.inserts.target_columns == ["id"]
     assert plan.inserts.source_columns == ["key", "new"]
     assert plan.source_projection == ["key", "flag", "val", "new"]
+
+
+def test_merge_uses_target_field_order_and_first_matching_clause():
+    from pypaimon_rust import MergeAssignment as A, MergeBatchExecution, MergePlan, WhenMatched
+
+    schema = pa.schema([("id", pa.int64()), ("a", pa.int32()), ("b", pa.string())])
+    matched = [WhenMatched.update({"b": A.literal("new")}, "t.id = 1"),
+               WhenMatched.update({"a": A.literal(99)})]
+    plan = MergePlan.for_self_merge(schema, matched)
+    batch = pa.table({"t._ROW_ID": [10, 11], "t.id": [1, 2],
+                      "t.a": pa.array([3, 4], pa.int32()), "t.b": ["x", "y"]})
+    updates = MergeBatchExecution.for_updates(batch.schema, plan.updates.output_schema, matched).execute(batch)
+    assert updates.schema.names == ["_ROW_ID", "a", "b"]
+    assert updates.to_pylist() == [{"_ROW_ID": 10, "a": 3, "b": "new"}, {"_ROW_ID": 11, "a": 99, "b": "y"}]
 
 
 def test_merge_projections_drive_prejoined_execution():

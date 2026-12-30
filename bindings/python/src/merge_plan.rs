@@ -17,7 +17,7 @@
 
 //! Project distributed MERGE inputs without evaluating Python assignments.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
@@ -216,20 +216,16 @@ impl PyMergePlan {
             .any(|c| c.delete)
             .then(|| matched_projection(&update, Vec::new()))
             .transpose()?;
-        let mut fields = Vec::new();
-        let mut assigned = HashMap::new();
+        // Like Spark's Data Evolution MERGE, emit changed fields in target order.
+        let mut assigned = BTreeMap::new();
         let mut update_count = 0;
         for clause in matched.iter().filter(|c| !c.delete) {
             update_count += 1;
             for (name, _) in &clause.assignments {
-                let count = assigned.entry(name).or_insert(0);
-                if *count == 0 {
-                    let index = schema
-                        .index_of(name)
-                        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                    fields.push(schema.fields()[index].clone());
-                }
-                *count += 1;
+                let index = schema
+                    .index_of(name)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                *assigned.entry(index).or_insert(0) += 1;
             }
             if self_merge && !read_columns.is_empty() {
                 assignments(py, &mut update, &clause.assignments, &read_columns, &[]);
@@ -237,10 +233,13 @@ impl PyMergePlan {
                 assignments(py, &mut update, &clause.assignments, &target, source);
             }
         }
-        for (name, count) in assigned {
+        let mut fields = Vec::with_capacity(assigned.len());
+        for (index, count) in assigned {
+            let field = &schema.fields()[index];
             if count < update_count {
-                update.target_columns.insert(name.clone());
+                update.target_columns.insert(field.name().clone());
             }
+            fields.push(field.clone());
         }
         for clause in &inserts {
             for (name, _) in &clause.assignments {
