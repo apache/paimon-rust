@@ -1204,3 +1204,96 @@ async fn rest_commit_uses_catalog_snapshot_schema_and_retry_identity() {
     assert_eq!(active_entries(&io, path, &latest).await.len(), 2);
     server.abort();
 }
+
+#[derive(Debug)]
+struct IndexManifestGate {
+    operator: opendal::Operator,
+    previous_delta: std::sync::OnceLock<String>,
+    barrier: tokio::sync::Barrier,
+    fail: Option<&'static str>,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::io::FileIOProvider for IndexManifestGate {
+    async fn create(&self, path: &str) -> Result<(opendal::Operator, String)> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let name = path.rsplit('/').next().unwrap();
+        let index = name.starts_with("index-manifest-");
+        let new_delta = name.starts_with("manifest-list-") && name.ends_with("-1");
+        if self.previous_delta.get().is_some_and(|old| name != old)
+            && !self.finished.load(SeqCst)
+            && (index || new_delta)
+        {
+            self.barrier.wait().await;
+            let operation = if index { "index" } else { "delta" };
+            if self.fail == Some(operation) {
+                return Err(crate::Error::IoUnsupported {
+                    message: "injected manifest failure".into(),
+                });
+            }
+            // The other writer must finish even when its sibling fails.
+            tokio::task::yield_now().await;
+            self.finished.store(true, SeqCst);
+        }
+        Ok((
+            self.operator.clone(),
+            path.trim_start_matches("memory:/").to_string(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn index_only_commit_overlaps_manifest_writes_and_drains_before_cleanup() {
+    for fail in [None, Some("index"), Some("delta")] {
+        let provider = Arc::new(IndexManifestGate {
+            operator: opendal::Operator::new(opendal::services::Memory::default()).unwrap(),
+            previous_delta: std::sync::OnceLock::new(),
+            barrier: tokio::sync::Barrier::new(2),
+            fail,
+            finished: false.into(),
+        });
+        let io = FileIOBuilder::new("memory")
+            .with_provider(provider.clone())
+            .build()
+            .unwrap();
+        let path = "memory:/index-commit";
+        setup_dirs(&io, path).await;
+        let commit = setup_commit(&io, path);
+        commit.commit(vec![append_message("data")]).await.unwrap();
+        let previous = latest_snapshot(&io, path).await.unwrap();
+        let existing = manifest_paths(&io, path).await;
+        provider
+            .previous_delta
+            .set(previous.delta_manifest_list().to_owned())
+            .unwrap();
+        let mut index = CommitMessage::new(vec![], 0, vec![]);
+        index
+            .new_index_files
+            .push(test_global_index_file("global", 0, 0, 9));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            commit.commit(vec![index]),
+        )
+        .await
+        .expect("delta and index manifest writes must overlap");
+        assert!(provider.finished.load(std::sync::atomic::Ordering::SeqCst));
+        let latest = latest_snapshot(&io, path).await.unwrap();
+        if fail.is_some() {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("injected manifest failure"));
+            assert_eq!(latest.id(), previous.id());
+            assert_eq!(manifest_paths(&io, path).await, existing);
+        } else {
+            result.unwrap();
+            assert_eq!(latest.id(), previous.id() + 1);
+            assert_eq!(latest.total_record_count(), previous.total_record_count());
+            assert_eq!(latest.delta_record_count(), Some(0));
+            assert!(latest.index_manifest().is_some());
+            assert_eq!(manifest_paths(&io, path).await.len(), existing.len() + 3);
+        }
+    }
+}
