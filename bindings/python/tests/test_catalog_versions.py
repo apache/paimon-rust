@@ -482,6 +482,12 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
             stored = json.loads(resolved.schema_manager().schema(7).to_json())["options"]
             assert stored["owner"] == "old"
             assert "createdAt" not in stored and "path" not in stored
+        if kind != "table" and not external:
+            for operation in (resolved.create_branch, resolved.drop_branch, resolved.fast_forward):
+                with pytest.raises(NotImplementedError):
+                    operation("work")
+            with pytest.raises(NotImplementedError):
+                resolved.list_branches()
         if kind in ("iceberg-table", "lance-table"):
             with pytest.raises(NotImplementedError, match="external table engine"):
                 resolved.new_read_builder()

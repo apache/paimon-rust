@@ -365,10 +365,22 @@ impl PyTable {
     }
 
     // Managed REST tables use the same catalog (including its credentials) on workers.
-    fn branch_catalog(&self) -> Option<&PaimonCatalog> {
+    fn branch_catalog(&self) -> PyResult<Option<&PaimonCatalog>> {
         match self.origin.as_ref() {
-            Origin::Rest(catalog, false) => Some(catalog.get()),
-            _ => None,
+            Origin::Rest(catalog, false) => {
+                let kind = self
+                    .table_schema()
+                    .core_options()
+                    .table_type()
+                    .map_err(to_py_err)?;
+                if !matches!(kind, TableType::Table | TableType::MaterializedTable) {
+                    return Err(PyNotImplementedError::new_err(format!(
+                        "{kind} does not support branches"
+                    )));
+                }
+                Ok(Some(catalog.get()))
+            }
+            _ => Ok(None),
         }
     }
 
@@ -1315,7 +1327,7 @@ impl PyTable {
         if name.trim().is_empty() {
             return Err(PyValueError::new_err("Branch name is blank."));
         }
-        if let Some(owner) = self.branch_catalog() {
+        if let Some(owner) = self.branch_catalog()? {
             paimon::table::BranchManager::validate_branch_name(name).map_err(to_py_err)?;
             let id = self.branch_identifier()?;
             return execute(py, async {
@@ -1332,17 +1344,19 @@ impl PyTable {
                 owner.catalog.create_branch(&id, name, from_tag).await
             });
         }
-        let table = self.native()?;
-        execute(py, async {
-            match table.create_branch(name, from_tag).await {
-                Err(paimon::Error::BranchAlreadyExist { .. }) if ignore_if_exists => Ok(()),
-                result => result,
-            }
-        })
+        execute(
+            py,
+            paimon::table::internal::create_branch(
+                self.native()?,
+                name,
+                from_tag,
+                ignore_if_exists,
+            ),
+        )
     }
 
     pub(crate) fn rename_branch(&self, py: Python<'_>, source: &str, target: &str) -> PyResult<()> {
-        if self.branch_catalog().is_some() {
+        if self.branch_catalog()?.is_some() {
             return Err(PyNotImplementedError::new_err(
                 "Only the filesystem catalog supports rename_branch.",
             ));
@@ -1355,7 +1369,7 @@ impl PyTable {
     }
 
     fn list_branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        if let Some(owner) = self.branch_catalog() {
+        if let Some(owner) = self.branch_catalog()? {
             return execute(py, owner.catalog.list_branches(&self.branch_identifier()?));
         }
         let branches = self
@@ -1366,7 +1380,7 @@ impl PyTable {
     }
 
     fn branch_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
-        if self.branch_catalog().is_some() {
+        if self.branch_catalog()?.is_some() {
             return Ok(self.list_branches(py)?.iter().any(|s| s == name));
         }
         let branches = self
@@ -1377,7 +1391,7 @@ impl PyTable {
     }
 
     fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        if let Some(owner) = self.branch_catalog() {
+        if let Some(owner) = self.branch_catalog()? {
             return execute(
                 py,
                 owner.catalog.drop_branch(&self.branch_identifier()?, name),
@@ -1387,7 +1401,7 @@ impl PyTable {
     }
 
     fn fast_forward(&self, py: Python<'_>, name: &str) -> PyResult<()> {
-        if let Some(owner) = self.branch_catalog() {
+        if let Some(owner) = self.branch_catalog()? {
             paimon::table::BranchManager::validate_existing_branch_name(name).map_err(to_py_err)?;
             if name == self.branch() {
                 return Err(PyValueError::new_err(format!(

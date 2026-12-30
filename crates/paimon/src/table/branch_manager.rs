@@ -81,25 +81,38 @@ impl Table {
         branch_name: &str,
         from_tag: Option<&str>,
     ) -> crate::Result<()> {
-        let manager = self.filesystem_branch_manager()?;
-        BranchManager::validate_branch_name(branch_name)?;
-        if manager.branch_exists(branch_name).await? {
-            return Err(crate::Error::BranchAlreadyExist {
-                full_name: self.identifier().full_name(),
-                branch_name: branch_name.to_string(),
-            });
-        }
-        match from_tag {
-            Some(tag) => {
-                if !self.tag_manager().tag_exists(tag).await? {
-                    return Err(crate::Error::TagNotExist {
-                        tag_name: tag.to_string(),
-                    });
-                }
-                manager.copy_tag(branch_name, tag).await
+        create_branch(self, branch_name, from_tag, false).await
+    }
+}
+
+/// Java checks an ignored duplicate before validating the name or source tag.
+pub async fn create_branch(
+    table: &Table,
+    branch_name: &str,
+    from_tag: Option<&str>,
+    ignore_if_exists: bool,
+) -> crate::Result<()> {
+    let manager = table.filesystem_branch_manager()?;
+    if ignore_if_exists && manager.branch_exists(branch_name).await? {
+        return Ok(());
+    }
+    BranchManager::validate_branch_name(branch_name)?;
+    if !ignore_if_exists && manager.branch_exists(branch_name).await? {
+        return Err(crate::Error::BranchAlreadyExist {
+            full_name: table.identifier().full_name(),
+            branch_name: branch_name.to_string(),
+        });
+    }
+    match from_tag {
+        Some(tag) => {
+            if !table.tag_manager().tag_exists(tag).await? {
+                return Err(crate::Error::TagNotExist {
+                    tag_name: tag.to_string(),
+                });
             }
-            None => manager.copy_latest_schema(branch_name).await,
+            manager.copy_tag(branch_name, tag).await
         }
+        None => manager.copy_latest_schema(branch_name).await,
     }
 }
 

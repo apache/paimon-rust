@@ -205,6 +205,11 @@ def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables,
 
 def test_create_branch_if_absent(branch_tables):
     table = branch_tables[0]
+    assert table.branch_exists("main")
+    table.create_branch("main", ignore_if_exists=True)
+    table.create_branch("main", "unknown", ignore_if_exists=True)
+    with pytest.raises(CatalogError, match="default branch"):
+        table.create_branch("main")
     table.create_branch("work", ignore_if_exists=True)
     table.create_branch("work", "unknown", ignore_if_exists=True)
     assert table.list_branches().count("work") == 1
