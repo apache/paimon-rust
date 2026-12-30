@@ -268,6 +268,8 @@ def test_static_deserialize_checks_version_and_payload():
     message = CommitMessage.deserialize(body)
     assert message.is_empty()
     assert CommitMessage._non_empty_mask([message]) == [False]
+    assert CommitMessage.non_empty([message]) == []
+    assert CommitMessage.non_empty([message, object()]) is None
     assert message.partition() == bytes(12)
     assert (message.bucket(), message.total_buckets(), message.check_from_snapshot()) == (3, None, 7)
     # Replace one empty list in the Java fixture with a malformed file or index row.

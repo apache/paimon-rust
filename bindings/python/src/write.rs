@@ -93,12 +93,15 @@ impl WriteContext {
         Ok(())
     }
 
-    fn new_write(&self, overwrite: bool) -> PyResult<WriteState> {
-        let builder = self
-            .table
+    fn builder(&self) -> PyResult<paimon::table::WriteBuilder<'_>> {
+        self.table
             .new_write_builder()
-            .with_commit_user(self.commit_user().to_owned())
-            .map_err(to_py_err)?;
+            .with_commit_user(self.commit_user())
+            .map_err(to_py_err)
+    }
+
+    fn new_write(&self, overwrite: bool) -> PyResult<WriteState> {
+        let builder = self.builder()?;
         let builder = if overwrite {
             builder.with_overwrite()
         } else {
@@ -229,14 +232,15 @@ impl PyBatchWriteBuilder {
         })
     }
 
-    fn new_update(&self) -> PyResult<PyBatchTableUpdate> {
+    #[pyo3(signature = (*, update_cols=None))]
+    fn new_update(&self, update_cols: Option<Vec<String>>) -> PyResult<PyBatchTableUpdate> {
         if self.static_partition.is_some() {
             return Err(PyValueError::new_err(
                 "BatchTableUpdate does not support overwrite",
             ));
         }
         Ok(PyBatchTableUpdate {
-            context: UpdateContext::new(&self.context)?,
+            context: UpdateContext::new(&self.context, update_cols)?,
         })
     }
 
@@ -249,7 +253,7 @@ impl PyBatchWriteBuilder {
             && boolean_option(table, "dynamic-partition-overwrite", true)?
             && !table.schema().partition_keys().is_empty();
         Ok(PyBatchTableCommit {
-            context: CommitContext::new(table, self.context.commit_user(), ignore_empty)?,
+            context: CommitContext::new(&self.context, ignore_empty)?,
             overwrite: self.static_partition.is_some(),
             static_partition: if dynamic {
                 None
@@ -303,15 +307,16 @@ impl PyStreamWriteBuilder {
         })
     }
 
-    fn new_update(&self) -> PyResult<PyStreamTableUpdate> {
+    #[pyo3(signature = (*, update_cols=None))]
+    fn new_update(&self, update_cols: Option<Vec<String>>) -> PyResult<PyStreamTableUpdate> {
         Ok(PyStreamTableUpdate {
-            context: UpdateContext::new(&self.context)?,
+            context: UpdateContext::new(&self.context, update_cols)?,
         })
     }
 
     fn new_commit(&self) -> PyResult<PyStreamTableCommit> {
         Ok(PyStreamTableCommit {
-            context: CommitContext::new(&self.context.table, self.context.commit_user(), false)?,
+            context: CommitContext::new(&self.context, false)?,
         })
     }
 }
@@ -614,11 +619,12 @@ pub(crate) fn routing_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBa
 
 /// Preserve each batch's supplied fields; core owns matching, deduplication
 /// and the distinction between missing columns and explicit NULL values.
-fn add_upsert_input(
+fn add_upsert_input<'py>(
     schema: &paimon::spec::TableSchema,
-    input: &Bound<'_, PyAny>,
+    input: &Bound<'py, PyAny>,
     keys: &[String],
     writer: &mut paimon::table::TableUpsert,
+    row_adapter: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<()> {
     let mut add = |batch| {
         input
@@ -643,23 +649,38 @@ fn add_upsert_input(
             .into_iter()
             .try_for_each(&mut add)
     };
-    if let Ok(row) = input.cast::<PyDict>() {
-        return add_rows(std::slice::from_ref(row));
+    // An adapter handles Python row objects and live BLOB descriptors only.
+    // Never pull an item until new_upsert has validated the operation.
+    let has_blobs = schema
+        .fields()
+        .iter()
+        .any(|f| f.data_type().is_blob_file_field());
+    let convert = |row: Bound<'py, PyAny>| {
+        if let Some(adapter) = row_adapter {
+            if has_blobs || !row.is_instance_of::<PyDict>() {
+                return adapter
+                    .call1((row,))?
+                    .cast_into::<PyDict>()
+                    .map_err(PyErr::from);
+            }
+        }
+        row.cast_into::<PyDict>().map_err(PyErr::from)
+    };
+    if input.is_instance_of::<PyDict>() {
+        return add_rows(&[convert(input.clone())?]);
     }
     let mut items = input.try_iter()?.peekable();
     match items.peek() {
         None => return Err(PyValueError::new_err("rows must not be empty.")),
-        Some(Ok(first)) if first.is_instance_of::<PyDict>() => (),
-        _ => return add_arrow_batches(items, add),
+        Some(Ok(first)) if first.hasattr("__arrow_c_array__")? => {
+            return add_arrow_batches(items, add)
+        }
+        _ => {}
     }
-    // Live BLOB values require validating all keys before reading any payload.
-    let has_blobs = schema
-        .fields()
-        .iter()
-        .any(|field| field.data_type().is_blob_file_field());
+    // Validate all keys before reading live BLOB values.
     let mut pending = Vec::new();
     for row in items {
-        pending.push(row?.cast_into::<PyDict>()?);
+        pending.push(convert(row?)?);
         if !has_blobs && pending.len() == 4096 {
             add_rows(&pending)?;
             pending.clear();
@@ -723,16 +744,14 @@ impl UpdateContext {
         Ok(())
     }
 
-    fn new(context: &WriteContext) -> PyResult<Self> {
+    fn new(context: &WriteContext, update_cols: Option<Vec<String>>) -> PyResult<Self> {
+        let mut inner = context.builder()?.new_update().map_err(to_py_err)?;
+        if let Some(columns) = update_cols {
+            inner.with_update_type(columns).map_err(to_py_err)?;
+        }
         Ok(Self {
             planned: false,
-            inner: context
-                .table
-                .new_write_builder()
-                .with_commit_user(context.commit_user().to_owned())
-                .map_err(to_py_err)?
-                .new_update()
-                .map_err(to_py_err)?,
+            inner,
             table: context.table.clone(),
             origin: MessageOrigin::for_table(&context.table)?,
         })
@@ -932,10 +951,11 @@ impl UpdateContext {
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         keys: Vec<String>,
+        row_adapter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let mut writer = self.inner.new_upsert(keys.clone()).map_err(to_py_err)?;
-        add_upsert_input(self.table.schema(), data, &keys, &mut writer)?;
+        add_upsert_input(self.table.schema(), data, &keys, &mut writer, row_adapter)?;
         let messages = py
             .detach(|| runtime().block_on(writer.prepare_commit()))
             .map_err(to_callback_error)?;
@@ -1436,13 +1456,16 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
+    #[pyo3(signature = (data, upsert_keys, *, row_adapter=None))]
     fn upsert_by_key(
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
+        row_adapter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context.upsert_by_key(py, data, upsert_keys)
+        self.context
+            .upsert_by_key(py, data, upsert_keys, row_adapter)
     }
 
     fn delete_by_row_id(
@@ -1594,13 +1617,16 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
+    #[pyo3(signature = (data, upsert_keys, *, row_adapter=None))]
     fn upsert_by_key(
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
+        row_adapter: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context.upsert_by_key(py, data, upsert_keys)
+        self.context
+            .upsert_by_key(py, data, upsert_keys, row_adapter)
     }
 
     fn delete_by_row_id(
@@ -1820,11 +1846,11 @@ struct CommitContext {
 }
 
 impl CommitContext {
-    fn new(table: &Arc<Table>, commit_user: &str, ignore_empty: bool) -> PyResult<Self> {
-        let inner = table
-            .new_write_builder()
-            .with_commit_user(commit_user)
-            .map_err(to_py_err)?
+    fn new(context: &WriteContext, ignore_empty: bool) -> PyResult<Self> {
+        let table = &context.table;
+        let commit_user = context.commit_user();
+        let inner = context
+            .builder()?
             .try_new_commit()
             .map_err(to_py_err)?
             .with_row_id_conflict_rewrite()
@@ -3162,7 +3188,7 @@ assert literal_calls == []
                     None,
                 ));
                 let source = Py::new(py, crate::table::PyTable::new(source)).unwrap();
-                let context = UpdateContext::new(&WriteContext::new(table)).unwrap();
+                let context = UpdateContext::new(&WriteContext::new(table), None).unwrap();
                 let locals = merge_locals(py);
                 locals.set_item("metadata", metadata).unwrap();
                 py.run(
@@ -3286,7 +3312,7 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                     })
                 });
                 let source = Py::new(py, crate::table::PyTable::new(source)).unwrap();
-                let context = UpdateContext::new(&WriteContext::new(target.clone())).unwrap();
+                let context = UpdateContext::new(&WriteContext::new(target.clone()), None).unwrap();
                 let locals = merge_locals(py);
                 locals.set_item("metadata", metadata).unwrap();
                 locals.set_item("first", first).unwrap();
@@ -3447,7 +3473,7 @@ batches = source.to_batches()
                 TableSchema::new(0, &schema),
                 None,
             ));
-            let context = UpdateContext::new(&WriteContext::new(table)).unwrap();
+            let context = UpdateContext::new(&WriteContext::new(table), None).unwrap();
             let locals = PyDict::new(py);
             py.run(
                 c_str!(
@@ -3468,14 +3494,14 @@ invalid = source.slice(0, 1)
             .unwrap();
             let source = locals.get_item("source").unwrap().unwrap();
             let messages = context
-                .upsert_by_key(py, &source, vec!["id".into()])
+                .upsert_by_key(py, &source, vec!["id".into()], None)
                 .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].inner.new_files.len(), 1);
             assert_eq!(messages[0].inner.new_files[0].row_count, 1);
             let invalid = locals.get_item("invalid").unwrap().unwrap();
             let error = context
-                .upsert_by_key(py, &invalid, vec!["id".into()])
+                .upsert_by_key(py, &invalid, vec!["id".into()], None)
                 .err()
                 .expect("a surviving NULL must still fail the declared target schema")
                 .to_string();
@@ -3526,7 +3552,7 @@ invalid = source.slice(0, 1)
                         writer.close().await;
                     })
                 });
-                let context = UpdateContext::new(&WriteContext::new(table)).unwrap();
+                let context = UpdateContext::new(&WriteContext::new(table), None).unwrap();
                 let locals = merge_locals(py);
                 locals.set_item("reverse", reverse).unwrap();
                 py.run(
@@ -3915,6 +3941,22 @@ impl PyCommitMessage {
         paimon::table::internal::format_target_path(&self.inner).is_none()
             && PyDataIncrement::empty(&self.inner)
             && PyCompactIncrement::empty(&self.inner)
+    }
+
+    /// Keep the original wrappers and their origins. Mixed inputs require the
+    /// caller's Python message conversion before they can use this path.
+    #[staticmethod]
+    fn non_empty(messages: &Bound<'_, PyAny>) -> PyResult<Option<Vec<Py<Self>>>> {
+        let mut retained = Vec::new();
+        for item in messages.try_iter()? {
+            let Ok(message) = item?.cast_into::<Self>() else {
+                return Ok(None);
+            };
+            if !message.borrow().is_empty() {
+                retained.push(message.unbind());
+            }
+        }
+        Ok(Some(retained))
     }
 
     /// Filter opaque worker messages in one call, retaining the original

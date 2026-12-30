@@ -59,6 +59,60 @@ pub struct PyMergePlan {
 
 #[pymethods]
 impl PyMergePlan {
+    /// Keep ON pairs ordered when converting either form of the Python API.
+    #[staticmethod]
+    fn normalize_on(on: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Vec<String>)> {
+        let (target, source) = if on.hasattr("items")? {
+            let pairs: Vec<(String, String)> = on.cast::<PyMapping>()?.items()?.extract()?;
+            pairs.into_iter().unzip()
+        } else {
+            let names = on
+                .try_iter()?
+                .map(|item| item?.extract::<String>())
+                .collect::<PyResult<Vec<_>>>()?;
+            (names.clone(), names)
+        };
+        if target.is_empty() {
+            return Err(PyValueError::new_err("'on' must be non-empty."));
+        }
+        Ok((target, source))
+    }
+
+    /// Metadata columns of a table source are visible only as explicit join keys.
+    #[staticmethod]
+    #[pyo3(signature = (names, keys, required, *, table_source=false))]
+    fn validate_source_columns(
+        names: Vec<String>,
+        keys: Vec<String>,
+        mut required: BTreeSet<String>,
+        table_source: bool,
+    ) -> PyResult<()> {
+        let known = names.iter().collect::<BTreeSet<_>>();
+        if table_source {
+            for key in keys {
+                required.remove(&key);
+            }
+        } else {
+            let missing = keys
+                .iter()
+                .filter(|name| !known.contains(name))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "'on' columns {missing:?} missing from source schema {names:?}."
+                )));
+            }
+        }
+        required.retain(|name| !known.contains(name));
+        if !required.is_empty() {
+            let missing = required.into_iter().collect::<Vec<_>>();
+            return Err(PyValueError::new_err(format!(
+                "source is missing columns {missing:?} referenced by SET spec"
+            )));
+        }
+        Ok(())
+    }
+
     /// Resolve ordered SET specs into typed actions and required source columns.
     #[staticmethod]
     #[pyo3(signature = (target_columns, on, when_matched, when_not_matched, *, partition_keys=Vec::new(), self_merge=false))]

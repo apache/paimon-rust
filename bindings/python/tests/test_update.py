@@ -945,6 +945,65 @@ def test_merge_mapping_references_and_escaped_literals(tmp_path):
         {'id': 1, 'v': 'updated', 'old': 'original'}, {'id': 2, 'v': 'inserted', 'old': 't.v'}]
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_projected_builder_validates_before_opening_upsert_rows(tmp_path, stream):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.projected')
+    ctx.sql("""CREATE TABLE paimon.projected.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('projected.t')
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update(update_cols=['v', 'v'])
+    assert update.update_columns == ['v']
+    assert builder.new_update().update_columns is None
+
+    class Unread:
+        def __iter__(self):
+            raise AssertionError('invalid operation opened the source')
+
+    for keys in ([], ['missing']):
+        with pytest.raises(ValueError, match='empty|missing'):
+            update.upsert_by_key(Unread(), keys)
+
+    seen = []
+
+    def adapt(row):
+        seen.append(row)
+        return dict(zip(['id', 'v'], row))
+
+    messages = update.upsert_by_key(iter([(1, 3)]), ['id'], row_adapter=adapt)
+    assert seen == [(1, 3)]
+    assert pypaimon_rust.CommitMessage.non_empty(messages)[0] is messages[0]
+    commit = builder.new_commit()
+    if stream:
+        commit.commit(5, messages)
+    else:
+        commit.commit(messages)
+
+
+@pytest.mark.parametrize('coalesced', [False, True])
+def test_merge_compiles_join_key_aliases_once(coalesced):
+    from pypaimon_rust import MergeBatchExecution
+
+    assert MergePlan.normalize_on({'id': 'key'}) == (['id'], ['key'])
+    assert MergePlan.normalize_on(['id']) == (['id'], ['id'])
+    with pytest.raises(ValueError, match='non-empty'):
+        MergePlan.normalize_on([])
+    MergePlan.validate_source_columns(['id'], ['_ROW_ID'], {'_ROW_ID'}, table_source=True)
+    with pytest.raises(ValueError, match='missing'):
+        MergePlan.validate_source_columns(['id'], ['key'], {'key'})
+    joined = pa.table({'t._ROW_ID': [3], 't.id': [7]})
+    if not coalesced:
+        joined = joined.append_column('s.key', pa.array([9]))
+    output = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('v', pa.int64())])
+    clauses = [WhenMatched.update({'v': 's.key'})]
+    operation = MergeBatchExecution.for_updates(joined.schema, output, clauses, on_pairs=[('key', 'id')])
+    for value in [7, 12]:
+        batch = joined.set_column(1, 't.id', pa.array([value]))
+        assert operation.execute(batch).to_pydict() == {'_ROW_ID': [3], 'v': [value]}
+
+
 def test_prepare_merge_clauses_for_local_and_distributed_plans():
     schema = pa.schema([('id', pa.int32()), ('v', pa.int32())])
     on = {'id': 'key'}

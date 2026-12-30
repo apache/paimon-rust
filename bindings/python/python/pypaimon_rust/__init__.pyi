@@ -379,6 +379,12 @@ class MergeProjection:
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
     @staticmethod
+    def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
+    @staticmethod
+    def validate_source_columns(
+        names: Sequence[str], keys: Sequence[str], required: set[str], *, table_source: bool = False,
+    ) -> None: ...
+    @staticmethod
     def prepare_clauses(
         target_columns: Sequence[str], on: Mapping[str, str],
         when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
@@ -430,7 +436,7 @@ class MergeBatchExecution(Generic[_ActionResult]):
     @staticmethod
     def for_matched(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
-        when_matched: Sequence[WhenMatched],
+        when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[Tuple[pyarrow.Table, pyarrow.Int64Array]]":
         """Return updates and deleted row IDs together for a complete group of joined rows.
 
@@ -440,11 +446,11 @@ class MergeBatchExecution(Generic[_ActionResult]):
     @staticmethod
     def for_updates(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
-        when_matched: Sequence[WhenMatched],
+        when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(
-        input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched],
+        input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]":
         """Keep all matched conditions; skip UPDATE assignment conversion and evaluation."""
         ...
@@ -1317,6 +1323,8 @@ class CommitMessage:
     def added_index_count(self) -> int: ...
     def deleted_index_count(self) -> int: ...
     @staticmethod
+    def non_empty(messages: Sequence[Any]) -> Optional[List["CommitMessage"]]: ...
+    @staticmethod
     def _non_empty_mask(messages: List["CommitMessage"]) -> List[bool]: ...
     def partition(self) -> bytes: ...
     def partition_fields(self) -> List[Dict[str, Any]]:
@@ -1446,7 +1454,7 @@ class BatchTableUpdate:
     def upsert_by_key(
         self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
                           Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
-        upsert_keys: List[str]
+        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ) -> List[CommitMessage]:
         """Match named rows or Arrow batches by key. Commit the returned messages once."""
         ...
@@ -1539,7 +1547,7 @@ class StreamTableUpdate:
     def upsert_by_key(
         self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
                           Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
-        upsert_keys: List[str]
+        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ) -> List[CommitMessage]:
         """Match named rows or Arrow batches by key. Commit the returned messages once."""
         ...
@@ -1749,7 +1757,7 @@ class BatchWriteBuilder:
         ...
     def with_restore_snapshot(self, snapshot_id: int) -> "BatchWriteBuilder": ...
     def new_write(self) -> BatchTableWrite: ...
-    def new_update(self) -> BatchTableUpdate: ...
+    def new_update(self, *, update_cols: Optional[Sequence[str]] = None) -> BatchTableUpdate: ...
     def new_commit(self) -> BatchTableCommit: ...
 
 class BucketRouter:
@@ -1848,7 +1856,7 @@ class StreamWriteBuilder:
     def with_commit_user(self, commit_user: str) -> "StreamWriteBuilder": ...
     def with_restore_snapshot(self, snapshot_id: int) -> "StreamWriteBuilder": ...
     def new_write(self) -> StreamTableWrite: ...
-    def new_update(self) -> StreamTableUpdate: ...
+    def new_update(self, *, update_cols: Optional[Sequence[str]] = None) -> StreamTableUpdate: ...
     def new_commit(self) -> StreamTableCommit: ...
 
 class CatalogError(ValueError):

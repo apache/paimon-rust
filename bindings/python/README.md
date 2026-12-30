@@ -400,10 +400,18 @@ the binding converts dictionary iterators in groups of 4096 rows and releases
 the Python rows as it goes. Core receives batches incrementally and periodically
 discards superseded rows. Memory still grows with the number of distinct keys.
 Omit the update projection to update all columns. An explicit empty projection
-is rejected before the input is consumed.
+and invalid key names are rejected before opening the input iterator.
+Use `builder.new_update(update_cols=["v"])` to derive a projected updater
+without changing subsequent operations. The optional `row_adapter` converts
+custom Python rows into dictionaries. Arrow batches bypass this callback.
 For BLOB tables, the binding validates every key before reading live payloads.
 
 ### Prepared MERGE operations
+
+`MergePlan.normalize_on` preserves the order of key names and mappings.
+Pass `on_pairs=[("source_id", "id")]` to the matched batch executor when
+the join coalesces a source key with its target. The executor resolves aliases
+once and reuses the target Arrow arrays when evaluating each batch.
 
 Assignment maps accept source references such as `"s.price"`, target references
 such as `"t.price"`, and literals alongside typed `MergeAssignment` objects.
