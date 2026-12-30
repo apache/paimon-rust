@@ -283,13 +283,13 @@ fn file_slice_range(
 /// Omitted files keep their extent and skipped files still occupy their offsets.
 #[cfg(any(test, feature = "internal-api"))]
 pub(super) fn select_split(
-    split: &DataSplit,
+    split: DataSplit,
     ranges: Option<&[RowRange]>,
     slices: &HashMap<String, (i64, i64)>,
     use_row_ids: bool,
 ) -> Result<DataSplit> {
     if ranges.is_none() && slices.is_empty() {
-        return Ok(split.clone());
+        return Ok(split);
     }
     let mut offset = 0u64;
     let mut coverage = Vec::new();
@@ -317,7 +317,7 @@ pub(super) fn select_split(
             &merge_row_ranges(ranges.to_vec()),
         );
     }
-    Ok(split.clone().with_selected_row_ranges(selected))
+    Ok(split.with_selected_row_ranges(selected))
 }
 
 #[cfg(test)]
@@ -465,10 +465,10 @@ mod tests {
         let files = vec![file("a", 3, Some(100)), file("b", 4, Some(200))];
         let input = split(7, files, None, None);
         let slices = HashMap::from([("a".into(), (-1, -1)), ("b".into(), (1, 8))]);
-        let local = select_split(&input, None, &slices, false).unwrap();
+        let local = select_split(input.clone(), None, &slices, false).unwrap();
         assert_eq!(pairs(local.row_ranges()), Some(vec![(4, 6)]));
         let tracked = select_split(
-            &input,
+            input.clone(),
             Some(&ranges(&[(203, 203), (200, 201)])),
             &slices,
             true,
@@ -487,12 +487,18 @@ mod tests {
     fn file_slices_can_select_the_last_row_id_without_overflow() {
         let input = split(1, vec![file("a", 2, Some(i64::MAX))], None, None);
         let first = HashMap::from([("a".into(), (0, 1))]);
-        let selected = select_split(&input, None, &first, true).unwrap();
+        let selected = select_split(input.clone(), None, &first, true).unwrap();
         assert_eq!(
             pairs(selected.row_ranges()),
             Some(vec![(i64::MAX, i64::MAX)])
         );
-        assert!(select_split(&input, Some(&ranges(&[(0, 1)])), &HashMap::new(), true).is_err());
+        assert!(select_split(
+            input.clone(),
+            Some(&ranges(&[(0, 1)])),
+            &HashMap::new(),
+            true
+        )
+        .is_err());
     }
 
     #[test]

@@ -29,7 +29,7 @@ use futures::TryStreamExt;
 use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
 use paimon::table::internal::{
     blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
-    SplitPartitions,
+    SplitPartitions, SplitSelection,
 };
 use paimon::table::{
     ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, ReadSnapshot,
@@ -119,18 +119,32 @@ fn apply_read_config(
 /// Python objects. A non-iterable argument or a non-`Split` element raises
 /// `TypeError`.
 pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSplit>> {
-    let iter = splits
+    extract_read_splits(splits, |_| {
+        Err(paimon::Error::DataInvalid {
+            message: "Resolve a SplitSelection with its table before storing it in a plan".into(),
+            source: None,
+        })
+    })
+}
+
+fn extract_read_splits(
+    splits: &Bound<'_, PyAny>,
+    resolve: impl Fn(&SplitSelection) -> paimon::Result<DataSplit>,
+) -> PyResult<Vec<DataSplit>> {
+    splits
         .try_iter()
-        .map_err(|_| PyTypeError::new_err("read() expects a sequence of Split objects"))?;
-    let mut out = Vec::new();
-    for item in iter {
-        let item = item?;
-        let split: PyRef<PySplit> = item
-            .extract()
-            .map_err(|_| PyTypeError::new_err("read() expects a sequence of Split objects"))?;
-        out.push(split.inner.clone());
-    }
-    Ok(out)
+        .map_err(|_| PyTypeError::new_err("read() expects a sequence of Split objects"))?
+        .map(|item| {
+            let item = item?;
+            if let Ok(selection) = item.cast::<PySplitSelection>() {
+                return resolve(&selection.get().inner).map_err(to_py_err);
+            }
+            let split = item
+                .extract::<PyRef<PySplit>>()
+                .map_err(|_| PyTypeError::new_err("read() expects a sequence of Split objects"))?;
+            Ok(split.inner.clone())
+        })
+        .collect()
 }
 
 #[pyclass(name = "IndexedLookup", module = "pypaimon_rust")]
@@ -1353,7 +1367,7 @@ impl PyTableRead {
             plan = value.try_borrow()?;
             plan.inner.splits()
         } else {
-            owned = extract_splits(splits)?;
+            owned = extract_read_splits(splits, |selection| selection.resolve(&self.table))?;
             owned.as_slice()
         };
         self.read_splits(py, splits, parallelism, ordered)
@@ -1401,21 +1415,6 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
-    /// Intersect captured files with reader-relative ranges and half-open file slices.
-    #[pyo3(signature = (split, *, row_ranges=None, file_slices=HashMap::new()))]
-    fn _select_split(
-        &self,
-        split: &PySplit,
-        row_ranges: Option<Vec<(i64, i64)>>,
-        file_slices: HashMap<String, (i64, i64)>,
-    ) -> PyResult<PySplit> {
-        let ranges = row_ranges.map(read_row_ranges).transpose()?;
-        let inner =
-            paimon::table::internal::select_split(&self.table, &split.inner, ranges, &file_slices)
-                .map_err(to_py_err)?;
-        Ok(PySplit { inner })
-    }
-
     /// Read projected scalars and dictionary-encoded managed BLOB locations in index order.
     fn preload_blob_descriptors(
         &self,
@@ -2002,7 +2001,7 @@ impl PyRowIdReadIndex {
             let data = plan.inner.splits();
             py.detach(|| data.to_vec())
         } else {
-            extract_splits(splits)?
+            extract_read_splits(splits, SplitSelection::resolve_row_ids)?
         };
         Ok(Self {
             inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
@@ -2229,8 +2228,63 @@ impl From<paimon::api::AuthTableQueryResponse> for PyTableQueryAuthResult {
     }
 }
 
+/// A selection is deliberately separate from Split. Counts and the Java wire
+/// format require the consumer's coordinate system first.
+#[pyclass(name = "SplitSelection", module = "pypaimon_rust", frozen)]
+pub struct PySplitSelection {
+    inner: SplitSelection,
+}
+
+#[pymethods]
+impl PySplitSelection {
+    #[pyo3(signature = (*, row_ranges=None, file_slices=HashMap::new()))]
+    fn with_selection(
+        &self,
+        row_ranges: Option<Vec<(i64, i64)>>,
+        file_slices: HashMap<String, (i64, i64)>,
+    ) -> PyResult<Self> {
+        let ranges = row_ranges.map(read_row_ranges).transpose()?;
+        Ok(Self {
+            inner: self.inner.clone().intersect(ranges, file_slices),
+        })
+    }
+
+    fn resolve(&self, table: &crate::table::PyTable) -> PyResult<PySplit> {
+        let inner = self.inner.resolve(table.native()?).map_err(to_py_err)?;
+        Ok(PySplit { inner })
+    }
+
+    #[staticmethod]
+    fn _restore(state: &[u8]) -> PyResult<Self> {
+        let inner =
+            serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<(Py<PyAny>, (Py<PyBytes>,))> {
+        let state = serde_json::to_vec(&slf.get().inner)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (PyBytes::new(slf.py(), &state).unbind(),),
+        ))
+    }
+}
+
 #[pymethods]
 impl PySplit {
+    #[pyo3(signature = (*, row_ranges=None, file_slices=HashMap::new()))]
+    fn with_selection(
+        &self,
+        row_ranges: Option<Vec<(i64, i64)>>,
+        file_slices: HashMap<String, (i64, i64)>,
+    ) -> PyResult<PySplitSelection> {
+        let ranges = row_ranges.map(read_row_ranges).transpose()?;
+        Ok(PySplitSelection {
+            inner: SplitSelection::new(self.inner.clone()).intersect(ranges, file_slices),
+        })
+    }
+
     fn snapshot_id(&self) -> i64 {
         self.inner.snapshot_id()
     }

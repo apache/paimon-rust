@@ -1087,6 +1087,9 @@ def test_top_k_retains_ranked_read_context(table):
     assert best.row_ids() == expected.row_ids() == {first: 1.0}
     rows = pa.Table.from_batches(expected.new_read_builder().with_projection(['id']).read())
     _assert_ranked_hits(best, rows.column('id').to_pylist(), [1.0])
+    shifted = best.offset(0)
+    assert shifted.snapshot_id() == best.snapshot_id()
+    _assert_ranked_hits(shifted, rows.column('id').to_pylist(), [1.0])
     assert len(found) == 3
     assert len(found.top_k(0)) == 0
     ties = GlobalIndexResult.from_scored_row_ids({9: 1.0, 2: 1.0, 1: 0.5})
@@ -1279,6 +1282,19 @@ def test_raw_split_preserves_scalar_only_work_when_redistributed(table):
     state["scalar_only"][0]["from"] = -1
     with pytest.raises(ValueError, match="nonnegative"):
         RawVectorSearchSplit._deserialize(json.dumps(state).encode())
+
+
+def test_offset_keeps_scored_ids_and_rejects_invalid_domains():
+    hits = GlobalIndexResult.from_scored_row_ids({1: 0.5, 3: 0.75})
+    assert hits.offset(100).top_k(1).row_ids() == {103: 0.75}
+    assert hits.row_ids() == {1: 0.5, 3: 0.75}
+    assert hits.offset((1 << 63) - 4).row_ids()[(1 << 63) - 1] == 0.75
+    for offset in [-1, (1 << 63) - 3]:
+        with pytest.raises(ValueError, match="int64"):
+            hits.offset(offset)
+    for result in (GlobalIndexResult.from_row_ranges([(0, 1)]), GlobalIndexResult.from_splits(1, [])):
+        with pytest.raises(NotImplementedError, match="Scored global row IDs"):
+            result.offset(1)
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():

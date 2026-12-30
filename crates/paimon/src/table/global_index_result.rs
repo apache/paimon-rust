@@ -273,6 +273,15 @@ impl GlobalIndexResult {
         }
     }
 
+    /// Shift scored IDs and retain the snapshot and read context for subsequent ranking.
+    pub fn offset(&self, offset: i64) -> crate::Result<Self> {
+        Ok(Self {
+            selection: GlobalIndexSelection::ScoredRowIds(self.row_ids()?.checked_offset(offset)?),
+            snapshot_id: self.snapshot_id,
+            read_context: self.read_context.clone(),
+        })
+    }
+
     /// Keep the highest scoring global row IDs and their original read snapshot.
     /// Physical primary-key positions and unscored ranges have no row-ID ranking.
     pub fn top_k(&self, k: usize) -> crate::Result<Self> {

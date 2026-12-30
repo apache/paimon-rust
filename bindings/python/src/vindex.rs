@@ -20,7 +20,7 @@
 use crate::blob_uri_reader::{callback_error, to_callback_error};
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use paimon::vector_search::{GlobalIndexIOMeta, VectorSearch};
+use paimon::vector_search::{GlobalIndexIOMeta, ScoredRowIds};
 use paimon::vindex::reader::VindexVectorGlobalIndexReader;
 use paimon_vindex_core::io::{ReadRequest, SeekRead};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -62,6 +62,60 @@ impl SeekRead for PythonIndexInput {
             Ok(())
         })
         .map_err(|error| io::Error::other(callback_error(error)))
+    }
+}
+
+/// Scored IDs from one index, in the coordinate system of that index.
+#[pyclass(name = "ScoredRowIds", module = "pypaimon_rust", frozen)]
+pub struct PyScoredRowIds {
+    inner: ScoredRowIds,
+}
+
+#[pymethods]
+impl PyScoredRowIds {
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn row_ids(&self) -> HashMap<u64, f32> {
+        self.inner
+            .row_ids
+            .iter()
+            .copied()
+            .zip(self.inner.scores.iter().copied())
+            .collect()
+    }
+
+    fn top_k(&self, py: Python<'_>, k: usize) -> Self {
+        Self {
+            inner: py.detach(|| self.inner.top_k(k)),
+        }
+    }
+
+    /// Translate shard-local hits into a selection of global row IDs.
+    fn to_global(&self, py: Python<'_>, offset: i64) -> PyResult<PyGlobalIndexResult> {
+        let hits = py
+            .detach(|| self.inner.checked_offset(offset))
+            .map_err(to_py_err)?;
+        Ok(PyGlobalIndexResult::new(
+            paimon::table::GlobalIndexResult::from_scored_row_ids(hits),
+        ))
+    }
+
+    #[staticmethod]
+    fn _restore(state: &[u8]) -> PyResult<Self> {
+        let inner =
+            serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Py<pyo3::types::PyBytes>,))> {
+        let bytes = serde_json::to_vec(&slf.get().inner)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (pyo3::types::PyBytes::new(slf.py(), &bytes).unbind(),),
+        ))
     }
 }
 
@@ -139,58 +193,51 @@ impl PyVindexVectorGlobalIndexReader {
         filter_bytes: Option<Vec<u8>>,
         options: Option<HashMap<String, String>>,
     ) -> PyResult<Vec<Option<HashMap<u64, f32>>>> {
-        self.ensure_process()?;
-        let filter = filter_bytes
-            .as_deref()
-            .map(crate::global_index_result::decode_bitmap)
-            .transpose()?;
-        let options = options.unwrap_or_default();
-        let searches = vectors
+        Ok(self
+            .search_scored(py, vectors, limit, filter_bytes, options)?
             .into_iter()
-            .map(|vector| {
-                let mut search = VectorSearch::new(vector, limit, "vector".into())?
-                    .with_options(options.clone());
-                if let Some(filter) = &filter {
-                    search = search.with_include_row_ids(filter.clone());
-                }
-                Ok(search)
-            })
-            .collect::<paimon::Result<Vec<_>>>()
-            .map_err(to_py_err)?;
-        py.detach(|| {
-            let mut reader = self
-                .reader
-                .lock()
-                .map_err(|_| PyRuntimeError::new_err("Vector-index reader lock was poisoned"))?;
-            reader
-                .as_mut()
-                .ok_or_else(|| PyValueError::new_err("Vector-index reader is closed"))?
-                .visit_batch_vector_search::<PythonIndexInput>(&searches, |_| {
-                    unreachable!("the index was opened by the constructor")
+            .map(|hits| {
+                hits.map(|hits| {
+                    hits.inner
+                        .row_ids
+                        .into_iter()
+                        .zip(hits.inner.scores)
+                        .collect()
                 })
-                .map_err(to_callback_error)
-        })
+            })
+            .collect())
     }
 
-    /// Shard-local IDs. Only the offset reader may turn them into table row IDs.
+    /// Keep scores and shard-local IDs in Rust for offset and ranking.
     #[pyo3(signature = (vectors, limit, filter_bytes=None, options=None))]
-    fn _search_local_results(
+    fn search_scored(
         &self,
         py: Python<'_>,
         vectors: Vec<Vec<f32>>,
         limit: usize,
         filter_bytes: Option<Vec<u8>>,
         options: Option<HashMap<String, String>>,
-    ) -> PyResult<Vec<Option<PyGlobalIndexResult>>> {
-        let hits = self.search(py, vectors, limit, filter_bytes, options)?;
-        Ok(hits
-            .into_iter()
-            .map(|scores| {
-                scores
-                    .filter(|s| !s.is_empty())
-                    .map(PyGlobalIndexResult::from_scored_row_ids)
-            })
-            .collect())
+    ) -> PyResult<Vec<Option<PyScoredRowIds>>> {
+        self.ensure_process()?;
+        py.detach(|| {
+            let filter = filter_bytes
+                .as_deref()
+                .map(crate::global_index_result::decode_bitmap)
+                .transpose()?;
+            let mut reader = self
+                .reader
+                .lock()
+                .map_err(|_| PyRuntimeError::new_err("Vector-index reader lock was poisoned"))?;
+            let hits = reader
+                .as_mut()
+                .ok_or_else(|| PyValueError::new_err("Vector-index reader is closed"))?
+                .search_scored(vectors, limit, filter, options.unwrap_or_default())
+                .map_err(to_callback_error)?;
+            Ok(hits
+                .into_iter()
+                .map(|hit| hit.map(|inner| PyScoredRowIds { inner }))
+                .collect())
+        })
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

@@ -584,25 +584,64 @@ pub async fn prepare_commit_with_identifier(
         .await
 }
 
-/// Adapt Python file slices and inclusive read ranges using the configured reader's table.
-pub fn select_split(
-    table: &Table,
-    split: &super::DataSplit,
+/// A deferred intersection with a captured physical split. Each layer combines
+/// inclusive row ranges and half-open per-file slices in the consumer's coordinates.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct SplitSelection {
+    split: super::DataSplit,
+    filters: Vec<SplitFilter>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct SplitFilter {
     ranges: Option<Vec<super::RowRange>>,
-    slices: &std::collections::HashMap<String, (i64, i64)>,
-) -> crate::Result<super::DataSplit> {
-    if table.object_table().is_some() || table.is_format_table() {
-        return Err(crate::Error::Unsupported {
-            message: "Row selection is unsupported for object and format tables".into(),
-        });
+    slices: std::collections::HashMap<String, (i64, i64)>,
+}
+
+impl SplitSelection {
+    pub fn new(split: super::DataSplit) -> Self {
+        Self {
+            split,
+            filters: Vec::new(),
+        }
     }
-    let options = table.schema().core_options();
-    super::row_position_selection::select_split(
-        split,
-        ranges.as_deref(),
-        slices,
-        options.row_tracking_enabled() || options.data_evolution_enabled(),
-    )
+
+    pub fn intersect(
+        mut self,
+        ranges: Option<Vec<super::RowRange>>,
+        slices: std::collections::HashMap<String, (i64, i64)>,
+    ) -> Self {
+        self.filters.push(SplitFilter { ranges, slices });
+        self
+    }
+
+    pub fn resolve(&self, table: &Table) -> crate::Result<super::DataSplit> {
+        if table.object_table().is_some() || table.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Row selection is unsupported for object and format tables".into(),
+            });
+        }
+        let options = table.schema().core_options();
+        self.apply(options.row_tracking_enabled() || options.data_evolution_enabled())
+    }
+
+    /// RowIdReadIndex always uses stable row IDs, even before a reader is built.
+    pub fn resolve_row_ids(&self) -> crate::Result<super::DataSplit> {
+        self.apply(true)
+    }
+
+    fn apply(&self, use_row_ids: bool) -> crate::Result<super::DataSplit> {
+        self.filters
+            .iter()
+            .try_fold(self.split.clone(), |split, filter| {
+                super::row_position_selection::select_split(
+                    split,
+                    filter.ranges.as_deref(),
+                    &filter.slices,
+                    use_row_ids,
+                )
+            })
+    }
 }
 
 /// Resolve named partitions with the schema and options used by the scan.

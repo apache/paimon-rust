@@ -119,6 +119,10 @@ class TableQueryAuthResult:
     def column_masking(self) -> Optional[Dict[str, str]]: ...
 
 class Split:
+    def with_selection(self, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+                       file_slices: Dict[str, Tuple[int, int]] = ...) -> "SplitSelection":
+        """Intersect inclusive row ranges and half-open file slices when consumed."""
+        ...
     def snapshot_id(self) -> int: ...
     def bucket(self) -> int: ...
     def bucket_path(self) -> str: ...
@@ -155,6 +159,16 @@ class Split:
     # Java SplitSerializer v1 binary: DataSplit v8/v9, or IndexedSplit with
     # selected row ranges and optional aligned scores.
     def serialize(self) -> bytes: ...
+
+class SplitSelection:
+    """Deferred selection of captured files. RowIdReadIndex uses stable row IDs."""
+    def with_selection(self, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
+                       file_slices: Dict[str, Tuple[int, int]] = ...) -> "SplitSelection":
+        """Intersect inclusive row ranges and half-open file slices when consumed."""
+        ...
+    def resolve(self, table: "Table") -> Split:
+        """Resolve the table's coordinate system before counting or serializing a Split."""
+        ...
 
 class PlanSummary:
     def to_dict(self) -> Dict[str, Any]:
@@ -228,7 +242,7 @@ class Plan:
 
 class RowIdReadIndex:
     """Narrow row-tracked splits in memory, retaining their original selection and order."""
-    def __init__(self, splits: Union[Plan, Sequence[Split]]) -> None: ...
+    def __init__(self, splits: Union[Plan, Sequence[Union[Split, SplitSelection]]]) -> None: ...
     def __contains__(self, row_id: int) -> bool: ...
     def position_count(self) -> Optional[int]: ...
     def row_ids_at(self, positions: Sequence[int]) -> pyarrow.Int64Array:
@@ -458,6 +472,13 @@ class ScanStats:
     @property
     def limit(self) -> Optional[int]: ...
 
+class ScoredRowIds:
+    """Aligned scores and IDs local to one vector index."""
+    def __len__(self) -> int: ...
+    def row_ids(self) -> Dict[int, float]: ...
+    def top_k(self, k: int) -> "ScoredRowIds": ...
+    def to_global(self, offset: int) -> "GlobalIndexResult": ...
+
 class VindexVectorGlobalIndexReader:
     """Rust index search over an input exposing pread_many(ranges)."""
     def __init__(
@@ -470,11 +491,11 @@ class VindexVectorGlobalIndexReader:
         filter_bytes: Optional[bytes] = None,
         options: Optional[Dict[str, str]] = None,
     ) -> List[Optional[Dict[int, float]]]: ...
-    def _search_local_results(
+    def search_scored(
         self, vectors: List[List[float]], limit: int,
         filter_bytes: Optional[bytes] = None,
         options: Optional[Dict[str, str]] = None,
-    ) -> List[Optional["GlobalIndexResult"]]: ...
+    ) -> List[Optional["ScoredRowIds"]]: ...
     def close(self) -> None: ...
 
 class GlobalIndexResult:
@@ -505,6 +526,9 @@ class GlobalIndexResult:
     def new_read_builder(self) -> "GlobalIndexResultReadBuilder": ...
     def scored_rows(self, *, sort_by_score: bool = False) -> Tuple[pyarrow.Int64Array, pyarrow.DoubleArray]: ...
     def data_splits(self) -> List[Split]: ...
+    def offset(self, offset: int) -> "GlobalIndexResult":
+        """Shift scored IDs by a non-negative offset while retaining the read snapshot."""
+        ...
     def top_k(self, k: int) -> "GlobalIndexResult":
         """Keep the best scored global row IDs, breaking ties by ascending ID."""
         ...
@@ -617,10 +641,6 @@ class RecordBatchReader:
         ...
 
 class TableRead:
-    def _select_split(self, split: Split, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
-                      file_slices: Dict[str, Tuple[int, int]] = ...) -> Split:
-        """Clip inclusive ranges and half-open file slices to the captured files for this reader."""
-        ...
     def read_row_ids(self, index: RowIdReadIndex, row_ids: pyarrow.Int64Array, *,
                      parallelism: Optional[int] = None) -> RecordBatchReader:
         """Materialize rows in request order, including duplicates. Project _ROW_ID.
@@ -639,7 +659,7 @@ class TableRead:
         Set parallelism to a positive split worker count per reader.
         """
         ...
-    def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
+    def read_arrow(self, splits: Union[Plan, Sequence[Union[Split, SplitSelection]]], *, parallelism: int | None = None,
                    ordered: bool = False) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
 
@@ -649,7 +669,7 @@ class TableRead:
         and disable background Parquet prefetch. close() cancels pending reads.
         """
         ...
-    def read(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
+    def read(self, splits: Union[Plan, Sequence[Union[Split, SplitSelection]]], *, parallelism: int | None = None,
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
         """Collect read_arrow() batches into a list."""
         ...

@@ -232,6 +232,11 @@ impl PyGlobalIndexResult {
             .map(Self::new)
             .map_err(to_py_err)
     }
+    fn offset(&self, py: Python<'_>, offset: i64) -> PyResult<Self> {
+        py.detach(|| self.inner.offset(offset))
+            .map(Self::new)
+            .map_err(to_py_err)
+    }
     fn row_ids(&self) -> PyResult<HashMap<u64, f32>> {
         let hits = self.inner.row_ids().map_err(to_py_err)?;
         Ok(hits
