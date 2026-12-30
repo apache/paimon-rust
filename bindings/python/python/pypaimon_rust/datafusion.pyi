@@ -72,6 +72,7 @@ from . import (
     PaimonCatalog as PaimonCatalog,
     PartitionStat as PartitionStat,
     Plan as Plan,
+    PlanSummary as PlanSummary,
     PostponeBucketPlanner as PostponeBucketPlanner,
     PostponeFixedBucketWriteBuilder as PostponeFixedBucketWriteBuilder,
     PrimaryKeyFullTextSearchSplit as PrimaryKeyFullTextSearchSplit,
