@@ -1029,6 +1029,21 @@ def test_table_branches_use_the_owning_catalog(transport, tmp_path):
     assert table.branch_exists("dev")
     table.create_branch("dev", ignore_if_exists=True)
     assert server.requests[-1][0] == "GET"
+    sent = len(server.requests)
+    historical = table.copy_without_time_travel({"scan.snapshot-id": "1"})
+    for op in (historical.create_branch, historical.fast_forward):
+        with pytest.raises(ValueError, match="historical"):
+            op("dev")
+    for option in ("scan.primary-branch", "scan.fallback-branch"):
+        protected = table.copy_without_time_travel({option: "dev"})
+        with pytest.raises(ValueError, match=option):
+            protected.drop_branch("dev")
+    assert len(server.requests) == sent
+    # A second creator may win after list_branches.
+    responses = iter([(200, {"branches": []}), (409, {"message": "exists"})])
+    server.body = lambda _: next(responses)
+    table.create_branch("race", ignore_if_exists=True)
+    assert server.requests[-1][0] == "POST"
     server.body = {}
     table.create_branch("work", "v1")
     assert server.requests[-1][0] == "POST"

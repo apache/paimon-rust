@@ -384,6 +384,16 @@ impl PyTable {
         }
     }
 
+    fn require_branch_head(&self) -> PyResult<()> {
+        let table = self.native()?;
+        if table.is_time_traveled() || table.schema().core_options().has_time_travel_selector() {
+            return Err(PyValueError::new_err(
+                "Cannot operate on the branch head through a historical table",
+            ));
+        }
+        Ok(())
+    }
+
     fn branch_identifier(&self) -> PyResult<Identifier> {
         self.table_id()
             .with_branch(self.branch())
@@ -1327,6 +1337,9 @@ impl PyTable {
         if name.trim().is_empty() {
             return Err(PyValueError::new_err("Branch name is blank."));
         }
+        if from_tag.is_none() {
+            self.require_branch_head()?;
+        }
         if let Some(owner) = self.branch_catalog()? {
             paimon::table::BranchManager::validate_branch_name(name).map_err(to_py_err)?;
             let id = self.branch_identifier()?;
@@ -1341,7 +1354,10 @@ impl PyTable {
                 {
                     return Ok(());
                 }
-                owner.catalog.create_branch(&id, name, from_tag).await
+                match owner.catalog.create_branch(&id, name, from_tag).await {
+                    Err(paimon::Error::BranchAlreadyExist { .. }) if ignore_if_exists => Ok(()),
+                    result => result,
+                }
             });
         }
         execute(
@@ -1392,6 +1408,11 @@ impl PyTable {
 
     fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
         if let Some(owner) = self.branch_catalog()? {
+            paimon::table::BranchManager::ensure_branch_deletable(
+                self.table_schema().options(),
+                name,
+            )
+            .map_err(to_py_err)?;
             return execute(
                 py,
                 owner.catalog.drop_branch(&self.branch_identifier()?, name),
@@ -1401,6 +1422,7 @@ impl PyTable {
     }
 
     fn fast_forward(&self, py: Python<'_>, name: &str) -> PyResult<()> {
+        self.require_branch_head()?;
         if let Some(owner) = self.branch_catalog()? {
             paimon::table::BranchManager::validate_existing_branch_name(name).map_err(to_py_err)?;
             if name == self.branch() {
