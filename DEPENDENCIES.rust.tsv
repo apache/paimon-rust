@@ -136,6 +136,7 @@ crc32fast@1.5.0		X										X
 crossbeam-channel@0.5.17		X										X							
 crossbeam-deque@0.8.7		X										X							
 crossbeam-epoch@0.9.20		X										X							
+crossbeam-queue@0.3.14		X										X							
 crossbeam-utils@0.8.22		X										X							
 crunchy@0.2.4												X							
 crypto-common@0.1.7		X										X							
@@ -196,6 +197,7 @@ digest@0.11.3		X										X
 displaydoc@0.2.6		X										X							
 dlv-list@0.5.2		X										X							
 dns-lookup@3.0.1		X										X							
+dotenvy@0.15.7												X							
 downcast-rs@2.0.2		X										X							
 dtype_dispatch@0.2.1		X																	
 dunce@1.0.5		X					X						X						
@@ -206,6 +208,7 @@ enum-iterator-derive@1.5.0	X
 equivalent@1.0.2		X										X							
 erased-serde@0.4.10		X										X							
 errno@0.3.14		X										X							
+etcetera@0.11.0		X										X							
 event-listener@5.4.1		X										X							
 event-listener-strategy@0.5.4		X										X							
 ext-trait@1.0.1		X										X					X		
@@ -223,6 +226,7 @@ fixedbitset@0.5.7		X										X
 flatbuffers@25.12.19		X																	
 flate2@1.1.9		X										X							
 float_next_after@2.0.0												X							
+flume@0.12.0		X										X							
 fnv@1.0.7		X										X							
 foldhash@0.1.5																	X		
 foldhash@0.2.0																	X		
@@ -238,6 +242,7 @@ futures@0.3.33		X										X
 futures-channel@0.3.33		X										X							
 futures-core@0.3.33		X										X							
 futures-executor@0.3.33		X										X							
+futures-intrusive@0.5.0		X										X							
 futures-io@0.3.33		X										X							
 futures-lite@2.6.1		X										X							
 futures-macro@0.3.33		X										X							
@@ -264,12 +269,14 @@ hashbrown@0.14.5		X										X
 hashbrown@0.15.5		X										X							
 hashbrown@0.16.1		X										X							
 hashbrown@0.17.1		X										X							
+hashlink@0.11.1		X										X							
 hdfs-native@0.14.5		X																	
 heapless@0.8.0		X										X							
 heck@0.5.0		X										X							
 hermit-abi@0.5.2		X										X							
 hex@0.4.3		X										X							
 hive_metastore@0.4.0		X																	
+hkdf@0.13.0		X										X							
 hmac@0.12.1		X										X							
 hmac@0.13.0		X										X							
 htmlescape@0.3.1		X										X		X					
@@ -355,6 +362,7 @@ liblzma@0.4.7		X										X
 liblzma-sys@0.4.7		X										X							
 libm@0.2.16												X							
 libredox@0.1.18												X							
+libsqlite3-sys@0.40.0												X							
 linux-raw-sys@0.12.1		X	X									X							
 litemap@0.8.2															X				
 lock_api@0.4.14		X										X							
@@ -602,12 +610,18 @@ spin@0.9.9												X
 spki@0.7.3		X										X							
 sqlparser@0.62.0		X																	
 sqlparser_derive@0.5.0		X																	
+sqlx@0.9.1		X										X							
+sqlx-core@0.9.1		X										X							
+sqlx-mysql@0.9.1		X										X							
+sqlx-postgres@0.9.1		X										X							
+sqlx-sqlite@0.9.1		X										X							
 stabby@72.1.8		X							X										
 stabby-abi@72.1.8		X							X										
 stabby-macros@72.1.8		X							X										
 stable_deref_trait@1.2.1		X										X							
 stacker@0.1.24		X										X							
 static_assertions@1.1.0		X										X							
+stringprep@0.1.5		X										X							
 strsim@0.11.1												X							
 strum@0.27.2												X							
 strum_macros@0.27.2												X							
@@ -642,6 +656,8 @@ time@0.3.54		X										X
 time-core@0.1.9		X										X							
 tiny-keccak@2.0.2							X												
 tinystr@0.8.3															X				
+tinyvec@1.12.0		X										X					X		
+tinyvec_macros@0.1.1		X										X					X		
 tokio@1.53.3												X							
 tokio-macros@2.7.1												X							
 tokio-native-tls@0.3.1												X							
@@ -666,7 +682,10 @@ typeid@1.0.3		X										X
 typenum@1.20.1		X										X							
 typetag@0.2.23		X										X							
 typetag-impl@0.2.23		X										X							
+unicode-bidi@0.3.18		X										X							
 unicode-ident@1.0.24		X										X			X				
+unicode-normalization@0.1.26		X										X			X				
+unicode-properties@0.1.5		X										X			X				
 unicode-segmentation@1.13.2		X										X							
 unicode-width@0.2.2		X										X							
 untrusted@0.9.0										X									

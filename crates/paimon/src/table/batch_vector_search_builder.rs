@@ -57,6 +57,13 @@ impl<'a> BatchVectorSearchBuilder<'a> {
         }
     }
 
+    /// Whether the configured column uses primary-key file positions instead of global row IDs.
+    pub fn is_primary_key_search(&self) -> bool {
+        self.vector_column.as_deref().is_some_and(|column| {
+            super::vector_search_common::targets_primary_key_column(self.table, column)
+        })
+    }
+
     pub fn with_vector_column(&mut self, name: &str) -> &mut Self {
         self.vector_column = Some(name.to_string());
         self

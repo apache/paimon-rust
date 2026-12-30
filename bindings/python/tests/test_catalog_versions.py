@@ -438,6 +438,131 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
 
 
+def test_jdbc_catalog_round_trip(tmp_path):
+    import sqlite3
+
+    import pyarrow as pa
+
+    db = tmp_path / "catalog.db"
+    options = {"metastore": "jdbc", "uri": f"jdbc:sqlite:{db}",
+               "warehouse": (tmp_path / "warehouse space").as_uri(),
+               "catalog-key": "test", "lock.enabled": "true"}
+    catalog = PaimonCatalog(options)
+    catalog.create_database("d", properties={"owner": "alice"})
+    catalog.alter_database("d", ["owner"], {"comment": "shared"})
+    assert catalog.get_database("d")["comment"] == "shared"
+    fields = [{"id": 0, "name": "id", "type": "INT"}]
+    catalog.create_table("d.t", json.dumps(dict(fields=fields, primaryKeys=[],
+                                                partitionKeys=[], options={"bucket": "-1"})))
+    table = catalog.get_table("d.t")
+    assert table.location() == catalog.get_table_path("d.t") == options["warehouse"] + "/d.db/t"
+    assert catalog.file_io().exists(str(tmp_path / "warehouse space" / "d.db" / "t"))
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    try:
+        writer.write_arrow(pa.record_batch({"id": pa.array([1, 2], pa.int32())}))
+        write.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    reloaded = PaimonCatalog(options)
+    reloaded.alter_table("d.t", json.dumps([dict(action="setOption", key="k", value="v")]))
+    resolved = reloaded.table_from_resolved_schema("d.t", table.location(), table.schema_json())
+    restored = pickle.loads(pickle.dumps(table))
+    for captured in (resolved, restored):
+        assert captured.location() == table.location()
+        assert json.loads(captured.schema_json())["id"] == 0
+    read = restored.new_read_builder()
+    batches = read.new_read().read_arrow(read.new_scan().plan().splits())
+    assert [v for batch in batches for v in batch.column(0).to_pylist()] == [1, 2]
+    change = json.dumps([dict(action="setOption", key="k", value="updated")])
+    historical = pickle.loads(pickle.dumps(resolved.copy({"scan.snapshot-id": "1"})))
+    with pytest.raises(ValueError, match="historical"):
+        historical.schema_manager().commit_changes(change)
+    restored.schema_manager().commit_changes(change)
+    with sqlite3.connect(db) as connection:
+        assert connection.execute(
+            "SELECT property_value FROM paimon_table_properties WHERE catalog_key='test' "
+            "AND database_name='d' AND table_name='t' AND property_key='k'"
+        ).fetchone() == ("updated",)
+    assert reloaded.list_partitions_paged("d.t", -1, "ignored")[1] is None
+    catalog.create_view("d.v", json.dumps(dict(fields=fields, query="SELECT id FROM d.t")))
+    assert reloaded.list_views_paged("d", 1) == (["v"], None)
+    catalog.alter_view("d.v", json.dumps([
+        dict(action="updateComment", comment="active"),
+        dict(action="addDialect", dialect="spark", query="SELECT 1"),
+        dict(action="updateDialect", dialect="spark", query="SELECT 2"),
+    ]))
+    with pytest.raises(CatalogError) as duplicate:
+        catalog.alter_view("d.v", json.dumps([
+            dict(action="updateComment", comment=None),
+            dict(action="addDialect", dialect="spark", query="SELECT 3"),
+        ]), ignore_if_not_exists=True)
+    assert (duplicate.value.code, duplicate.value.resource_type, duplicate.value.resource_name) == (
+        409, "DIALECT", "spark"
+    )
+    catalog.rename_view("d.v", "d.renamed")
+    stored = json.loads(reloaded.get_view("d.renamed"))["schema"]
+    assert stored["query"] == "SELECT id FROM d.t"
+    assert stored["comment"] == "active"
+    assert stored["dialects"] == {"spark": "SELECT 2"}
+    reloaded.drop_view("d.renamed")
+    reloaded.drop_table("d.t")
+    with pytest.raises(CatalogError) as missing:
+        table.schema_manager().commit_changes(change)
+    assert missing.value.code == 404
+    reloaded.drop_database("d")
+
+
+def test_jdbc_catalog_checks_operations_before_lookup(tmp_path):
+    options = {"metastore": "jdbc", "uri": f"jdbc:sqlite:{tmp_path}/catalog.db",
+               "warehouse": str(tmp_path / "warehouse")}
+    catalog = PaimonCatalog(options)
+    for method, args in [("rename_branch", ("dev", "v2")), ("rename_tag", ("old", "new")),
+                         ("replace_tag", ("tag", 1))]:
+        with pytest.raises(NotImplementedError, match=method):
+            getattr(catalog, method)("db.missing", *args)
+    with pytest.raises(ValueError, match="scan.fallback-branch"):
+        PaimonCatalog({**options, "scan.fallback-branch": "dev"}).get_table("db.missing")
+
+
+def test_jdbc_table_and_view_share_legacy_database_lock(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    import uuid
+
+    # Run against InnoDB or PostgreSQL by supplying a dedicated test database.
+    uri = os.getenv("PAIMON_TEST_JDBC_URI", f"jdbc:sqlite:{tmp_path}/catalog.db")
+    options = {"metastore": "jdbc", "uri": uri, "warehouse": str(tmp_path / "warehouse"),
+               "catalog-key": uuid.uuid4().hex, "lock.enabled": "false"}
+    tables, views = PaimonCatalog(options), PaimonCatalog(options)
+    fields = [dict(id=0, name="id", type="INT")]
+    schema = json.dumps(dict(fields=fields, primaryKeys=[], partitionKeys=[], options={}))
+    view = json.dumps(dict(fields=fields, query="SELECT 1 AS id"))
+    start = threading.Barrier(2)
+
+    def create(fn, definition):
+        start.wait(timeout=10)
+        try:
+            fn("d.same", definition)
+            return "created"
+        except CatalogError as error:
+            assert error.code == 409
+            return "conflict"
+
+    tables.create_database("d")
+    try:
+        views.create_view("d.original", view)
+        # Some Java catalogs only have a view row for the database.
+        tables.alter_database("d", ["exists", "location"], {})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            table = pool.submit(create, tables.create_table, schema)
+            other = pool.submit(create, views.create_view, view)
+            assert sorted([table.result(), other.result()]) == ["conflict", "created"]
+        assert (tables.list_tables("d") + views.list_views("d")).count("same") == 1
+    finally:
+        tables.drop_database("d", cascade=True)
+
+
 def test_invalid_field_ids_never_publish_a_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
@@ -482,6 +607,12 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
             stored = json.loads(resolved.schema_manager().schema(7).to_json())["options"]
             assert stored["owner"] == "old"
             assert "createdAt" not in stored and "path" not in stored
+        if kind != "table" and not external:
+            for operation in (resolved.create_branch, resolved.drop_branch, resolved.fast_forward):
+                with pytest.raises(NotImplementedError):
+                    operation("work")
+            with pytest.raises(NotImplementedError):
+                resolved.list_branches()
         if kind in ("iceberg-table", "lance-table"):
             with pytest.raises(NotImplementedError, match="external table engine"):
                 resolved.new_read_builder()
@@ -1001,8 +1132,28 @@ def test_view_ddl_preserves_catalog_errors(transport, status):
     assert (error.code, error.resource_type, error.resource_name) == (status, "VIEW", "db.v")
     if status == 404:
         catalog.drop_view("db.v", ignore_if_not_exists=True)
+        catalog.alter_view("db.v", "[]", ignore_if_not_exists=True)
+        catalog.rename_view("db.v", "other.v2", ignore_if_not_exists=True)
+        with pytest.raises(CatalogError) as missing:
+            catalog.rename_view("db.v", "other.v2")
+        assert missing.value.resource_name == "db.v"
     else:
         catalog.create_view("db.v", schema, ignore_if_exists=True)
+        with pytest.raises(CatalogError) as conflict:
+            catalog.rename_view("db.v", "other.v2", ignore_if_not_exists=True)
+        assert conflict.value.resource_name == "other.v2"
+
+
+@pytest.mark.parametrize("status,action", [(404, "updateDialect"), (409, "addDialect")])
+def test_view_alter_never_ignores_dialect_errors(transport, status, action):
+    server, catalog = transport
+    server.status = status
+    server.body = dict(resourceType="DIALECT", resourceName="spark", message="dialect error")
+    changes = [dict(action=action, dialect="spark", query="SELECT 1")]
+    with pytest.raises(CatalogError) as caught:
+        catalog.alter_view("db.v", json.dumps(changes), ignore_if_not_exists=True)
+    error = caught.value
+    assert (error.code, error.resource_type, error.resource_name) == (status, "DIALECT", "spark")
 
 
 def test_persistent_view_lifecycle(transport):
@@ -1040,3 +1191,48 @@ def test_filesystem_pages_ignore_cursor_and_reject_filters(tmp_path):
         catalog.list_tables_paged("a", table_name_pattern="t*")
     with pytest.raises(NotImplementedError):
         catalog.list_tables_paged("a", table_type="TABLE")
+
+
+@pytest.mark.parametrize("name,encoded", [("t", "t"), ("t$branch_blue", "t%24branch_blue")])
+def test_table_branches_use_the_owning_catalog(transport, tmp_path, name, encoded):
+    server, catalog = transport
+    server.body = dict(id="u", database="db", name=name, schemaId=7, path=str(tmp_path),
+                       isExternal=False, schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                                     partitionKeys=[], primaryKeys=[], options={}))
+    table = pickle.loads(pickle.dumps(catalog.get_table(("db", name))))
+    base = f"/v1/tenant/databases/db/tables/{encoded}/branches"
+    server.requests.clear()
+    server.body = {"branches": ["dev"]}
+    assert table.list_branches() == ["dev"]
+    assert table.branch_exists("dev")
+    table.create_branch("dev", ignore_if_exists=True)
+    assert server.requests == [("GET", base, None)] * 3
+    server.requests.clear()
+    with pytest.raises(ValueError, match="default branch"):
+        table.create_branch("main", ignore_if_exists=True)
+    historical = table.copy_without_time_travel({"scan.snapshot-id": "1"})
+    for op in (historical.create_branch, historical.fast_forward):
+        with pytest.raises(ValueError, match="historical"):
+            op("dev")
+    for option in ("scan.primary-branch", "scan.fallback-branch"):
+        protected = table.copy_without_time_travel({option: "dev"})
+        with pytest.raises(ValueError, match=option):
+            protected.drop_branch("dev")
+    assert not server.requests
+    # A second creator may win after list_branches.
+    responses = iter([(200, {"branches": []}), (409, {"message": "exists"})])
+    server.body = lambda _: next(responses)
+    table.create_branch("race", ignore_if_exists=True)
+    server.body = {}
+    table.create_branch("work", "v1")
+    table.fast_forward("work")
+    table.drop_branch("work")
+    with pytest.raises(NotImplementedError):
+        table.rename_branch("dev", "new")
+    assert server.requests == [
+        ("GET", base, None),
+        ("POST", base, {"branch": "race", "fromTag": None}),
+        ("POST", base, {"branch": "work", "fromTag": "v1"}),
+        ("POST", f"{base}/work/forward", {}),
+        ("DELETE", f"{base}/work", None),
+    ]

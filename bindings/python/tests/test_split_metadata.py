@@ -30,12 +30,18 @@ from pypaimon_rust.datafusion import SQLContext
 def test_java_split_exposes_query_auth_result():
     fixture = Path(__file__).resolve().parents[3] / "crates/paimon/src/table/goldens/split_v1_query_auth.bin"
     split = Split.deserialize(fixture.read_bytes())
+    plan = Plan(split.snapshot_id(), [split])
+    assert plan.merged_row_count() is None
+    assert plan.row_count_upper_bound() == split.row_count()
     auth = split.auth_result()
     assert isinstance(auth, TableQueryAuthResult)
     assert auth.filter == ["row甲🙂\x00"]
     assert auth.column_masking == {"𐀀": "supplementary", "\ue000": "bmp"}
     with pytest.raises(AttributeError):
         auth.filter = []
+    summary = Plan(split.snapshot_id(), [split]).summary()
+    assert summary.has_auth
+    assert summary.estimated_merged_row_count is None
     auth.column_masking.clear()
     assert split.auth_result().column_masking == auth.column_masking
 
@@ -53,6 +59,13 @@ def _format_table(root, partitions=(), options=None):
         "timeMillis": 1,
     }
     return Table.from_resolved_schema(str(root), json.dumps(schema))
+
+
+def test_format_plan_has_no_physical_row_bound(tmp_path):
+    pq.write_table(pa.table({"id": [1, 2]}), tmp_path / "data.parquet")
+    plan = _format_table(tmp_path).new_read_builder().new_scan().plan()
+    assert len(plan) == 1
+    assert plan.row_count_upper_bound() is None
 
 
 def test_format_split_keeps_the_planned_partition_and_file(tmp_path):
@@ -156,11 +169,40 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
         'bucket'='1', 'deletion-vectors.enabled'='true', 'pk-full-text.index.columns'='body',
         'pk-vector.index.columns'='embedding', 'fields.embedding.pk-vector.index.type'='ivf-flat'
     )""")
-    ctx.sql("INSERT INTO paimon.db.t VALUES (1, CAST([1, 2] AS VECTOR<FLOAT, 2>), 'text', 'a')")
+    ctx.sql("""INSERT INTO paimon.db.t VALUES
+        (1, CAST([1, 2] AS VECTOR<FLOAT, 2>), 'text', 'a'),
+        (2, CAST([2, 3] AS VECTOR<FLOAT, 2>), 'text', 'b')""")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
-    text = table.new_full_text_search_builder().with_query("body", "text").with_limit(5)
+
+    def text():
+        return table.new_full_text_search_builder().with_query("body", "text").with_limit(5)
+
+    def partitions(scan):
+        plan = pickle.loads(pickle.dumps(scan.scan()))
+        return sorted(source.data_split().partition()["pt"] for source in plan.splits())
+
     vector = (table.new_vector_search_builder().with_vector_column("embedding")
               .with_query_vector([1, 2]).with_limit(5))
-    for scan in (text.new_full_text_scan(), vector.new_vector_search_scan()):
-        [source] = pickle.loads(pickle.dumps(scan.scan())).splits()
-        assert source.data_split().partition() == {"pt": "a"}
+    assert partitions(vector.new_vector_search_scan()) == ["a", "b"]
+    assert partitions(text().new_full_text_scan()) == ["a", "b"]
+
+    pt = {"method": "equal", "field": "pt", "literals": ["a"]}
+    folded = {"method": "notIn", "field": "id", "literals": [1, None]}
+    for predicate in (
+        {"method": "equal", "field": "id", "literals": [1]},
+        folded,
+        {"method": "or", "children": [pt, folded]},
+    ):
+        with pytest.raises(NotImplementedError, match="non-partition"):
+            text().with_filter(predicate)
+
+    true, false = {"method": "alwaysTrue"}, {"method": "alwaysFalse"}
+    for predicate, expected in (
+        (pt, ["a"]), (true, ["a", "b"]), (false, []),
+        ({"method": "and", "children": [pt, false]}, []),
+        ({"method": "or", "children": [pt, true]}, ["a", "b"]),
+        ({"method": "and", "children": [pt, true]}, ["a"]),
+        ({"method": "or", "children": [pt, false]}, ["a"]),
+    ):
+        assert partitions(text().with_filter(predicate).new_full_text_scan()) == expected
+    assert not partitions(text().with_partition_filter(false).new_full_text_scan())

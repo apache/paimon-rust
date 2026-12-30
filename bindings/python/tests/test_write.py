@@ -831,3 +831,46 @@ def test_format_static_overwrite_with_empty_input(tmp_path):
     builder.new_commit().commit([])
     assert not (tmp_path / "pt=a" / "file.parquet").exists()
     assert (tmp_path / "pt=b" / "file.parquet").is_file()
+
+
+@pytest.mark.parametrize("separate_files", [False, True])
+@pytest.mark.parametrize("kind, dtype, order, first, second", [
+    (dict(type="MAP", key="STRING NOT NULL", value="BIGINT"), pa.map_(pa.string(), pa.int64()),
+     "ascending", [("a", 1), ("b", 2)], [("x", 1)]),
+    (dict(type="MAP", key="STRING NOT NULL", value="BIGINT"), pa.map_(pa.string(), pa.int64()),
+     "ascending", [("a", 1), ("c", 1)], [("a", 2), ("b", 2)]),
+    (dict(type="ARRAY", element="BIGINT"), pa.list_(pa.int64()),
+     "descending", [5, None], [5, 2]),
+    (dict(type="ROW", fields=[dict(id=3, name="a", type="BIGINT"), dict(id=4, name="b", type="BIGINT")]),
+     pa.struct([("a", pa.int64()), ("b", pa.int64())]), "ascending", {"a": 1, "b": 9}, {"a": 1, "b": 1}),
+])
+def test_nested_sequence_order(tmp_path, separate_files, kind, dtype, order, first, second):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    fields = [dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="seq", type=kind),
+              dict(id=2, name="v", type="STRING")]
+    options = {"bucket": "1", "write-only": "true", "sequence.field": "seq", "sequence.field.sort-order": order}
+    catalog.create_table("db.t", json.dumps(dict(fields=fields, primaryKeys=["id"], partitionKeys=[], options=options)))
+    table = catalog.get_table("db.t")
+    batch = pa.record_batch({"id": pa.array([1, 1], pa.int32()), "seq": pa.array([first, second], dtype),
+                             "v": ["first", "second"]})
+    for part in ([batch.slice(0, 1), batch.slice(1)] if separate_files else [batch]):
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(part)
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    def values(builder):
+        batches = builder.new_read().read(builder.new_scan().plan().splits())
+        return pa.Table.from_batches(batches)["v"].to_pylist()
+
+    assert values(table.new_read_builder()) == ["first"]
+    if kind["type"] == "ROW":
+        # The winning row is determined by b even when only seq.a is requested.
+        seq = dict(fields[1], type=dict(type="ROW", fields=kind["fields"][:1]))
+        read_type = json.dumps(dict(type="ROW", fields=[fields[2], seq]))
+        assert values(table.new_read_builder().with_read_type(read_type)) == ["first"]

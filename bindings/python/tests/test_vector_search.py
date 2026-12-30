@@ -206,6 +206,29 @@ def pk_table():
     return Table.from_path(fixture.as_uri())
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_vector_search_path_follows_selected_column(pk_table, table, batch):
+    pk = _de_search(pk_table, batch)
+    assert pk.is_primary_key_search()
+    assert not pk.with_vector_column("id").is_primary_key_search()
+    assert not _de_search(table, batch).is_primary_key_search()
+
+
+def test_full_text_search_path_before_scanning(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, body STRING, other STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket'='1')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    indexed = table.copy({"global-index.full-text.index-columns": "body"})
+    search = indexed.new_full_text_search_builder()
+    assert not search.is_primary_key_search()
+    assert search.with_query("body", "needle").is_primary_key_search()
+    assert not search.with_query("other", "needle").is_primary_key_search()
+    assert not table.new_full_text_search_builder().with_query("body", "needle").is_primary_key_search()
+
+
 def test_pk_distance_range_with_scalar_filter(pk_table):
     search = (pk_table.new_vector_search_builder().with_vector_column('embedding')
               .with_query_vector([0, 0]).with_distance_range(1, 9)

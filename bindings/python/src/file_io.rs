@@ -32,6 +32,7 @@ use crate::arrow_input::array_from_pyarrow;
 use crate::blob::{is_serialized_descriptor, PyBlobInputStream};
 use crate::blob_batch::PyBlobBatchReader;
 use crate::catalog::execute;
+use crate::context::complete_storage_options;
 use crate::error::{to_catalog_py_err, to_py_err};
 use crate::read::blob_descriptors::binary_values;
 
@@ -190,8 +191,31 @@ fn read_blob_arrays<'py>(
 #[pyclass(name = "FileIO", module = "pypaimon_rust", frozen)]
 pub(crate) struct PyFileIO(pub(crate) FileIO);
 
+pub(crate) fn path_file_io(
+    location: &str,
+    options: &std::collections::HashMap<String, String>,
+) -> PyResult<FileIO> {
+    FileIO::from_path(location)
+        .and_then(|builder| {
+            builder
+                .with_props(complete_storage_options(options.clone()))
+                .build()
+        })
+        .map_err(to_py_err)
+}
+
 #[pymethods]
 impl PyFileIO {
+    /// Open storage independently of a catalog or table, using only source options.
+    #[staticmethod]
+    #[pyo3(signature = (path, *, options=None))]
+    fn from_path(
+        path: &str,
+        options: Option<std::collections::HashMap<String, String>>,
+    ) -> PyResult<Self> {
+        path_file_io(path, &options.unwrap_or_default()).map(Self)
+    }
+
     /// Open a seekable stream over a serialized BLOB range using this FileIO.
     fn open_blob(&self, descriptor: &[u8]) -> PyResult<PyBlobInputStream> {
         PyBlobInputStream::new(

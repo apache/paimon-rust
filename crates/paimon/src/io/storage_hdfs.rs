@@ -16,91 +16,222 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use opendal::Operator;
 use opendal_service_hdfs_native::HdfsNativeConfig;
-use url::Url;
+use serde::Deserialize;
 
 use crate::error::Error;
 use crate::Result;
 
-/// Parse HDFS path to get relative path from root.
-///
-/// Example: "hdfs://namenode:8020/warehouse/db/table" -> "warehouse/db/table"
-pub(crate) fn hdfs_relative_path(path: &str) -> Result<&str> {
-    let after_scheme = path
-        .strip_prefix("hdfs://")
-        .ok_or_else(|| Error::ConfigInvalid {
-            message: format!("Invalid HDFS path: {path}, should start with hdfs://"),
-        })?;
-    match after_scheme.find('/') {
-        Some(pos) => Ok(&after_scheme[pos + 1..]),
-        None => Err(Error::ConfigInvalid {
-            message: format!("Invalid HDFS path: {path}, missing path component"),
-        }),
+fn invalid(message: impl Into<String>) -> Error {
+    Error::ConfigInvalid {
+        message: message.into(),
     }
 }
 
-/// Configuration key for HDFS name node URL.
-///
-/// Example: "hdfs://namenode:8020" or "hdfs://nameservice1" (HA).
-const HDFS_NAME_NODE: &str = "hdfs.name-node";
+#[derive(Deserialize)]
+struct Configuration {
+    #[serde(default, rename = "property")]
+    properties: Vec<Property>,
+}
 
-/// Configuration key to enable HDFS append capability.
-const HDFS_ENABLE_APPEND: &str = "hdfs.enable-append";
+#[derive(Deserialize)]
+struct Property {
+    name: String,
+    #[serde(default)]
+    value: String,
+}
 
-/// Parse paimon catalog options into an [`HdfsNativeConfig`].
-///
-/// Extracts HDFS-related configuration from the properties map.
-/// The `hdfs.name-node` key is optional — if omitted, the name node
-/// will be extracted from the file path URL at operator build time.
+fn hadoop_option(key: &str) -> bool {
+    key == "fs.defaultFS"
+        || ["fs.viewfs.mounttable.", "dfs.", "hadoop.", "ipc.", "io."]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+// Resolve the mount table and logical nameservices before constructing the
+// OpenDAL client. Explicit FileIO options take precedence over site defaults.
 #[allow(deprecated)]
 pub(crate) fn hdfs_config_parse(props: HashMap<String, String>) -> Result<HdfsNativeConfig> {
-    let mut cfg = HdfsNativeConfig::default();
-
-    cfg.name_node = props.get(HDFS_NAME_NODE).cloned();
-
-    if let Some(v) = props.get(HDFS_ENABLE_APPEND) {
-        if v.eq_ignore_ascii_case("true") {
-            cfg.enable_append = true;
+    let mut options = HashMap::new();
+    // HadoopUtils adds resources in increasing priority.
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HADOOP_HOME").filter(|p| !p.is_empty()) {
+        let home = PathBuf::from(home);
+        dirs.extend([home.join("conf"), home.join("etc/hadoop")]);
+    }
+    dirs.extend(
+        std::env::var_os("HADOOP_CONF_DIR")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from),
+    );
+    for key in ["hdfs.conf-dir", "hadoop-conf-dir"] {
+        dirs.extend(props.get(key).filter(|p| !p.is_empty()).map(PathBuf::from));
+    }
+    for dir in dirs {
+        for file in ["core-site.xml", "hdfs-site.xml"] {
+            let path = dir.join(file);
+            let xml = match std::fs::read_to_string(&path) {
+                Ok(xml) => xml,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(invalid(format!("Cannot read {}: {e}", path.display()))),
+            };
+            let site: Configuration = quick_xml::de::from_str(&xml)
+                .map_err(|e| invalid(format!("Invalid {}: {e}", path.display())))?;
+            for property in site.properties {
+                let key = property.name.trim();
+                if hadoop_option(key) {
+                    options.insert(key.to_owned(), property.value.trim().to_owned());
+                }
+            }
         }
     }
-
+    for (key, value) in &props {
+        if hadoop_option(key) {
+            options.insert(key.clone(), value.clone());
+        }
+    }
+    for prefix in ["hdfs.config.", "hadoop."] {
+        for (key, value) in &props {
+            if let Some(key) = key.strip_prefix(prefix) {
+                options.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    let mut cfg = HdfsNativeConfig::default();
+    cfg.name_node = props.get("hdfs.name-node").cloned();
+    cfg.enable_append = props
+        .get("hdfs.enable-append")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    cfg.options = Some(options);
     Ok(cfg)
 }
 
-/// Build an [`Operator`] for the given HDFS path.
-///
-/// If the config has no `name_node` set, it will be extracted from the path URL.
-/// The root is set to "/" so that relative paths work correctly.
-///
-/// Example path: "hdfs://namenode:8020/warehouse/db/table"
-pub(crate) fn hdfs_config_build(cfg: &HdfsNativeConfig, path: &str) -> Result<Operator> {
-    let mut cfg = cfg.clone();
-    cfg.name_node = Some(hdfs_effective_name_node(&cfg, path)?);
-    cfg.root = Some("/".to_string());
-
-    Ok(Operator::from_config(cfg)?)
+/// Return the physical HDFS root (including the mount target's directory)
+/// and a borrowed suffix, so listing preserves the caller's virtual URI.
+pub(crate) fn hdfs_location<'a>(
+    cfg: &HdfsNativeConfig,
+    path: &'a str,
+) -> Result<(String, &'a str)> {
+    let (scheme, rest) = path
+        .split_once(":/")
+        .ok_or_else(|| invalid("Invalid HDFS URI"))?;
+    let (authority, relative) = match rest.strip_prefix('/') {
+        Some(rest) => rest.split_once('/').unwrap_or((rest, "")),
+        None => ("", rest),
+    };
+    let options = cfg.options.as_ref();
+    let default = options
+        .and_then(|o| o.get("fs.defaultFS"))
+        .map(String::as_str)
+        .unwrap_or_default();
+    let (root, suffix) = match scheme {
+        "hdfs" => {
+            let root = if let Some(node) = &cfg.name_node {
+                if node.contains("://") {
+                    node.clone()
+                } else {
+                    format!("hdfs://{node}")
+                }
+            } else if authority.is_empty() {
+                default.to_owned()
+            } else {
+                format!("hdfs://{authority}")
+            };
+            (root, relative)
+        }
+        "viewfs" => {
+            let table = if authority.is_empty() {
+                default
+                    .strip_prefix("viewfs://")
+                    .and_then(|s| s.split('/').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+            } else {
+                authority
+            };
+            let prefix = format!("fs.viewfs.mounttable.{table}.");
+            let options =
+                options.ok_or_else(|| invalid(format!("Missing ViewFS mount table {table}")))?;
+            // Match complete path components, from the deepest mount up.
+            let mut mount = relative.trim_end_matches('/');
+            loop {
+                if let Some(root) = options.get(&format!("{prefix}link./{mount}")) {
+                    break (
+                        root.clone(),
+                        relative[mount.len()..].trim_start_matches('/'),
+                    );
+                }
+                if mount.is_empty() {
+                    let fallback = options
+                        .get(&format!("{prefix}linkFallback"))
+                        .ok_or_else(|| invalid(format!("No ViewFS mount for {path}")))?;
+                    break (fallback.clone(), relative);
+                }
+                mount = mount.rsplit_once('/').map_or("", |(parent, _)| parent);
+            }
+        }
+        _ => return Err(invalid(format!("Unsupported HDFS scheme: {scheme}"))),
+    };
+    let root = root.trim_end_matches('/');
+    let name = root
+        .strip_prefix("hdfs://")
+        .filter(|s| !s.is_empty() && !s.starts_with('/'))
+        .ok_or_else(|| invalid(format!("Expected an HDFS name node for {path}")))?;
+    let (authority, directory) = name.split_at(name.find('/').unwrap_or(name.len()));
+    // Include resolved RPC addresses in both operator and shared file cache keys.
+    if let Some(options) = options {
+        if let Some(nodes) = options.get(&format!("dfs.ha.namenodes.{authority}")) {
+            let rpc = name_node(options, authority, nodes)?;
+            return Ok((format!("{rpc}{directory}"), suffix));
+        }
+    }
+    Ok((root.to_owned(), suffix))
 }
 
-pub(crate) fn hdfs_effective_name_node(cfg: &HdfsNativeConfig, path: &str) -> Result<String> {
-    let url = Url::parse(path).map_err(|_| Error::ConfigInvalid {
-        message: format!("Invalid HDFS url: {path}"),
-    })?;
-    if let Some(name_node) = &cfg.name_node {
-        return Ok(name_node.clone());
+fn name_node(options: &HashMap<String, String>, authority: &str, nodes: &str) -> Result<String> {
+    // OpenDAL expects a comma-separated list of RPC addresses, not a
+    // logical nameservice. Preserve Hadoop's configured failover order.
+    let mut addresses = Vec::new();
+    for node in nodes.split(',').map(str::trim) {
+        let key = format!("dfs.namenode.rpc-address.{authority}.{node}");
+        addresses.push(
+            options
+                .get(&key)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid(format!("Missing {key}")))?,
+        );
     }
-    let host = url.host_str().ok_or_else(|| Error::ConfigInvalid {
-        message: format!("Invalid HDFS url: {path}, missing name node host"),
-    })?;
-    let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    Ok(format!("hdfs://{host}{port_part}"))
+    Ok(format!("hdfs://{}", addresses.join(",")))
+}
+
+pub(crate) fn hdfs_config_build(cfg: &HdfsNativeConfig, root: &str) -> Result<Operator> {
+    let mut cfg = cfg.clone();
+    let name = root
+        .strip_prefix("hdfs://")
+        .ok_or_else(|| invalid("Invalid HDFS root"))?;
+    let (authority, directory) = name.split_once('/').unwrap_or((name, ""));
+    let options = cfg.options.get_or_insert_default();
+    cfg.name_node = Some(format!("hdfs://{authority}"));
+    // The backend installs its own synthetic "nameservice" for these RPCs.
+    options.retain(|k, _| {
+        !k.starts_with("dfs.ha.namenodes.") && !k.starts_with("dfs.namenode.rpc-address.")
+    });
+    cfg.root = Some(format!("/{directory}"));
+    Ok(Operator::from_config(cfg)?)
 }
 
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
     use super::*;
+
+    fn hdfs_relative_path(path: &str) -> Result<&str> {
+        hdfs_location(&HdfsNativeConfig::default(), path).map(|(_, relative)| relative)
+    }
 
     fn make_props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs
@@ -137,7 +268,13 @@ mod tests {
     #[test]
     fn test_hdfs_config_build_extracts_name_node_from_path() {
         let cfg = HdfsNativeConfig::default();
-        let op = hdfs_config_build(&cfg, "hdfs://namenode:8020/warehouse/db").unwrap();
+        let op = hdfs_config_build(
+            &cfg,
+            &hdfs_location(&cfg, "hdfs://namenode:8020/warehouse/db")
+                .unwrap()
+                .0,
+        )
+        .unwrap();
         assert_eq!(op.info().scheme().to_string(), "hdfs-native");
     }
 
@@ -145,7 +282,8 @@ mod tests {
     fn test_hdfs_config_build_uses_config_name_node() {
         let mut cfg = HdfsNativeConfig::default();
         cfg.name_node = Some("hdfs://my-cluster:9000".to_string());
-        let op = hdfs_config_build(&cfg, "hdfs://my-cluster:9000/warehouse").unwrap();
+        let op =
+            hdfs_config_build(&cfg, &hdfs_location(&cfg, "hdfs:///warehouse").unwrap().0).unwrap();
         assert_eq!(op.info().scheme().to_string(), "hdfs-native");
     }
 
@@ -153,12 +291,16 @@ mod tests {
     fn test_hdfs_effective_name_node() {
         let mut cfg = HdfsNativeConfig::default();
         assert_eq!(
-            hdfs_effective_name_node(&cfg, "hdfs://cluster-a:8020/table/data.blob").unwrap(),
+            hdfs_location(&cfg, "hdfs://cluster-a:8020/table/data.blob")
+                .unwrap()
+                .0,
             "hdfs://cluster-a:8020"
         );
         cfg.name_node = Some("hdfs://nameservice-b".to_string());
         assert_eq!(
-            hdfs_effective_name_node(&cfg, "hdfs://logical-name/table/data.blob").unwrap(),
+            hdfs_location(&cfg, "hdfs://logical-name/table/data.blob")
+                .unwrap()
+                .0,
             "hdfs://nameservice-b"
         );
     }
@@ -166,14 +308,14 @@ mod tests {
     #[test]
     fn test_hdfs_config_build_invalid_url() {
         let cfg = HdfsNativeConfig::default();
-        let result = hdfs_config_build(&cfg, "not-a-valid-url");
+        let result = hdfs_location(&cfg, "not-a-valid-url");
         assert!(result.is_err());
     }
 
     #[test]
     fn test_hdfs_config_build_missing_host() {
         let cfg = HdfsNativeConfig::default();
-        let result = hdfs_config_build(&cfg, "hdfs:///path/without/host");
+        let result = hdfs_location(&cfg, "hdfs:///path/without/host");
         assert!(result.is_err());
     }
 
@@ -199,6 +341,93 @@ mod tests {
     }
 
     #[test]
+    fn site_config_and_explicit_overrides_resolve_ha() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("core-site.xml"),
+            r#"<configuration>
+          <property><name>fs.defaultFS</name><value>hdfs://prod</value></property>
+          <property><name>dfs.client.use.datanode.hostname</name><value>false</value></property>
+        </configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("hdfs-site.xml"),
+            r#"<configuration>
+          <property><name>dfs.ha.namenodes.prod</name><value>nn1, nn2</value></property>
+          <property><name>dfs.namenode.rpc-address.prod.nn1</name><value>a:8020</value></property>
+          <property><name>dfs.namenode.rpc-address.prod.nn2</name><value>b:8020</value></property>
+        </configuration>"#,
+        )
+        .unwrap();
+        let cfg = hdfs_config_parse(make_props(&[
+            ("hadoop-conf-dir", dir.path().to_str().unwrap()),
+            (
+                "hdfs.config.dfs.namenode.rpc-address.prod.nn2",
+                "override:9000",
+            ),
+            ("hadoop.dfs.client.use.datanode.hostname", "true"),
+            ("s3.access-key", "unrelated"),
+        ]))
+        .unwrap();
+        let options = cfg.options.as_ref().unwrap();
+        assert_eq!(options["dfs.client.use.datanode.hostname"], "true");
+        assert!(!options.contains_key("s3.access-key"));
+        let (root, path) = hdfs_location(&cfg, "hdfs:///tmp/file").unwrap();
+        assert_eq!(root, "hdfs://a:8020,override:9000");
+        assert_eq!(path, "tmp/file");
+        assert_eq!(hdfs_location(&cfg, "hdfs:/tmp/file").unwrap().0, root);
+        let other = hdfs_config_parse(make_props(&[
+            ("dfs.ha.namenodes.prod", "nn1"),
+            ("dfs.namenode.rpc-address.prod.nn1", "other:8020"),
+        ]))
+        .unwrap();
+        assert_ne!(
+            hdfs_location(&other, "hdfs://prod/tmp/file").unwrap().0,
+            root
+        );
+        assert_eq!(
+            hdfs_location(&cfg, "hdfs://other/tmp").unwrap().0,
+            "hdfs://other"
+        );
+    }
+
+    #[test]
+    fn viewfs_resolves_components_and_preserves_raw_suffix() {
+        let cfg = hdfs_config_parse(make_props(&[
+            ("fs.defaultFS", "viewfs://cluster/"),
+            ("fs.viewfs.mounttable.cluster.link./team", "hdfs://a/root/"),
+            (
+                "fs.viewfs.mounttable.cluster.link./team/deep",
+                "hdfs://b/archive",
+            ),
+            ("fs.viewfs.mounttable.cluster.linkFallback", "hdfs://c/"),
+            ("fs.viewfs.mounttable.other.link./team", "s3://bucket/team"),
+        ]))
+        .unwrap();
+        for (uri, root, path) in [
+            ("viewfs://cluster/team", "hdfs://a/root", ""),
+            ("viewfs:/team/part", "hdfs://a/root", "part"),
+            ("viewfs://cluster", "hdfs://c", ""),
+            (
+                "viewfs:///team/deep/file %2F",
+                "hdfs://b/archive",
+                "file %2F",
+            ),
+            ("viewfs://cluster/teams/file", "hdfs://c", "teams/file"),
+            (
+                "viewfs://cluster/team/other/file",
+                "hdfs://a/root",
+                "other/file",
+            ),
+        ] {
+            assert_eq!(hdfs_location(&cfg, uri).unwrap(), (root.to_owned(), path));
+        }
+        assert!(hdfs_location(&cfg, "viewfs://other/team/file").is_err());
+        assert!(hdfs_location(&cfg, "viewfs://missing/file").is_err());
+    }
+
+    #[test]
     fn test_hdfs_relative_path_normal() {
         let result = hdfs_relative_path("hdfs://namenode:8020/warehouse/db/table");
         assert_eq!(result.unwrap(), "warehouse/db/table");
@@ -217,9 +446,8 @@ mod tests {
     }
 
     #[test]
-    fn test_hdfs_relative_path_missing_path_component() {
-        let result = hdfs_relative_path("hdfs://namenode:8020");
-        assert!(result.is_err());
+    fn test_hdfs_authority_is_a_root() {
+        assert_eq!(hdfs_relative_path("hdfs://namenode:8020").unwrap(), "");
     }
 
     #[test]

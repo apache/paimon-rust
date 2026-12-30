@@ -50,8 +50,25 @@ Available storage features:
 | `storage-azdls`  | Azure Data Lake Storage Gen2 |
 | `storage-obs`    | Huawei Cloud OBS |
 | `storage-gcs`    | Google Cloud Storage |
-| `storage-hdfs`   | HDFS             |
+| `storage-hdfs`   | HDFS and ViewFS  |
 | `storage-all`    | All of the above |
+
+### HDFS and ViewFS
+
+The `storage-hdfs` feature resolves `hdfs:///path` using `fs.defaultFS`.
+For an HA nameservice, supply `dfs.ha.namenodes.<service>` and the corresponding
+`dfs.namenode.rpc-address.<service>.<node>` settings. FileIO reads `core-site.xml`
+and `hdfs-site.xml` from `$HADOOP_HOME/conf`, `$HADOOP_HOME/etc/hadoop`,
+`HADOOP_CONF_DIR`, and `hadoop-conf-dir` in increasing priority.
+PyPaimon's `hdfs.conf-dir` is also accepted. Explicit Hadoop settings,
+including `hadoop.` overrides such as `hadoop.fs.defaultFS`, override
+the XML values.
+
+For example, `fs.viewfs.mounttable.prod.link./events=hdfs://ns1/warehouse`
+maps `viewfs://prod/events/day=1` to `hdfs://ns1/warehouse/day=1`.
+The longest matching mount wins. Set `fs.viewfs.mounttable.prod.linkFallback`
+to an HDFS URI to route unmatched paths. Listings retain the ViewFS URI.
+Only HDFS targets are supported. A rename must stay within one physical root.
 
 ## Reusing a storage backend
 
@@ -379,6 +396,57 @@ options.set(CatalogOptions::URI, "http://localhost:8080");
 options.set(CatalogOptions::WAREHOUSE, "my_warehouse");
 let catalog = CatalogFactory::create(options).await?;
 ```
+
+Filesystem, JDBC and REST catalogs accept `table-default.<option>` settings.
+For example, `options.set("table-default.file.format", "parquet")` sets
+`file.format` for new tables that omit it. Explicit table options take precedence.
+REST uses the catalog settings after merging the client and server configuration.
+Changing these defaults leaves existing tables unchanged.
+
+JDBC and REST catalogs support `Catalog::alter_view` and `Catalog::rename_view`.
+Pass an ordered list of `paimon::catalog::ViewChange` values to change options,
+set or clear a comment, or add, update or drop SQL dialects. The
+`ignore_if_not_exists` flag only ignores a missing source view. A missing dialect
+or a name already in use still causes an error.
+
+Enable the `jdbc` feature to share a JDBC catalog with Java Paimon.
+Rust connects to SQLite, MySQL or PostgreSQL through native drivers. No JVM is required.
+
+```rust
+let mut options = Options::new();
+options.set("metastore", "jdbc");
+options.set("uri", "jdbc:sqlite:/tmp/paimon.db");
+options.set("warehouse", "/tmp/warehouse");
+let catalog = CatalogFactory::create(options).await?;
+```
+
+For a server, use `jdbc:mysql://host:3306/db` or `jdbc:postgresql://host:5432/db`
+with `jdbc.user` (or `jdbc.username`) and `jdbc.password`. The SQL database must already
+exist. PostgreSQL's `currentSchema` selects the metadata schema. The catalog
+initializes missing metadata tables. Use the same `catalog-key`
+(default `jdbc`) and warehouse across clients. Separate catalog keys isolate SQL
+rows, so use separate warehouses when tables with identical names must stay independent.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `client-pool-size` | `2` | Maximum SQL connections. In-memory SQLite uses one connection. |
+| `sync-all-properties` | `true` | Mirror options and key columns into `paimon_table_properties`. Reads always use the warehouse schema. |
+| `lock.enabled` | enabled for object stores | Coordinate DDL and snapshot publication with Java through `paimon_distributed_locks`. Rust reserves lock keys in the SQL transaction. |
+| `lock-acquire-timeout` | `8 min` | Maximum wait for a JDBC lock. |
+| `lock-check-max-sleep` | `8 s` | Maximum pause between lock attempts. |
+
+On MySQL, if the default property table exceeds InnoDB's key length limit,
+Rust uses the shorter keys recommended for utf8mb4 (64 characters for
+`catalog_key` and 194 for `property_key`). Existing tables are reused unchanged.
+
+JDBC catalog operations target the main branch. Tables and views share a name
+within a database. Dropping a table removes its warehouse directory.
+External data and index directories outside the warehouse are retained.
+As in Java, dropping a database with cascade removes SQL metadata and keeps
+the warehouse files. SQL commits and warehouse file changes are separate
+operations. If a commit fails after a schema is published, use
+`JdbcCatalog::repair_table`, `repair_database` or `repair_catalog` to restore
+registrations and properties from existing schema files.
 
 Enable the `hive` feature to read Paimon tables registered in a Hive Metastore over plain Thrift.
 Use `location-in-properties=true` when Hive stores the path in `paimon_location`.

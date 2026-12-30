@@ -39,6 +39,7 @@ mod index_build;
 mod manifest;
 mod merge_execution;
 mod merge_into;
+mod merge_plan;
 mod merge_types;
 mod oss_cpp;
 mod output_projection;
@@ -146,6 +147,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableScan>()?;
     m.add_class::<read::PyStreamTableScan>()?;
     m.add_class::<read::PyPlan>()?;
+    m.add_class::<read::plan_summary::PyPlanSummary>()?;
     m.add_class::<read::PyRowIdPlan>()?;
     m.add_class::<read::PyRowIdReadIndex>()?;
     m.add_class::<read::PyFileScanPlan>()?;
@@ -172,6 +174,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyBatchTableUpdate>()?;
     m.add_class::<write::PyTableUpdateByRowId>()?;
     m.add_class::<merge_execution::PyMergeBatchExecution>()?;
+    m.add_class::<merge_plan::PyMergePlan>()?;
+    m.add_class::<merge_plan::PyMergeProjection>()?;
     m.add_class::<merge_types::PyMergeAssignment>()?;
     m.add_class::<merge_types::PyWhenMatched>()?;
     m.add_class::<merge_types::PyWhenNotMatched>()?;

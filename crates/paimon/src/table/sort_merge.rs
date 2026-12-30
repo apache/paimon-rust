@@ -1783,7 +1783,7 @@ impl SortMergeReaderBuilder {
                 .iter()
                 .map(|&idx| {
                     SortField::new_with_options(
-                        self.input_schema.field(idx).data_type().clone(),
+                        super::sequence_order::key_type(self.input_schema.field(idx).data_type()),
                         SortOptions {
                             descending: self.user_sequence_descending,
                             nulls_first: true,
@@ -1843,8 +1843,8 @@ fn convert_batch_user_sequences(
     };
     let columns = indices
         .iter()
-        .map(|&idx| batch.column(idx).clone())
-        .collect::<Vec<_>>();
+        .map(|&idx| super::sequence_order::key(batch.column(idx)))
+        .collect::<crate::Result<Vec<_>>>()?;
     converter
         .convert_columns(&columns)
         .map(Some)

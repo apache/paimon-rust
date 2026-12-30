@@ -128,7 +128,7 @@ jobs:
         run: cargo +1.98.0 fmt --all -- --check
 
       - name: Clippy
-        run: cargo +1.98.0 clippy --locked --all-targets --workspace --features vortex -- -D warnings
+        run: cargo +1.98.0 clippy --locked --all-targets --workspace --features vortex,jdbc -- -D warnings
 
   msrv:
     name: msrv (${{ matrix.host }})
@@ -204,7 +204,7 @@ jobs:
           "CARGO_BUILD_JOBS=2" >> $env:GITHUB_ENV
 
       - name: Test
-        run: cargo test --locked -p paimon --all-targets --features vortex,hive
+        run: cargo test --locked -p paimon --all-targets --features vortex,hive,jdbc
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full

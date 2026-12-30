@@ -182,6 +182,7 @@ pub(crate) use search_task::SearchTaskResult;
 #[cfg(feature = "internal-api")]
 #[doc(hidden)]
 pub mod internal;
+mod sequence_order;
 mod shard_table_updater;
 pub(crate) mod snapshot_commit;
 mod snapshot_manager;
@@ -343,6 +344,8 @@ pub struct Table {
     // Retain the issuing catalog for BLOB view dependencies. A standalone
     // resolved table has no catalog and keeps the serialized view values.
     filesystem_catalog: Option<Arc<FileSystemCatalog>>,
+    #[cfg(feature = "jdbc")]
+    jdbc_catalog: Option<Arc<crate::JdbcCatalog>>,
     external_rest_uuid: Option<String>,
     pub(crate) hive_external: bool,
     /// True for a time-traveled or captured read view. Scans and row matching
@@ -380,6 +383,8 @@ impl Table {
             rest_env,
             object_table: None,
             filesystem_catalog: None,
+            #[cfg(feature = "jdbc")]
+            jdbc_catalog: None,
             external_rest_uuid: None,
             hive_external: false,
             time_traveled: false,
@@ -393,7 +398,18 @@ impl Table {
         self
     }
 
+    #[cfg(feature = "jdbc")]
+    pub(crate) fn with_jdbc_catalog(mut self, catalog: &crate::JdbcCatalog) -> Self {
+        self.filesystem_catalog = None;
+        self.jdbc_catalog = Some(Arc::new(catalog.clone()));
+        self
+    }
+
     fn has_blob_view_catalog(&self) -> bool {
+        #[cfg(feature = "jdbc")]
+        if self.jdbc_catalog.is_some() {
+            return true;
+        }
         self.rest_env.is_some() || self.filesystem_catalog.is_some()
     }
 
@@ -451,6 +467,8 @@ impl Table {
             rest_env: None,
             object_table: None,
             filesystem_catalog: None,
+            #[cfg(feature = "jdbc")]
+            jdbc_catalog: None,
             external_rest_uuid: None,
             hive_external: false,
             time_traveled: false,
@@ -629,6 +647,10 @@ impl Table {
 
     /// Select the snapshot publisher for this table's catalog.
     fn new_snapshot_commit(&self, manager: &SnapshotManager) -> Arc<dyn SnapshotCommit> {
+        #[cfg(feature = "jdbc")]
+        if let Some(catalog) = &self.jdbc_catalog {
+            return catalog.snapshot_commit(&self.identifier, manager);
+        }
         match &self.rest_env {
             Some(env) => env.snapshot_commit(),
             None => Arc::new(RenamingSnapshotCommit::new(manager.clone())),
@@ -875,6 +897,8 @@ impl Table {
             rest_env: self.rest_env.clone(),
             object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
+            #[cfg(feature = "jdbc")]
+            jdbc_catalog: self.jdbc_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             hive_external: self.hive_external,
             time_traveled: self.time_traveled,
@@ -1317,6 +1341,8 @@ impl Table {
             rest_env: self.rest_env.clone(),
             object_table: self.object_table.clone(),
             filesystem_catalog: self.filesystem_catalog.clone(),
+            #[cfg(feature = "jdbc")]
+            jdbc_catalog: self.jdbc_catalog.clone(),
             external_rest_uuid: self.external_rest_uuid.clone(),
             hive_external: self.hive_external,
             time_traveled: false,

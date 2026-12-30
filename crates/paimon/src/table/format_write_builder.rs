@@ -71,6 +71,10 @@ impl<'a> FormatWriteBuilder<'a> {
 
     pub(crate) fn try_new_commit(&self) -> crate::Result<TableCommit> {
         self.table.ensure_not_branch_reference_for_write()?;
+        self.table
+            .schema()
+            .core_options()
+            .validate_commit_options()?;
         Ok(self.new_commit())
     }
 

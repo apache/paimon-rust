@@ -235,10 +235,11 @@ impl<'a> PaimonWriteBuilder<'a> {
     /// Try to create a new TableCommit for committing write results.
     pub fn try_new_commit(&self) -> crate::Result<TableCommit> {
         ensure_table_write_authorized(self.table)?;
-        Ok(TableCommit::new(
-            self.table.clone(),
-            self.commit_user.clone(),
-        ))
+        self.table
+            .schema()
+            .core_options()
+            .validate_commit_options()?;
+        Ok(self.new_commit())
     }
 
     /// Create a new TableWrite for writing Arrow data.
@@ -247,6 +248,7 @@ impl<'a> PaimonWriteBuilder<'a> {
     /// when the first writer for that partition is created.
     pub fn new_write(&self) -> crate::Result<TableWrite> {
         ensure_table_write_allowed(self.table)?;
+        self.table.schema().validate_sequence_field()?;
         let mut write = TableWrite::new(self.table, self.commit_user.clone())?;
         if let Some(resources) = &self.resources {
             write = write.with_resources(resources.clone());

@@ -49,6 +49,7 @@ use crate::snapshot::PySnapshot;
 
 pub(crate) mod blob_descriptors;
 mod plan_distribution;
+pub(crate) mod plan_summary;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -613,7 +614,7 @@ pub struct PyTableScan {
     row_position_shard: Option<(u64, u64)>,
     chunk_shuffle: Option<PyChunkShuffle>,
     shard: Option<(usize, usize)>,
-    file_filters: Option<(bool, bool)>,
+    file_filters: Option<(Option<bool>, Option<bool>)>,
 }
 
 #[derive(Clone)]
@@ -923,12 +924,12 @@ impl PyStreamTableScan {
 
 #[pymethods]
 impl PyTableScan {
-    /// Configure independent file filters for plan() and plan_files().
-    /// plan_all() includes L0 while retaining the configured bucket policy.
+    /// Apply batch file visibility, optionally overriding each filter.
+    #[pyo3(signature = (skip_level0=None, only_read_real_buckets=None))]
     fn with_file_filters(
         mut slf: PyRefMut<'_, Self>,
-        skip_level0: bool,
-        only_read_real_buckets: bool,
+        skip_level0: Option<bool>,
+        only_read_real_buckets: Option<bool>,
     ) -> PyResult<PyRefMut<'_, Self>> {
         if slf.incremental_scan.is_some() {
             return Err(PyValueError::new_err(
@@ -1018,6 +1019,24 @@ impl PyTableScan {
             .map_err(to_py_err)?;
         slf.shard = Some((index, count));
         Ok(slf)
+    }
+
+    fn _plan_for_bucket_join(&self, py: Python<'_>, bucket_count: i32) -> PyResult<PyPlan> {
+        if self.incremental_scan.is_some() {
+            return Err(PyValueError::new_err(
+                "Bucket join requires a snapshot scan",
+            ));
+        }
+        py.detach(|| {
+            runtime()
+                .block_on(paimon::table::internal::plan_for_bucket_join(
+                    self.core_scan()?,
+                    bucket_count,
+                ))
+                .and_then(|plan| SplitPartitions::new(self.table.schema())?.capture_plan(plan))
+                .map(PyPlan::from)
+                .map_err(to_py_err)
+        })
     }
 
     fn _plan_for_merge(&self, py: Python<'_>) -> PyResult<PyPlan> {
@@ -1405,6 +1424,7 @@ impl PyTableRead {
         parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
+        // A dataset lookup must reject out-of-range IDs before opening any file.
         let splits = index.selection(py, &requested, true)?;
         let (schema, stream) = self.read_splits(py, &splits, parallelism, true)?;
         let column = schema.index_of("_ROW_ID").map_err(|_| {
@@ -1816,6 +1836,12 @@ impl PyPlan {
         })
     }
 
+    /// Summarize the current slice without exporting individual splits or files.
+    fn summary(&self, py: Python<'_>) -> PyResult<plan_summary::PyPlanSummary> {
+        py.detach(|| plan_summary::PyPlanSummary::from_splits(self.inner.splits()))
+            .map_err(to_py_err)
+    }
+
     fn estimated_size(&self, py: Python<'_>) -> u64 {
         py.detach(|| {
             self.inner
@@ -1832,6 +1858,20 @@ impl PyPlan {
                 .splits()
                 .iter()
                 .try_fold(0i64, |sum, s| sum.checked_add(s.merged_row_count()?))
+        })
+    }
+
+    /// A non-binding limit can be shared across workers without an exact count.
+    fn row_count_upper_bound(&self, py: Python<'_>) -> Option<i64> {
+        py.detach(|| {
+            self.inner.splits().iter().try_fold(0i64, |sum, split| {
+                let rows = split.merged_row_count().or_else(|| {
+                    // Merging and authorization can discard rows. A missing file
+                    // count, on the other hand, cannot be treated as zero.
+                    split.row_counts_known().then(|| split.row_count())
+                })?;
+                sum.checked_add(rows)
+            })
         })
     }
 
@@ -1870,12 +1910,18 @@ fn row_id_positions<T: Copy>(
     requested
         .values()
         .iter()
-        .map(|id| {
-            positions.get(id).copied().ok_or_else(|| {
-                PyRuntimeError::new_err(format!("Row id {id} disappeared from the read result"))
-            })
+        .map(|id| positions.get(id).copied())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            let mut seen = std::collections::HashSet::new();
+            let missing: Vec<_> = requested
+                .values()
+                .iter()
+                .copied()
+                .filter(|id| !positions.contains_key(id) && seen.insert(*id))
+                .collect();
+            pyo3::exceptions::PyKeyError::new_err(format!("Row IDs not found: {missing:?}"))
         })
-        .collect()
 }
 
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {

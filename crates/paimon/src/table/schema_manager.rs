@@ -287,43 +287,53 @@ impl SchemaManager {
         // Match FileSystemSchemaManager.commitChanges. A concurrent change
         // wins the version, so re-apply against its result before publishing.
         loop {
-            let current = self.latest().await?.ok_or_else(|| Error::TableNotExist {
-                full_name: crate::catalog::Identifier::from_path(&self.table_path).full_name(),
-            })?;
-            // SchemaManagerUtils compares every SET with the pre-alter schema,
-            // even after a SET or RESET of the same key in this batch.
-            let mut has_option_changes = false;
-            let mut batch = Vec::with_capacity(changes.len());
-            for change in &changes {
-                if let Some((key, value)) = option_change(change) {
-                    if value.is_some_and(|v| unchanged_option(&current, key, v)) {
-                        continue;
-                    }
-                    has_option_changes = true;
-                }
-                batch.push(change.clone());
-            }
-            if batch.is_empty() {
-                return Ok(current);
-            }
-            if has_option_changes {
-                let snapshots =
-                    super::SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
-                let has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
-                for (key, value) in batch.iter().filter_map(option_change) {
-                    check_alter_option(current.options(), key, value, has_snapshots)?;
-                }
-            }
-            let next = current.apply_changes(batch)?;
-            if current.highest_field_id() == next.highest_field_id()
-                && current.to_schema() == next.to_schema()
-            {
-                return Ok(current);
-            }
-            if self.publish_schema(&next).await? {
-                return Ok(Arc::new(next));
+            let (schema, changed) = self.prepare_changes(&changes).await?;
+            if !changed || self.publish_schema(&schema).await? {
+                return Ok(schema);
             }
         }
+    }
+
+    /// Return the validated schema and whether it needs publication. JDBC
+    /// stages its SQL properties before attempting to publish the file.
+    pub(crate) async fn prepare_changes(
+        &self,
+        changes: &[SchemaChange],
+    ) -> Result<(Arc<TableSchema>, bool)> {
+        let current = self.latest().await?.ok_or_else(|| Error::TableNotExist {
+            full_name: crate::catalog::Identifier::from_path(&self.table_path).full_name(),
+        })?;
+        // SchemaManagerUtils compares every SET with the pre-alter schema,
+        // even after a SET or RESET of the same key in this batch.
+        let mut has_option_changes = false;
+        let mut batch = Vec::with_capacity(changes.len());
+        for change in changes {
+            if let Some((key, value)) = option_change(change) {
+                if value.is_some_and(|v| unchanged_option(&current, key, v)) {
+                    continue;
+                }
+                has_option_changes = true;
+            }
+            batch.push(change.clone());
+        }
+        if batch.is_empty() {
+            return Ok((current, false));
+        }
+        if has_option_changes {
+            let snapshots =
+                super::SnapshotManager::new(self.file_io.clone(), self.table_path.clone());
+            let has_snapshots = snapshots.get_latest_snapshot().await?.is_some();
+            for (key, value) in batch.iter().filter_map(option_change) {
+                check_alter_option(current.options(), key, value, has_snapshots)?;
+            }
+        }
+        let next = current.apply_changes(batch)?;
+        if current.highest_field_id() == next.highest_field_id()
+            && current.to_schema() == next.to_schema()
+        {
+            return Ok((current, false));
+        }
+        Ok((Arc::new(next), true))
     }
 
     /// Path to the schema directory (e.g. `{table_path}/schema`).
