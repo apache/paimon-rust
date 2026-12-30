@@ -2078,6 +2078,16 @@ impl PyRowIdPlan {
             .collect()
     }
 
+    /// Look up a file group by the routing key without materializing the split list in Python.
+    fn for_first_row_id(&self, first_row_id: i64) -> PyResult<Self> {
+        let index = self
+            .inner
+            .groups()
+            .binary_search_by_key(&first_row_id, |group| group.0)
+            .map_err(|_| pyo3::exceptions::PyKeyError::new_err(first_row_id))?;
+        self.for_group(index)
+    }
+
     fn for_group(&self, index: usize) -> PyResult<Self> {
         let inner = self.inner.for_group(index).ok_or_else(|| {
             pyo3::exceptions::PyIndexError::new_err("Row-ID group index out of bounds")

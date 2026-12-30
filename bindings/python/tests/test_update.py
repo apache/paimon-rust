@@ -73,8 +73,13 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert len(groups) == 2
     with pytest.raises(IndexError):
         routing.for_group(len(routing))
-    workers = [pickle.loads(pickle.dumps(routing.for_group(i))) for i in range(len(routing))]
-    for worker, (start, end, split) in zip(workers, groups):
+    for invalid in (-1, 1, 3):
+        with pytest.raises(KeyError):
+            routing.for_first_row_id(invalid)
+    keys = routing.route(pa.array([1, 2])).to_pylist()
+    workers = [pickle.loads(pickle.dumps(routing.for_first_row_id(key))) for key in keys]
+    for index, (worker, (start, end, split)) in enumerate(zip(workers, groups)):
+        assert routing.for_group(index).groups()[0][:2] == (start, end)
         assert len(worker) == worker.bucket_count() == 1
         assert worker.snapshot_id() == plan.snapshot_id()
         assert worker.plan().splits()[0].serialize() == split.serialize()
