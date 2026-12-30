@@ -17,7 +17,7 @@
 
 use super::{
     dedicated_file_row_range, row_range_overlaps_any, selected_absolute_row_ranges_for_file,
-    BlobBunch, DeletionVectorContext,
+    BlobBunch, BlobReadLimiter, DeletionVectorContext,
 };
 #[cfg(test)]
 use crate::arrow::build_target_arrow_schema;
@@ -68,7 +68,7 @@ impl LazyBlobFile {
         positions: &[usize],
         file_io: &FileIO,
         blob_as_descriptor: bool,
-        blob_parallelism: usize,
+        limiter: &BlobReadLimiter,
         verify_crc: bool,
         field_kind: &BlobFieldKind,
     ) -> crate::Result<Vec<BlobReadValue>> {
@@ -80,6 +80,9 @@ impl LazyBlobFile {
                 ),
                 source: Some(Box::new(e)),
             })?;
+            // Metadata-only reads can also open an index. Release the slot
+            // before reading values or yielding a batch to the merge.
+            let _permit = limiter.acquire_request(&self.path, "index").await?;
             let input = file_io.new_input(&self.path)?;
             let reader = input.reader_with_size(file_size).await?;
             let reader = if self.file_name.to_ascii_lowercase().ends_with(".video") {
@@ -99,7 +102,7 @@ impl LazyBlobFile {
                         file_size,
                         self.path.clone(),
                         blob_as_descriptor,
-                        blob_parallelism,
+                        limiter.parallelism(),
                     )
                     .await?
                     .with_crc_verification(verify_crc),
@@ -156,7 +159,7 @@ pub(super) fn read(
     batch_size: Option<usize>,
     file_io: FileIO,
     blob_as_descriptor: bool,
-    blob_parallelism: usize,
+    limiter: BlobReadLimiter,
     verify_crc: bool,
     anchor_deletion_vector: Option<DeletionVectorContext>,
 ) -> crate::Result<ArrowRecordBatchStream> {
@@ -240,7 +243,7 @@ pub(super) fn read(
                 target_schema.clone(),
                 &file_io,
                 blob_as_descriptor,
-                blob_parallelism,
+                &limiter,
                 verify_crc,
                 &field_kind,
                 sequences.as_deref_mut(),
@@ -283,7 +286,7 @@ async fn resolve_batch(
     target_schema: Arc<arrow_schema::Schema>,
     file_io: &FileIO,
     blob_as_descriptor: bool,
-    blob_parallelism: usize,
+    limiter: &BlobReadLimiter,
     verify_crc: bool,
     field_kind: &BlobFieldKind,
     mut sequences: Option<&mut [i64]>,
@@ -338,7 +341,7 @@ async fn resolve_batch(
                         &file_positions,
                         file_io,
                         blob_as_descriptor,
-                        blob_parallelism,
+                        limiter,
                         verify_crc,
                         field_kind,
                     )
@@ -524,7 +527,7 @@ mod tests {
                 schema.clone(),
                 &file_io,
                 false,
-                1,
+                &BlobReadLimiter::with_parallelism(1),
                 true,
                 &BlobFieldKind::Scalar,
                 None,
@@ -563,7 +566,7 @@ mod tests {
             schema,
             &file_io,
             false,
-            1,
+            &BlobReadLimiter::with_parallelism(1),
             true,
             &BlobFieldKind::Scalar,
             None,
@@ -601,7 +604,14 @@ mod tests {
                 reader: None,
             };
             let result = file
-                .read_positions(&[0], &file_io, false, 1, verify_crc, &BlobFieldKind::Scalar)
+                .read_positions(
+                    &[0],
+                    &file_io,
+                    false,
+                    &BlobReadLimiter::with_parallelism(1),
+                    verify_crc,
+                    &BlobFieldKind::Scalar,
+                )
                 .await;
             if verify_crc {
                 assert!(
@@ -668,7 +678,7 @@ mod tests {
             schema,
             &file_io,
             false,
-            crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM,
+            &BlobReadLimiter::new(),
             true,
             &BlobFieldKind::Scalar,
             Some(&mut sequences),

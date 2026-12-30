@@ -46,7 +46,9 @@ impl FallbackScanPlan {
         match kind {
             GlobalIndexFileKind::BTree => self.allow_btree,
             GlobalIndexFileKind::Bitmap | GlobalIndexFileKind::Multivalue => self.allow_bitmap,
-            GlobalIndexFileKind::FM | GlobalIndexFileKind::RTree => true,
+            GlobalIndexFileKind::FM
+            | GlobalIndexFileKind::RTree
+            | GlobalIndexFileKind::FullText => true,
         }
     }
 }

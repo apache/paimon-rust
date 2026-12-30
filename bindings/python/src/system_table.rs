@@ -32,6 +32,16 @@ pub struct PySystemRead {
 
 #[pymethods]
 impl PySystemRead {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        slf.inner
+            .with_snapshot(snapshot.as_deref().map(|s| &s.inner));
+        slf
+    }
+
     fn read_type(&self) -> Vec<PyDataField> {
         self.inner
             .read_type()
@@ -53,10 +63,9 @@ impl PySystemRead {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = crate::predicate::dict_to_predicate(
+        let predicate = crate::predicate::dict_to_system_predicate(
             predicate,
             slf.inner.full_row_type().fields(),
-            true,
         )?;
         slf.inner.with_filter(predicate).map_err(to_py_err)?;
         Ok(slf)

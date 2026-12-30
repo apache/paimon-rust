@@ -156,10 +156,7 @@ mod captured_routes {
         };
         assert_eq!(routes.len(), 2);
         assert!(Arc::ptr_eq(routes[0].table(), routes[1].table()));
-        assert_eq!(
-            routes[0].table().travel_snapshot().map(|s| s.id()),
-            expected.snapshot_id()
-        );
+        assert_eq!(routes[0].snapshot().map(|s| s.id()), expected.snapshot_id());
         assert!(routes[0].vector_search_builder().is_ok());
         assert!(routes[0].full_text_search_builder().is_err());
         assert!(routes[1].full_text_search_builder().is_ok());
@@ -206,8 +203,8 @@ mod captured_routes {
         let builder = mixed_query(&table, 4);
         let routes = builder.route_builders().await.unwrap();
         assert!(Arc::ptr_eq(routes[0].table(), routes[1].table()));
-        assert!(routes[0].table().is_time_traveled());
-        assert!(routes[0].table().travel_snapshot().is_none());
+        assert!(!routes[0].table().is_time_traveled());
+        assert!(routes[0].snapshot().is_none());
         append(&table, 0).await;
         let mut results = vec![];
         for route in &routes {
@@ -219,7 +216,7 @@ mod captured_routes {
         }
         let ranked = builder.rank(&results).unwrap();
         assert!(ranked.is_empty());
-        assert!(ranked.table().unwrap().is_time_traveled());
+        assert!(ranked.read_snapshot().unwrap().snapshot().is_none());
         assert!(ranked.snapshot_id().is_none());
     }
 
@@ -230,7 +227,7 @@ mod captured_routes {
         index(&table, "ivf-flat", "embedding").await;
         let routes = mixed_query(&table, 4).route_builders().await.unwrap();
         let route = routes[0].clone();
-        let snapshot_id = route.table().travel_snapshot().unwrap().id();
+        let snapshot_id = route.snapshot().unwrap().id();
         let mut vector = route.vector_search_builder().unwrap();
         vector.with_query_vector(vec![3.0, 0.0]).with_limit(2);
         assert_eq!(
@@ -269,7 +266,7 @@ mod captured_routes {
         index(&table, "full-text", "text").await;
         let routes = mixed_query(&table, 4).route_builders().await.unwrap();
         let route = routes[1].clone();
-        let snapshot_id = route.table().travel_snapshot().unwrap().id();
+        let snapshot_id = route.snapshot().unwrap().id();
         let mut text = route.full_text_search_builder().unwrap();
         text.with_limit(1);
         assert_eq!(route.execute().await.unwrap().len(), 1);
@@ -447,7 +444,7 @@ mod captured_routes {
         let table = table();
         append(&table, 0).await;
         let first = table.resolve_read_snapshot().await.unwrap().unwrap();
-        let captured = table.copy_with_pinned_snapshot(Some(&first));
+        let captured = crate::table::SnapshotRead::new(table.clone()).with_snapshot(Some(&first));
         let left = HybridSearchWeightedResult::new(
             GlobalIndexResult::from_global_search(
                 Arc::new(captured.clone()),
@@ -474,7 +471,9 @@ mod captured_routes {
         let later = table.resolve_read_snapshot().await.unwrap().unwrap();
         let right = HybridSearchWeightedResult::new(
             GlobalIndexResult::from_global_search(
-                Arc::new(table.copy_with_pinned_snapshot(Some(&later))),
+                Arc::new(
+                    crate::table::SnapshotRead::new(table.clone()).with_snapshot(Some(&later)),
+                ),
                 ScoredRowIds::new(vec![2], vec![0.8]),
             ),
             1.0,
@@ -534,10 +533,10 @@ mod captured_routes {
                 table.location().to_string(),
                 table.schema().clone(),
                 None,
-            )
-            .copy_with_pinned_snapshot(Some(&snapshot));
+            );
             let result = scoped_table
                 .new_vector_search_builder()
+                .with_snapshot(Some(&snapshot))
                 .with_vector_column("embedding")
                 .with_query_vector(vec![0.0, 0.0])
                 .with_limit(4)

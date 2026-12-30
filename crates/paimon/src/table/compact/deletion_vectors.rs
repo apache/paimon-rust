@@ -132,22 +132,29 @@ pub(in crate::table) async fn rewrite_indexes(
         if !data_evolution && selected.is_empty() && additions.is_empty() {
             continue;
         }
-        let mut masks =
-            deletion_vector_index::read_containers(table, &partition, bucket, &selected).await?;
-        if data_evolution {
+        let replacement = if data_evolution {
+            let mut masks =
+                deletion_vector_index::read_vectors(table, &partition, bucket, &selected).await?;
             if !super::data_evolution::remap_deletion_vectors(&before, &after, &mut masks)? {
                 retained.extend(selected);
                 continue;
             }
+            Some(deletion_vector_index::write_vectors(table, &partition, bucket, masks).await?)
         } else {
+            let mut masks =
+                deletion_vector_index::read_containers(table, &partition, bucket, &selected)
+                    .await?;
             super::primary_key::deletion_vectors::apply_deletion_vectors(
                 &before, &additions, &mut masks,
             )?;
-        }
-        // DE can explicitly replace an empty container; PK retires it entirely.
-        if data_evolution || masks.values().any(|mask| !mask.is_empty()) {
-            let file =
-                deletion_vector_index::write_bucket(table, &partition, bucket, masks).await?;
+            // PK retires empty containers entirely.
+            if masks.values().any(|mask| !mask.is_empty()) {
+                Some(deletion_vector_index::write_bucket(table, &partition, bucket, masks).await?)
+            } else {
+                None
+            }
+        };
+        if let Some(file) = replacement {
             created_files.push(deletion_vector_index::file_path(
                 table, &partition, bucket, &file,
             )?);

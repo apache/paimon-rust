@@ -38,8 +38,7 @@ pub const POSTPONE_STATISTICS_DATA_SIZE_FIELD: &str = "data_size";
 type PartitionStatistics = HashMap<Vec<u8>, (u128, u128)>;
 
 /// Owns schema and bucket counts without a table, runtime or retained input batches.
-/// Workers can collect statistics independently and the caller can concatenate
-/// them before planning. Existing partition layouts always take precedence.
+/// Workers can stream statistics independently for a single planning pass. Existing partition layouts always take precedence.
 pub struct PostponeBucketPlanner {
     fields: Vec<DataField>,
     partition_fields: Vec<DataField>,
@@ -133,32 +132,32 @@ impl PostponeBucketPlanner {
     /// and `data_size`. Partition names may equal either statistics name.
     /// Only the supplied columns contribute to Java BinaryRow sizing.
     pub fn input_statistics(&self, batch: &RecordBatch) -> Result<RecordBatch> {
-        let stats = self.collect_input(batch)?;
-        let mut entries = stats.into_iter().collect::<Vec<_>>();
-        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let partitions = entries
-            .iter()
-            .map(|(partition, _)| partition.as_slice())
-            .collect::<Vec<_>>();
-        let mut columns = serialized_partition_columns(&self.partition_fields, &partitions)?;
-        for component in [0, 1] {
-            let values = entries
-                .iter()
-                .map(|(_, (rows, bytes))| {
-                    i64::try_from(if component == 0 { *rows } else { *bytes }).map_err(|_| {
-                        data_invalid("Postpone input statistics exceed Int64 capacity")
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            columns.push(Arc::new(Int64Array::from(values)));
-        }
-        RecordBatch::try_new(self.statistics_schema()?, columns)
-            .map_err(|error| data_invalid(error.to_string()))
+        postpone_input_statistics(self, std::slice::from_ref(batch))
     }
 
     /// Aggregate worker statistics before inferring each new partition once.
     /// A rejected batch leaves all existing and inferred counts unchanged.
     pub fn plan(&mut self, statistics: &RecordBatch) -> Result<PostponeBucketPlan> {
+        self.plan_batches(std::iter::once(Ok(statistics.clone())))
+    }
+
+    /// Sum all worker contributions before inferring a new partition's bucket count.
+    /// A failed input stream leaves the planner unchanged.
+    pub fn plan_batches(
+        &mut self,
+        batches: impl IntoIterator<Item = std::result::Result<RecordBatch, arrow_schema::ArrowError>>,
+    ) -> Result<PostponeBucketPlan> {
+        let mut totals = PartitionStatistics::new();
+        for batch in batches {
+            let batch =
+                batch.map_err(|e| data_invalid(format!("Reading postpone statistics: {e}")))?;
+            self.add_batch(&batch, &mut totals)?;
+        }
+        self.apply_statistics(totals);
+        Ok(self.current_plan())
+    }
+
+    fn add_batch(&self, statistics: &RecordBatch, totals: &mut PartitionStatistics) -> Result<()> {
         let expected = self.statistics_schema()?;
         if statistics.num_columns() != expected.fields().len()
             || !expected
@@ -190,7 +189,6 @@ impl PostponeBucketPlanner {
             &(0..self.partition_fields.len()).collect::<Vec<_>>(),
             &self.partition_fields,
         )?;
-        let mut totals = PartitionStatistics::new();
         for (row, partition) in partitions.into_iter().enumerate() {
             if rows.is_null(row)
                 || bytes.is_null(row)
@@ -201,15 +199,14 @@ impl PostponeBucketPlanner {
             }
             if self.known.total_buckets(&partition).is_none() {
                 add_statistics(
-                    &mut totals,
+                    totals,
                     partition,
                     rows.value(row) as u128,
                     bytes.value(row) as u128,
                 )?;
             }
         }
-        self.apply_statistics(totals);
-        Ok(self.current_plan())
+        Ok(())
     }
 
     fn statistics_schema(&self) -> Result<Arc<Schema>> {
@@ -314,10 +311,9 @@ impl PostponeBucketPlanner {
         Ok(())
     }
 
-    fn collect_input(&self, batch: &RecordBatch) -> Result<PartitionStatistics> {
+    fn collect_input(&self, batch: &RecordBatch, stats: &mut PartitionStatistics) -> Result<()> {
         let fields = self.input_fields(batch)?;
         let partitions = self.input_partitions(batch, &fields)?;
-        let mut stats = PartitionStatistics::new();
         for (row, partition) in partitions.into_iter().enumerate() {
             if self.known.total_buckets(&partition).is_some() {
                 continue;
@@ -327,9 +323,9 @@ impl PostponeBucketPlanner {
             } else {
                 0
             };
-            add_statistics(&mut stats, partition, 1, size)?;
+            add_statistics(stats, partition, 1, size)?;
         }
-        Ok(stats)
+        Ok(())
     }
 
     fn apply_statistics(&mut self, statistics: PartitionStatistics) {
@@ -354,6 +350,36 @@ impl PostponeBucketPlanner {
             self.known.insert(partition, count);
         }
     }
+}
+
+/// Accumulate a chunked input into one row per partition before encoding it.
+pub fn postpone_input_statistics(
+    planner: &PostponeBucketPlanner,
+    batches: &[RecordBatch],
+) -> Result<RecordBatch> {
+    let mut stats = PartitionStatistics::new();
+    for batch in batches {
+        planner.collect_input(batch, &mut stats)?;
+    }
+    let mut entries = stats.into_iter().collect::<Vec<_>>();
+    entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let partitions = entries
+        .iter()
+        .map(|(partition, _)| partition.as_slice())
+        .collect::<Vec<_>>();
+    let mut columns = serialized_partition_columns(&planner.partition_fields, &partitions)?;
+    for component in [0, 1] {
+        let values = entries
+            .iter()
+            .map(|(_, (rows, bytes))| {
+                i64::try_from(if component == 0 { *rows } else { *bytes })
+                    .map_err(|_| data_invalid("Postpone input statistics exceed Int64 capacity"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        columns.push(Arc::new(Int64Array::from(values)));
+    }
+    RecordBatch::try_new(planner.statistics_schema()?, columns)
+        .map_err(|error| data_invalid(error.to_string()))
 }
 
 fn add_statistics(
@@ -411,7 +437,8 @@ impl BufferedPostponeBucketPlanner {
             .map_err(|error| data_invalid(error.to_string()))?;
         let fields = self.planner.input_fields(&logical)?;
         let partitions = self.planner.input_partitions(&logical, &fields)?;
-        let stats = self.planner.collect_input(&logical)?;
+        let mut stats = PartitionStatistics::new();
+        self.planner.collect_input(&logical, &mut stats)?;
         for (partition, (rows, size)) in stats {
             add_statistics(&mut self.input, partition, rows, size)?;
         }
@@ -493,8 +520,10 @@ fn array_size(values: &ArrayRef, data_type: &DataType) -> Result<usize> {
     let values_size = checked_size(count.checked_mul(array_width(data_type)))?;
     let fixed = checked_size(checked_size(4usize.checked_add(nulls))?.checked_add(values_size))?;
     let mut size = round_word(fixed)?;
+    // BinaryArrayWriter keeps the legacy null encoding through precision 38.
+    let reserve_null = matches!(data_type, DataType::Decimal(d) if d.is_wide());
     for row in 0..count {
-        if !values.is_null(row) {
+        if reserve_null || !values.is_null(row) {
             size = checked_size(size.checked_add(variable_size(values, row, data_type)?))?;
         }
     }
@@ -502,19 +531,9 @@ fn array_size(values: &ArrayRef, data_type: &DataType) -> Result<usize> {
 }
 
 fn variable_size(array: &ArrayRef, row: usize, data_type: &DataType) -> Result<usize> {
-    // Decimal and non-compact timestamp writers reserve their variable slot
-    // even for NULL, as Java BinaryRowWriter does.
-    if let DataType::Decimal(decimal) = data_type {
-        return Ok(if decimal.precision() > 18 { 16 } else { 0 });
-    }
-    if let DataType::Timestamp(timestamp) = data_type {
-        return Ok(if timestamp.precision() > 3 { 8 } else { 0 });
-    }
-    if let DataType::LocalZonedTimestamp(timestamp) = data_type {
-        return Ok(if timestamp.precision() > 3 { 8 } else { 0 });
-    }
-    if array.is_null(row) {
-        return Ok(0);
+    let reserved = BinaryRow::reserved_bytes(data_type);
+    if reserved != 0 || array.is_null(row) {
+        return Ok(reserved);
     }
     match data_type {
         DataType::Blob(_)
@@ -774,6 +793,8 @@ mod tests {
             ],
         );
         let stats = planner.input_statistics(&batch).unwrap();
+        let chunks = [batch.slice(0, 1), batch.slice(1, 0), batch.slice(1, 3)];
+        assert_eq!(postpone_input_statistics(&planner, &chunks).unwrap(), stats);
         let pts = stats
             .column(0)
             .as_any()
@@ -828,10 +849,17 @@ mod tests {
                 vec![None, None, None],
             ))
             .unwrap();
-        let merged =
-            arrow_select::concat::concat_batches(&worker.schema(), [&worker, &worker, &worker])
-                .unwrap();
-        let first = planner.plan(&merged).unwrap();
+        let failed = planner.plan_batches([
+            Ok(worker.clone()),
+            Err(arrow_schema::ArrowError::ComputeError(
+                "failed worker".into(),
+            )),
+        ]);
+        assert!(failed.is_err());
+        assert!(counts(&schema, &planner.current_plan()).is_empty());
+        let first = planner
+            .plan_batches((0..3).map(|_| Ok(worker.clone())))
+            .unwrap();
         assert_eq!(
             counts(&schema, &first),
             HashMap::from([(Some("p".into()), 4), (None, 2)])
@@ -1239,6 +1267,41 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(array_size(&values, &decimal).unwrap(), 32);
+    }
+
+    #[test]
+    fn decimal256_size_drives_postpone_bucket_count() {
+        let ty = DataType::Decimal(DecimalType::new(39, 2).unwrap());
+        let schema = crate::spec::Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("amount", ty.clone())
+            .primary_key(["id"])
+            .option("bucket", "-2")
+            .option("postpone.target-size-per-bucket", "48 b")
+            .build()
+            .unwrap();
+        let mut planner =
+            PostponeBucketPlanner::new(&TableSchema::new(0, &schema), Default::default()).unwrap();
+        let values = arrow_array::new_null_array(&ArrowType::Decimal256(39, 2), 1);
+        // Java BinaryArrayWriter reserves the wide slot even for a null element.
+        assert_eq!(array_size(&values, &ty).unwrap(), 16 + 32);
+        let ids: ArrayRef = Arc::new(Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_from_iter([("id", ids), ("amount", values)]).unwrap();
+        let stats = planner.input_statistics(&batch).unwrap();
+        assert_eq!(
+            stats
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            24 + 32
+        );
+        let plan = planner.plan(&stats).unwrap();
+        assert_eq!(
+            plan.total_buckets(&crate::spec::EMPTY_SERIALIZED_ROW),
+            Some(2)
+        );
     }
 
     #[test]

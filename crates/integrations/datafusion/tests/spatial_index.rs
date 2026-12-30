@@ -473,7 +473,8 @@ async fn spatial_intersects_handles_collections_with_rtree() {
                 (1, {overlapping}),
                 (2, st_point(4, 2)),
                 (3, st_point(3, 3)),
-                (4, st_point(20, 20))"
+                (4, st_point(20, 20)),
+                (6, st_point(1, 5))"
         ),
     )
     .await;
@@ -482,6 +483,25 @@ async fn spatial_intersects_handles_collections_with_rtree() {
         "CALL sys.create_global_index(table => 'test_db.spatial_collections', index_column => 'shape', index_type => 'rtree')",
     )
     .await;
+    // No indexed envelope hits these constants. Pruning would hide the errors.
+    let distant = "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((100 100,104 100,100 104,100 100)),POLYGON((110 110,114 110,110 114,110 110)))')";
+    let mixed = "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((100 100,104 100,100 104,100 100)),LINESTRING(99 102,105 102))')";
+    for (query, expected) in [(distant, "multiple polygons"), (mixed, "mixed-dimension")] {
+        assert_sql_error(
+            &ctx,
+            &format!("SELECT id FROM {table} WHERE st_contains(shape, {query})"),
+            expected,
+        )
+        .await;
+        assert_ids(&ctx, table, &format!("st_intersects(shape, {query})"), &[]).await;
+    }
+    assert_sql_error(
+        &ctx,
+        &format!("SELECT id FROM {table} WHERE st_contains(shape, st_point(4, 2))"),
+        "multiple polygons",
+    )
+    .await;
+
     // Unindexed match used to verify that collection constants actually trigger R-tree pruning.
     exec(
         &ctx,
@@ -522,6 +542,71 @@ async fn spatial_intersects_handles_collections_with_rtree() {
         ] {
             assert_ids(&ctx, table, filter, expected).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn spatial_contains_skips_disjoint_unsupported_collection_rows_with_rtree() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    for (name, collection, expected_error) in [
+        (
+            "contains_mixed",
+            "st_geomfromtext('GEOMETRYCOLLECTION(POINT(0 0),LINESTRING(0 0,1 1))')",
+            "mixed-dimension",
+        ),
+        (
+            "contains_multi_polygon",
+            "st_geomfromtext('GEOMETRYCOLLECTION(POLYGON((0 0,4 0,4 4,0 4,0 0)),POLYGON((2 2,6 2,6 6,2 6,2 2)))')",
+            "multiple polygons",
+        ),
+    ] {
+        let table = format!("paimon.test_db.{name}");
+        exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE {table} (id INT, shape GEOMETRY) WITH (
+                    'row-tracking.enabled'='true', 'data-evolution.enabled'='true',
+                    'global-index.enabled'='true', 'scalar-index.search-mode'='full'
+                )"
+            ),
+        )
+        .await;
+        exec(
+            &ctx,
+            &format!(
+                "INSERT INTO {table} (id, shape) VALUES
+                    (1, {collection}),
+                    (2, st_point(20, 20))"
+            ),
+        )
+        .await;
+        let disjoint_query =
+            format!("SELECT id FROM {table} WHERE st_contains(shape, st_point(20, 20))");
+        assert_sql_error(&ctx, &disjoint_query, expected_error).await;
+
+        exec(
+            &ctx,
+            &format!(
+                "CALL sys.create_global_index(table => 'test_db.{name}', index_column => 'shape', index_type => 'rtree')"
+            ),
+        )
+        .await;
+        assert_ids(&ctx, &table, "st_contains(shape, st_point(20, 20))", &[2]).await;
+        assert_sql_error(
+            &ctx,
+            &format!("SELECT id FROM {table} WHERE st_contains(shape, st_point(0, 0))"),
+            expected_error,
+        )
+        .await;
+
+        exec(
+            &ctx,
+            &format!(
+                "CALL sys.drop_global_index(table => 'test_db.{name}', index_column => 'shape', index_type => 'rtree')"
+            ),
+        )
+        .await;
+        assert_sql_error(&ctx, &disjoint_query, expected_error).await;
     }
 }
 

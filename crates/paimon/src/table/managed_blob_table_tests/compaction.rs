@@ -817,7 +817,16 @@ async fn blob_compaction_cleans_partial_sidecars_and_previously_rolled_files() {
 async fn blob_compaction_preserves_snapshot_reads_retries_and_stale_input_conflicts() {
     let table = table(&[]).await;
     write(&table, &scalar_batch(&[(1, Some(b"old"))])).await;
-    let old = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+    let old = table
+        .copy_with_time_travel_strict(
+            [(
+                "scan.snapshot-id".into(),
+                latest(&table).await.id().to_string(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
     write(&table, &scalar_batch(&[(1, Some(b"new"))])).await;
     let results = execute(&table).await;
     let stale = execute(&table).await;

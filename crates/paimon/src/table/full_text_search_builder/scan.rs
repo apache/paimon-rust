@@ -65,7 +65,24 @@ impl PlanContext {
             );
             !data.is_empty()
         });
-        if has_row_filter
+        let primary_key_field_id =
+            resolves_to_pk_full_text_path(&core, column, !table.schema().primary_keys().is_empty())
+                .then_some(field.id());
+        if has_row_filter && primary_key_field_id.is_some() {
+            // A physical position must already represent a materialized row.
+            // First-row compaction also provides this without deletion vectors.
+            let materialized = if core.deletion_vectors_enabled() {
+                !core.deletion_vectors_merge_on_read()
+            } else {
+                core.merge_engine()? == crate::spec::MergeEngine::FirstRow
+            };
+            if !materialized {
+                return Err(crate::Error::DataInvalid {
+                    message: "Primary-key full-text pre-filter requires first-row or deletion vectors without merge-on-read".into(),
+                    source: None,
+                });
+            }
+        } else if has_row_filter
             && !core.data_evolution_enabled()
             && (!table.schema().primary_keys().is_empty() || !core.row_tracking_enabled())
         {
@@ -73,9 +90,6 @@ impl PlanContext {
                 message: "Full-text row filters require a row-tracked append table".into(),
             });
         }
-        let primary_key_field_id =
-            resolves_to_pk_full_text_path(&core, column, !table.schema().primary_keys().is_empty())
-                .then_some(field.id());
         if config
             .row_range
             .as_ref()
@@ -154,7 +168,7 @@ impl FullTextScanPlan {
             });
         }
         if !primary_key {
-            super::super::search_scan_split::global_entries_from_splits(&splits)?;
+            super::super::search_scan_split::global_entries_from_splits(&splits, true)?;
         }
         if let Some(snapshot) = &snapshot {
             for split in &splits {
@@ -189,14 +203,21 @@ impl FullTextScanPlan {
 /// Full-text planning follows Java FullTextScan: select one snapshot and prune
 /// index manifest entries by partition. Queries and limits belong to the reader.
 pub struct FullTextScan {
-    pub(in crate::table) table: Table,
+    pub(in crate::table) table: crate::table::SnapshotRead,
     context: PlanContext,
 }
 
 impl FullTextScan {
-    pub(super) fn new(table: &Table, config: &FullTextSearchConfig) -> crate::Result<Self> {
+    pub(super) fn new(
+        table: &Table,
+        config: &FullTextSearchConfig,
+        selection: Option<crate::table::ReadSnapshot>,
+    ) -> crate::Result<Self> {
         Ok(Self {
-            table: table.clone(),
+            table: crate::table::SnapshotRead {
+                table: std::sync::Arc::new(table.clone()),
+                selection,
+            },
             context: PlanContext::new(table, config)?,
         })
     }
@@ -206,7 +227,7 @@ impl FullTextScan {
         let (partition_filter, _) = bind_filters(&self.table, self.context.filter.as_ref())?;
         if let Some(field_id) = self.context.primary_key_field_id {
             let (plan, snapshot) =
-                PrimaryKeyFullTextScan::new(&self.table, field_id, self.context.filter.clone())
+                PrimaryKeyFullTextScan::new(&self.table, field_id, partition_filter)
                     .plan()
                     .await?;
             let splits = plan
@@ -221,11 +242,11 @@ impl FullTextScan {
                 .collect();
             return FullTextScanPlan::new(snapshot, splits);
         }
-        let Some(snapshot) = crate::table::time_travel::resolve_snapshot(&self.table).await? else {
+        let Some(snapshot) = self.table.resolve_read_snapshot().await? else {
             return FullTextScanPlan::new(None, vec![]);
         };
         // Pin only the data: a schema-only rename does not create a snapshot.
-        let table = self.table.copy_with_pinned_snapshot(Some(&snapshot));
+        let table = self.table.clone().with_snapshot(Some(&snapshot));
         let splits = {
             let mut entries = if let Some(name) = snapshot.index_manifest() {
                 let path = table.snapshot_manager().manifest_path(name);

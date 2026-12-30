@@ -15,11 +15,56 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import BinaryIO, Optional, Sequence
+from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, TypeVar, Union
 
 import pyarrow
 
 from .uri_reader import UriReaderFactory
+
+_T = TypeVar("_T")
+
+def rebatch(batches: Iterable[pyarrow.RecordBatch], batch_size: int) -> Iterator[pyarrow.RecordBatch]:
+    """Preserve row order and emit up to batch_size rows, respecting Arrow offset limits."""
+    ...
+
+def shuffle_batches(
+    batches: Iterable[pyarrow.RecordBatch], buffer_size: int, seed: Union[int, str], *,
+    batch_size: Optional[int] = None,
+) -> Iterator[pyarrow.RecordBatch]:
+    """Shuffle a bounded Arrow stream with a row order independent of output batch size.
+
+    With batch_size set, only the tail or an Arrow offset limit shortens a batch.
+    Otherwise the shuffle emits up to buffer_size rows per batch.
+    """
+    ...
+
+def shuffle_rows(rows: Iterable[_T], buffer_size: int, seed: Union[int, str]) -> Iterator[_T]:
+    """Stream objects in the same seeded order as shuffle_batches."""
+    ...
+
+def contains_blob_descriptor(column: pyarrow.Array) -> bool:
+    """Whether any binary value has a BLOB or video-frame descriptor header."""
+    ...
+
+def deserialize_blob_descriptors(column: pyarrow.Array) -> pyarrow.StructArray:
+    """Decode every non-null descriptor into a file, offset and length, including legacy v0/v1."""
+    ...
+
+def blob_locations(column: pyarrow.Array) -> pyarrow.StructArray:
+    """Extract tagged BLOB and video-frame locations. Inline data and nulls have no location."""
+    ...
+
+class LeRobotVideoSpan:
+    @property
+    def episode_index(self) -> int: ...
+    @property
+    def frame_index(self) -> int: ...
+    @property
+    def frame_count(self) -> int: ...
+    @property
+    def first_frames(self) -> list[bytes]: ...
+
+def lerobot_video_spans(batch: pyarrow.RecordBatch, columns: Sequence[str]) -> list[LeRobotVideoSpan]: ...
 
 class VideoFrameDescriptor:
     """Java/PyPaimon-compatible reference to one frame of a complete encoded video."""
@@ -63,6 +108,8 @@ class VideoFormatWriter:
     def abort(self) -> None:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
+
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple]: ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
     """Build an Arrow schema with the nullability declared in Paimon field JSON."""

@@ -839,9 +839,8 @@ impl TableWrite {
             return Ok(self);
         }
         if self.written {
-            return Err(crate::Error::DataInvalid {
-                message: "with_write_type must be called before any write operation".into(),
-                source: None,
+            return Err(crate::Error::WriterAlreadyStarted {
+                method: "with_write_type",
             });
         }
         let indices = |names: &[String]| {
@@ -925,10 +924,8 @@ impl TableWrite {
     ) -> Result<&mut Self> {
         self.ensure_active()?;
         if self.written {
-            return Err(crate::Error::DataInvalid {
-                message: "with_blob_uri_reader_factory must be called before any write operation"
-                    .into(),
-                source: None,
+            return Err(crate::Error::WriterAlreadyStarted {
+                method: "with_blob_uri_reader_factory",
             });
         }
         if self.format_writer.is_some() {
@@ -943,7 +940,7 @@ impl TableWrite {
     /// Write an Arrow RecordBatch. Rows are routed to the correct partition and bucket.
     pub async fn write_arrow_batch(&mut self, batch: &RecordBatch) -> Result<()> {
         if let Some(writer) = self.format_writer.as_mut() {
-            return writer.write(batch).await;
+            return writer.write_batches(std::slice::from_ref(batch)).await;
         }
         self.ensure_active()?;
         let filtered = self.filter_write_input(batch)?;
@@ -1124,28 +1121,40 @@ impl TableWrite {
         }
         let mut rows = Vec::with_capacity(batch.num_rows());
         for (row, kind) in kinds.into_iter().enumerate() {
-            if self
-                .row_kind_filter
-                .as_ref()
-                .is_some_and(|filter| !filter.test(kind))
-            {
-                continue;
+            if self.keep_row_kind(kind, RowKind::Insert)? {
+                rows.push(row);
             }
-            if self.primary_key_indices.is_empty()
-                && !matches!(kind, RowKind::Insert | RowKind::UpdateAfter)
-            {
-                return Err(crate::Error::DataInvalid {
-                    message: format!("Append only writer cannot accept row with RowKind {kind:?}"),
-                    source: None,
-                });
-            }
-            rows.push(row);
         }
         if rows.len() == batch.num_rows() {
             Ok(None)
         } else {
             take_rows(batch, &rows).map(Some)
         }
+    }
+
+    fn keep_row_kind(&self, kind: RowKind, header: RowKind) -> Result<bool> {
+        if self
+            .row_kind_filter
+            .as_ref()
+            .is_some_and(|filter| !filter.test(kind))
+        {
+            return Ok(false);
+        }
+        // For InternalRow the append writer also sees the original header,
+        // even when rowkind.field supplied the event used by the filter.
+        if self.primary_key_indices.is_empty() {
+            for value in [kind, header] {
+                if !value.is_add() {
+                    return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Append only writer cannot accept row with RowKind {value:?}"
+                        ),
+                        source: None,
+                    });
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(super) async fn write_partition_bucket_batch(
@@ -1225,36 +1234,40 @@ impl TableWrite {
             } else {
                 table_field_count.to_string()
             };
-            return Err(crate::Error::DataInvalid {
-                message: format!(
-                    "write batch schema field count mismatch: expected {expected_count}, actual {actual_field_count}; first mismatch at index {mismatch_index}: expected {expected_field}, actual {actual_field}"
-                ),
-                source: None,
+            return Err(crate::Error::WriteSchemaMismatch {
+                message: "write batch schema field count mismatch".into(),
+                source: format!(
+                    "expected {expected_count}, actual {actual_field_count}; first mismatch at index {mismatch_index}: expected {expected_field}, actual {actual_field}"
+                ).into(),
             });
         }
 
         for (index, expected_field) in expected_schema.fields().iter().enumerate() {
             let actual_field = actual_schema.field(index);
             if actual_field.name() != expected_field.name() {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "write batch schema field name mismatch at index {index}: expected '{}', actual '{}'",
+                return Err(crate::Error::WriteSchemaMismatch {
+                    message: format!("write batch schema field name mismatch at index {index}"),
+                    source: format!(
+                        "expected '{}', actual '{}'",
                         expected_field.name(),
                         actual_field.name()
-                    ),
-                    source: None,
+                    )
+                    .into(),
                 });
             }
         }
         if includes_value_kind {
             let actual_field = actual_schema.field(table_field_count);
             if actual_field.name() != VALUE_KIND_FIELD_NAME {
-                return Err(crate::Error::DataInvalid {
+                return Err(crate::Error::WriteSchemaMismatch {
                     message: format!(
-                        "write batch schema field name mismatch at index {table_field_count}: expected '{VALUE_KIND_FIELD_NAME}', actual '{}'",
-                        actual_field.name()
+                        "write batch schema field name mismatch at index {table_field_count}"
                     ),
-                    source: None,
+                    source: format!(
+                        "expected '{VALUE_KIND_FIELD_NAME}', actual '{}'",
+                        actual_field.name()
+                    )
+                    .into(),
                 });
             }
         }
@@ -1281,14 +1294,14 @@ impl TableWrite {
                     .map(|column| (expected_field.as_ref().clone(), column))
             };
             let (field, column) = normalized
-                .map_err(|error| crate::Error::DataInvalid {
+                .map_err(|error| crate::Error::WriteSchemaMismatch {
                     message: format!(
-                        "write batch schema data type mismatch for field '{}' at index {index}: expected {:?}, actual {:?}: {error}",
+                        "write batch schema data type mismatch for field '{}' at index {index}: expected {:?}, actual {:?}",
                         expected_field.name(),
                         expected_field.data_type(),
                         actual_field.data_type()
                     ),
-                    source: Some(Box::new(error)),
+                    source: Box::new(error),
                 })?;
             normalized_fields.push(Arc::new(field));
             normalized_columns.push(column);
@@ -1296,13 +1309,13 @@ impl TableWrite {
         if includes_value_kind {
             let actual_field = actual_schema.field(table_field_count);
             if actual_field.data_type() != &arrow_schema::DataType::Int8 {
-                return Err(crate::Error::DataInvalid {
-                    message: format!(
-                        "write batch schema data type mismatch for field '{VALUE_KIND_FIELD_NAME}' at index {table_field_count}: expected {:?}, actual {:?}",
+                return Err(crate::Error::WriteSchemaMismatch {
+                    message: format!("write batch schema data type mismatch for field '{VALUE_KIND_FIELD_NAME}' at index {table_field_count}"),
+                    source: format!(
+                        "expected {:?}, actual {:?}",
                         arrow_schema::DataType::Int8,
                         actual_field.data_type()
-                    ),
-                    source: None,
+                    ).into(),
                 });
             }
             normalized_columns.push(batch.column(table_field_count).clone());
@@ -1314,9 +1327,9 @@ impl TableWrite {
             expected_schema.metadata().clone(),
         ));
         RecordBatch::try_new(schema, normalized_columns).map_err(|error| {
-            crate::Error::DataInvalid {
-                message: format!("Failed to normalize write batch schema: {error}"),
-                source: Some(Box::new(error)),
+            crate::Error::WriteSchemaMismatch {
+                message: "Failed to normalize write batch schema".into(),
+                source: Box::new(error),
             }
         })
     }
@@ -1634,6 +1647,9 @@ impl TableWrite {
         batches: &[RecordBatch],
         bucket: Option<i32>,
     ) -> Result<()> {
+        if let (Some(writer), None) = (self.format_writer.as_mut(), bucket) {
+            return writer.write_batches(batches).await;
+        }
         for batch in batches {
             match bucket {
                 Some(bucket) => self.write_precomputed_bucket(batch, bucket).await?,
@@ -2552,11 +2568,9 @@ pub(in crate::table) mod tests {
         .unwrap()
     }
 
-    fn assert_data_invalid_contains(error: crate::Error, expected_context: &[&str]) {
-        let message = match error {
-            crate::Error::DataInvalid { message, .. } => message,
-            error => panic!("expected DataInvalid, got {error:?}"),
-        };
+    fn assert_schema_mismatch_contains(error: crate::Error, expected_context: &[&str]) {
+        assert!(matches!(error, crate::Error::WriteSchemaMismatch { .. }));
+        let message = error.to_string();
         for context in expected_context {
             assert!(
                 message.contains(context),
@@ -2581,7 +2595,7 @@ pub(in crate::table) mod tests {
             .await
             .unwrap_err();
 
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field count",
@@ -2609,7 +2623,7 @@ pub(in crate::table) mod tests {
             .await
             .unwrap_err();
 
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field count",
@@ -2700,7 +2714,7 @@ pub(in crate::table) mod tests {
         )
         .unwrap();
         let error = table_write.write_arrow_batch(&swapped).await.unwrap_err();
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &["field name", "index 0", "expected 'id'", "actual 'value'"],
         );
@@ -2720,7 +2734,7 @@ pub(in crate::table) mod tests {
             .write_arrow_batch(&wrong_name)
             .await
             .unwrap_err();
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field name",
@@ -2745,7 +2759,8 @@ pub(in crate::table) mod tests {
             .write_arrow_batch(&wrong_type)
             .await
             .unwrap_err();
-        assert_data_invalid_contains(
+        assert!(std::error::Error::source(&error).is_some());
+        assert_schema_mismatch_contains(
             error,
             &["data type", "field 'id'", "expected Int32", "actual Int64"],
         );
@@ -2767,7 +2782,7 @@ pub(in crate::table) mod tests {
             .write_arrow_batch(&unexpected_column)
             .await
             .unwrap_err();
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field count",
@@ -2791,7 +2806,7 @@ pub(in crate::table) mod tests {
 
         let error = table_write.write_arrow_batch(&batch).await.unwrap_err();
 
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field count",
@@ -2813,7 +2828,7 @@ pub(in crate::table) mod tests {
             .await
             .unwrap_err();
 
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field count",
@@ -2919,7 +2934,7 @@ pub(in crate::table) mod tests {
             .write_arrow_batch(&caller_value_kind)
             .await
             .unwrap_err();
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field count",
@@ -5335,7 +5350,7 @@ pub(in crate::table) mod tests {
         )
         .unwrap();
         let error = table_write.write_arrow_batch(&misplaced).await.unwrap_err();
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "field name",
@@ -5362,7 +5377,7 @@ pub(in crate::table) mod tests {
             .write_arrow_batch(&wrong_type)
             .await
             .unwrap_err();
-        assert_data_invalid_contains(
+        assert_schema_mismatch_contains(
             error,
             &[
                 "data type",

@@ -241,10 +241,13 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BitmapIndexBuilder<F> {
 
 /// Write a complete Bitmap file using file-relative offsets.
 /// The input is sorted by key, so only the current key's posting needs to be retained.
+/// Multivalue callers supply the physical source row count and leave the scalar
+/// null and non-null bitmaps empty.
 pub(super) async fn write_sorted_bitmap_file(
     writer: &mut dyn FileWrite,
     mut rows: SortedRows,
     options: &SortedIndexWriteOptions,
+    source_row_count: Option<u64>,
 ) -> crate::Result<BitmapWriteResult> {
     const FLUSH_BYTES: usize = 1024 * 1024;
     let mut section = BitmapSectionWriter::new(
@@ -261,12 +264,16 @@ pub(super) async fn write_sorted_bitmap_file(
     let mut row_count = 0;
     while let Some((key, id)) = rows.next().await? {
         let id = u64::try_from(id).map_err(error)?;
-        row_count += 1;
+        if source_row_count.is_none() {
+            row_count += 1;
+            match &key {
+                Some(_) => non_null_rows.insert(id),
+                None => null_rows.insert(id),
+            };
+        }
         let Some(key) = key else {
-            null_rows.insert(id);
             continue;
         };
-        non_null_rows.insert(id);
         if current_key.as_ref() != Some(&key) {
             if let Some(previous) = current_key.replace(key) {
                 section.write_posting(previous, &posting).map_err(error)?;
@@ -291,7 +298,7 @@ pub(super) async fn write_sorted_bitmap_file(
     section.output.flush_to(writer).await?;
     Ok(BitmapWriteResult {
         meta: BTreeIndexMeta::new(first_key, current_key, !null_rows.is_empty()),
-        row_count,
+        row_count: source_row_count.unwrap_or(row_count),
     })
 }
 
@@ -544,8 +551,9 @@ fn u64_to_i64(value: u64) -> io::Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::btree::test_util::BytesFileRead;
     use crate::io::FileIOBuilder;
-    use crate::spec::{DataType, Datum, PredicateOperator, VarCharType};
+    use crate::spec::{DataType, Datum, PredicateOperator, VarBinaryType, VarCharType};
     use crate::table::bitmap_global_index_format::make_bitmap_key_comparator;
     use crate::table::bitmap_global_index_reader::BitmapGlobalIndexReader;
     use crate::table::index_build::sort::IndexSorter;
@@ -569,9 +577,10 @@ mod tests {
         let io = FileIOBuilder::new("memory").build().unwrap();
         let path = "memory:/streamed-bitmap-offsets";
         let mut output = io.new_output(path).unwrap().writer().await.unwrap();
-        let written = write_sorted_bitmap_file(output.as_mut(), sorter.finish().unwrap(), &options)
-            .await
-            .unwrap();
+        let written =
+            write_sorted_bitmap_file(output.as_mut(), sorter.finish().unwrap(), &options, None)
+                .await
+                .unwrap();
         output.close().await.unwrap();
         assert_eq!(written.row_count, 97);
         let input = io.new_input(path).unwrap();
@@ -592,5 +601,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(nulls.iter().collect::<Vec<_>>(), [700]);
+    }
+
+    #[tokio::test]
+    async fn streamed_multivalue_preserves_source_rows_across_flushes() {
+        let data_type = DataType::VarBinary(VarBinaryType::default());
+        let key = |id: i64| {
+            let mut key = vec![b'x'; 16 * 1024];
+            key[..4].copy_from_slice(&17i32.to_be_bytes());
+            key[4..12].copy_from_slice(&id.to_be_bytes());
+            key
+        };
+        let mut sorter = IndexSorter::new(256 * 1024, make_bitmap_key_comparator(&data_type));
+        for id in (1..=96).rev() {
+            sorter.push((Some(key(id)), id)).unwrap();
+            sorter.push((Some(key(id)), 0)).unwrap();
+        }
+        sorter.push((Some(key(1)), 0)).unwrap();
+        sorter.push((None, 97)).unwrap();
+        let options = SortedIndexWriteOptions::from_options("multivalue", &HashMap::new()).unwrap();
+        let mut output = RecordingOutput(Vec::new());
+        let written =
+            write_sorted_bitmap_file(&mut output, sorter.finish().unwrap(), &options, Some(128))
+                .await
+                .unwrap();
+
+        assert!(output.0.len() > 1);
+        assert_eq!(written.row_count, 128);
+        assert_eq!(written.meta.first_key, Some(key(1)));
+        assert_eq!(written.meta.last_key, Some(key(96)));
+        assert!(!written.meta.has_nulls);
+        let bytes = Bytes::from(output.0.concat());
+        let length = bytes.len() as u64;
+        let reader = BitmapGlobalIndexReader::open(Box::new(BytesFileRead(bytes)), length)
+            .await
+            .unwrap();
+        for id in [1, 48, 96] {
+            let matches = reader
+                .query(
+                    PredicateOperator::ArrayContains,
+                    &[Datum::Bytes(key(id))],
+                    &data_type,
+                )
+                .await
+                .unwrap();
+            assert_eq!(matches.iter().collect::<Vec<_>>(), [0, id as u64]);
+        }
+        assert!(reader.is_null().await.unwrap().is_empty());
+        assert!(reader.is_not_null().await.unwrap().is_empty());
+    }
+
+    struct RecordingOutput(Vec<Bytes>);
+
+    #[async_trait::async_trait]
+    impl FileWrite for RecordingOutput {
+        async fn write(&mut self, bytes: Bytes) -> crate::Result<()> {
+            self.0.push(bytes);
+            Ok(())
+        }
+
+        async fn close(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
     }
 }

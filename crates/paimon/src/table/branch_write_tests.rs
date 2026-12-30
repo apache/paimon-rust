@@ -464,7 +464,12 @@ async fn branch_write_historical_handles_retain_their_read_view() {
     append(&main, "seed", batch(vec![1], vec![10])).await;
     let branch = tagged_branch(&main).await;
     let snapshot = latest(&branch).await;
-    let mut historical = branch.copy_with_pinned_snapshot(Some(&snapshot));
+    let mut historical = branch
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     // A captured view is independent of the writer's publication state, even
     // when the corresponding selector is absent from its options.
     historical.schema = historical
@@ -726,7 +731,7 @@ async fn rest_external_table_reads_and_publishes_filesystem_snapshots() {
         );
     }
 
-    let empty = external.copy_with_pinned_snapshot(None);
+    let empty = crate::table::ReadSnapshot::new(None);
     for (key, value) in [
         ("incremental-between", "0,1"),
         ("incremental-between-timestamp", "0,1"),
@@ -734,27 +739,41 @@ async fn rest_external_table_reads_and_publishes_filesystem_snapshots() {
         ("scan.creation-time-millis", "0"),
     ] {
         let extra = std::collections::HashMap::from([(key.into(), value.into())]);
-        let schema = empty.schema().copy_with_options(extra.clone());
+        let schema = external.schema().copy_with_options(extra.clone());
         for changed in [
-            empty.copy_with_options(extra),
-            empty.copy_with_resolved_schema(schema, "main").unwrap(),
+            external.copy_with_options(extra),
+            external.copy_with_resolved_schema(schema, "main").unwrap(),
         ] {
-            assert!(changed.resolve_read_snapshot().await.is_err(), "{key}");
+            let mut read = changed.new_read_builder();
+            read.with_snapshot(empty.clone());
             assert!(
-                changed.new_read_builder().new_scan().plan().await.is_err(),
+                read.new_scan().plan().await.unwrap().splits().is_empty(),
                 "{key}"
+            );
+            assert_eq!(
+                changed.resolve_read_snapshot().await.unwrap().unwrap().id(),
+                2
             );
         }
     }
     let key = "index-file-in-data-file-dir";
-    let mut options = empty.schema().options().clone();
+    let mut options = external.schema().options().clone();
     options.insert(key.into(), "true".into());
-    let copied = empty
-        .copy_with_resolved_schema(empty.schema().copy_with_replaced_options(options), "main")
+    let copied = external
+        .copy_with_resolved_schema(
+            external.schema().copy_with_replaced_options(options),
+            "main",
+        )
         .unwrap();
     assert!(!copied.schema().options().contains_key(key));
-    assert!(table_write::tests::read_id_value_rows(&copied)
+    assert!(copied
+        .new_read_builder()
+        .with_snapshot(None)
+        .new_scan()
+        .plan()
         .await
+        .unwrap()
+        .splits()
         .is_empty());
 }
 

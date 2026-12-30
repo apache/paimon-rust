@@ -24,9 +24,9 @@ use crate::spec::{
 };
 use crate::table::de_vector_scan::DeVectorScanPlan;
 use crate::table::global_index_scanner::{
-    deleted_row_ranges_for_data_evolution_dvs, search_limit_with_deleted_rows,
-    unindexed_ranges_for_global_index_entries, unindexed_ranges_for_indexed_coverage,
-    GlobalIndexScanner, RowRangeIndex,
+    deleted_row_ranges_for_data_evolution_dvs, scalar_search_field_id,
+    search_limit_with_deleted_rows, unindexed_ranges_for_global_index_entries,
+    unindexed_ranges_for_indexed_coverage, GlobalIndexScanner, RowRangeIndex,
 };
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
 use crate::table::global_index_types::normalize_queryable_global_index_type;
@@ -187,7 +187,7 @@ impl DeVectorRead {
 }
 
 pub(super) async fn materialize_row_ids(
-    pinned_table: &Table,
+    pinned_table: &super::SnapshotRead,
     sr: &ScoredRowIds,
     mut read_type: Vec<DataField>,
 ) -> crate::Result<ArrowRecordBatchStream> {
@@ -422,21 +422,12 @@ async fn execute_vector_file_probes(
         .map_or(global_meta.row_range_start, RowRange::from);
     let max_centroid_label = batch_range.map(|range| range.to().abs_diff(range.from()));
     let mut vector_searches = work.queries;
-    let options = if let Some(resolved) = work.resolved {
-        if resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
-            return Err(crate::table::search_task::invalid(
-                "Captured vector configuration does not match payload type",
-            ));
-        }
-        resolved.options
-    } else {
-        super::vector_search_common::vector_read_options(
-            evaluation.table_options,
-            &vector_searches[0].options,
-            &vector_searches[0].field_name,
-            &work.entry.index_file.index_type,
-        )?
-    };
+    if work.resolved.index_type.as_deref() != Some(work.entry.index_file.index_type.as_str()) {
+        return Err(crate::table::search_task::invalid(
+            "Captured vector configuration does not match payload type",
+        ));
+    }
+    let options = work.resolved.options;
     let targets: Vec<_> = vector_searches.iter().map(|query| query.limit).collect();
     if work.filter.is_some() {
         if work.top_ks.len() != vector_searches.len() || work.top_ks.contains(&0) {
@@ -470,6 +461,7 @@ async fn execute_vector_file_probes(
                     })?
                     .clone(),
                 predicate: predicate.clone(),
+                proven: work.proven,
                 from: row_range_start as u64,
                 to: global_meta.row_range_end as u64,
                 targets,
@@ -706,8 +698,9 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
         let source = source.take();
         let metrics = context.metrics.clone();
         let metric_file = context.metric_file.clone();
+        let proven = filter.proven.clone();
         let task = move || {
-            let rows = reader.visit_batch_vector_search_validated(
+            let mut rows = reader.visit_batch_vector_search_validated(
                 &batch,
                 |_| {
                     source.ok_or_else(|| {
@@ -718,11 +711,36 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                     metrics.check(&metric_file, RawVectorMetric::from_vindex(metadata.metric))
                 },
             )?;
-            Ok((rows, reader))
+            if rows.len() != targets.len() {
+                return Err(crate::table::search_task::invalid(
+                    "Vector index returned wrong query count",
+                ));
+            }
+            if let Some(extra) =
+                post_filter::additional_queries(&batch, &targets, proven.as_ref(), |i, ids| {
+                    rows[i].as_ref().is_some_and(|scores| {
+                        scores.len() as u64 >= ids.len()
+                            && ids.iter().all(|id| scores.contains_key(&id))
+                    })
+                })
+            {
+                let additional = reader.search_loaded_batch(&extra, None)?;
+                if additional.len() != rows.len() {
+                    return Err(crate::table::search_task::invalid(
+                        "Vector index returned wrong query count",
+                    ));
+                }
+                for (hits, more) in rows.iter_mut().zip(additional) {
+                    if let Some(more) = more {
+                        hits.get_or_insert_with(HashMap::new).extend(more);
+                    }
+                }
+            }
+            Ok((rows, reader, targets))
         };
         // Keep the loaded reader between chunks, but release its search permit
         // before awaiting scalar I/O. Each input query belongs to one chunk.
-        let (rows, retained_reader) = if let Some(guard) = first_guard.take() {
+        let (rows, retained_reader, targets) = if let Some(guard) = first_guard.take() {
             execute_global_index_with_guard("vindex post-filter search failed", guard, task).await?
         } else {
             let permit = acquire_process_global_search_permit(filter.concurrency).await?;
@@ -730,11 +748,6 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                 .await?
         };
         reader = retained_reader;
-        if rows.len() != targets.len() {
-            return Err(crate::table::search_task::invalid(
-                "Vector index returned wrong query count",
-            ));
-        }
         let mut candidates = RoaringTreemap::new();
         for scores in rows.iter().flatten() {
             for &id in scores.keys() {
@@ -749,16 +762,14 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
                 candidates.insert(global);
             }
         }
-        let matched = if candidates.is_empty() {
-            candidates
-        } else {
-            matching_row_ids_for_filter(
-                &filter.table,
-                &filter.predicate,
-                Some(sorted_row_ids_to_row_ranges(candidates.iter())?),
-            )
-            .await?
-        };
+        let matched = post_filter::matching_candidates(
+            &filter.table,
+            &filter.predicate,
+            filter.from,
+            filter.proven.as_deref(),
+            candidates,
+        )
+        .await?;
         for (scores, target) in rows.into_iter().zip(targets) {
             results.push(scores.map(|mut scores| {
                 scores.retain(|id, _| matched.contains(filter.from + id));
@@ -771,7 +782,7 @@ async fn execute_post_filter_vindex_searches<S: SeekRead + 'static, G: Send + 's
 
 #[derive(Clone, Copy)]
 pub(super) struct VectorSearchEvaluation<'a> {
-    pub(super) table: Option<&'a Table>,
+    pub(super) table: Option<&'a super::SnapshotRead>,
     pub(super) file_io: &'a FileIO,
     pub(super) table_path: &'a str,
     pub(super) table_options: &'a HashMap<String, String>,
@@ -842,7 +853,8 @@ struct VectorIndexSearchContext {
 }
 
 struct VectorIndexPostFilter {
-    table: Table,
+    proven: Option<Arc<RoaringTreemap>>,
+    table: super::SnapshotRead,
     predicate: Predicate,
     from: u64,
     to: u64,
@@ -876,19 +888,32 @@ pub(super) fn scalar_filter_scanner(
     evaluation: VectorSearchEvaluation<'_>,
     entries: &[IndexManifestEntry],
 ) -> crate::Result<Option<GlobalIndexScanner>> {
+    // Restrict scanner validation to metadata and options for referenced fields.
+    let field_ids = evaluation.filter.map(|filter| {
+        let mut leaf_refs = Vec::new();
+        crate::arrow::residual::collect_predicate_leaf_refs(filter, &mut leaf_refs);
+        leaf_refs
+            .into_iter()
+            .filter_map(|(column, _)| find_field_id_by_name(evaluation.schema_fields, column))
+            .collect::<HashSet<_>>()
+    });
+    if field_ids.as_ref().is_some_and(HashSet::is_empty) {
+        return Ok(None);
+    }
     // Java search pre-filters use per-column coverage and exclude multi-field
     // definitions, even though ordinary table scans can use composite indexes.
     let scalar_entries: Vec<_> = entries
         .iter()
+        .filter(|entry| entry.kind == FileKind::Add)
         .filter(|entry| {
-            entry
-                .index_file
-                .global_index_meta
-                .as_ref()
-                .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
+            scalar_search_field_id(&entry.index_file, evaluation.schema_fields)
+                .is_some_and(|id| field_ids.as_ref().is_none_or(|ids| ids.contains(&id)))
         })
         .cloned()
         .collect();
+    if scalar_entries.is_empty() {
+        return Ok(None);
+    }
     let resolved = GlobalIndexScanner::read_defaults(
         evaluation.table_options,
         &scalar_entries,
@@ -923,38 +948,59 @@ async fn scalar_matched_row_ids(
     entries: &[IndexManifestEntry],
     vector_ranges: &[RowRange],
     filter: &Predicate,
+    planned_raw_ranges: Option<&[RowRange]>,
+    proven: &mut RoaringTreemap,
 ) -> crate::Result<Option<RoaringTreemap>> {
+    let evaluation = VectorSearchEvaluation {
+        filter: Some(filter),
+        ..evaluation
+    };
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(None);
     };
-    let Some((ranges, exact, candidate_ranges)) =
-        scanner.matching_ranges_with_exactness(filter).await?
-    else {
+    let scanner = scanner.for_search_ranges(vector_ranges);
+    let Some(answer) = scanner.indexed_predicate_matches(filter).await? else {
+        *proven = post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         return Ok(None);
     };
-    let ranges = intersect_sorted_ranges(&ranges, vector_ranges);
+    let ranges = intersect_sorted_ranges(&answer.ranges, vector_ranges);
     // With an exact answer, only rows in `candidate_ranges` still need the data;
     // the rest are proven matches whether or not refinement is enabled.
-    let (mut matched, candidates) = if exact {
-        let candidates = intersect_sorted_ranges(&candidate_ranges, &ranges);
+    let (mut matched, mut candidates) = if answer.exact {
+        let candidates = intersect_sorted_ranges(&answer.candidate_ranges, &ranges);
         let mut matched = scalar_row_ids(&ranges)?;
         matched -= scalar_row_ids(&candidates)?;
         (matched, candidates)
     } else {
         (RoaringTreemap::new(), ranges)
     };
-    if candidates.is_empty() {
-        return Ok(Some(matched));
-    }
-    if !CoreOptions::new(evaluation.table_options).global_index_filter_refine_from_data() {
+    if !candidates.is_empty()
+        && !CoreOptions::new(evaluation.table_options).global_index_filter_refine_from_data()
+    {
+        matched |= post_filter::proven_matches(&scanner, filter, vector_ranges).await?;
         log::warn!("Scalar global index only provides candidates for {filter:?}; global-index.filter.refine-from-data is false, so indexed candidates are excluded");
+        candidates.clear();
+    }
+    // A late filter can expose gaps the planner could not have scheduled.
+    // Only refine rows inside the selected vector splits, excluding raw work
+    // the plan already owns. These rows need a data read even without refinement.
+    if let Some(raw) = planned_raw_ranges {
+        let gaps = super::source::exclude_row_ranges(vector_ranges, &answer.indexed_coverage);
+        candidates.extend(super::source::exclude_row_ranges(&gaps, raw));
+    }
+    if candidates.is_empty() {
         return Ok(Some(matched));
     }
     let table = evaluation.table.ok_or_else(|| crate::Error::DataInvalid {
         message: "Scalar vector filter refinement requires table context".to_string(),
         source: None,
     })?;
-    matched |= matching_row_ids_for_filter(table, filter, Some(candidates)).await?;
+    let table = table.with_options(HashMap::from([(
+        "scalar-index.search-mode".into(),
+        "full".into(),
+    )]));
+    matched |=
+        matching_row_ids_for_filter(&table, filter, Some(merge_row_ranges(candidates))).await?;
     Ok(Some(matched))
 }
 
@@ -1162,6 +1208,7 @@ async fn evaluate_batch_vector_search_with_executor(
         post_filter::candidates_factor(&effective_options)?;
     }
     let mut post_filter_predicate = None;
+    let mut proven = RoaringTreemap::new();
     // Partition predicates have already pruned manifest entries. They do not
     // make an otherwise exact scalar lookup candidate-only.
     let scalar_filter = evaluation.filter.and_then(|filter| match evaluation.table {
@@ -1180,11 +1227,11 @@ async fn evaluate_batch_vector_search_with_executor(
         .as_ref()
         .map(|_| effective_core.scalar_prefilter_search_mode())
         .transpose()?;
-    let mut bitmap_filters = HashMap::new();
+    let mut centroid_filters = HashMap::new();
     if let (Some(table), Some(filter)) = (evaluation.table, &scalar_filter) {
         let mut catalog_schema = None;
         for (&name, group) in &centroid_files {
-            if let Some(bound) = super::centroid_bitmap::BitmapPredicate::for_generation(
+            if let Some(bound) = super::centroid_scalar::ScalarPredicate::for_generation(
                 table,
                 group,
                 filter,
@@ -1192,53 +1239,20 @@ async fn evaluate_batch_vector_search_with_executor(
             )
             .await?
             {
-                bitmap_filters.insert(name, bound);
+                centroid_filters.insert(name, bound);
             }
         }
     }
-    let bitmap_ranges = merge_row_ranges(
+    let centroid_filter_ranges = merge_row_ranges(
         vector_search_entries
             .iter()
-            .filter(|entry| bitmap_filters.contains_key(entry.index_file.file_name.as_str()))
+            .filter(|entry| centroid_filters.contains_key(entry.index_file.file_name.as_str()))
             .map(|entry| {
                 let meta = entry.index_file.global_index_meta.as_ref().unwrap();
                 RowRange::new(meta.row_range_start, meta.row_range_end)
             })
             .collect(),
     );
-    let regular_ranges = super::source::exclude_row_ranges(&vector_ranges, &bitmap_ranges);
-    let before_scalar_filter = (!bitmap_filters.is_empty()).then(|| indexed_searches.clone());
-    if let Some(filter) = scalar_filter
-        .as_ref()
-        .filter(|_| !regular_ranges.is_empty())
-    {
-        // A Top-K post-filter can miss valid range hits. Resolve the full
-        // predicate at the pinned snapshot before searching these shards.
-        let matches = if range_search {
-            let table = evaluation
-                .table
-                .ok_or_else(|| crate::Error::ConfigInvalid {
-                    message: "Vector range filtering requires table context".into(),
-                })?;
-            Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges.clone())).await?)
-        } else {
-            scalar_matched_row_ids(evaluation, index_entries, &regular_ranges, filter).await?
-        };
-        match matches {
-            Some(row_ids) => {
-                let row_ids = Arc::new(row_ids);
-                for search in indexed_searches.to_mut() {
-                    if let Some(include) = search.effective_include_row_ids() {
-                        search.set_shared_include_row_ids(Arc::new(row_ids.as_ref() & include));
-                    } else {
-                        search.set_shared_include_row_ids(Arc::clone(&row_ids));
-                    }
-                }
-            }
-            None => post_filter_predicate = evaluation.filter.cloned(),
-        }
-    }
-
     let deletion_vector_start = timing_enabled.then(Instant::now);
     let deleted_row_index = if core_options.deletion_vectors_enabled() {
         match evaluation.table {
@@ -1256,6 +1270,68 @@ async fn evaluate_batch_vector_search_with_executor(
         None
     };
     let deletion_vector = deletion_vector_start.map_or(Duration::ZERO, |start| start.elapsed());
+
+    let regular_ranges = super::source::exclude_row_ranges(&vector_ranges, &centroid_filter_ranges);
+    // Java only probes scalar index files intersecting live vector rows.
+    // A fully deleted range must not veto a lookup in another range.
+    let regular_ranges = match &deleted_row_index {
+        Some(deleted) => super::source::exclude_row_ranges(&regular_ranges, deleted.ranges()),
+        None => regular_ranges,
+    };
+    let planned_raw_ranges = sources.map(|sources| {
+        sources
+            .iter()
+            .filter_map(|source| match source {
+                crate::table::SearchScanSplit::Raw { row_ranges, .. } => {
+                    Some(row_ranges.as_slice())
+                }
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let before_scalar_filter = (!centroid_filters.is_empty()).then(|| indexed_searches.clone());
+    if let Some(filter) = scalar_filter
+        .as_ref()
+        .filter(|_| !regular_ranges.is_empty())
+    {
+        // A Top-K post-filter can miss valid range hits. Resolve the full
+        // predicate at the pinned snapshot before searching these shards.
+        let matches = if range_search {
+            let table = evaluation
+                .table
+                .ok_or_else(|| crate::Error::ConfigInvalid {
+                    message: "Vector range filtering requires table context".into(),
+                })?;
+            Some(matching_row_ids_for_filter(table, filter, Some(regular_ranges.clone())).await?)
+        } else {
+            scalar_matched_row_ids(
+                evaluation,
+                index_entries,
+                &regular_ranges,
+                filter,
+                planned_raw_ranges
+                    .as_deref()
+                    .filter(|_| scalar_search_mode != Some(GlobalIndexSearchMode::Fast)),
+                &mut proven,
+            )
+            .await?
+        };
+        match matches {
+            Some(row_ids) => {
+                let row_ids = Arc::new(row_ids);
+                for search in indexed_searches.to_mut() {
+                    if let Some(include) = search.effective_include_row_ids() {
+                        search.set_shared_include_row_ids(Arc::new(row_ids.as_ref() & include));
+                    } else {
+                        search.set_shared_include_row_ids(Arc::clone(&row_ids));
+                    }
+                }
+            }
+            None => post_filter_predicate = evaluation.filter.cloned(),
+        }
+    }
 
     let max_limit = vector_searches
         .iter()
@@ -1277,13 +1353,13 @@ async fn evaluate_batch_vector_search_with_executor(
     let index_search_limit = indexed_search_limit(max_limit, refine_factor)?;
 
     let vector_entry_count = vector_search_entries.len();
-    let (bitmap_entries, regular_entries): (Vec<_>, Vec<_>) = vector_search_entries
+    let (prefiltered_entries, regular_entries): (Vec<_>, Vec<_>) = vector_search_entries
         .into_iter()
-        .partition(|entry| bitmap_filters.contains_key(entry.index_file.file_name.as_str()));
+        .partition(|entry| centroid_filters.contains_key(entry.index_file.file_name.as_str()));
     let mut vector_search_plans = localize_vector_plans(&regular_entries, &indexed_searches)?;
     if let Some(before_scalar_filter) = &before_scalar_filter {
         vector_search_plans.extend(localize_vector_plans(
-            &bitmap_entries,
+            &prefiltered_entries,
             before_scalar_filter,
         )?);
     }
@@ -1325,9 +1401,25 @@ async fn evaluate_batch_vector_search_with_executor(
         let (batch_index_parallelism, range_read_concurrency) =
             vindex_concurrency_limits(&core_options, vector_entries.len(), concurrency)?;
         let range_read_limiter = RangeReadLimiter::new(range_read_concurrency);
+        // Keep the proof with its shard so the worker can skip covered
+        // searches and avoid fetching already confirmed rows.
+        let proven_by_shard = if proven.is_empty() {
+            Vec::new()
+        } else {
+            let ranges = vector_search_plans
+                .iter()
+                .map(|(entry, _)| {
+                    let meta = entry.index_file.global_index_meta.as_ref().unwrap();
+                    (meta.row_range_start, meta.row_range_end)
+                })
+                .collect::<Vec<_>>();
+            localize_shared_include_row_ids(&proven, &ranges)?
+        };
+        let mut proofs = proven_by_shard.into_iter();
         let mut works = vector_search_plans
             .into_iter()
             .map(|(entry, shared_local_filter)| {
+                let proven = proofs.next().flatten().map(Arc::new);
                 let name = entry.index_file.file_name.as_str();
                 let centroid_files: Vec<_> = centroid_files
                     .remove(name)
@@ -1337,18 +1429,22 @@ async fn evaluate_batch_vector_search_with_executor(
                 let prefilter_deleted =
                     range_search || !centroid_files.is_empty() || list_scoring.is_some();
                 let deleted = deleted_row_index.as_ref();
-                let bitmap = bitmap_filters
-                    .remove(name)
-                    .map(|predicate| centroid::BitmapWork {
-                        predicate,
-                        deleted: deleted
-                            .map(|index| {
-                                index.intersected_ranges(meta.row_range_start, meta.row_range_end)
-                            })
-                            .unwrap_or_default(),
-                    });
+                let centroid_filter =
+                    centroid_filters
+                        .remove(name)
+                        .map(|predicate| centroid::ScalarWork {
+                            predicate,
+                            deleted: deleted
+                                .map(|index| {
+                                    index.intersected_ranges(
+                                        meta.row_range_start,
+                                        meta.row_range_end,
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        });
                 // Reserve centroid and MultiVector candidate budgets for live rows.
-                let live_rows = if prefilter_deleted && bitmap.is_none() {
+                let live_rows = if prefilter_deleted && centroid_filter.is_none() {
                     deleted
                         .and_then(|deleted| {
                             local_live_row_ids(deleted, meta.row_range_start, meta.row_range_end)
@@ -1357,7 +1453,7 @@ async fn evaluate_batch_vector_search_with_executor(
                 } else {
                     None
                 };
-                let (searches, filter, index_limit) = if bitmap.is_some() {
+                let (searches, filter, index_limit) = if centroid_filter.is_some() {
                     (
                         before_scalar_filter.as_ref().unwrap().as_ref(),
                         None,
@@ -1433,11 +1529,12 @@ async fn evaluate_batch_vector_search_with_executor(
                     }
                 }
                 Ok::<_, crate::Error>(VectorIndexWork {
+                    proven,
                     entry: entry.clone(),
                     centroid_files,
-                    bitmap,
+                    centroid_filter,
                     queries: searches,
-                    resolved: Some(configuration.resolved.clone()),
+                    resolved: configuration.resolved.clone(),
                     top_ks: if filter.is_some() {
                         vector_searches.iter().map(|query| query.limit).collect()
                     } else {
@@ -1458,10 +1555,17 @@ async fn evaluate_batch_vector_search_with_executor(
                     let work = work?;
                     metric_files
                         .push(VectorMetricCheck::file_key(&work.entry.index_file).to_owned());
+                    let mut proven = Vec::new();
+                    if let Some(ids) = work.proven {
+                        ids.serialize_into(&mut proven).map_err(|error| {
+                            crate::table::search_task::invalid(error.to_string())
+                        })?;
+                    }
                     let work = VectorIndexTask {
+                        proven,
                         entry: work.entry,
                         centroid_files: work.centroid_files,
-                        bitmap: work.bitmap,
+                        centroid_filter: work.centroid_filter,
                         queries: TaskVectorQueries::capture(&work.queries)?,
                         resolved: work.resolved,
                         filter: work.filter,
@@ -1469,13 +1573,12 @@ async fn evaluate_batch_vector_search_with_executor(
                     };
                     tasks.push(SearchTask::new(
                         table,
-                        // A legacy worker would silently ignore unknown query fields.
-                        if range_search && work.bitmap.is_some() {
-                            "vector-range-index-centroid-bitmap"
+                        if range_search && work.centroid_filter.is_some() {
+                            "vector-range-index-centroid-scalar"
                         } else if range_search {
                             "vector-range-index"
-                        } else if work.bitmap.is_some() {
-                            "vector-index-centroid-bitmap"
+                        } else if work.centroid_filter.is_some() {
+                            "vector-index-centroid-scalar"
                         } else if !work.centroid_files.is_empty() {
                             "vector-index-centroid"
                         } else if list_scoring.is_some() {
@@ -1581,18 +1684,8 @@ async fn evaluate_batch_vector_search_with_executor(
         || scalar_search_mode.is_some_and(|mode| mode != GlobalIndexSearchMode::Fast)
     {
         let raw_fallback_start = timing_enabled.then(Instant::now);
-        let mut raw_ranges = if let Some(sources) = sources {
-            sources
-                .iter()
-                .filter_map(|source| match source {
-                    crate::table::SearchScanSplit::Raw { row_ranges, .. } => {
-                        Some(row_ranges.as_slice())
-                    }
-                    _ => None,
-                })
-                .flatten()
-                .cloned()
-                .collect::<Vec<_>>()
+        let mut raw_ranges = if let Some(raw_ranges) = planned_raw_ranges {
+            raw_ranges
         } else {
             let detail_ranges = if search_mode == GlobalIndexSearchMode::Detail
                 || scalar_search_mode == Some(GlobalIndexSearchMode::Detail)
@@ -1632,7 +1725,7 @@ async fn evaluate_batch_vector_search_with_executor(
                 }
                 ranges.extend(super::source::exclude_row_ranges(
                     &scalar_ranges,
-                    &bitmap_ranges,
+                    &centroid_filter_ranges,
                 ));
             }
             ranges
@@ -1644,8 +1737,8 @@ async fn evaluate_batch_vector_search_with_executor(
                 .collect();
         }
         raw_ranges = merge_row_ranges(raw_ranges);
-        if !scalar_prefilter_ranges.is_empty() && !bitmap_ranges.is_empty() {
-            let covered = intersect_sorted_ranges(scalar_prefilter_ranges, &bitmap_ranges);
+        if !scalar_prefilter_ranges.is_empty() && !centroid_filter_ranges.is_empty() {
+            let covered = intersect_sorted_ranges(scalar_prefilter_ranges, &centroid_filter_ranges);
             raw_ranges = super::source::exclude_row_ranges(&raw_ranges, &covered);
         }
         if !raw_ranges.is_empty() {
@@ -1760,12 +1853,10 @@ pub(super) async fn scalar_unindexed_ranges(
     if search_mode == GlobalIndexSearchMode::Fast {
         return Ok(Vec::new());
     }
-    let mut leaf_refs = Vec::new();
-    crate::arrow::residual::collect_predicate_leaf_refs(filter, &mut leaf_refs);
-    let field_ids: HashSet<_> = leaf_refs
-        .into_iter()
-        .filter_map(|(column, _)| find_field_id_by_name(evaluation.schema_fields, column))
-        .collect();
+    let evaluation = VectorSearchEvaluation {
+        filter: Some(filter),
+        ..evaluation
+    };
     let data_ranges = scalar_coverage_gaps(
         evaluation,
         entries,
@@ -1773,24 +1864,18 @@ pub(super) async fn scalar_unindexed_ranges(
         search_mode,
         data_ranges,
     );
-    // Most queries have either full coverage or no scalar indexes. Avoid
-    // opening index readers in planning unless a field has partial coverage.
-    let has_partial_coverage = field_ids.into_iter().any(|field_id| {
-        let gaps = scalar_coverage_gaps(
-            evaluation,
-            entries,
-            &HashSet::from([field_id]),
-            search_mode,
-            &data_ranges,
-        );
-        !gaps.is_empty() && gaps != data_ranges
-    });
-    if !has_partial_coverage {
+    if data_ranges.is_empty() {
         return Ok(Vec::new());
     }
     let Some(scanner) = scalar_filter_scanner(evaluation, entries)? else {
         return Ok(Vec::new());
     };
+    // Coverage and execution must agree on compatible readers and budgets.
+    let scanner = scanner.for_search_ranges(&data_ranges);
+    if !scanner.has_partial_leaf_coverage(filter, search_mode, evaluation.next_row_id, &data_ranges)
+    {
+        return Ok(Vec::new());
+    }
     let Some(coverage) = scanner.matching_indexed_coverage(filter).await? else {
         return Ok(Vec::new());
     };
@@ -1809,6 +1894,9 @@ pub(super) fn scalar_coverage_gaps(
     search_mode: GlobalIndexSearchMode,
     data_ranges: &[RowRange],
 ) -> Vec<RowRange> {
+    let text_match = evaluation
+        .filter
+        .is_some_and(Predicate::contains_text_match);
     unindexed_ranges_for_global_index_entries(
         entries,
         field_ids,
@@ -1816,11 +1904,9 @@ pub(super) fn scalar_coverage_gaps(
         evaluation.next_row_id,
         data_ranges,
         |file| {
-            normalize_queryable_global_index_type(&file.index_type).is_some()
-                && file
-                    .global_index_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
+            (normalize_queryable_global_index_type(&file.index_type).is_some()
+                || (text_match && file.index_type.eq_ignore_ascii_case("full-text")))
+                && scalar_search_field_id(file, evaluation.schema_fields).is_some()
         },
     )
 }
@@ -2274,7 +2360,9 @@ fn localize_shared_include_row_ids(
         .collect())
 }
 
-pub(super) async fn detail_data_ranges_for_table(table: &Table) -> crate::Result<Vec<RowRange>> {
+pub(super) async fn detail_data_ranges_for_table(
+    table: &super::SnapshotRead,
+) -> crate::Result<Vec<RowRange>> {
     let plan = table
         .new_read_builder()
         .new_scan()
@@ -2407,7 +2495,8 @@ async fn resolve_raw_vector_metric_resolved(
             return Ok(metric);
         }
         // Filtered ANN work can skip shards whose metric must still agree.
-        index_entries
+        // Only populated centroid ranges contribute a metric, just as in search.
+        let candidates = index_entries
             .iter()
             .filter(|entry| {
                 entry.kind == FileKind::Add
@@ -2417,9 +2506,15 @@ async fn resolve_raw_vector_metric_resolved(
                         .global_index_meta
                         .as_ref()
                         .is_some_and(|meta| meta.index_field_id == field_id)
-                    && !state
-                        .validated_files
-                        .contains(VectorMetricCheck::file_key(&entry.index_file))
+            })
+            .collect::<Vec<_>>();
+        centroid::plan(&candidates)?
+            .0
+            .into_iter()
+            .filter(|entry| {
+                !state
+                    .validated_files
+                    .contains(VectorMetricCheck::file_key(&entry.index_file))
             })
             .collect::<Vec<_>>()
     };
@@ -2556,7 +2651,7 @@ struct RawVectorReadTiming {
 // Merge each window before scheduling more splits. Holding all split results
 // would multiply the query top-K state by the entire table's split count.
 async fn execute_raw_vector_tasks(
-    table: &Table,
+    table: &super::SnapshotRead,
     splits: &[crate::table::DataSplit],
     vector_searches: &[VectorSearch],
     metric: RawVectorMetric,
@@ -2613,7 +2708,7 @@ async fn execute_raw_vector_tasks(
 }
 
 async fn read_raw_batch_vector_search_with_executor(
-    table: &Table,
+    table: &super::SnapshotRead,
     vector_searches: &[VectorSearch],
     raw_ranges: &[RowRange],
     metric: RawVectorMetric,
@@ -2633,7 +2728,7 @@ async fn read_raw_batch_vector_search_with_executor(
 }
 
 async fn read_raw_vector_scores(
-    table: &Table,
+    table: &super::SnapshotRead,
     vector_searches: &[VectorSearch],
     raw_ranges: &[RowRange],
     metric: RawVectorMetric,
@@ -3891,28 +3986,31 @@ impl TaskVectorQueries {
 }
 #[derive(Serialize, Deserialize)]
 struct VectorIndexTask {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    proven: Vec<u8>,
     entry: IndexManifestEntry,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     centroid_files: Vec<IndexManifestEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bitmap: Option<centroid::BitmapWork>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    centroid_filter: Option<centroid::ScalarWork>,
     queries: TaskVectorQueries,
-    #[serde(default)]
-    resolved: Option<crate::spec::VectorIndexOptions>,
-    #[serde(default)]
+    resolved: crate::spec::VectorIndexOptions,
+    #[serde(skip_serializing_if = "Option::is_none")]
     filter: Option<Predicate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     top_ks: Vec<usize>,
 }
 struct VectorIndexWork {
+    proven: Option<Arc<RoaringTreemap>>,
     entry: IndexManifestEntry,
     centroid_files: Vec<IndexManifestEntry>,
-    bitmap: Option<centroid::BitmapWork>,
+    centroid_filter: Option<centroid::ScalarWork>,
     queries: Vec<VectorSearch>,
-    resolved: Option<crate::spec::VectorIndexOptions>,
+    resolved: crate::spec::VectorIndexOptions,
     filter: Option<Predicate>,
     top_ks: Vec<usize>,
 }
+
 #[derive(Serialize, Deserialize)]
 struct VectorRowsTask {
     splits: Vec<crate::table::DataSplit>,
@@ -3988,24 +4086,24 @@ impl VectorTaskScores {
 
 #[cfg(any(feature = "internal-api", test))]
 pub(super) async fn execute_search_task(
-    table: &Table,
+    table: &super::SnapshotRead,
     kind: &str,
     payload: &serde_json::Value,
 ) -> crate::Result<serde_json::Value> {
     let scores = match kind {
         "vector-index"
         | "vector-range-index"
-        | "vector-range-index-centroid-bitmap"
+        | "vector-range-index-centroid-scalar"
         | "vector-index-filtered"
         | "vector-index-centroid"
-        | "vector-index-centroid-bitmap"
+        | "vector-index-centroid-scalar"
         | "vector-index-multivector" => {
             let work: VectorIndexTask = serde_json::from_value(payload.clone())
                 .map_err(|error| crate::table::search_task::invalid(error.to_string()))?;
             let range_search = kind.starts_with("vector-range-");
-            if kind.ends_with("-centroid-bitmap") != work.bitmap.is_some() {
+            if kind.ends_with("-centroid-scalar") != work.centroid_filter.is_some() {
                 return Err(crate::table::search_task::invalid(
-                    "Invalid centroid Bitmap work",
+                    "Invalid centroid scalar work",
                 ));
             }
             if kind == "vector-index-filtered" && work.filter.is_none() {
@@ -4038,9 +4136,18 @@ pub(super) async fn execute_search_task(
             let (results, _) = centroid::execute_work(
                 evaluation,
                 VectorIndexWork {
+                    proven: if work.proven.is_empty() {
+                        None
+                    } else {
+                        Some(Arc::new(
+                            RoaringTreemap::deserialize_from(work.proven.as_slice()).map_err(
+                                |error| crate::table::search_task::invalid(error.to_string()),
+                            )?,
+                        ))
+                    },
                     entry: work.entry,
                     centroid_files: work.centroid_files,
-                    bitmap: work.bitmap,
+                    centroid_filter: work.centroid_filter,
                     queries: work.queries.restore(range_search)?,
                     resolved: work.resolved,
                     filter: work.filter,

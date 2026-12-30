@@ -322,7 +322,7 @@ impl TableCommit {
         })
     }
 
-    pub(super) async fn post_commit_table(&self, snapshot: Option<&Snapshot>) -> Result<Table> {
+    pub(super) async fn post_commit_table(&self) -> Result<Table> {
         // A historical writer can publish old-schema files against a newer
         // schema. Post-commit maintenance must use the current field layout.
         let current_schema = if let Some(env) = &self.table.rest_env {
@@ -377,7 +377,6 @@ impl TableCommit {
         } else {
             self.table.clone()
         };
-        let table = table.copy_with_pinned_snapshot(snapshot);
         if self.table.rest_env.is_some() {
             table
                 .schema_manager()
@@ -431,7 +430,7 @@ impl TableCommit {
             }
             // Suppression must never consume a later append's pending lookup events.
             let snapshot = if overwrite { written } else { latest };
-            let table = self.post_commit_table(Some(snapshot)).await?;
+            let table = self.post_commit_table().await?;
             let mut compact = Self::new(table, commit_user);
             compact.snapshot_commit = self.snapshot_commit.clone();
             compact.snapshot_properties = self.snapshot_properties.clone();
@@ -443,11 +442,7 @@ impl TableCommit {
             }
             compact.validate_auto_compaction_policy()?;
             let Some(plan) = compact
-                .prepare_auto_compaction(
-                    &compact.table,
-                    buckets,
-                    overwrite.then_some((written, latest)),
-                )
+                .prepare_auto_compaction(snapshot, buckets, overwrite.then_some((written, latest)))
                 .await?
             else {
                 return Ok(());
@@ -463,12 +458,18 @@ impl TableCommit {
 
     pub(super) async fn prepare_auto_compaction(
         &self,
-        table: &Table,
+        snapshot: &Snapshot,
         buckets: CompactBuckets,
         overwrite: Option<(&Snapshot, &Snapshot)>,
     ) -> Result<Option<CommitEntriesPlan>> {
+        let table = &self.table;
         let builder = table.new_compact_builder();
-        let plan = match builder.new_planner()?.for_write(buckets).plan().await {
+        let plan = match builder
+            .new_planner()?
+            .for_write(buckets)
+            .plan_at(Some(crate::table::ReadSnapshot::new(Some(snapshot))))
+            .await
+        {
             Ok(plan) => plan,
             // Some limitations depend on snapshot metadata, for example
             // global indexes outside Data Evolution mode.

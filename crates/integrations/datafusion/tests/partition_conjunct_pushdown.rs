@@ -22,6 +22,7 @@
 mod common;
 
 use common::setup_sql_context;
+use datafusion::arrow::array::Int32Array;
 use paimon_datafusion::SQLContext;
 
 const TABLE: &str = "paimon.test_db.t_partition_conjuncts";
@@ -133,4 +134,58 @@ async fn a_range_beside_an_in_list_still_narrows() {
         partitions_matching(&sql_context, where_clause).await,
         vec!["2024-01-03".to_string(), "2024-01-04".to_string()]
     );
+}
+
+/// DataFusion rewrites `flag IN (TRUE)` to `flag` after the filter has been
+/// accepted as `Exact`, so the bare column has to be enforced by the scan.
+#[tokio::test]
+async fn test_boolean_partition_filter_is_enforced() {
+    let (_tmp, sql_context) = setup_sql_context().await;
+    let table = "paimon.test_db.t_boolean_partition";
+    for sql in [
+        format!("CREATE TABLE {table} (flag BOOLEAN, id INT) PARTITIONED BY (flag)"),
+        format!("INSERT INTO {table} VALUES (TRUE, 1), (FALSE, 2), (NULL, 3)"),
+    ] {
+        sql_context
+            .sql(&sql)
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+    }
+
+    for (filter, expected) in [
+        ("flag IN (TRUE)", vec![1]),
+        ("flag IN (FALSE)", vec![2]),
+        ("flag NOT IN (TRUE)", vec![2]),
+        ("flag IN (TRUE, FALSE)", vec![1, 2]),
+        ("flag NOT IN (TRUE, FALSE)", vec![]),
+        ("flag = TRUE", vec![1]),
+        ("flag", vec![1]),
+        ("NOT flag", vec![2]),
+    ] {
+        let batches = sql_context
+            .sql(&format!(
+                "SELECT id FROM {table} WHERE {filter} ORDER BY id"
+            ))
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        let ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, expected, "WHERE {filter}");
+    }
 }

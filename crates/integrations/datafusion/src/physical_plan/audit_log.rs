@@ -37,17 +37,22 @@ use super::PaimonTableScan;
 #[derive(Debug, Clone)]
 pub(crate) struct PaimonAuditLogScan {
     inner: PaimonTableScan,
+    binlog: bool,
 }
 
 impl PaimonAuditLogScan {
-    pub(crate) fn new(inner: PaimonTableScan) -> Self {
-        Self { inner }
+    pub(crate) fn new(inner: PaimonTableScan, binlog: bool) -> Self {
+        Self { inner, binlog }
     }
 }
 
 impl ExecutionPlan for PaimonAuditLogScan {
     fn name(&self) -> &str {
-        "PaimonAuditLogScan"
+        if self.binlog {
+            "PaimonBinlogScan"
+        } else {
+            "PaimonAuditLogScan"
+        }
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -92,9 +97,16 @@ impl ExecutionPlan for PaimonAuditLogScan {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DFResult<SendableRecordBatchStream> {
-        self.inner.execute_with(partition, context, |read, splits| {
-            AuditLogRead::new(read)?.to_arrow(splits)
-        })
+        let binlog = self.binlog;
+        self.inner
+            .execute_with(partition, context, move |read, splits| {
+                let read = AuditLogRead::new(read)?;
+                if binlog {
+                    read.to_binlog_arrow(splits)
+                } else {
+                    read.to_arrow(splits)
+                }
+            })
     }
 
     fn statistics_from_inputs(
@@ -102,6 +114,11 @@ impl ExecutionPlan for PaimonAuditLogScan {
         _input_stats: &[Arc<Statistics>],
         args: &StatisticsArgs,
     ) -> DFResult<Arc<Statistics>> {
+        if self.binlog {
+            // Scalar statistics do not describe singleton lists. Even [NULL]
+            // contributes a non-null list to the output.
+            return Ok(Arc::new(Statistics::new_unknown(&self.schema())));
+        }
         let mut statistics = self.inner.statistics_from_inputs(&[], args)?;
         Arc::make_mut(&mut statistics).num_rows = Precision::Absent;
         Ok(statistics)
@@ -111,11 +128,12 @@ impl ExecutionPlan for PaimonAuditLogScan {
 impl DisplayAs for PaimonAuditLogScan {
     fn fmt_as(
         &self,
-        t: datafusion::physical_plan::DisplayFormatType,
+        _t: datafusion::physical_plan::DisplayFormatType,
         f: &mut std::fmt::Formatter,
     ) -> std::fmt::Result {
         write!(f, "{}: ", self.name())?;
-        self.inner.fmt_as(t, f)
+        // Event scans retain changes instead of reconstructing a primary-key snapshot.
+        self.inner.fmt_scan(f, None)
     }
 }
 
@@ -181,7 +199,21 @@ mod tests {
         }
         .build_scan(read_fields)
         .unwrap();
-        PaimonAuditLogScan::new(plan)
+        PaimonAuditLogScan::new(plan, false)
+    }
+
+    #[test]
+    fn explain_primary_key_merge_details_are_omitted_for_event_scans() {
+        let mut scan = first_row_audit_scan();
+        for binlog in [false, true] {
+            scan.binlog = binlog;
+            let plan = datafusion::physical_plan::displayable(&scan)
+                .indent(true)
+                .to_string();
+            assert!(plan.contains("splits=2"), "{plan}");
+            assert!(!plan.contains("merge_engine="), "{plan}");
+            assert!(!plan.contains("raw_convertible_splits="), "{plan}");
+        }
     }
 
     #[test]

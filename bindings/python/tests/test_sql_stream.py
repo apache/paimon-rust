@@ -118,6 +118,19 @@ def test_sql_stream_finishes_insert_before_returning(ctx, stream_sql, prefix):
     assert result.to_pydict() == {"id": [1, 2]}
 
 
+def test_project_empty_stream_uses_input_fields(ctx, stream_sql):
+    child = pa.field("value", pa.int32(), nullable=False, metadata={"source": "leaf"})
+    struct = pa.struct([child])
+    ctx.register_batch("items", pa.record_batch(
+        [pa.array([{"value": 1}, None], type=struct)], names=["nested"]))
+    reader = stream_sql("SELECT nested FROM items LIMIT 0")
+    source = reader.schema.field("nested").type.field("value")
+    assert not source.nullable
+    reader.project({"x": ("nested", "value")})
+    assert reader.schema.field("x").equals(source.with_name("x").with_nullable(True), check_metadata=True)
+    assert sum(batch.num_rows for batch in reader) == 0
+
+
 def test_sql_stream_reports_planning_errors(stream_sql):
     with pytest.raises(ValueError, match="missing_table"):
         stream_sql("SELECT * FROM missing_table")

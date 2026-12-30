@@ -39,20 +39,63 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
     plan = table.new_read_builder().new_scan().plan_all()
-    groups = RowIdPlan(plan).groups()
+    with pytest.raises(ValueError, match="upsert_key 'id' is not in input data"):
+        table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
+            pa.table({"value": pa.array([7], type=pa.int32())}), ['id'])
+    selected = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
+    update = table.new_batch_write_builder().new_update().with_update_type(['value'])
+    for ids, code in [([0, 9], "PAIMON_ROW_ID_NOT_FOUND"), ([0, 0], "PAIMON_INVALID_ROW_ID"),
+                      ([-1, 0], "PAIMON_INVALID_ROW_ID"), ([9, 9], "PAIMON_INVALID_ROW_ID"),
+                      ([9, -1], "PAIMON_INVALID_ROW_ID"), ([9, 7], "PAIMON_ROW_ID_NOT_FOUND")]:
+        with pytest.raises(ValueError) as exc:
+            update.update_by_arrow_with_row_id(pa.table({"_ROW_ID": ids, "value": pa.array([7, 8], type=pa.int32())}))
+        assert exc.value.paimon_error_code == code
+        if code == "PAIMON_ROW_ID_NOT_FOUND":
+            missing = [i for i in ids if i > 2]
+            assert f"Row IDs not found or deleted: {missing}" in str(exc.value)
+        if code == "PAIMON_ROW_ID_NOT_FOUND" or min(ids) < 0:
+            assert "does not belong to any valid range" in str(exc.value)
+    assert table.new_read_builder().new_scan().plan().snapshot_id() == plan.snapshot_id()
+    selected_routing = RowIdPlan(selected)
+    physical = selected_routing.plan()
+    assert selected.snapshot_id() == physical.snapshot_id() == plan.snapshot_id()
+    assert selected.splits()[0].row_ranges() == [(1, 1)]
+    assert physical.splits()[0].row_ranges() is None
+    assert selected_routing.groups()[0][:2] == (0, 1)
+    with pytest.raises(ValueError, match="without row selection"):
+        table.new_batch_write_builder().new_update().with_plan(selected)
+    routing = pickle.loads(pickle.dumps(RowIdPlan(plan)))
+    assert routing.snapshot_id() == plan.snapshot_id()
+    assert len(routing) == 2
+    assert routing.bucket_count() == 1
+    assert routing.route(pa.array([2, 1])).to_pylist() == [2, 0]
+    groups = routing.groups()
     assert len(groups) == 2
+    with pytest.raises(IndexError):
+        routing.for_group(len(routing))
+    workers = [pickle.loads(pickle.dumps(routing.for_group(i))) for i in range(len(routing))]
+    for worker, (start, end, split) in zip(workers, groups):
+        assert len(worker) == worker.bucket_count() == 1
+        assert worker.snapshot_id() == plan.snapshot_id()
+        assert worker.plan().splits()[0].serialize() == split.serialize()
+        assert worker.route(pa.array([end])).to_pylist() == [start]
+        assert worker.route_by_bucket(pa.array([end])).to_pylist() == [start]
     context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES (4, 40)')
     builder = (table.new_stream_write_builder().with_commit_user('planned-shards')
                if stream else table.new_batch_write_builder())
     messages, seen = [], []
     # Include an empty worker after the table has advanced beyond the plan.
-    for splits in [[group[2]] for group in groups] + [[]]:
-        snapshot_id, worker_splits = pickle.loads(pickle.dumps((plan.snapshot_id(), splits)))
-        worker_plan = Plan(snapshot_id, worker_splits)
+    for worker_plan in [worker.plan() for worker in workers] + [Plan(plan.snapshot_id(), [])]:
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1)
-        for batch in shard.arrow_reader():
-            seen.extend(batch.column('id').to_pylist())
+        reader = shard.arrow_reader()
+        if stream:
+            reader.project({'key': 'id', 'value': 'value'})
+        schema = reader.schema
+        assert schema.names == ['key' if stream else 'id', 'value']
+        for batch in reader:
+            assert batch.schema.equals(schema, check_metadata=True)
+            seen.extend(batch.column('key' if stream else 'id').to_pylist())
             values = [value + 100 for value in batch.column('value').to_pylist()]
             shard.update_by_arrow_batch(pa.record_batch(
                 [pa.array(values, type=pa.int32())], names=['value']))
@@ -213,7 +256,40 @@ def test_sequence_row_id_deletes_do_not_require_pyarrow(tmp_path, stream, monkey
         'SELECT id FROM paimon.sequence_deletes.t')).column('id').to_pylist() == [30]
 
 
-def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_path):
+@pytest.mark.parametrize("evolution", [False, True])
+def test_upsert_checks_table_before_unsupported_key(tmp_path, evolution):
+    context = SQLContext()
+    context.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    context.sql("CREATE SCHEMA paimon.keys_db")
+    context.sql(f"""CREATE TABLE paimon.keys_db.t (id INT[], value INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = '{str(evolution).lower()}')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("keys_db.t")
+    update = table.new_batch_write_builder().new_update()
+    rows = pa.table({"id": pa.array([[1]], type=pa.list_(pa.int32())), "value": pa.array([2], type=pa.int32())})
+    error, message = ((NotImplementedError, "unsupported upsert key type") if evolution
+                      else (ValueError, "data-evolution.enabled"))
+    with pytest.raises(error, match=message):
+        update.upsert_by_key(rows, ["id"])
+
+
+def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.nullkeys')
+    context.sql("""CREATE TABLE paimon.nullkeys.t (id INT, score INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    context.sql("INSERT INTO paimon.nullkeys.t (id, score) VALUES (1, 10), (NULL, 20)")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('nullkeys.t')
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(['score'])
+    data = pa.table({'id': pa.nulls(1), 'score': pa.array([30], type=pa.int32())})
+    builder.new_commit().commit(update.upsert_by_key(data, ['id']))
+    rows = pa.Table.from_batches(context.sql('SELECT id, score FROM paimon.nullkeys.t ORDER BY score'))
+    assert rows.to_pylist() == [{'id': 1, 'score': 10}, {'id': None, 'score': 30}]
+
+
+@pytest.mark.parametrize("rows", [True, False])
+def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_path, rows):
     context = SQLContext()
     context.register_catalog('paimon', {'warehouse': str(tmp_path)})
     context.sql('CREATE SCHEMA paimon.shapes')
@@ -228,12 +304,37 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
 
     builder = table.new_batch_write_builder()
     update = builder.new_update().with_update_type(['name'])
-    messages = update.upsert_by_arrow_with_key([
+    class DeferredPayload:
+        def __arrow_array__(self, type=None):
+            raise AssertionError("Read a payload before validating keys across row shapes")
+
+    with pytest.raises(NotImplementedError, match="upsert key"):
+        update.upsert_by_key([{'id': 1, 'name': DeferredPayload()}, {'id': 1.5, 'score': 7}], ['id'])
+
+    class ArrayCell:
+        def __init__(self, values):
+            self.values = values
+
+        def __arrow_array__(self, type=None):
+            return pa.array(self.values, type=pa.int32())
+
+    # The combined length happens to equal the row count. Never move a value
+    # from the first row to the second one.
+    with pytest.raises((TypeError, ValueError)):
+        update.upsert_by_key([{'id': 1, 'score': ArrayCell([10, 11])},
+                              {'id': 2, 'score': ArrayCell([])}], ['id'])
+
+    def upsert(writer, batches):
+        if rows:
+            return writer.upsert_by_key([row for b in batches for row in b.to_pylist()], ['id'])
+        return writer.upsert_by_key(batches, ['id'])
+
+    messages = upsert(update, [
         batch({'id': [1], 'score': [999]}),
         batch({'id': [3], 'score': [30]}),
         batch({'name': [None], 'id': [1]}),
         batch({'id': [2], 'name': ['new'], 'score': [999]}),
-    ], ['id'])
+    ])
     builder.new_commit().commit(messages)
     assert pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.shapes.t ORDER BY id, score')).to_pylist() == [
@@ -243,9 +344,8 @@ def test_upsert_batches_preserve_missing_fields_nulls_and_stream_updates(tmp_pat
         {'id': 3, 'name': None, 'score': 30},
     ]
     stream = table.new_stream_write_builder().with_commit_user('shape-stream')
-    messages = stream.new_update().with_update_type(['score']).upsert_by_arrow_with_key(
-        [batch({'id': [1], 'score': [100]}), batch({'id': [3], 'score': [300], 'name': ['ignored']})],
-        ['id'], 101)
+    messages = upsert(stream.new_update().with_update_type(['score']),
+                      [batch({'id': [1], 'score': [100]}), batch({'id': [3], 'score': [300], 'name': ['ignored']})])
     stream.new_commit().commit(101, messages)
     assert pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.shapes.t ORDER BY id, score')).to_pylist() == [
@@ -285,8 +385,8 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     assert not hasattr(update, 'add_matched_batch')
     assert not hasattr(update, 'prepare_commit')
     assert not hasattr(update, 'close')
-    messages = update.upsert_by_arrow_with_key(
-        table=pa.Table.from_batches([first, second]), upsert_keys=['id'])
+    messages = update.upsert_by_key(
+        data=pa.Table.from_batches([first, second]), upsert_keys=['id'])
     assert messages and all(message.serialize() for message in messages)
     builder.new_commit().commit(messages)
 
@@ -309,17 +409,16 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
         update_cols=['name', 'score'])
     assert not hasattr(stream_update, 'close')
     assert not hasattr(stream_update, 'add_matched_batch')
-    messages = stream_update.upsert_by_arrow_with_key(
-        table=pa.Table.from_batches([next_rows]), upsert_keys=['id'],
-        commit_identifier=42)
+    messages = stream_update.upsert_by_key(
+        data=pa.Table.from_batches([next_rows]), upsert_keys=['id'])
     stream.new_commit().commit(42, messages)
     next_round = pa.record_batch([
         pa.array([4], type=pa.int32()),
         pa.array(['E']),
         pa.array([41], type=pa.int32()),
     ], names=['id', 'name', 'score'])
-    messages = stream_update.upsert_by_arrow_with_key(
-        pa.Table.from_batches([next_round]), ['id'], 43)
+    messages = stream_update.upsert_by_key(
+        pa.Table.from_batches([next_round]), ['id'])
     stream.new_commit().commit(43, messages)
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, name, score FROM paimon.table_upsert.t'))
@@ -332,7 +431,7 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
 
     builder = table.new_batch_write_builder()
     all_columns = builder.new_update()
-    messages = all_columns.upsert_by_arrow_with_key(pa.Table.from_pydict({
+    messages = all_columns.upsert_by_key(pa.Table.from_pydict({
         'id': [3], 'name': ['D'], 'score': [31],
     }, schema=pa.schema([
         ('id', pa.int32()), ('name', pa.string()), ('score', pa.int32()),
@@ -352,7 +451,7 @@ def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     all_columns.with_update_type([])
     with pytest.raises(ValueError, match='not in table schema'):
         all_columns.with_update_type(['missing'])
-    messages = all_columns.upsert_by_arrow_with_key(
+    messages = all_columns.upsert_by_key(
         pa.Table.from_batches([first]), ['id'])
     builder.new_commit().commit(messages)
     actual = pa.Table.from_batches(context.sql(
@@ -710,8 +809,8 @@ def test_prepared_merge_conditions_chunks_and_lazy_literals(tmp_path, stream):
 
 
 @pytest.mark.parametrize('stream', [False, True])
-@pytest.mark.parametrize('historical', [False, True])
-def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historical):
+@pytest.mark.parametrize('mode', ['latest', 'historical', 'full'])
+def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, mode):
     import json
     from pathlib import Path
 
@@ -727,7 +826,7 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
         context.sql('INSERT INTO paimon.table_merge.source (source_id, amount, flag) VALUES ' + values)
     catalog = PaimonCatalog({'warehouse': str(tmp_path)})
     target, source = catalog.get_table('table_merge.target'), catalog.get_table('table_merge.source')
-    if historical:
+    if mode == 'historical':
         schema = json.loads((Path(source.location()) / 'schema' / 'schema-0').read_text())
         schema['options']['scan.snapshot-id'] = '2'
         source = source.copy_with_resolved_schema(json.dumps(schema))
@@ -737,8 +836,12 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
                if stream else target.new_batch_write_builder())
     kwargs = dict(commit_identifier=42) if stream else {}
     condition = '"s.flag" = 1'
+    source_read = source
+    if mode == 'full':
+        window = source.copy({'incremental-between': '2,3'})
+        source_read = window.new_read_builder().with_snapshot(source.latest_snapshot()).with_full_scan()
     messages = builder.new_update().merge_into(
-        source, on=[('id', 'source_id')], when_matched=[
+        source_read, on=[('id', 'source_id')], when_matched=[
             WhenMatched.update({'value': MergeAssignment.source_column('amount')}, condition)],
         when_not_matched=[WhenNotMatched({
             'id': MergeAssignment.source_column('source_id'),
@@ -750,7 +853,8 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, historica
     commit.commit(42, messages) if stream else commit.commit(messages)
     actual = pa.Table.from_batches(context.sql(
         'SELECT id, value FROM paimon.table_merge.target ORDER BY id')).to_pylist()
-    assert actual == [dict(id=1, value=11), dict(id=2, value=20 if historical else 22), dict(id=3, value=33)]
+    expected = 20 if mode == 'historical' else 22
+    assert actual == [dict(id=1, value=11), dict(id=2, value=expected), dict(id=3, value=33)]
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -799,3 +903,24 @@ def test_prepared_merge_callable_uses_complete_clause_and_preserves_exception(tm
         update.merge_into(source, on=[('id', 'id')], when_matched=clause,
                           when_not_matched=[], **kwargs)
     assert caught.value is error
+
+
+def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_path):
+    import pickle
+
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.merge_inputs')
+    context.sql("""CREATE TABLE paimon.merge_inputs.t (id INT, value INT) WITH (
+        'bucket' = '-1', 'row-tracking.enabled' = 'true',
+        'data-evolution.enabled' = 'true')""")
+    context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (1, 10), (2, 20)')
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('merge_inputs.t')
+    table._authorize_update()
+    builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
+    plan = builder.new_scan()._plan_for_merge()
+    splits = pickle.loads(pickle.dumps(plan.splits()))
+    context.sql('INSERT INTO paimon.merge_inputs.t (id, value) VALUES (3, 30)')
+    reader = builder._new_merge_read()
+    assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
+        '_ROW_ID': [0, 1], 'id': [1, 2]}

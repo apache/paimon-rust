@@ -17,6 +17,7 @@
 
 //! Shared conversion of indexed batches into bounded, sorted postings.
 
+use super::array_row::ArrayRowKeys;
 use super::scalar::{SerializeKeyFn, SortedIndexKeyRow};
 use crate::btree::key_serde::DynKeyComparator;
 use crate::spec::{
@@ -25,7 +26,9 @@ use crate::spec::{
 use crate::table::global_index_types::MULTIVALUE_GLOBAL_INDEX_TYPE;
 use crate::table::{ArrowRecordBatchStream, RowRange};
 use crate::{Error, Result};
-use arrow_array::{Array, FixedSizeListArray, Int64Array, LargeListArray, ListArray, RecordBatch};
+use arrow_array::{
+    Array, FixedSizeListArray, Int64Array, LargeListArray, ListArray, RecordBatch, StructArray,
+};
 use futures::TryStreamExt;
 use std::cmp::Ordering;
 
@@ -35,6 +38,7 @@ pub(in crate::table) async fn collect_sorted_rows(
     fields: &[&DataField],
     index_type: &str,
     range: RowRange,
+    array_row_keys: Option<ArrayRowKeys>,
     serialize_key: SerializeKeyFn,
     budget: usize,
     cmp: crate::btree::key_serde::KeyComparator,
@@ -49,6 +53,7 @@ pub(in crate::table) async fn collect_sorted_rows(
     let mut sorter = super::sort::IndexSorter::new(budget, cmp);
     while let Some(batch) = batches.try_next().await? {
         let fields = fields.clone();
+        let array_row_keys = array_row_keys.clone();
         let index_type = index_type.to_string();
         let row_range_start = range.from();
         let row_count = i64::try_from(batch.num_rows()).map_err(|_| Error::DataInvalid {
@@ -77,6 +82,7 @@ pub(in crate::table) async fn collect_sorted_rows(
                     batches,
                     refs[0].name(),
                     array_type.element_type(),
+                    array_row_keys.as_ref(),
                     row_range_start,
                     row_count,
                     serialize_key,
@@ -285,6 +291,7 @@ pub(in crate::table) fn emit_multivalue_rows(
     batches: &[RecordBatch],
     index_column: &str,
     element_type: &DataType,
+    array_row_keys: Option<&ArrayRowKeys>,
     row_range_start: i64,
     expected_row_count: i64,
     serialize_key: SerializeKeyFn,
@@ -346,6 +353,21 @@ pub(in crate::table) fn emit_multivalue_rows(
             ArrayLayout::LargeList(array) => array.values(),
             ArrayLayout::Fixed(array) => array.values(),
         };
+        let row_values = array_row_keys
+            .map(|keys| {
+                let rows = values
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .ok_or_else(|| Error::DataInvalid {
+                        message: format!(
+                            "ARRAY<ROW> index requires struct elements, got {:?}",
+                            values.data_type()
+                        ),
+                        source: None,
+                    })?;
+                Ok::<_, Error>((keys, rows))
+            })
+            .transpose()?;
 
         for row in 0..batch.num_rows() {
             if row_ids.is_null(row) {
@@ -406,7 +428,9 @@ pub(in crate::table) fn emit_multivalue_rows(
                 }
             };
             for element_index in start..end {
-                if let Some(datum) =
+                if let Some((keys, rows)) = row_values {
+                    keys.emit(rows, element_index, row_id - row_range_start, emit)?;
+                } else if let Some(datum) =
                     extract_datum_from_array(values, element_index, value_index, element_type)?
                 {
                     emit((
@@ -499,6 +523,7 @@ pub(in crate::table) fn extract_multivalue_index_rows_from_batches(
         batches,
         column,
         data_type,
+        None,
         start,
         count,
         serialize,

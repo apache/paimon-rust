@@ -85,7 +85,6 @@ impl GlobalPartitionIndex {
         // the next write extends. Java IndexBootstrap forces a latest scan too.
         // Pin that state while retaining this writer's schema and field IDs.
         let snapshot = table.snapshot_manager().get_latest_snapshot().await?;
-        let table = table.copy_with_pinned_snapshot(snapshot.as_ref());
 
         let mut key_to_location: HashMap<Vec<u8>, (Vec<u8>, i32)> = HashMap::new();
         let mut partition_bucket_counts: HashMap<Vec<u8>, BTreeMap<i32, i64>> = HashMap::new();
@@ -102,9 +101,9 @@ impl GlobalPartitionIndex {
         let projected_pk_indices: Vec<usize> = (0..pk_fields.len()).collect();
 
         let mut rb = table.new_read_builder();
-        rb.with_projection(&pk_field_names)?;
-        let scan = rb.new_scan().with_scan_all_files();
-        let plan = scan.plan().await?;
+        rb.with_snapshot(snapshot.as_ref())
+            .with_projection(&pk_field_names)?;
+        let (plan, _) = rb.new_scan().plan_full_snapshot().await?;
         let read = rb.new_read()?;
 
         for split in plan.splits() {

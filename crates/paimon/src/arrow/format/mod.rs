@@ -19,6 +19,8 @@ mod avro;
 mod avro_write;
 pub(crate) mod blob;
 mod delta_varint;
+#[cfg(test)]
+mod missing_column_tests;
 mod mosaic;
 mod mosaic_write;
 mod orc;
@@ -376,6 +378,23 @@ pub(crate) async fn read_file_row_count(
     }
 }
 
+/// Readers that decode unprojected columns.
+#[cfg(feature = "internal-api")]
+pub(crate) fn decodes_full_record(path: &str) -> bool {
+    use text::TextKind;
+
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return false;
+    };
+    if ext.eq_ignore_ascii_case("row") || ext.eq_ignore_ascii_case("avro") {
+        return true;
+    }
+    matches!(
+        TextKind::from_path(path),
+        Some((TextKind::Csv | TextKind::Text, _))
+    )
+}
+
 /// Create a format reader based on the file extension.
 #[cfg(test)]
 pub(crate) fn create_format_reader(
@@ -411,9 +430,8 @@ fn top_level_read_fields(
                 return projected.clone();
             };
             let mut source = source.clone();
-            if projected.description().is_some_and(|description| {
-                description.starts_with(crate::spec::MAP_SELECTED_KEYS_METADATA_KEY)
-            }) {
+            // Expanding a MAP must not restore an old comment as a key selection.
+            if matches!(source.data_type(), crate::spec::DataType::Map(_)) {
                 source = source.with_description(projected.description().map(str::to_string));
             }
             source

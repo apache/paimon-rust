@@ -26,7 +26,6 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use crate::file_index::evaluator::{index_source, IndexSource};
 use crate::file_index::FileIndexReadMode;
 use crate::spec::{DataField, Predicate};
-use crate::table::Table;
 use crate::{Error, Result};
 
 use super::{files, invalid, record_batch};
@@ -55,7 +54,7 @@ pub(super) fn schema() -> SchemaRef {
 }
 
 pub(super) async fn read(
-    table: &Table,
+    table: &crate::table::SnapshotRead,
     predicate: Option<&Predicate>,
     fields: &[DataField],
     roots: Option<&files::FilePathRoots>,

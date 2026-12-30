@@ -19,6 +19,324 @@ use super::*;
 use paimon::spec::{should_read_pk_index_source, IndexManifest, PrimaryKeyIndexSourceMeta};
 use std::collections::HashSet;
 
+async fn full_text_table() -> Table {
+    use arrow_array::ArrayRef;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .column("value", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id", "pt"])
+        .partition_keys(["pt"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .option("target-file-row-num", "2")
+        .option("read.batch-size", "1")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+        ),
+        (
+            "pt",
+            Arc::new(Int32Array::from(vec![1, 1, 1, 1, 2])) as ArrayRef,
+        ),
+        (
+            "value",
+            Arc::new(Int32Array::from(vec![
+                Some(10),
+                Some(10),
+                None,
+                Some(20),
+                Some(20),
+            ])) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec![
+                "alpha alpha alpha",
+                "beta",
+                "alpha",
+                "alpha beta gamma",
+                "alpha",
+            ])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+
+    table
+}
+
+fn alpha_search(table: &Table) -> paimon::table::FullTextSearchBuilder<'_> {
+    let mut builder = table.new_full_text_search_builder();
+    builder
+        .with_query("text", r#"{"match":{"query":"alpha"}}"#)
+        .with_limit(1);
+    builder
+}
+
+async fn full_text_ids(stream: paimon::table::ArrowRecordBatchStream) -> Vec<i32> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int32Type;
+    let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+    batches
+        .iter()
+        .flat_map(|batch| {
+            batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_before_top_k_across_files() {
+    use paimon::spec::Predicate;
+    use paimon::table::SearchScanSplit;
+
+    let table = full_text_table().await;
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let pt = predicates.equal("pt", Datum::Int(1)).unwrap();
+    let value = predicates.equal("value", Datum::Int(20)).unwrap();
+    let baseline = alpha_search(&table)
+        .with_filter(pt.clone())
+        .with_limit(3)
+        .execute()
+        .await
+        .unwrap();
+    let hits = baseline.positions().unwrap();
+    assert_eq!(hits.len(), 3);
+    assert!(hits[0].score > hits[2].score);
+    assert_ne!(hits[0].data_file_name, hits[2].data_file_name);
+    assert_eq!(hits[2].row_position, 1);
+
+    let mut filtered = alpha_search(&table);
+    filtered.with_filter(pt).with_filter(value);
+    let selected = filtered.new_scan().unwrap().scan().await.unwrap();
+    let [SearchScanSplit::PrimaryKey {
+        data_split,
+        payloads,
+        ..
+    }] = selected.splits()
+    else {
+        panic!("only the selected partition should remain");
+    };
+    // The first file fails the predicate, but the index spans both files.
+    assert_eq!(data_split.data_files().len(), 2);
+    assert_eq!(payloads.len(), 1);
+    let result = filtered.execute().await.unwrap();
+    let [hit] = result.positions().unwrap() else {
+        panic!("expected one hit")
+    };
+    assert_eq!(hit.data_file_name, hits[2].data_file_name);
+    assert_eq!(hit.row_position, hits[2].row_position);
+    assert_eq!(hit.score, hits[2].score);
+    assert_eq!(
+        full_text_ids(filtered.execute_read().await.unwrap()).await,
+        vec![4]
+    );
+
+    let empty = alpha_search(&table)
+        .with_filter(predicates.equal("value", Datum::Int(99)).unwrap())
+        .execute()
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.snapshot_id(), selected.snapshot_id());
+
+    // A mixed disjunction must restore the partition field for row evaluation.
+    let mixed = Predicate::or(vec![
+        predicates.equal("pt", Datum::Int(2)).unwrap(),
+        predicates.equal("value", Datum::Int(10)).unwrap(),
+    ]);
+    let stream = alpha_search(&table)
+        .with_filter(mixed)
+        .with_limit(10)
+        .execute_read()
+        .await
+        .unwrap();
+    let mut ids = full_text_ids(stream).await;
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 5]);
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_reused_plans_at_their_original_snapshot() {
+    use arrow_array::{ArrayRef, Int8Array};
+    use std::sync::Arc;
+
+    let table = full_text_table().await;
+    let plan = alpha_search(&table)
+        .new_scan()
+        .unwrap()
+        .scan()
+        .await
+        .unwrap();
+    assert_eq!(plan.splits().len(), 2);
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let mut filtered = alpha_search(&table);
+    filtered
+        .with_filter(predicates.equal("pt", Datum::Int(1)).unwrap())
+        .with_filter(predicates.equal("value", Datum::Int(20)).unwrap())
+        .with_limit(10);
+    let selected = filtered.new_scan().unwrap().scan().await.unwrap();
+    // The old winner changes value and the only previous match is deleted.
+    let changes = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 4])) as ArrayRef),
+        ("pt", Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef),
+        (
+            "value",
+            Arc::new(Int32Array::from(vec![20, 20])) as ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha", "alpha"])) as ArrayRef,
+        ),
+        (
+            "_VALUE_KIND",
+            Arc::new(Int8Array::from(vec![0, 3])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &changes).await;
+    compact(&table).await;
+    assert!(indexes(&table)
+        .await
+        .iter()
+        .any(|entry| entry.index_file.index_type == "DELETION_VECTORS"));
+    assert_eq!(
+        full_text_ids(filtered.execute_read().await.unwrap()).await,
+        vec![1]
+    );
+
+    let reader = filtered.new_read().unwrap();
+    for old in [plan, selected] {
+        let old_id = old.snapshot_id();
+        let old = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+        let reused = reader.read(old).await.unwrap();
+        assert_eq!(reused.snapshot_id(), old_id);
+        let stream = reused
+            .new_read_builder()
+            .with_projection(&["id"])
+            .read()
+            .await
+            .unwrap();
+        assert_eq!(full_text_ids(stream).await, vec![4]);
+        assert_eq!(
+            reused
+                .read_snapshot()
+                .and_then(|read| read.snapshot())
+                .map(|snapshot| snapshot.id()),
+            old_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_only_the_files_covered_by_fast_search() {
+    use paimon::table::{DataSplit, FullTextScanPlan, SearchScanSplit};
+
+    let table = full_text_table().await;
+    let predicates = PredicateBuilder::new(table.schema().fields());
+    let mut search = alpha_search(&table);
+    search.with_filter(predicates.equal("pt", Datum::Int(1)).unwrap());
+    let plan = search.new_scan().unwrap().scan().await.unwrap();
+    let mut splits = plan.splits().to_vec();
+    let [SearchScanSplit::PrimaryKey {
+        data_split,
+        uncovered_data_files,
+        ..
+    }] = splits.as_mut_slice()
+    else {
+        panic!("expected one bucket");
+    };
+    // A missing uncovered file must never be opened for the scalar predicate.
+    let mut files = data_split.data_files().to_vec();
+    let mut missing = files[0].clone();
+    missing.file_name = "uncovered.parquet".into();
+    uncovered_data_files.push(missing.file_name.clone());
+    files.push(missing);
+    *data_split = DataSplit::builder()
+        .with_snapshot(data_split.snapshot_id())
+        .with_partition(data_split.partition().clone())
+        .with_bucket(data_split.bucket())
+        .with_bucket_path(data_split.bucket_path().to_string())
+        .with_data_files(files)
+        .build()
+        .unwrap();
+    let plan = FullTextScanPlan::new(plan.snapshot().cloned(), splits).unwrap();
+    let result = search
+        .with_filter(predicates.equal("value", Datum::Int(20)).unwrap())
+        .new_read()
+        .unwrap()
+        .read(plan)
+        .await
+        .unwrap();
+    assert_eq!(
+        full_text_ids(result.new_read_builder().read().await.unwrap()).await,
+        vec![4]
+    );
+}
+
+#[tokio::test]
+async fn pk_full_text_prefilters_first_row_sources_without_deletion_vectors() {
+    use arrow_array::ArrayRef;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .option("bucket", "1")
+        .option("merge-engine", "first-row")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha alpha", "alpha"])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let filter = PredicateBuilder::new(table.schema().fields())
+        .equal("id", Datum::Int(2))
+        .unwrap();
+    let result = alpha_search(&table)
+        .with_filter(filter)
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result.positions().unwrap()[0].row_position, 1);
+}
+
+async fn tag_diff(table: &Table) -> Table {
+    for (id, name) in [(1, "before"), (2, "after")] {
+        let snapshot = table.snapshot_manager().get_snapshot(id).await.unwrap();
+        table.tag_manager().create(name, &snapshot).await.unwrap();
+    }
+    table.copy_with_options([("incremental-between".into(), "before,after".into())].into())
+}
+
 #[tokio::test]
 async fn pk_full_text_uses_the_original_batch_selection() {
     use std::collections::HashMap;
@@ -73,6 +391,96 @@ async fn pk_full_text_uses_the_original_batch_selection() {
     assert!(empty.splits().is_empty());
     let future = view("scan.file-creation-time-millis", &i64::MAX.to_string());
     assert!(scan(&future).await.unwrap().splits().is_empty());
+
+    let result = scan(&tag_diff(&table).await).await;
+    assert!(matches!(result, Err(paimon::Error::Unsupported { .. })));
+}
+
+#[tokio::test]
+async fn pk_hybrid_full_text_respects_explicit_partitions_after_schema_change() {
+    use paimon::spec::SchemaChange;
+    use std::sync::Arc;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("pt", DataType::Int(IntType::new()))
+        .column("text", DataType::VarChar(VarCharType::string_type()))
+        .primary_key(["id"])
+        .partition_keys(["pt"])
+        .option("bucket", "1")
+        .option("deletion-vectors.enabled", "true")
+        .option("pk-full-text.index.columns", "text")
+        .option("global-index.search-mode", "fast")
+        .build()
+        .unwrap();
+    let table = table_with_schema(TableSchema::new(0, &schema)).await;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "pt",
+            Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+        ),
+        (
+            "text",
+            Arc::new(StringArray::from(vec!["alpha", "beta"])) as arrow_array::ArrayRef,
+        ),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let schema = table
+        .schema()
+        .apply_changes(vec![SchemaChange::set_option(
+            "read.batch-size".into(),
+            "128".into(),
+        )])
+        .unwrap();
+    persist_table_schema(table.file_io(), table.location(), &schema).await;
+    let table = table.copy_with_resolved_schema(schema, "main").unwrap();
+
+    for (partition, expected) in [(1, vec![]), (2, vec![2])] {
+        let predicate = PredicateBuilder::new(table.schema().fields())
+            .equal("pt", Datum::Int(partition))
+            .unwrap();
+        let mut search = table.new_hybrid_search_builder();
+        search
+            .add_full_text_route(
+                "text",
+                r#"{"match":{"query":"beta"}}"#,
+                1,
+                1.0,
+                Default::default(),
+            )
+            .unwrap()
+            .with_limit(1)
+            .with_partition_filter(predicate)
+            .unwrap();
+        let batches = search
+            .execute_read()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column_by_name("pt")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[tokio::test]
@@ -280,6 +688,60 @@ fn vector_index_batch(ids: Vec<i32>, values: Vec<Option<[f32; 2]>>) -> RecordBat
 async fn write_vector_range(table: &Table, ids: std::ops::Range<i32>) {
     let vectors = ids.clone().map(|id| Some([id as f32, 0.])).collect();
     write_batch(table, &vector_index_batch(ids.collect(), vectors)).await;
+}
+
+#[tokio::test]
+async fn pk_vector_rejects_tag_diff_before_reopening_expired_snapshots() -> paimon::Result<()> {
+    let table = vector_table_for_indexes(&[]).await;
+    write_vector_range(&table, 0..2).await;
+    let commit = table.new_write_builder().new_commit();
+    commit.truncate_table().await?;
+    let diff = tag_diff(&table).await;
+    write_vector_range(&table, 2..3).await;
+    table.snapshot_manager().delete_snapshot(2).await?;
+    let mut search = diff.new_vector_search_builder();
+    let scan = search.with_vector_column("embedding").new_scan()?;
+    let result = scan.plan().await;
+    assert!(matches!(result, Err(paimon::Error::Unsupported { .. })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pk_vector_selects_partitions_without_earlier_schemas() {
+    let vector_schema = vector_schema_for_indexes(&[]);
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("embedding", vector_schema.fields()[1].data_type().clone())
+        .column("pt", DataType::Int(IntType::new()))
+        .primary_key(["id"])
+        .partition_keys(["pt"])
+        .options(vector_schema.options().clone())
+        .build()
+        .unwrap();
+    // Only schema 1 is available, as on a branch created after evolution.
+    let table = table_with_schema(TableSchema::new(1, &schema)).await;
+    let vectors = vector_index_batch(vec![1, 2], vec![Some([1., 0.]), Some([0., 1.])]);
+    let batch = RecordBatch::try_from_iter([
+        ("id", vectors.column(0).clone()),
+        ("embedding", vectors.column(1).clone()),
+        ("pt", vectors.column(0).clone()),
+    ])
+    .unwrap();
+    write_batch(&table, &batch).await;
+    compact(&table).await;
+    let predicate = PredicateBuilder::new(table.schema().fields())
+        .equal("pt", Datum::Int(1))
+        .unwrap();
+    let mut search = table.new_vector_search_builder();
+    search
+        .with_vector_column("embedding")
+        .with_partition_filter(predicate)
+        .unwrap();
+    let plan = search.new_scan().unwrap().plan().await.unwrap();
+    assert!(matches!(plan.splits(),
+        [paimon::table::SearchScanSplit::PrimaryKey { data_split, .. }]
+            if data_split.partition().get_int(0).unwrap() == 1
+    ));
 }
 
 async fn seed_vector_history(table: &Table) -> paimon::spec::IndexManifestEntry {
@@ -1657,7 +2119,16 @@ async fn retained_history_publishes_new_pk_index_and_deletion_vectors_together()
     .await;
     compact(&table).await;
     let original = indexes(&table).await[0].clone();
-    let historical = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+    let historical = table
+        .copy_with_time_travel_strict(
+            [(
+                "scan.snapshot-id".into(),
+                latest(&table).await.id().to_string(),
+            )]
+            .into(),
+        )
+        .await
+        .unwrap();
     write_batch(&table, &make_batch(vec![42], vec![42000])).await;
     compact(&table).await;
     let active = indexes(&table).await;
@@ -2255,7 +2726,16 @@ async fn indexes_preserve_nulls_tombstones_file_order_and_incremental_history() 
             write_batch(&table, &batch).await;
             let first = compact(&table).await;
             assert!(first[0].files().len() > 1);
-            let historical = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+            let historical = table
+                .copy_with_time_travel_strict(
+                    [(
+                        "scan.snapshot-id".into(),
+                        latest(&table).await.id().to_string(),
+                    )]
+                    .into(),
+                )
+                .await
+                .unwrap();
             let original = indexes(&table).await;
             let source = PrimaryKeyIndexSourceMeta::from_global_index_meta(
                 original[0].index_file.global_index_meta.as_ref().unwrap(),
@@ -2408,7 +2888,16 @@ async fn compaction_retires_old_indexes_and_preserves_hash_and_deletion_vectors(
             .find(|e| e.index_file.index_type == "bitmap")
             .unwrap()
             .clone();
-        let old_snapshot = table.copy_with_pinned_snapshot(Some(&latest(&table).await));
+        let old_snapshot = table
+            .copy_with_time_travel_strict(
+                [(
+                    "scan.snapshot-id".into(),
+                    latest(&table).await.id().to_string(),
+                )]
+                .into(),
+            )
+            .await
+            .unwrap();
         write_batch(&table, &make_batch(vec![1, 2], vec![11, 22])).await;
         compact(&table).await;
         let active = indexes(&table).await;

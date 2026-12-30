@@ -82,10 +82,9 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         PredicateOperator::ArrayContainsAll => {
             return all_null != Some(true);
         }
-        PredicateOperator::EndsWith | PredicateOperator::Contains => {
-            // String min/max ordering carries no information about suffix /
-            // substring matches, so fail open.
-            return true;
+        PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+            // String bounds cannot exclude terms. Known all-null files cannot match.
+            return all_null != Some(true);
         }
         PredicateOperator::Between | PredicateOperator::NotBetween => {
             return between_may_match(
@@ -106,6 +105,8 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         | PredicateOperator::Gt
         | PredicateOperator::GtEq
         | PredicateOperator::StartsWith
+        | PredicateOperator::EndsWith
+        | PredicateOperator::Contains
         | PredicateOperator::Like => {}
     }
 
@@ -209,6 +210,20 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
                 None => true,
             }
         }
+        PredicateOperator::EndsWith | PredicateOperator::Contains => {
+            // Only equal bounds rule out a matching value between them.
+            if min_value != max_value {
+                return true;
+            }
+            let (Datum::String(value), Datum::String(pattern)) = (&min_value, literal) else {
+                return true;
+            };
+            if op == PredicateOperator::EndsWith {
+                value.ends_with(pattern)
+            } else {
+                value.contains(pattern)
+            }
+        }
         PredicateOperator::Like => {
             // Try to extract a literal prefix from the LIKE pattern (the
             // characters before the first unescaped wildcard). If we get one,
@@ -235,14 +250,14 @@ pub(crate) fn data_leaf_may_match<T: StatsAccessor>(
         }
         PredicateOperator::IsNull
         | PredicateOperator::IsNotNull
-        | PredicateOperator::EndsWith
-        | PredicateOperator::Contains
         | PredicateOperator::Between
         | PredicateOperator::NotBetween
         | PredicateOperator::ArrayContains
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => true,
     }
 }
@@ -287,6 +302,12 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
     match op {
         PredicateOperator::IsNull => return null_count == Some(row_count),
         PredicateOperator::IsNotNull => return null_count == Some(0),
+        // NOT(StartsWith) excludes NULLs, so only non-null rows need to share the prefix.
+        PredicateOperator::StartsWith => {
+            if null_count == Some(row_count) {
+                return true;
+            }
+        }
         _ => {
             if null_count != Some(0) {
                 return false;
@@ -372,10 +393,16 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
             let min_gt_high = matches!(min_value.partial_cmp(high), Some(Ordering::Greater));
             max_lt_low || min_gt_high
         }
+        PredicateOperator::StartsWith => match (&min_value, &max_value, literals.first()) {
+            // Strings sharing a prefix form a contiguous lexicographic range.
+            (Datum::String(min), Datum::String(max), Some(Datum::String(prefix))) => {
+                min.starts_with(prefix) && max.starts_with(prefix)
+            }
+            _ => false,
+        },
         PredicateOperator::IsNull
         | PredicateOperator::IsNotNull
         | PredicateOperator::NotIn
-        | PredicateOperator::StartsWith
         | PredicateOperator::EndsWith
         | PredicateOperator::Contains
         | PredicateOperator::Like
@@ -383,6 +410,8 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => false,
     }
 }
@@ -617,7 +646,9 @@ fn coerce_stats_datum_for_predicate(datum: Datum, predicate_data_type: &DataType
         | (datum @ Datum::Time(_), DataType::Time(_))
         | (datum @ Datum::Timestamp { .. }, DataType::Timestamp(_))
         | (datum @ Datum::LocalZonedTimestamp { .. }, DataType::LocalZonedTimestamp(_))
-        | (datum @ Datum::Decimal { .. }, DataType::Decimal(_)) => Some(datum),
+        | (datum @ (Datum::Decimal { .. } | Datum::Decimal256 { .. }), DataType::Decimal(_)) => {
+            Some(datum)
+        }
         (Datum::TinyInt(value), DataType::SmallInt(_)) => Some(Datum::SmallInt(value as i16)),
         (Datum::TinyInt(value), DataType::Int(_)) => Some(Datum::Int(value as i32)),
         (Datum::TinyInt(value), DataType::BigInt(_)) => Some(Datum::Long(value as i64)),
@@ -632,7 +663,7 @@ fn coerce_stats_datum_for_predicate(datum: Datum, predicate_data_type: &DataType
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spec::{BinaryType, DoubleType, IntType, VarCharType};
+    use crate::spec::{BinaryType, DoubleType, IntType, PredicateBuilder, VarCharType};
 
     struct MockStats {
         row_count: i64,
@@ -711,10 +742,93 @@ mod tests {
     }
 
     #[test]
-    fn ends_with_and_contains_fall_open() {
-        let stats = string_stats("aaa", "zzz");
-        assert!(run(PredicateOperator::EndsWith, "foo", &stats));
-        assert!(run(PredicateOperator::Contains, "foo", &stats));
+    fn ends_with_and_contains_prune_only_single_values() {
+        for (op, pattern) in [
+            (PredicateOperator::EndsWith, "east"),
+            (PredicateOperator::Contains, "-eas"),
+        ] {
+            assert!(run(op, pattern, &string_stats("app-east", "app-east")));
+            assert!(!run(op, pattern, &string_stats("app-west", "app-west")));
+            assert!(!run(op, pattern, &string_stats("", "")));
+            assert!(run(op, "", &string_stats("", "")));
+            // Neither bound matches, but the range includes "app-east".
+            assert!(run(op, pattern, &string_stats("app-a", "app-z")));
+        }
+    }
+
+    #[test]
+    fn not_starts_with_prunes_only_a_shared_prefix() {
+        let fields = [DataField::new(0, "sku".into(), varchar())];
+        let pb = PredicateBuilder::new(&fields);
+        let may_match = |prefix: &str, min, max| {
+            let predicate =
+                Predicate::negate(pb.starts_with("sku", Datum::String(prefix.into())).unwrap());
+            predicates_may_match_with_schema(
+                &[predicate],
+                &string_stats(min, max),
+                &[Some(0)],
+                &fields,
+            )
+        };
+        assert!(!may_match("K4", "K4A42", "K4B43"));
+        assert!(!may_match("K4", "K4", "K4"));
+        assert!(!may_match("京", "京东", "京都"));
+        assert!(may_match("K4", "K3", "K4B43"));
+        assert!(may_match("K4", "K4A42", "K5"));
+        assert!(may_match("K4", "K3", "K5"));
+        assert!(may_match("K4", "K4B43", "K4A42"));
+    }
+
+    #[test]
+    fn string_predicates_handle_nulls_and_missing_bounds() {
+        let fields = [DataField::new(0, "s".into(), varchar())];
+        let pb = PredicateBuilder::new(&fields);
+        for predicate in [
+            pb.ends_with("s", Datum::String("east".into())).unwrap(),
+            pb.contains("s", Datum::String("-eas".into())).unwrap(),
+            Predicate::negate(pb.starts_with("s", Datum::String("K4".into())).unwrap()),
+        ] {
+            let may_match = |stats: &MockStats| {
+                predicates_may_match_with_schema(
+                    std::slice::from_ref(&predicate),
+                    stats,
+                    &[Some(0)],
+                    &fields,
+                )
+            };
+            let mut stats = string_stats("K4-west", "K4-west");
+            for null_count in [Some(1), None] {
+                stats.null_count = null_count;
+                assert!(!may_match(&stats), "{predicate}");
+            }
+            let min = stats.min.take();
+            assert!(may_match(&stats), "{predicate}");
+            stats.min = min;
+            stats.max = None;
+            assert!(may_match(&stats), "{predicate}");
+            stats.min = None;
+            assert!(may_match(&stats), "{predicate}");
+            stats.null_count = Some(stats.row_count);
+            assert!(!may_match(&stats), "{predicate}");
+        }
+    }
+
+    #[test]
+    fn text_match_prunes_only_known_all_null_files() {
+        let data_type = varchar();
+        let literals = [Datum::String("zulu".into()), Datum::String("{}".into())];
+        for op in [PredicateOperator::MatchAny, PredicateOperator::MatchAll] {
+            for (null_count, may_match) in [(Some(10), false), (Some(9), true), (None, true)] {
+                let stats = MockStats {
+                    null_count,
+                    ..string_stats("alpha zulu", "beta zulu")
+                };
+                assert_eq!(
+                    data_leaf_may_match(0, &data_type, &data_type, op, &literals, &stats),
+                    may_match
+                );
+            }
+        }
     }
 
     #[test]

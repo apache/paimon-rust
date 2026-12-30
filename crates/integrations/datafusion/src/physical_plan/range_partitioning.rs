@@ -23,7 +23,7 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::{ScalarValue, SplitPoint};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{LexOrdering, Partitioning, PhysicalSortExpr, RangePartitioning};
-use paimon::spec::{BinaryRow, DataField};
+use paimon::spec::{BinaryRow, DataField, MergeEngine};
 use paimon::table::Table;
 use paimon::DataSplit;
 
@@ -54,18 +54,18 @@ pub(super) fn range_partitioned_splits(
         return None;
     }
 
-    // Native PK value aggregation can change non-key partition columns. Those
-    // values can remain in files even after the merge engine is changed, so the
-    // current engine alone cannot prove range membership. Full PK columns are
-    // immutable; format-table readers reconstruct partition columns from splits.
+    // File readers restore split values before merging. A read-time merge
+    // can still aggregate a non-key column or clear a nullable sequence key.
     let primary_keys = table.schema().primary_keys();
     if !options.is_format_table()
         && !primary_keys.is_empty()
-        && table
-            .schema()
-            .partition_keys()
-            .iter()
-            .any(|key| !primary_keys.contains(key))
+        && matches!(
+            options.merge_engine().ok()?,
+            MergeEngine::Aggregation | MergeEngine::PartialUpdate
+        )
+        && fields.iter().any(|field| {
+            field.data_type().is_nullable() || !primary_keys.iter().any(|key| key == field.name())
+        })
     {
         return None;
     }
@@ -181,6 +181,7 @@ fn supported_type(data_type: &DataType) -> bool {
             | DataType::Date32
             | DataType::Time32(TimeUnit::Millisecond)
             | DataType::Decimal128(_, _)
+            | DataType::Decimal256(_, _)
     )
 }
 

@@ -18,14 +18,66 @@
 //! Mirrors Java [Partition](https://github.com/apache/paimon/blob/release-1.4/paimon-api/src/main/java/org/apache/paimon/partition/Partition.java)
 //! and its [PartitionStatistics](https://github.com/apache/paimon/blob/release-1.4/paimon-api/src/main/java/org/apache/paimon/partition/PartitionStatistics.java) base.
 
+use super::{BinaryRow, PartitionComputer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// A partition row and its physical file statistics, as returned by TableScan.
+#[derive(Debug, Clone)]
+pub struct PartitionEntry {
+    pub partition: BinaryRow,
+    pub record_count: i64,
+    pub file_size_in_bytes: i64,
+    pub file_count: i64,
+    /// Epoch instant, matching Java DataFileMeta.creationTimeEpochMillis.
+    pub last_file_creation_time: Option<i64>,
+    pub total_buckets: i32,
+}
+
+impl Default for PartitionEntry {
+    fn default() -> Self {
+        Self {
+            partition: BinaryRow::from_datums(&[]),
+            record_count: 0,
+            file_size_in_bytes: 0,
+            file_count: 0,
+            last_file_creation_time: None,
+            total_buckets: 0,
+        }
+    }
+}
+
+impl PartitionEntry {
+    pub(crate) fn to_partition<S: FromIterator<(String, String)>>(
+        &self,
+        computer: &PartitionComputer,
+    ) -> crate::Result<Partition<S>> {
+        let spec = computer
+            .generate_part_values(&self.partition)?
+            .into_iter()
+            .collect();
+        Ok(Partition {
+            spec,
+            record_count: self.record_count,
+            file_size_in_bytes: self.file_size_in_bytes,
+            file_count: self.file_count,
+            last_file_creation_time: self.last_file_creation_time.unwrap_or(0),
+            total_buckets: self.total_buckets,
+            done: false,
+            created_at: None,
+            created_by: None,
+            updated_at: None,
+            updated_by: None,
+            options: None,
+        })
+    }
+}
 
 /// A partition with aggregate statistics and audit metadata, as tracked by the catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Partition {
-    pub spec: HashMap<String, String>,
+pub struct Partition<S = HashMap<String, String>> {
+    pub spec: S,
     /// Statistics are optional on the wire: one the catalog leaves out was never reported, so it
     /// reads as [`Self::UNKNOWN`] rather than as an exact zero.
     #[serde(default = "unknown_statistic")]

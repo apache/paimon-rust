@@ -29,8 +29,8 @@ use std::sync::{
 
 use crate::io::FileIO;
 use crate::spec::{
-    bucket_dir_name, BinaryRow, CoreOptions, DataField, DataFileMeta, IndexManifest, Manifest,
-    ManifestEntry, ManifestFileMeta, PartitionComputer,
+    bucket_dir_name, with_index_manifest_path, BinaryRow, CoreOptions, DataField, DataFileMeta,
+    IndexManifest, Manifest, ManifestEntry, ManifestFileMeta, PartitionComputer,
 };
 use crate::table::{BranchManager, RESTEnv, SnapshotManager, Table, TagManager};
 use futures::future::try_join_all;
@@ -710,13 +710,20 @@ async fn try_stat_file_size(file_io: &FileIO, path: &str) -> crate::Result<i64> 
     }
 }
 
-/// Read an index manifest file. Returns (entries, file_size_in_bytes).
+/// Read an index manifest file without decoding deletion-vector ranges.
+/// Returns (entries, file_size_in_bytes).
 async fn try_read_index_manifest_with_size(
     file_io: &FileIO,
     path: &str,
 ) -> crate::Result<(Vec<crate::spec::IndexManifestEntry>, i64)> {
-    match IndexManifest::read_with_size(file_io, path).await {
-        Ok(result) => Ok(result),
+    let input_file = file_io.new_input(path)?;
+    match input_file.read().await {
+        Ok(content) => {
+            let size = content.len() as i64;
+            let entries = IndexManifest::read_from_bytes_projected(&content, false, false)
+                .map_err(|err| with_index_manifest_path(path, err))?;
+            Ok((entries, size))
+        }
         Err(crate::Error::IoUnexpected { ref source, .. })
             if source.kind() == opendal::ErrorKind::NotFound =>
         {
@@ -1028,6 +1035,22 @@ mod tests {
             .write(Bytes::from(content.to_string()))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_index_manifest_reports_its_path() {
+        let io = test_file_io();
+        let path = "memory:/referenced_files/manifest/index-manifest-123";
+        write_test_file(&io, path, "broken").await;
+
+        let err = try_read_index_manifest_with_size(&io, path)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::UnexpectedError { message, .. }
+                if message.contains(path) && message.contains("magic")),
+            "{err}"
+        );
     }
 
     #[tokio::test]

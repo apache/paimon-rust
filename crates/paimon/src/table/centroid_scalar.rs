@@ -15,10 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Scalar predicates over the Bitmap files of a centroid row-ID range.
+//! Scalar predicates over the Bitmap and Full Text files of a centroid row-ID range.
 
 use super::bitmap_global_index_reader::BitmapGlobalIndexReader;
-use super::centroid_index::{self, Batch, Generation};
+use super::centroid_index::{self, Batch, Descriptor, Generation, ScalarKind};
+use super::full_text_index_adapter::FullTextFilter;
 use crate::btree::key_serde::normalize_key_literal;
 use crate::io::index_cache::IndexReadContext;
 use crate::spec::{
@@ -33,14 +34,30 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub(super) enum BitmapPredicate {
+pub(super) enum ScalarPredicate {
     Leaf(i32, DataType, PredicateOperator, Vec<Datum>),
     And(Vec<Self>),
     Or(Vec<Self>),
 }
 
-impl BitmapPredicate {
-    fn bind(predicate: &Predicate, fields: &[DataField], allowed: &[i32]) -> Option<Self> {
+enum ScalarReader {
+    Bitmap(BitmapGlobalIndexReader),
+    FullText(FullTextFilter),
+}
+
+impl ScalarPredicate {
+    /// The union of a Bitmap's null and non-null postings contains exactly
+    /// the encoded positions of the vectors in this batch.
+    pub(super) fn all_positions(field: &DataField) -> Self {
+        Self::Or(
+            [PredicateOperator::IsNull, PredicateOperator::IsNotNull]
+                .into_iter()
+                .map(|op| Self::Leaf(field.id(), field.data_type().clone(), op, vec![]))
+                .collect(),
+        )
+    }
+
+    fn bind(predicate: &Predicate, fields: &[DataField], group: &Generation<'_>) -> Option<Self> {
         match predicate {
             Predicate::Leaf {
                 column,
@@ -50,22 +67,45 @@ impl BitmapPredicate {
                 literals,
             } => {
                 let field = fields.get(*index)?;
-                if field.name() != column
-                    || !field.data_type().equals_ignore_nullable(data_type)
-                    || !allowed.contains(&field.id())
-                {
+                if field.name() != column || !field.data_type().equals_ignore_nullable(data_type) {
+                    return None;
+                }
+                let kind = group.scalar_fields.get(&field.id())?;
+                if (*kind == ScalarKind::FullText) != op.is_text_match() {
                     return None;
                 }
                 let values = match op {
+                    PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+                        if !matches!(data_type, DataType::Char(_) | DataType::VarChar(_)) {
+                            return None;
+                        }
+                        let (_, options) = crate::ftindex::term_match_literals(literals).ok()?;
+                        // Excluding rows is safe only if every batch used the query analyzer.
+                        for batch in group.batches.values() {
+                            let file = &batch.scalars.get(&field.id())?.index_file;
+                            let payload = Descriptor::parse(file).ok()??.payload?;
+                            if crate::ftindex::build_options_json(payload)? != options {
+                                return None;
+                            }
+                        }
+                        literals.clone()
+                    }
                     PredicateOperator::IsNull | PredicateOperator::IsNotNull
                         if literals.is_empty() =>
                     {
                         vec![]
                     }
-                    PredicateOperator::Eq if literals.len() == 1 => {
+                    PredicateOperator::NotEq | PredicateOperator::NotIn
+                        if matches!(data_type, DataType::Float(_) | DataType::Double(_)) =>
+                    {
+                        return None;
+                    }
+                    PredicateOperator::Eq | PredicateOperator::NotEq if literals.len() == 1 => {
                         equality_literals(data_type, literals)?
                     }
-                    PredicateOperator::In => equality_literals(data_type, literals)?,
+                    PredicateOperator::In | PredicateOperator::NotIn => {
+                        equality_literals(data_type, literals)?
+                    }
                     _ => return None,
                 };
                 Some(Self::Leaf(
@@ -78,7 +118,7 @@ impl BitmapPredicate {
             Predicate::And(children) | Predicate::Or(children) if !children.is_empty() => {
                 let bound = children
                     .iter()
-                    .map(|child| Self::bind(child, fields, allowed))
+                    .map(|child| Self::bind(child, fields, group))
                     .collect::<Option<Vec<_>>>()?;
                 Some(if matches!(predicate, Predicate::And(_)) {
                     Self::And(bound)
@@ -148,22 +188,13 @@ impl BitmapPredicate {
         predicate: &Predicate,
         catalog_schema: &mut Option<TableSchema>,
     ) -> Result<Option<Self>> {
-        let allowed = group
-            .router
-            .index_file
-            .global_index_meta
-            .as_ref()
-            .unwrap()
-            .extra_field_ids
-            .as_deref()
-            .unwrap_or_default();
-        let Some(bound) = Self::bind(predicate, table.schema().fields(), allowed) else {
+        let Some(bound) = Self::bind(predicate, table.schema().fields(), group) else {
             return Ok(None);
         };
         let schemas: HashSet<_> = group
             .batches
             .values()
-            .filter_map(|batch| batch.bitmap_schema_id)
+            .filter_map(|batch| batch.scalar_schema_id)
             .collect();
         if schemas.is_empty() {
             return Ok(None);
@@ -188,12 +219,12 @@ impl BitmapPredicate {
     ) -> Result<RoaringTreemap> {
         let context = table.file_io().global_index_cache.context();
         let rows = self
-            .evaluate(table, &batch.bitmaps, &mut HashMap::new(), &context)
+            .evaluate(table, &batch.scalars, &mut HashMap::new(), &context)
             .await?;
         let count = rows.len();
         if count > batch.vector_count {
             return Err(centroid_index::invalid(
-                "Centroid bitmap contains invalid row IDs",
+                "Centroid scalar index contains invalid row IDs",
             ));
         }
         if count != 0 {
@@ -206,7 +237,9 @@ impl BitmapPredicate {
                 .map(|range| rows.range_cardinality(range))
                 .sum::<u64>();
             if covered != count {
-                return Err(centroid_index::invalid("Invalid centroid Bitmap position"));
+                return Err(centroid_index::invalid(
+                    "Invalid centroid scalar index position",
+                ));
             }
         }
         Ok(rows)
@@ -216,7 +249,7 @@ impl BitmapPredicate {
         &'a self,
         table: &'a Table,
         files: &'a BTreeMap<i32, &IndexManifestEntry>,
-        readers: &'a mut HashMap<i32, BitmapGlobalIndexReader>,
+        readers: &'a mut HashMap<i32, ScalarReader>,
         context: &'a IndexReadContext,
     ) -> BoxFuture<'a, Result<RoaringTreemap>> {
         Box::pin(async move {
@@ -228,7 +261,7 @@ impl BitmapPredicate {
                             let file = &files
                                 .get(field)
                                 .ok_or_else(|| {
-                                    centroid_index::invalid("Missing centroid bitmap field")
+                                    centroid_index::invalid("Missing centroid scalar field")
                                 })?
                                 .index_file;
                             let path = IndexFileLocation::Global {
@@ -236,32 +269,46 @@ impl BitmapPredicate {
                             }
                             .resolve(&file.file_name, file.external_path.as_deref());
                             let size = u64::try_from(file.file_size).map_err(|_| {
-                                centroid_index::invalid("Invalid centroid bitmap file size")
+                                centroid_index::invalid("Invalid centroid scalar file size")
                             })?;
                             let input = table
                                 .file_io()
                                 .new_input(&path)?
                                 .reader_with_size(size)
                                 .await?;
-                            entry.insert(
-                                BitmapGlobalIndexReader::open_with_context(
-                                    Box::new(input),
-                                    size,
-                                    context,
+                            entry.insert(if op.is_text_match() {
+                                ScalarReader::FullText(
+                                    FullTextFilter::open(Box::new(input), file.file_name.clone())
+                                        .await?,
                                 )
-                                .await
-                                .map_err(bitmap_error)?,
-                            )
+                            } else {
+                                ScalarReader::Bitmap(
+                                    BitmapGlobalIndexReader::open_with_context(
+                                        Box::new(input),
+                                        size,
+                                        context,
+                                    )
+                                    .await
+                                    .map_err(bitmap_error)?,
+                                )
+                            })
                         }
                     };
-                    reader
-                        .query(*op, literals, data_type)
-                        .await
-                        .map_err(bitmap_error)
+                    match reader {
+                        ScalarReader::Bitmap(reader) => reader
+                            .query(*op, literals, data_type)
+                            .await
+                            .map_err(bitmap_error),
+                        ScalarReader::FullText(reader) => {
+                            reader
+                                .filter(vec![crate::ftindex::term_match_query(*op, literals)?])
+                                .await
+                        }
+                    }
                 }
                 Self::And(children) | Self::Or(children) => {
                     let (first, rest) = children.split_first().ok_or_else(|| {
-                        centroid_index::invalid("Empty centroid bitmap predicate")
+                        centroid_index::invalid("Empty centroid scalar predicate")
                     })?;
                     let mut rows = first.evaluate(table, files, readers, context).await?;
                     let intersection = matches!(self, Self::And(_));
@@ -420,7 +467,7 @@ mod tests {
                         global_index_meta: None,
                     },
                 });
-                predicates.push(BitmapPredicate::Leaf(
+                predicates.push(ScalarPredicate::Leaf(
                     field,
                     data_type.clone(),
                     PredicateOperator::Eq,
@@ -433,7 +480,7 @@ mod tests {
                 .map(|(i, e)| (i as i32, e))
                 .collect::<BTreeMap<_, _>>();
             let mut readers = HashMap::new();
-            let matches = BitmapPredicate::Or(predicates)
+            let matches = ScalarPredicate::Or(predicates)
                 .evaluate(
                     &table,
                     &files,
@@ -446,7 +493,10 @@ mod tests {
             assert_eq!(readers.len(), cols.len());
             let pools = readers
                 .values()
-                .map(BitmapGlobalIndexReader::test_content_pool)
+                .map(|reader| match reader {
+                    ScalarReader::Bitmap(reader) => reader.test_content_pool(),
+                    ScalarReader::FullText(_) => unreachable!(),
+                })
                 .collect::<HashMap<usize, usize>>();
             let total: usize = pools.values().sum();
             assert_eq!(pools.len(), 1);
@@ -521,7 +571,7 @@ mod tests {
         options.set("token", "test-token");
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let predicate =
-            BitmapPredicate::Leaf(0, data_type, PredicateOperator::Eq, vec![Datum::Int(1)]);
+            ScalarPredicate::Leaf(0, data_type, PredicateOperator::Eq, vec![Datum::Int(1)]);
         // A loaded handle can be older after evolution or newer after rollback.
         for loaded_id in [0, 2] {
             let mut loaded = response.clone();

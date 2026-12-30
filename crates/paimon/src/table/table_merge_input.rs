@@ -77,7 +77,12 @@ impl MergeInput {
         })
     }
 
-    pub async fn read(table: &Table, columns: &HashSet<String>) -> crate::Result<Self> {
+    pub async fn read(
+        table: &Table,
+        head: Option<super::ReadSnapshot>,
+        full_scan: bool,
+        columns: &HashSet<String>,
+    ) -> crate::Result<Self> {
         if table.is_format_table() {
             return Err(crate::Error::Unsupported {
                 message: "MERGE table sources require a Paimon table".into(),
@@ -110,8 +115,14 @@ impl MergeInput {
             .collect::<Vec<_>>();
         // Plan the source once with its own scan options. Authorize the whole
         // source before projecting the columns used by the merge.
-        let plan = table.new_read_builder().new_scan().plan_all().await?;
         let mut builder = table.new_read_builder();
+        if let Some(head) = head {
+            builder.with_snapshot(head);
+        }
+        if full_scan {
+            builder.with_full_scan();
+        }
+        let plan = builder.new_scan().plan_all().await?;
         builder.with_projection(&names)?;
         let read = builder.new_read()?.for_update();
         if plan.splits().is_empty() {

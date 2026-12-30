@@ -231,8 +231,16 @@ pub fn to_py_err(err: paimon::Error) -> PyErr {
     let exception = match err {
         // Unimplemented scan semantics: distinct from malformed input so upper
         // layers can catch NotImplementedError and decide on a fallback.
+        paimon::Error::WriterAlreadyStarted { .. } => PyRuntimeError::new_err(err.to_string()),
+        paimon::Error::WriteSchemaMismatch { .. } => PyValueError::new_err(format!(
+            "Input schema isn't consistent with table schema and write cols. {err}"
+        )),
         paimon::Error::Unsupported { .. } => PyNotImplementedError::new_err(err.to_string()),
         paimon::Error::CommitConflict { .. } => PyRuntimeError::new_err(err.to_string()),
+        paimon::Error::DataInvalid {
+            message,
+            source: None,
+        } => PyValueError::new_err(message),
         _ => PyValueError::new_err(err.to_string()),
     };
     with_diagnostic_code(exception, diagnostic_code)
@@ -277,6 +285,21 @@ fn with_diagnostic_code(exception: PyErr, diagnostic_code: Option<&str>) -> PyEr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validation_errors_keep_the_message_without_an_empty_source() {
+        Python::attach(|py| {
+            let error = to_py_err(paimon::Error::DataInvalid {
+                message: "Invalid scan range".into(),
+                source: None,
+            });
+            assert!(error.is_instance_of::<PyValueError>(py));
+            assert_eq!(
+                error.value(py).str().unwrap().to_string(),
+                "Invalid scan range"
+            );
+        });
+    }
 
     #[test]
     fn global_index_conflicts_are_not_retryable_row_id_rewrites() {

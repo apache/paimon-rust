@@ -34,6 +34,7 @@ use std::sync::{Arc, RwLock};
 #[derive(Clone)]
 pub struct VectorSearchBuilder<'a> {
     table: Cow<'a, Table>,
+    snapshot: Option<super::ReadSnapshot>,
     config: Arc<RwLock<VectorSearchConfig>>,
 }
 
@@ -55,6 +56,7 @@ impl<'a> VectorSearchBuilder<'a> {
     pub(crate) fn new(table: &'a Table) -> Self {
         Self {
             table: Cow::Borrowed(table),
+            snapshot: None,
             config: Arc::new(RwLock::new(VectorSearchConfig::default())),
         }
     }
@@ -62,6 +64,7 @@ impl<'a> VectorSearchBuilder<'a> {
     pub(crate) fn from_owned(table: Arc<Table>) -> VectorSearchBuilder<'static> {
         VectorSearchBuilder {
             table: Cow::Owned(table.as_ref().clone()),
+            snapshot: None,
             config: Arc::new(RwLock::new(VectorSearchConfig::default())),
         }
     }
@@ -70,8 +73,14 @@ impl<'a> VectorSearchBuilder<'a> {
     pub fn into_owned(self) -> VectorSearchBuilder<'static> {
         VectorSearchBuilder {
             table: Cow::Owned(self.table.into_owned()),
+            snapshot: self.snapshot,
             config: self.config,
         }
+    }
+
+    pub fn with_snapshot(&mut self, snapshot: Option<&crate::spec::Snapshot>) -> &mut Self {
+        self.snapshot = Some(super::ReadSnapshot::new(snapshot));
+        self
     }
 
     pub fn with_vector_column(&mut self, name: &str) -> &mut Self {
@@ -186,7 +195,10 @@ impl<'a> VectorSearchBuilder<'a> {
             config.row_range.as_ref(),
             None,
         )
-        .map(|scan| scan.with_options(&config.options, config.distance_range.is_some()))
+        .map(|scan| {
+            scan.with_selection(self.snapshot.clone())
+                .with_options(&config.options, config.distance_range.is_some())
+        })
     }
 
     /// Create an owned reader; query errors are reported before planning.

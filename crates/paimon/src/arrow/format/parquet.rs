@@ -1105,25 +1105,13 @@ impl FormatFileReader for ParquetFormatReader {
             crate::arrow::residual::widen_scan_fields(read_fields, predicates)
         };
 
-        // A format table has a logical schema but its files can omit nullable
-        // fields. Only pad columns absent from the physical schema. A column
-        // omitted by a bad projection must still trip the residual guard.
-        let mut missing = Vec::new();
-        if !all_enforced {
-            for field in &scan_fields {
-                if !is_row_tracking_column(field.name())
-                    && batch_stream_builder
-                        .schema()
-                        .index_of(field.name())
-                        .is_err()
-                {
-                    missing.push(
-                        crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?
-                            .with_nullable(true),
-                    );
-                }
-            }
-        }
+        let missing = if all_enforced {
+            Vec::new()
+        } else {
+            crate::arrow::residual::missing_scan_fields(&scan_fields, |name| {
+                batch_stream_builder.schema().index_of(name).is_ok()
+            })?
+        };
 
         // Build the MAP plan before the projection mask: a selected-key MAP
         // can then decode only __field_mapping plus the direct/overflow
@@ -1271,7 +1259,10 @@ impl FormatFileReader for ParquetFormatReader {
             .unwrap_or(1);
         let selected_row_groups = (runtime_pruning
             || self.read_budget.as_ref().is_some_and(|budget| {
-                row_group_parallelism > 1 || budget.diagnostics_enabled() || budget.has_resources()
+                row_group_parallelism > 1
+                    || budget.diagnostics_enabled()
+                    || budget.has_resources()
+                    || (combined_selection.is_some() && budget.has_split_output_budget())
             }))
         .then(|| {
             let budget = self.read_budget.as_ref();
@@ -1309,6 +1300,21 @@ impl FormatFileReader for ParquetFormatReader {
             }
             selected_row_groups
         });
+        if let Some(budget) = &self.read_budget {
+            let metadata = batch_stream_builder.metadata();
+            // A partially selected group can still decode its entire string column.
+            budget
+                .reserve_split_output(|| match &selected_row_groups {
+                    Some(groups) => projected_byte_array_bytes(
+                        groups
+                            .iter()
+                            .map(|(index, _, _)| metadata.row_group(*index)),
+                        &memory_mask,
+                    ),
+                    None => projected_byte_array_bytes(metadata.row_groups(), &memory_mask),
+                })
+                .await?;
+        }
         if row_group_parallelism > 1 {
             let selected_row_groups =
                 selected_row_groups.expect("parallel row-group reads need a selection plan");
@@ -1467,8 +1473,11 @@ impl FormatFileReader for ParquetFormatReader {
                             None => batch,
                         };
                         let batch = match &residual {
-                            Some(predicates) => crate::arrow::residual::filter_record_batch_by_predicates(
-                                pad_missing_columns(batch, &missing)?, predicates, &scan_fields,
+                            Some(predicates) => crate::arrow::residual::filter_record_batch_with_missing_columns(
+                                batch,
+                                predicates,
+                                &scan_fields,
+                                &missing,
                             )?,
                             None => batch,
                         };
@@ -1512,34 +1521,15 @@ impl FormatFileReader for ParquetFormatReader {
                 Some(plan) => plan.assemble_batch(&batch)?,
                 None => batch,
             };
-            crate::arrow::residual::filter_record_batch_by_predicates(
-                pad_missing_columns(batch, &missing)?,
+            crate::arrow::residual::filter_record_batch_with_missing_columns(
+                batch,
                 &residual_predicates,
                 &scan_fields,
+                &missing,
             )
         });
         Ok(stream.boxed())
     }
-}
-
-fn pad_missing_columns(
-    batch: RecordBatch,
-    missing: &[arrow_schema::Field],
-) -> crate::Result<RecordBatch> {
-    if missing.is_empty() {
-        return Ok(batch);
-    }
-    let (schema, mut columns, rows) = batch.into_parts();
-    let mut fields = schema.fields().to_vec();
-    for field in missing {
-        fields.push(Arc::new(field.clone()));
-        columns.push(arrow_array::new_null_array(field.data_type(), rows));
-    }
-    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
-    RecordBatch::try_new(Arc::new(schema), columns).map_err(|error| Error::DataInvalid {
-        message: format!("Failed to pad missing Parquet columns: {error}"),
-        source: Some(Box::new(error)),
-    })
 }
 
 /// Shredded object-field residuals (`typed_value.<key>.value`) that every row group's
@@ -1757,6 +1747,41 @@ fn read_type_projection_mask(
     let leaves = (0..parquet_schema.num_columns())
         .filter(|&leaf| selected.contains(parquet_schema.column(leaf).path().parts()));
     ProjectionMask::leaves(parquet_schema, leaves)
+}
+
+// A batch can span row groups. Summing all selected groups can give a large
+// split exclusive access even when the decoder reads one group at a time.
+// Dictionary pages may store a repeated string just once. Count the
+// expanded values and offsets, treating missing size statistics as exclusive.
+fn projected_byte_array_bytes<'a>(
+    groups: impl IntoIterator<Item = &'a RowGroupMetaData>,
+    projection: &ProjectionMask,
+) -> u64 {
+    let mut bytes = 0u64;
+    for group in groups {
+        for (index, column) in group.columns().iter().enumerate() {
+            if !projection.leaf_included(index)
+                || column.column_type() != parquet::basic::Type::BYTE_ARRAY
+            {
+                continue;
+            }
+            let Ok(values) = u64::try_from(column.num_values()) else {
+                return u64::MAX;
+            };
+            if values == 0 {
+                continue;
+            }
+            let Some(raw) = column
+                .unencoded_byte_array_data_bytes()
+                .and_then(|n| u64::try_from(n).ok())
+            else {
+                return u64::MAX;
+            };
+            let offsets = values.saturating_add(1).saturating_mul(4);
+            bytes = bytes.saturating_add(raw).saturating_add(offsets);
+        }
+    }
+    bytes
 }
 
 fn projected_row_group_bytes(row_group: &RowGroupMetaData, projection: &ProjectionMask) -> u64 {
@@ -2135,7 +2160,10 @@ fn parquet_row_filter_literals_supported(
     file_data_type: &DataType,
 ) -> crate::Result<bool> {
     match op {
-        PredicateOperator::IsNaN | PredicateOperator::BBoxIntersects => Ok(false),
+        PredicateOperator::IsNaN
+        | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll => Ok(false),
         PredicateOperator::IsNull | PredicateOperator::IsNotNull => Ok(true),
         PredicateOperator::Eq
         | PredicateOperator::NotEq
@@ -2990,20 +3018,12 @@ fn parquet_stats_to_datum(
         (ParquetStatistics::Int32(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
                 .copied()
-                .map(|unscaled| Datum::Decimal {
-                    unscaled: unscaled as i128,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|unscaled| Datum::decimal(unscaled.into(), d))
         }
         (ParquetStatistics::Int64(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
                 .copied()
-                .map(|unscaled| Datum::Decimal {
-                    unscaled: unscaled as i128,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|unscaled| Datum::decimal(unscaled.into(), d))
         }
         (ParquetStatistics::Int64(stats), DataType::Timestamp(ts)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
@@ -3043,21 +3063,13 @@ fn parquet_stats_to_datum(
         }
         (ParquetStatistics::ByteArray(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
-                .and_then(|value| signed_be_bytes_to_i128(value.data()))
-                .map(|unscaled| Datum::Decimal {
-                    unscaled,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|value| crate::common::decimal::decode_decimal256(value.data()))
+                .and_then(|unscaled| Datum::decimal(unscaled, d))
         }
         (ParquetStatistics::FixedLenByteArray(stats), DataType::Decimal(d)) => {
             exact_parquet_value(is_min, stats.min_opt(), stats.max_opt())
-                .and_then(|value| signed_be_bytes_to_i128(value.data()))
-                .map(|unscaled| Datum::Decimal {
-                    unscaled,
-                    precision: d.precision(),
-                    scale: d.scale(),
-                })
+                .and_then(|value| crate::common::decimal::decode_decimal256(value.data()))
+                .and_then(|unscaled| Datum::decimal(unscaled, d))
         }
         _ => None,
     }
@@ -3081,16 +3093,6 @@ fn timestamp_datum_from_parquet_i64(
     } else {
         Some(Datum::Timestamp { millis, nanos })
     }
-}
-
-fn signed_be_bytes_to_i128(bytes: &[u8]) -> Option<i128> {
-    if bytes.is_empty() || bytes.len() > 16 {
-        return None;
-    }
-    let sign_extend = if bytes[0] & 0x80 == 0 { 0 } else { 0xff };
-    let mut padded = [sign_extend; 16];
-    padded[16 - bytes.len()..].copy_from_slice(bytes);
-    Some(i128::from_be_bytes(padded))
 }
 
 fn exact_parquet_value<'a, T>(
@@ -4615,6 +4617,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn split_output_counts_expanded_strings_only_for_selected_leaves() {
+        use super::{projected_byte_array_bytes, ProjectionMask};
+        let value = "x".repeat(4096);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1; 128])) as arrow_array::ArrayRef,
+            ),
+            (
+                "caption",
+                Arc::new(StringArray::from(vec![value.as_str(); 128])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let meta = load_metadata_with_page_index(&data, false);
+        let ids = ProjectionMask::leaves(meta.file_metadata().schema_descr(), [0]);
+        assert_eq!(projected_byte_array_bytes(meta.row_groups(), &ids), 0);
+        assert!(meta.row_group(0).column(1).uncompressed_size() < 128 * 4096);
+        assert_eq!(
+            projected_byte_array_bytes(meta.row_groups(), &ProjectionMask::all()),
+            128 * 4096 + 129 * 4
+        );
+        let column = meta.row_group(0).column(1);
+        for (values, size, expected) in
+            [(0, None, 0), (128, None, u64::MAX), (-1, Some(1), u64::MAX)]
+        {
+            let mut group = meta.row_group(0).clone();
+            group.columns_mut()[1] = column
+                .clone()
+                .into_builder()
+                .set_num_values(values)
+                .set_unencoded_byte_array_data_bytes(size)
+                .build()
+                .unwrap();
+            assert_eq!(
+                projected_byte_array_bytes([&group], &ProjectionMask::all()),
+                expected
+            );
+        }
+
+        let pool = ReadBudget::split_output_pool();
+        let capacity = pool.available_permits();
+        let held = Arc::new(ReadBudget::default().for_split(pool.clone()));
+        let reader = ParquetFormatReader::with_read_budget(held.clone());
+        let size = data.len() as u64;
+        let mut stream = reader
+            .read_batch_stream(
+                Box::new(ConcurrentTrackingFileRead {
+                    data: Bytes::from(data),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    max_in_flight: Arc::new(AtomicUsize::new(0)),
+                }),
+                size,
+                &[
+                    int_field("id"),
+                    DataField::new(
+                        1,
+                        "caption".to_string(),
+                        DataType::VarChar(VarCharType::string_type()),
+                    ),
+                ],
+                None,
+                Some(32),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 32);
+        assert_eq!(pool.available_permits(), capacity - 513);
+        drop(stream);
+        drop(reader);
+        assert_eq!(pool.available_permits(), capacity - 513);
+        drop(held);
+        assert_eq!(pool.available_permits(), capacity);
+    }
+
+    #[tokio::test]
+    async fn split_output_charges_only_the_selected_row_group() {
+        let value = "x".repeat(4096);
+        let batch = RecordBatch::try_from_iter([(
+            "caption",
+            Arc::new(StringArray::from(vec![value.as_str(); 3072])) as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let mut data = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut data, batch.schema(), None).unwrap();
+        for _ in 0..3 {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+
+        let pool = ReadBudget::split_output_pool();
+        let capacity = pool.available_permits();
+        let budget = Arc::new(ReadBudget::default().for_split(pool.clone()));
+        let reader = ParquetFormatReader::with_read_budget(budget);
+        let size = data.len() as u64;
+        let mut stream = reader
+            .read_batch_stream(
+                Box::new(ConcurrentTrackingFileRead {
+                    data: Bytes::from(data),
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    max_in_flight: Arc::new(AtomicUsize::new(0)),
+                }),
+                size,
+                &[DataField::new(
+                    0,
+                    "caption".into(),
+                    DataType::VarChar(VarCharType::string_type()),
+                )],
+                None,
+                None,
+                Some(vec![RowRange::new(3072, 3072)]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 1);
+        // Only the middle group contributes its 12 MiB of strings and 3073 offsets.
+        let expected = (3072usize * 4096 + 3073 * 4).div_ceil(1024);
+        assert_eq!(pool.available_permits(), capacity - expected);
+        assert!(stream.try_next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn test_sparse_page_budget_charges_full_projected_row_group() {
         const MIB: i64 = 1024 * 1024;
 
@@ -6105,6 +6237,41 @@ mod tests {
             .unwrap();
         writer.close().await.unwrap();
         buf
+    }
+
+    #[tokio::test]
+    async fn test_string_stats_require_bounds_from_every_non_null_row_group() {
+        use crate::spec::MetadataStatsMode;
+
+        let batch = RecordBatch::try_from_iter([(
+            "s",
+            Arc::new(StringArray::from(vec!["K4-west", "a-long-string-east"]))
+                as arrow_array::ArrayRef,
+        )])
+        .unwrap();
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(1))
+            .set_statistics_truncate_length(Some(8))
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer =
+            AsyncArrowWriter::try_new(&mut bytes, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).await.unwrap();
+        writer.close().await.unwrap();
+        let metadata = load_metadata_with_page_index(&bytes, false);
+        let groups = metadata.row_groups();
+        let varchar = DataType::VarChar(VarCharType::string_type());
+        let stats = |groups| {
+            super::extract_column_value_stats(groups, 0, &varchar, MetadataStatsMode::Full)
+        };
+        let west = Datum::String("K4-west".into());
+        assert_eq!(
+            stats(&groups[..1]),
+            Some((Some(west.clone()), Some(west), Some(0)))
+        );
+        // The second group lacks exact bounds. Keeping only the first group's
+        // bounds would incorrectly exclude the matching row under all three filters.
+        assert_eq!(stats(groups), Some((None, None, Some(0))));
     }
 
     #[tokio::test]
@@ -8290,6 +8457,11 @@ mod tests {
             names.extend((0..col.len()).map(|i| col.value(i).to_string()));
         }
         names
+    }
+
+    #[tokio::test]
+    async fn test_parquet_missing_partition_column() {
+        crate::arrow::format::missing_column_tests::check_missing_partition_column("parquet").await;
     }
 
     #[tokio::test]

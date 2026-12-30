@@ -54,7 +54,7 @@ use datafusion::arrow::array::{
     new_null_array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
     Int32Array, Int64Array, Int8Array, StringArray,
 };
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{cast, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::catalog::{
@@ -91,7 +91,9 @@ use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer};
 use datafusion_spark::SessionStateBuilderSpark;
 use futures::StreamExt;
-use paimon::catalog::{parse_object_name, Catalog, Identifier, ParsedObjectName};
+use paimon::catalog::{
+    parse_object_name, Catalog, Identifier, ParsedObjectName, DEFAULT_MAIN_BRANCH,
+};
 use paimon::spec::{
     ArrayType as PaimonArrayType, BigIntType, BinaryType, BlobType, BooleanType, CharType,
     CoreOptions, DataField as PaimonDataField, DataType as PaimonDataType, DateType, Datum,
@@ -99,6 +101,7 @@ use paimon::spec::{
     MergeEngine, RowType as PaimonRowType, SchemaChange, SmallIntType, TableType, TimestampType,
     TinyIntType, VarBinaryType, VarCharType, VariantType, ROW_ID_FIELD_NAME,
 };
+use paimon::table::Table;
 
 use crate::catalog::{PaimonCatalogProvider, PaimonSchemaProvider};
 use crate::error::to_datafusion_error;
@@ -213,6 +216,7 @@ impl SQLContextBuilder {
         crate::blob_descriptor_functions::register_blob_descriptor_functions(&ctx);
         crate::variant_functions::register_variant_functions(&ctx);
         crate::json_functions::register_json_functions(&ctx);
+        crate::register_full_text_match(&ctx);
         crate::read_files::register(&ctx, blob_reader_registry.clone());
         SQLContext {
             ctx,
@@ -598,13 +602,45 @@ impl SQLContext {
             };
             binary_changed || regex_changed || lateral_changed || compat_changed || max_pt_changed
         };
+        // Native index builds can run deep read pipelines. Dispatch CALL before
+        // entering the large DDL and query executor's stack frame.
+        if let Statement::Call(func) = &statements[0] {
+            return Box::pin(crate::procedures::execute_call(
+                self,
+                &self.catalogs,
+                &self.current_catalog_name(),
+                func,
+            ))
+            .await;
+        }
         let sql = if changed || vector_changed {
             rewritten = statements[0].to_string();
             rewritten.as_str()
         } else {
             sql
         };
-        match &statements[0] {
+        Box::pin(self.execute_statement(
+            &statements[0],
+            sql,
+            &rewritten_sql,
+            options,
+            partition_keys,
+            from_alter_comment,
+        ))
+        .await
+    }
+
+    async fn execute_statement(
+        &self,
+        statement: &Statement,
+        sql: &str,
+        parsed_sql: &str,
+        options: SQLOptions,
+        partition_keys: Vec<String>,
+        from_alter_comment: bool,
+    ) -> DFResult<DataFrame> {
+        let enable_ident_normalization = self.ctx.enable_ident_normalization();
+        match statement {
             Statement::ExplainTable {
                 hive_format: Some(_),
                 table_name,
@@ -873,7 +909,7 @@ impl SQLContext {
                 // sqlparser consumes TEMPORARY without retaining it in the function AST.
                 let temporary = {
                     let mut parser = Parser::new(&GenericDialect {})
-                        .try_with_sql(&rewritten_sql)
+                        .try_with_sql(parsed_sql)
                         .map_err(|error| {
                             DataFusionError::Plan(format!("SQL parse error: {error}"))
                         })?;
@@ -988,18 +1024,8 @@ impl SQLContext {
                         .await
                 }
             }
-            Statement::Call(func) => {
-                // Keep procedure futures out of the shared SQL executor's stack frame.
-                Box::pin(crate::procedures::execute_call(
-                    self,
-                    &self.catalogs,
-                    &self.current_catalog_name(),
-                    func,
-                ))
-                .await
-            }
             Statement::Query(_) | Statement::Explain { .. } => {
-                let mut statement = statements[0].clone();
+                let mut statement = statement.clone();
                 if let Statement::Explain {
                     statement: inner, ..
                 } = &mut statement
@@ -2140,20 +2166,35 @@ impl SQLContext {
         ok_result(&self.ctx)
     }
 
-    /// Reject latest-table statement executors while a session-level
-    /// time-travel selector is active.
-    ///
-    /// These executors load the latest catalog table, while session reads
-    /// resolve the selected snapshot schema. Silently ignoring the selector
-    /// here would be inconsistent. Ordinary INSERT uses the resolved provider
-    /// and its selected schema, so it does not need this guard.
+    /// Reject writes that require the latest snapshot while the session is
+    /// pinned. Ordinary INSERT uses the selected schema and skips this check.
     pub(crate) fn ensure_no_time_travel_for_write(&self, operation: &str) -> DFResult<()> {
+        Self::check_time_travel_options(&self.dynamic_options.read().unwrap(), operation)
+    }
+
+    /// Direct catalog lookups bypass the provider that applies session options
+    /// to reads. Check both selectors together before loading a write target.
+    fn ensure_main_branch_session(&self, operation: &str) -> DFResult<()> {
+        let options = self.dynamic_options.read().unwrap();
+        Self::check_time_travel_options(&options, operation)?;
+        if let Some(branch) = options.get("branch").filter(|b| *b != DEFAULT_MAIN_BRANCH) {
+            return Err(DataFusionError::Plan(format!(
+                "Cannot execute {operation} while Paimon branch '{branch}' is selected. \
+                 RESET 'paimon.branch' first"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_time_travel_options(
+        options: &HashMap<String, String>,
+        operation: &str,
+    ) -> DFResult<()> {
         use paimon::spec::{
             SCAN_SNAPSHOT_ID_OPTION, SCAN_TAG_NAME_OPTION, SCAN_TIMESTAMP_MILLIS_OPTION,
             SCAN_TIMESTAMP_OPTION, SCAN_VERSION_OPTION, SCAN_WATERMARK_OPTION,
         };
 
-        let options = self.dynamic_options.read().unwrap();
         for key in [
             SCAN_VERSION_OPTION,
             SCAN_TIMESTAMP_MILLIS_OPTION,
@@ -2233,42 +2274,66 @@ impl SQLContext {
         Ok(merge)
     }
 
+    /// A catalog may supply a branch or a historical view even when the
+    /// session and SQL target name have no selectors.
+    fn ensure_main_branch_head(table: &Table, operation: &str) -> DFResult<()> {
+        if table.is_branch_reference() {
+            return Err(DataFusionError::NotImplemented(format!(
+                "{operation} on Paimon branch '{}' is not supported",
+                table.branch()
+            )));
+        }
+        if table.is_time_traveled()
+            || table.has_resolved_travel_snapshot()
+            || table.schema().core_options().has_time_travel_selector()
+        {
+            return Err(DataFusionError::Plan(format!(
+                "Cannot execute {operation} on a historical view of '{}'",
+                table.identifier().full_name()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn resolve_dml_target(
+        &self,
+        name: &ObjectName,
+        operation: &str,
+    ) -> DFResult<(Table, TableReference)> {
+        self.ensure_main_branch_session(operation)?;
+        Self::ensure_main_branch_write_target(name, operation)?;
+        self.reject_temporary_write_target(name, operation).await?;
+        let (catalog, catalog_name, identifier) = self.resolve_catalog_and_table(name)?;
+        let table = catalog
+            .get_table(&identifier)
+            .await
+            .map_err(to_datafusion_error)?;
+        Self::ensure_main_branch_head(&table, operation)?;
+        // REST catalogs can return a different canonical case. Preserve the
+        // lookup spelling for UPDATE qualifiers and the Data Evolution scan.
+        let target = TableReference::full(catalog_name, identifier.database(), identifier.object());
+        Ok((table, target))
+    }
+
     async fn handle_update(
         &self,
         update: &Update,
         enable_ident_normalization: bool,
     ) -> DFResult<DataFrame> {
-        self.ensure_no_time_travel_for_write("UPDATE")?;
         let table_name = match &update.table.relation {
-            TableFactor::Table { name, .. } => name.clone(),
+            TableFactor::Table { name, .. } => name,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "Unsupported target table in UPDATE: {other}"
                 )))
             }
         };
-        Self::ensure_main_branch_write_target(&table_name, "UPDATE")?;
-        if self.temp_table_for(&table_name).await?.is_some() {
-            return Err(DataFusionError::NotImplemented(
-                "UPDATE on temporary tables or views is not supported".into(),
-            ));
-        }
-        let (catalog, catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
-
-        let table = catalog
-            .get_table(&identifier)
-            .await
-            .map_err(to_datafusion_error)?;
-
-        // A REST catalog may return a different canonical case. SET qualifiers
-        // must match the spelling used for the lookup.
-        let target = TableReference::full(catalog_name, identifier.database(), identifier.object());
+        let (table, target) = self.resolve_dml_target(table_name, "UPDATE").await?;
         crate::update::execute_update(self, update, table, &target, enable_ident_normalization)
             .await
     }
 
     async fn handle_delete(&self, delete: &Delete) -> DFResult<DataFrame> {
-        self.ensure_no_time_travel_for_write("DELETE")?;
         let tables = match &delete.from {
             FromTable::WithFromKeyword(t) | FromTable::WithoutKeyword(t) => t,
         };
@@ -2277,26 +2342,14 @@ impl SQLContext {
             .map(|t| &t.relation)
             .ok_or_else(|| DataFusionError::Plan("DELETE requires a target table".to_string()))?;
         let table_name = match table_factor {
-            TableFactor::Table { name, .. } => name.clone(),
+            TableFactor::Table { name, .. } => name,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "Unsupported target table in DELETE: {other}"
                 )))
             }
         };
-        Self::ensure_main_branch_write_target(&table_name, "DELETE")?;
-        if self.temp_table_for(&table_name).await?.is_some() {
-            return Err(DataFusionError::NotImplemented(
-                "DELETE on temporary tables or views is not supported".into(),
-            ));
-        }
-        let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
-
-        let table = catalog
-            .get_table(&identifier)
-            .await
-            .map_err(to_datafusion_error)?;
-
+        let (table, _) = self.resolve_dml_target(table_name, "DELETE").await?;
         let table_ref = table_name.to_string();
         crate::delete::execute_delete(self, delete, table, &table_ref).await
     }
@@ -2331,32 +2384,24 @@ impl SQLContext {
                 "{clause} is not supported in INSERT OVERWRITE PARTITION"
             )));
         }
-        self.ensure_no_time_travel_for_write("INSERT OVERWRITE")?;
         let table_name = match &insert.table {
-            TableObject::TableName(name) => name.clone(),
+            TableObject::TableName(name) => name,
             other => {
                 return Err(DataFusionError::Plan(format!(
                     "Unsupported target table in INSERT OVERWRITE: {other}"
                 )))
             }
         };
-        Self::ensure_main_branch_write_target(&table_name, "INSERT OVERWRITE")?;
-        self.reject_temporary_write_target(&table_name, "INSERT OVERWRITE")
+        let (table, _) = self
+            .resolve_dml_target(table_name, "INSERT OVERWRITE")
             .await?;
-        let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&table_name)?;
-        let table = catalog
-            .get_table(&identifier)
-            .await
-            .map_err(to_datafusion_error)?;
 
         let partition_exprs = insert.partitioned.as_ref().ok_or_else(|| {
             DataFusionError::Plan("INSERT OVERWRITE PARTITION requires a PARTITION clause".into())
         })?;
-        let partition_fields = table.schema().partition_fields();
         let static_partitions = parse_static_partitions(
             partition_exprs,
-            &partition_fields,
-            table.schema().fields(),
+            table.schema(),
             enable_ident_normalization,
             &self.ctx.state(),
         )?;
@@ -2487,7 +2532,7 @@ impl SQLContext {
         truncate: &Truncate,
         enable_ident_normalization: bool,
     ) -> DFResult<DataFrame> {
-        self.ensure_no_time_travel_for_write("TRUNCATE TABLE")?;
+        self.ensure_main_branch_session("TRUNCATE TABLE")?;
         if truncate.table_names.len() > 1 {
             return Err(DataFusionError::Plan(
                 "TRUNCATE TABLE does not support multiple tables".to_string(),
@@ -2497,11 +2542,8 @@ impl SQLContext {
             DataFusionError::Plan("TRUNCATE TABLE requires a table name".to_string())
         })?;
         Self::ensure_main_branch_write_target(&target.name, "TRUNCATE TABLE")?;
-        if self.temp_table_for(&target.name).await?.is_some() {
-            return Err(DataFusionError::NotImplemented(
-                "TRUNCATE TABLE on temporary tables or views is not supported".into(),
-            ));
-        }
+        self.reject_temporary_write_target(&target.name, "TRUNCATE TABLE")
+            .await?;
         let (catalog, _catalog_name, identifier) = self.resolve_catalog_and_table(&target.name)?;
         let table = match catalog.get_table(&identifier).await {
             Ok(t) => t,
@@ -2510,6 +2552,7 @@ impl SQLContext {
             }
             Err(e) => return Err(to_datafusion_error(e)),
         };
+        Self::ensure_main_branch_head(&table, "TRUNCATE TABLE")?;
         if CoreOptions::new(table.schema().options()).is_format_table() {
             return crate::format_table_truncate::execute_truncate(
                 self,
@@ -2695,8 +2738,10 @@ impl SQLContext {
                 .map_err(to_datafusion_error)?;
             let table_schema = table.schema();
             let options = table_schema.core_options();
+            // A catalog can return a dynamic view. Refresh rebinds the SQL at the branch head.
             if options.table_type().map_err(to_datafusion_error)? != TableType::Table
                 || !table_schema.primary_keys().is_empty()
+                || table.is_time_traveled()
                 || options.has_time_travel_selector()
                 || options.query_auth_enabled()
             {
@@ -3005,10 +3050,7 @@ impl SQLContext {
         ignore_if_table_not_exists: bool,
         enable_ident_normalization: bool,
     ) -> DFResult<DataFrame> {
-        // DROP PARTITION commits a data-deleting snapshot, so — like the other
-        // write operations — it must not run while the session is pinned to a
-        // historical snapshot via a time-travel scan option.
-        self.ensure_no_time_travel_for_write("ALTER TABLE DROP PARTITION")?;
+        self.ensure_main_branch_session("ALTER TABLE DROP PARTITION")?;
         if requests
             .iter()
             .any(|(expressions, _)| expressions.is_empty())
@@ -3024,6 +3066,7 @@ impl SQLContext {
             }
             Err(error) => return Err(to_datafusion_error(error)),
         };
+        Self::ensure_main_branch_head(&table, "ALTER TABLE DROP PARTITION")?;
 
         if table.has_catalog_managed_partitions() {
             return crate::format_partition_ddl::drop_catalog_managed_partitions(
@@ -4364,13 +4407,7 @@ fn rewrite_sparse_insert(
 ) -> DFResult<Insert> {
     let mut insert = insert.clone();
     let partitioned = insert.partitioned.take().unwrap_or_default();
-    let partitions = parse_static_partitions(
-        &partitioned,
-        &schema.partition_fields(),
-        schema.fields(),
-        normalize,
-        state,
-    )?;
+    let partitions = parse_static_partitions(&partitioned, schema, normalize, state)?;
     let supplied = if !insert.columns.is_empty() {
         insert
             .columns
@@ -4904,16 +4941,15 @@ fn parse_partition_values(
 /// they will be read from the source query.
 fn parse_static_partitions(
     exprs: &[SqlExpr],
-    partition_fields: &[PaimonDataField],
-    all_fields: &[PaimonDataField],
+    schema: &paimon::spec::TableSchema,
     enable_ident_normalization: bool,
     state: &SessionState,
 ) -> DFResult<HashMap<String, Option<Datum>>> {
     let mut result = HashMap::new();
     let mut seen_columns = HashSet::new();
     let field_map: HashMap<&str, &PaimonDataField> =
-        all_fields.iter().map(|f| (f.name(), f)).collect();
-    let partition_names: Vec<&str> = partition_fields.iter().map(|f| f.name()).collect();
+        schema.fields().iter().map(|f| (f.name(), f)).collect();
+    let is_format_table = CoreOptions::new(schema.options()).is_format_table();
 
     for expr in exprs {
         let (col_name, val_expr) = match expr {
@@ -4950,7 +4986,7 @@ fn parse_static_partitions(
                 "Duplicate partition column '{col_name}'"
             )));
         }
-        if !partition_names.contains(&col_name.as_str()) {
+        if !schema.partition_keys().contains(&col_name) {
             return Err(DataFusionError::Plan(format!(
                 "Column '{col_name}' is not a partition column"
             )));
@@ -4963,11 +4999,42 @@ fn parse_static_partitions(
         let field = field_map.get(col_name.as_str()).ok_or_else(|| {
             DataFusionError::Plan(format!("Column '{col_name}' not found in table schema"))
         })?;
-        let datum = sql_expr_to_datum(val_expr, field.data_type(), state)?;
+        let data_type = field.data_type();
+        let datum = if is_format_table
+            && matches!(data_type, PaimonDataType::Decimal(_))
+            && is_untyped_numeric_literal(val_expr)
+        {
+            // Use the same literal text as ADD PARTITION. Going through Float64 can
+            // round a decimal to a different partition before the overwrite.
+            crate::format_partition_ddl::partition_literal_to_string(val_expr)?
+                .and_then(|text| {
+                    paimon::table::parse_format_partition_value(text.trim(), data_type)
+                })
+                .ok_or_else(|| {
+                    DataFusionError::Plan(format!(
+                        "Invalid partition value {val_expr} for type {data_type:?}"
+                    ))
+                })?
+        } else {
+            sql_expr_to_datum(val_expr, data_type, state)?
+        };
         result.insert(col_name, Some(datum));
     }
 
     Ok(result)
+}
+
+fn is_untyped_numeric_literal(expr: &SqlExpr) -> bool {
+    use datafusion::sql::sqlparser::ast::UnaryOperator;
+
+    let value = match expr {
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Plus | UnaryOperator::Minus,
+            expr,
+        } => expr.as_ref(),
+        other => other,
+    };
+    matches!(value, SqlExpr::Value(v) if matches!(v.value, SqlValue::Number(..)))
 }
 
 /// Convert a SQL literal expression to a Paimon Datum.
@@ -5162,7 +5229,12 @@ fn append_partition_columns(
             let col = batch.column(source_col_idx).clone();
             let target_type = target.data_type();
             let col = if col.data_type() != target_type {
-                cast(&col, target_type).map_err(|e| {
+                // A value that does not fit the column is an error, not NULL.
+                let options = CastOptions {
+                    safe: false,
+                    ..Default::default()
+                };
+                cast_with_options(&col, target_type, &options).map_err(|e| {
                     DataFusionError::Plan(format!(
                         "Cannot cast column '{name}' from {:?} to {:?}: {e}",
                         col.data_type(),
@@ -5214,7 +5286,10 @@ fn datum_to_constant_array(
             Datum::Double(v) => Ok(Arc::new(Float64Array::from(vec![*v; num_rows]))),
             Datum::String(v) => Ok(Arc::new(StringArray::from(vec![v.as_str(); num_rows]))),
             Datum::Date(v) => Ok(Arc::new(Date32Array::from(vec![*v; num_rows]))),
-            Datum::Timestamp { .. } | Datum::LocalZonedTimestamp { .. } | Datum::Decimal { .. } => {
+            Datum::Timestamp { .. }
+            | Datum::LocalZonedTimestamp { .. }
+            | Datum::Decimal { .. }
+            | Datum::Decimal256 { .. } => {
                 let arrow_type =
                     paimon::arrow::paimon_type_to_arrow(data_type).map_err(to_datafusion_error)?;
                 crate::physical_plan::scan::datum_to_scalar(d.clone(), &arrow_type)
@@ -5332,100 +5407,74 @@ fn contains_time_travel_keyword(sql: &str) -> bool {
 /// Extract **all** `VERSION AS OF <n>` or `VERSION AS OF '<tag>'` clauses from a
 /// SQL string, skipping quoted strings, identifiers, and comments.
 fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut results = Vec::new();
+    use datafusion::sql::sqlparser::tokenizer::Location;
 
-    while i < len {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                // Skip a quoted string or identifier, including doubled quotes.
-                i += 1;
-                while i < len {
-                    if bytes[i] == quote {
-                        i += 1;
-                        if i < len && bytes[i] == quote {
-                            i += 1; // escaped quote
-                        } else {
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
-                // Skip line comment
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                // Skip block comment
-                i += 2;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            _ => {
-                if i + 14 <= len && bytes[i..i + 14].eq_ignore_ascii_case(b"version as of ") {
-                    let kw_start = i;
-                    let val_start = i + 14;
-                    let remaining = &sql[val_start..];
+    let Ok(mut tokens) = Tokenizer::new(&GenericDialect, sql).tokenize_with_location() else {
+        return Vec::new();
+    };
+    // Comments are whitespace, including between components of a qualified name.
+    tokens.retain(|t| !matches!(t.token, Token::Whitespace(_)));
+    let keyword = |i: usize, k| matches!(&tokens[i].token, Token::Word(w) if w.keyword == k);
 
-                    // Parse either a quoted tag name or a numeric snapshot ID
-                    let version = if let Some(after_quote) = remaining.strip_prefix('\'') {
-                        // Tag name: VERSION AS OF 'tagname'
-                        if let Some(close_quote) = after_quote.find('\'') {
-                            after_quote[..close_quote].to_string()
-                        } else {
-                            i += 1;
-                            continue;
-                        }
-                    } else {
-                        // Numeric snapshot ID: VERSION AS OF 1
-                        let v: String = remaining
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit())
-                            .collect();
-                        if v.is_empty() {
-                            i += 1;
-                            continue;
-                        }
-                        v
-                    };
-
-                    let is_quoted = remaining.starts_with('\'');
-                    let val_end = if is_quoted {
-                        val_start + version.len() + 2 // 2 quotes
-                    } else {
-                        val_start + version.len()
-                    };
-
-                    let (table_start, table_name) = time_travel_table_before(&sql[..kw_start]);
-
-                    if !table_name.is_empty() {
-                        results.push(VersionAsOfInfo {
-                            table_name: table_name.to_string(),
-                            version,
-                            clause_range: (table_start, val_end),
-                        });
-                    }
-
-                    i = val_end;
-                } else {
-                    i += 1;
-                }
+    // Token locations count characters. Walk the original SQL once, in clause
+    // order, so the replacement ranges are byte offsets and keep exact quoting.
+    let mut location = Location::new(1, 1);
+    let mut chars = sql.chars();
+    let mut offset = |target: Location| {
+        while location < target {
+            match chars.next() {
+                Some('\n') => location = Location::new(location.line + 1, 1),
+                Some(_) => location.column += 1,
+                None => break,
             }
         }
-    }
+        sql.len() - chars.as_str().len()
+    };
 
+    let mut results = Vec::new();
+    for i in 1..tokens.len().saturating_sub(3) {
+        if !keyword(i, Keyword::VERSION)
+            || !keyword(i + 1, Keyword::AS)
+            || !keyword(i + 2, Keyword::OF)
+        {
+            continue;
+        }
+        let value = &tokens[i + 3];
+        let version = match &value.token {
+            Token::SingleQuotedString(tag) => tag.clone(),
+            Token::Number(n, false) if n.bytes().all(|c| c.is_ascii_digit()) => n.clone(),
+            _ => continue,
+        };
+
+        // FOR can itself be a table name, e.g. FROM for or JOIN db.for.
+        let mut last = i - 1;
+        if keyword(last, Keyword::FOR) && last > 0 {
+            let prev = last - 1;
+            let qualified = prev > 0 && tokens[prev - 1].token == Token::Period;
+            if matches!(tokens[prev].token, Token::Word(_))
+                && (qualified || !(keyword(prev, Keyword::FROM) || keyword(prev, Keyword::JOIN)))
+            {
+                last = prev;
+            }
+        }
+        if !matches!(tokens[last].token, Token::Word(_)) {
+            continue;
+        }
+        let mut first = last;
+        while first >= 2
+            && tokens[first - 1].token == Token::Period
+            && matches!(tokens[first - 2].token, Token::Word(_))
+        {
+            first -= 2;
+        }
+        let start = offset(tokens[first].span.start);
+        let end = offset(tokens[last].span.end);
+        results.push(VersionAsOfInfo {
+            table_name: sql[start..end].to_string(),
+            version,
+            clause_range: (start, offset(value.span.end)),
+        });
+    }
     results
 }
 
@@ -5573,7 +5622,6 @@ mod tests {
     use paimon::spec::{
         DataField as PaimonDataField, DataType as PaimonDataType, IntType, Schema as PaimonSchema,
     };
-    use paimon::table::Table;
 
     #[test]
     fn test_sql_context_sql_future_is_send() {
@@ -5676,7 +5724,15 @@ mod tests {
     #[async_trait]
     impl Catalog for MockCatalog {
         async fn list_databases(&self) -> paimon::Result<Vec<String>> {
-            Ok(vec![])
+            Ok(self
+                .views
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|id| id.database().to_string())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect())
         }
         async fn create_database(
             &self,
@@ -8098,6 +8154,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn information_schema_columns_uses_declared_view_fields() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        add_bigint_view(&catalog, "other", "missing_source", "SELECT * FROM missing");
+        let ctx = make_sql_context(catalog).await;
+        let batches = ctx
+            .sql(
+                "SELECT table_name, column_name FROM paimon.information_schema.columns \
+                 WHERE table_schema IN ('default', 'other') ORDER BY table_name",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+----------------+-------------+",
+                "| table_name     | column_name |",
+                "+----------------+-------------+",
+                "| answer_view    | answer      |",
+                "| missing_source | answer      |",
+                "| stale          | answer      |",
+                "+----------------+-------------+",
+            ],
+            &batches
+        );
+
+        // The ordinary view in the same plan must still execute its definition.
+        let batches = ctx
+            .sql(
+                "SELECT v.answer FROM information_schema.columns c \
+                 CROSS JOIN paimon.default.answer_view v \
+                 WHERE c.table_schema = 'default' AND c.table_name = 'answer_view'",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 42     |",
+                "+--------+"
+            ],
+            &batches
+        );
+
+        let err = ctx
+            .sql("SELECT * FROM paimon.other.stale")
+            .await
+            .expect_err("direct reads must still validate the view");
+        assert!(err
+            .to_string()
+            .contains("declares 1 fields but its query returns 2"));
+    }
+
+    #[tokio::test]
+    async fn prepared_information_schema_columns_keeps_its_binding_after_use() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(&catalog, "other", "stale", "SELECT 1 AS a, 2 AS b");
+        let ctx = make_sql_context(catalog).await;
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        // Some SQLContext paths, including primary-key DML, plan via SessionContext.
+        ctx.ctx()
+            .sql("PREPARE meta AS SELECT column_name FROM columns WHERE table_name = 'stale'")
+            .await
+            .unwrap();
+        ctx.set_current_database("default").await.unwrap();
+        let batches = ctx
+            .sql("EXECUTE meta")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+-------------+",
+                "| column_name |",
+                "+-------------+",
+                "| answer      |",
+                "+-------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_stream_named_columns_is_not_information_schema_columns() {
+        let ctx = make_sql_context(Arc::new(MockCatalog::new())).await;
+        // Both built-ins are StreamingTables. Register a different stream under
+        // the same bare name to verify that EXECUTE keeps the original source.
+        let tables = ctx
+            .ctx()
+            .table_provider("information_schema.tables")
+            .await
+            .unwrap();
+        ctx.register_temp_table("columns", tables).unwrap();
+        ctx.sql(
+            "PREPARE listing AS SELECT table_name FROM columns \
+             WHERE table_catalog = 'paimon' AND table_schema = 'information_schema' \
+             AND table_name = 'tables'",
+        )
+        .await
+        .unwrap();
+        ctx.set_current_database("information_schema")
+            .await
+            .unwrap();
+        let batches = ctx
+            .sql("EXECUTE listing")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+------------+",
+                "| table_name |",
+                "+------------+",
+                "| tables     |",
+                "+------------+"
+            ],
+            &batches
+        );
+    }
+
+    #[tokio::test]
     async fn reading_persistent_rest_catalog_view_reports_schema_mismatches() {
         let catalog = Arc::new(MockCatalog::new());
         add_bigint_view(
@@ -8284,6 +8475,78 @@ mod tests {
                 "expected error for {clause}, got: {error}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_metadata_does_not_require_a_valid_query() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_bigint_view(
+            &catalog,
+            "default",
+            "broken",
+            "SELECT * FROM missing_source",
+        );
+        let ctx = make_sql_context(catalog).await;
+
+        let view = ctx.ctx().table_provider("broken").await.unwrap();
+        assert_eq!(view.table_type(), datafusion::datasource::TableType::View);
+        assert_eq!(view.schema().field(0).name(), "answer");
+        assert_eq!(view.schema().field(0).data_type(), &ArrowDataType::Int64);
+        assert_eq!(
+            view.get_table_definition(),
+            Some("SELECT * FROM missing_source")
+        );
+
+        let error = ctx
+            .ctx()
+            .sql("SELECT answer FROM broken")
+            .await
+            .expect_err("a missing dependency must fail during SQL planning");
+        assert!(error.to_string().contains("missing_source"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_can_be_read_as_a_dataframe() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        // Reading a provider directly bypasses the SQL relation planner.
+        let view = ctx.ctx().table_provider("answer_view").await.unwrap();
+        let frame = ctx.ctx().read_table(view).unwrap();
+        let batches = frame.collect().await.unwrap();
+        assert_eq!(
+            ScalarValue::try_from_array(batches[0].column(0), 0).unwrap(),
+            ScalarValue::Int64(Some(42))
+        );
+    }
+
+    #[tokio::test]
+    async fn rest_catalog_view_is_inlined_without_shadowing_ctes() {
+        let catalog = Arc::new(MockCatalog::new());
+        add_constant_view(&catalog);
+        let ctx = make_sql_context(catalog).await;
+
+        let frame = ctx.sql(
+            "WITH answer_view AS (SELECT answer + 1 AS answer FROM paimon.default.answer_view) \
+             SELECT v.answer FROM answer_view v",
+        ).await.unwrap();
+        // A constant view leaves no scans in the unoptimized logical plan.
+        assert!(!frame
+            .logical_plan()
+            .exists(|node| Ok(matches!(node, LogicalPlan::TableScan(_))))
+            .unwrap());
+        let batches = frame.collect().await.unwrap();
+        datafusion::assert_batches_eq!(
+            &[
+                "+--------+",
+                "| answer |",
+                "+--------+",
+                "| 43     |",
+                "+--------+"
+            ],
+            &batches
+        );
     }
 
     #[tokio::test]
@@ -11182,12 +11445,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn time_travel_options_are_dynamic_only() {
+        let (_warehouse, ctx) = setup_fs_sql_context().await;
+        ctx.sql("CREATE TABLE paimon.test_db.events (id INT)")
+            .await
+            .unwrap();
+        for ddl in [
+            "CREATE TABLE paimon.test_db.historical (id INT) WITH ('scan.snapshot-id' = '1')",
+            "ALTER TABLE paimon.test_db.events SET ('scan.tag-name' = 'release')",
+        ] {
+            let error = ctx.sql(ddl).await.unwrap_err();
+            assert!(error.to_string().contains("dynamic option"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn materialized_view_rejects_dynamic_catalog_views() {
+        let (_warehouse, mut ctx) = setup_fs_sql_context().await;
+        for sql in [
+            "CREATE TABLE paimon.test_db.events (old_name INT)",
+            "INSERT INTO paimon.test_db.events VALUES (1)",
+            "ALTER TABLE paimon.test_db.events RENAME COLUMN old_name TO new_name",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let table = ctx.catalogs["paimon"]
+            .get_table(&Identifier::new("test_db", "events"))
+            .await
+            .unwrap();
+        let source = Arc::new(MockCatalog::new());
+        ctx.register_catalog_with_default_db("source", source.clone(), None)
+            .await
+            .unwrap();
+        let selector = HashMap::from([("scan.snapshot-id".into(), "1".into())]);
+        for view in [
+            table.copy_with_options(selector.clone()),
+            table.copy_with_time_travel_strict(selector).await.unwrap(),
+        ] {
+            *source.existing_table.lock().unwrap() = Some(view);
+            let error = ctx
+                .sql(
+                    "CREATE MATERIALIZED VIEW paimon.test_db.mv AS SELECT * FROM source.test_db.events",
+                )
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("at its branch head"), "{error}");
+        }
+    }
+
+    #[tokio::test]
     async fn materialized_view_rejects_invalid_sources_and_reserved_output_names() {
         let (_warehouse, ctx) = setup_fs_sql_context().await;
         for ddl in [
             "CREATE TABLE paimon.test_db.keyed (id INT NOT NULL, PRIMARY KEY (id))
              WITH ('bucket' = '1')",
-            "CREATE TABLE paimon.test_db.historical (id INT) WITH ('scan.snapshot-id' = '1')",
             "CREATE TABLE paimon.test_db.protected (id INT) WITH ('query-auth.enabled' = 'true')",
             "CREATE TABLE paimon.test_db.events (id INT) WITH (
                 'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true'
@@ -11197,7 +11508,6 @@ mod tests {
         }
         for (query, message) in [
             ("SELECT id FROM keyed", "must be a Paimon append table"),
-            ("SELECT id FROM historical", "must be a Paimon append table"),
             ("SELECT id FROM protected", "must be a Paimon append table"),
             ("SELECT 1 AS id", "requires a Paimon append source"),
             (
@@ -12205,6 +12515,35 @@ mod tests {
         assert_eq!(infos[0].table_name, "t1");
         assert_eq!(infos[1].version, "2");
         assert_eq!(infos[1].table_name, "t2");
+    }
+
+    #[test]
+    fn test_for_version_as_of_rewrite_range() {
+        let sql = r#"SELECT 'FOR VERSION AS OF 3' FROM db."t$branch_rt$files" fOr
+                      VERSION AS OF 'tag' AS a JOIN "for" VERSION AS OF 2 AS b ON true"#;
+        let infos = extract_all_version_as_of(sql);
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].table_name, r#"db."t$branch_rt$files""#);
+        assert_eq!(infos[0].version, "tag");
+        assert_eq!(infos[1].table_name, r#""for""#);
+        let mut rewritten = sql.to_string();
+        for info in infos.iter().rev() {
+            rewritten.replace_range(info.clause_range.0..info.clause_range.1, "tmp");
+        }
+        assert_eq!(
+            rewritten,
+            "SELECT 'FOR VERSION AS OF 3' FROM tmp AS a JOIN tmp AS b ON true"
+        );
+        for sql in [
+            "SELECT * FROM for VERSION AS OF 1",
+            "SELECT * FROM /* hint */ for VERSION AS OF 1",
+            "SELECT * FROM t JOIN -- hint\nfor VERSION AS OF 1 ON true",
+        ] {
+            let infos = extract_all_version_as_of(sql);
+            assert_eq!(infos[0].table_name, "for", "{sql}");
+        }
+        let infos = extract_all_version_as_of("SELECT * FROM db.join FOR VERSION AS OF 1");
+        assert_eq!(infos[0].table_name, "db.join");
     }
 
     #[test]

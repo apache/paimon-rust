@@ -24,11 +24,21 @@ use pyo3::prelude::*;
 #[pyclass(name = "Snapshot", module = "pypaimon_rust")]
 pub struct PySnapshot {
     pub(crate) inner: Snapshot,
+    read_snapshot: std::sync::OnceLock<paimon::table::ReadSnapshot>,
 }
 
 impl PySnapshot {
     pub fn new(inner: Snapshot) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            read_snapshot: Default::default(),
+        }
+    }
+
+    pub(crate) fn read_snapshot(&self) -> paimon::table::ReadSnapshot {
+        self.read_snapshot
+            .get_or_init(|| paimon::table::ReadSnapshot::new(Some(&self.inner)))
+            .clone()
     }
 }
 

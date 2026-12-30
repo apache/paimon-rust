@@ -147,7 +147,15 @@ pub(crate) fn oss_config_build(cfg: &OssStorageConfig, path: &str) -> Result<Ope
         .with_min_delay(cfg.retry_interval)
         .with_max_times(cfg.retry_count)
         .with_jitter();
-    Ok(super::with_http_transport(Operator::new(builder)?, &cfg.user_agent).layer(retry))
+    // Legacy OSS builds the operator before presigning. Preserve configuration
+    // errors without exposing the endpoint from OpenDAL's error context.
+    let operator = Operator::new(builder).map_err(|err| match err.kind() {
+        opendal::ErrorKind::ConfigInvalid => Error::ConfigInvalid {
+            message: err.message().to_owned(),
+        },
+        _ => err.into(),
+    })?;
+    Ok(super::with_http_transport(operator, &cfg.user_agent).layer(retry))
 }
 
 #[cfg(test)]

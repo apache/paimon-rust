@@ -40,13 +40,16 @@ pub(crate) use row_ranges::{
 
 use super::global_index_types::{
     normalize_queryable_global_index_type, BITMAP_GLOBAL_INDEX_TYPE, BTREE_GLOBAL_INDEX_TYPE,
-    FM_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
+    FM_GLOBAL_INDEX_TYPE, FULL_TEXT_GLOBAL_INDEX_TYPE, MULTIVALUE_GLOBAL_INDEX_TYPE,
 };
 use crate::btree::{BTreeIndexMeta, BTreeIndexReader};
 use crate::fm_index::{manifest_row_range, FMReadOptions};
 use crate::io::index_cache::IndexReadContext;
 use crate::io::FileIO;
-use crate::spec::{DataField, FileKind, GlobalIndexSearchMode, IndexManifestEntry, Predicate};
+use crate::spec::{
+    DataField, DataType, Datum, FileKind, GlobalIndexSearchMode, IndexFileMeta, IndexManifestEntry,
+    Predicate, PredicateOperator,
+};
 use crate::table::RowRange;
 use crate::{Error, Result};
 use std::cmp::Ordering;
@@ -61,7 +64,22 @@ use std::sync::atomic::{
 
 type BoxedCmp = Box<dyn Fn(&[u8], &[u8]) -> Result<Ordering> + Send + Sync>;
 
+pub(super) struct IndexedPredicateMatches {
+    pub(super) ranges: Vec<RowRange>,
+    pub(super) indexed_coverage: Vec<RowRange>,
+    pub(super) exact: bool,
+    pub(super) candidate_ranges: Vec<RowRange>,
+}
+
 const DELETION_VECTORS_INDEX_TYPE: &str = "DELETION_VECTORS";
+
+pub(super) fn normalize_scan_index_type(index_type: &str) -> Option<&'static str> {
+    normalize_queryable_global_index_type(index_type).or_else(|| {
+        index_type
+            .eq_ignore_ascii_case(FULL_TEXT_GLOBAL_INDEX_TYPE)
+            .then_some(FULL_TEXT_GLOBAL_INDEX_TYPE)
+    })
+}
 
 #[cfg(test)]
 #[derive(Default)]
@@ -121,6 +139,8 @@ pub(crate) struct GlobalIndexScanner {
     /// Only ordinary bounded batch scans defer expansion. Search prefilters
     /// need exactness metadata and always use the original range path.
     defer_bitmap_ranges: bool,
+    /// Search prefilters follow Java's per-range reader budgets and exact string matches.
+    search_ranges: Option<Vec<RowRange>>,
     /// Scan-scoped shard I/O budget shared by all indexed fields.
     query_semaphore: Arc<Semaphore>,
     btree_fallback_scan_max_size: i64,
@@ -150,6 +170,32 @@ struct FieldReadOptions {
     btree_fallback: i64,
     bitmap_fallback: i64,
     fm_options: FMReadOptions,
+}
+
+/// Search prefilters evaluate single fields. Composite keys and ARRAY<ROW>
+/// child indexes must also be excluded when computing their coverage.
+pub(super) fn scalar_search_field_id(file: &IndexFileMeta, fields: &[DataField]) -> Option<i32> {
+    let meta = file.global_index_meta.as_ref()?;
+    (meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty)
+        && !is_array_row_multivalue(file, fields))
+    .then_some(meta.index_field_id)
+}
+
+pub(super) fn is_array_row_multivalue(file: &IndexFileMeta, fields: &[DataField]) -> bool {
+    if !file
+        .index_type
+        .eq_ignore_ascii_case(MULTIVALUE_GLOBAL_INDEX_TYPE)
+    {
+        return false;
+    }
+    let Some(meta) = &file.global_index_meta else {
+        return false;
+    };
+    let ty = fields
+        .iter()
+        .find(|f| f.id() == meta.index_field_id)
+        .map(DataField::data_type);
+    matches!(ty, Some(DataType::Array(a)) if matches!(a.element_type(), DataType::Row(_)))
 }
 
 pub(super) fn sorted_file_meta(file_name: &str, bytes: &[u8]) -> Result<BTreeIndexMeta> {
@@ -257,9 +303,7 @@ impl GlobalIndexScanner {
             if entry.kind != FileKind::Add {
                 continue;
             }
-            let Some(index_type) =
-                normalize_queryable_global_index_type(&entry.index_file.index_type)
-            else {
+            let Some(index_type) = normalize_scan_index_type(&entry.index_file.index_type) else {
                 continue;
             };
             let global_meta =
@@ -275,63 +319,74 @@ impl GlobalIndexScanner {
                         source: None,
                     })?;
 
-            let index_meta = global_meta
-                .index_meta
-                .as_ref()
-                .ok_or_else(|| Error::DataInvalid {
-                    message: format!(
-                        "Missing queryable global index metadata for file '{}'",
-                        entry.index_file.file_name
-                    ),
-                    source: None,
-                })?;
             let kind = match index_type {
                 BTREE_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::BTree,
                 BITMAP_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::Bitmap,
                 MULTIVALUE_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::Multivalue,
                 "rtree" => GlobalIndexFileKind::RTree,
                 FM_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::FM,
+                FULL_TEXT_GLOBAL_INDEX_TYPE => GlobalIndexFileKind::FullText,
                 _ => unreachable!("normalized queryable global index type"),
             };
-            let parsed_meta = if kind == GlobalIndexFileKind::RTree {
-                let (meta, footer) = super::rtree_manifest::file_metadata(&entry.index_file)?;
-                GlobalIndexEntryMeta::RTree(meta, footer)
-            } else if kind == GlobalIndexFileKind::FM {
-                let (first_row_id, row_count) =
-                    manifest_row_range(index_meta).map_err(|error| Error::DataInvalid {
+            let parsed_meta = match (kind, global_meta.index_meta.as_deref()) {
+                (GlobalIndexFileKind::FullText, bytes) => {
+                    let options = bytes.and_then(crate::ftindex::build_options_json);
+                    GlobalIndexEntryMeta::FullText(options)
+                }
+                (_, None) => {
+                    return Err(Error::DataInvalid {
                         message: format!(
-                            "Invalid FM global index metadata for file '{}'",
-                            entry.index_file.file_name
-                        ),
-                        source: Some(Box::new(error)),
-                    })?;
-                let manifest_row_count =
-                    i64::try_from(row_count).map_err(|_| Error::DataInvalid {
-                        message: format!(
-                            "FM global index row count does not fit i64 for file '{}'",
+                            "Missing queryable global index metadata for file '{}'",
                             entry.index_file.file_name
                         ),
                         source: None,
-                    })?;
-                if entry.index_file.row_count != manifest_row_count {
-                    return Err(Error::DataInvalid {
+                    });
+                }
+                (GlobalIndexFileKind::RTree, Some(_)) => {
+                    let (meta, footer) = super::rtree_manifest::file_metadata(&entry.index_file)?;
+                    GlobalIndexEntryMeta::RTree(meta, footer)
+                }
+                (GlobalIndexFileKind::FM, Some(index_meta)) => {
+                    let (first_row_id, row_count) =
+                        manifest_row_range(index_meta).map_err(|error| Error::DataInvalid {
+                            message: format!(
+                                "Invalid FM global index metadata for file '{}'",
+                                entry.index_file.file_name
+                            ),
+                            source: Some(Box::new(error)),
+                        })?;
+                    let manifest_row_count =
+                        i64::try_from(row_count).map_err(|_| Error::DataInvalid {
+                            message: format!(
+                                "FM global index row count does not fit i64 for file '{}'",
+                                entry.index_file.file_name
+                            ),
+                            source: None,
+                        })?;
+                    if entry.index_file.row_count != manifest_row_count {
+                        return Err(Error::DataInvalid {
                         message: format!(
                             "FM global index row count mismatch for file '{}': manifest={}, file={}",
                             entry.index_file.file_name, row_count, entry.index_file.row_count
                         ),
                         source: None,
                     });
+                    }
+                    GlobalIndexEntryMeta::FM {
+                        bytes: index_meta.to_vec(),
+                        first_row_id,
+                        row_count,
+                    }
                 }
-                GlobalIndexEntryMeta::FM {
-                    bytes: index_meta.clone(),
-                    first_row_id,
-                    row_count,
+                (_, Some(index_meta))
+                    if is_array_row_multivalue(&entry.index_file, schema_fields) =>
+                {
+                    entry::array_row_meta(&entry.index_file.file_name, index_meta)?
                 }
-            } else {
-                GlobalIndexEntryMeta::Sorted(sorted_file_meta(
+                (_, Some(index_meta)) => GlobalIndexEntryMeta::Sorted(sorted_file_meta(
                     &entry.index_file.file_name,
                     index_meta,
-                )?)
+                )?),
             };
 
             let resolved = GlobalIndexEntry {
@@ -381,6 +436,7 @@ impl GlobalIndexScanner {
             table_path: table_path.trim_end_matches('/').to_string(),
             global_index_thread_num,
             defer_bitmap_ranges: false,
+            search_ranges: None,
             query_semaphore: Arc::new(Semaphore::new(global_index_thread_num)),
             btree_fallback_scan_max_size,
             index_context,
@@ -537,6 +593,37 @@ impl GlobalIndexScanner {
         )
     }
 
+    fn entries_for_predicates<'a>(
+        &self,
+        entries: &'a [GlobalIndexEntry],
+        predicates: &[(PredicateOperator, &[Datum], &DataType)],
+    ) -> Vec<&'a GlobalIndexEntry> {
+        // A search may have disjoint Bitmap and FM partitions.
+        // Preferring FM globally would lose matches in the other partitions.
+        if self.search_ranges.is_some() {
+            predicates::compatible_entries(entries, predicates)
+        } else {
+            predicates::select_entries_for_predicates(entries, predicates)
+        }
+    }
+
+    /// Search only probes scalar indexes overlapping its indexed splits.
+    /// The input ranges are sorted and disjoint.
+    pub(super) fn for_search_ranges(mut self, ranges: &[RowRange]) -> Self {
+        self.search_ranges = Some(ranges.to_vec());
+        for (_, entries) in &mut self.entries_by_field {
+            entries.retain(|entry| {
+                let i = ranges.partition_point(|r| r.to() < entry.row_range_start);
+                ranges
+                    .get(i)
+                    .is_some_and(|r| r.from() <= entry.row_range_end)
+            });
+        }
+        self.entries_by_field
+            .retain(|(_, entries)| !entries.is_empty());
+        self
+    }
+
     /// Scalar candidates and Java's exactness contract for searches which rank
     /// rows before applying the row predicate. The third value lists the rows
     /// that are only candidates; the answer is exact for the rows a caller
@@ -545,12 +632,74 @@ impl GlobalIndexScanner {
         &self,
         predicate: &Predicate,
     ) -> Result<Option<(Vec<RowRange>, bool, Vec<RowRange>)>> {
+        Ok(self
+            .indexed_predicate_matches(predicate)
+            .await?
+            .map(|matches| (matches.ranges, matches.exact, matches.candidate_ranges)))
+    }
+
+    pub(super) async fn indexed_predicate_matches(
+        &self,
+        predicate: &Predicate,
+    ) -> Result<Option<IndexedPredicateMatches>> {
         let Some(result) = self.evaluate(predicate).await? else {
             return Ok(None);
         };
         let exact = result.fully_evaluated
-            && self.is_exact_predicate(predicate, &result.evaluated_field_ids);
-        Ok(Some((result.rows.ranges, exact, result.candidate_ranges)))
+            && !result
+                .string_candidates
+                .iter()
+                .any(|r| result.rows.intersects(r.from(), r.to()));
+        Ok(Some(IndexedPredicateMatches {
+            ranges: result.rows.ranges,
+            indexed_coverage: result.indexed_coverage,
+            exact,
+            candidate_ranges: result.candidate_ranges,
+        }))
+    }
+
+    /// Whether any leaf has partial predicate-compatible coverage, without opening index files.
+    pub(super) fn has_partial_leaf_coverage(
+        &self,
+        predicate: &Predicate,
+        search_mode: GlobalIndexSearchMode,
+        next_row_id: Option<i64>,
+        data_ranges: &[RowRange],
+    ) -> bool {
+        row_ranges::data_ranges_for_search_mode(search_mode, next_row_id, data_ranges)
+            .map(crate::table::merge_row_ranges)
+            .is_some_and(|ranges| self.has_partial_leaf_in_ranges(predicate, &ranges))
+    }
+
+    fn has_partial_leaf_in_ranges(&self, predicate: &Predicate, data_ranges: &[RowRange]) -> bool {
+        match predicate {
+            Predicate::And(children) | Predicate::Or(children) => children
+                .iter()
+                .any(|child| self.has_partial_leaf_in_ranges(child, data_ranges)),
+            Predicate::Not(inner) => self.has_partial_leaf_in_ranges(inner, data_ranges),
+            Predicate::Leaf {
+                column,
+                op,
+                literals,
+                data_type,
+                ..
+            } => {
+                let Some((_, entries)) = self.indexed_leaf(column, *op, literals) else {
+                    return false;
+                };
+                let selected =
+                    self.entries_for_predicates(entries, &[(*op, literals.as_slice(), data_type)]);
+                let covered = crate::table::merge_row_ranges(
+                    selected
+                        .into_iter()
+                        .map(|entry| RowRange::new(entry.row_range_start, entry.row_range_end))
+                        .collect(),
+                );
+                let gaps = super::source::exclude_row_ranges(data_ranges, &covered);
+                !gaps.is_empty() && gaps != data_ranges
+            }
+            Predicate::NestedLeaf { .. } | Predicate::AlwaysTrue | Predicate::AlwaysFalse => false,
+        }
     }
 
     /// Coverage of indexes which actually contributed to this evaluation.
@@ -574,7 +723,6 @@ impl GlobalIndexScanner {
             return Ok(None);
         };
         if !result.fully_evaluated
-            || !self.is_exact_predicate(predicate, &result.evaluated_field_ids)
             || !result.candidate_ranges.is_empty()
             || !super::source::exclude_row_ranges(required_coverage, &result.indexed_coverage)
                 .is_empty()
@@ -582,35 +730,6 @@ impl GlobalIndexScanner {
             return Ok(None);
         }
         Ok(Some(result.rows.ranges))
-    }
-
-    fn is_exact_predicate(
-        &self,
-        predicate: &Predicate,
-        evaluated_fields: &std::collections::HashSet<i32>,
-    ) -> bool {
-        use crate::spec::PredicateOperator;
-        match predicate {
-            Predicate::NestedLeaf { .. } => false,
-            Predicate::Leaf { column, op, .. } => {
-                predicates::is_sorted_global_index_supported_op(*op)
-                    && !matches!(
-                        op,
-                        PredicateOperator::Contains
-                            | PredicateOperator::EndsWith
-                            | PredicateOperator::Like
-                    )
-                    && crate::table::find_field_id_by_name(&self.schema_fields, column)
-                        .is_some_and(|id| evaluated_fields.contains(&id))
-            }
-            Predicate::And(children) | Predicate::Or(children) => children
-                .iter()
-                .all(|child| self.is_exact_predicate(child, evaluated_fields)),
-            // The index evaluator declines NOT; its child's contributing
-            // field IDs cannot prove that this conjunct was evaluated.
-            Predicate::Not(_) | Predicate::AlwaysFalse => false,
-            Predicate::AlwaysTrue => true,
-        }
     }
 
     /// Matching positions without data-evolution's unindexed row-id extension.

@@ -18,6 +18,7 @@
 //! Pack encoded videos once per physical source range and index logical frame runs.
 
 use super::{FOOTER_SIZE, MAGIC, VERSION};
+use crate::arrow::format::blob::BlobUpdateRows;
 use crate::arrow::format::delta_varint::encode_delta_varints;
 use crate::arrow::format::{FormatFileWriter, FormatWriteResult, FormatWriterFactory};
 use crate::io::{FileIO, FileWrite, OutputFile, UriInputStream, UriReaderFactory};
@@ -38,6 +39,7 @@ fn invalid(message: impl Into<String>) -> Error {
 
 pub(crate) struct VideoWriterFactory {
     file_io: Option<FileIO>,
+    update_rows: Option<BlobUpdateRows>,
     copy_buffer_size: usize,
     uri_reader_factory: Option<Arc<dyn UriReaderFactory>>,
 }
@@ -59,7 +61,13 @@ impl VideoWriterFactory {
             copy_buffer_size: CoreOptions::new(options.unwrap_or(&defaults))
                 .blob_copy_buffer_size()?,
             uri_reader_factory: None,
+            update_rows: None,
         })
+    }
+
+    pub(crate) fn with_update_rows(mut self, rows: Option<Vec<usize>>) -> Self {
+        self.update_rows = rows.map(BlobUpdateRows::new);
+        self
     }
 
     pub(crate) fn with_uri_reader_factory(
@@ -78,12 +86,14 @@ impl FormatWriterFactory for VideoWriterFactory {
         output: &OutputFile,
         _compression: &str,
     ) -> Result<Box<dyn FormatFileWriter>> {
-        Ok(Box::new(VideoFormatWriter::new(
+        let mut writer = VideoFormatWriter::new(
             output.writer().await?,
             self.file_io.clone(),
             self.uri_reader_factory.clone(),
             self.copy_buffer_size,
-        )?))
+        )?;
+        writer.update_rows = self.update_rows.clone();
+        Ok(Box::new(writer))
     }
 }
 
@@ -105,6 +115,7 @@ pub(crate) struct VideoFormatWriter {
     moov_offsets: Vec<i64>,
     moov_lengths: Vec<i64>,
     runs: Vec<FrameRun>,
+    update_rows: Option<BlobUpdateRows>,
 }
 
 impl VideoFormatWriter {
@@ -134,6 +145,7 @@ impl VideoFormatWriter {
             moov_offsets: Vec::new(),
             moov_lengths: Vec::new(),
             runs: Vec::new(),
+            update_rows: None,
         })
     }
 
@@ -312,11 +324,24 @@ impl FormatFileWriter for VideoFormatWriter {
         if batch.num_rows() as u64 > (i64::from(i32::MAX) - self.rows) as u64 {
             return Err(invalid("Video row count exceeds i32"));
         }
-        for value in values {
+        let positions = BlobUpdateRows::batch(self.update_rows.as_ref(), batch.num_rows())?;
+        for (row, value) in values.iter().enumerate() {
+            // Java VideoFormatWriter distinguishes an unchanged frame (-2) from NULL (-1).
+            if self
+                .update_rows
+                .as_ref()
+                .is_some_and(|rows| rows.placeholder(positions.start + row))
+            {
+                self.append(-2, 0)?;
+                continue;
+            }
             match value {
                 None => self.append(-1, 0)?,
                 Some(value) => self.write_frame(value).await?,
             }
+        }
+        if let Some(rows) = &self.update_rows {
+            rows.advance(positions.end);
         }
         Ok(())
     }

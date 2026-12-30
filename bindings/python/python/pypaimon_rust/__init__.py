@@ -15,9 +15,27 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from enum import Enum as _Enum
+
 from .pypaimon_rust import *
+from .pypaimon_rust import _TABLE_TYPES
 from .pypaimon_rust import datafusion as datafusion
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
+
+
+class _TableType(_Enum):
+    @classmethod
+    def _missing_(cls, value):
+        # Match the ASCII case-insensitive type option accepted by Rust.
+        if isinstance(value, str) and value.isascii():
+            return cls._value2member_map_.get(value.lower())
+
+
+TableType = _TableType(
+    "TableType",
+    {value.upper().replace("-", "_"): value for value in _TABLE_TYPES},
+    module=__name__,
+)
 
 # Preserve the original import paths for the Python stream protocols too.
 datafusion.UriReader = UriReader

@@ -19,7 +19,7 @@ use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::io::uri_reader::{sanitize_blob_uri, UriInput};
 use crate::io::{FileIO, FileRead};
 use crate::spec::BlobDescriptor;
-use crate::Result;
+use crate::{Error, Result};
 use arrow_array::builder::LargeBinaryBuilder;
 use arrow_array::{Array, LargeBinaryArray};
 use bytes::Bytes;
@@ -28,6 +28,8 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+pub(super) mod batch;
 
 const BLOB_RANGE_MERGE_GAP: u64 = 64 * 1024;
 const BLOB_RANGE_MERGE_MAX_SPAN: u64 = 8 * 1024 * 1024;
@@ -42,6 +44,19 @@ pub struct BlobReader {
     storage_options: HashMap<String, String>,
     file_io: Option<FileIO>,
     limiter: BlobReadLimiter,
+}
+
+/// A signed object GET and its descriptor-relative range metadata.
+/// Treat the URL as a secret. Range is not an object authorization boundary.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PresignedBlobRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: HashMap<String, String>,
+    /// Start of the blob in the underlying object.
+    pub offset: u64,
+    /// Total length of the blob.
+    pub length: u64,
 }
 
 impl Default for BlobReader {
@@ -68,19 +83,43 @@ impl BlobReader {
         }
     }
 
+    /// Set the maximum number of concurrent requests without changing the byte budget.
+    pub fn with_parallelism(mut self, parallelism: usize) -> Result<Self> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&parallelism) {
+            return Err(Error::DataInvalid {
+                message: format!("Invalid BLOB read parallelism: {parallelism}"),
+                source: None,
+            });
+        }
+        self.limiter.requests = Arc::new(Semaphore::new(parallelism));
+        self.limiter.parallelism = parallelism;
+        Ok(self)
+    }
+
+    fn file_io_for(&self, uri: &str) -> Result<FileIO> {
+        match &self.file_io {
+            Some(io) => Ok(io.clone()),
+            None => FileIO::from_path(uri)?
+                .with_props(self.storage_options.iter())
+                .build(),
+        }
+    }
+
     /// Open one descriptor for incremental reads.
     pub fn open_blob(&self, bytes: &[u8]) -> Result<BlobStream> {
-        let descriptor = BlobDescriptor::deserialize(bytes)
+        let descriptor = BlobDescriptor::deserialize_payload(bytes)
             .map_err(|error| blob_error_with_context(error, &[0], None))?;
+        self.open_descriptor(&descriptor)
+    }
+
+    /// Open a descriptor already decoded by a caller selecting its FileIO.
+    pub fn open_descriptor(&self, descriptor: &BlobDescriptor) -> Result<BlobStream> {
         let range = descriptor
             .range_spec()
             .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?;
-        let file_io = match &self.file_io {
-            Some(file_io) => file_io.clone(),
-            None => FileIO::from_path(descriptor.uri())
-                .and_then(|builder| builder.with_props(self.storage_options.iter()).build())
-                .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?,
-        };
+        let file_io = self
+            .file_io_for(descriptor.uri())
+            .map_err(|error| blob_error_with_context(error, &[0], Some(descriptor.uri())))?;
 
         Ok(BlobStream {
             file_io,
@@ -88,83 +127,131 @@ impl BlobReader {
             offset: range.offset(),
             length: range.length(),
             position: 0,
+            reader: None,
             limiter: self.limiter.clone(),
+        })
+    }
+
+    /// Sign a nonempty, end-exclusive range relative to a blob, without reading its payload.
+    /// The expiry must be between 1 second and 7 days, inclusive.
+    /// Consumers must send the returned headers unchanged. This is not a standalone video URL.
+    pub async fn presign_blob(
+        &self,
+        bytes: &[u8],
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> Result<PresignedBlobRequest> {
+        crate::io::validate_presign_read(&range, expires)?;
+        let stream = self.open_blob(bytes)?;
+        stream.presign(range, expires).await.map_err(|err| {
+            // Keep the I/O error code for bindings, without OpenDAL's request context.
+            if let Error::IoUnexpected { source, .. } = err {
+                return Error::IoUnexpected {
+                    message: format!(
+                        "BlobDescriptor input indices [0], URI '{}'",
+                        sanitize_blob_uri(&stream.uri)
+                    ),
+                    source: Box::new(opendal::Error::new(source.kind(), "storage I/O failed")),
+                };
+            }
+            blob_error_with_context(err, &[0], Some(&stream.uri))
         })
     }
 
     /// Read a descriptor batch in input order.
     pub async fn read_blobs(&self, descriptors: &[Vec<u8>]) -> Result<Vec<Vec<u8>>> {
-        let mut by_uri = HashMap::<String, Vec<BlobReadRequestSpec>>::new();
-        for (index, bytes) in descriptors.iter().enumerate() {
-            let descriptor = BlobDescriptor::deserialize(bytes)
-                .map_err(|error| blob_error_with_context(error, &[index], None))?;
-            let range = descriptor.range_spec().map_err(|error| {
-                blob_error_with_context(error, &[index], Some(descriptor.uri()))
-            })?;
-            by_uri
-                .entry(descriptor.uri().to_string())
-                .or_default()
-                .push(BlobReadRequestSpec {
-                    row: index,
-                    offset: range.offset(),
-                    length: range.length(),
-                });
-        }
-
-        let limiter = self.limiter.clone();
-        let blob_parallelism = limiter.parallelism();
-        let mut groups = stream::iter(by_uri)
-            .map(|(uri, requests)| {
-                let limiter = limiter.clone();
-                async move {
-                    let indices = requests
-                        .iter()
-                        .map(|request| request.row)
-                        .collect::<Vec<_>>();
-                    let result = async {
-                        let file_io = match &self.file_io {
-                            Some(file_io) => file_io.clone(),
-                            None => FileIO::from_path(&uri)?
-                                .with_props(self.storage_options.iter())
-                                .build()?,
-                        };
-                        let (group, _) =
-                            BlobReadGroup::plan(&file_io, &uri, requests, &limiter).await?;
-                        match group {
-                            Some(group) => group.read(limiter).await,
-                            None => Ok(Vec::new()),
-                        }
-                    };
-                    result
-                        .await
-                        .map_err(|error| blob_error_with_context(error, &indices, Some(&uri)))
-                }
-            })
-            .buffer_unordered(blob_parallelism);
-
-        // Empty ranges produce no read and keep their empty output slot.
-        let mut values = vec![Vec::new(); descriptors.len()];
-        while let Some(reads) = groups.try_next().await? {
-            for read in reads {
-                values[read.row] = read.data.to_vec();
-            }
-        }
-        Ok(values)
+        let stream = batch::read_ranges(self.clone(), descriptors, batch::ReadMode::Collect)?;
+        batch::collect(stream, descriptors.len()).await
     }
 }
 
 /// Incremental reader for one serialized [`BlobDescriptor`].
-#[derive(Debug)]
 pub struct BlobStream {
     file_io: FileIO,
     uri: String,
     offset: u64,
     length: Option<u64>,
     position: u64,
+    reader: Option<Arc<dyn FileRead>>,
     limiter: BlobReadLimiter,
 }
 
+impl std::fmt::Debug for BlobStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobStream")
+            .field("position", &self.position)
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
 impl BlobStream {
+    /// Open an entire file using the status obtained at open time, with no
+    /// descriptor encoding or additional metadata request on first read.
+    pub fn from_file(file_io: FileIO, status: crate::io::FileStatus) -> Self {
+        Self {
+            file_io,
+            uri: status.path,
+            offset: 0,
+            length: Some(status.size),
+            position: 0,
+            reader: None,
+            limiter: BlobReadLimiter::new(),
+        }
+    }
+
+    /// Current position relative to the descriptor start.
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    async fn presign(
+        &self,
+        range: std::ops::Range<u64>,
+        expires: std::time::Duration,
+    ) -> Result<PresignedBlobRequest> {
+        let check_length = |length: u64| {
+            if range.end > length {
+                return Err(Error::DataInvalid {
+                    message: "Requested range is outside the blob".into(),
+                    source: None,
+                });
+            }
+            Ok(length)
+        };
+        let length = self.length.map(check_length).transpose()?;
+        let start = self
+            .offset
+            .checked_add(range.start)
+            .ok_or_else(|| Error::DataInvalid {
+                message: "Blob range overflow".into(),
+                source: None,
+            })?;
+        let end = self
+            .offset
+            .checked_add(range.end)
+            .ok_or_else(|| Error::DataInvalid {
+                message: "Blob range overflow".into(),
+                source: None,
+            })?;
+        let target = self.file_io.presign_target(&self.uri).await?;
+        let length = match length {
+            Some(length) => length,
+            None => {
+                let _permit = self.limiter.acquire_request(&self.uri, "metadata").await?;
+                check_length(target.size().await?.saturating_sub(self.offset))?
+            }
+        };
+        let request = target.sign(start..end, expires).await?;
+        Ok(PresignedBlobRequest {
+            url: request.uri().to_string(),
+            method: request.method().to_string(),
+            headers: presigned_headers(request.header())?,
+            offset: self.offset,
+            length,
+        })
+    }
+
     /// Read at most `max_bytes`, returning an empty buffer at end of stream.
     pub async fn read(&mut self, max_bytes: usize) -> Result<Vec<u8>> {
         self.read_inner(max_bytes)
@@ -185,20 +272,24 @@ impl BlobStream {
             SeekFrom::Current(offset) => i128::from(self.position) + i128::from(offset),
             SeekFrom::End(offset) => i128::from(self.length().await?) + i128::from(offset),
         };
-        self.position = u64::try_from(position).map_err(|_| crate::Error::DataInvalid {
+        let position = u64::try_from(position).map_err(|_| crate::Error::DataInvalid {
             message: "invalid BlobDescriptor stream seek".to_string(),
             source: None,
         })?;
-        Ok(self.position)
+        if position != self.position {
+            self.reader = None;
+            self.position = position;
+        }
+        Ok(position)
     }
 
     async fn length(&mut self) -> Result<u64> {
         if let Some(length) = self.length {
             return Ok(length);
         }
-        let input = self.file_io.new_input(&self.uri)?;
+        let input = UriInput::new(&self.file_io, &self.uri)?;
         let _permit = self.limiter.acquire_request(&self.uri, "metadata").await?;
-        let length = input.metadata().await?.size.saturating_sub(self.offset);
+        let length = input.size().await?.saturating_sub(self.offset);
         self.length = Some(length);
         Ok(length)
     }
@@ -227,9 +318,17 @@ impl BlobStream {
                 message: "BlobDescriptor stream range overflows u64".to_string(),
                 source: None,
             })?;
-        let input = self.file_io.new_input(&self.uri)?;
-        let reader = input.reader().await?;
         let _permits = self.limiter.acquire_read(length, &self.uri).await?;
+        // HTTP offsets address decoded bytes. Keep the response across consecutive
+        // reads so a decoder does not download the same prefix for every chunk.
+        let reader = match self.reader.take() {
+            Some(reader) => reader,
+            None => {
+                UriInput::new(&self.file_io, &self.uri)?
+                    .reader_for_range(start..start + remaining)
+                    .await?
+            }
+        };
         let bytes = reader.read(start..end).await?;
         if bytes.len() as u64 != length {
             return Err(crate::Error::DataInvalid {
@@ -240,9 +339,39 @@ impl BlobStream {
                 source: None,
             });
         }
+        if length < remaining {
+            self.reader = Some(reader);
+        }
         self.position += length;
         Ok(bytes.to_vec())
     }
+}
+
+fn presigned_headers(headers: &http::HeaderMap) -> Result<HashMap<String, String>> {
+    let mut result = HashMap::with_capacity(headers.len());
+    for (name, value) in headers {
+        // Dropping a required header would invalidate the signed request.
+        if value.is_sensitive()
+            || name
+                .as_str()
+                .starts_with("x-amz-server-side-encryption-customer-")
+        {
+            return Err(Error::IoUnsupported {
+                message: "Cannot share a presigned Blob request requiring sensitive headers".into(),
+            });
+        }
+        let value = value.to_str().map_err(|_| Error::DataInvalid {
+            message: "Non-text presigned request header".into(),
+            source: None,
+        })?;
+        if result.insert(name.to_string(), value.to_owned()).is_some() {
+            return Err(Error::DataInvalid {
+                message: "Duplicate presigned request header".into(),
+                source: None,
+            });
+        }
+    }
+    Ok(result)
 }
 
 fn blob_error_with_context(
@@ -298,7 +427,7 @@ fn blob_error_with_context(
     }
 }
 
-/// Shared admission control for external descriptor metadata and range reads.
+/// Shared admission control for BLOB indexes, descriptor metadata and range reads.
 ///
 /// The byte semaphore budgets active range I/O only. A single range larger than
 /// the budget consumes every byte permit and runs alone, but can still allocate
@@ -327,6 +456,14 @@ impl BlobReadLimiter {
             BLOB_DESCRIPTOR_READ_MAX_IN_FLIGHT_BYTES,
             BLOB_DESCRIPTOR_READ_BYTE_UNIT,
         )
+    }
+
+    /// Bound requests across workers while preserving each worker's fanout.
+    pub(super) fn for_workers(request_limit: usize, per_worker: usize) -> Self {
+        Self {
+            parallelism: per_worker,
+            ..Self::with_parallelism(request_limit)
+        }
     }
 
     pub(crate) fn parallelism(&self) -> usize {
@@ -373,7 +510,11 @@ impl BlobReadLimiter {
         Ok((request_permit, byte_permit))
     }
 
-    async fn acquire_request(&self, uri: &str, operation: &str) -> Result<OwnedSemaphorePermit> {
+    pub(super) async fn acquire_request(
+        &self,
+        uri: &str,
+        operation: &str,
+    ) -> Result<OwnedSemaphorePermit> {
         self.requests
             .clone()
             .acquire_owned()
@@ -435,7 +576,8 @@ pub(super) async fn resolve_blob_column(
 
     let mut read_groups = Vec::with_capacity(requests_by_uri.len());
     for (uri, requests) in requests_by_uri {
-        let (group, empty_rows) = BlobReadGroup::plan(file_io, &uri, requests, &limiter).await?;
+        let (group, empty_rows) =
+            BlobReadGroup::plan(file_io, &uri, requests, &limiter, u64::MAX).await?;
         for row in empty_rows {
             cells[row] = Some(Bytes::new());
         }
@@ -501,6 +643,7 @@ impl BlobReadGroup {
         uri: &str,
         requests: Vec<BlobReadRequestSpec>,
         limiter: &BlobReadLimiter,
+        output_limit: u64,
     ) -> Result<(Option<Self>, Vec<usize>)> {
         let input = UriInput::new(file_io, uri)?;
         let file_size = if requests.iter().any(|request| request.length.is_none()) {
@@ -552,7 +695,7 @@ impl BlobReadGroup {
         let group = Self {
             uri: uri.to_string(),
             reader: input.reader().await?,
-            reads: merge_blob_read_requests(bounded_requests),
+            reads: merge_with_output_limit(bounded_requests, output_limit),
         };
         Ok((Some(group), empty_rows))
     }
@@ -575,6 +718,101 @@ async fn read_blob_groups(
     Ok(grouped_results.into_iter().flatten().collect())
 }
 
+async fn read_span(
+    uri: &str,
+    reader: &Arc<dyn FileRead>,
+    merged: &MergedBlobRead,
+    limiter: &BlobReadLimiter,
+) -> Result<Bytes> {
+    let expected_len = merged.end - merged.start;
+    let _permits = limiter.acquire_read(expected_len, uri).await?;
+    let data =
+        reader
+            .read(merged.start..merged.end)
+            .await
+            .map_err(|e| crate::Error::UnexpectedError {
+                message: format!(
+                    "Failed to read BlobDescriptor URI '{uri}' range {}..{}: {e}",
+                    merged.start, merged.end
+                ),
+                source: Some(Box::new(e)),
+            })?;
+    let actual_len = data.len() as u64;
+    if actual_len != expected_len {
+        return Err(crate::Error::DataInvalid {
+                        message: format!(
+                            "Failed to read BlobDescriptor URI '{uri}': short read for range {}..{}, expected={expected_len} bytes, actual={actual_len} bytes",
+                            merged.start, merged.end
+                        ),
+                        source: None,
+                    });
+    }
+    Ok(data)
+}
+
+/// A physical read and the requested slices, indexed by their original position.
+#[cfg(feature = "internal-api")]
+pub struct BlobReadSpan {
+    pub data: Bytes,
+    pub slices: Vec<(usize, std::ops::Range<usize>)>,
+    pub selected_bytes: u64,
+}
+
+/// Reuse the descriptor planner and request budget without serializing raw ranges.
+#[cfg(feature = "internal-api")]
+pub async fn read_range_views(
+    reader: BlobReader,
+    ranges: Vec<BlobDescriptor>,
+) -> Result<Vec<BlobReadSpan>> {
+    let mut requests = HashMap::<String, Vec<_>>::new();
+    for (row, desc) in ranges.into_iter().enumerate() {
+        let range = desc.range_spec()?;
+        requests
+            .entry(desc.uri().to_owned())
+            .or_default()
+            .push(BlobReadRequestSpec {
+                row,
+                offset: range.offset(),
+                length: range.length(),
+            });
+    }
+    let limiter = &reader.limiter;
+    let mut spans = Vec::new();
+    for (uri, requests) in requests {
+        let io = reader.file_io_for(&uri)?;
+        let (group, _) = BlobReadGroup::plan(&io, &uri, requests, limiter, u64::MAX).await?;
+        if let Some(group) = group {
+            let uri = sanitize_blob_uri(&group.uri);
+            for merged in group.reads {
+                let source = group.reader.clone();
+                let uri = uri.clone();
+                spans.push(async move {
+                    let data = read_span(&uri, &source, &merged, limiter).await?;
+                    // read_span checked the whole span fits in memory and every member
+                    // was bounded by the planner before merging.
+                    let slices = merged
+                        .requests
+                        .into_iter()
+                        .map(|req| {
+                            let start = (req.offset - merged.start) as usize;
+                            (req.row, start..start + req.length as usize)
+                        })
+                        .collect();
+                    Ok(BlobReadSpan {
+                        data,
+                        slices,
+                        selected_bytes: merged.selected_bytes,
+                    })
+                });
+            }
+        }
+    }
+    stream::iter(spans)
+        .buffer_unordered(limiter.parallelism())
+        .try_collect()
+        .await
+}
+
 async fn read_merged_blob_ranges(
     uri: &str,
     reader: Arc<dyn FileRead>,
@@ -588,31 +826,8 @@ async fn read_merged_blob_ranges(
             let reader = reader.clone();
             let limiter = limiter.clone();
             async move {
-                let expected_len = merged.end - merged.start;
-                let copy_values = expected_len > merged.selected_bytes;
-                let _permits = limiter
-                    .acquire_read(expected_len, &uri)
-                    .await?;
-                let data = reader
-                    .read(merged.start..merged.end)
-                    .await
-                    .map_err(|e| crate::Error::UnexpectedError {
-                        message: format!(
-                            "Failed to read BlobDescriptor URI '{uri}' range {}..{}: {e}",
-                            merged.start, merged.end
-                        ),
-                        source: Some(Box::new(e)),
-                    })?;
-                let actual_len = data.len() as u64;
-                if actual_len != expected_len {
-                    return Err(crate::Error::DataInvalid {
-                        message: format!(
-                            "Failed to read BlobDescriptor URI '{uri}': short read for range {}..{}, expected={expected_len} bytes, actual={actual_len} bytes",
-                            merged.start, merged.end
-                        ),
-                        source: None,
-                    });
-                }
+                let copy_values = merged.end - merged.start > merged.selected_bytes;
+                let data = read_span(&uri, &reader, &merged, &limiter).await?;
                 merged
                     .requests
                     .into_iter()
@@ -665,13 +880,20 @@ async fn read_merged_blob_ranges(
         .map(|results: Vec<Vec<ResolvedBlobRead>>| results.into_iter().flatten().collect())
 }
 
-fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlobRead> {
+#[cfg(test)]
+fn merge_blob_read_requests(requests: Vec<BlobReadRequest>) -> Vec<MergedBlobRead> {
+    merge_with_output_limit(requests, u64::MAX)
+}
+
+fn merge_with_output_limit(mut requests: Vec<BlobReadRequest>, limit: u64) -> Vec<MergedBlobRead> {
     if requests.is_empty() {
         return Vec::new();
     }
 
     requests.sort_by_key(|request| (request.offset, request.length, request.row));
     let mut merged = Vec::new();
+    // Duplicates share physical bytes but each produces its own payload.
+    let mut output_bytes = requests[0].length;
     let mut current = MergedBlobRead {
         start: requests[0].offset,
         end: requests[0].offset + requests[0].length,
@@ -691,12 +913,18 @@ fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlo
         let merged_span = merged_end - current.start;
         let amplification_bounded =
             merged_span <= selected_bytes.saturating_mul(BLOB_RANGE_MERGE_MAX_AMPLIFICATION);
-        if close_enough && merged_span <= BLOB_RANGE_MERGE_MAX_SPAN && amplification_bounded {
+        if close_enough
+            && merged_span <= BLOB_RANGE_MERGE_MAX_SPAN
+            && amplification_bounded
+            && request.length <= limit.saturating_sub(output_bytes)
+        {
+            output_bytes += request.length;
             current.end = merged_end;
             current.selected_bytes = selected_bytes;
             current.requests.push(request);
         } else {
             merged.push(current);
+            output_bytes = request.length;
             current = MergedBlobRead {
                 start: request.offset,
                 end: request_end,
@@ -712,6 +940,317 @@ fn merge_blob_read_requests(mut requests: Vec<BlobReadRequest>) -> Vec<MergedBlo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presign_rejects_sensitive_headers_without_exposing_values() {
+        for (name, sensitive) in [
+            ("X-Amz-Server-Side-Encryption-Customer-Key", false),
+            ("x-private", true),
+        ] {
+            let mut headers = http::HeaderMap::new();
+            let mut value = http::HeaderValue::from_static("synthetic-secret");
+            value.set_sensitive(sensitive);
+            headers.insert(name, value);
+            let Err(Error::IoUnsupported { message }) = presigned_headers(&headers) else {
+                panic!("sensitive headers must prevent presigning");
+            };
+            assert!(!message.contains("synthetic-secret"));
+        }
+    }
+
+    #[test]
+    fn presign_rejects_duplicate_headers() {
+        let mut headers = http::HeaderMap::new();
+        headers.append("x-test", http::HeaderValue::from_static("one"));
+        headers.append("x-test", http::HeaderValue::from_static("two"));
+        assert!(matches!(
+            presigned_headers(&headers),
+            Err(Error::DataInvalid { .. })
+        ));
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[derive(Debug)]
+    struct PresignProvider(opendal::Operator);
+
+    #[cfg(feature = "storage-oss")]
+    #[async_trait::async_trait]
+    impl crate::io::FileIOProvider for PresignProvider {
+        async fn create(&self, _: &str) -> Result<(opendal::Operator, String)> {
+            Ok((self.0.clone(), "payload".into()))
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_rejects_anonymous_oss_provider() {
+        let op = opendal::Operator::new(
+            opendal_service_oss::Oss::default()
+                .bucket("bucket")
+                .endpoint("http://127.0.0.1:1")
+                .skip_signature(),
+        )
+        .unwrap();
+        let io = crate::io::FileIOBuilder::new("memory")
+            .build()
+            .unwrap()
+            .with_provider(Arc::new(PresignProvider(op)));
+        let reader = BlobReader::from_file_io(io);
+        let descriptor = BlobDescriptor::new("oss://bucket/payload".into(), 0, 1).serialize();
+        for seconds in [60, 120] {
+            assert!(matches!(
+                reader
+                    .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(seconds))
+                    .await,
+                Err(Error::IoUnsupported { .. })
+            ));
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_rejects_dot_segments_in_provider_root() {
+        for root in ["a/./b", "a/../b"] {
+            let op = opendal::Operator::new(
+                opendal_service_oss::Oss::default()
+                    .bucket("bucket")
+                    .endpoint("http://127.0.0.1:1")
+                    .access_key_id("test-key")
+                    .access_key_secret("test-secret")
+                    .root(root),
+            )
+            .unwrap();
+            let io = crate::io::FileIOBuilder::new("memory")
+                .build()
+                .unwrap()
+                .with_provider(Arc::new(PresignProvider(op)));
+            let reader = BlobReader::from_file_io(io);
+            for length in [1, -1] {
+                let descriptor =
+                    BlobDescriptor::new("oss://bucket/payload".into(), 0, length).serialize();
+                assert!(matches!(
+                    reader
+                        .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(60))
+                        .await,
+                    Err(Error::ConfigInvalid { .. })
+                ));
+            }
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_unknown_length_uses_metadata_permit_and_checks_offset() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app =
+            axum::Router::new().route("/bucket/payload", axum::routing::head(|| async { "abc" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let op = opendal::Operator::new(
+            opendal_service_oss::Oss::default()
+                .bucket("bucket")
+                .endpoint(&format!("http://{address}"))
+                .addressing_style("path")
+                .access_key_id("test-key")
+                .access_key_secret("test-secret"),
+        )
+        .unwrap();
+        let transport = opendal::HttpTransporter::new(
+            opendal_http_transport_reqwest::ReqwestTransport::default(),
+        );
+        let op = op.with_context(opendal::OperationContext::new().with_http_transport(transport));
+        let io = crate::io::FileIOBuilder::new("memory")
+            .build()
+            .unwrap()
+            .with_provider(Arc::new(PresignProvider(op)));
+        let uri = "oss://bucket/payload";
+        let mut reader = BlobReader::from_file_io(io);
+        reader.limiter = BlobReadLimiter::with_limits(1, 4, 1);
+        let permit = reader
+            .limiter
+            .acquire_request(uri, "metadata")
+            .await
+            .unwrap();
+        let expires = std::time::Duration::from_secs(60);
+        let descriptor = BlobDescriptor::new(uri.into(), 1, -1).serialize();
+        let mut request = Box::pin(reader.presign_blob(&descriptor, 0..2, expires));
+        assert!(futures::poll!(&mut request).is_pending());
+        drop(permit);
+        let signed = request.await.unwrap();
+        assert_eq!((signed.offset, signed.length), (1, 2));
+        assert_eq!(signed.headers["range"], "bytes=1-2");
+        let past_end = BlobDescriptor::new(uri.into(), 4, -1).serialize();
+        assert!(matches!(
+            reader.presign_blob(&past_end, 0..1, expires).await,
+            Err(Error::DataInvalid { .. })
+        ));
+        server.abort();
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_rejects_ambiguous_key_before_metadata_request() {
+        let mut reader = BlobReader::new(HashMap::from([
+            (
+                "fs.oss.endpoint".into(),
+                "https://oss-cn-shanghai.aliyuncs.com".into(),
+            ),
+            ("fs.oss.accessKeyId".into(), "test-key".into()),
+            ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+        ]));
+        // Occupy the only metadata permit. A stat attempt would leave the future pending.
+        reader.limiter = BlobReadLimiter::with_limits(1, 4, 1);
+        for key in ["a//b.blob", "a/./b.blob", "a/../b.blob", "./b.blob", "a/.."] {
+            let uri = format!("oss://test-bucket/{key}");
+            let descriptor = BlobDescriptor::new(uri.clone(), 0, -1).serialize();
+            let _permit = reader
+                .limiter
+                .acquire_request(&uri, "metadata")
+                .await
+                .unwrap();
+            let mut request = Box::pin(reader.presign_blob(
+                &descriptor,
+                0..1,
+                std::time::Duration::from_secs(60),
+            ));
+            assert!(
+                matches!(
+                    futures::poll!(&mut request),
+                    std::task::Poll::Ready(Err(Error::ConfigInvalid { .. }))
+                ),
+                "must reject {key} before requesting metadata"
+            );
+        }
+    }
+
+    #[cfg(any(feature = "storage-jindo", feature = "storage-oss-cpp"))]
+    #[tokio::test]
+    async fn presign_rejects_unsupported_backends_before_stat() {
+        let uri = "oss://test-bucket/payload";
+        for implementation in [
+            #[cfg(feature = "storage-jindo")]
+            "jindo",
+            #[cfg(feature = "storage-oss-cpp")]
+            "cpp",
+        ] {
+            let mut reader = BlobReader::new(HashMap::from([
+                ("fs.oss.impl".into(), implementation.into()),
+                (
+                    "fs.oss.endpoint".into(),
+                    "https://oss-cn-shanghai.aliyuncs.com".into(),
+                ),
+                ("fs.oss.accessKeyId".into(), "test-key".into()),
+                ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+                ("fs.oss.region".into(), "cn-shanghai".into()),
+                (
+                    "fs.oss.cpp.library.path".into(),
+                    "/does-not-exist.so".into(),
+                ),
+            ]));
+            reader.limiter = BlobReadLimiter::with_limits(1, 4, 1);
+            let _permit = reader
+                .limiter
+                .acquire_request(uri, "metadata")
+                .await
+                .unwrap();
+            for length in [1, -1] {
+                let descriptor = BlobDescriptor::new(uri.into(), 0, length).serialize();
+                let mut request = Box::pin(reader.presign_blob(
+                    &descriptor,
+                    0..1,
+                    std::time::Duration::from_secs(60),
+                ));
+                let std::task::Poll::Ready(Err(error)) = futures::poll!(&mut request) else {
+                    panic!("{implementation} must reject signing before stat, length={length}");
+                };
+                assert!(matches!(error, Error::IoUnsupported { .. }));
+            }
+        }
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_preserves_invalid_config_without_exposing_endpoint() {
+        let reader = BlobReader::new(HashMap::from([
+            (
+                "fs.oss.endpoint".into(),
+                "https://invalid host/private-value".into(),
+            ),
+            ("fs.oss.accessKeyId".into(), "test-key".into()),
+            ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+        ]));
+        let descriptor =
+            BlobDescriptor::new("oss://bucket/path?token=private-query".into(), 0, 1).serialize();
+        let Err(err) = reader
+            .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(60))
+            .await
+        else {
+            panic!("invalid endpoint accepted");
+        };
+        assert!(matches!(err, Error::ConfigInvalid { .. }));
+        let debug = format!("{err:?}");
+        assert!(debug.contains("oss://bucket/path"));
+        assert!(!debug.contains("private-"));
+        assert!(!debug.contains("test-secret"));
+    }
+
+    #[cfg(feature = "storage-oss")]
+    #[tokio::test]
+    async fn presign_blob_maps_range_to_oss_object() {
+        let props = HashMap::from([
+            (
+                "fs.oss.endpoint".into(),
+                "https://oss-cn-shanghai.aliyuncs.com".into(),
+            ),
+            ("fs.oss.region".into(), "cn-shanghai".into()),
+            ("fs.oss.accessKeyId".into(), "test-key".into()),
+            ("fs.oss.accessKeySecret".into(), "test-secret".into()),
+            ("fs.oss.securityToken".into(), "test-token".into()),
+        ]);
+        let reader = BlobReader::new(props);
+        for key in ["a//b.blob", "key "] {
+            let descriptor =
+                BlobDescriptor::new(format!("oss://test-bucket/{key}"), 0, 1).serialize();
+            assert!(
+                matches!(
+                    reader
+                        .presign_blob(&descriptor, 0..1, std::time::Duration::from_secs(60))
+                        .await,
+                    Err(Error::ConfigInvalid { .. })
+                ),
+                "must reject keys changed by normalization"
+            );
+        }
+        let descriptor =
+            BlobDescriptor::new("oss://test-bucket/.data/shared..blob".into(), 4, 100).serialize();
+        let request = reader
+            .presign_blob(&descriptor, 10..30, std::time::Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(
+            request.headers.get("range").map(String::as_str),
+            Some("bytes=14-33")
+        );
+        assert_eq!((request.offset, request.length), (4, 100));
+        assert_eq!(request.method, "GET");
+        let url = url::Url::parse(&request.url).unwrap();
+        assert_eq!(url.path(), "/.data/shared..blob");
+        assert_eq!(
+            url.host_str(),
+            Some("test-bucket.oss-cn-shanghai.aliyuncs.com")
+        );
+        assert!(url
+            .query_pairs()
+            .any(|(key, value)| key == "security-token" && value == "test-token"));
+        assert!(reader
+            .presign_blob(&descriptor, 0..101, std::time::Duration::from_secs(60))
+            .await
+            .is_err());
+        assert!(reader
+            .presign_blob(&descriptor, 0..1, std::time::Duration::ZERO)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn descriptor_column_resolves_legacy_values_and_preserves_empty_and_null() {
@@ -830,6 +1369,15 @@ mod tests {
         assert_eq!(results.len(), 12);
         assert!(reader.max_in_flight() > 1);
         assert!(reader.max_in_flight() <= BLOB_DESCRIPTOR_READ_CONCURRENCY);
+    }
+
+    #[test]
+    fn test_blob_reader_parallelism_limits_requests() {
+        let reader = BlobReader::default().with_parallelism(3).unwrap();
+        assert_eq!(reader.limiter.parallelism(), 3);
+        assert_eq!(reader.limiter.requests.available_permits(), 3);
+        assert!(BlobReader::default().with_parallelism(0).is_err());
+        assert!(BlobReader::default().with_parallelism(usize::MAX).is_err());
     }
 
     #[tokio::test]
@@ -1001,7 +1549,7 @@ mod tests {
                 length: Some(0),
             },
         ];
-        let (group, empty_rows) = BlobReadGroup::plan(&io, uri, requests, &limiter)
+        let (group, empty_rows) = BlobReadGroup::plan(&io, uri, requests, &limiter, u64::MAX)
             .await
             .unwrap();
         let mut group = group.unwrap();

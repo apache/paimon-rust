@@ -17,6 +17,7 @@
 
 import base64
 import json
+import os
 import pickle
 from pathlib import Path
 
@@ -58,6 +59,24 @@ def _prepare(builder, ids, partitions, identifier=None):
 def _append(table, ids, partitions):
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(_prepare(builder, ids, partitions))
+
+
+def test_plan_pickle_and_direct_read(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    _append(table, [1, 2], [3, 4])
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    restored = pickle.loads(pickle.dumps(plan))
+    assert restored.snapshot_id() == plan.snapshot_id() == 1
+    assert restored.stats().manifest_entries_read == plan.stats().manifest_entries_read > 0
+    assert [s.partition() for s in restored.splits()] == [s.partition() for s in plan.splits()]
+    reader = builder.new_read()
+    expected = reader.read(plan.splits(), ordered=True)
+    assert reader.read(restored, ordered=True) == expected
+    assert list(reader.read_arrow(restored, ordered=True)) == expected
+    empty = pickle.loads(pickle.dumps(pypaimon_rust.Plan(1, [])))
+    assert empty.snapshot_id() == 1
+    assert reader.read(empty) == []
 
 
 @pytest.mark.parametrize("threshold, storage", [("1mb", "EMBEDDED"), ("0 B", "FILE")])
@@ -182,12 +201,43 @@ def test_static_deserialize_checks_version_and_payload():
         with pytest.raises(ValueError):
             CommitMessage.deserialize(invalid)
     message = CommitMessage.deserialize(body)
+    assert message.is_empty()
+    assert message.partition() == bytes(12)
+    assert (message.bucket(), message.total_buckets(), message.check_from_snapshot()) == (3, None, 7)
+    assert message.new_files_increment().is_empty()
+    assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage
     assert not hasattr(message, "target_path")
     with pytest.raises(TypeError):
         pickle.dumps(message)
     assert message.serialize() == body
     assert CommitMessage.deserialize(body, version=14).serialize() == body
+
+
+def test_commit_increment_views_retain_java_index_metadata():
+    # Captured from Java CommitMessageSerializer v14 with a deletion vector and a global index.
+    body = base64.b64decode(
+        "AAAADAAAAAAAAAAAAAAAAAAAAAMBAAAABQAAAAAAAAAAAAAAAAAAAAEAAADgAAAAAAAAAABEVgAAAAAAgmluZGV4AACFCQAA"
+        "AAAAAAACAAAAAAAAAEgAAABAAAAACwAAAIgAAABIAAAAmAAAAAEAAAAAAAAAOAAAABAAAAAAAAAAAAAAAAwAAAAoAAAAAwAA"
+        "AAAAAAAMAAAAAAAAAAIAAAAAAAAAZGF0YS5wYXJxdWV0AAAAAGZpbGU6L2luZGV4AAAAAAAAAAAAAAAAAAoAAAAAAAAAFAAA"
+        "AAAAAAADAAAAAAAAABAAAAA4AAAAAQIAAAAAAIIDAAAAAAAAgQIAAAAAAAAAAQAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        "AAAAAAABAAAAAAAAAAc=")
+    message = CommitMessage.deserialize(body)
+    assert message.total_buckets() == 5
+    assert message.compact_increment().is_empty()
+    data = message.new_files_increment()
+    assert isinstance(data, pypaimon_rust.DataIncrement)
+    del message
+    assert not data.is_empty()
+    assert data.new_files() == data.deleted_files() == data.changelog_files() == []
+    assert not data.deleted_index_files()
+    index, = data.new_index_files()
+    assert index.external_path() == "file:/index"
+    dv = index.deletion_vectors_ranges()["data.parquet"]
+    assert (dv.offset, dv.length, dv.cardinality) == (3, 12, 2)
+    meta = index.global_index_meta()
+    assert (meta.row_range_start, meta.row_range_end, meta.index_field_id) == (10, 20, 3)
+    assert (meta.extra_field_ids, meta.index_meta, meta.source_meta) == ([1, 4], b"\x01\x02", b"\x03")
 
 
 def test_deserialized_batch_commit_uses_target_builder(tmp_path):
@@ -322,14 +372,131 @@ def test_batch_writer_and_commit_are_one_shot(tmp_path):
     assert _rows(table) == []
 
 
-@pytest.mark.parametrize("ignore", ["true", "false", "False"])
+@pytest.mark.parametrize("ignore", ["true", "false", "False", " on ", "off", "0", "yes"])
 def test_batch_empty_commit_honors_option(tmp_path, ignore):
     table = _table(tmp_path, options={"snapshot.ignore-empty-commit": ignore})
     commit = table.new_batch_write_builder().new_commit()
     commit.commit([])
-    assert (table.latest_snapshot() is None) == (ignore.lower() == "true")
+    assert (table.latest_snapshot() is None) == (ignore.strip().lower() in ("true", "on", "yes"))
+    assert table.schema().options()["snapshot.ignore-empty-commit"] == ignore
     with pytest.raises(RuntimeError, match="one-time"):
         commit.commit([])
+
+
+def test_write_options_are_local_to_the_resolved_branch(tmp_path):
+    table = _table(tmp_path)
+    table.create_branch("dev")
+    key = "row-tracking.partition-group-on-commit"
+    view = table.copy({"branch": "dev", key: " off "})
+    worker = pickle.loads(pickle.dumps(view))
+    _append(worker, [1], [10])
+    assert _rows(worker) == [1]
+    assert worker.schema().options()[key] == " off "
+    assert table.latest_snapshot() is None
+    with pytest.raises(ValueError, match=key):
+        worker.copy({key: "invalid"}).new_batch_write_builder()
+
+
+@pytest.mark.parametrize("backend,missing", [
+    ("legacy", False), ("jindo", True), ("cpp", True), ("jindo", False), ("cpp", False)
+])
+@pytest.mark.parametrize("source", ["path", "catalog", "rest"])
+def test_oss_writes_keep_resolved_backend_and_credentials(tmp_path, backend, missing, source):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    library = None
+    if backend != "legacy":
+        env = "PAIMON_JINDO_SDK_LIBRARY" if backend == "jindo" else "OSS_CPP_BRIDGE_LIBRARY"
+        library = str(tmp_path / "missing.so") if missing else os.getenv(env)
+        if not library:
+            pytest.skip(f"Set {env} to test native uploads")
+    uploads = {}
+
+    class Store(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            if "list-type=2" in self.path or "prefix=" in self.path:
+                body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                self.send_response(200)
+            elif self.path.endswith("/snapshot"):
+                body = b'{"code":404,"message":"empty table","resourceType":"SNAPSHOT"}'
+                self.send_response(404)
+            else:
+                body = b"<Error><Code>NoSuchKey</Code></Error>"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            uploads[self.path] = (self.headers.get("x-oss-security-token"), data)
+            self.send_response(200)
+            self.send_header("ETag", '"test"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    schema = _table(tmp_path, options={"write-only": "true"}).schema_json()
+    # OpenDAL prefixes the bucket to the host, forming 127.0.0.1. The
+    # native SDKs use path style, also making the selected backend observable.
+    bucket, host = ("127", "0.0.1") if backend == "legacy" else ("bucket", "127.0.0.1")
+    path = f"oss://{bucket}/db.db/t"
+    with ThreadingHTTPServer(("127.0.0.1", 0), Store) as server:
+        options = {
+            "fs.oss.impl": backend,
+            "fs.oss.endpoint": f"http://{host}:{server.server_port}",
+            "fs.oss.region": "cn-hangzhou",
+            "fs.oss.accessKeyId": "test-id",
+            "fs.oss.accessKeySecret": "test-secret",
+            "fs.oss.securityToken": "test-token",
+        }
+        if backend == "jindo":
+            options["fs.jindo.library.path"] = library
+            options["fs.oss.second.level.domain.enable"] = "true"
+        elif backend == "cpp":
+            options["fs.oss.cpp.library.path"] = library
+            options["fs.oss.cpp.path-style"] = "true"
+        if source == "path":
+            table = pypaimon_rust.Table.from_resolved_schema(path, schema, options=options)
+        elif source == "catalog":
+            catalog = PaimonCatalog(dict(options, warehouse=f"oss://{bucket}"))
+            table = catalog.table_from_resolved_schema("db.t", path, schema)
+        else:
+            response = dict(id="table-id", database="db", name="t", path=path,
+                            schemaId=0, schema=json.loads(schema), isExternal=False)
+            table = pypaimon_rust.Table.from_rest_response(
+                json.dumps(response), database="db", table="t",
+                rest_options={"uri": f"http://127.0.0.1:{server.server_port}", "warehouse": "warehouse",
+                              "data-token.enabled": "true", "token.provider": "bear", "token": "test"},
+                initial_data_token=(options, 4102444800000))
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            for view in (table, pickle.loads(pickle.dumps(table))):
+                if missing:
+                    # A missing SDK must not silently route writes through a second catalog.
+                    expected = "Jindo" if backend == "jindo" else "fs.oss.cpp.library.path"
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_batch_write_builder(), [1], [10])
+                    with pytest.raises(ValueError, match=expected):
+                        _prepare(view.new_stream_write_builder(), [2], [20], 1)
+                    continue
+                assert _prepare(view.new_batch_write_builder(), [1], [10])
+                assert _prepare(view.new_stream_write_builder(), [2], [20], 1)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(uploads) == (0 if missing else 4)
+    assert all(key.startswith("/bucket/") == (backend != "legacy") for key in uploads)
+    assert all(token == "test-token" and data.startswith(b"PAR1") for token, data in uploads.values())
 
 
 def test_snapshot_lookups_preserve_order_gaps_and_branch(tmp_path):
@@ -734,3 +901,92 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
     assert file.extra_files == []
     assert context.snapshot.properties() == {'source': 'typed-callback'}
     assert _rows(table) == [1, 2]
+
+
+def test_commit_prepared_snapshot_on_table_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    snapshot = table.latest_snapshot()
+    assert not table.commit_snapshot(None, snapshot)
+    table.create_branch("dev")
+    branch = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t$branch_dev")
+    _append(table, [2], [3])
+    following = table.latest_snapshot()
+    assert not branch.commit_snapshot(None, following)
+    assert branch.latest_snapshot() is None
+    assert branch.commit_snapshot(None, snapshot)
+    assert not branch.commit_snapshot(None, snapshot)
+    assert branch.latest_snapshot().id() == snapshot.id()
+    assert branch.commit_snapshot(snapshot.uuid(), following)
+    assert branch.latest_snapshot().id() == following.id()
+    assert table.list_snapshot_ids() == [1, 2]
+    historical = table.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.commit_snapshot(None, snapshot)
+
+
+def test_prepared_snapshot_cannot_republish_expired_id(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [1])
+    expired = table.latest_snapshot()
+    _append(table, [2], [2])
+    _append(table, [3], [3])
+    directory = Path(table.location()) / "snapshot"
+    for snapshot_id in (1, 2):
+        (directory / f"snapshot-{snapshot_id}").unlink()
+    (directory / "EARLIEST").write_text("3")
+
+    assert not table.commit_snapshot(None, expired)
+    assert table.list_snapshot_ids() == [3]
+    assert (directory / "LATEST").read_text().strip() == "3"
+    assert table.latest_snapshot().id() == 3
+    assert _rows(table) == [1, 2, 3]
+
+
+def test_prepared_snapshot_requires_schema_on_target_branch(tmp_path):
+    table = _table(tmp_path)
+    table.create_branch("dev")
+    branch = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t$branch_dev")
+    change = json.dumps([dict(action="setOption", key="custom", value="v")])
+    table.schema_manager().commit_changes(change)
+    _append(table, [1], [2])
+    snapshot = table.latest_snapshot()
+    assert snapshot.id() == 1
+    assert snapshot.schema_id() == 1
+    assert branch.schema_manager().list_all_ids() == [0]
+
+    with pytest.raises(ValueError, match="Branch 'dev' does not contain schema 1"):
+        branch.commit_snapshot(None, snapshot)
+    assert branch.latest_snapshot() is None
+    assert branch.list_snapshot_ids() == []
+
+    # The referenced schema must exist, but need not be the latest version.
+    branch.schema_manager().commit_changes(change)
+    branch.schema_manager().commit_changes(json.dumps([dict(action="setOption", key="custom", value="new")]))
+    assert branch.schema_manager().list_all_ids() == [0, 1, 2]
+    assert branch.commit_snapshot(None, snapshot)
+    assert _rows(branch) == [1]
+
+
+def test_prepared_snapshot_requires_existing_branch(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    missing = table.copy_with_resolved_schema(table.schema_json(), branch="missing")
+    with pytest.raises(ValueError, match="Branch 'missing' does not exist"):
+        missing.commit_snapshot(None, table.latest_snapshot())
+    assert not list(tmp_path.rglob("branch-missing"))
+
+
+@pytest.mark.parametrize("options,reason", [
+    ({"query-auth.enabled": "true"}, "query-auth.enabled"),
+    ({"type": "format-table"}, "Format Table"),
+    ({"type": "iceberg-table"}, "iceberg-table"),
+])
+def test_prepared_snapshot_requires_writable_file_store(tmp_path, options, reason):
+    table = _table(tmp_path)
+    _append(table, [1], [2])
+    schema = json.loads(table.schema_json())
+    schema["options"].update(options)
+    view = table.copy_with_resolved_schema(json.dumps(schema))
+    with pytest.raises(NotImplementedError, match=reason):
+        view.commit_snapshot(None, table.latest_snapshot())

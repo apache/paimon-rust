@@ -191,7 +191,7 @@ async fn visible_files(table: &Table, partition: &str) -> Vec<String> {
         format!("{}/{partition}", table.location())
     };
     let mut files =
-        super::format_table_scan::list_format_table_files(table.file_io(), &path, 0, None)
+        super::format_table_scan::list_format_table_files(table.file_io(), &path, None, None)
             .await
             .unwrap()
             .into_iter()
@@ -839,8 +839,13 @@ async fn rejected_batch_does_not_stage_or_publish_a_file() {
         ],
     )
     .unwrap();
-    let error = write.write_arrow_batch(&wrong).await.err().unwrap();
-    assert!(error.to_string().contains("expects"));
+    let error = write.write_arrow_batch(&wrong).await.unwrap_err();
+    assert!(matches!(error, crate::Error::DataInvalid { .. }));
+    let error = write
+        .write_arrow(&[batch(&[("a", 1)]), wrong], None)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, crate::Error::DataInvalid { .. }));
     assert!(write.prepare_commit().await.unwrap().is_empty());
     assert!(visible_files(&table, "dt=a").await.is_empty());
 }

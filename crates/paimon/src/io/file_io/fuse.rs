@@ -320,6 +320,25 @@ mod tests {
         assert_eq!(io.new_input(uri).unwrap().read().await.unwrap(), "fallback");
     }
 
+    #[cfg(feature = "internal-api")]
+    #[tokio::test]
+    async fn mounted_copies_preserve_source_and_publish_without_overwriting() {
+        let mount = tempfile::tempdir().unwrap();
+        let io = FileIOBuilder::new("memory")
+            .build()
+            .unwrap()
+            .with_fuse("memory:/table", mount.path().to_str().unwrap())
+            .unwrap();
+        let src = "memory:/table/src";
+        let dst = "memory:/table/dst";
+        let payload = vec![7u8; 2 * FILE_WRITE_CHUNK_SIZE + 1];
+        std::fs::write(mount.path().join("src"), &payload).unwrap();
+        io.copy_file(src, src).await.unwrap();
+        assert!(io.copy_file_if_not_exists(src, dst).await.unwrap());
+        assert!(!io.copy_file_if_not_exists(src, dst).await.unwrap());
+        assert_eq!(std::fs::read(mount.path().join("dst")).unwrap(), payload);
+    }
+
     #[tokio::test]
     async fn mounted_reads_writes_and_lists_keep_the_original_uri() {
         let root = tempfile::tempdir().unwrap();

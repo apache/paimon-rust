@@ -252,10 +252,12 @@ pub(crate) fn spatial_envelope(
     constant: &Expr,
 ) -> Option<BoundingBox> {
     let function = func.func.inner().downcast_ref::<GeometryFunction>()?;
-    if !matches!(function.kind, Kind::Contains | Kind::Intersects)
-        || func.args.len() != 2
-        || !matches!(column_type, PaimonType::Geometry(_))
-    {
+    let predicate = match function.kind {
+        Kind::Contains => SpatialPredicate::Contains,
+        Kind::Intersects => SpatialPredicate::Intersects,
+        _ => return None,
+    };
+    if func.args.len() != 2 || !matches!(column_type, PaimonType::Geometry(_)) {
         return None;
     }
 
@@ -299,13 +301,11 @@ pub(crate) fn spatial_envelope(
         return None;
     }
     // Leave invalid constants to the exact filter, even if the index could prune every row.
-    planar_geometry(bytes, function.kind.name())
-        .ok()
-        .flatten()?;
+    planar_geometry(bytes, predicate).ok().flatten()?;
     Some(bounds)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SpatialPredicate {
     Contains,
     Intersects,
@@ -413,9 +413,8 @@ fn spatial_pair(
     let Some((left, right)) = left.zip(right) else {
         return Ok(None);
     };
-    let name = predicate.name();
-    let left = planar_geometry(left, name)?;
-    let right = planar_geometry(right, name)?;
+    let left = planar_geometry(left, predicate)?;
+    let right = planar_geometry(right, predicate)?;
     Ok(Some(left.zip(right).is_some_and(
         |(left, right)| match predicate {
             SpatialPredicate::Contains => left.relate(&right).is_contains(),
@@ -433,8 +432,8 @@ fn spatial_scalar(
     let Some(scalar) = scalar.filter(|_| column.null_count() < column.len()) else {
         return Ok(BooleanArray::new_null(column.len()));
     };
-    let name = predicate.name();
-    let prepared = planar_geometry(scalar, name)?.map(|geometry| match (predicate, geometry) {
+    let scalar = planar_geometry(scalar, predicate)?;
+    let prepared = scalar.map(|geometry| match (predicate, geometry) {
         (SpatialPredicate::Contains, geometry) => PreparedScalar::Contains {
             scalar: PreparedGeometry::from(geometry),
             scalar_is_left,
@@ -456,7 +455,7 @@ fn spatial_scalar(
             builder.append_null();
             continue;
         };
-        let geometry = planar_geometry(value, name)?;
+        let geometry = planar_geometry(value, predicate)?;
         builder.append_value(prepared.as_ref().zip(geometry.as_ref()).is_some_and(
             |(scalar, geometry)| {
                 match scalar {
@@ -570,19 +569,82 @@ fn has_finite_coordinates(geometry: &impl GeometryTrait<T = f64>) -> bool {
     }
 }
 
-fn planar_geometry(bytes: &[u8], name: &'static str) -> Result<Option<Geometry<f64>>> {
+fn planar_geometry(bytes: &[u8], predicate: SpatialPredicate) -> Result<Option<Geometry<f64>>> {
     let mut normalized = Vec::new();
-    let wkb = wkb_input::read(bytes, WkbUse::SpatialPredicate(name), &mut normalized)?;
-    let geometry = without_empty_points(&wkb);
-    if geometry
-        .as_ref()
-        .is_some_and(|geometry| !geometry.is_valid())
-    {
+    let wkb = wkb_input::read(
+        bytes,
+        WkbUse::SpatialPredicate(predicate.name()),
+        &mut normalized,
+    )?;
+    let Some(geometry) = without_empty_points(&wkb) else {
+        return Ok(None);
+    };
+    // geo::Relate cannot safely handle mixed-dimension collections or collections
+    // with multiple polygons. Checking before is_valid() also avoids panics in
+    // MultiPolygon::visit_validation on degenerate members.
+    if predicate == SpatialPredicate::Contains {
+        validate_contains_collection(&geometry)?;
+    }
+    if !geometry.is_valid() {
         return Err(execution_error(format!(
-            "{name} requires valid planar geometries"
+            "{} requires valid planar geometries",
+            predicate.name()
         )));
     }
-    Ok(geometry)
+    Ok(Some(geometry))
+}
+
+fn validate_contains_collection(geometry: &Geometry<f64>) -> Result<()> {
+    use geo::dimensions::{Dimensions, HasDimensions};
+    use Dimensions::{Empty, OneDimensional, TwoDimensional, ZeroDimensional};
+
+    fn visit(
+        collection: &GeometryCollection<f64>,
+        dimension: &mut Dimensions,
+        seen_polygon: &mut bool,
+    ) -> Result<()> {
+        for member in collection {
+            let current = match member {
+                Geometry::GeometryCollection(nested) => {
+                    visit(nested, dimension, seen_polygon)?;
+                    continue;
+                }
+                _ if member.is_empty() => continue,
+                Geometry::Point(_) | Geometry::MultiPoint(_) => ZeroDimensional,
+                Geometry::Line(_) | Geometry::LineString(_) | Geometry::MultiLineString(_) => {
+                    OneDimensional
+                }
+                Geometry::Polygon(_)
+                | Geometry::MultiPolygon(_)
+                | Geometry::Rect(_)
+                | Geometry::Triangle(_) => TwoDimensional,
+            };
+            if *dimension != Empty && *dimension != current {
+                return Err(execution_error(
+                    "st_contains does not support mixed-dimension geometry collections",
+                ));
+            }
+            *dimension = current;
+
+            let polygons = match member {
+                Geometry::Polygon(polygon) => std::slice::from_ref(polygon),
+                Geometry::MultiPolygon(polygons) => polygons.0.as_slice(),
+                _ => continue,
+            };
+            if *seen_polygon || polygons.iter().filter(|p| !p.is_empty()).nth(1).is_some() {
+                return Err(execution_error(
+                    "st_contains does not support geometry collections containing multiple polygons; use MULTIPOLYGON for disjoint polygons",
+                ));
+            }
+            *seen_polygon = true;
+        }
+        Ok(())
+    }
+
+    if let Geometry::GeometryCollection(collection) = geometry {
+        visit(collection, &mut Empty, &mut false)?;
+    }
+    Ok(())
 }
 
 fn without_empty_points(geometry: &impl GeometryTrait<T = f64>) -> Option<Geometry<f64>> {

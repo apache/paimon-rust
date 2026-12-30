@@ -924,6 +924,149 @@ async fn spatial_intersects_handles_adjacent_and_overlapping_collections() {
 }
 
 #[tokio::test]
+async fn spatial_contains_rejects_unsupported_collections() {
+    let ctx = SQLContext::new();
+    let square = "((0 0,4 0,4 4,0 4,0 0))";
+    let disjoint = "((6 0,8 0,8 4,6 4,6 0))";
+    let collection = |members: &str| format!("st_geomfromtext('GEOMETRYCOLLECTION({members})')");
+    let overlapping = collection(&format!("POLYGON{square},POLYGON((2 2,6 2,6 6,2 6,2 2))"));
+    let adjacent = collection(&format!("POLYGON{square},POLYGON((4 0,8 0,8 4,4 4,4 0))"));
+    let crossing = collection(&format!("POLYGON{square},LINESTRING(-1 2,5 2)"));
+    let boundary = collection(&format!("POLYGON{square},POINT(2 0)"));
+    let outer_box = "st_geomfromtext('POLYGON((-1 -1,9 -1,9 9,-1 9,-1 -1))')";
+    let point = "st_point(4.1, 2)";
+
+    for (first, second, expected) in [
+        (&overlapping, &adjacent, "multiple polygons"),
+        (&crossing, &boundary, "mixed-dimension"),
+    ] {
+        let rows = format!("(VALUES ({first}, {point}), ({second}, st_point(3, 3))) AS t(g, p)");
+        for expression in [
+            format!("st_contains({first}, {point})"),
+            format!("st_contains({second}, {point})"),
+            format!("st_contains({outer_box}, {first})"),
+            format!("st_contains({first}, p) FROM {rows}"),
+            format!("st_contains(g, {point}) FROM {rows}"),
+            format!("st_contains(g, p) FROM {rows}"),
+        ] {
+            assert_error(&ctx, &expression, expected).await;
+        }
+    }
+    let triangles = |size: &str| {
+        format!("POLYGON((0 0,{size} 0,0 {size},0 0)),POLYGON((0 0,{size} {size},0 {size},0 0))")
+    };
+    for members in [
+        format!("POLYGON{square},POLYGON((0 0,0 4,4 4,4 0,0 0))"),
+        format!("POLYGON{square},POLYGON{disjoint}"),
+        format!("MULTIPOLYGON({square}),POLYGON{disjoint}"),
+        format!("MULTIPOLYGON({square},{disjoint})"),
+        format!("POLYGON{square},GEOMETRYCOLLECTION(POLYGON{disjoint})"),
+        triangles("2e-200"),
+        triangles("2.7e154"),
+        "MULTIPOLYGON(((0 0,1e-200 0,0 1e-200,0 0)),((0 0,0 1e-200,-1e-200 0,0 0)))".into(),
+    ] {
+        assert_error(
+            &ctx,
+            &format!("st_contains({}, {point})", collection(&members)),
+            "multiple polygons",
+        )
+        .await;
+    }
+
+    let interior = collection(&format!("POLYGON{square},LINESTRING(1 2,3 2)"));
+    let tiny = collection("POLYGON((0 0,-2e-200 2e-200,2e-200 0,0 0)),LINESTRING(0 0,0 2e-200)");
+    for expression in [
+        format!("st_contains({crossing}, {crossing})"),
+        format!("st_contains({interior}, st_point(1, 2))"),
+        format!("st_contains({boundary}, st_point(2, 0))"),
+        format!("st_contains({tiny}, st_point(0, 0))"),
+        format!("st_contains({tiny}, {tiny})"),
+    ] {
+        assert_error(&ctx, &expression, "mixed-dimension").await;
+    }
+    for members in [
+        "LINESTRING(0 0,4 0),POINT(0 0)".into(),
+        "POINT(0 0),LINESTRING(0 0,4 0)".into(),
+        format!("POLYGON{square},GEOMETRYCOLLECTION(POINT(2 0))"),
+        "MULTIPOINT((0 0),(2 0)),LINESTRING(0 0,4 0)".into(),
+        format!("MULTILINESTRING((0 0,4 0)),POLYGON{square}"),
+    ] {
+        assert_error(
+            &ctx,
+            &format!("st_contains({}, st_point(0, 0))", collection(&members)),
+            "mixed-dimension",
+        )
+        .await;
+    }
+
+    assert_true(
+        &ctx,
+        &[
+            &format!("st_intersects({overlapping}, st_point(3, 3))"),
+            &format!("st_intersects({adjacent}, {point})"),
+            &format!("st_intersects({crossing}, {point})"),
+            &format!("st_intersects({boundary}, st_point(2, 0))"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn spatial_contains_accepts_homogeneous_collections() {
+    let ctx = SQLContext::new();
+    let square = "((0 0,4 0,4 4,0 4,0 0))";
+    let disjoint = "((6 0,8 0,8 4,6 4,6 0))";
+    let collection = |members: &str| format!("st_geomfromtext('GEOMETRYCOLLECTION({members})')");
+    assert_true(
+        &ctx,
+        &[
+            "NOT st_contains(st_geomfromtext('GEOMETRYCOLLECTION EMPTY'), st_point(1, 2))",
+            &format!(
+                "st_contains(st_geomfromtext('MULTIPOLYGON({square},{disjoint})'), st_point(1, 2))"
+            ),
+        ],
+    )
+    .await;
+    for members in [
+        "POINT(1 2)".into(),
+        "POINT(1 2),POINT(3 4)".into(),
+        "MULTIPOINT((1 2),(3 4))".into(),
+        "LINESTRING(0 2,3 2),LINESTRING(-1 2,2 2)".into(),
+        "LINESTRING(0 2,3 2),LINESTRING(1 0,1 4)".into(),
+        format!("POLYGON{square},POLYGON EMPTY"),
+        format!("POLYGON{square},POINT EMPTY"),
+        format!("POLYGON{square},LINESTRING EMPTY"),
+        format!("POLYGON{square},MULTIPOINT EMPTY"),
+        format!("POLYGON{square},MULTILINESTRING EMPTY"),
+        format!("POLYGON{square},MULTILINESTRING(EMPTY,EMPTY)"),
+        format!("POLYGON{square},MULTIPOLYGON EMPTY"),
+        format!("POLYGON{square},MULTIPOLYGON(EMPTY)"),
+        format!("POLYGON{square},GEOMETRYCOLLECTION EMPTY"),
+        format!("MULTIPOLYGON({square})"),
+        format!("MULTIPOLYGON({square},EMPTY)"),
+        format!("GEOMETRYCOLLECTION(POLYGON{square})"),
+    ] {
+        assert_true(
+            &ctx,
+            &[&format!(
+                "st_contains({}, st_point(1, 2))",
+                collection(&members)
+            )],
+        )
+        .await;
+    }
+    for members in [
+        "LINESTRING(0 2,3 2),LINESTRING(-1 2,2 2)",
+        "LINESTRING(0 2,3 2),LINESTRING(1 0,1 4)",
+        "POINT(0 0),POINT(2e-200 0)",
+        "LINESTRING(0 0,2e-200 0),LINESTRING(0 0,0 2e-200)",
+    ] {
+        let geometry = collection(members);
+        assert_true(&ctx, &[&format!("st_contains({geometry}, {geometry})")]).await;
+    }
+}
+
+#[tokio::test]
 async fn spatial_wkt_round_trips_empty_members() {
     let ctx = SQLContext::new();
     for text in [

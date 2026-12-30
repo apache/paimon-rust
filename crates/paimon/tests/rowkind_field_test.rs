@@ -362,7 +362,7 @@ async fn partial_update_sum_retracts_singleton_delete_in_later_commit() {
 }
 
 #[tokio::test]
-async fn partial_update_first_non_null_keeps_state_after_whole_row_delete() {
+async fn partial_update_first_non_null_restarts_after_whole_row_delete() {
     let table = partial_update_table(
         "memory:/rowkind_field/partial_first_non_null_delete",
         "first_non_null_value",
@@ -373,7 +373,7 @@ async fn partial_update_first_non_null_keeps_state_after_whole_row_delete() {
     write_batch(&table, &partial_update_batch(1, Some(100), 0)).await;
     write_batch(&table, &partial_update_batch(2, None, 3)).await;
     write_batch(&table, &partial_update_batch(3, Some(5), 0)).await;
-    assert_eq!(scan_single_version_value(&table).await, (3, None));
+    assert_eq!(scan_single_version_value(&table).await, (3, Some(5)));
 }
 
 #[tokio::test]
@@ -391,7 +391,7 @@ async fn partial_update_ignore_retract_first_value_preserves_uninitialized_state
 }
 
 #[tokio::test]
-async fn partial_update_ignore_retract_first_non_null_keeps_older_null() {
+async fn partial_update_ignore_retract_first_non_null_ignores_older_null() {
     let table = partial_update_table(
         "memory:/rowkind_field/ignore_retract_first_non_null",
         "first_non_null_value",
@@ -401,7 +401,7 @@ async fn partial_update_ignore_retract_first_non_null_keeps_older_null() {
     .await;
     write_batch(&table, &partial_update_batch(3, Some(10), 0)).await;
     write_batch(&table, &partial_update_batch(1, None, 0)).await;
-    assert_eq!(scan_single_version_value(&table).await, (3, None));
+    assert_eq!(scan_single_version_value(&table).await, (3, Some(10)));
 }
 
 #[tokio::test]
@@ -664,7 +664,7 @@ async fn partial_update_raw_nested_accumulator_normalizes_on_next_agg_or_retract
 }
 
 #[tokio::test]
-async fn aggregation_whole_row_delete_preserves_nested_values_beyond_count_limit() {
+async fn aggregation_whole_row_delete_restarts_nested_values_beyond_count_limit() {
     let path = "memory:/rowkind_field/aggregation_raw_nested_delete";
     let items_type = keyed_items_type();
     let schema = Schema::builder()
@@ -688,11 +688,12 @@ async fn aggregation_whole_row_delete_preserves_nested_values_beyond_count_limit
     )
     .await;
     write_batch(&table, &nested_items_batch(&items_type, None, None, 0)).await;
-    assert_eq!(scan_keyed_items(&table).await, vec![(1, 10), (2, 20)]);
+    // Java PR 10952: the insert after the DELETE starts a new aggregate.
+    assert!(scan_keyed_items(&table).await.is_empty());
 }
 
 #[tokio::test]
-async fn aggregation_whole_row_delete_preserves_blank_listagg_value() {
+async fn aggregation_whole_row_delete_restarts_blank_listagg_value() {
     let path = "memory:/rowkind_field/aggregation_raw_listagg_delete";
     let schema = Schema::builder()
         .column("id", DataType::Int(IntType::new()))
@@ -737,7 +738,8 @@ async fn aggregation_whole_row_delete_preserves_blank_listagg_value() {
         .as_any()
         .downcast_ref::<StringArray>()
         .unwrap();
-    assert_eq!(values.value(0), " ");
+    // Java PR 10952: the insert after the DELETE starts a new aggregate.
+    assert!(values.is_null(0));
     assert!(stream.next().await.is_none());
 }
 
@@ -1017,8 +1019,8 @@ async fn rowkind_field_rejects_value_kind_conflict() {
     )
     .await;
     assert!(
-        matches!(err, paimon::Error::DataInvalid { ref message, .. }
-            if message.contains("_VALUE_KIND")),
+        matches!(err, paimon::Error::WriteSchemaMismatch { .. })
+            && err.to_string().contains("_VALUE_KIND"),
         "got {err:?}"
     );
 }

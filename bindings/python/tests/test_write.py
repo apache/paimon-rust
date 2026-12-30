@@ -48,6 +48,42 @@ def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
 
 
+@pytest.mark.parametrize("overwrite, expected", [(None, "old"), ("false", "old"), ("true", "new")])
+def test_merge_map_keytime_after_rename(tmp_path, overwrite, expected):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    value = dict(type="ROW", fields=[dict(id=2, name="ts", type="STRING"), dict(id=3, name="v", type="STRING")])
+    mapping = dict(type="MAP", key="STRING NOT NULL", value=value)
+    options = {"bucket": "1", "merge-engine": "aggregation", "fields.m.ts-field": "ts",
+               "fields.m.aggregate-function": "merge_map_with_keytime"}
+    if overwrite is not None:
+        options["fields.m.overwrite-on-equal-ts"] = overwrite
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="m", type=mapping)],
+                  primaryKeys=["id"], partitionKeys=[], options=options)
+    catalog.create_table("db.t", json.dumps(schema))
+    catalog.alter_table("db.t", json.dumps([dict(action="renameColumn", fieldNames=["m"], newName="attrs")]))
+    table = catalog.get_table("db.t")
+    renamed = json.loads(table.schema_json())["options"]
+    assert renamed["fields.attrs.ts-field"] == "ts"
+    assert renamed.get("fields.attrs.overwrite-on-equal-ts") == overwrite
+    assert not any(key.startswith("fields.m.") for key in renamed)
+
+    arrow_type = pa.map_(pa.string(), pa.struct([("ts", pa.string()), ("v", pa.string())]))
+    for payload in ["old", "new"]:
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            entry = [("key", {"ts": "10", "v": payload})]
+            writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()), "attrs": pa.array([entry], arrow_type)}))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+    read = table.new_read_builder()
+    result = pa.Table.from_batches(read.new_read().read(read.new_scan().plan().splits()))
+    assert result["attrs"].to_pylist() == [[("key", {"ts": "10", "v": expected})]]
+
+
 def test_write_commit_read_roundtrip():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = _make_empty_table(warehouse)
@@ -228,7 +264,7 @@ def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     writer.write_arrow(pa.record_batch([[1, 2], ["ignored", "ignored"], ["old", "old"]], schema=schema))
     assert writer.with_write_type(["id", "pt"]) is writer
     for columns in [["name", "pt"], ["pt", "id"]]:
-        with pytest.raises(ValueError, match="before any write"):
+        with pytest.raises(RuntimeError, match="before any write"):
             writer.with_write_type(columns)
     writer.write_arrow(pa.record_batch(
         [pa.array([3, 4], type=pa.int32()), pa.array(["old", "new"])], names=["id", "pt"]))
@@ -238,7 +274,7 @@ def test_partial_write_type_roundtrip_and_lifecycle(tmp_path, streaming):
     if streaming:
         assert writer.prepare_commit(True, 8) == []
     assert writer.with_write_type(["id", "pt"]) is writer
-    with pytest.raises(ValueError, match="before any write"):
+    with pytest.raises(RuntimeError, match="before any write"):
         writer.with_write_type(["name", "pt"])
     writer.close()
     with pytest.raises(RuntimeError, match="closed"):
@@ -259,12 +295,17 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
     writer = builder.new_write()
     schema = pa.schema([("id", pa.int32()), ("name", pa.string()), ("op", pa.string())])
     try:
-        writer.with_write_type(["id", "op"])
+        writer.with_write_type(["id"])
+        with pytest.raises(ValueError, match="Row kind cannot be null"):
+            writer.write_row({"id": object(), "op": None})
+        writer.write_row({"id": object(), "op": "-D"})
+        with pytest.raises(ValueError, match="Append only writer"):
+            writer.write_row({"id": object(), "op": "+I"}, kind=3)
         writer.write_arrow(pa.record_batch([[1], ["ignored"], ["-D"]], schema=schema))
-        assert writer.with_write_type(["name", "op"]) is writer
-        writer.write_arrow(pa.record_batch([[2], ["accepted"], ["+I"]], schema=schema))
-        assert writer.with_write_type(["name", "op"]) is writer
-        with pytest.raises(ValueError, match="before any write"):
+        assert writer.with_write_type(["name"]) is writer
+        writer.write_row({"id": object(), "name": "accepted", "op": "+I"})
+        assert writer.with_write_type(["name"]) is writer
+        with pytest.raises(RuntimeError, match="before any write"):
             writer.with_write_type(["id", "op"])
         messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
         commit = builder.new_commit()
@@ -273,6 +314,29 @@ def test_ignored_rows_do_not_lock_write_type(tmp_path, streaming):
         writer.close()
     assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pydict() == {
         "id": [None], "name": ["accepted"]}
+
+
+def test_write_row_retains_primary_key_header_and_checks_nulls_before_filtering(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, name STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket' = '1', 'ignore-update-before' = 'true')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        with pytest.raises(ValueError, match=r"non-null column\(id\)"):
+            writer.write_row({"id": None, "name": object()}, kind=1)
+        writer.write_row({"id": 1, "name": "removed"})
+        writer.write_row({"id": 1, "name": None}, kind=3)
+        writer.write_row({"id": 2, "name": "kept"}, kind=2)
+        writer.write_row({"id": 2, "name": object()}, kind=1)
+        commit.commit(writer.prepare_commit())
+    finally:
+        writer.close()
+        commit.close()
+    assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pydict() == {
+        "id": [2], "name": ["kept"]}
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -293,7 +357,8 @@ def test_precomputed_bucket_api_roundtrip_and_closed_writer(tmp_path, streaming,
             builder.with_restore_snapshot(0)
     writer = builder.new_write()
     try:
-        writer.write_arrow(_batch([1, 1, 2], ["old", "new", "other"]), bucket=3)
+        data = pa.Table.from_batches([_batch([1], ["old"]), _batch([1, 2], ["new", "other"])])
+        writer.write_arrow(data, bucket=3)
         with pytest.raises(ValueError, match="Bucket id"):
             writer.write_arrow(_batch([3], ["wrong"]), bucket=-1)
         messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
@@ -333,6 +398,27 @@ def test_custom_data_file_prefix_matches_table_option(tmp_path, primary_key):
     assert all(file.name.startswith("custom-") for file in files)
     assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pydict() == {
         "id": [1], "name": ["a"]}
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_write_chunked_table(tmp_path, streaming):
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        data = pa.Table.from_batches([_batch([1], ["a"]), _batch([2, 3], ["b", None])])
+        writer.write_arrow(data.slice(0, 0))
+        writer.write_arrow(data)
+        writer.write_arrow(_batch([4], ["d"]))
+        if streaming:
+            builder.new_commit().commit(1, writer.prepare_commit(True, 1))
+        else:
+            builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t ORDER BY id"))
+    assert result.to_pydict() == {"id": [1, 2, 3, 4], "name": ["a", "b", None, "d"]}
 
 
 def test_write_multiple_batches():
@@ -382,6 +468,9 @@ def test_write_arrow_type_mismatch_raises():
         bad = pa.record_batch([["x", "y"], ["a", "b"]], names=["id", "name"])  # id as STRING
         with pytest.raises(ValueError):
             write.write_arrow(bad)
+        # An empty Table has no batches, but still carries its input schema.
+        with pytest.raises(ValueError, match="data type mismatch"):
+            write.write_arrow(pa.Table.from_batches([], schema=bad.schema))
 
 
 def test_write_arrow_binary_family_mismatch_raises():
@@ -437,19 +526,16 @@ def test_commit_cross_table_messages_raises():
             t2.new_batch_write_builder().new_commit().commit(messages)
 
 
-def test_commit_different_builder_same_table_raises():
-    # Even for the same table, a committer from a different BatchWriteBuilder must
-    # reject the messages: each builder mints its own commit_user, and writers
-    # and committers must share one (snapshot duplicate detection / postpone
-    # bucket file naming depend on it).
-    with tempfile.TemporaryDirectory() as warehouse:
-        _make_empty_table(warehouse)
-        table = _get_table(warehouse)
-        write = table.new_batch_write_builder().new_write()
-        write.write_arrow(_batch([1], ["a"]))
-        messages = write.prepare_commit()
-        with pytest.raises(ValueError):
-            table.new_batch_write_builder().new_commit().commit(messages)
+def test_commit_different_builder_same_table(tmp_path):
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(_batch([1], ["a"]))
+    messages = writer.prepare_commit()
+    file, = messages[0].new_files_increment().new_files()
+    assert file.row_count == 1 and file.file_name and file.file_size > 0
+    table.new_batch_write_builder().new_commit().commit(messages)
+    assert pa.Table.from_batches(ctx.sql("SELECT id FROM paimon.wdb.t")).to_pydict() == {"id": [1]}
 
 
 def test_abort_cleans_up_abandoned_data():
@@ -511,15 +597,16 @@ def test_abort_cross_table_messages_raises():
             t2.new_batch_write_builder().new_commit().abort(messages)
 
 
-def test_abort_different_builder_same_table_raises():
-    with tempfile.TemporaryDirectory() as warehouse:
-        _make_empty_table(warehouse)
-        table = _get_table(warehouse)
-        write = table.new_batch_write_builder().new_write()
-        write.write_arrow(_batch([1], ["a"]))
-        messages = write.prepare_commit()
-        with pytest.raises(ValueError):
-            table.new_batch_write_builder().new_commit().abort(messages)
+def test_abort_different_builder_same_table(tmp_path):
+    _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    writer = table.new_batch_write_builder().new_write()
+    writer.write_arrow(_batch([1], ["a"]))
+    messages = writer.prepare_commit()
+    file, = messages[0].new_files_increment().new_files()
+    assert list(tmp_path.rglob(file.file_name))
+    table.new_batch_write_builder().new_commit().abort(messages)
+    assert not list(tmp_path.rglob(file.file_name))
 
 
 @pytest.mark.parametrize("legacy,precision,unit,value,directory", [
@@ -620,7 +707,7 @@ def test_write_normalizes_nested_and_fixed_binary(tmp_path, primary_key, stream)
     writer.close()
 
 
-def test_format_write_schema_error_preserves_accepted_rows(tmp_path):
+def test_format_table_reorders_and_checks_all_chunks_before_write(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.wdb")
@@ -629,9 +716,35 @@ def test_format_write_schema_error_preserves_accepted_rows(tmp_path):
     builder = _get_table(str(tmp_path)).new_batch_write_builder()
     writer = builder.new_write()
     try:
+        first = pa.record_batch({"name": ["first"], "id": [1]})
+        overflow = pa.record_batch({"name": ["bad"], "id": [2**40]})
+        with pytest.raises(ValueError):
+            writer.write_arrow(pa.Table.from_batches([first, overflow]))
+        writer.write_arrow(first)
+        builder.new_commit().commit(writer.prepare_commit())
+        result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t"))
+        assert result.to_pydict() == {"id": [1], "name": ["first"]}
+    finally:
+        writer.close()
+
+
+@pytest.mark.parametrize("id_type", [pa.int32(), pa.int64()])
+def test_format_write_input_error_preserves_accepted_rows(tmp_path, id_type):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT NOT NULL, name STRING) "
+            "WITH ('type' = 'format-table', 'file.format' = 'parquet')")
+    builder = _get_table(str(tmp_path)).new_batch_write_builder()
+    writer = builder.new_write()
+    try:
         writer.write_arrow(_batch([1], ["first"]))
         with pytest.raises(ValueError):
             writer.write_arrow(_batch([9], ["invalid"]).rename_columns(["wrong", "name"]))
+        chunks = [pa.record_batch({"id": pa.array([value], type=id_type), "name": ["bad"]})
+                  for value in (9, None)]
+        with pytest.raises(ValueError, match="Cannot write null to non-null column"):
+            writer.write_arrow(pa.Table.from_batches(chunks))
         writer.write_arrow(_batch([2], ["second"]))
         builder.new_commit().commit(writer.prepare_commit())
         result = pa.Table.from_batches(ctx.sql("SELECT * FROM paimon.wdb.t ORDER BY id"))
@@ -718,3 +831,46 @@ def test_format_static_overwrite_with_empty_input(tmp_path):
     builder.new_commit().commit([])
     assert not (tmp_path / "pt=a" / "file.parquet").exists()
     assert (tmp_path / "pt=b" / "file.parquet").is_file()
+
+
+@pytest.mark.parametrize("separate_files", [False, True])
+@pytest.mark.parametrize("kind, dtype, order, first, second", [
+    (dict(type="MAP", key="STRING NOT NULL", value="BIGINT"), pa.map_(pa.string(), pa.int64()),
+     "ascending", [("a", 1), ("b", 2)], [("x", 1)]),
+    (dict(type="MAP", key="STRING NOT NULL", value="BIGINT"), pa.map_(pa.string(), pa.int64()),
+     "ascending", [("a", 1), ("c", 1)], [("a", 2), ("b", 2)]),
+    (dict(type="ARRAY", element="BIGINT"), pa.list_(pa.int64()),
+     "descending", [5, None], [5, 2]),
+    (dict(type="ROW", fields=[dict(id=3, name="a", type="BIGINT"), dict(id=4, name="b", type="BIGINT")]),
+     pa.struct([("a", pa.int64()), ("b", pa.int64())]), "ascending", {"a": 1, "b": 9}, {"a": 1, "b": 1}),
+])
+def test_nested_sequence_order(tmp_path, separate_files, kind, dtype, order, first, second):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    fields = [dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="seq", type=kind),
+              dict(id=2, name="v", type="STRING")]
+    options = {"bucket": "1", "write-only": "true", "sequence.field": "seq", "sequence.field.sort-order": order}
+    catalog.create_table("db.t", json.dumps(dict(fields=fields, primaryKeys=["id"], partitionKeys=[], options=options)))
+    table = catalog.get_table("db.t")
+    batch = pa.record_batch({"id": pa.array([1, 1], pa.int32()), "seq": pa.array([first, second], dtype),
+                             "v": ["first", "second"]})
+    for part in ([batch.slice(0, 1), batch.slice(1)] if separate_files else [batch]):
+        builder = table.new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(part)
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    def values(builder):
+        batches = builder.new_read().read(builder.new_scan().plan().splits())
+        return pa.Table.from_batches(batches)["v"].to_pylist()
+
+    assert values(table.new_read_builder()) == ["first"]
+    if kind["type"] == "ROW":
+        # The winning row is determined by b even when only seq.a is requested.
+        seq = dict(fields[1], type=dict(type="ROW", fields=kind["fields"][:1]))
+        read_type = json.dumps(dict(type="ROW", fields=[fields[2], seq]))
+        assert values(table.new_read_builder().with_read_type(read_type)) == ["first"]

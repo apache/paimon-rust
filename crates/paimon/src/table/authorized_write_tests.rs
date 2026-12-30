@@ -31,6 +31,7 @@ struct CatalogState {
     latest: Mutex<Option<Snapshot>>,
     io: Mutex<Option<FileIO>>,
     query_requests: AtomicUsize,
+    snapshot_requests: AtomicUsize,
     commit_requests: AtomicUsize,
     deny_commit: AtomicBool,
     deny_query: AtomicBool,
@@ -63,15 +64,20 @@ impl RestTable {
         for (key, value) in extra {
             schema = schema.option(*key, *value);
         }
+        Self::from_schema(schema.build().unwrap()).await
+    }
+
+    async fn from_schema(schema: Schema) -> Self {
         let state = Arc::new(CatalogState {
             response: serde_json::json!({
                 "database": "db", "name": "t", "id": "table-uuid", "schemaId": 0,
                 "path": "memory:/authorized-writes", "isExternal": false,
-                "schema": schema.build().unwrap()
+                "schema": schema
             }),
             latest: Mutex::new(None),
             io: Mutex::new(None),
             query_requests: AtomicUsize::new(0),
+            snapshot_requests: AtomicUsize::new(0),
             commit_requests: AtomicUsize::new(0),
             deny_commit: AtomicBool::new(false),
             deny_query: AtomicBool::new(true),
@@ -87,6 +93,7 @@ impl RestTable {
             .route(
                 "/v1/databases/db/tables/t/snapshot",
                 get(|State(state): State<Arc<CatalogState>>| async move {
+                    state.snapshot_requests.fetch_add(1, Ordering::SeqCst);
                     let latest = state.latest.lock().await;
                     Json(serde_json::json!({
                         "snapshot": latest.as_ref().map(|snapshot| {
@@ -145,7 +152,10 @@ impl RestTable {
     }
 
     async fn prepare(&self, user: &str, rows: &[(i32, &str, i32)]) -> Vec<CommitMessage> {
-        let batch = batch(&self.table, rows);
+        self.prepare_batch(user, batch(&self.table, rows)).await
+    }
+
+    async fn prepare_batch(&self, user: &str, batch: RecordBatch) -> Vec<CommitMessage> {
         let builder = self
             .table
             .new_write_builder()
@@ -306,7 +316,7 @@ async fn rest_postpone_resolve_bucket_plan_requires_write_identity_without_selec
     fixture
         .append("fixed", &[(1, "a", 10), (2, "b", 20)], true)
         .await;
-    let table = fixture.table.copy_with_pinned_snapshot(None);
+    let table = fixture.table.clone();
     // The REST response already carries the selected snapshot. The filesystem
     // copy is not required to inspect its manifests through a writer builder.
     table

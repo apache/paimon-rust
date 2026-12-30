@@ -20,27 +20,21 @@
 use crate::spec::{CoreOptions, Snapshot, TimeTravelSelector};
 use crate::table::{SnapshotManager, Table, TagManager};
 use crate::Error;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const WATERMARK_PREFIX: &str = "watermark-";
 
-/// Resolve the snapshot selected by the time-travel options, if any.
-///
-/// Returns `Ok(None)` when no time-travel selector is configured. Returns an
-/// error for invalid or conflicting selectors, and when the selector does not
-/// match any snapshot — callers that need Java `tryTravelToSnapshot`'s silent
-/// fallback (keep the current schema on failure) handle the `Err` themselves.
-pub(crate) async fn travel_to_snapshot(
-    snapshot_manager: &SnapshotManager,
+/// Normalize scan.version before checking selector conflicts, without reading a snapshot by id.
+pub(super) async fn adapt_version<'a>(
     tag_manager: &TagManager,
-    options: &HashMap<String, String>,
-) -> crate::Result<Option<Snapshot>> {
+    options: &'a HashMap<String, String>,
+) -> crate::Result<(Cow<'a, HashMap<String, String>>, Option<Snapshot>)> {
     let mut version_tag = None;
     // Java adapts scan.version before checking mutually exclusive selectors.
     // It overwrites the same selector kind, but preserves conflicts with others.
-    let mut adapted;
     let options = if let Some(version) = options.get("scan.version") {
-        adapted = options.clone();
+        let mut adapted = options.clone();
         adapted.remove("scan.version");
         version_tag = tag_manager.get_for_scan(version).await?;
         let (key, value) = if version_tag.is_some() {
@@ -62,11 +56,26 @@ pub(crate) async fn travel_to_snapshot(
             });
         };
         adapted.insert(key.to_string(), value);
-        &adapted
+        Cow::Owned(adapted)
     } else {
-        options
+        Cow::Borrowed(options)
     };
-    let core_options = CoreOptions::new(options);
+    Ok((options, version_tag))
+}
+
+/// Resolve the snapshot selected by the time-travel options, if any.
+///
+/// Returns `Ok(None)` when no time-travel selector is configured. Returns an
+/// error for invalid or conflicting selectors, and when the selector does not
+/// match any snapshot — callers that need Java `tryTravelToSnapshot`'s silent
+/// fallback (keep the current schema on failure) handle the `Err` themselves.
+pub(crate) async fn travel_to_snapshot(
+    snapshot_manager: &SnapshotManager,
+    tag_manager: &TagManager,
+    options: &HashMap<String, String>,
+) -> crate::Result<Option<Snapshot>> {
+    let (options, version_tag) = adapt_version(tag_manager, options).await?;
+    let core_options = CoreOptions::new(&options);
 
     match core_options.try_time_travel_selector()? {
         Some(TimeTravelSelector::TimestampMillis(ts)) => {
@@ -511,8 +520,13 @@ mod tests {
             assert_eq!(resolved.travel_snapshot().unwrap().id(), 2);
             assert_eq!(resolved.schema().id(), 1);
 
-            let pinned = traveled.copy_with_pinned_snapshot(traveled.travel_snapshot());
-            assert!(!pinned.schema().options().contains_key("scan.timestamp"));
+            let mut pinned = traveled.new_read_builder();
+            pinned.with_snapshot(traveled.travel_snapshot());
+            assert_eq!(
+                pinned.new_scan().plan().await.unwrap().snapshot_id(),
+                Some(1)
+            );
+            assert_eq!(traveled.schema().options()["scan.timestamp"], timestamp);
         }
         for timestamp in ["2024-01-02 12:00:01", "2024-01-02 12:00:02"] {
             let selected = super::resolve_snapshot(
@@ -573,24 +587,33 @@ mod tests {
             .delete_file(&manager.snapshot_path(1))
             .await
             .unwrap();
-        let pinned = table.copy_with_pinned_snapshot(Some(&snapshot));
-        assert_eq!(pinned.schema().id(), table.schema().id());
-        assert_eq!(pinned.schema().fields(), table.schema().fields());
-        assert_eq!(pinned.schema().options().get("custom").unwrap(), "value");
-        assert!(!pinned.schema().options().contains_key("scan.version"));
+        let mut pinned = table.new_read_builder();
+        pinned.with_snapshot(Some(&snapshot));
         assert_eq!(
-            pinned.schema().options().get("scan.snapshot-id").unwrap(),
-            "1"
+            pinned.new_scan().plan().await.unwrap().snapshot_id(),
+            Some(1)
         );
         assert_eq!(
-            super::resolve_snapshot(&pinned).await.unwrap().unwrap(),
-            snapshot
+            pinned.new_read().unwrap().read_type(),
+            table.schema().fields()
+        );
+        assert_eq!(table.schema().options()["custom"], "value");
+        assert_eq!(table.schema().options()["scan.version"], "2");
+        assert_eq!(
+            table
+                .new_read_builder()
+                .new_scan()
+                .plan()
+                .await
+                .unwrap()
+                .snapshot_id(),
+            Some(2)
         );
         assert!(table.travel_snapshot().is_none());
     }
 
     #[tokio::test]
-    async fn test_pinning_replaces_prior_supported_scan_modes() {
+    async fn full_scan_preserves_table_options_and_ignores_startup_windows() {
         use futures::TryStreamExt;
         let (io, path) = setup_evolved_table().await;
         let table = latest_table(&io, &path);
@@ -608,9 +631,9 @@ mod tests {
         ] {
             let configured = table.copy_with_options(extra);
             for source in [None, Some(&snapshot)] {
-                let view = configured.copy_with_pinned_snapshot(source);
-                let plan = view.new_read_builder().new_scan().plan().await.unwrap();
-                let builder = view.new_read_builder();
+                let mut builder = configured.new_read_builder();
+                builder.with_snapshot(source).with_full_scan();
+                let plan = builder.new_scan().plan().await.unwrap();
                 let batches: Vec<RecordBatch> = builder
                     .new_read()
                     .unwrap()
@@ -621,10 +644,7 @@ mod tests {
                     .unwrap();
                 let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
                 assert_eq!(rows, if source.is_some() { 5 } else { 0 });
-                assert!(!view
-                    .schema()
-                    .options()
-                    .contains_key("incremental-between-timestamp"));
+                assert!(!configured.is_time_traveled());
             }
         }
     }
@@ -635,64 +655,47 @@ mod tests {
         let path = "memory:/pinned_empty";
         write_schema_file(&io, path, &schema_v0()).await;
         let table = make_table(&io, path, schema_v0());
-        let pinned = table.copy_with_pinned_snapshot(None);
+        let mut read = table.new_read_builder();
+        read.with_snapshot(None);
+        let empty = read.new_scan();
         write_and_commit(&table, &batch_v0(vec![1, 2], vec![10, 20])).await;
-
         assert_eq!(
             table.resolve_read_snapshot().await.unwrap().unwrap().id(),
             1
         );
-        for view in [
-            pinned.clone(),
-            pinned.copy_with_options(options(&[("read.batch-size", "1")])),
+        assert!(empty.plan().await.unwrap().splits().is_empty());
+        assert!(read
+            .exact_partition_row_counts_with_filter(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        for extra in [
+            options(&[("read.batch-size", "1")]),
+            options(&[("scan.mode", "default")]),
+            options(&[("incremental-between-timestamp", "0,9999999999999")]),
+            options(&[("scan.snapshot-id", "1")]),
         ] {
-            assert!(view.resolve_read_snapshot().await.unwrap().is_none());
-            assert!(view
+            let configured = table.copy_with_options(extra);
+            assert!(configured
                 .new_read_builder()
+                .with_snapshot(None)
                 .new_scan()
                 .plan()
                 .await
                 .unwrap()
                 .splits()
                 .is_empty());
-            assert!(view.is_time_traveled());
-            assert!(!view.has_resolved_travel_snapshot());
-            assert!(crate::catalog::list_partitions_from_file_system(&view)
-                .await
-                .unwrap()
-                .is_empty());
-            assert!(view.partition_row_counts().await.unwrap().is_empty());
+            assert!(!configured.is_time_traveled());
         }
-        for extra in [
-            options(&[("scan.mode", "default")]),
-            options(&[("incremental-between-timestamp", "0,9999999999999")]),
-        ] {
-            let changed = pinned.copy_with_options(extra);
-            assert!(changed.resolve_read_snapshot().await.is_err());
-            assert!(changed.new_read_builder().new_scan().plan().await.is_err());
-        }
-        // Changing the selector must not silently reuse the empty view or the
-        // schema captured by that view. Explicitly re-resolve the pair.
-        let changed = pinned.copy_with_options(options(&[("scan.snapshot-id", "1")]));
-        assert!(changed.resolve_read_snapshot().await.is_err());
-        let selected = changed.copy_with_time_travel(HashMap::new()).await.unwrap();
-        assert_eq!(
-            selected
-                .resolve_read_snapshot()
-                .await
-                .unwrap()
-                .unwrap()
-                .id(),
-            1
-        );
-        let reset = pinned
-            .copy_with_resolved_schema(schema_v0(), "main")
-            .unwrap();
-        assert_eq!(
-            reset.resolve_read_snapshot().await.unwrap().unwrap().id(),
-            1
-        );
-        assert!(!reset.is_time_traveled());
+        assert!(!table
+            .new_read_builder()
+            .new_scan()
+            .plan()
+            .await
+            .unwrap()
+            .splits()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -24,6 +24,15 @@ pub(crate) fn validate_bucket_function(
     bucket_function_type: BucketFunctionType,
     bucket_key_fields: &[DataField],
 ) -> crate::Result<()> {
+    if bucket_function_type == BucketFunctionType::Hive
+        && bucket_key_fields
+            .iter()
+            .any(|field| matches!(field.data_type(), DataType::Decimal(d) if d.is_wide()))
+    {
+        return Err(crate::Error::ConfigInvalid {
+            message: "Hive bucket keys cannot use DECIMAL precision above 38".into(),
+        });
+    }
     if bucket_function_type == BucketFunctionType::Mod {
         if bucket_key_fields.len() != 1 {
             return Err(crate::Error::ConfigInvalid {

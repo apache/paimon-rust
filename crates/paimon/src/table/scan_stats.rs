@@ -29,6 +29,7 @@ use std::fmt;
 /// Snapshot metadata is available separately from [`super::Plan::snapshot_id`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "internal-api", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScanStats {
     pub base_manifest_files: usize,
     pub delta_manifest_files: usize,

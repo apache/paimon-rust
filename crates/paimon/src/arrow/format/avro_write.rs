@@ -380,6 +380,12 @@ fn nonnull_value_at(array: &dyn Array, row: usize, typ: &DataType) -> Result<Val
         DataType::LocalZonedTimestamp(_) => {
             Value::LocalTimestampMicros(downcast::<TimestampMicrosecondArray>(array)?.value(row))
         }
+        DataType::Decimal(d) if d.is_wide() => {
+            let raw = downcast::<arrow_array::Decimal256Array>(array)?.value(row);
+            Value::Decimal(apache_avro::Decimal::from(
+                crate::common::decimal::minimal_bytes(&raw.to_be_bytes()),
+            ))
+        }
         DataType::Decimal(_) => {
             let raw = downcast::<Decimal128Array>(array)?.value(row);
             Value::Decimal(apache_avro::Decimal::from(decimal_bytes(raw)))
@@ -476,15 +482,7 @@ fn map_value(array: &dyn Array, row: usize, key: &DataType, value: &DataType) ->
 }
 
 fn decimal_bytes(value: i128) -> Vec<u8> {
-    let bytes = value.to_be_bytes();
-    let mut first = 0;
-    while first < bytes.len() - 1
-        && ((bytes[first] == 0 && bytes[first + 1] & 0x80 == 0)
-            || (bytes[first] == 0xff && bytes[first + 1] & 0x80 != 0))
-    {
-        first += 1;
-    }
-    bytes[first..].to_vec()
+    crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
 }
 
 fn seconds_to_millis(seconds: i64) -> Result<i64> {

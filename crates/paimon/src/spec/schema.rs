@@ -331,11 +331,20 @@ impl TableSchema {
             Some(declared) => extra.insert(TABLE_TYPE_OPTION.to_string(), declared.clone()),
             None => extra.remove(TABLE_TYPE_OPTION),
         };
+        // Java FormatTable.copy keeps the physical location and format fixed.
+        // Here scans and commits both obtain them from the effective options.
+        let format_keys = self
+            .core_options()
+            .is_format_table()
+            .then_some(["path", "file.format"]);
         for key in [
             INDEX_FILE_IN_DATA_FILE_DIR_OPTION,
             "data-file.path-directory",
             PRIMARY_KEY_NULLABLE_OPTION,
-        ] {
+        ]
+        .into_iter()
+        .chain(format_keys.into_iter().flatten())
+        {
             match self.options.get(key) {
                 Some(stored) => extra.insert(key.to_string(), stored.clone()),
                 None => extra.remove(key),
@@ -1046,6 +1055,9 @@ impl TableSchema {
                     message: "Cannot change merge-engine to or from sparse-update".into(),
                 });
             }
+        }
+        for key in new_schema.options.keys() {
+            super::validate_schema_option(key)?;
         }
         Schema::validate_final_schema(
             &new_schema.fields,
@@ -1931,7 +1943,7 @@ impl Schema {
     }
 
     /// Apply the same normalization to wire schemas as to builder-created schemas.
-    pub(crate) fn into_validated(self) -> crate::Result<Self> {
+    pub fn into_validated(self) -> crate::Result<Self> {
         Self::new(
             self.fields,
             self.partition_keys,
@@ -1941,13 +1953,58 @@ impl Schema {
         )
     }
 
+    /// Validate the supplied parts of an external table definition, preserving
+    /// the stored schema and its field IDs as in Java FileSystemSchemaManager.
+    pub(crate) fn resolve_external_table(self, latest: &TableSchema) -> crate::Result<Self> {
+        let mut existing = latest.to_schema();
+        if !self.fields.is_empty() {
+            // Assign deterministic IDs only to the rows used for comparison.
+            let row = |schema: &Self| reassign_field_ids(DataType::Row(schema.row_type()), &mut 0);
+            if row(&self) != row(&existing) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: "External table fields do not match the existing schema.".into(),
+                });
+            }
+        }
+        for (name, supplied, stored) in [
+            (
+                "partition keys",
+                &self.partition_keys,
+                &existing.partition_keys,
+            ),
+            ("primary keys", &self.primary_keys, &existing.primary_keys),
+        ] {
+            if !supplied.is_empty() && supplied != stored {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("External table {name} do not match the existing schema."),
+                });
+            }
+        }
+        for (key, value) in self.options {
+            if matches!(key.as_str(), "owner" | "path") {
+                existing.options.insert(key, value);
+            } else if existing.options.get(&key) != Some(&value) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!(
+                        "External table option '{key}' does not match the existing schema."
+                    ),
+                });
+            }
+        }
+        Ok(existing)
+    }
+
     pub(crate) fn validate_fields_for_create(&self) -> crate::Result<()> {
+        for key in self.options.keys() {
+            super::validate_schema_option(key)?;
+        }
         // Resolve keys as Java Schema does, without consuming options from the REST payload.
         let mut options = self.options.clone();
         let partition_keys = Self::normalize_partition_keys(&self.partition_keys, &mut options)?;
         let primary_keys = Self::normalize_primary_keys(&self.primary_keys, &mut options)?;
         Self::validate_column_names_and_keys(self.fields(), &partition_keys, &primary_keys)?;
         validate_field_names(self.fields(), &[])?;
+        crate::table::validate_array_row_index_options(self.fields(), &primary_keys, &options)?;
         for field in self.fields() {
             if field.generation_expression().is_some() {
                 return Err(crate::Error::Unsupported {
@@ -1987,8 +2044,10 @@ impl Schema {
         Self::validate_row_tracking(primary_keys, options)?;
         super::map_shredding::validate(fields, options)?;
         Self::validate_blob_fields(fields, partition_keys, primary_keys, options)?;
+        Self::validate_decimal_formats(fields, options)?;
         Self::validate_primary_key_blob_configuration(fields, primary_keys, options)?;
         Self::validate_vector_store_fields(fields, partition_keys, options)?;
+        crate::table::validate_array_row_index_options(fields, primary_keys, options)?;
         let partial_update = PartialUpdateConfig::new(options);
         partial_update.validate_create_mode(!primary_keys.is_empty())?;
         partial_update.validate_create_fields(fields, primary_keys)?;
@@ -2379,6 +2438,31 @@ impl Schema {
             }
         }
         Ok(())
+    }
+
+    fn validate_decimal_formats(
+        fields: &[DataField],
+        options: &HashMap<String, String>,
+    ) -> crate::Result<()> {
+        use super::map_shredding::{contains, validate_file_options};
+
+        // Only the fields in the normal data file are subject to its format.
+        let has_wide_decimal = fields.iter().any(|field| {
+            let ty = field.data_type();
+            !ty.is_blob_file_field()
+                && contains(ty, |t| matches!(t, DataType::Decimal(d) if d.is_wide()))
+        });
+        if !has_wide_decimal {
+            return Ok(());
+        }
+        validate_file_options(options, "file.format", |key, value| {
+            if value.trim().eq_ignore_ascii_case("orc") {
+                return Err(crate::Error::ConfigInvalid {
+                    message: format!("ORC does not support DECIMAL precision above 38 in {key}."),
+                });
+            }
+            Ok(())
+        })
     }
 
     fn validate_blob_fields(
@@ -2834,7 +2918,24 @@ impl Schema {
         partition_keys: &[String],
         primary_keys: &[String],
     ) -> crate::Result<()> {
-        let Some(bucket_keys) = CoreOptions::new(options).bucket_key() else {
+        let core = CoreOptions::new(options);
+        let bucket_keys = core.bucket_key();
+        if matches!(
+            core.bucket_function_type(),
+            Ok(super::BucketFunctionType::Hive)
+        ) {
+            let keys = bucket_keys.as_deref().unwrap_or(primary_keys);
+            if fields.iter().any(|field| {
+                matches!(field.data_type(), DataType::Decimal(d) if d.is_wide())
+                    && (keys.is_empty() || keys.iter().any(|key| key == field.name()))
+                    && !partition_keys.iter().any(|key| key == field.name())
+            }) {
+                return Err(crate::Error::ConfigInvalid {
+                    message: "Hive bucket keys cannot use DECIMAL precision above 38".into(),
+                });
+            }
+        }
+        let Some(bucket_keys) = bucket_keys else {
             return Ok(());
         };
 
@@ -8709,6 +8810,58 @@ mod tests {
                 if message.contains("physical column positions")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn orc_rejects_decimal256_on_create_and_alter() {
+        let decimal =
+            |precision| DataType::Decimal(crate::spec::DecimalType::new(precision, 2).unwrap());
+        let nested = DataType::Array(ArrayType::new(decimal(39)));
+        let schema = Schema::builder()
+            .column("amounts", nested.clone())
+            .build()
+            .unwrap();
+        let table = TableSchema::new(0, &schema);
+        for (key, value) in [
+            ("file.format", "ORC"),
+            ("changelog-file.format", "orc"),
+            ("file.format.per.level", "0:parquet,1:orc"),
+            ("file.format.per.level.1", "orc"),
+        ] {
+            assert_config_invalid(
+                Schema::builder()
+                    .column("amounts", nested.clone())
+                    .option(key, value)
+                    .build(),
+                "ORC does not support DECIMAL precision above 38",
+            );
+            assert_config_invalid(
+                table.apply_changes(vec![crate::spec::SchemaChange::set_option(
+                    key.into(),
+                    value.into(),
+                )]),
+                "ORC does not support DECIMAL precision above 38",
+            );
+        }
+        Schema::builder()
+            .column("amount", decimal(38))
+            .option("file.format", "orc")
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn hive_bucket_keys_reject_decimal256() {
+        for bucket in ["4", "-2"] {
+            let ty = DataType::Decimal(crate::spec::DecimalType::new(39, 2).unwrap());
+            assert!(Schema::builder()
+                .column("k", ty)
+                .primary_key(["k"])
+                .option("bucket", bucket)
+                .option("bucket-function.type", "hive")
+                .build()
+                .is_err());
+        }
     }
 
     #[test]

@@ -19,7 +19,9 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::full_text_index_build_builder::FullTextIndexBuildBuilder;
-use super::global_index_build_common::{resolve_index_fields, GlobalIndexBuildView, IndexColumns};
+use super::global_index_build_common::{
+    resolve_index_fields, GlobalIndexBuildView, IndexBuildRead, IndexColumns,
+};
 use super::global_index_build_plan::{GlobalIndexBuildPlan, GlobalIndexBuildShard};
 use super::global_index_types::{
     normalize_global_index_type, normalize_queryable_global_index_type, BTREE_GLOBAL_INDEX_TYPE,
@@ -105,14 +107,26 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         self
     }
 
-    fn configured_table(&self, columns: &[&str], index_type: &str) -> Result<Table> {
-        if columns.len() != 1
-            || index_type == RTREE_GLOBAL_INDEX_TYPE
-            || crate::vindex::is_vindex_index_type(index_type)
+    fn resolve_columns(&self, index_type: &str) -> Result<Vec<&str>> {
+        if !crate::vindex::is_vindex_index_type(index_type)
+            && self.options.contains_key("extra_fields")
         {
+            return Err(Error::ConfigInvalid {
+                message: "'extra_fields' is supported by centroid vector indexes".into(),
+            });
+        }
+        let columns = self.columns.as_ref().ok_or_else(|| Error::DataInvalid {
+            message: "Global index column is required".into(),
+            source: None,
+        })?;
+        let fields = resolve_index_fields(self.table, columns, index_type)?;
+        Ok(fields.into_iter().map(|field| field.name()).collect())
+    }
+
+    fn configured_table(&self, columns: &[&str], index_type: &str) -> Result<Table> {
+        if columns.len() != 1 || index_type == RTREE_GLOBAL_INDEX_TYPE {
             return Ok(self.table.clone());
         }
-        // Native vector builders keep declarations in their own option layer.
         let overrides = super::global_index_options::build_table_options(
             self.table.schema().options(),
             &self.options,
@@ -132,6 +146,30 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         Ok(effective.copy_with_options(defaults))
     }
 
+    fn scalar_builder_inputs(
+        &self,
+        columns: &[&str],
+        index_type: &str,
+    ) -> Result<(Table, HashMap<String, String>)> {
+        let table = self.configured_table(columns, index_type)?;
+        let options = if index_type == RTREE_GLOBAL_INDEX_TYPE {
+            // Java resolves R-tree field options after merging table and procedure options.
+            let table_options = table.schema().options();
+            let mut merged = table_options.clone();
+            merged.extend(self.options.clone());
+            CoreOptions::new(&merged)
+                .global_index_options(index_type, columns[0])?
+                .into_iter()
+                .filter(|(key, value)| table_options.get(key) != Some(value))
+                .collect()
+        } else if columns.len() == 1 {
+            super::global_index_options::build_options(&self.options, columns[0], index_type)?
+        } else {
+            self.options.clone()
+        };
+        Ok((table, options))
+    }
+
     /// Restrict the build to partitions. Repeated calls combine filters with AND.
     pub fn with_partition_filter(&mut self, filter: Predicate) -> Result<&mut Self> {
         super::partition_filter::validate_partition_filter(self.table, &filter)?;
@@ -143,38 +181,51 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     }
 
     /// Prepare files without publishing a snapshot. The caller owns the returned messages.
-    /// No snapshot or no uncovered rows produces an empty list.
+    /// A rebuild may return removals even when there are no new files to build.
     pub async fn build(&self) -> Result<Vec<CommitMessage>> {
         Ok(self.prepare().await?.messages)
     }
 
-    /// Capture independently executable vector-index shards without writing files.
+    /// Capture independently executable shards for any supported global index without writing files.
     ///
     /// The plan owns its snapshot, schema and build options. Workers execute a
     /// shard rather than replanning the table or publishing its commit messages.
     pub async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+        let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
         let index_type = normalize_global_index_type(self.index_type.trim()).ok_or_else(|| {
             Error::Unsupported {
                 message: format!("Unsupported global index type: {}", self.index_type),
             }
         })?;
-        if !crate::vindex::is_vindex_index_type(index_type) {
-            return Err(Error::Unsupported {
-                message: "Global index build plans currently support only vindex indexes".into(),
-            });
+        let columns = self.resolve_columns(index_type)?;
+        if normalize_queryable_global_index_type(index_type).is_some() {
+            let (table, options) = self.scalar_builder_inputs(&columns, index_type)?;
+            let mut builder = SortedGlobalIndexBuildBuilder::new(&table);
+            builder
+                .with_index_columns(&columns)
+                .with_index_type(index_type)
+                .with_options(options);
+            if let Some(filter) = &self.partition_filter {
+                builder.with_partition_filter(filter.clone())?;
+            }
+            return builder.plan().await;
         }
-        let columns = self.columns.as_ref().ok_or_else(|| Error::DataInvalid {
-            message: "Global index column is required".into(),
-            source: None,
-        })?;
-        let fields = resolve_index_fields(self.table, columns, index_type)?;
+        if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
+            let mut builder = FullTextIndexBuildBuilder::new(self.table);
+            builder
+                .with_index_column(columns[0])
+                .with_options(self.options.clone());
+            builder.partition_filter = self.partition_filter.clone();
+            builder.read = read;
+            return builder.plan().await;
+        }
         let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder
-            .with_index_column(fields[0].name())
+            .with_index_column(columns[0])
             .with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
+        builder.read = read;
         builder.plan().await
     }
 
@@ -182,7 +233,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// Builder settings do not replace the plan's schema or index options.
     pub async fn build_shard(&self, shard: &GlobalIndexBuildShard) -> Result<Vec<CommitMessage>> {
         Ok(shard
-            .build(self.table)
+            .build(self.table, None)
             .await?
             .into_iter()
             .map(|(message, _)| message)
@@ -223,12 +274,10 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         Ok(count)
     }
 
-    /// Build shards for uncovered rows in partitions with a centroid index.
-    ///
-    /// Adjacent rows extend the preceding range and reuse its files. Gaps start
-    /// a new index range. The return value counts newly written index files.
-    pub async fn append_shards(&self) -> Result<usize> {
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
+    async fn centroid_builder(
+        &self,
+    ) -> Result<(VindexIndexBuildBuilder<'a>, &'a crate::spec::DataField)> {
+        let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
         super::write_builder::ensure_table_write_authorized(self.table)?;
         let index_type = normalize_global_index_type(self.index_type.trim())
@@ -241,20 +290,57 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             source: None,
         })?;
         let fields = resolve_index_fields(self.table, columns, index_type)?;
-        let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
         let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder.with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
-        let (messages, count) = builder.prepare_centroid_append(fields[0], snapshot).await?;
+        builder.read = read;
+        Ok((builder, fields[0]))
+    }
+
+    /// Build shards for uncovered rows in partitions with a centroid index.
+    ///
+    /// Adjacent rows extend the preceding range and reuse its files. Gaps start
+    /// a new index range. The return value counts newly written index files.
+    pub async fn append_shards(&self) -> Result<usize> {
+        let (builder, field) = self.centroid_builder().await?;
+        let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
+        let (messages, count) = builder.prepare_centroid_append(field, snapshot).await?;
+        self.commit_centroid_change("add-shards", messages).await?;
+        Ok(count)
+    }
+
+    /// Add the Bitmap or Full Text columns in `extra_fields` to existing
+    /// centroid scalar indexes. Returns the number of new scalar files.
+    pub async fn add_fields(&self) -> Result<usize> {
+        let (builder, field) = self.centroid_builder().await?;
+        let (messages, count) = builder.prepare_centroid_fields(field, true).await?;
+        self.commit_centroid_change("add-fields", messages).await?;
+        Ok(count)
+    }
+
+    /// Remove the columns in `extra_fields`, retaining at least one scalar
+    /// column per affected range. Returns the number of retired scalar files.
+    pub async fn drop_fields(&self) -> Result<usize> {
+        let (builder, field) = self.centroid_builder().await?;
+        let (messages, count) = builder.prepare_centroid_fields(field, false).await?;
+        self.commit_centroid_change("drop-fields", messages).await?;
+        Ok(count)
+    }
+
+    async fn commit_centroid_change(
+        &self,
+        action: &str,
+        messages: Vec<CommitMessage>,
+    ) -> Result<()> {
         if !messages.is_empty() {
             TableCommit::new(
                 self.table.clone(),
-                format!("global-index-add-shards-{}", uuid::Uuid::new_v4()),
+                format!("global-index-{action}-{}", uuid::Uuid::new_v4()),
             )
             .commit(messages)
             .await?;
         }
-        Ok(count)
+        Ok(())
     }
 
     async fn prepare(&self) -> Result<PreparedBuild> {
@@ -276,38 +362,22 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     }
 
     async fn prepare_with_view(&self, view: Option<GlobalIndexBuildView>) -> Result<PreparedBuild> {
-        CoreOptions::new(self.table.schema().options()).ensure_read_authorized()?;
-        self.table.ensure_not_branch_reference_for_write()?;
-        let index_type = normalize_global_index_type(self.index_type.trim()).ok_or_else(|| {
-            Error::Unsupported {
-                message: format!("Unsupported global index type: '{}'", self.index_type),
-            }
-        })?;
-        if !crate::vindex::is_vindex_index_type(index_type)
-            && self.options.contains_key("extra_fields")
-        {
-            return Err(Error::ConfigInvalid {
-                message: "'extra_fields' is supported by centroid vector indexes".into(),
-            });
+        // Maintenance views do not originate from a user-authorized scan.
+        let kind = normalize_global_index_type(self.index_type.trim());
+        if view.is_some() {
+            self.table
+                .schema()
+                .core_options()
+                .ensure_read_authorized()?;
         }
-        let columns = self.columns.as_ref().ok_or_else(|| Error::DataInvalid {
-            message: "Global index column is required".into(),
-            source: None,
+        let read = IndexBuildRead::authorize(self.table).await?;
+        self.table.ensure_not_branch_reference_for_write()?;
+        let index_type = kind.ok_or_else(|| Error::Unsupported {
+            message: format!("Unsupported global index type: '{}'", self.index_type),
         })?;
-        let fields = resolve_index_fields(self.table, columns, index_type)?;
-        let columns = fields.iter().map(|field| field.name()).collect::<Vec<_>>();
-        let table = self.configured_table(&columns, index_type)?;
+        let columns = self.resolve_columns(index_type)?;
         if normalize_queryable_global_index_type(index_type).is_some() {
-            let options = if index_type == RTREE_GLOBAL_INDEX_TYPE {
-                // Java resolves R-tree field options after merging table and procedure options.
-                let mut merged = table.schema().options().clone();
-                merged.extend(self.options.clone());
-                CoreOptions::new(&merged).global_index_options(index_type, columns[0])?
-            } else if columns.len() == 1 {
-                super::global_index_options::build_options(&self.options, columns[0], index_type)?
-            } else {
-                self.options.clone()
-            };
+            let (table, options) = self.scalar_builder_inputs(&columns, index_type)?;
             let mut builder = SortedGlobalIndexBuildBuilder::new(&table);
             builder.view = view;
             builder
@@ -317,23 +387,25 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             if let Some(filter) = &self.partition_filter {
                 builder.with_partition_filter(filter.clone())?;
             }
-            return Ok(builder.prepare().await?.into());
+            return Ok(builder.prepare(&read).await?.into());
         }
         if index_type == FULL_TEXT_GLOBAL_INDEX_TYPE {
-            let mut builder = FullTextIndexBuildBuilder::new(&table);
+            let mut builder = FullTextIndexBuildBuilder::new(self.table);
             builder.view = view;
-            builder.with_index_column(columns[0]).with_options(
-                super::global_index_options::build_options(&self.options, columns[0], index_type)?,
-            );
+            builder
+                .with_index_column(columns[0])
+                .with_options(self.options.clone());
             builder.partition_filter = self.partition_filter.clone();
+            builder.read = read;
             return Ok(builder.prepare().await?.into());
         }
-        let mut builder = VindexIndexBuildBuilder::new(&table, index_type);
+        let mut builder = VindexIndexBuildBuilder::new(self.table, index_type);
         builder.view = view;
         builder
             .with_index_column(columns[0])
             .with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
+        builder.read = read;
         let (snapshot_id, messages, vector_timings) = builder.prepare().await?;
         Ok(PreparedBuild {
             snapshot_id,

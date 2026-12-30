@@ -93,6 +93,19 @@ async fn transported_shard_plans_refresh_authorization_even_for_empty_workers() 
 }
 
 #[tokio::test]
+async fn predicate_delete_captures_the_rest_snapshot_once() {
+    let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+    fixture.append("seed", &[(1, "a", 10)], false).await;
+    fixture.state.deny_query.store(false, Ordering::SeqCst);
+    fixture.state.snapshot_requests.store(0, Ordering::SeqCst);
+    let messages = mutate(&fixture.table, "delete-predicate", Arc::default())
+        .await
+        .unwrap();
+    assert_eq!(messages[0].check_from_snapshot, Some(1));
+    assert_eq!(fixture.state.snapshot_requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn transported_row_id_plans_keep_the_rest_snapshot_after_concurrent_append() {
     for delete in [false, true] {
         let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
@@ -454,6 +467,299 @@ async fn unrestricted_rest_grants_support_existing_mutation_apis() {
     }
 }
 
+#[tokio::test]
+async fn local_index_builds_authorize_once_before_reading_any_shard() {
+    for (kind, field) in [("btree", "id"), ("bitmap", "value"), ("full-text", "p")] {
+        let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+        fixture.append("seed-one", &[(1, "a", 10)], false).await;
+        fixture.append("seed-two", &[(2, "b", 20)], false).await;
+        let mut builder = fixture.table.new_global_index_build_builder();
+        builder.with_index_type(kind).with_index_column(field);
+        let state = &fixture.state;
+        let files = || {
+            fixture
+                .table
+                .file_io()
+                .list_status_recursive(fixture.table.location())
+        };
+        let before = files().await.unwrap().len();
+        assert!(builder.build().await.is_err());
+        state.deny_query.store(false, Ordering::SeqCst);
+        for response in restricted_responses() {
+            *state.query_response.lock().await = response;
+            assert!(matches!(
+                builder.build().await,
+                Err(crate::Error::Unsupported { .. })
+            ));
+        }
+        assert_eq!(files().await.unwrap().len(), before);
+        *state.query_response.lock().await = serde_json::json!({});
+        let requests = state.query_requests.load(Ordering::SeqCst);
+        let messages = builder.build().await.unwrap();
+        assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
+        assert_eq!(messages.len(), 2, "{kind}");
+        assert!(messages.iter().all(|m| !m.new_index_files.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn full_text_plans_and_transported_shards_require_fresh_whole_table_grants() {
+    assert_build_grants("full-text", "p").await;
+}
+
+#[tokio::test]
+async fn scalar_plans_and_transported_shards_require_fresh_whole_table_grants() {
+    assert_build_grants("bitmap", "value").await;
+}
+
+async fn assert_build_grants(kind: &str, column: &str) {
+    let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+    fixture.append("seed-one", &[(1, "a", 10)], false).await;
+    fixture.append("seed-two", &[(2, "b", 20)], false).await;
+    let table = &fixture.table;
+    let state = &fixture.state;
+    let mut builder = table.new_global_index_build_builder();
+    builder.with_index_type(kind).with_index_column(column);
+    let files = || table.file_io().list_status_recursive(table.location());
+    let before = files().await.unwrap().len();
+    assert!(builder.plan().await.is_err());
+    state.deny_query.store(false, Ordering::SeqCst);
+    let plan = builder.plan().await.unwrap();
+    let shards: Vec<crate::table::GlobalIndexBuildShard> =
+        serde_json::from_slice(&serde_json::to_vec(&plan.shards()).unwrap()).unwrap();
+    assert_eq!(shards.len(), 2);
+
+    state.deny_query.store(true, Ordering::SeqCst);
+    let denied = builder.build_shard(&shards[0]).await.unwrap_err();
+    let mut json = serde_json::to_value(&shards[0]).unwrap();
+    json["context"]["index_type"] = "unknown".into();
+    let unknown = serde_json::from_value(json).unwrap();
+    let requests = state.query_requests.load(Ordering::SeqCst);
+    let error = builder.build_shard(&unknown).await.unwrap_err();
+    assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
+    assert_eq!(error.to_string(), denied.to_string());
+
+    state.deny_query.store(false, Ordering::SeqCst);
+    for response in restricted_responses() {
+        *state.query_response.lock().await = response;
+        assert!(matches!(
+            builder.plan().await,
+            Err(crate::Error::Unsupported { .. })
+        ));
+        assert!(matches!(
+            builder.build_shard(&shards[0]).await,
+            Err(crate::Error::Unsupported { .. })
+        ));
+    }
+    *state.query_response.lock().await = serde_json::json!({});
+    let mut json = serde_json::to_value(&shards[0]).unwrap();
+    json["shard"]["bucket_path"] = "memory:/unrelated".into();
+    let changed = serde_json::from_value(json).unwrap();
+    let error = builder.build_shard(&changed).await.unwrap_err();
+    assert!(
+        error.to_string().contains("does not match its snapshot"),
+        "{error}"
+    );
+    assert_eq!(files().await.unwrap().len(), before);
+
+    for shard in &shards {
+        let requests = state.query_requests.load(Ordering::SeqCst);
+        let messages = builder.build_shard(shard).await.unwrap();
+        assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 1);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].new_index_files[0].index_type, kind);
+    }
+}
+
+#[tokio::test]
+async fn transported_scalar_shards_verify_the_clipped_range_and_column_sidecars() {
+    use crate::spec::BlobType;
+    use arrow_array::LargeBinaryArray;
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("payload", DataType::Blob(BlobType::new()))
+        .option("query-auth.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .build()
+        .unwrap();
+    let fixture = RestTable::from_schema(schema).await;
+    let table = &fixture.table;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "payload",
+            Arc::new(LargeBinaryArray::from(vec![Some(b"data".as_slice()); 4])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut messages = fixture.prepare_batch("seed", batch).await;
+    // Put the sidecar first in the manifest. Scalar shards order the normal file first.
+    let files = &mut messages[0].new_files;
+    for file in files.iter_mut() {
+        file.first_row_id = Some(0);
+    }
+    files.sort_by_key(|file| !file.file_name.ends_with(".blob"));
+    table
+        .new_write_builder()
+        .with_commit_user("seed")
+        .unwrap()
+        .try_new_commit()
+        .unwrap()
+        .commit(messages)
+        .await
+        .unwrap();
+    fixture.state.deny_query.store(false, Ordering::SeqCst);
+    let plan = table
+        .new_global_index_build_builder()
+        .with_index_column("id")
+        .with_options(std::collections::HashMap::from([(
+            "fields.id.index-options".into(),
+            r#"{"sorted-index.records-per-file":2}"#.into(),
+        )]))
+        .plan()
+        .await
+        .unwrap();
+    let shards = plan.shards();
+    assert_eq!(shards.len(), 2);
+    assert_eq!(shards[1].row_range(), RowRange::new(2, 3));
+    let json = serde_json::to_value(&shards[1]).unwrap();
+    let files = json["shard"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files[1]["_FILE_NAME"].as_str().unwrap().ends_with(".blob"));
+
+    let worker = table.new_global_index_build_builder();
+    let outputs = || table.file_io().list_status_recursive(table.location());
+    let before = outputs().await.unwrap().len();
+    let mut reordered = json.clone();
+    reordered["shard"]["files"]
+        .as_array_mut()
+        .unwrap()
+        .reverse();
+    let mut missing = json.clone();
+    missing["shard"]["files"].as_array_mut().unwrap().pop();
+    let mut extended = json.clone();
+    extended["shard"]["row_range_end"] = 4.into();
+    for invalid in [reordered, missing, extended] {
+        let shard = serde_json::from_value(invalid).unwrap();
+        let error = worker.build_shard(&shard).await.unwrap_err();
+        assert!(
+            error.to_string().contains("does not match its snapshot"),
+            "{error}"
+        );
+    }
+    assert_eq!(outputs().await.unwrap().len(), before);
+    let valid = serde_json::from_value(json).unwrap();
+    let built = worker.build_shard(&valid).await.unwrap();
+    assert_eq!(built[0].new_index_files[0].row_count, 2);
+}
+
+#[tokio::test]
+async fn vector_index_builds_authorize_local_reads_and_each_transported_shard() {
+    use crate::spec::{ArrayType, FloatType};
+    use arrow_array::builder::{Float32Builder, ListBuilder};
+
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .column("p", DataType::VarChar(VarCharType::string_type()))
+        .column("value", DataType::Int(IntType::new()))
+        .column(
+            "embedding",
+            DataType::Array(ArrayType::new(DataType::Float(FloatType::new()))),
+        )
+        .partition_keys(vec!["p"])
+        .option("query-auth.enabled", "true")
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("global-index.enabled", "true")
+        .option("global-index.row-count-per-shard", "2")
+        .option("ivf-flat.dimension", "2")
+        .option("ivf-flat.nlist", "1")
+        .build()
+        .unwrap();
+    let fixture = RestTable::from_schema(schema).await;
+    let table = &fixture.table;
+    let state = &fixture.state;
+    let mut builder = table.new_global_index_build_builder();
+    builder
+        .with_index_type("ivf-flat")
+        .with_index_column("embedding");
+    assert!(builder.plan().await.is_err());
+    assert!(builder.build().await.is_err());
+
+    let fields = crate::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    let arrow_schema::DataType::List(element) = fields.field(3).data_type() else {
+        unreachable!()
+    };
+    let mut vectors = ListBuilder::new(Float32Builder::new()).with_field(element.clone());
+    for i in 0..4 {
+        vectors.values().append_slice(&[i as f32, 1.0]);
+        vectors.append(true);
+    }
+    let batch = RecordBatch::try_new(
+        fields,
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..4)),
+            Arc::new(StringArray::from(vec!["a"; 4])),
+            Arc::new(Int32Array::from_iter_values(10..14)),
+            Arc::new(vectors.finish()),
+        ],
+    )
+    .unwrap();
+    let messages = fixture.prepare_batch("seed", batch).await;
+    table
+        .new_write_builder()
+        .with_commit_user("seed")
+        .unwrap()
+        .try_new_commit()
+        .unwrap()
+        .commit(messages)
+        .await
+        .unwrap();
+    state.deny_query.store(false, Ordering::SeqCst);
+    let plan = builder.plan().await.unwrap();
+    let shards = plan.shards();
+    assert_eq!(shards.len(), 2);
+    let mut json = serde_json::to_value(&shards[0]).unwrap();
+    let shard = serde_json::from_value(json.clone()).unwrap();
+    let files = || table.file_io().list_status_recursive(table.location());
+    let before = files().await.unwrap().len();
+    state.deny_query.store(true, Ordering::SeqCst);
+    assert!(builder.build_shard(&shard).await.is_err());
+    state.deny_query.store(false, Ordering::SeqCst);
+    for response in restricted_responses() {
+        *state.query_response.lock().await = response;
+        assert!(builder.plan().await.is_err());
+        assert!(builder.build().await.is_err());
+        assert!(builder.build_shard(&shard).await.is_err());
+    }
+    *state.query_response.lock().await = serde_json::json!({});
+    json["shard"]["bucket_path"] = serde_json::json!("memory:/unrelated");
+    let changed = serde_json::from_value(json).unwrap();
+    assert!(builder
+        .build_shard(&changed)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("does not match its snapshot"));
+    assert_eq!(files().await.unwrap().len(), before);
+    let requests = state.query_requests.load(Ordering::SeqCst);
+    assert_eq!(builder.build_shard(&shard).await.unwrap().len(), 1);
+    assert_eq!(builder.build_shard(&shards[1]).await.unwrap().len(), 1);
+    assert_eq!(builder.build().await.unwrap().len(), 2);
+    assert_eq!(state.query_requests.load(Ordering::SeqCst), requests + 3);
+    builder.with_options(std::collections::HashMap::from([
+        ("ivf-flat.sharding".into(), "centroid".into()),
+        ("ivf-flat.centroid.nlist".into(), "1".into()),
+        ("ivf-flat.metric".into(), "l2".into()),
+    ]));
+    assert_eq!(builder.build().await.unwrap().len(), 1);
+}
+
 fn restricted_responses() -> Vec<serde_json::Value> {
     vec![
         serde_json::json!({"filter": [serde_json::json!({
@@ -641,6 +947,21 @@ async fn only_unrestricted_live_grants_allow_internal_row_id_reads() {
             .await
             .unwrap();
         assert!(read.to_arrow(plan.splits()).is_err());
+
+        // A MERGE source can project only user columns. It still cannot
+        // consume an ordinary restricted plan, even after policy relaxation.
+        let source = fixture
+            .table
+            .new_read_builder()
+            .new_read()
+            .unwrap()
+            .for_update();
+        assert!(source.authorize_splits(plan.splits()).await.is_err());
+        assert!(source.to_arrow(plan.splits()).is_err());
+        let replay: Vec<DataSplit> =
+            serde_json::from_slice(&serde_json::to_vec(plan.splits()).unwrap()).unwrap();
+        *fixture.state.query_response.lock().await = serde_json::json!({});
+        assert!(source.authorize_splits(&replay).await.is_err());
     }
     *fixture.state.query_response.lock().await = serde_json::json!({});
     let plan = fixture
@@ -656,6 +977,38 @@ async fn only_unrestricted_live_grants_allow_internal_row_id_reads() {
         read.to_arrow(&replay).is_err(),
         "serialized metadata drops the live grant"
     );
+}
+
+#[tokio::test]
+async fn merge_workers_refresh_whole_table_authorization_before_reading_row_ids() {
+    let fixture = RestTable::new(false, EVOLUTION_OPTIONS).await;
+    fixture.append("seed", &[(1, "a", 10)], false).await;
+    fixture.state.deny_query.store(false, Ordering::SeqCst);
+    let mut builder = fixture.table.new_read_builder();
+    builder.with_projection(&["_ROW_ID", "id"]).unwrap();
+    let plan = builder.new_scan().plan_for_update().await.unwrap();
+    let serialized = serde_json::to_vec(plan.splits()).unwrap();
+    let replay: Vec<DataSplit> = serde_json::from_slice(&serialized).unwrap();
+    let read = builder.new_read().unwrap().for_update();
+    let restored = read.authorize_splits(&replay).await.unwrap();
+    let batches: Vec<_> = read
+        .to_arrow(&restored)
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batches[0].num_rows(), 1);
+    assert_eq!(batches[0].schema().field(0).name(), "_ROW_ID");
+    assert!(builder.new_read().unwrap().to_arrow(&restored).is_err());
+
+    for response in restricted_responses() {
+        *fixture.state.query_response.lock().await = response;
+        assert!(read.authorize_splits(&replay).await.is_err());
+        assert!(builder.new_scan().plan_for_update().await.is_err());
+    }
+    fixture.state.deny_query.store(true, Ordering::SeqCst);
+    assert!(read.authorize_splits(&replay).await.is_err());
+    assert!(read.authorize_splits(&[]).await.is_err());
 }
 
 #[tokio::test]

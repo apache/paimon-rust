@@ -16,15 +16,17 @@
 // under the License.
 
 use crate::error::to_py_err;
+use arrow::datatypes::{i256, DataType as ArrowType, TimeUnit};
 use paimon::spec::{
     DataField, DataType, Datum, DecimalType, Predicate, PredicateBuilder, TableSchema,
 };
 use pyo3::exceptions::{PyAttributeError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyTzInfoAccess;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{
     PyBool, PyByteArray, PyBytes, PyDateTime, PyDict, PyInt, PyList, PyString, PyTime, PyTzInfo,
 };
+use pyo3::types::{PyType, PyTzInfoAccess};
 
 /// Convert a single Python literal into a typed [`Datum`] driven by the target
 /// [`DataType`].
@@ -276,7 +278,7 @@ fn local_zoned_timestamp_datum(value: &Bound<'_, PyAny>) -> PyResult<Datum> {
     Ok(Datum::LocalZonedTimestamp { millis, nanos })
 }
 
-/// Convert a `decimal.Decimal` or `int` literal into `Datum::Decimal` at the
+/// Convert a `decimal.Decimal` or `int` literal into a decimal datum at the
 /// column's precision and scale.
 ///
 /// The conversion is exact: values that would need rounding at the column's
@@ -290,71 +292,115 @@ fn decimal_datum(value: &Bound<'_, PyAny>, dec: &DecimalType) -> PyResult<Datum>
         return Err(PyValueError::new_err("bool is not a valid decimal literal"));
     }
 
-    let unscaled = if value.is_instance_of::<PyInt>() {
-        let v: i128 = value.extract().map_err(|_| {
-            PyValueError::new_err("int literal out of supported range for Decimal field")
-        })?;
-        v.checked_mul(10i128.pow(scale)).ok_or_else(|| {
-            PyValueError::new_err("int literal out of supported range for Decimal field")
-        })?
+    let decimal_cls = value.py().import("decimal")?.getattr("Decimal")?;
+    let value = if value.is_instance_of::<PyInt>() {
+        decimal_cls.call1((value,))?
+    } else if value.is_instance(&decimal_cls)? {
+        value.clone()
     } else {
-        let decimal_cls = value.py().import("decimal")?.getattr("Decimal")?;
-        if !value.is_instance(&decimal_cls)? {
-            return Err(PyValueError::new_err(
-                "expected a decimal.Decimal or int literal for Decimal field (float is \
-                 not an exact decimal value)",
-            ));
-        }
-        decimal_to_unscaled(value, scale)?
+        return Err(PyValueError::new_err(
+            "expected a decimal.Decimal or int literal for Decimal field (float is not an exact decimal value)",
+        ));
     };
+    let unscaled = decimal_to_unscaled(&value, scale)?;
+    decimal_coefficient(unscaled, precision, scale)
+}
 
-    // 10^precision fits i128 for the supported precision range (<= 38).
-    if unscaled.unsigned_abs() >= 10u128.pow(precision) {
+fn decimal_coefficient(unscaled: i256, precision: u32, scale: u32) -> PyResult<Datum> {
+    let bound = i256::from(10).wrapping_pow(precision);
+    if unscaled <= -bound || unscaled >= bound {
         return Err(PyValueError::new_err(format!(
             "decimal literal does not fit DECIMAL({precision}, {scale})"
         )));
     }
-    Ok(Datum::Decimal {
-        unscaled,
-        precision,
-        scale,
-    })
+    if precision > DecimalType::MAX_DECIMAL128_PRECISION {
+        Ok(Datum::Decimal256 {
+            unscaled,
+            precision,
+            scale,
+        })
+    } else {
+        Ok(Datum::Decimal {
+            unscaled: unscaled.as_i128(),
+            precision,
+            scale,
+        })
+    }
+}
+
+static ARROW_SCALAR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static TIMESTAMP_SCALAR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+fn is_arrow_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(value.hasattr("as_py")?
+        && value.is_instance(ARROW_SCALAR.import(value.py(), "pyarrow", "Scalar")?)?)
+}
+
+fn is_timestamp_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    value.is_instance(TIMESTAMP_SCALAR.import(value.py(), "pyarrow", "TimestampScalar")?)
+}
+
+fn is_zoned(value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if let Ok(dt) = value.cast::<PyDateTime>() {
+        return Ok(dt.get_tzinfo().is_some());
+    }
+    Ok(!value.is_none()
+        && is_timestamp_scalar(value)?
+        && !value.getattr("type")?.getattr("tz")?.is_none())
 }
 
 /// Predicate literals are values to compare, not values to store in the column.
 /// Java Decimal.compareTo permits a different precision and scale. Keep the
 /// strict column conversion above for partition writes and other stored values.
 fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<Datum> {
-    // Python datetime cannot represent all Arrow timestamps. In particular
-    // the minimum i64 nanosecond tick must not pass through pandas.NaT.
+    // Preserve fractional ticks without converting through Python datetime. SQL
+    // literals use the field's Arrow unit and timezone, just like a typed scalar.
     if matches!(
         data_type,
         DataType::Timestamp(_) | DataType::LocalZonedTimestamp(_)
     ) && !value.is_instance_of::<PyDateTime>()
-        && value.is_instance(&value.py().import("pyarrow")?.getattr("TimestampScalar")?)?
     {
-        let ty = value.getattr("type")?;
-        let zoned = !ty.getattr("tz")?.is_none();
-        if zoned != matches!(data_type, DataType::LocalZonedTimestamp(_)) {
-            return Err(PyValueError::new_err(
-                "timestamp scalar timezone does not match field",
-            ));
-        }
-        let ticks: i64 = value.getattr("value")?.extract()?;
-        let (millis, nanos) = match ty.getattr("unit")?.extract::<String>()?.as_str() {
-            "s" => (
+        let zoned = matches!(data_type, DataType::LocalZonedTimestamp(_));
+        let (ticks, unit) = if let Ok(text) = value.cast::<PyString>() {
+            let ArrowType::Timestamp(unit, _) =
+                paimon::arrow::paimon_type_to_arrow(data_type).map_err(to_py_err)?
+            else {
+                unreachable!()
+            };
+            let ticks = paimon::table::internal::parse_timestamp_text(text.to_str()?, &unit, zoned)
+                .ok_or_else(|| PyValueError::new_err("invalid timestamp literal for field"))?;
+            (ticks, unit)
+        } else if is_timestamp_scalar(value)? {
+            let ty = value.getattr("type")?;
+            if ty.getattr("tz")?.is_none() == zoned {
+                return Err(PyValueError::new_err(
+                    "timestamp scalar timezone does not match field",
+                ));
+            }
+            let unit = match ty.getattr("unit")?.extract::<String>()?.as_str() {
+                "s" => TimeUnit::Second,
+                "ms" => TimeUnit::Millisecond,
+                "us" => TimeUnit::Microsecond,
+                "ns" => TimeUnit::Nanosecond,
+                _ => return Err(PyValueError::new_err("invalid timestamp unit")),
+            };
+            (value.getattr("value")?.extract::<i64>()?, unit)
+        } else {
+            return py_to_datum(value, data_type);
+        };
+        let (millis, nanos) = match unit {
+            TimeUnit::Second => (
                 ticks
                     .checked_mul(1000)
                     .ok_or_else(|| PyValueError::new_err("timestamp seconds overflow"))?,
                 0,
             ),
-            "ms" => (ticks, 0),
-            "us" => micros_to_millis_nanos(ticks),
-            "ns" => (
+            TimeUnit::Millisecond => (ticks, 0),
+            TimeUnit::Microsecond => micros_to_millis_nanos(ticks),
+            TimeUnit::Nanosecond => (
                 ticks.div_euclid(1_000_000),
                 ticks.rem_euclid(1_000_000) as i32,
             ),
-            _ => return Err(PyValueError::new_err("invalid timestamp unit")),
         };
         return Ok(if zoned {
             Datum::LocalZonedTimestamp { millis, nanos }
@@ -386,11 +432,7 @@ fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<D
     let start = digits.iter().position(|d| *d != 0).unwrap_or(digits.len());
     let mut digits = &digits[start..];
     if digits.is_empty() {
-        return Ok(Datum::Decimal {
-            unscaled: 0,
-            precision: column.precision(),
-            scale: column.scale(),
-        });
+        return decimal_coefficient(i256::ZERO, column.precision(), column.scale());
     }
     while digits.last() == Some(&0) {
         digits = &digits[..digits.len() - 1];
@@ -402,24 +444,25 @@ fn predicate_datum(value: &Bound<'_, PyAny>, data_type: &DataType) -> PyResult<D
     let precision = (digits.len() as i64)
         .saturating_add(exponent.max(0))
         .max(scale);
-    if precision > 38 || scale > 38 {
+    if precision > i64::from(DecimalType::MAX_PRECISION) {
         return Err(PyValueError::new_err(
             "decimal predicate literal exceeds Java DECIMAL precision",
         ));
     }
-    let magnitude = digits.iter().fold(0_i128, |v, d| v * 10 + i128::from(*d))
-        * 10_i128.pow(exponent.max(0) as u32);
-    Ok(Datum::Decimal {
-        unscaled: if sign == 1 { -magnitude } else { magnitude },
-        precision: precision as u32,
-        scale: scale as u32,
-    })
+    let magnitude = digits.iter().fold(i256::ZERO, |v, d| {
+        v * i256::from(10) + i256::from(*d as i32)
+    }) * i256::from(10).wrapping_pow(exponent.max(0) as u32);
+    decimal_coefficient(
+        if sign == 1 { -magnitude } else { magnitude },
+        precision as u32,
+        scale as u32,
+    )
 }
 
 /// Rescale a finite `decimal.Decimal` to `scale` exactly via `as_tuple()`
 /// (sign, digits, exponent), avoiding Decimal arithmetic whose context
 /// precision could silently round.
-fn decimal_to_unscaled(value: &Bound<'_, PyAny>, scale: u32) -> PyResult<i128> {
+fn decimal_to_unscaled(value: &Bound<'_, PyAny>, scale: u32) -> PyResult<i256> {
     let tuple = value.call_method0("as_tuple")?;
     let sign: u8 = tuple.getattr("sign")?.extract()?;
     // For NaN/Infinity the exponent is a string ('n'/'N'/'F') and extraction fails.
@@ -427,39 +470,33 @@ fn decimal_to_unscaled(value: &Bound<'_, PyAny>, scale: u32) -> PyResult<i128> {
         PyValueError::new_err("non-finite Decimal (NaN/Infinity) is not a valid literal")
     })?;
     let digits: Vec<u32> = tuple.getattr("digits")?.extract()?;
+    // Zero needs no rescaling. Keep the exponent limit for stored literals.
+    if digits == [0] && exponent <= i64::from(DecimalType::MAX_PRECISION) {
+        return Ok(i256::ZERO);
+    }
 
     let overflow =
         || PyValueError::new_err("decimal literal out of supported range for Decimal field");
-    let mut magnitude: i128 = 0;
-    for d in digits {
-        magnitude = magnitude
-            .checked_mul(10)
-            .and_then(|m| m.checked_add(d as i128))
-            .ok_or_else(overflow)?;
-    }
-
-    // value = ±magnitude * 10^exponent; unscaled = ±magnitude * 10^(exponent + scale).
-    let shift = exponent + scale as i64;
-    let magnitude = if shift >= 0 {
-        u32::try_from(shift)
-            .ok()
-            .filter(|s| *s <= 38)
-            .and_then(|s| magnitude.checked_mul(10i128.pow(s)))
-            .ok_or_else(overflow)?
-    } else if magnitude == 0 {
-        0
-    } else {
-        let down = u32::try_from(-shift).ok().filter(|s| *s <= 38).ok_or_else(
-            // More than 38 digits would have to be truncated; magnitude != 0
-            // means that is always lossy.
-            || rounding_error(scale),
-        )?;
-        let divisor = 10i128.pow(down);
-        if magnitude % divisor != 0 {
+    let shift = exponent
+        .checked_add(i64::from(scale))
+        .ok_or_else(overflow)?;
+    let mut digits = digits.as_slice();
+    if shift < 0 {
+        let kept = digits.len().saturating_sub(shift.unsigned_abs() as usize);
+        if digits[kept..].iter().any(|d| *d != 0) {
             return Err(rounding_error(scale));
         }
-        magnitude / divisor
-    };
+        digits = &digits[..kept];
+    }
+    let zeros = u32::try_from(shift.max(0)).map_err(|_| overflow())?;
+    if zeros > DecimalType::MAX_PRECISION
+        || digits.len() > (DecimalType::MAX_PRECISION - zeros) as usize
+    {
+        return Err(overflow());
+    }
+    let magnitude = digits.iter().fold(i256::ZERO, |n, d| {
+        n * i256::from(10) + i256::from(*d as i32)
+    }) * i256::from(10).wrapping_pow(zeros);
     Ok(if sign == 1 { -magnitude } else { magnitude })
 }
 
@@ -494,10 +531,32 @@ const METHOD_NOT_SUPPORTED: &[&str] = &["not"];
 ///   comparison literals outside IN/NOT IN, empty/missing `children`, non-dict children, or non-list
 ///   `literals`/`children`.
 /// - `NotImplementedError` for unsupported operators or unsupported literal types.
-pub(crate) fn dict_to_predicate(
+fn dict_to_predicate(
     node: &Bound<'_, PyDict>,
     fields: &[DataField],
     case_sensitive: bool,
+) -> PyResult<Predicate> {
+    parse_predicate(node, fields, PredicateSource::Table { case_sensitive })
+}
+
+pub(crate) fn dict_to_system_predicate(
+    node: &Bound<'_, PyDict>,
+    fields: &[DataField],
+) -> PyResult<Predicate> {
+    parse_predicate(node, fields, PredicateSource::System)
+}
+
+#[derive(Clone, Copy)]
+enum PredicateSource<'a> {
+    Partition(&'a [String]),
+    Table { case_sensitive: bool },
+    System,
+}
+
+fn parse_predicate(
+    node: &Bound<'_, PyDict>,
+    fields: &[DataField],
+    source: PredicateSource<'_>,
 ) -> PyResult<Predicate> {
     let method: String = node
         .get_item("method")?
@@ -531,7 +590,7 @@ pub(crate) fn dict_to_predicate(
                     .cast::<PyDict>()
                     .map_err(|_| PyValueError::new_err("each child must be a dict"))?;
                 // Unsupported child propagates → no partial pushdown.
-                preds.push(dict_to_predicate(child_dict, fields, case_sensitive)?);
+                preds.push(parse_predicate(child_dict, fields, source)?);
             }
             Ok(if method == "and" {
                 Predicate::and(preds)
@@ -542,7 +601,7 @@ pub(crate) fn dict_to_predicate(
         m if METHOD_NOT_SUPPORTED.contains(&m) => Err(PyNotImplementedError::new_err(format!(
             "predicate operator '{m}' is not supported for Rust pushdown"
         ))),
-        _ => leaf_to_predicate(&method, node, fields, case_sensitive),
+        _ => leaf_to_predicate(&method, node, fields, source),
     }
 }
 
@@ -555,18 +614,40 @@ pub(crate) fn dict_to_table_predicate(
     dict_to_predicate(node, &schema.fields_with_read_metadata(), case_sensitive)
 }
 
+/// Validate each original field before IN/NOT IN or a compound expression
+/// can fold away its references. Constants have no fields to validate.
+pub(crate) fn dict_to_partition_predicate(
+    node: &Bound<'_, PyDict>,
+    schema: &TableSchema,
+) -> PyResult<Predicate> {
+    parse_predicate(
+        node,
+        schema.fields(),
+        PredicateSource::Partition(schema.partition_keys()),
+    )
+}
+
 /// Convert a single leaf dict (already known not to be `and`/`or`) into a
 /// [`Predicate`], resolving the field type from the schema.
 fn leaf_to_predicate(
     method: &str,
     node: &Bound<'_, PyDict>,
     fields: &[DataField],
-    case_sensitive: bool,
+    source: PredicateSource<'_>,
 ) -> PyResult<Predicate> {
     let field_name: String = node
         .get_item("field")?
         .ok_or_else(|| PyValueError::new_err(format!("'{method}' leaf requires 'field'")))?
         .extract()?;
+    let case_sensitive = match source {
+        PredicateSource::Table { case_sensitive } => case_sensitive,
+        PredicateSource::Partition(keys) if !keys.contains(&field_name) => {
+            return Err(PyNotImplementedError::new_err(format!(
+                "Partition filter references non-partition field '{field_name}'"
+            )));
+        }
+        PredicateSource::Partition(_) | PredicateSource::System => true,
+    };
     let pb = PredicateBuilder::new_with_case_sensitive(fields, case_sensitive);
     let field = if let Some(path) = node.get_item("nested_path")? {
         let path = path.extract::<Vec<String>>()?;
@@ -577,7 +658,6 @@ fn leaf_to_predicate(
     }
     .map_err(to_py_err)?;
     let data_type = field.data_type().clone();
-    let literals_obj = node.get_item("literals")?;
     let literal_type = match method {
         "arrayContains" | "arraysOverlap" | "arrayContainsAll" => {
             let DataType::Array(array) = &data_type else {
@@ -590,26 +670,53 @@ fn leaf_to_predicate(
         _ => &data_type,
     };
 
-    // Convert literals (DataType-driven), wrapping NotImplemented type messages
-    // with field context.
-    let to_nullable_datums = |obj: Option<Bound<'_, PyAny>>| -> PyResult<Vec<Option<Datum>>> {
-        let mut out = Vec::new();
-        if let Some(obj) = obj {
-            let list = obj
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("'literals' must be a list"))?;
-            for item in list.iter() {
-                if item.is_none() {
-                    out.push(None);
+    // Normalize Arrow scalars once, before converting to the field's type.
+    // Keep TimestampScalar intact so sub-microsecond ticks are not truncated.
+    let system = matches!(source, PredicateSource::System);
+    let mut literals_obj = Vec::new();
+    if let Some(values) = node.get_item("literals")? {
+        let values = values
+            .cast::<PyList>()
+            .map_err(|_| PyValueError::new_err("'literals' must be a list"))?;
+        literals_obj.reserve(values.len());
+        for value in values.iter() {
+            let value = if is_arrow_scalar(&value)? {
+                if !value.getattr("is_valid")?.is_truthy()? {
+                    node.py().None().into_bound(node.py())
+                } else if is_timestamp_scalar(&value)? {
+                    value
+                } else {
+                    value.call_method0("as_py")?
+                }
+            } else {
+                value
+            };
+            // Only system tables short-circuit before parsing other literals.
+            if system && method == "notIn" && value.is_none() {
+                return Ok(Predicate::AlwaysFalse);
+            }
+            if system && matches!(literal_type, DataType::Timestamp(_)) && is_zoned(&value)? {
+                if matches!(method, "in" | "notIn") {
                     continue;
                 }
-                out.push(Some(
-                    predicate_datum(&item, literal_type)
-                        .map_err(|e| with_field_context(e, &field_name, &data_type))?,
-                ));
+                return Ok(Predicate::AlwaysFalse);
             }
+            literals_obj.push(value);
         }
-        Ok(out)
+    }
+
+    let to_nullable_datums = |items: Vec<Bound<'_, PyAny>>| -> PyResult<Vec<Option<Datum>>> {
+        items
+            .into_iter()
+            .map(|item| {
+                if item.is_none() {
+                    return Ok(None);
+                }
+                predicate_datum(&item, literal_type)
+                    .map(Some)
+                    .map_err(|e| with_field_context(e, &field_name, &data_type))
+            })
+            .collect()
     };
     let to_datums = |obj| -> PyResult<Vec<Datum>> {
         to_nullable_datums(obj)?
@@ -625,6 +732,22 @@ fn leaf_to_predicate(
     };
 
     let result = match method {
+        "matchAny" | "matchAll" => {
+            if node.contains("nested_path")? {
+                return Err(PyValueError::new_err("MATCH requires a direct text column"));
+            }
+            let items = to_datums(literals_obj)?;
+            let (query, options) = match items.as_slice() {
+                [Datum::String(query)] => (query, "{}"),
+                [Datum::String(query), Datum::String(options)] => (query, options.as_str()),
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "MATCH requires a query and optional JSON options",
+                    ))
+                }
+            };
+            pb.text_match(&field_name, query, method == "matchAll", options)
+        }
         // Match the null and empty set semantics of the REST predicate reader.
         "arrayContains" => {
             let items = to_nullable_datums(literals_obj)?;
@@ -660,15 +783,15 @@ fn leaf_to_predicate(
         "greaterThan" => pb.greater_than(&field, one(to_datums(literals_obj)?)?),
         "greaterOrEqual" => pb.greater_or_equal(&field, one(to_datums(literals_obj)?)?),
         "isNaN" => {
-            ensure_no_literals(method, literals_obj)?;
+            ensure_no_literals(method, node.get_item("literals")?)?;
             pb.is_nan(&field)
         }
         "isNull" => {
-            ensure_no_literals(method, literals_obj)?;
+            ensure_no_literals(method, node.get_item("literals")?)?;
             pb.is_null(&field)
         }
         "isNotNull" => {
-            ensure_no_literals(method, literals_obj)?;
+            ensure_no_literals(method, node.get_item("literals")?)?;
             pb.is_not_null(&field)
         }
         "in" => pb.is_in_with_nulls(&field, to_nullable_datums(literals_obj)?),
@@ -1789,7 +1912,22 @@ value = datetime.datetime(2024, 1, 1, tzinfo=FloatingTz())",
                     scale: 0
                 }
             );
-            for text in ["1E-39", "1E+38"] {
+            for text in ["1E-76", "1E+75"] {
+                assert!(matches!(
+                    predicate_datum(&py_decimal(py, text), &decimal_type(10, 2)).unwrap(),
+                    Datum::Decimal256 { .. }
+                ));
+            }
+            let max = "9".repeat(76);
+            assert_eq!(
+                py_to_datum(&py_decimal(py, &max), &decimal_type(76, 0)).unwrap(),
+                Datum::Decimal256 {
+                    unscaled: max.parse().unwrap(),
+                    precision: 76,
+                    scale: 0
+                }
+            );
+            for text in ["1E-77", "1E+76"] {
                 assert!(predicate_datum(&py_decimal(py, text), &decimal_type(10, 2)).is_err());
             }
         });
@@ -1901,6 +2039,22 @@ value = datetime.datetime(2024, 1, 1, tzinfo=FloatingTz())",
                     scale: 2,
                 }
             );
+        });
+    }
+
+    #[test]
+    fn decimal_zero_fits_full_scale_partition_values() {
+        Python::attach(|py| {
+            let zero = 0i64.into_pyobject(py).unwrap();
+            for precision in [38, 76] {
+                let ty = decimal_type(precision, precision);
+                let expected = decimal_coefficient(i256::ZERO, precision, precision).unwrap();
+                assert_eq!(py_to_datum(&zero, &ty).unwrap(), expected);
+                for text in ["0", "0E+1"] {
+                    assert_eq!(py_to_datum(&py_decimal(py, text), &ty).unwrap(), expected);
+                }
+                assert!(py_to_datum(&py_decimal(py, "1"), &ty).is_err());
+            }
         });
     }
 

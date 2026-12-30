@@ -38,6 +38,7 @@ pub struct RowIdPlan {
     plan: Plan,
     groups: Vec<(i64, i64, DataSplit)>,
     bucket_first_row_ids: Vec<i64>,
+    bucket_count: usize,
 }
 
 impl RowIdPlan {
@@ -123,6 +124,7 @@ impl RowIdPlan {
             plan,
             groups,
             bucket_first_row_ids,
+            bucket_count: buckets.len(),
         })
     }
 
@@ -132,6 +134,22 @@ impl RowIdPlan {
 
     pub fn groups(&self) -> &[(i64, i64, DataSplit)] {
         &self.groups
+    }
+
+    /// Isolate one complete group for a worker without re-planning or re-grouping its files.
+    pub fn for_group(&self, index: usize) -> Option<Self> {
+        let group = self.groups.get(index)?;
+        Some(Self {
+            plan: Plan::from_splits(self.snapshot_id(), vec![group.2.clone()]),
+            groups: vec![group.clone()],
+            bucket_first_row_ids: vec![group.0],
+            bucket_count: 1,
+        })
+    }
+
+    /// The first group in each partition/bucket is its routing representative.
+    pub fn bucket_count(&self) -> usize {
+        self.bucket_count
     }
 
     pub fn plan(&self) -> &Plan {
@@ -307,8 +325,9 @@ impl TableUpdateByRowId {
             // writer and file index consume the same logical rows.
             .filter(|batch| batch.num_rows() > 0)
             .collect::<Vec<_>>();
-        writer.add_matched_group(batches.clone())?;
-        let first_row_ids = self.index.matched_first_row_ids(&batches)?;
+        writer.add_matched_group(batches)?;
+        let matches = writer.match_rows(&self.index).await?;
+        let first_row_ids = self.index.matched_first_row_ids(&matches);
         // Use the same leaf identities as commit-time conflict detection.
         // Whole ROW and child paths must not produce two versions of one leaf.
         let leaf_ids = super::data_evolution_fields::write_leaf_ids(
@@ -325,7 +344,7 @@ impl TableUpdateByRowId {
                 }
             }
         }
-        let messages = writer.prepare_commit_with_index(&self.index).await?;
+        let messages = writer.prepare_matched(&self.index, matches).await?;
         for id in leaf_ids {
             self.updated.entry(id).or_default().extend(&first_row_ids);
         }

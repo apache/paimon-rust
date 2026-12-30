@@ -20,13 +20,18 @@
 import gzip
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import pickle
 import threading
 from urllib.parse import parse_qs, urlsplit
 import zlib
 
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, Table
+import pypaimon_rust as native
+from pypaimon_rust import (
+    CatalogError, FunctionChange, FunctionDefinition, Identifier, Instant, Model,
+    ModelField, PaimonCatalog, ProviderModelDefinition, SemanticViewDefinition, Table,
+)
 
 
 SNAPSHOT = dict(version=3, id=7, schemaId=2, baseManifestList="base", deltaManifestList="delta",
@@ -100,7 +105,7 @@ def transport(monkeypatch):
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        yield server, PaimonCatalog(server.options, config_required=False)
+        yield server, PaimonCatalog._from_options(server.options)
     finally:
         server.shutdown()
         server.server_close()
@@ -168,7 +173,48 @@ def rollback_table(transport, tmp_path):
     response = dict(id="main-id", database="db", name="t", schemaId=2, path=str(tmp_path),
                     isExternal=False, schema=dict(fields=[dict(id=0, name="id", type="INT")],
                                                   partitionKeys=[], primaryKeys=[], options={}))
-    return server, catalog.table_from_rest_response("db.t", json.dumps(response))
+    server.body = response
+    table = catalog.get_table("db.t")
+    server.requests.clear()
+    server.body = None
+    return server, table
+
+
+def test_commit_prepared_snapshot_uses_rest_branch_identity(transport, tmp_path):
+    server, catalog = transport
+    branch = "t$branch_dev"
+    snapshot = catalog.load_snapshot(("db", branch)).snapshot()
+    server.body = dict(id="dev-id", name=branch, schemaId=2, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                   partitionKeys=[], primaryKeys=[], options={}))
+    table = catalog.get_table(("db", branch))
+    server.requests.clear()
+    server.body = {"success": True}
+    statistics = [dict(spec={"day": "today"}, recordCount=3, fileSizeInBytes=32, fileCount=1,
+                       lastFileCreationTime=123, totalBuckets=1)]
+    assert table.commit_snapshot("base-uuid", snapshot, json.dumps(statistics))
+    (method, path, body), = server.requests
+    assert (method, path) == ("POST", "/v1/tenant/databases/db/tables/t%24branch_dev/commit")
+    assert body["tableId"] == "dev-id"
+    assert body["baseSnapshotUuid"] == "base-uuid"
+    assert body["snapshot"]["uuid"] == "snapshot-uuid"
+    assert body["statistics"] == statistics
+
+    server.status, server.body = 403, {"message": "rejected"}
+    with pytest.raises(CatalogError) as caught:
+        table.commit_snapshot("base-uuid", snapshot)
+    assert caught.value.code == 403
+    assert len(server.requests) == 2
+
+
+def test_commit_prepared_snapshot_rejects_another_branch_identity(rollback_table):
+    server, main = rollback_table
+    snapshot = main.latest_snapshot()
+    other = main.copy_with_resolved_schema(main.schema_json(), branch="blue")
+    server.requests.clear()
+    with pytest.raises(ValueError, match="branch"):
+        other.commit_snapshot(None, snapshot)
+    assert not server.requests
 
 
 def test_table_rollback_uses_copied_branch_identity(rollback_table):
@@ -254,14 +300,21 @@ def test_model_metadata_round_trip_and_empty_page(transport):
     request = {"name": identifier[1], "definition": definition}
     stored = dict(request, comment="returned by service")
     server.body = stored
-    assert json.loads(catalog.create_model(identifier, json.dumps(request))) == stored
-    assert json.loads(catalog.get_model(identifier)) == stored
+    name = Identifier(*identifier)
+    provider = ProviderModelDefinition("custom", "v1", [ModelField("video", "BLOB", "video")],
+                                       options={"mode": "fast"})
+    expected = Model(name, provider, "returned by service")
+    result = catalog.create_model(name, Model(name, provider))
+    assert result == catalog.get_model(identifier) == expected
+    assert result.identifier == name and result.definition == provider
+    assert result.definition.inputs[0].modality == "video"
+    assert result.definition.outputs is None
     path = "/v1/tenant/databases/db%2Fone/models"
     assert server.requests == [("POST", path, request), ("GET", path + "/model%2B%23", None)]
 
     pages = iter([{"models": [], "nextPageToken": "a+b /"}, {"models": [stored], "nextPageToken": ""}])
     server.body = lambda _: (200, next(pages))
-    assert json.loads(catalog.list_models("db/one")) == [stored]
+    assert catalog.list_models("db/one") == [expected]
     assert server.requests[2] == ("GET", path, None)
     assert parse_qs(urlsplit(server.requests[3][1]).query) == {"pageToken": ["a+b /"]}
     server.body = ""
@@ -280,15 +333,33 @@ def test_list_models_rejects_repeated_page_tokens(transport, tokens):
     assert len(server.requests) == len(tokens)
 
 
+def test_model_ignore_flags_return_stored_metadata_and_keep_database_errors(transport):
+    server, catalog = transport
+    name = Identifier("db", "m")
+    model = Model(name, ProviderModelDefinition("custom", "v1", [ModelField("x", "INT")]))
+    stored = {"name": "m", "definition": {
+        "type": "provider", "provider": "custom", "providerModel": "v2",
+        "inputs": [{"name": "x", "dataType": "INT"}]}}
+    replies = iter([(409, {"resourceType": "MODEL"}), (200, stored)])
+    server.body = lambda _: next(replies)
+    assert catalog.create_model(name, model, ignore_if_exists=True).definition.provider_model == "v2"
+    assert [req[0] for req in server.requests] == ["POST", "GET"]
+    server.status, server.body = 404, {"resourceType": "MODEL", "resourceName": "m"}
+    catalog.drop_model(name, ignore_if_not_exists=True)
+    server.body = {"resourceType": "DATABASE", "resourceName": "db"}
+    with pytest.raises(CatalogError) as caught:
+        catalog.drop_model(name, ignore_if_not_exists=True)
+    assert caught.value.resource_type == "DATABASE"
+
+
 def test_model_validation_and_missing_resource(transport):
     server, catalog = transport
-    field = {"name": "x", "dataType": "INT"}
-    model = {"name": "m", "definition": {"type": "provider", "provider": "custom", "providerModel": "v1",
-                                         "inputs": [field, field]}}
+    field = ModelField("x", "INT")
+    model = Model(Identifier("db", "m"), ProviderModelDefinition("custom", "v1", [field, field]))
     with pytest.raises(ValueError, match="duplicate field"):
-        catalog.create_model("db.m", json.dumps(model))
+        catalog.create_model("db.m", model)
     with pytest.raises(ValueError, match="must match"):
-        catalog.create_model("db.other", json.dumps(model))
+        catalog.create_model("db.other", model)
     for component in (".", ".."):
         with pytest.raises(ValueError):
             catalog.drop_model(("db", component))
@@ -302,14 +373,50 @@ def test_model_validation_and_missing_resource(transport):
     assert len(server.requests) == 1
 
 
+@pytest.mark.parametrize("function", ["sum", "product"])
+def test_rename_preserves_overflow_policy(tmp_path, function):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    suffix = f"{function}.fail-on-overflow"
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
+                  primaryKeys=["id"], partitionKeys=[],
+                  options={"bucket": "1", "merge-engine": "aggregation",
+                           "fields.v.aggregate-function": function, f"fields.v.{suffix}": "true"})
+    catalog.create_table("db.t", json.dumps(schema))
+    catalog.alter_table("db.t", json.dumps([dict(action="renameColumn", fieldNames=["v"], newName="amount")]))
+    options = json.loads(catalog.get_table("db.t").schema_json())["options"]
+    assert options[f"fields.amount.{suffix}"] == "true"
+    assert f"fields.v.{suffix}" not in options
+
+
+def test_filesystem_catalog_decodes_only_the_warehouse_uri(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for root, expected in [("file:relative%20path", tmp_path / "relative path"),
+                           ((tmp_path / "absolute path").as_uri(), tmp_path / "absolute path"),
+                           (str(tmp_path / "literal%20path"), tmp_path / "literal%20path")]:
+        catalog = PaimonCatalog({"warehouse": root})
+        assert catalog.options() == {"warehouse": root}
+        assert not catalog.supports_version_management()
+        assert catalog.get_database_path("d") == root + "/d.db"
+        assert catalog.get_table_path("d.t$branch_dev") == root + "/d.db/t"
+        catalog.create_database("d")
+        assert (expected / "d.db").is_dir()
+
+
 def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     catalog.create_database("d")
+    with pytest.raises(NotImplementedError, match="not supported"):
+        catalog.alter_database("d", [], {"key": "value"})
     assert catalog.get_database("d") == {}
     schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[],
                   partitionKeys=[], options={"bucket": "-1"})
     catalog.create_table(("d", "t"), json.dumps(schema))
     original = catalog.get_table("d.t")
+    for system in ("d.t$snapshots", "d.t$branch_dev$snapshots"):
+        assert catalog.get_table_path(system) == original.location()
+        with pytest.raises(ValueError, match="system-table"):
+            catalog.drop_table(system)
     document = json.loads(original.schema_json())
     assert (document["id"], document["highestFieldId"]) == (0, 0)
     with pytest.raises(CatalogError) as conflict:
@@ -319,6 +426,9 @@ def test_catalog_ddl_and_resolved_filesystem_table(tmp_path):
     assert json.loads(catalog.get_table("d.t").schema_json())["id"] == 1
     restored = catalog.table_from_resolved_schema("d.t", original.location(), original.schema_json())
     assert json.loads(restored.schema_json()) == document
+    with pytest.raises(CatalogError) as missing:
+        catalog.rename_table("d.t", "missing.t")
+    assert (missing.value.code, missing.value.resource_type) == (404, "DATABASE")
     catalog.rename_table("d.t", "d.u")
     assert catalog.list_tables("d") == ["u"]
     catalog.drop_table("d.u")
@@ -338,35 +448,97 @@ def test_invalid_field_ids_never_publish_a_table(tmp_path):
     assert catalog.list_tables("d") == []
 
 
-@pytest.mark.parametrize("options", [
-    {"bucket": "-1"},
-    {"type": "format-table", "file.format": "parquet"},
-], ids=["ordinary", "format"])
-def test_catalog_reuses_one_rest_response(transport, tmp_path, options):
+@pytest.mark.parametrize("by_id", [False, True])
+@pytest.mark.parametrize("kind", ["table", "format-table", "object-table", "iceberg-table", "lance-table"])
+@pytest.mark.parametrize("external", [False, True])
+def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, external):
     server, catalog = transport
-    server.body = dict(id="uuid", database="db", name="t", schemaId=7, owner="owner",
-                       path=str(tmp_path), isExternal=False, schema=dict(
-                           fields=[dict(id=0, name="id", type="INT")], partitionKeys=[],
-                           primaryKeys=[], options=options))
-    response = catalog.get_table_response(("db", "t"))
-    assert json.loads(response)["owner"] == "owner"
-    table = catalog.table_from_rest_response(("db", "t"), response)
-    assert isinstance(table, Table)
-    assert table.uuid() == "uuid"
-    assert json.loads(table.schema_json())["id"] == 7
+    identifier = ("db.one", "t.two")
+    fields = [] if kind == "object-table" else [dict(id=0, name="id", type="INT")]
+    server.body = dict(id="u/+~", database=identifier[0], name=identifier[1], schemaId=7,
+                       owner="alice", createdAt=42, createdBy="bob", updatedAt=43, updatedBy="eve",
+                       path=str(tmp_path), isExternal=external, schema=dict(
+                           fields=fields, partitionKeys=[], primaryKeys=[],
+                           options={"type": kind, "owner": "old", "file.format": "parquet"}))
+    if by_id:
+        table = catalog.get_table_by_id("u/+~")
+        assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
+    else:
+        table = catalog.get_table(identifier)
+    server.body = None
+    worker_catalog, restored = pickle.loads(pickle.dumps((catalog, table)))
+    assert restored._with_catalog(worker_catalog) is restored
+    for resolved in (table, restored):
+        assert isinstance(resolved, Table)
+        assert resolved.identifier_parts() == identifier
+        assert resolved.uuid() == "u/+~"
+        assert resolved.is_external() is external
+        assert resolved.location() == str(tmp_path)
+        schema = json.loads(resolved.schema_json())
+        assert schema["id"] == 7
+        assert {"owner": "alice", "createdAt": "42", "createdBy": "bob", "updatedAt": "43",
+                "updatedBy": "eve", "path": str(tmp_path)}.items() <= schema["options"].items()
+        if kind == "table":
+            stored = json.loads(resolved.schema_manager().schema(7).to_json())["options"]
+            assert stored["owner"] == "old"
+            assert "createdAt" not in stored and "path" not in stored
+        if kind in ("iceberg-table", "lance-table"):
+            with pytest.raises(NotImplementedError, match="external table engine"):
+                resolved.new_read_builder()
+            with pytest.raises(NotImplementedError, match="external table engine"):
+                resolved.new_batch_write_builder()
     assert len(server.requests) == 1
-    with pytest.raises(ValueError):
-        catalog.table_from_rest_response("db.other", response)
+
+
+def test_rest_resolved_schema_keeps_source_identity_and_query_auth(transport, tmp_path):
+    server, catalog = transport
+    source = ("db.one", "t.two$branch_dev")
+    server.body = dict(id="table-id", name=source[1], schemaId=7, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                   partitionKeys=[], primaryKeys=[], options={"query-auth.enabled": " on "}))
+    table = catalog.get_table(source)
+    assert table.schema().options()["query-auth.enabled"] == " on "
+    bound = table._with_catalog(catalog, branch="dev")
+    assert bound.schema().options()["query-auth.enabled"] == "true"
+    assert bound._with_catalog(catalog, branch="dev") is bound
     assert len(server.requests) == 1
-    assert json.loads(catalog.get_table_by_id("u/+~"))["id"] == "uuid"
-    assert server.requests[-1][1].endswith("/tables/id/u%2F%2B~")
+    schema = json.loads(table.schema_json())
+    schema["options"]["read.batch-size"] = "128"
+    view = catalog.table_from_resolved_schema(source, str(tmp_path), json.dumps(schema), branch="dev")
+    assert view.identifier_parts() == source
+    assert view.uuid() == "table-id"
+    assert view.branch() == "dev"
+    assert view.schema().options()["query-auth.enabled"] == "true"
+    assert view.schema().options()["read.batch-size"] == "128"
+    assert len(server.requests) == 2
+    with pytest.raises(RuntimeError, match="different table location"):
+        catalog.table_from_resolved_schema(source, str(tmp_path / "other"), json.dumps(schema))
+
+
+def test_pickle_keeps_branch_and_requested_database(transport, tmp_path):
+    server, catalog = transport
+    server.body = dict(id="uuid", name="t$branch_dev", schemaId=7, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                   partitionKeys=[], primaryKeys=[], options={"path": "old"}))
+    table = catalog.get_table(("db", "t$branch_dev"))
+    table = table.copy({"read.batch-size": "256"})
+    restored = pickle.loads(pickle.dumps(table))
+    assert json.loads(restored.schema_json()) == json.loads(table.schema_json())
+    assert json.loads(restored.schema_json())["options"]["read.batch-size"] == "256"
+    assert restored.identifier_parts() == ("db", "t$branch_dev")
+    assert restored.branch() == "dev"
+    options = json.loads(restored.schema_json())["options"]
+    assert options["path"] == str(tmp_path)
+    assert options["branch"] == "dev"
+    assert len(server.requests) == 1
 
 
 def test_function_pages_preserve_identifiers_details_and_cursors(transport):
     server, catalog = transport
     server.body = {"functions": [{"database": "db.one", "object": "fn.two"}], "nextPageToken": "next"}
     items, token = catalog.list_functions_paged_globally("db%", "fn%", 7, "a+b /")
-    assert (json.loads(items), token) == (server.body["functions"], "next")
+    assert (items, token) == ([Identifier("db.one", "fn.two")], "next")
+    assert items[0].database == "db.one" and items[0].object_name == "fn.two"
     url = urlsplit(server.requests[0][1])
     assert url.path == "/v1/tenant/functions"
     assert parse_qs(url.query) == {"databaseNamePattern": ["db%"], "functionNamePattern": ["fn%"],
@@ -375,13 +547,40 @@ def test_function_pages_preserve_identifiers_details_and_cursors(transport):
     sql = {"sql": {"type": "sql", "definition": "x + 1"}}
     server.body = {"functionDetails": [{"name": "fn", "definitions": sql, "deterministic": True}]}
     items, token = catalog.list_function_details_paged("db/one", 0, None, "")
-    assert json.loads(items)[0]["definitions"] == sql and token is None
+    assert items[0].identifier == Identifier("db/one", "fn") and token is None
+    assert items[0].definitions == {"sql": FunctionDefinition.Sql("x + 1")}
     assert server.requests[1:] == [("GET", "/v1/tenant/databases/db%2Fone/function-details", None)]
     server.body = {"functionDetails": [], "nextPageToken": "keep"}
-    assert catalog.list_function_details_paged("db") == ("[]", "keep")
+    assert catalog.list_function_details_paged("db") == ([], "keep")
     server.body = {"functions": None, "nextPageToken": "stale"}
-    assert catalog.list_functions_paged_globally() == ("[]", None)
+    assert catalog.list_functions_paged_globally() == ([], None)
     assert catalog.list_functions_paged("db") == ([], None)
+
+
+def test_function_metadata_round_trip(transport):
+    server, catalog = transport
+    name = Identifier("db", "fn")
+    nested = {"type": "ROW NOT NULL", "fields": [{"id": 7, "name": "n", "type": "INT NOT NULL"}]}
+    field = {"id": 4, "name": "values", "type": {"type": "ARRAY", "element": nested}, "description": "items"}
+    function = native.Function(
+        name, input_params=[native.DataField(4, "values", field["type"], "items")], return_params=[],
+        definitions={"flink": FunctionDefinition.File(
+            [native.FunctionFileResource("jar", "file:///udf.jar")], "JAVA", "pkg.F", "eval"),
+            "spark": FunctionDefinition.Lambda("x -> x", "java")}, comment="test", options={"k": "v"})
+    server.body = {}
+    catalog.create_function(function)
+    body = server.requests[0][2]
+    assert body["inputParams"] == [field] and body["returnParams"] == []
+    assert body["definitions"]["flink"]["fileResources"] == [{"resourceType": "jar", "uri": "file:///udf.jar"}]
+    server.body = body
+    stored = catalog.get_function(name)
+    assert stored == function
+    assert stored.input_params[0].data_type() == field["type"]
+    assert stored.input_params[0].description() == "items"
+    assert native.DataField(1, "a", "INT", default_value="5").default_value() == "5"
+    assert stored.definitions["spark"].language == "java"
+    server.body = {"functionDetails": [body], "nextPageToken": "more"}
+    assert catalog.list_function_details_paged("db") == ([stored], "more")
 
 
 def test_function_pages_omit_negative_limits(transport):
@@ -406,12 +605,15 @@ def test_function_page_limit_preserves_unsigned_range(transport):
     assert server.requests == [("GET", "/v1/tenant/functions?maxResults=4294967295", None)]
 
 
-def test_file_function_changes_accept_null_resources(transport):
+def test_file_function_changes_keep_empty_resources(transport):
     server, catalog = transport
     server.body = ""
     changes = [{"action": "addDefinition", "name": "flink", "definition": FILE_DEFINITION},
                {"action": "updateDefinition", "name": "flink", "definition": dict(FILE_DEFINITION, className="pkg.G")}]
-    catalog.alter_function("db.fn", json.dumps(changes))
+    catalog.alter_function("db.fn", [
+        FunctionChange.add_definition("flink", FunctionDefinition.File([], "JAVA", "pkg.F", "eval")),
+        FunctionChange.update_definition("flink", FunctionDefinition.File([], "JAVA", "pkg.G", "eval")),
+    ])
     expected = [dict(change, definition=dict(change["definition"], fileResources=[])) for change in changes]
     assert server.requests == [("POST", "/v1/tenant/databases/db/functions/fn", {"changes": expected})]
 
@@ -423,18 +625,22 @@ def test_function_details_keep_sparse_entries_and_cursor(transport):
         {"name": "java", "definitions": {"flink": FILE_DEFINITION}, "deterministic": True, "options": {"k": "v"}},
     ], "nextPageToken": "more"}
     items, token = catalog.list_function_details_paged("db")
-    sparse, java = json.loads(items)
-    assert sparse["name"] == "sparse" and sparse["deterministic"] is False
-    assert sparse["definitions"] == {} and sparse["options"] == {}
-    assert (java["name"], java["deterministic"], java["options"]) == ("java", True, {"k": "v"})
-    assert java["definitions"] == {"flink": dict(FILE_DEFINITION, fileResources=[])}
+    sparse, java = items
+    assert sparse.identifier == Identifier("db", "sparse") and sparse.deterministic is False
+    assert sparse.definitions == {} and sparse.options == {}
+    assert (java.identifier.object_name, java.deterministic, java.options) == ("java", True, {"k": "v"})
+    assert java.definitions == {"flink": FunctionDefinition.File([], "JAVA", "pkg.F", "eval")}
     assert token == "more"
 
 
 def test_alter_function_preserves_order_and_definition_errors(transport):
     server, catalog = transport
     definition = {"type": "sql", "definition": "x + 1"}
-    changes = [{"action": "setOption", "key": "k", "value": "v"},
+    sql = FunctionDefinition.Sql("x + 1")
+    changes = [FunctionChange.set_option("k", "v"), FunctionChange.remove_option("k"),
+               FunctionChange.update_comment(None), FunctionChange.add_definition("engine", sql),
+               FunctionChange.update_definition("engine", sql), FunctionChange.drop_definition("engine")]
+    expected = [{"action": "setOption", "key": "k", "value": "v"},
                {"action": "removeOption", "key": "k"},
                {"action": "updateComment", "comment": None},
                {"action": "addDefinition", "name": "engine", "definition": definition},
@@ -443,15 +649,17 @@ def test_alter_function_preserves_order_and_definition_errors(transport):
     server.body = ""
     for invalid in ("123", "fn/1"):
         with pytest.raises(ValueError, match="Invalid function name"):
-            catalog.alter_function(("db", invalid), json.dumps(changes))
-    catalog.alter_function(("db/one", "fn.1"), json.dumps(changes))
+            catalog.alter_function(("db", invalid), changes)
+    catalog.alter_function(("db/one", "fn.1"), changes)
     assert server.requests == [("POST", "/v1/tenant/databases/db%2Fone/functions/fn.1",
-                                {"changes": changes})]
+                                {"changes": expected})]
     server.status, server.body = 404, {"resourceType": "DEFINITION", "resourceName": "engine"}
     with pytest.raises(CatalogError) as caught:
-        catalog.alter_function("db.fn", json.dumps(changes))
+        catalog.alter_function("db.fn", changes, ignore_if_not_exists=True)
     assert (caught.value.code, caught.value.resource_type, caught.value.resource_name) == (404, "DEFINITION", "engine")
     assert len(server.requests) == 2
+    server.body = {"resourceType": "FUNCTION", "resourceName": "fn"}
+    catalog.alter_function("db.fn", changes, ignore_if_not_exists=True)
 
 
 def test_catalog_rest_pagination_and_metadata(transport):
@@ -460,11 +668,14 @@ def test_catalog_rest_pagination_and_metadata(transport):
     assert catalog.list_tables_paged("db", 1, "a+b", "t*") == (["t"], "more")
     server.body = {"partitions": [{"spec": {"x": "a"}, "recordCount": 42}], "nextPageToken": "b"}
     rows, token = catalog.list_partitions_paged("db.t", 1, "a")
-    assert json.loads(rows)[0]["recordCount"] == 42 and token == "b"
+    assert isinstance(rows[0], native.Partition)
+    assert rows[0].record_count == 42 and rows[0].file_count == -1 and token == "b"
     server.body = {"name": "db", "location": "file:///tmp/test", "options": {"k": "v"}, "owner": "u"}
     assert catalog.get_database("db") == {"location": "file:///tmp/test", "k": "v", "owner": "u"}
     server.body = {"filter": ["p"], "columnMasking": {"c": "m"}}
-    assert json.loads(catalog.auth_table_query("db.t", ["c"])) == server.body
+    auth = catalog.auth_table_query("db.t", ["c"])
+    assert isinstance(auth, native.TableQueryAuthResult)
+    assert auth.filter == ["p"] and auth.column_masking == {"c": "m"}
 
 
 @pytest.mark.parametrize("pattern", [None, "dt=*"])
@@ -480,12 +691,18 @@ def test_partition_page_uses_catalog_fallback_on_501(transport, tmp_path, patter
                              partitionKeys=["dt"], primaryKeys=[], options={"bucket": "-1"}))
 
     server.body = reply
-    assert catalog.list_partitions_paged("db.t", 5, None, pattern) == ("[]", None)
+    assert catalog.list_partitions_paged("db.t", 5, None, pattern) == ([], None)
     assert [urlsplit(path).path.split("/")[-1] for _, path, _ in server.requests] == [
         "partitions", "t"
     ]
     if pattern:
         assert parse_qs(urlsplit(server.requests[0][1]).query)["partitionNamePattern"] == [pattern]
+
+
+def assert_semantic_view(stored, document):
+    assert isinstance(stored, native.SemanticView)
+    assert stored.name == document["name"]
+    assert stored.definition == SemanticViewDefinition(**document["definition"])
 
 
 @pytest.mark.parametrize("identifier,suffix", [
@@ -498,8 +715,8 @@ def test_semantic_view_uses_exact_path_and_saved_document(transport, identifier,
     path = "/v1/tenant/databases/" + suffix
     definition = {"format": "provider-yaml", "content": "# 文档\r\nversion: 1\n"}
     server.body = {"name": "saved", "definition": dict(definition, content="stored")}
-    assert json.loads(catalog.upsert_semantic_view(identifier, json.dumps(definition))) == server.body
-    assert json.loads(catalog.get_semantic_view(identifier)) == server.body
+    assert_semantic_view(catalog.upsert_semantic_view(identifier, SemanticViewDefinition(**definition)), server.body)
+    assert_semantic_view(catalog.get_semantic_view(identifier), server.body)
     server.body = ""
     catalog.delete_semantic_view(identifier)
     assert server.requests == [("POST", path, {"definition": definition}),
@@ -510,13 +727,13 @@ def test_semantic_view_status_and_incomplete_responses(transport):
     server, catalog = transport
     definition = {"format": "custom", "content": "input"}
     server.status, server.body = 202, {"name": "v", "definition": definition}
-    assert json.loads(catalog.upsert_semantic_view("db.v", json.dumps(definition))) == server.body
+    assert_semantic_view(catalog.upsert_semantic_view("db.v", SemanticViewDefinition(**definition)), server.body)
     server.status, server.body = 204, ""
     catalog.delete_semantic_view("db.v")
     server.status, server.body = 303, "private redirect body"
     server.response_headers["Location"] = "/other"
     with pytest.raises(CatalogError, match="HTTP 303") as error:
-        catalog.upsert_semantic_view("db.v", json.dumps(definition))
+        catalog.upsert_semantic_view("db.v", SemanticViewDefinition(**definition))
     assert "private" not in str(error.value)
     with pytest.raises(CatalogError, match="HTTP 303"):
         catalog.delete_semantic_view("db.v")
@@ -532,7 +749,7 @@ def test_semantic_view_page_and_validation(transport):
         with pytest.raises(ValueError, match="max_results"):
             catalog.list_semantic_views_paged("db", limit)
     with pytest.raises(ValueError, match="1 MiB"):
-        catalog.upsert_semantic_view("db.v", json.dumps({"format": "yaml", "content": "华" * 349526}))
+        catalog.upsert_semantic_view("db.v", SemanticViewDefinition("yaml", "华" * 349526))
     assert server.requests == []
     server.body = {"semanticViews": None, "nextPageToken": "keep"}
     assert catalog.list_semantic_views_paged("..", 1000, "a+b /") == ([], "keep")
@@ -563,13 +780,13 @@ def test_semantic_view_config_prefix_is_one_opaque_segment(transport, prefix, se
 @pytest.mark.parametrize("encoding", ["gzip", "deflate"])
 def test_semantic_view_compressed_commit_and_error(transport, database, encoding):
     server, _ = transport
-    catalog = PaimonCatalog({**server.options, "header.Accept-Encoding": encoding}, config_required=False)
+    catalog = PaimonCatalog._from_options({**server.options, "header.Accept-Encoding": encoding})
     server.response_headers["Content-Encoding"] = encoding
     identifier = (database, "v")
     definition = {"format": "custom", "content": "input"}
     server.body = {"name": "v", "definition": dict(definition, content="stored")}
-    assert json.loads(catalog.upsert_semantic_view(identifier, json.dumps(definition))) == server.body
-    assert json.loads(catalog.get_semantic_view(identifier)) == server.body
+    assert_semantic_view(catalog.upsert_semantic_view(identifier, SemanticViewDefinition(**definition)), server.body)
+    assert_semantic_view(catalog.get_semantic_view(identifier), server.body)
     server.status, server.body = 404, {"resourceType": "SEMANTIC_VIEW", "resourceName": "v"}
     with pytest.raises(CatalogError) as caught:
         catalog.delete_semantic_view(identifier)
@@ -584,18 +801,18 @@ def test_semantic_view_reads_and_writes_use_catalog_proxy(transport, monkeypatch
     for name in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
         monkeypatch.setenv(name, server.options["uri"])
     origin = "http://127.0.0.1:1"
-    catalog = PaimonCatalog(dict(server.options, uri=origin), config_required=False)
+    catalog = PaimonCatalog._from_options(dict(server.options, uri=origin))
     definition = {"format": "custom", "content": "input"}
     for db, segment in [("db", "db"), (".", "%2E")]:
         server.body = {"name": "v", "definition": definition}
-        assert json.loads(catalog.get_semantic_view((db, "v"))) == server.body
-        assert json.loads(catalog.upsert_semantic_view((db, "v"), json.dumps(definition))) == server.body
+        assert_semantic_view(catalog.get_semantic_view((db, "v")), server.body)
+        assert_semantic_view(catalog.upsert_semantic_view((db, "v"), SemanticViewDefinition(**definition)), server.body)
         server.body = ""
         catalog.delete_semantic_view((db, "v"))
         path = f"{origin}/v1/tenant/databases/{segment}/semantic-views/v"
         assert [r[1] for r in server.requests[-3:]] == [path] * 3
 
-    tls = PaimonCatalog(dict(server.options, uri="https://127.0.0.1:1"), config_required=False)
+    tls = PaimonCatalog._from_options(dict(server.options, uri="https://127.0.0.1:1"))
     with pytest.raises(CatalogError):
         tls.delete_semantic_view((".", "v"))
     assert server.requests[-1] == ("CONNECT", "127.0.0.1:1", None)
@@ -609,7 +826,7 @@ def test_semantic_view_get_redirect_preserves_encoded_segments_and_checks_status
     view = {"name": "..", "definition": {"format": "yaml", "content": "stored"}}
     replies = iter([(307, ""), (200, view), (307, ""), (206, view)])
     server.body = lambda _: next(replies)
-    assert json.loads(catalog.get_semantic_view((database, "v"))) == view
+    assert_semantic_view(catalog.get_semantic_view((database, "v")), view)
     assert server.requests[1] == ("GET", target, None)
     with pytest.raises(CatalogError) as caught:
         catalog.get_semantic_view((database, "v"))
@@ -620,11 +837,11 @@ def test_semantic_view_get_redirect_preserves_encoded_segments_and_checks_status
 @pytest.mark.parametrize("database", ["db", "."])
 def test_semantic_view_list_checks_status_and_resigns_retries(transport, database):
     server, _ = transport
-    catalog = PaimonCatalog({
+    catalog = PaimonCatalog._from_options({
         **server.options, "token.provider": "dlf", "dlf.region": "cn-hangzhou",
         "dlf.signing-algorithm": "openapi-v4", "dlf.access-key-id": "test-key",
         "dlf.access-key-secret": "test-secret",
-    }, config_required=False)
+    })
     page = {"semanticViews": ["v"]}
     replies = iter([(206, page), (503, ""), (202, page)])
     server.body = lambda _: next(replies)
@@ -647,23 +864,70 @@ def test_semantic_view_only_retries_reads_after_disconnect(transport, database):
     definition = {"format": "yaml", "content": "input"}
     view = {"name": "v", "definition": definition}
     server.body = lambda _: (200, view) if len(server.requests) == 2 else (None, None)
-    assert json.loads(catalog.get_semantic_view(identifier)) == view
+    assert_semantic_view(catalog.get_semantic_view(identifier), view)
     with pytest.raises(CatalogError):
-        catalog.upsert_semantic_view(identifier, json.dumps(definition))
+        catalog.upsert_semantic_view(identifier, SemanticViewDefinition(**definition))
     with pytest.raises(CatalogError):
         catalog.delete_semantic_view(identifier)
     assert [method for method, _, _ in server.requests] == ["GET", "GET", "POST", "DELETE"]
 
 
-def test_rest_options_token_and_partition_lookups(transport):
+@pytest.mark.parametrize("excluded", [False, True])
+def test_permission_request_and_assignment_round_trip(transport, excluded):
+    server, catalog = transport
+    table = native.PermissionResource(native.ResourceType.COLUMN, "db", "t")
+    columns = native.PermissionColumns.excluded(["secret"]) if excluded else native.PermissionColumns.names(["id"])
+    assignment = native.PermissionAssignment(table, "select", "reader", columns, "2030-01-01T00:00:00Z")
+    server.body = {}
+    catalog.grant_permission(assignment)
+    body = server.requests[-1][2]
+    assert body["columns"] == ({"excludedColumnNames": ["secret"]} if excluded else {"columnNames": ["id"]})
+    assert body["access"] == "SELECT"
+    server.body = {"permissions": [body], "nextPageToken": "next"}
+    request = native.ListPermissionsRequest(table, principal="reader", page_token="a+b /")
+    (stored,), token = catalog.list_permissions(request)
+    assert token == "next" and stored == assignment
+    assert stored.resource == table and stored.columns == columns
+    assert stored.expire_time == "2030-01-01T00:00:00Z"
+    assert parse_qs(urlsplit(server.requests[-1][1]).query)["pageToken"] == ["a+b /"]
+    server.body = {}
+    catalog.revoke_permission(stored.resource, stored.access, stored.principal)
+
+
+@pytest.mark.parametrize("mask", [False, True])
+def test_policy_request_and_policy_round_trip(transport, mask):
+    server, catalog = transport
+    table = native.PermissionResource(native.ResourceType.TABLE, "db", "t")
+    if mask:
+        policy = native.DataPolicy(table, "reader", column_mask=native.ColumnMask("secret", "redact"))
+        expected = {"columnMask": {"onColumn": "secret", "transform": "redact"}}
+    else:
+        policy = native.DataPolicy(table, "reader", row_filter=native.RowFilter("id > 0"))
+        expected = {"rowFilter": {"predicate": "id > 0"}}
+    server.body = {}
+    catalog.create_policy(policy)
+    assert server.requests[-1][2] == dict(expected, principal="reader")
+    resource = {"type": "TABLE", "database": "db", "table": "t"}
+    server.body = {"policies": [dict(expected, principal="reader", resource=resource)], "nextPageToken": "more"}
+    request = native.ListPoliciesRequest(table, policy.policy_type, "reader", max_results=1)
+    (stored,), token = catalog.list_policies(request)
+    assert token == "more" and stored == policy
+    assert stored.policy_type == (native.PolicyType.COLUMN_MASKING if mask else native.PolicyType.ROW_FILTER)
+    assert stored.row_filter == policy.row_filter and stored.column_mask == policy.column_mask
+    server.body = {}
+    catalog.drop_policy(stored.resource, stored.policy_type, stored.principal, "secret" if mask else None)
+
+
+def test_rest_options_and_partition_lookups(transport):
     server, catalog = transport
     assert catalog.rest_options()["prefix"] == "tenant"
-    server.body = {"token": {"region": "us-east-1"}, "expiresAtMillis": 1234}
-    assert json.loads(catalog.load_table_token("db.t")) == server.body
-    server.body = {"partitions": [{"spec": {"x": "a"}}], "nextPageToken": "more"}
-    assert json.loads(catalog.list_partitions_by_names("db.t", [{"x": "a"}]))[0]["spec"] == {"x": "a"}
+    server.body = {"partitions": [{"spec": {"x": "a"}, "done": True, "createdAt": 123, "updatedBy": "u",
+                                   "options": {"k": "v"}}], "nextPageToken": "more"}
+    part, = catalog.list_partitions_by_names("db.t", [{"x": "a"}])
+    assert part.spec == {"x": "a"} and part.done
+    assert part.created_at == 123 and part.updated_by == "u" and part.options == {"k": "v"}
     rows, token = catalog.list_partitions_by_filter_paged("db.t", "x = 'a'", 1, "next")
-    assert json.loads(rows)[0]["spec"] == {"x": "a"}
+    assert rows[0].spec == {"x": "a"}
     assert token == "more"
     assert server.requests[-1][2]["filter"] == "x = 'a'"
 
@@ -726,3 +990,23 @@ def test_persistent_view_lifecycle(transport):
     server.body = {}
     catalog.drop_view("db.v")
     assert server.requests[-1][0] == "DELETE"
+
+
+def test_filesystem_pages_ignore_cursor_and_reject_filters(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    for name in ("b", "a"):
+        catalog.create_database(name)
+    assert catalog.list_databases_paged(1, "cursor") == (["a", "b"], None)
+    assert catalog.list_tables_paged("a", 1, "cursor") == ([], None)
+    assert catalog.list_databases_paged(-1) == (catalog.list_databases(), None)
+    for name in ("z", ".hidden", "a"):
+        catalog.create_table(("a", name), json.dumps(dict(
+            fields=[dict(id=0, name="k", type="INT")], primaryKeys=[], partitionKeys=[], options={})))
+    assert catalog.list_tables("a") == [".hidden", "a", "z"]
+    assert catalog.list_tables_paged("a", -1) == (catalog.list_tables("a"), None)
+    with pytest.raises(NotImplementedError):
+        catalog.list_databases_paged(database_name_pattern="a*")
+    with pytest.raises(NotImplementedError):
+        catalog.list_tables_paged("a", table_name_pattern="t*")
+    with pytest.raises(NotImplementedError):
+        catalog.list_tables_paged("a", table_type="TABLE")

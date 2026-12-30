@@ -25,8 +25,8 @@
 
 use crate::{Error, Result};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, Decimal128Array, FixedSizeBinaryArray, FixedSizeListArray,
-    LargeBinaryArray, LargeStringArray, ListArray, MapArray, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, FixedSizeListArray, LargeBinaryArray,
+    LargeStringArray, ListArray, MapArray, StringArray, StructArray,
 };
 use arrow_buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field};
@@ -240,7 +240,10 @@ fn normalize_blob_field(
 fn normalize_blob_map_key(array: &ArrayRef, expected: &DataType) -> Result<ArrayRef> {
     // Row bridges transport arbitrary-scale decimals as plain text. Arrow's
     // declared-scale builder rejects these before Java HALF_UP can be applied.
-    if let (DataType::Utf8, DataType::Decimal128(precision, scale)) = (array.data_type(), expected)
+    if let (
+        DataType::Utf8,
+        DataType::Decimal128(precision, scale) | DataType::Decimal256(precision, scale),
+    ) = (array.data_type(), expected)
     {
         let strings = array.as_any().downcast_ref::<StringArray>().unwrap();
         let values = strings
@@ -259,18 +262,18 @@ fn normalize_blob_map_key(array: &ArrayRef, expected: &DataType) -> Result<Array
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        return Ok(Arc::new(
-            Decimal128Array::from(values)
-                .with_precision_and_scale(*precision, *scale)
-                .map_err(normalization_error)?,
-        ));
+        return crate::arrow::build_decimal_array(values, expected);
     }
     normalize_write_array(array, expected)
 }
 
 fn normalize_blob_update_key(array: &ArrayRef, expected: &DataType) -> Result<ArrayRef> {
     let decoded = super::update_input::decode_dictionary(array)?;
-    if matches!(expected, DataType::Decimal128(..)) && decoded.data_type() != &DataType::Null {
+    if matches!(
+        expected,
+        DataType::Decimal128(..) | DataType::Decimal256(..)
+    ) && decoded.data_type() != &DataType::Null
+    {
         // Blob map keys follow Java Decimal.fromBigDecimal (HALF_UP), rather
         // than the exact decimal conversion used to match table upsert keys.
         let text = if decoded.data_type().is_decimal() {
@@ -302,48 +305,12 @@ fn normalize_blob_update_key(array: &ArrayRef, expected: &DataType) -> Result<Ar
     super::key_normalization::normalize_match_key(&decoded, expected)
 }
 
-/// Decimal.fromBigDecimal: round magnitude HALF_UP, then check precision.
-/// Discarded fractional digits are never accumulated into i128, so source
-/// decimals can have more digits than the target's maximum precision of 38.
-fn decimal_blob_key(text: &str, precision: u8, scale: i8) -> Option<i128> {
-    let scale = usize::try_from(scale).ok()?;
-    let (negative, text) = match text.strip_prefix('-') {
-        Some(text) => (true, text),
-        None => (false, text.strip_prefix('+').unwrap_or(text)),
-    };
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
-    if whole.is_empty() && fraction.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|byte| byte.is_ascii_digit())
-    {
+/// Blob row bridges supply plain decimal text, without exponent notation.
+fn decimal_blob_key(text: &str, precision: u8, scale: i8) -> Option<arrow_buffer::i256> {
+    if !text.is_ascii() || text.contains(['e', 'E']) {
         return None;
     }
-    let whole = whole.trim_start_matches('0');
-    if whole.len() > usize::from(precision) {
-        return None;
-    }
-    let mut value = 0i128;
-    for digit in whole.bytes().chain(fraction.bytes().take(scale)) {
-        value = value
-            .checked_mul(10)?
-            .checked_add(i128::from(digit - b'0'))?;
-    }
-    for _ in fraction.len()..scale {
-        value = value.checked_mul(10)?;
-    }
-    if fraction
-        .as_bytes()
-        .get(scale)
-        .is_some_and(|digit| *digit >= b'5')
-    {
-        value = value.checked_add(1)?;
-    }
-    if value.checked_ilog10().map_or(1, |log| log + 1) > u32::from(precision) {
-        return None;
-    }
-    Some(if negative { -value } else { value })
+    crate::common::decimal::decimal_text(text, precision.into(), u32::try_from(scale).ok()?).ok()?
 }
 
 fn normalize_visible_array(
@@ -644,7 +611,8 @@ fn normalization_error(error: arrow_schema::ArrowError) -> Error {
 mod tests {
     use super::*;
     use arrow_array::{
-        cast::AsArray, FixedSizeListArray, Int32Array, LargeBinaryArray, StringArray,
+        cast::AsArray, Decimal128Array, FixedSizeListArray, Int32Array, LargeBinaryArray,
+        StringArray,
     };
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
     use arrow_schema::Field;
@@ -1183,6 +1151,7 @@ mod tests {
 
     #[test]
     fn decimal_blob_map_keys_round_half_up_and_check_precision() {
+        use arrow_buffer::i256;
         for (text, expected) in [
             ("12.345", 1235),
             ("-12.345", -1235),
@@ -1193,7 +1162,11 @@ mod tests {
             ("0.004999999999999999999999999999999999999999999", 0),
             ("9.999999999999999999999999999999999999999999999", 1000),
         ] {
-            assert_eq!(decimal_blob_key(text, 10, 2), Some(expected), "{text}");
+            assert_eq!(
+                decimal_blob_key(text, 10, 2),
+                Some(i256::from(expected)),
+                "{text}"
+            );
         }
         for text in [
             "",
@@ -1208,7 +1181,14 @@ mod tests {
         }
         assert_eq!(
             decimal_blob_key("12345678901234567890.1234567890123456785", 38, 18),
-            Some(12345678901234567890123456789012345679)
+            Some(i256::from_i128(12345678901234567890123456789012345679))
+        );
+        let input: ArrayRef = Arc::new(StringArray::from(vec!["-12.345", "12.344"]));
+        let keys = normalize_blob_map_key(&input, &DataType::Decimal256(39, 2)).unwrap();
+        assert_eq!(
+            keys.as_primitive::<arrow_array::types::Decimal256Type>()
+                .values(),
+            &[i256::from(-1235), i256::from(1234)]
         );
     }
 

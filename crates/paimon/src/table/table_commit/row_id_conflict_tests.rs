@@ -199,6 +199,15 @@ async fn row_id_update_retry_reloads_base_after_overwrite() {
     let latest = latest_snapshot(&io, path).await.unwrap();
     assert_eq!(latest.id(), 2);
     assert_eq!(active_entries(&io, path, &latest).await, reassigned);
+
+    let table = test_data_evolution_table(&io, path);
+    let error = table
+        .new_read_builder()
+        .new_incremental_scan(crate::table::IncrementalScanMode::Diff, 1, 2)
+        .plan_combined()
+        .await
+        .expect_err("a reassigned file must not be reported as newly inserted rows");
+    assert!(error.to_string().contains("row ID reassignment"), "{error}");
 }
 
 async fn append_rewrite_row(table: &Table, id: i32) -> Result<()> {

@@ -24,14 +24,20 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
 use std::sync::Arc;
 
+mod aggregation_fields;
+pub(super) mod branch_scan;
 mod branches;
 mod buckets;
 mod consumers;
 mod file_indexes;
 mod files;
+mod logs;
+pub(super) use logs::{binlog_stream, pack_binlog_split, wrap_data_fields};
 mod manifests;
 mod options;
 mod partitions;
+mod physical_files_size;
+mod row_ranges;
 mod row_string_cast;
 mod schemas;
 mod snapshots;
@@ -39,6 +45,9 @@ mod table_indexes;
 mod tags;
 
 const NAMES: &[&str] = &[
+    "aggregation_fields",
+    "audit_log",
+    "binlog",
     "branches",
     "buckets",
     "consumers",
@@ -48,17 +57,20 @@ const NAMES: &[&str] = &[
     "manifests",
     "options",
     "partitions",
+    "physical_files_size",
+    "row_ranges",
     "schemas",
     "snapshots",
     "table_indexes",
     "tags",
 ];
 
-/// Reads a small metadata table in one batch using the resolved table environment.
+/// Reads a system table in one batch using the resolved table environment.
 #[derive(Debug, Clone)]
 pub struct SystemRead {
-    table: Table,
+    table: super::SnapshotRead,
     name: &'static str,
+    full_schema: SchemaRef,
     fields: Vec<DataField>,
     projection: Option<Vec<usize>>,
     predicate: Option<Predicate>,
@@ -67,6 +79,12 @@ pub struct SystemRead {
 }
 
 impl SystemRead {
+    /// Select the same data snapshot for all metadata reads in this request.
+    pub fn with_snapshot(&mut self, snapshot: Option<&crate::spec::Snapshot>) -> &mut Self {
+        self.table.selection = Some(super::ReadSnapshot::new(snapshot));
+        self
+    }
+
     pub(super) fn new(table: Table, name: &str, catalog_location: Option<&str>) -> Result<Self> {
         let options = CoreOptions::new(table.schema().options());
         if options.table_type()?.requires_table_engine() {
@@ -82,29 +100,37 @@ impl SystemRead {
                     "System table '{name}' requires a catalog or is unknown"
                 ))
             })?;
-        let fields = schema_for_name(name)
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let id = if name == "snapshots" && field.name() == "writer_version" {
-                    15
-                } else {
-                    index as i32
-                };
-                Ok(DataField::new(
-                    id,
-                    field.name().clone(),
-                    crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
-                ))
-            })
-            .collect::<Result<_>>()?;
+        if name == "row_ranges" && !options.data_evolution_enabled() {
+            return Err(invalid(
+                "System table 'row_ranges' requires a Data Evolution table.",
+            ));
+        }
+        let (fields, full_schema) = if matches!(name, "audit_log" | "binlog") {
+            logs::schema(&table, name == "binlog")?
+        } else {
+            let schema = schema_for_name(name);
+            let fields = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(index, field)| {
+                    Ok(DataField::new(
+                        index as i32,
+                        field.name().clone(),
+                        crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
+                    ))
+                })
+                .collect::<Result<_>>()?;
+
+            (fields, schema)
+        };
         let file_path_roots =
             catalog_location.map(|location| files::FilePathRoots::new(&table, location));
         Ok(Self {
-            table,
+            table: super::SnapshotRead::new(table),
             name,
             fields,
+            full_schema,
             projection: None,
             predicate: None,
             limit: None,
@@ -130,7 +156,7 @@ impl SystemRead {
 
     /// Declared output schema, including an explicitly empty projection.
     pub fn schema(&self) -> SchemaRef {
-        let schema = schema_for_name(self.name);
+        let schema = self.full_schema.clone();
         match &self.projection {
             Some(indices) => Arc::new(Schema::new(
                 indices
@@ -144,7 +170,7 @@ impl SystemRead {
 
     /// Select output columns by name. An empty list selects zero columns.
     pub fn with_projection(&mut self, columns: &[&str]) -> Result<&mut Self> {
-        let schema = schema_for_name(self.name);
+        let schema = self.full_schema.clone();
         self.projection = Some(
             columns
                 .iter()
@@ -166,7 +192,7 @@ impl SystemRead {
         self
     }
 
-    /// Materialize metadata once per call. The returned batch is independent of
+    /// Materialize the system table once per call. The returned batch is independent of
     /// the catalog and file IO, and retains its declared schema even when empty.
     pub async fn read(&self) -> Result<RecordBatch> {
         if self.limit == Some(0) {
@@ -177,15 +203,15 @@ impl SystemRead {
             let mut leaves = Vec::new();
             crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut leaves);
             for (column, _) in leaves {
-                let index = schema_for_name(self.name)
-                    .index_of(column)
-                    .map_err(arrow_error)?;
+                let index = self.full_schema.index_of(column).map_err(arrow_error)?;
                 if !indices.contains(&index) {
                     indices.push(index);
                 }
             }
         }
-        let mut batch = match self.name {
+        let batch = match self.name {
+            "aggregation_fields" => aggregation_fields::read(&self.table)?,
+            "audit_log" | "binlog" => return self.read_log(needed).await,
             "branches" => {
                 branches::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -208,6 +234,7 @@ impl SystemRead {
                 files::read(
                     &self.table,
                     self.name == "file_key_ranges",
+                    needed.as_deref(),
                     self.file_path_roots.as_ref(),
                 )
                 .await?
@@ -219,6 +246,8 @@ impl SystemRead {
                 options::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
             "partitions" => partitions::read(&self.table, needed.as_deref()).await?,
+            "physical_files_size" => physical_files_size::read(&self.table).await?,
+            "row_ranges" => row_ranges::read(&self.table).await?,
             "schemas" => {
                 schemas::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?
             }
@@ -231,6 +260,15 @@ impl SystemRead {
             "tags" => tags::read(&self.table, needed.as_deref(), self.predicate.as_ref()).await?,
             _ => unreachable!("validated system-table name"),
         };
+        self.finish_batch(batch, self.projection.as_deref(), self.limit)
+    }
+
+    fn finish_batch(
+        &self,
+        mut batch: RecordBatch,
+        projection: Option<&[usize]>,
+        limit: Option<usize>,
+    ) -> Result<RecordBatch> {
         if let Some(predicate) = &self.predicate {
             let mask = crate::arrow::residual::evaluate_predicates_mask(
                 &batch,
@@ -242,10 +280,10 @@ impl SystemRead {
             batch =
                 arrow_select::filter::filter_record_batch(&batch, &mask).map_err(arrow_error)?;
         }
-        if let Some(indices) = &self.projection {
+        if let Some(indices) = projection {
             batch = batch.project(indices).map_err(arrow_error)?;
         }
-        if let Some(limit) = self.limit {
+        if let Some(limit) = limit {
             batch = batch.slice(0, limit.min(batch.num_rows()));
         }
         Ok(batch)
@@ -292,6 +330,7 @@ fn normalize_predicate(predicate: Predicate, fields: &[DataField]) -> Result<Pre
 
 fn schema_for_name(name: &str) -> SchemaRef {
     match name {
+        "aggregation_fields" => aggregation_fields::schema(),
         "branches" => branches::branches_schema(),
         "buckets" => buckets::buckets_schema(),
         "consumers" => consumers::consumers_schema(),
@@ -301,6 +340,8 @@ fn schema_for_name(name: &str) -> SchemaRef {
         "manifests" => manifests::manifests_schema(),
         "options" => options::options_schema(),
         "partitions" => partitions::partitions_schema(),
+        "physical_files_size" => physical_files_size::schema(),
+        "row_ranges" => row_ranges::schema(),
         "schemas" => schemas::schemas_schema(),
         "snapshots" => snapshots::snapshots_schema(),
         "table_indexes" => table_indexes::table_indexes_schema(),
@@ -347,15 +388,19 @@ mod tests {
     use arrow_array::StringArray;
 
     async fn table() -> Table {
-        let file_io = crate::io::FileIO::from_path("memory:///")
-            .unwrap()
-            .build()
-            .unwrap();
         let schema = PaimonSchema::builder()
             .column("id", DataType::Int(IntType::new()))
             .option("a", "skip")
             .option("b", "match")
             .option("c", "match")
+            .build()
+            .unwrap();
+        table_with_schema(schema).await
+    }
+
+    async fn table_with_schema(schema: PaimonSchema) -> Table {
+        let file_io = crate::io::FileIO::from_path("memory:///")
+            .unwrap()
             .build()
             .unwrap();
         let schema = TableSchema::new(0, &schema);
@@ -373,6 +418,92 @@ mod tests {
             "main",
         )
         .unwrap()
+    }
+
+    async fn aggregation_table() -> Table {
+        use crate::spec::BigIntType;
+
+        let schema = PaimonSchema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column_with_description(
+                "total",
+                DataType::BigInt(BigIntType::new()),
+                Some("Sum".into()),
+            )
+            .primary_key(["id"])
+            .option("bucket", "1")
+            .option("merge-engine", "aggregation")
+            .option("fields.total.aggregate-function", "sum")
+            .build()
+            .unwrap();
+        table_with_schema(schema).await
+    }
+
+    #[tokio::test]
+    async fn aggregation_fields_use_the_resolved_schema() -> Result<()> {
+        use arrow_array::cast::AsArray;
+
+        let table = aggregation_table().await;
+        let read = table.new_system_read("aggregation_fields")?;
+        let batch = read.read().await?;
+        assert_eq!(batch.schema(), read.schema());
+        let fields = read.read_type();
+        let expected = [
+            ("field_name", false, [Some("id"), Some("total")]),
+            ("field_type", false, [Some("INT NOT NULL"), Some("BIGINT")]),
+            ("function", true, [Some("[]"), Some("[sum]")]),
+            (
+                "function_options",
+                true,
+                [Some("[]"), Some("[fields.total.aggregate-function]")],
+            ),
+            ("comment", true, [None, Some("Sum")]),
+        ];
+        assert_eq!(batch.num_columns(), expected.len());
+        for (i, (name, nullable, values)) in expected.into_iter().enumerate() {
+            assert_eq!(fields[i].id(), i as i32);
+            assert_eq!(fields[i].name(), name);
+            assert_eq!(batch.schema().field(i).is_nullable(), nullable);
+            assert_eq!(
+                batch.column(i).as_string::<i32>(),
+                &StringArray::from_iter(values)
+            );
+        }
+
+        let table =
+            table.copy_with_options([("fields.total.ignore-retract".into(), "true".into())].into());
+        let batch = table.new_system_read("aggregation_fields")?.read().await?;
+        assert_eq!(batch.column(2).as_string::<i32>().value(1), "[sum, true]");
+        assert_eq!(
+            batch.column(3).as_string::<i32>().value(1),
+            "[fields.total.aggregate-function, fields.total.ignore-retract]"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregation_fields_filter_before_projection_and_limit() -> Result<()> {
+        use crate::spec::PredicateBuilder;
+        use arrow_array::cast::AsArray;
+
+        let table = aggregation_table().await;
+        let mut read = table.new_system_read("aggregation_fields")?;
+        let predicates = PredicateBuilder::new(read.full_row_type().fields());
+        read.with_projection(&["function"])?;
+        read.with_filter(predicates.equal("field_name", Datum::String("total".into()))?)?
+            .with_limit(1);
+        let batch = read.read().await?;
+        assert_eq!(batch.num_columns(), 1);
+        assert_eq!(
+            batch.column(0).as_string::<i32>(),
+            &StringArray::from(vec!["[sum]"])
+        );
+        read.with_projection(&[])?;
+        let batch = read.read().await?;
+        assert_eq!((batch.num_columns(), batch.num_rows()), (0, 1));
+        read.with_filter(predicates.equal("field_name", Datum::String("missing".into()))?)?;
+        assert_eq!(read.read().await?.num_rows(), 0);
+        Ok(())
     }
 
     #[tokio::test]

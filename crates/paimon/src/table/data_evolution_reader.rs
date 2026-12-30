@@ -21,12 +21,10 @@ mod vector_versions;
 
 use super::blob_resolver::BlobReadLimiter;
 use super::data_file_reader::{
-    append_null_row_id_column, attach_row_id, expand_selected_row_ids,
     file_index_selection_to_local_ranges, insert_column_at, project_residual_output,
-    DataFileReadTiming, DataFileReader,
+    row_id_column_for_batch, selected_row_ids, DataFileReadTiming, DataFileReader,
 };
 use super::read_limit::take_limited_batch;
-use crate::arrow::format::blob::DEFAULT_BLOB_READ_PARALLELISM;
 use crate::arrow::format::FilePredicates;
 use crate::arrow::format::MosaicPrefetchOptions;
 use crate::arrow::ReadBudget;
@@ -89,6 +87,8 @@ pub(super) fn is_raw_convertible(files: &[DataFileMeta]) -> bool {
     }
     true
 }
+
+pub(super) const MAX_MERGE_BATCH_ROWS: usize = 1024;
 
 /// Split a reader input into independently readable row-id groups.
 ///
@@ -179,7 +179,7 @@ pub(super) fn read_blob_compaction(
         Some(batch_size),
         file_io,
         true,
-        DEFAULT_BLOB_READ_PARALLELISM,
+        BlobReadLimiter::new(),
         true,
         None,
     )
@@ -211,12 +211,12 @@ pub(crate) struct DataEvolutionReader {
     /// applied exactly after `_ROW_ID` attachment before yielding.
     predicates: Vec<Predicate>,
     blob_as_descriptor: bool,
+    defer_external_blobs: bool,
     blob_descriptor_fields: HashSet<String>,
     blob_view_fields: HashSet<String>,
     blob_view_resolve_enabled: bool,
     blob_view_catalog: Option<BlobViewCatalog>,
     blob_read_limiter: BlobReadLimiter,
-    blob_parallelism: usize,
     batch_size: Option<usize>,
     limit: Option<usize>,
     parquet_read_budget: Option<Arc<ReadBudget>>,
@@ -225,7 +225,57 @@ pub(crate) struct DataEvolutionReader {
     read_timing: Option<Arc<DataFileReadTiming>>,
 }
 
+// A merge cursor can retain every field read for a residual predicate across
+// yields, even after projecting that field out of the final output.
+pub(super) fn data_evolution_scan_fields(
+    read_type: &[DataField],
+    table_fields: &[DataField],
+    predicates: &[Predicate],
+) -> Vec<DataField> {
+    let file_read_type: Vec<DataField> = read_type
+        .iter()
+        .filter(|f| f.name() != ROW_ID_FIELD_NAME)
+        .cloned()
+        .collect();
+    if predicates.is_empty() {
+        return file_read_type;
+    }
+
+    // Nested predicates widen the complete ROW. Their root indices refer to
+    // the table schema, including columns outside the requested projection.
+    let file_predicates = FilePredicates {
+        predicates: predicates.to_vec(),
+        row_filter_factory: None,
+        file_fields: table_fields.to_vec(),
+    };
+    crate::arrow::residual::widen_scan_fields(&file_read_type, Some(&file_predicates))
+}
+
 impl DataEvolutionReader {
+    // Lockstep readers cannot wait for another input while holding the first reservation.
+    pub(super) fn supports_split_output_budget(split: &DataSplit) -> bool {
+        if split.is_streaming() {
+            return false;
+        }
+        let mut has_parquet = false;
+        for file in split.data_files() {
+            // Match the reader selected for _EXTERNAL_PATH, including dedicated files.
+            let path = split.data_file_path(file);
+            if file.file_name.ends_with(".blob") && path.ends_with(".blob") {
+                continue;
+            }
+            // Sparse reads can switch to a ROW sidecar before Parquet reserves output bytes.
+            if has_parquet
+                || !path.ends_with(".parquet")
+                || file.extra_files.iter().any(|name| name.ends_with(".row"))
+            {
+                return false;
+            }
+            has_parquet = true;
+        }
+        has_parquet
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         file_io: FileIO,
@@ -241,28 +291,13 @@ impl DataEvolutionReader {
         blob_view_catalog: Option<BlobViewCatalog>,
     ) -> crate::Result<Self> {
         let projected_row_id_index = read_type.iter().position(|f| f.name() == ROW_ID_FIELD_NAME);
-        let file_read_type: Vec<DataField> = read_type
-            .iter()
-            .filter(|f| f.name() != ROW_ID_FIELD_NAME)
-            .cloned()
-            .collect();
         let output_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
-
-        // Widen predicate ROW inputs as well as extra top-level columns. The
-        // root positions remain stable; project_output restores the original
-        // nested fields after filtering. Predicate leaf indices
-        // point into the table schema, so `file_fields` = `table_fields`.
-        let file_predicates = (!predicates.is_empty()).then(|| FilePredicates {
-            predicates: predicates.clone(),
-            row_filter_factory: None,
-            file_fields: table_fields.clone(),
-        });
         let wide_file_read_type =
-            crate::arrow::residual::widen_scan_fields(&file_read_type, file_predicates.as_ref());
+            data_evolution_scan_fields(&read_type, &table_fields, &predicates);
         // Wide batches at the _ROW_ID attach point: original read_type columns
         // (caller order, _ROW_ID at row_id_index) followed by the extras. A
-        // projected row_id_index is <= file_read_type.len(), so inserting
-        // _ROW_ID never displaces a trailing extra column.
+        // projected row_id_index falls within the original projection, so
+        // inserting _ROW_ID never displaces a trailing extra column.
         let mut wide_read_type = wide_file_read_type.clone();
         if let Some(index) = projected_row_id_index {
             wide_read_type.insert(index, read_type[index].clone());
@@ -296,12 +331,12 @@ impl DataEvolutionReader {
             wide_output_schema,
             predicates,
             blob_as_descriptor,
+            defer_external_blobs: false,
             blob_descriptor_fields,
             blob_view_fields,
             blob_view_resolve_enabled,
             blob_view_catalog,
             blob_read_limiter: BlobReadLimiter::new(),
-            blob_parallelism: DEFAULT_BLOB_READ_PARALLELISM,
             batch_size: None,
             limit: None,
             parquet_read_budget: None,
@@ -309,6 +344,11 @@ impl DataEvolutionReader {
             mosaic_prefetch: MosaicPrefetchOptions::default(),
             read_timing: None,
         })
+    }
+
+    pub(crate) fn with_deferred_external_blobs(mut self, defer: bool) -> Self {
+        self.defer_external_blobs = defer;
+        self
     }
 
     pub(crate) fn with_batch_size(mut self, batch_size: Option<usize>) -> Self {
@@ -321,10 +361,8 @@ impl DataEvolutionReader {
         self
     }
 
-    pub(crate) fn with_blob_parallelism(mut self, blob_parallelism: usize) -> Self {
-        debug_assert!(blob_parallelism > 0);
-        self.blob_read_limiter = BlobReadLimiter::with_parallelism(blob_parallelism);
-        self.blob_parallelism = blob_parallelism;
+    pub(super) fn with_blob_read_limiter(mut self, limiter: BlobReadLimiter) -> Self {
+        self.blob_read_limiter = limiter;
         self
     }
 
@@ -421,7 +459,11 @@ impl DataEvolutionReader {
             .with_partition_fields(self.partition_fields.clone())
             .with_batch_size(self.batch_size)
             .with_limit(remaining)
-            .with_parquet_read_budget(self.parquet_read_budget.clone())
+            .with_parquet_read_budget(
+                self.parquet_read_budget
+                    .as_ref()
+                    .map(ReadBudget::for_prescan),
+            )
             .with_table_options(Arc::clone(&self.table_options))
             .with_mosaic_prefetch(self.mosaic_prefetch)
             .with_read_timing(self.read_timing.clone());
@@ -509,8 +551,37 @@ impl DataEvolutionReader {
         self
     }
 
+    // Partition strings are expanded once per output row, outside the Parquet projection.
+    fn partition_output_bytes(&self, split: &DataSplit) -> crate::Result<u64> {
+        let rows = self.effective_batch_size().unwrap_or(1024) as u64;
+        let mut bytes = 0u64;
+        for field in &self.wide_file_read_type {
+            let Some(index) = self
+                .partition_fields
+                .iter()
+                .position(|p| p.id() == field.id())
+            else {
+                continue;
+            };
+            if !matches!(field.data_type(), DataType::Char(_) | DataType::VarChar(_)) {
+                continue;
+            }
+            let partition = split.partition();
+            let len = if partition.is_null_at(index) {
+                0
+            } else {
+                partition.get_string(index)?.len() as u64
+            };
+            // UTF-8 data and one i32 offset per row plus the final offset.
+            bytes = bytes
+                .saturating_add(rows.saturating_mul(len + 4))
+                .saturating_add(4);
+        }
+        Ok(bytes)
+    }
+
     /// Read data files in data evolution mode.
-    pub fn read(self, data_splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
+    pub fn read(mut self, data_splits: &[DataSplit]) -> crate::Result<ArrowRecordBatchStream> {
         if self.limit == Some(0) {
             return Ok(futures::stream::empty().boxed());
         }
@@ -527,6 +598,18 @@ impl DataEvolutionReader {
                 }
             }
             .boxed());
+        }
+
+        if let Some(budget) = self
+            .parquet_read_budget
+            .as_ref()
+            .filter(|b| b.has_split_output_budget())
+        {
+            let mut bytes = 0;
+            for split in &splits {
+                bytes = bytes.max(self.partition_output_bytes(split)?);
+            }
+            self.parquet_read_budget = Some(Arc::new(budget.with_partition_bytes(bytes)));
         }
 
         Ok(try_stream! {
@@ -563,9 +646,15 @@ impl DataEvolutionReader {
                 && filter_before_blob_resolution;
             // A bitmap selection preserves physical positions, including when
             // `_ROW_ID` needs attaching before the residual predicate runs.
-            let read_file_index = !self.predicates.is_empty()
-                && filter_before_blob_resolution
-                && CoreOptions::new(&self.table_options).file_index_read_enabled();
+            let file_index_predicates = if filter_before_blob_resolution
+                && CoreOptions::new(&self.table_options).file_index_read_enabled()
+            {
+                super::bucket_filter::exclude_partition_conjuncts(
+                    &self.predicates, &self.table_fields, &self.partition_fields,
+                )
+            } else {
+                Vec::new()
+            };
             // A managed BLOB file fetches payloads as its batch is decoded.
             // Keep batches small and restrict predicate-free file selections
             // to the remaining output quota below.
@@ -585,7 +674,7 @@ impl DataEvolutionReader {
             )
             .with_partition_fields(self.partition_fields.clone())
             .with_batch_size(batch_size)
-            .with_blob_parallelism(self.blob_parallelism)
+            .with_blob_parallelism(self.blob_read_limiter.parallelism())
             .with_parquet_read_budget(self.parquet_read_budget.clone())
             .with_table_options(Arc::clone(&self.table_options))
             .with_mosaic_prefetch(self.mosaic_prefetch)
@@ -637,14 +726,14 @@ impl DataEvolutionReader {
                             let requested_row_ranges = if has_row_id { row_ranges.clone() } else { None };
                             let mut effective_row_ranges = requested_row_ranges.clone();
                             let mut has_bitmap_selection = false;
-                            if read_file_index {
+                            if !file_index_predicates.is_empty() {
                                 match evaluate_file_index(
                                     &self.file_io,
                                     split.bucket_path(),
                                     &file_meta,
                                     &self.table_fields,
                                     data_fields.as_deref().unwrap_or(&self.table_fields),
-                                    &self.predicates,
+                                    &file_index_predicates,
                                 ).await? {
                                     FileIndexResult::Skip => continue,
                                     FileIndexResult::Selection(selection) => {
@@ -701,26 +790,18 @@ impl DataEvolutionReader {
                                 }
                             }
 
-                            let selected_row_ids = if self.row_id_index.is_some() && has_row_id {
+                            let mut ids = if self.row_id_index.is_some() && has_row_id {
                                 selected_absolute_row_ranges_for_file(
                                     file_meta.first_row_id.unwrap(),
                                     file_meta.row_count,
                                     effective_row_ranges.as_deref(),
                                     deletion_vector.as_deref(),
                                 )?
-                                .map(|ranges| {
-                                    expand_selected_row_ids(
-                                        file_meta.first_row_id.unwrap(),
-                                        file_meta.row_count,
-                                        &ranges,
-                                    )
-                                })
+                                .map(|ranges| selected_row_ids(0, ranges))
                             } else {
                                 None
                             };
-                            let file_base_row_id = file_meta.first_row_id.unwrap_or(0);
-                            let mut row_id_cursor = file_base_row_id;
-                            let mut row_id_offset: usize = 0;
+                            let mut row_id_cursor = file_meta.first_row_id;
 
                             let mut stream = raw_file_reader.clone()
                                 .with_nested_field_enabled(
@@ -741,16 +822,10 @@ impl DataEvolutionReader {
                                 let batch = batch?;
                                 let num_rows = batch.num_rows();
                                 let batch = if let Some(idx) = self.row_id_index {
-                                    if !has_row_id {
-                                        append_null_row_id_column(batch, idx, &self.wide_output_schema)?
-                                    } else if let Some(ref ids) = selected_row_ids {
-                                        attach_row_id(batch, idx, ids, &mut row_id_offset, &self.wide_output_schema)?
-                                    } else {
-                                        let row_ids: Vec<i64> = (row_id_cursor..row_id_cursor + num_rows as i64).collect();
-                                        row_id_cursor += num_rows as i64;
-                                        let array: Arc<dyn arrow_array::Array> = Arc::new(Int64Array::from(row_ids));
-                                        insert_column_at(batch, array, idx, &self.wide_output_schema)?
-                                    }
+                                    let array = row_id_column_for_batch(
+                                        num_rows, &mut row_id_cursor, ids.as_mut(),
+                                    )?;
+                                    insert_column_at(batch, Arc::new(array), idx, &self.wide_output_schema)?
                                 } else {
                                     batch
                                 };
@@ -767,7 +842,7 @@ impl DataEvolutionReader {
                         let prepared_group = PreparedMergeGroup::new(files)?;
                         let mut indexed_row_ranges = row_ranges.clone();
                         let mut has_bitmap_selection = false;
-                        if read_file_index {
+                        if !file_index_predicates.is_empty() {
                             match self.evaluate_group_file_indexes(&split, &prepared_group).await? {
                                 FileIndexResult::Skip => continue,
                                 FileIndexResult::Selection(selection) => {
@@ -855,19 +930,8 @@ impl DataEvolutionReader {
                             None => prepared_group.logical_row_count as usize,
                         };
 
-                        let selected_row_ids = if self.row_id_index.is_some() {
-                            selected_ranges.as_ref().map(|ranges| {
-                                expand_selected_row_ids(
-                                    prepared_group.first_row_id,
-                                    prepared_group.logical_row_count,
-                                    ranges,
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        let mut row_id_cursor = prepared_group.first_row_id;
-                        let mut row_id_offset: usize = 0;
+                        let mut ids = selected_ranges.map(|ranges| selected_row_ids(0, ranges));
+                        let mut row_id_cursor = Some(prepared_group.first_row_id);
 
                         let mut merge_stream = self.merge_files_by_columns(
                             &split,
@@ -882,14 +946,10 @@ impl DataEvolutionReader {
                             let batch = batch?;
                             let num_rows = batch.num_rows();
                             let batch = if let Some(idx) = self.row_id_index {
-                                if let Some(ref ids) = selected_row_ids {
-                                    attach_row_id(batch, idx, ids, &mut row_id_offset, &self.wide_output_schema)?
-                                } else {
-                                    let row_ids: Vec<i64> = (row_id_cursor..row_id_cursor + num_rows as i64).collect();
-                                    row_id_cursor += num_rows as i64;
-                                    let array: Arc<dyn arrow_array::Array> = Arc::new(Int64Array::from(row_ids));
-                                    insert_column_at(batch, array, idx, &self.wide_output_schema)?
-                                }
+                                let array = row_id_column_for_batch(
+                                    num_rows, &mut row_id_cursor, ids.as_mut(),
+                                )?;
+                                insert_column_at(batch, Arc::new(array), idx, &self.wide_output_schema)?
                             } else {
                                 batch
                             };
@@ -937,11 +997,18 @@ impl DataEvolutionReader {
     /// Restore the original top-level prefix and nested projection after the
     /// residual has evaluated against complete ROW inputs.
     fn project_output(&self, filtered: RecordBatch) -> crate::Result<RecordBatch> {
+        // DIFF needs to tell materialized ROW payloads from references,
+        // even when their bytes happen to encode a valid descriptor.
+        let schema = if self.defer_external_blobs {
+            super::row_sidecar::propagate_blob_data(&self.output_schema, &filtered)
+        } else {
+            self.output_schema.clone()
+        };
         project_residual_output(
             filtered,
             &self.wide_file_read_type,
             &self.output_read_type,
-            self.output_schema.clone(),
+            schema,
         )
     }
 
@@ -1065,8 +1132,13 @@ impl DataEvolutionReader {
             None,
         )?
         .with_partition_fields(self.partition_fields.clone())
+        .with_blob_read_limiter(self.blob_read_limiter.clone())
         .with_batch_size(self.batch_size)
-        .with_parquet_read_budget(self.parquet_read_budget.clone())
+        .with_parquet_read_budget(
+            self.parquet_read_budget
+                .as_ref()
+                .map(ReadBudget::for_prescan),
+        )
         .with_table_options(Arc::clone(&self.table_options))
         .with_mosaic_prefetch(self.mosaic_prefetch);
         let mut stream = prescan.read(splits)?;
@@ -1076,11 +1148,17 @@ impl DataEvolutionReader {
             collect_blob_view_structs(&batch, &self.blob_view_fields, &mut view_structs)?;
         }
 
+        // Release the prescan reservation before waiting on the catalog.
+        drop(stream);
         BlobViewLookup::load(catalog, view_structs).await.map(Some)
     }
 
     fn descriptor_fields_to_resolve(&self, resolve_blob_views: bool) -> HashSet<String> {
-        let mut fields = self.blob_descriptor_fields.clone();
+        let mut fields = if self.defer_external_blobs {
+            HashSet::new()
+        } else {
+            self.blob_descriptor_fields.clone()
+        };
         if resolve_blob_views {
             fields.extend(self.blob_view_fields.iter().cloned());
         }
@@ -1229,6 +1307,7 @@ impl DataEvolutionReader {
             &self.wide_file_read_type,
             &inline,
             SourcePlanReadContext {
+                partition_fields: &self.partition_fields,
                 table_fields: &self.table_fields,
                 read_row_id: self.row_id_index.is_some(),
                 row_ranges,
@@ -1267,7 +1346,7 @@ impl DataEvolutionReader {
         let table_fields = self.table_fields.clone();
         let partition_fields = self.partition_fields.clone();
         let blob_as_descriptor = self.blob_as_descriptor;
-        let blob_parallelism = self.blob_parallelism;
+        let blob_read_limiter = self.blob_read_limiter.clone();
         let batch_size = self.effective_batch_size();
         let parquet_read_budget = self.parquet_read_budget.clone();
         let table_options = Arc::clone(&self.table_options);
@@ -1276,7 +1355,9 @@ impl DataEvolutionReader {
         let anchor_deletion_vector = anchor_deletion_vector.clone();
         // Match the input cap so a LIMIT cannot resolve payloads for rows that
         // are only going to be discarded from the merge output.
-        let merge_batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
+        let merge_batch_size = batch_size
+            .unwrap_or(MAX_MERGE_BATCH_ROWS)
+            .clamp(1, MAX_MERGE_BATCH_ROWS);
         let target_schema = crate::arrow::build_target_arrow_schema(&read_type)?;
 
         Ok(try_stream! {
@@ -1287,6 +1368,15 @@ impl DataEvolutionReader {
                 .enumerate()
                 .filter_map(|(idx, source)| (!source.read_fields().is_empty()).then_some(idx))
                 .collect();
+
+            // A partition-only or BLOB-only projection can skip the Parquet reader.
+            if let Some(budget) = &parquet_read_budget {
+                if budget.has_split_output_budget() && active_source_indices.iter().all(|&i|
+                    matches!(source_plan.sources[i], FieldSource::BlobBunch { .. } | FieldSource::UpdateSequence { .. })
+                ) {
+                    budget.reserve_split_output(|| 0).await?;
+                }
+            }
 
             // Edge case: no file provides any projected column.
             if active_source_indices.is_empty() {
@@ -1331,7 +1421,7 @@ impl DataEvolutionReader {
                 parquet_read_budget.clone()
             } else {
                 parquet_read_budget.as_ref()
-                    .filter(|budget| budget.has_resources())
+                    .filter(|budget| budget.has_resources() || budget.has_split_output_budget())
                     .map(|budget| Arc::new(budget.without_prefetch()))
             };
             let mut source_streams: Vec<Option<ArrowRecordBatchStream>> = source_plan
@@ -1352,7 +1442,7 @@ impl DataEvolutionReader {
                             table_fields.clone(),
                             batch_size,
                             blob_as_descriptor,
-                            blob_parallelism,
+                            blob_read_limiter.clone(),
                             source_parquet_read_budget.clone(),
                             Arc::clone(&table_options),
                             nested_enabled,
@@ -1822,8 +1912,8 @@ impl ViewDescriptor {
 }
 
 #[derive(Debug, Default)]
-struct BlobViewLookup {
-    tables: HashMap<crate::catalog::Identifier, Table>,
+pub(super) struct BlobViewLookup {
+    tables: HashMap<crate::catalog::Identifier, super::SnapshotRead>,
     descriptors: HashMap<BlobViewStruct, Option<ViewDescriptor>>,
     file_ios: HashMap<crate::catalog::Identifier, FileIO>,
     catalog: Option<BlobViewCatalog>,
@@ -1869,7 +1959,50 @@ impl BlobViewResolver {
     }
 }
 
+pub(super) struct ComparisonBlob {
+    pub(super) io: FileIO,
+    pub(super) payload: BlobDescriptor,
+    pub(super) frame_index: Option<i64>,
+}
+
 impl BlobViewLookup {
+    /// DIFF must compare frame indices before resolving payloads, using the
+    /// FileIO of the referenced table even when two URIs look identical.
+    pub(super) async fn comparison_value(
+        &mut self,
+        catalog: &BlobViewCatalog,
+        batch: &RecordBatch,
+        fields: &HashSet<String>,
+        bytes: &[u8],
+    ) -> crate::Result<Option<ComparisonBlob>> {
+        let view = BlobViewStruct::deserialize(bytes)?;
+        if !self.descriptors.contains_key(&view) {
+            self.load_missing(catalog.clone(), batch, fields).await?;
+        }
+        let Some(descriptor) = self.descriptor(&view)? else {
+            return Ok(None);
+        };
+        let file_io = self
+            .file_ios
+            .get(view.identifier())
+            .ok_or_else(|| Error::DataInvalid {
+                message: format!(
+                    "Missing upstream FileIO for {}",
+                    view.identifier().full_name()
+                ),
+                source: None,
+            })?;
+        let index = match descriptor {
+            ViewDescriptor::Frame(frame) => Some(frame.frame_index()),
+            ViewDescriptor::Blob(_) => None,
+        };
+        Ok(Some(ComparisonBlob {
+            io: file_io.clone(),
+            payload: descriptor.payload().clone(),
+            frame_index: index,
+        }))
+    }
+
     async fn load_missing(
         &mut self,
         catalog: BlobViewCatalog,
@@ -1925,7 +2058,7 @@ impl BlobViewLookup {
                     self.file_ios
                         .insert(identifier.clone(), table.file_io().clone());
                     let snapshot = table.resolve_read_snapshot().await?;
-                    entry.insert(table.copy_with_pinned_snapshot(snapshot.as_ref()))
+                    entry.insert(super::SnapshotRead::new(table).with_snapshot(snapshot.as_ref()))
                 }
             };
             let field_ids: HashSet<_> = refs.iter().map(BlobViewStruct::field_id).collect();
@@ -1962,6 +2095,7 @@ impl BlobViewLookup {
                 }
             }
 
+            let selection = table.selection.clone();
             let table = table.copy_with_options(HashMap::from([(
                 "blob-as-descriptor".to_string(),
                 "true".to_string(),
@@ -1969,6 +2103,9 @@ impl BlobViewLookup {
             let mut read_fields = fields.clone();
             read_fields.push(crate::spec::row_id_data_field());
             let mut read_builder = table.new_read_builder();
+            if let Some(head) = selection {
+                read_builder.with_snapshot(head).with_full_scan();
+            }
             read_builder.with_read_type(read_fields);
             read_builder.with_row_ranges(row_ranges_for_blob_view_refs(&refs));
             let plan = read_builder.new_scan().plan().await?;
@@ -2094,7 +2231,7 @@ fn open_source_stream(
     table_fields: Vec<DataField>,
     batch_size: Option<usize>,
     blob_as_descriptor: bool,
-    blob_parallelism: usize,
+    blob_read_limiter: BlobReadLimiter,
     parquet_read_budget: Option<Arc<ReadBudget>>,
     table_options: Arc<HashMap<String, String>>,
     nested_field_enabled: bool,
@@ -2134,7 +2271,7 @@ fn open_source_stream(
                 batch_size,
                 file_io,
                 blob_as_descriptor,
-                blob_parallelism,
+                blob_read_limiter,
                 CoreOptions::new(&table_options).blob_read_verify_crc()?,
                 anchor_deletion_vector.cloned(),
             );
@@ -2153,7 +2290,7 @@ fn open_source_stream(
     )
     .with_batch_size(batch_size)
     .with_blob_as_descriptor(blob_as_descriptor)
-    .with_blob_parallelism(blob_parallelism)
+    .with_blob_parallelism(blob_read_limiter.parallelism())
     .with_parquet_read_budget(parquet_read_budget)
     .with_table_options(table_options)
     .with_nested_field_enabled(nested_field_enabled)
@@ -2168,7 +2305,9 @@ fn open_source_stream(
         } => {
             let schema = crate::arrow::build_target_arrow_schema(read_fields)?;
             let mut values = update_sequences(updates.clone(), range.clone(), row_ranges);
-            let batch_size = batch_size.unwrap_or(1024).clamp(1, 1024);
+            let batch_size = batch_size
+                .unwrap_or(MAX_MERGE_BATCH_ROWS)
+                .clamp(1, MAX_MERGE_BATCH_ROWS);
             Ok(try_stream! {
                 loop {
                     let batch = values.by_ref().take(batch_size).collect::<crate::Result<Vec<_>>>()?;
@@ -2474,13 +2613,15 @@ fn shifted_deletion_vector_for_file(
         return Ok(Some(context.deletion_vector.clone()));
     }
 
-    let file_end = file_first_row_id + file.row_count - 1;
+    // The file's rows as positions of the anchor's deletion vector.
+    let start = (file_first_row_id - context.first_row_id).max(0);
+    let end = file_first_row_id + file.row_count - 1 - context.first_row_id;
+    if end < start {
+        return Ok(None);
+    }
     let mut bitmap = RoaringBitmap::new();
-    for deleted in context.deletion_vector.iter() {
+    for deleted in context.deletion_vector.deleted_in(start as u64, end as u64) {
         let row_id = context.first_row_id + deleted as i64;
-        if row_id < file_first_row_id || row_id > file_end {
-            continue;
-        }
         let local = u32::try_from(row_id - file_first_row_id).map_err(|_| Error::DataInvalid {
             message: format!(
                 "Deleted row id {row_id} cannot be represented as a local deletion-vector position for file '{}'",
@@ -2582,7 +2723,6 @@ fn non_deleted_local_ranges(row_count: i64, deletion_vector: &DeletionVector) ->
     let mut ranges = Vec::new();
     let mut cursor = 0i64;
     for (start, end) in deletion_vector.deleted_ranges() {
-        let (start, end) = (i64::from(start), i64::from(end));
         if start >= row_count {
             break;
         }
@@ -2764,9 +2904,9 @@ struct SourcePlan {
 }
 
 /// Logical inputs needed while selecting physical column providers.
-/// Partition columns may have no provider: the merge restores them from the
-/// split, including when the declared partition type is NOT NULL.
+/// The split provides partition columns, even when a file also contains them.
 struct SourcePlanReadContext<'a> {
+    partition_fields: &'a [DataField],
     table_fields: &'a [DataField],
     read_row_id: bool,
     row_ranges: Option<&'a [RowRange]>,
@@ -2786,6 +2926,7 @@ fn build_source_plan(
         read_type,
         blob_descriptor_fields,
         SourcePlanReadContext {
+            partition_fields: &[],
             table_fields: read_type,
             read_row_id: false,
             row_ranges: None,
@@ -2802,6 +2943,7 @@ fn build_source_plan_with_row_id_pushdown(
     context: SourcePlanReadContext<'_>,
 ) -> crate::Result<SourcePlan> {
     let SourcePlanReadContext {
+        partition_fields,
         table_fields,
         read_row_id,
         row_ranges,
@@ -3063,6 +3205,15 @@ fn build_source_plan_with_row_id_pushdown(
     let mut column_plan = Vec::with_capacity(read_type.len());
     let mut nested_plan = Vec::with_capacity(read_type.len());
     for field in read_type {
+        // Leave a slot for the split value instead of selecting a file provider.
+        if partition_fields
+            .iter()
+            .any(|partition| partition.id() == field.id())
+        {
+            column_plan.push(None);
+            nested_plan.push(None);
+            continue;
+        }
         if nested_enabled && matches!(field.data_type(), DataType::Row(_)) {
             let physical_sources = normal_sources
                 .iter()
@@ -4081,6 +4232,31 @@ mod tests {
     use test_utils::{local_file_path, write_int_parquet_file};
 
     #[test]
+    fn wide_dv_row_ids_are_generated_one_batch_at_a_time() {
+        let high = 1_i64 << 32;
+        let mut dv = DeletionVector::for_file(high + 3);
+        dv.insert(2).unwrap();
+        dv.insert(high as u64).unwrap();
+        let ranges = selected_absolute_row_ranges_for_file(10, high + 3, None, Some(&dv))
+            .unwrap()
+            .unwrap();
+        let mut ids = selected_row_ids(0, ranges);
+        let mut cursor = Some(10);
+        let mut batch = |n| row_id_column_for_batch(n, &mut cursor, Some(&mut ids)).unwrap();
+        assert_eq!(batch(1).values().as_ref(), &[10]);
+        assert_eq!(batch(3).values().as_ref(), &[11, 13, 14]);
+
+        let window = [RowRange::new(high + 9, high + 12)];
+        let ranges = selected_absolute_row_ranges_for_file(10, high + 3, Some(&window), Some(&dv))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            selected_row_ids(0, ranges).collect::<Vec<_>>(),
+            [high + 9, high + 11, high + 12]
+        );
+    }
+
+    #[test]
     fn test_selected_absolute_row_ranges_normalizes_before_intersection() {
         let selected = selected_absolute_row_ranges_for_file(
             0,
@@ -5032,6 +5208,7 @@ mod tests {
             &read_type,
             &HashSet::new(),
             SourcePlanReadContext {
+                partition_fields: &[],
                 table_fields: &read_type,
                 read_row_id: false,
                 row_ranges: Some(&[RowRange::new(0, 0)]),
@@ -5167,6 +5344,7 @@ mod tests {
             &[selected],
             &HashSet::new(),
             SourcePlanReadContext {
+                partition_fields: &[],
                 table_fields: std::slice::from_ref(&map),
                 read_row_id: false,
                 row_ranges: None,
@@ -5253,6 +5431,194 @@ mod tests {
             | FieldSource::VectorBunch { .. } => {
                 panic!("expected blob bunch source")
             }
+        }
+    }
+
+    #[test]
+    fn split_output_budget_checks_external_paths() {
+        use crate::table::table_read::tests::{file, split};
+
+        let mut data = file("data.parquet", 0, None);
+        data.external_path = Some("file:/external/data.orc".into());
+        assert!(!DataEvolutionReader::supports_split_output_budget(&split(
+            vec![data.clone()],
+            false
+        )));
+
+        data.external_path = Some("file:/external/data.parquet".into());
+        assert!(DataEvolutionReader::supports_split_output_budget(&split(
+            vec![data.clone()],
+            false
+        )));
+
+        let mut blob = file("payload.blob", 0, None);
+        blob.external_path = Some("file:/external/payload.orc".into());
+        assert!(!DataEvolutionReader::supports_split_output_budget(&split(
+            vec![data, blob],
+            false
+        )));
+    }
+
+    #[test]
+    fn split_output_budget_requires_one_parquet_input_without_row_sidecars() {
+        use crate::table::table_read::tests::{file, split};
+
+        let supports =
+            |files| DataEvolutionReader::supports_split_output_budget(&split(files, false));
+        let mut data = file("data.parquet", 0, None);
+        let blob = file("payload.blob", 0, None);
+        data.extra_files.push("data.index".into());
+        assert!(supports(vec![data.clone(), blob.clone()]));
+        assert!(!supports(vec![
+            data.clone(),
+            file("second.parquet", 0, None)
+        ]));
+        assert!(!supports(vec![file("data.orc", 0, None)]));
+        assert!(!supports(vec![blob.clone()]));
+
+        data.extra_files.push("data.parquet.row".into());
+        assert!(!supports(vec![data, blob]));
+    }
+
+    fn blob_budget_fixture(streaming: bool) -> (tempfile::TempDir, Table, [DataSplit; 2]) {
+        use crate::spec::VarCharType;
+        use arrow_array::StringArray;
+        use parquet::arrow::ArrowWriter;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("data.parquet");
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![1, 2])) as arrow_array::ArrayRef,
+            ),
+            (
+                "caption",
+                Arc::new(StringArray::from(vec!["a", "b"])) as arrow_array::ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut writer =
+            ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let blob = dir.path().join("blob-part-1.blob");
+        copy_blob_fixture("blob-part-1.blob", &blob);
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .column("caption", DataType::VarChar(VarCharType::string_type()))
+            .column("payload", DataType::Blob(BlobType::new()))
+            .column("region", DataType::VarChar(VarCharType::string_type()))
+            .partition_keys(["region"])
+            .option("read.batch-size", "2")
+            .option("data-evolution.enabled", "true")
+            .option("row-tracking.enabled", "true")
+            .build()
+            .unwrap();
+        let table = Table::new(
+            FileIOBuilder::new("file").build().unwrap(),
+            Identifier::new("default", "t"),
+            local_file_path(dir.path()),
+            TableSchema::new(0, &schema),
+            None,
+        );
+        fs::copy(&path, dir.path().join("second.parquet")).unwrap();
+        fs::copy(&blob, dir.path().join("second.blob")).unwrap();
+        let make_split = |data_name: &str, blob_name: &str, first_row_id| {
+            DataSplitBuilder::new()
+                .with_snapshot(1)
+                .with_streaming(streaming)
+                .with_partition({
+                    let mut row = crate::spec::BinaryRowBuilder::new(1);
+                    row.write_string(0, &"x".repeat(600));
+                    row.build()
+                })
+                .with_bucket(0)
+                .with_bucket_path(local_file_path(dir.path()))
+                .with_total_buckets(1)
+                .with_data_files(vec![
+                    data_file_meta_with_path(
+                        data_name,
+                        first_row_id,
+                        2,
+                        1,
+                        path.metadata().unwrap().len() as i64,
+                        Some(vec!["id", "caption"]),
+                    ),
+                    data_file_meta_with_path(
+                        blob_name,
+                        first_row_id,
+                        2,
+                        1,
+                        blob.metadata().unwrap().len() as i64,
+                        Some(vec!["payload"]),
+                    ),
+                ])
+                .build()
+                .unwrap()
+        };
+        let splits = [
+            make_split("data.parquet", "blob-part-1.blob", 0),
+            make_split("second.parquet", "second.blob", 2),
+        ];
+        (dir, table, splits)
+    }
+
+    #[tokio::test]
+    async fn split_output_budget_stays_serial_for_ordered_or_streaming_reads() {
+        for (ordered, streaming) in [(true, false), (false, true)] {
+            let (_dir, table, splits) = blob_budget_fixture(streaming);
+            let budget = Arc::new(ReadBudget::default());
+            let read = TableRead::new(&table, table.schema().fields().to_vec(), vec![])
+                .with_parquet_read_budget(Arc::clone(&budget))
+                .with_split_output_budget()
+                .with_parallelism(2)
+                .unwrap()
+                .with_ordered(ordered);
+            let batches = read
+                .to_arrow(&splits)
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+            assert!(budget.observed_split_pool().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn split_output_budget_survives_lockstep_blob_merge() {
+        let (_dir, table, splits) = blob_budget_fixture(false);
+        let capacity = ReadBudget::split_output_pool().available_permits();
+        let budget = Arc::new(ReadBudget::default());
+        for descriptors in ["false", "true"] {
+            let table = table.copy_with_options(HashMap::from([(
+                "blob-as-descriptor".to_string(),
+                descriptors.to_string(),
+            )]));
+            let predicate = PredicateBuilder::new(table.schema().fields())
+                .is_not_null("id")
+                .unwrap();
+            let read = TableRead::new(&table, table.schema().fields().to_vec(), vec![predicate])
+                .with_parquet_read_budget(Arc::clone(&budget))
+                .with_split_output_budget()
+                .with_parallelism(2)
+                .unwrap();
+            let mut stream = read.to_arrow(&splits).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                assert_eq!(stream.try_next().await.unwrap().unwrap().num_rows(), 2);
+                // Pause consumption. Each partition expands to 1200 bytes plus offsets.
+                let pool = budget.observed_split_pool().unwrap();
+                while pool.available_permits() != capacity - 4 {
+                    tokio::task::yield_now().await;
+                }
+                drop(stream);
+                while pool.available_permits() != capacity {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both splits should reserve output and release it on cancellation");
         }
     }
 
@@ -8830,6 +9196,34 @@ mod tests {
             .sequence_groups()
             .map(|files| files.iter().map(|file| file.file_name.as_str()).collect())
             .collect()
+    }
+
+    #[test]
+    fn shifted_deletion_vector_keeps_the_rows_of_the_file() {
+        let deleted = [0u32, 5, 9, 10, 15, 19, 25];
+        let context = DeletionVectorContext {
+            first_row_id: 100,
+            deletion_vector: Arc::new(DeletionVector::from_bitmap(deleted.into_iter().collect())),
+        };
+        let local = |first_row_id: i64, row_count: i64| {
+            shifted_deletion_vector_for_file(
+                &data_file("f", first_row_id, row_count, 1, None),
+                Some(&context),
+            )
+            .unwrap()
+            .map(|dv| dv.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            local(100, 30),
+            Some(deleted.iter().map(|&p| p as u64).collect())
+        );
+        assert_eq!(local(110, 10), Some(vec![0, 5, 9]));
+        assert_eq!(local(111, 9), Some(vec![4, 8]));
+        assert_eq!(local(95, 10), Some(vec![5]));
+        assert_eq!(local(120, 5), None);
+        assert_eq!(local(126, 10), None);
+        assert_eq!(local(80, 10), None);
+        assert_eq!(local(110, 0), None);
     }
 
     fn data_file(

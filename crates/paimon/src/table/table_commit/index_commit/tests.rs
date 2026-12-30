@@ -151,6 +151,63 @@ fn retirements_check_current_metadata_and_membership_for_both_layouts() {
 }
 
 #[test]
+fn centroid_scalar_definitions_must_agree_across_disjoint_ranges() {
+    use crate::spec::DataEvolutionIndexSourceMeta;
+    use crate::table::centroid_index::{BatchRange, Descriptor, Role, ScalarKind};
+
+    let domain = IndexDomain::GlobalRowIds;
+    let generation = |start: i64, field: i32, kind: ScalarKind| {
+        [Role::Scalar(field, kind), Role::Router(1), Role::Shard(0)].map(|role| {
+            let mut entry = entry(domain, &format!("{start}-{role:?}"), 0, 1);
+            let file = &mut entry.index_file;
+            file.index_type = "diskann".into();
+            let router = matches!(role, Role::Router(_));
+            file.row_count = if router { 0 } else { 10 };
+            let meta = file.global_index_meta.as_mut().unwrap();
+            meta.row_range_start = start;
+            meta.row_range_end = start + 9;
+            meta.extra_field_ids = Some(vec![field]);
+            meta.source_meta = Some(
+                DataEvolutionIndexSourceMeta::new_with_schema_id(1, 0)
+                    .unwrap()
+                    .serialize(),
+            );
+            meta.index_meta = Some(
+                Descriptor {
+                    role,
+                    batch: (!router).then(|| BatchRange::new(0, 10).unwrap()),
+                    payload: if router { Some(b"l2") } else { None },
+                }
+                .encode()
+                .unwrap(),
+            );
+            entry
+        })
+    };
+    let before = generation(0, 2, ScalarKind::FullText).to_vec();
+    let same = generation(20, 2, ScalarKind::FullText);
+    TableCommit::merge_index_entries(before.clone(), &same, domain).unwrap();
+    for mut changed in [
+        generation(20, 2, ScalarKind::Bitmap),
+        generation(20, 3, ScalarKind::FullText),
+    ] {
+        for entry in &mut changed {
+            entry.partition = crate::spec::EMPTY_SERIALIZED_ROW.to_vec();
+        }
+        let err = TableCommit::merge_index_entries(before.clone(), &changed, domain).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Conflicting centroid scalar fields"));
+        let additions = [before.clone(), changed.to_vec()].concat();
+        assert!(TableCommit::merge_index_entries(vec![], &additions, domain).is_err());
+        for entry in &mut changed {
+            entry.partition = vec![1];
+        }
+        TableCommit::merge_index_entries(before.clone(), &changed, domain).unwrap();
+    }
+}
+
+#[test]
 fn centroid_shards_must_be_retired_with_their_generation() {
     use crate::spec::DataEvolutionIndexSourceMeta;
     use crate::table::centroid_index::{BatchRange, Descriptor, Role};
@@ -178,12 +235,10 @@ fn centroid_shards_must_be_retired_with_their_generation() {
     let router = centroid_entry("router.index", 0, Role::Router(2), Some(b"l2"));
     let first = centroid_entry("first.index", 6, Role::Shard(0), None);
     let second = centroid_entry("second.index", 4, Role::Shard(1), None);
-    let error = IndexDomain::GlobalRowIds
+    // A disconnected all-null range can reuse a trained routing model.
+    IndexDomain::GlobalRowIds
         .validate_added_global_index_overlap(std::slice::from_ref(&router))
-        .expect_err("a nonempty router requires a populated shard");
-    assert!(error
-        .to_string()
-        .contains("Incomplete or conflicting centroid"));
+        .unwrap();
     IndexDomain::GlobalRowIds
         .validate_added_global_index_overlap(&[router.clone(), first.clone()])
         .unwrap();

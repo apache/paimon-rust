@@ -29,7 +29,12 @@ async fn compaction_plans_pinned_and_tagged_snapshots_without_the_snapshot_file(
         .create(tag_name, &snapshot)
         .await
         .unwrap();
-    let pinned = table.copy_with_pinned_snapshot(Some(&snapshot));
+    let pinned = table
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), snapshot.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     let tagged =
         table.copy_with_options(HashMap::from([("scan.tag-name".into(), tag_name.into())]));
     assert!(tagged.travel_snapshot().is_none());
@@ -56,7 +61,12 @@ async fn compaction_preserves_pinned_snapshot_metadata_after_id_reuse() {
     append_files(&table, 2).await;
     let manager = table.snapshot_manager();
     let original = manager.get_latest_snapshot().await.unwrap().unwrap();
-    let pinned = table.copy_with_pinned_snapshot(Some(&original));
+    let pinned = table
+        .copy_with_time_travel_strict(
+            [("scan.snapshot-id".into(), original.id().to_string())].into(),
+        )
+        .await
+        .unwrap();
     let planner = pinned.new_compact_builder().new_planner().unwrap();
     let original_plan = planner.plan().await.unwrap();
     assert_eq!(original_plan.tasks().len(), 1);

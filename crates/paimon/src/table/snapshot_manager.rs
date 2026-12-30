@@ -163,7 +163,7 @@ impl SnapshotManager {
     /// is being deleted, or contains invalid content.
     ///
     /// Reference: [HintFileUtils.readHint](https://github.com/apache/paimon/blob/master/paimon-core/src/main/java/org/apache/paimon/utils/HintFileUtils.java)
-    async fn read_hint(&self, path: &str) -> Option<i64> {
+    pub(super) async fn read_hint(&self, path: &str) -> Option<i64> {
         let input = self.file_io.new_input(path).ok()?;
         let content = input.read().await.ok()?;
         let id_str = str::from_utf8(&content).ok()?;
@@ -347,7 +347,10 @@ impl SnapshotManager {
         self.load_snapshots_sorted(ids).await
     }
 
-    async fn load_snapshots_sorted(&self, ids: Vec<i64>) -> crate::Result<Vec<Snapshot>> {
+    pub(super) async fn load_snapshots_sorted(
+        &self,
+        ids: Vec<i64>,
+    ) -> crate::Result<Vec<Snapshot>> {
         let results = self
             .snapshots_by_id(ids, snapshot_read_concurrency())
             .await?;
@@ -472,26 +475,38 @@ impl SnapshotManager {
 
     /// Atomically commit a snapshot.
     ///
-    /// Writes the snapshot JSON to the target path. Returns `false` if the
-    /// target already exists (another writer won the race).
+    /// Returns `false` if the target already existed or another snapshot won
+    /// the race. An uncertain publication must not trigger cleanup of files
+    /// that may already be referenced by the committed snapshot.
     ///
     /// Uses atomic no-replace publication: a staged file on the local filesystem,
     /// conditional rename, or a conditional object write. Backends without a
     /// safe primitive must use a catalog-provided SnapshotCommit instead.
     pub async fn commit_snapshot(&self, snapshot: &Snapshot) -> crate::Result<bool> {
         let target_path = self.snapshot_path(snapshot.id());
-
-        let json = serde_json::to_string(snapshot).map_err(|e| crate::Error::DataInvalid {
+        // Like Java RenamingSnapshotCommit, reject a pre-existing snapshot
+        // even if its contents match. The atomic write still decides races.
+        if self.file_io.exists_file(&target_path).await? {
+            return Ok(false);
+        }
+        let json = serde_json::to_vec(snapshot).map_err(|e| crate::Error::DataInvalid {
             message: format!("failed to serialize snapshot: {e}"),
             source: Some(Box::new(e)),
         })?;
-
-        if !self
+        let published = self
             .file_io
-            .write_atomic_if_not_exists(&target_path, bytes::Bytes::from(json))
-            .await?
-        {
-            return Ok(false);
+            .write_atomic_if_not_exists(&target_path, json.into())
+            .await;
+        if !matches!(published, Ok(true)) {
+            // A lost response can surface as an error or a retry conflicting
+            // with our own write. Resolve both by comparing the whole snapshot.
+            let stored = self
+                .get_snapshot(snapshot.id())
+                .await
+                .map_err(|read_error| published.err().unwrap_or(read_error))?;
+            if stored != *snapshot {
+                return Ok(false);
+            }
         }
 
         // Update LATEST hint (best-effort)
@@ -1549,11 +1564,90 @@ mod tests {
         assert!(!result);
     }
 
+    #[cfg(feature = "storage-s3")]
+    #[tokio::test]
+    async fn test_snapshot_commit_recovers_s3_retry_conflict() {
+        use axum::extract::State;
+        use axum::http::{header, HeaderMap, StatusCode};
+        use axum::routing::{get, put};
+        use axum::Router;
+        use bytes::Bytes;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Store {
+            puts: usize,
+            snapshot: Option<Bytes>,
+            latest: Option<Bytes>,
+        }
+        type Shared = Arc<Mutex<Store>>;
+        let store = Shared::default();
+        let app = Router::new()
+            .route(
+                "/bucket/table/snapshot/snapshot-1",
+                get(|State(store): State<Shared>| async move {
+                    store
+                        .lock()
+                        .unwrap()
+                        .snapshot
+                        .clone()
+                        .ok_or(StatusCode::NOT_FOUND)
+                })
+                .put(
+                    |State(store): State<Shared>, headers: HeaderMap, body: Bytes| async move {
+                        assert_eq!(headers[header::IF_NONE_MATCH], "*");
+                        let mut store = store.lock().unwrap();
+                        store.puts += 1;
+                        if store.snapshot.is_some() {
+                            return (
+                                StatusCode::PRECONDITION_FAILED,
+                                "<Error><Code>PreconditionFailed</Code></Error>",
+                            );
+                        }
+                        // The first PUT succeeded, but the client got a retryable response.
+                        store.snapshot = Some(body);
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "<Error><Code>SlowDown</Code></Error>",
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/bucket/table/snapshot/LATEST",
+                put(|State(store): State<Shared>, body: Bytes| async move {
+                    store.lock().unwrap().latest = Some(body);
+                }),
+            )
+            .with_state(store.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let io = FileIOBuilder::new("s3")
+            .with_prop("s3.endpoint", endpoint)
+            .with_prop("s3.path-style-access", "true")
+            .with_prop("s3.region", "us-east-1")
+            .with_prop("s3.access-key", "test")
+            .with_prop("s3.secret-key", "test")
+            .with_prop("s3.retry.count", "1")
+            .with_prop("s3.retry.interval.millisecond", "1")
+            .build()
+            .unwrap();
+        let manager = SnapshotManager::new(io, "s3://bucket/table".into());
+        let snapshot = test_snapshot(1);
+        let result = manager.commit_snapshot(&snapshot).await;
+        assert_eq!(store.lock().unwrap().puts, 2);
+        assert!(result.unwrap());
+        assert_eq!(store.lock().unwrap().latest.as_deref(), Some(&b"1"[..]));
+        assert!(!manager.commit_snapshot(&snapshot).await.unwrap());
+        assert_eq!(store.lock().unwrap().puts, 2);
+        server.abort();
+    }
+
     #[derive(Debug)]
     struct SnapshotPublicationProvider {
         op: opendal::Operator,
         barrier: tokio::sync::Barrier,
-        synchronize: std::sync::atomic::AtomicBool,
         reject: bool,
     }
 
@@ -1561,14 +1655,6 @@ mod tests {
     impl crate::io::FileIOProvider for SnapshotPublicationProvider {
         async fn create(&self, path: &str) -> crate::Result<(opendal::Operator, String)> {
             let relative = path.strip_prefix("memory:/").unwrap();
-            // Synchronize every resolution of the publication path. In the old
-            // check-then-write implementation both writers pass each check
-            // before either reaches its unconditional write.
-            if relative.ends_with("/snapshot-1")
-                && self.synchronize.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                self.barrier.wait().await;
-            }
             Ok((self.op.clone(), relative.to_string()))
         }
 
@@ -1582,23 +1668,22 @@ mod tests {
                     message: "provider rejected snapshot publication".into(),
                 });
             }
+            // Both writers must pass the existence check before either can
+            // publish. Only the losing writer needs to read the winner back.
+            self.barrier.wait().await;
             Ok(None)
         }
     }
 
     #[tokio::test]
     async fn test_commit_snapshot_concurrent_publication_has_one_winner() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
         let provider = Arc::new(SnapshotPublicationProvider {
             op: opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap(),
             barrier: tokio::sync::Barrier::new(2),
-            synchronize: AtomicBool::new(true),
             reject: false,
         });
         let io = FileIOBuilder::new("memory")
-            .with_provider(provider.clone())
+            .with_provider(provider)
             .build()
             .unwrap();
         let manager = SnapshotManager::new(io, "memory:/racing-snapshot".into());
@@ -1614,7 +1699,6 @@ mod tests {
         })
         .await
         .expect("publication must not deadlock");
-        provider.synchronize.store(false, Ordering::SeqCst);
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_ne!(a, b, "exactly one writer must win the same snapshot ID");
         assert_eq!(
@@ -1635,7 +1719,6 @@ mod tests {
         let provider = std::sync::Arc::new(SnapshotPublicationProvider {
             op: opendal::Operator::from_config(opendal::services::MemoryConfig::default()).unwrap(),
             barrier: tokio::sync::Barrier::new(2),
-            synchronize: std::sync::atomic::AtomicBool::new(false),
             reject: true,
         });
         let io = FileIOBuilder::new("memory")

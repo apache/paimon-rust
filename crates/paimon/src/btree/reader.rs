@@ -43,7 +43,7 @@ use tokio::sync::OnceCell;
 
 struct LazyBloomFilter {
     handle: BloomFilterHandle,
-    filter: OnceCell<BloomFilter>,
+    filter: OnceCell<Arc<BloomFilter>>,
 }
 
 struct BTreeFileIndex {
@@ -76,7 +76,7 @@ pub struct BTreeIndexReader<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> {
     reader: Box<dyn FileRead>,
     index: Arc<BTreeFileIndex>,
     // Keep lazy synchronization state from inflating enums that embed this reader.
-    null_bitmap: Box<OnceCell<RoaringTreemap>>,
+    null_bitmap: Box<OnceCell<Arc<RoaringTreemap>>>,
     min_key: Option<Vec<u8>>,
     max_key: Option<Vec<u8>>,
     key_comparator: F,
@@ -201,12 +201,25 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
     pub async fn null_bitmap(&self) -> io::Result<&RoaringTreemap> {
         self.null_bitmap
             .get_or_try_init(|| async {
-                match &self.index.footer.null_bitmap_handle {
-                    Some(handle) => read_null_bitmap(self.reader.as_ref(), handle).await,
-                    None => Ok(RoaringTreemap::new()),
-                }
+                let Some(handle) = &self.index.footer.null_bitmap_handle else {
+                    return Ok(Arc::new(RoaringTreemap::new()));
+                };
+                self.cache
+                    .entries
+                    .get_or_try_insert_with(
+                        Some(IndexKey::File(Arc::clone(&self.cache_key))),
+                        self.cache_key.len(),
+                        || async {
+                            read_null_bitmap(self.reader.as_ref(), handle)
+                                .await
+                                .map(Arc::new)
+                        },
+                        null_bitmap_weight,
+                    )
+                    .await
             })
             .await
+            .map(Arc::as_ref)
     }
 
     /// Compare two keys, reporting a stored key that cannot belong to the column's
@@ -473,42 +486,52 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         };
         let filter = lazy
             .filter
-            .get_or_try_init(|| async {
-                if lazy.handle.size == 0 || lazy.handle.expected_entries == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "BTree Bloom filter handle must have positive size and expected entries",
-                    ));
-                }
-                let end = lazy
-                    .handle
-                    .offset
-                    .checked_add(u64::from(lazy.handle.size))
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "BTree Bloom filter range overflows",
-                        )
-                    })?;
-                let bits = self
-                    .reader
-                    .read(lazy.handle.offset..end)
-                    .await
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                if bits.len() != lazy.handle.size as usize {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "BTree Bloom filter expected {} bytes, read {}",
-                            lazy.handle.size,
-                            bits.len()
-                        ),
-                    ));
-                }
-                BloomFilter::from_bytes(lazy.handle.expected_entries, bits)
+            .get_or_try_init(|| {
+                // The cache includes the decoded type in its key. Each file has
+                // at most one Bloom filter and one null bitmap.
+                self.cache.entries.get_or_try_insert_with(
+                    Some(IndexKey::File(Arc::clone(&self.cache_key))),
+                    self.cache_key.len(),
+                    || async { self.read_bloom_filter(&lazy.handle).await.map(Arc::new) },
+                    |filter| std::mem::size_of_val(filter) + filter.bytes().len(),
+                )
             })
             .await?;
         Ok(filter.test_hash(hash_bytes(key)))
+    }
+
+    async fn read_bloom_filter(&self, handle: &BloomFilterHandle) -> io::Result<BloomFilter> {
+        if handle.size == 0 || handle.expected_entries == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "BTree Bloom filter handle must have positive size and expected entries",
+            ));
+        }
+        let end = handle
+            .offset
+            .checked_add(u64::from(handle.size))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "BTree Bloom filter range overflows",
+                )
+            })?;
+        let bits = self
+            .reader
+            .read(handle.offset..end)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        if bits.len() != handle.size as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "BTree Bloom filter expected {} bytes, read {}",
+                    handle.size,
+                    bits.len()
+                ),
+            ));
+        }
+        BloomFilter::from_bytes(handle.expected_entries, bits)
     }
 
     /// Equal query: returns row ids for the given key.
@@ -691,6 +714,14 @@ impl<F: Fn(&[u8], &[u8]) -> crate::Result<Ordering>> BTreeIndexReader<F> {
         result -= equal;
         Ok(result)
     }
+}
+
+fn null_bitmap_weight(bitmap: &RoaringTreemap) -> usize {
+    bitmap
+        .bitmaps()
+        .fold(std::mem::size_of_val(bitmap), |bytes, (_, part)| {
+            bytes.saturating_add(crate::common::roaring_bitmap_retained_bytes(part))
+        })
 }
 
 /// Read null bitmap from a FileRead at the given handle.

@@ -46,6 +46,17 @@ impl FileRead for RecordingFileRead {
     }
 }
 
+struct YieldingFileRead(RecordingFileRead);
+
+#[async_trait::async_trait]
+impl FileRead for YieldingFileRead {
+    async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+        let bytes = self.0.read(range).await?;
+        tokio::task::yield_now().await;
+        Ok(bytes)
+    }
+}
+
 fn data_block_cache(bytes: usize) -> GlobalIndexCacheContext {
     GlobalIndexCacheContext::new(usize::MAX, bytes)
 }
@@ -544,17 +555,6 @@ async fn test_null_bitmap_read_failure_can_be_retried() {
 
 #[tokio::test]
 async fn test_null_bitmap_concurrent_first_queries_share_one_read() {
-    struct YieldingFileRead(RecordingFileRead);
-
-    #[async_trait::async_trait]
-    impl FileRead for YieldingFileRead {
-        async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
-            let bytes = self.0.read(range).await?;
-            tokio::task::yield_now().await;
-            Ok(bytes)
-        }
-    }
-
     let buf = VecFileWrite::new();
     let mut writer = BTreeIndexWriter::new(Box::new(buf.clone()), 256, BlockCompressionType::None);
     writer.write(None, 10).await.unwrap();
@@ -1796,4 +1796,134 @@ async fn test_java_compat_int_lz4() {
     let bm = reader.query_equal(&le_int_key(100)).await.unwrap();
     assert_eq!(bm.len(), 1);
     assert!(bm.contains(50));
+}
+
+async fn lazy_payload_file() -> (RecordingFileRead, BTreeIndexMeta) {
+    let buf = VecFileWrite::new();
+    let mut writer = BTreeIndexWriter::with_comparator_and_options(
+        Box::new(buf.clone()),
+        64,
+        BlockCompressionType::None,
+        1,
+        true,
+        int_cmp,
+    );
+    writer.write(None, 10).await.unwrap();
+    writer.write(Some(&int_key(1)), 11).await.unwrap();
+    let result = writer.finish().await.unwrap();
+    (
+        RecordingFileRead {
+            data: Bytes::from(buf.to_vec()),
+            ranges: Arc::default(),
+        },
+        result.meta,
+    )
+}
+
+#[tokio::test]
+async fn test_lazy_btree_payloads_share_the_catalog_content_budget() {
+    let (file, meta) = lazy_payload_file().await;
+    let ranges = &file.ranges;
+    for budget in [1024 * 1024, 0] {
+        let cache = data_block_cache(budget);
+        let open = || {
+            BTreeIndexReader::open_with_cache(
+                Box::new(file.clone()),
+                file.data.len() as u64,
+                &meta,
+                int_cmp,
+                cache.for_key("memory:/lazy.btree"),
+            )
+        };
+        let first = open().await.unwrap();
+        assert_eq!(cache.content.entries.retained_bytes(), 0);
+        ranges.lock().unwrap().clear();
+        assert!(first.null_bitmap().await.unwrap().contains(10));
+        assert_eq!(ranges.lock().unwrap().len(), 1);
+        let null_weight = cache.content.entries.retained_bytes();
+        assert_eq!(null_weight > 0, budget > 0);
+        assert!(first.query_equal(&int_key(1)).await.unwrap().contains(11));
+        assert_eq!(ranges.lock().unwrap().len(), 3);
+        assert_eq!(
+            cache.content.entries.retained_bytes() > null_weight,
+            budget > 0
+        );
+
+        // Keep the first reader alive while another scan opens the same file.
+        ranges.lock().unwrap().clear();
+        let second = open().await.unwrap();
+        assert!(second.null_bitmap().await.unwrap().contains(10));
+        assert!(second.query_equal(&int_key(1)).await.unwrap().contains(11));
+        assert_eq!(
+            ranges.lock().unwrap().len(),
+            if budget == 0 { 3 } else { 0 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_lazy_btree_payloads_coalesce_across_concurrent_readers() {
+    let (file, meta) = lazy_payload_file().await;
+    let cache = data_block_cache(1024 * 1024);
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        readers.push(
+            BTreeIndexReader::open_with_cache(
+                Box::new(YieldingFileRead(file.clone())),
+                file.data.len() as u64,
+                &meta,
+                int_cmp,
+                cache.for_key("memory:/lazy.btree"),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+
+    // Each read yields before returning, so all four readers join the pending load.
+    file.ranges.lock().unwrap().clear();
+    futures::future::join_all(readers.iter().map(|reader| async move {
+        assert!(reader.null_bitmap().await.unwrap().contains(10));
+    }))
+    .await;
+    assert_eq!(file.ranges.lock().unwrap().len(), 1);
+
+    file.ranges.lock().unwrap().clear();
+    futures::future::join_all(readers.iter().map(|reader| async move {
+        assert!(reader.query_equal(&int_key(1)).await.unwrap().contains(11));
+    }))
+    .await;
+    // One Bloom filter and one data block across all readers.
+    assert_eq!(file.ranges.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn test_lazy_btree_payloads_share_a_small_budget_across_many_shards() {
+    let (file, meta) = lazy_payload_file().await;
+    const BUDGET: usize = 4096;
+    let cache = data_block_cache(BUDGET);
+    let read_shard = async |shard: usize| {
+        let reader = BTreeIndexReader::open_with_cache(
+            Box::new(file.clone()),
+            file.data.len() as u64,
+            &meta,
+            int_cmp,
+            cache.for_key(format!("memory:/{shard:02}.btree")),
+        )
+        .await
+        .unwrap();
+        file.ranges.lock().unwrap().clear();
+        assert!(reader.null_bitmap().await.unwrap().contains(10));
+        assert!(cache.content.entries.retained_bytes() <= BUDGET);
+        assert!(reader.query_equal(&int_key(1)).await.unwrap().contains(11));
+        assert!(cache.content.entries.retained_bytes() <= BUDGET);
+        file.ranges.lock().unwrap().len()
+    };
+
+    for shard in 0..100 {
+        assert_eq!(read_shard(shard).await, 3);
+    }
+    // The newest shard stays warm, but all three payloads of the oldest were evicted.
+    assert_eq!(read_shard(99).await, 0);
+    assert_eq!(read_shard(0).await, 3);
 }

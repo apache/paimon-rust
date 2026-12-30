@@ -28,7 +28,6 @@ use crate::spec::{
 };
 use crate::table::pk_full_text_bucket_state::{PkFullTextBucketState, PK_FULL_TEXT_INDEX_TYPE};
 use crate::table::source::{DataSplit, DataSplitBuilder, DeletionFile};
-use crate::table::Table;
 
 fn data_invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::DataInvalid {
@@ -47,11 +46,7 @@ fn data_invalid(message: impl Into<String>) -> crate::Error {
 pub(crate) struct PrimaryKeyFullTextSearchSplit {
     pub data_split: DataSplit,
     pub current_payloads: Vec<IndexFileMeta>,
-    // Carried for parity with Java `PrimaryKeyFullTextSearchSplit` (which preserves
-    // the uncovered files) and validated by the split constructor's completeness
-    // invariant. FAST mode never searches these files, so nothing reads the field
-    // after construction.
-    #[allow(dead_code)]
+    // FAST mode excludes these files from predicate reads and search.
     pub uncovered_data_files: Vec<String>,
 }
 
@@ -260,17 +255,21 @@ pub(crate) struct PrimaryKeyFullTextScanPlan {
 }
 
 pub(crate) struct PrimaryKeyFullTextScan<'a> {
-    table: &'a Table,
+    table: &'a super::SnapshotRead,
     text_field_id: i32,
-    filter: Option<Predicate>,
+    partition_filter: Option<Predicate>,
 }
 
 impl<'a> PrimaryKeyFullTextScan<'a> {
-    pub(crate) fn new(table: &'a Table, text_field_id: i32, filter: Option<Predicate>) -> Self {
+    pub(crate) fn new(
+        table: &'a super::SnapshotRead,
+        text_field_id: i32,
+        partition_filter: Option<Predicate>,
+    ) -> Self {
         Self {
             table,
             text_field_id,
-            filter,
+            partition_filter,
         }
     }
 
@@ -282,11 +281,11 @@ impl<'a> PrimaryKeyFullTextScan<'a> {
         // Data splits first, via the table's own scan resolution (time travel /
         // scan.snapshot-id aware), then derive the snapshot from the scan output so
         // the index manifest and the data splits stay on ONE snapshot (mirror Java
-        // `PrimaryKeyFullTextScan`, which resolves a single snapshot up front). The
-        // residual filter is pushed into the read builder so scan planning drops
-        // files whose stats cannot match the predicate.
+        // `PrimaryKeyFullTextScan`, which resolves a single snapshot up front).
+        // Only prune partitions. The bucket state checks each payload against
+        // all active files at its level before data predicates can exclude rows.
         let mut read_builder = self.table.new_read_builder();
-        if let Some(filter) = &self.filter {
+        if let Some(filter) = &self.partition_filter {
             read_builder.with_filter(filter.clone());
         }
         let Some((snapshot, data_splits)) = read_builder

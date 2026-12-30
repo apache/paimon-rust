@@ -49,6 +49,7 @@ use crate::spec::{
     is_row_tracking_column, DataField, DataType, Datum, Predicate, PredicateOperator,
 };
 use crate::Error;
+use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Datum as ArrowDatum, Decimal128Array,
     FixedSizeListArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array,
@@ -69,13 +70,69 @@ use std::sync::Arc;
 
 mod nested;
 
+/// Only pad fields absent from the physical file. A bad projection must
+/// still trip the residual guard for a column that exists in the file.
+pub(crate) fn missing_scan_fields(
+    scan_fields: &[DataField],
+    mut is_present: impl FnMut(&str) -> bool,
+) -> crate::Result<Vec<arrow_schema::Field>> {
+    let mut missing = Vec::new();
+    for field in scan_fields {
+        if !is_row_tracking_column(field.name()) && !is_present(field.name()) {
+            missing.push(
+                crate::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())?
+                    .with_nullable(true),
+            );
+        }
+    }
+    Ok(missing)
+}
+
+/// Make missing fields visible only during filtering. DataFileReader needs
+/// their absence from the result to restore partition values from the split.
+pub(crate) fn filter_record_batch_with_missing_columns(
+    batch: RecordBatch,
+    predicates: &FilePredicates,
+    scan_fields: &[DataField],
+    missing: &[arrow_schema::Field],
+) -> crate::Result<RecordBatch> {
+    if missing.is_empty() {
+        return filter_record_batch_by_predicates(batch, predicates, scan_fields);
+    }
+
+    let present_columns = batch.num_columns();
+    let padded = pad_missing_columns(batch, missing)?;
+    let filtered = filter_record_batch_by_predicates(padded, predicates, scan_fields)?;
+    filtered
+        .project(&(0..present_columns).collect::<Vec<_>>())
+        .map_err(|error| Error::DataInvalid {
+            message: format!("Failed to project physical columns after filtering: {error}"),
+            source: Some(Box::new(error)),
+        })
+}
+
+fn pad_missing_columns(
+    batch: RecordBatch,
+    missing: &[arrow_schema::Field],
+) -> crate::Result<RecordBatch> {
+    let (schema, mut columns, rows) = batch.into_parts();
+    let mut fields = schema.fields().to_vec();
+    for field in missing {
+        fields.push(Arc::new(field.clone()));
+        columns.push(arrow_array::new_null_array(field.data_type(), rows));
+    }
+    let schema = arrow_schema::Schema::new_with_metadata(fields, schema.metadata().clone());
+    RecordBatch::try_new(Arc::new(schema), columns).map_err(|error| Error::DataInvalid {
+        message: format!("Failed to pad missing columns: {error}"),
+        source: Some(Box::new(error)),
+    })
+}
+
 /// Filter a [`RecordBatch`] to exactly the rows satisfying `predicates`.
 ///
-/// `scan_fields` describes the columns actually present in `batch` (in order);
-/// `predicates.file_fields` describes the full file schema the predicate indices
-/// point into. Each leaf's `file_field` is resolved to a `batch` column via
-/// [`same_data_field`]. When no predicate produces a mask (e.g. empty predicate
-/// list), the batch is returned unchanged.
+/// Predicate indices refer to `predicates.file_fields`. Resolve batch columns
+/// by name since they may be ordered differently from `scan_fields`. When no
+/// predicate produces a mask, the batch is returned unchanged.
 pub(crate) fn filter_record_batch_by_predicates(
     batch: RecordBatch,
     predicates: &FilePredicates,
@@ -456,12 +513,13 @@ pub(crate) fn evaluate_exact_leaf_predicate(
     // (e.g. `d > 1.05` on a DECIMAL(_,1) column). Route all decimal value
     // comparisons through a row-wise `datum_cmp` path that is exact for any scale
     // combination. IsNull/IsNotNull carry no literal and stay on the generic path.
-    if matches!(array.data_type(), arrow_schema::DataType::Decimal128(_, _))
-        && !matches!(
-            op,
-            PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN
-        )
-    {
+    if matches!(
+        array.data_type(),
+        arrow_schema::DataType::Decimal128(_, _) | arrow_schema::DataType::Decimal256(_, _)
+    ) && !matches!(
+        op,
+        PredicateOperator::IsNull | PredicateOperator::IsNotNull | PredicateOperator::IsNaN
+    ) {
         return evaluate_decimal_leaf(array, op, literals).map(sanitize_filter_mask);
     }
     match op {
@@ -496,6 +554,33 @@ pub(crate) fn evaluate_exact_leaf_predicate(
                 result.append_value(hit.is_some_and(|bounds| bounds.intersects(&query)));
             }
             Ok(result.finish())
+        }
+        PredicateOperator::MatchAny | PredicateOperator::MatchAll => {
+            if array.null_count() == array.len() {
+                return Ok(boolean_mask_from_predicate(array.len(), |_| false));
+            }
+            let mut matcher = crate::ftindex::predicate_matcher(literals)
+                .map_err(|error| ArrowError::InvalidArgumentError(error.to_string()))?;
+            let all = op == PredicateOperator::MatchAll;
+            let mut matches =
+                |value: Option<&str>| value.is_some_and(|text| matcher.matches(text, all));
+            if let Some(values) = array.as_string_opt::<i32>() {
+                Ok(BooleanArray::from_iter(
+                    values.iter().map(|value| Some(matches(value))),
+                ))
+            } else if let Some(values) = array.as_string_opt::<i64>() {
+                Ok(BooleanArray::from_iter(
+                    values.iter().map(|value| Some(matches(value))),
+                ))
+            } else if let Some(values) = array.as_string_view_opt() {
+                Ok(BooleanArray::from_iter(
+                    values.iter().map(|value| Some(matches(value))),
+                ))
+            } else {
+                Err(ArrowError::InvalidArgumentError(format!(
+                    "{op} requires a string column"
+                )))
+            }
         }
         PredicateOperator::IsNull => Ok(boolean_mask_from_predicate(array.len(), |row_index| {
             array.is_null(row_index)
@@ -861,7 +946,7 @@ fn evaluate_array_element_equality(
     }
 }
 
-/// Evaluate a value comparison on a Decimal128 column using Paimon's by-value
+/// Evaluate a value comparison on a decimal column using Paimon's by-value
 /// decimal semantics (`datum_cmp`), which normalizes across scales. This is
 /// exact for any (column scale, literal scale) combination and any comparison
 /// operator, including finer-scale literals that cannot be represented at the
@@ -872,31 +957,43 @@ fn evaluate_decimal_leaf(
     op: PredicateOperator,
     literals: &[Datum],
 ) -> Result<BooleanArray, ArrowError> {
+    use arrow_schema::DataType as ArrowType;
+    macro_rules! evaluate {
+        ($ty:ty, $datum:ident, $scale:expr) => {{
+            let scale = u32::try_from(*$scale).map_err(|_| {
+                ArrowError::ComputeError("negative decimal scale is not supported".to_string())
+            })?;
+            let values = array.as_any().downcast_ref::<$ty>().ok_or_else(|| {
+                ArrowError::ComputeError("decimal predicate expects a decimal column".to_string())
+            })?;
+            evaluate_decimal_values(
+                values.iter().map(|v| {
+                    v.map(|unscaled| Datum::$datum {
+                        unscaled,
+                        precision: u32::from(values.precision()),
+                        scale,
+                    })
+                }),
+                op,
+                literals,
+            )
+        }};
+    }
+    match array.data_type() {
+        ArrowType::Decimal128(_, s) => evaluate!(Decimal128Array, Decimal, s),
+        ArrowType::Decimal256(_, s) => evaluate!(arrow_array::Decimal256Array, Decimal256, s),
+        _ => Err(ArrowError::ComputeError("expected decimal column".into())),
+    }
+}
+
+fn evaluate_decimal_values(
+    decimals: impl ExactSizeIterator<Item = Option<Datum>>,
+    op: PredicateOperator,
+    literals: &[Datum],
+) -> Result<BooleanArray, ArrowError> {
     use std::cmp::Ordering;
-
-    let decimals = array
-        .as_any()
-        .downcast_ref::<Decimal128Array>()
-        .ok_or_else(|| {
-            ArrowError::ComputeError("decimal predicate expects a Decimal128 column".to_string())
-        })?;
-    let col_scale = match array.data_type() {
-        arrow_schema::DataType::Decimal128(_, s) => u32::try_from(*s).map_err(|_| {
-            ArrowError::ComputeError("negative decimal scale is not supported".to_string())
-        })?,
-        _ => unreachable!("guarded by caller"),
-    };
-
-    // Compare one column value (as a Datum::Decimal at the column scale) against a
-    // literal Datum. `precision` is irrelevant to `datum_cmp` (it compares by
-    // value), so any value is fine.
-    let cmp = |v: i128, lit: &Datum| -> Result<Ordering, ArrowError> {
-        let cell = Datum::Decimal {
-            unscaled: v,
-            precision: 38,
-            scale: col_scale,
-        };
-        crate::spec::datum_cmp(&cell, lit).ok_or_else(|| {
+    let cmp = |cell: &Datum, lit: &Datum| -> Result<Ordering, ArrowError> {
+        crate::spec::datum_cmp(cell, lit).ok_or_else(|| {
             ArrowError::ComputeError(
                 "decimal column compared against a non-decimal literal".to_string(),
             )
@@ -905,7 +1002,7 @@ fn evaluate_decimal_leaf(
 
     let require_decimal = |lit: &Datum| -> Result<(), ArrowError> {
         match lit {
-            Datum::Decimal { .. } => Ok(()),
+            Datum::Decimal { .. } | Datum::Decimal256 { .. } => Ok(()),
             _ => Err(ArrowError::ComputeError(
                 "decimal column compared against a non-decimal literal".to_string(),
             )),
@@ -913,12 +1010,11 @@ fn evaluate_decimal_leaf(
     };
 
     let mut builder = Vec::with_capacity(decimals.len());
-    for i in 0..decimals.len() {
-        if decimals.is_null(i) {
+    for cell in decimals {
+        let Some(v) = cell.as_ref() else {
             builder.push(None);
             continue;
-        }
-        let v = decimals.value(i);
+        };
         let keep = match op {
             PredicateOperator::Eq
             | PredicateOperator::NotEq
@@ -1253,6 +1349,8 @@ fn evaluate_column_predicate(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => Ok(BooleanArray::new_null(column.len())),
     }
 }
@@ -1552,6 +1650,23 @@ mod tests {
             name.to_string(),
             DataType::VarChar(VarCharType::string_type()),
         )
+    }
+
+    #[test]
+    fn text_match_does_not_initialize_analyzer_for_null_array() {
+        let array: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>, None]));
+        let literals = [
+            Datum::String("lake".into()),
+            Datum::String(r#"{"tokenizer":"unknown"}"#.into()),
+        ];
+        let mask = evaluate_exact_leaf_predicate(
+            &array,
+            &DataType::VarChar(VarCharType::string_type()),
+            PredicateOperator::MatchAny,
+            &literals,
+        )
+        .unwrap();
+        assert_eq!(mask, BooleanArray::from(vec![false, false]));
     }
 
     fn leaf(

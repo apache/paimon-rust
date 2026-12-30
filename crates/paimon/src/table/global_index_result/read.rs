@@ -70,15 +70,8 @@ impl<'a> GlobalIndexResultReadBuilder<'a> {
                 };
                 materialize_row_ids(table, hits, read_type).await
             }
-            GlobalIndexSelection::Splits(_) => {
-                let positions =
-                    context
-                        .positions
-                        .as_deref()
-                        .ok_or_else(|| crate::Error::Unsupported {
-                            message: "Direct primary-key reads require ranked search positions"
-                                .into(),
-                        })?;
+            GlobalIndexSelection::Splits { .. } => {
+                let positions = self.result.positions()?;
                 let splits = self.result.indexed_splits()?;
                 let read_type = resolve_materialize_read_type(table, self.projection.as_deref())?;
                 let reader = DataFileReader::new(
@@ -90,6 +83,7 @@ impl<'a> GlobalIndexResultReadBuilder<'a> {
                     read_type,
                     Vec::new(),
                 )
+                .with_partition_fields(table.schema().partition_fields())
                 .with_table_options(table.schema().options().clone());
                 materialize_positions(positions, &splits, &reader).await
             }

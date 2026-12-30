@@ -42,9 +42,39 @@ use std::sync::Arc;
 /// Positions are relative to the logical update range, across rolled files.
 /// Java's BlobPlaceholder has index length -2; an explicit NULL has length -1.
 #[derive(Clone)]
-struct BlobUpdateRows {
+pub(in crate::arrow::format) struct BlobUpdateRows {
     updated: Arc<[usize]>,
     next_position: Arc<AtomicUsize>,
+}
+
+impl BlobUpdateRows {
+    pub(in crate::arrow::format) fn new(updated: Vec<usize>) -> Self {
+        debug_assert!(updated.windows(2).all(|pair| pair[0] < pair[1]));
+        Self {
+            updated: updated.into(),
+            next_position: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    // Both Blob and Video files may roll within one logical update range.
+    pub(in crate::arrow::format) fn batch(
+        rows: Option<&Self>,
+        count: usize,
+    ) -> Result<std::ops::Range<usize>> {
+        let start = rows.map_or(0, |rows| rows.next_position.load(Ordering::Relaxed));
+        let end = start
+            .checked_add(count)
+            .ok_or_else(|| invalid("BLOB update row position overflows usize"))?;
+        Ok(start..end)
+    }
+
+    pub(in crate::arrow::format) fn placeholder(&self, position: usize) -> bool {
+        self.updated.binary_search(&position).is_err()
+    }
+
+    pub(in crate::arrow::format) fn advance(&self, end: usize) {
+        self.next_position.store(end, Ordering::Relaxed);
+    }
 }
 
 // Remote FileRead ranges open new requests. Use a separate read-ahead size
@@ -98,11 +128,7 @@ impl BlobWriterFactory {
 
     /// Emit placeholders for unchanged rows of a column with a physical baseline.
     pub(crate) fn with_update_rows(mut self, updated: Vec<usize>) -> Self {
-        debug_assert!(updated.windows(2).all(|pair| pair[0] < pair[1]));
-        self.update_rows = Some(BlobUpdateRows {
-            updated: updated.into(),
-            next_position: Arc::new(AtomicUsize::new(0)),
-        });
+        self.update_rows = Some(BlobUpdateRows::new(updated));
         self
     }
 }
@@ -563,18 +589,12 @@ impl FormatFileWriter for BlobFormatWriter {
         }
         let column = batch.column(0);
         let kind = self.kind.clone();
-        let first_position = self
-            .update_rows
-            .as_ref()
-            .map_or(0, |rows| rows.next_position.load(Ordering::Relaxed));
-        let end_position = first_position
-            .checked_add(batch.num_rows())
-            .ok_or_else(|| invalid("BLOB update row position overflows usize"))?;
+        let positions = BlobUpdateRows::batch(self.update_rows.as_ref(), batch.num_rows())?;
         for row in 0..batch.num_rows() {
             if self
                 .update_rows
                 .as_ref()
-                .is_some_and(|rows| rows.updated.binary_search(&(first_position + row)).is_err())
+                .is_some_and(|rows| rows.placeholder(positions.start + row))
             {
                 self.lengths.push(-2);
                 continue;
@@ -610,7 +630,7 @@ impl FormatFileWriter for BlobFormatWriter {
             }
         }
         if let Some(rows) = &self.update_rows {
-            rows.next_position.store(end_position, Ordering::Relaxed);
+            rows.advance(positions.end);
         }
         Ok(())
     }
@@ -751,6 +771,14 @@ fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Opti
                 .ok_or_else(|| invalid("MAP binary key requires BinaryArray"))?
                 .value(row)
                 .to_vec(),
+            DataType::Decimal(decimal) if decimal.is_wide() => {
+                let value = array
+                    .as_any()
+                    .downcast_ref::<arrow_array::Decimal256Array>()
+                    .ok_or_else(|| invalid("MAP DECIMAL key requires Decimal256Array"))?
+                    .value(row);
+                crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
+            }
             DataType::Decimal(decimal) => {
                 let value = array
                     .as_any()
@@ -763,16 +791,7 @@ fn serialize_map_keys(array: &dyn Array, key_type: &DataType) -> Result<Vec<Opti
                         .to_le_bytes()
                         .to_vec()
                 } else {
-                    // BigInteger.toByteArray(): minimal signed two's-complement, big endian.
-                    let bytes = value.to_be_bytes();
-                    let mut start = 0;
-                    while start < 15
-                        && ((bytes[start] == 0 && bytes[start + 1] < 0x80)
-                            || (bytes[start] == 0xff && bytes[start + 1] >= 0x80))
-                    {
-                        start += 1;
-                    }
-                    bytes[start..].to_vec()
+                    crate::common::decimal::minimal_bytes(&value.to_be_bytes()).to_vec()
                 }
             }
             other => {

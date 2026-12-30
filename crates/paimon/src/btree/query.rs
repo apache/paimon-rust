@@ -142,6 +142,8 @@ where
             | PredicateOperator::ArraysOverlap
             | PredicateOperator::IsNaN
             | PredicateOperator::BBoxIntersects
+            | PredicateOperator::MatchAny
+            | PredicateOperator::MatchAll
             | PredicateOperator::ArrayContainsAll => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!("BTree index does not support {op}"),

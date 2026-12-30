@@ -256,6 +256,43 @@ pub(super) fn split_partition_and_data_predicates(
     (partition_predicate, data_predicates)
 }
 
+/// Keep conjuncts that can be evaluated using file data alone. A mixed OR
+/// belongs in the residual, where partition values come from the split.
+pub(super) fn exclude_partition_conjuncts(
+    predicates: &[Predicate],
+    table_fields: &[DataField],
+    partition_fields: &[DataField],
+) -> Vec<Predicate> {
+    if partition_fields.is_empty() {
+        return predicates.to_vec();
+    }
+    predicates
+        .iter()
+        .cloned()
+        .flat_map(Predicate::split_and)
+        .filter(|predicate| {
+            let mut refs = Vec::new();
+            crate::arrow::residual::collect_predicate_leaf_refs(predicate, &mut refs);
+            !references_partition_fields(&refs, table_fields, partition_fields)
+        })
+        .collect()
+}
+
+pub(super) fn references_partition_fields(
+    refs: &[(&str, usize)],
+    table_fields: &[DataField],
+    partition_fields: &[DataField],
+) -> bool {
+    refs.iter().any(|(name, index)| {
+        !crate::spec::is_row_tracking_column(name)
+            && table_fields.get(*index).is_some_and(|field| {
+                partition_fields
+                    .iter()
+                    .any(|partition| partition.id() == field.id())
+            })
+    })
+}
+
 /// Extract a predicate projected onto the given key columns.
 ///
 /// This is a generic utility that works for both partition keys and bucket keys.

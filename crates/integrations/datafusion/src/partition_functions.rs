@@ -19,7 +19,7 @@
 
 mod temporary_view;
 
-pub(crate) use temporary_view::{track_metadata_reads, MetadataView};
+pub(crate) use temporary_view::{block_on_view_planning, track_metadata_reads, MetadataView};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;

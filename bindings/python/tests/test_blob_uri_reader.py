@@ -81,7 +81,7 @@ def test_custom_uri_streams_are_core_bounded_and_rewind_failures_recover(tmp_pat
                                 pa.array([descriptor(0, 3), descriptor(3, 2), descriptor(0, 3)],
                                          type=pa.large_binary())], names=['id', 'payload'])
         writer.write_arrow(data)
-        with pytest.raises(ValueError, match='before any write'):
+        with pytest.raises(RuntimeError, match='before any write'):
             writer.with_blob_uri_reader_factory(None)
         messages = writer.prepare_commit(True, 1) if stream else writer.prepare_commit()
         commit = builder.new_commit()
@@ -224,7 +224,7 @@ def test_uri_references_retire_after_prepare_and_rejected_replacement(tmp_path, 
         assert streams[0]() is not None
         rejected = Factory()
         retired = weakref.ref(rejected)
-        with pytest.raises(ValueError, match='before any write'):
+        with pytest.raises(RuntimeError, match='before any write'):
             writer.with_blob_uri_reader_factory(rejected)
         del rejected
         assert retired() is None
@@ -364,7 +364,7 @@ def test_update_factory_errors_keep_identity_and_existing_data(tmp_path, stream,
                      else pa.array([reference], type=pa.large_binary()))
             update.update_by_predicate(None, {'payload': value}, **extra)
         else:
-            update.with_update_type(['payload']).upsert_by_arrow_with_key(source, ['id'], **extra)
+            update.with_update_type(['payload']).upsert_by_key(source, ['id'])
     assert caught.value is error
     assert calls == (['select'] if failure_stage == 'select' else ['select', 'create'])
     assert _read(context) == {'id': [0], 'payload': [b'old']}

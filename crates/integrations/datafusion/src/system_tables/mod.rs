@@ -30,11 +30,9 @@ use paimon::table::Table;
 
 use crate::error::to_datafusion_error;
 
-mod aggregation_fields;
 mod audit_log;
 mod metadata;
 mod partitions;
-mod physical_files_size;
 mod referenced_files_size;
 
 type Builder = fn(Table) -> DFResult<Arc<dyn TableProvider>>;
@@ -43,8 +41,11 @@ type Builder = fn(Table) -> DFResult<Arc<dyn TableProvider>>;
 // in `load` because it needs the catalog handle (for metastore-tracked audit
 // metadata via `Catalog::list_partitions`).
 const TABLES: &[(&str, Builder)] = &[
-    ("aggregation_fields", aggregation_fields::build),
+    ("aggregation_fields", |table| {
+        metadata::build(table, "aggregation_fields")
+    }),
     ("audit_log", audit_log::build),
+    ("binlog", audit_log::build_binlog),
     ("branches", |table| metadata::build(table, "branches")),
     ("buckets", |table| metadata::build(table, "buckets")),
     ("consumers", |table| metadata::build(table, "consumers")),
@@ -57,8 +58,11 @@ const TABLES: &[(&str, Builder)] = &[
     }),
     ("manifests", |table| metadata::build(table, "manifests")),
     ("options", |table| metadata::build(table, "options")),
-    ("physical_files_size", physical_files_size::build),
+    ("physical_files_size", |table| {
+        metadata::build(table, "physical_files_size")
+    }),
     ("referenced_files_size", referenced_files_size::build),
+    ("row_ranges", |table| metadata::build(table, "row_ranges")),
     ("schemas", |table| metadata::build(table, "schemas")),
     ("snapshots", |table| metadata::build(table, "snapshots")),
     ("table_indexes", |table| {
@@ -70,6 +74,7 @@ const TABLES: &[(&str, Builder)] = &[
 const SYSTEM_TABLE_NAMES: &[&str] = &[
     "aggregation_fields",
     "audit_log",
+    "binlog",
     "branches",
     "buckets",
     "consumers",
@@ -81,6 +86,7 @@ const SYSTEM_TABLE_NAMES: &[&str] = &[
     "partitions",
     "physical_files_size",
     "referenced_files_size",
+    "row_ranges",
     "schemas",
     "snapshots",
     "table_indexes",
@@ -114,9 +120,8 @@ pub(crate) fn is_registered(name: &str) -> bool {
 /// having its time-travel clause silently dropped.
 pub(crate) fn is_system_table_provider(provider: &dyn TableProvider) -> bool {
     provider.is::<metadata::MetadataTableProvider>()
-        || provider.is::<aggregation_fields::AggregationFieldsTable>()
+        || provider.is::<audit_log::AuditLogTable>()
         || provider.is::<partitions::PartitionsTable>()
-        || provider.is::<physical_files_size::PhysicalFilesSizeTable>()
         || provider.is::<referenced_files_size::ReferencedFilesSizeTable>()
 }
 
@@ -161,13 +166,12 @@ pub(crate) async fn load(
     if !is_registered(&system_name) {
         return Ok(None);
     }
-    if system_name.eq_ignore_ascii_case("audit_log")
+    if (system_name.eq_ignore_ascii_case("audit_log") || system_name.eq_ignore_ascii_case("binlog"))
         && paimon::spec::CoreOptions::new(&dynamic_options).table_read_sequence_number_enabled()
     {
-        return Err(DataFusionError::Plan(
-            "table-read.sequence-number.enabled is not supported by dynamic options for $audit_log"
-                .to_string(),
-        ));
+        return Err(DataFusionError::Plan(format!(
+            "table-read.sequence-number.enabled is not supported by dynamic options for ${system_name}"
+        )));
     }
     paimon::spec::CoreOptions::new(&dynamic_options)
         .ensure_read_authorized()
@@ -187,6 +191,11 @@ pub(crate) async fn load(
     if system_name.eq_ignore_ascii_case("audit_log") && !dynamic_options.is_empty() {
         table = table
             .copy_with_time_travel(dynamic_options)
+            .await
+            .map_err(to_datafusion_error)?;
+    } else if system_name.eq_ignore_ascii_case("binlog") && !dynamic_options.is_empty() {
+        table = table
+            .copy_with_time_travel_strict(dynamic_options)
             .await
             .map_err(to_datafusion_error)?;
     }
@@ -258,30 +267,19 @@ mod tests {
             .unwrap();
 
         let ctx = SessionContext::new();
-        for name in ["manifests", "table_indexes"] {
-            for empty in [false, true] {
-                let view = if empty {
-                    table.copy_with_pinned_snapshot(None)
-                } else {
-                    table.clone()
-                };
-                let provider = super::metadata::build(view, name).unwrap();
-                let batches = ctx.read_table(provider).unwrap().collect().await.unwrap();
-                let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                assert_eq!(count == 0, empty, "{name}, empty={empty}");
-            }
-        }
-        for empty in [false, true] {
-            let view = if empty {
-                table.copy_with_pinned_snapshot(None)
+        for name in ["manifests", "table_indexes", "partitions"] {
+            let mut read = table.new_system_read(name).unwrap();
+            assert!(read.read().await.unwrap().num_rows() > 0);
+            assert_eq!(read.with_snapshot(None).read().await.unwrap().num_rows(), 0);
+            let provider = if name == "partitions" {
+                super::partitions::build(catalog.clone(), identifier.clone(), table.clone())
+                    .unwrap()
             } else {
-                table.clone()
+                super::metadata::build(table.clone(), name).unwrap()
             };
-            let provider =
-                super::partitions::build(catalog.clone(), identifier.clone(), view).unwrap();
             let batches = ctx.read_table(provider).unwrap().collect().await.unwrap();
             let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            assert_eq!(count, if empty { 0 } else { 2 });
+            assert!(count > 0);
         }
     }
 

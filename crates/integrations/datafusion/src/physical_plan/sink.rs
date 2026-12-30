@@ -21,9 +21,9 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{can_cast_types, cast_with_options, CastOptions};
 use datafusion::arrow::datatypes::{
-    DataType as ArrowDataType, Schema, SchemaRef as ArrowSchemaRef,
+    DataType as ArrowDataType, Field, Fields, Schema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::runtime::SpawnedTask;
@@ -36,13 +36,22 @@ use futures::channel::mpsc;
 use futures::future::try_join;
 use futures::stream::FuturesUnordered;
 use futures::{SinkExt, StreamExt, TryStreamExt};
+use paimon::arrow::build_target_arrow_schema;
 use paimon::spec::{CoreOptions, MergeEngine, ROW_ID_FIELD_NAME};
 use paimon::table::{CommitMessage, Table, WriteBuilder};
 
 use crate::error::to_datafusion_error;
 
+/// Convert a DataFusion batch to the types of the table's columns.
+///
+/// DataFusion casts the source of a write to the column types while it plans
+/// the SQL text. Its analyzer coerces CASE and UNION branches afterwards, and
+/// that can change the type again, e.g. `CASE WHEN c THEN int_col ELSE 0 END`
+/// becomes BIGINT. Values that don't fit the column type are an error, as they
+/// are for the casts of the planner.
 pub(crate) fn to_paimon_batch(
     batch: RecordBatch,
+    table_schema: &Schema,
     strip_internal_row_id: bool,
 ) -> DFResult<RecordBatch> {
     let input_schema = batch.schema();
@@ -53,50 +62,93 @@ pub(crate) fn to_paimon_batch(
             .rposition(|field| field.name() == ROW_ID_FIELD_NAME)
     });
     let row_id_index = row_id_index.flatten();
+    let target_type = |field: &Field| {
+        table_schema
+            .column_with_name(field.name())
+            .map(|(_, target)| target.data_type())
+            .filter(|target| {
+                value_types_differ(field.data_type(), target)
+                    && can_cast_types(field.data_type(), target)
+            })
+    };
     if row_id_index.is_none()
-        && !input_schema
+        && input_schema
             .fields()
             .iter()
-            .any(|field| field.data_type() == &ArrowDataType::Utf8View)
+            .all(|field| target_type(field).is_none())
     {
         return Ok(batch);
     }
 
-    let fields = input_schema
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut columns = Vec::with_capacity(batch.num_columns());
+    for (index, (field, column)) in input_schema
         .fields()
         .iter()
+        .zip(batch.columns())
         .enumerate()
-        .filter(|(index, _)| Some(*index) != row_id_index)
-        .map(|(_, field)| {
-            if field.data_type() == &ArrowDataType::Utf8View {
-                Arc::new(field.as_ref().clone().with_data_type(ArrowDataType::Utf8))
-            } else {
-                Arc::clone(field)
+    {
+        if Some(index) == row_id_index {
+            continue;
+        }
+        match target_type(field) {
+            Some(target) => {
+                fields.push(Arc::new(
+                    field.as_ref().clone().with_data_type(target.clone()),
+                ));
+                columns.push(cast_with_options(column, target, &options)?);
             }
-        })
-        .collect::<Vec<_>>();
+            None => {
+                fields.push(Arc::clone(field));
+                columns.push(Arc::clone(column));
+            }
+        }
+    }
     let schema = Arc::new(Schema::new_with_metadata(
         fields,
         input_schema.metadata().clone(),
     ));
-    let columns = batch
-        .columns()
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| Some(*index) != row_id_index)
-        .map(|(_, column)| column)
-        .zip(schema.fields())
-        .map(|(column, field)| {
-            if column.data_type() == field.data_type() {
-                Ok(Arc::clone(column))
-            } else {
-                cast(column.as_ref(), field.data_type()).map_err(Into::into)
-            }
-        })
-        .collect::<DFResult<Vec<_>>>()?;
     let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
 
     RecordBatch::try_new_with_options(schema, columns, &options).map_err(Into::into)
+}
+
+/// Whether the values, at any depth, have other types. The table writer accepts
+/// other child names and nullability itself, and reports ROW fields that don't
+/// match the column.
+fn value_types_differ(actual: &ArrowDataType, target: &ArrowDataType) -> bool {
+    use ArrowDataType::{FixedSizeList, List, Map, Struct};
+
+    let any_child_differs = |actual: &Fields, target: &Fields| {
+        actual
+            .iter()
+            .zip(target)
+            .any(|(actual, target)| value_types_differ(actual.data_type(), target.data_type()))
+    };
+    match (actual, target) {
+        (List(actual), List(target)) => value_types_differ(actual.data_type(), target.data_type()),
+        (FixedSizeList(actual, actual_len), FixedSizeList(target, target_len)) => {
+            actual_len == target_len && value_types_differ(actual.data_type(), target.data_type())
+        }
+        (Struct(actual), Struct(target)) => {
+            actual.len() == target.len()
+                && actual
+                    .iter()
+                    .zip(target)
+                    .all(|(actual, target)| actual.name() == target.name())
+                && any_child_differs(actual, target)
+        }
+        (Map(actual, _), Map(target, _)) => match (actual.data_type(), target.data_type()) {
+            // MAP key and value are positional.
+            (Struct(actual), Struct(target)) => any_child_differs(actual, target),
+            _ => false,
+        },
+        _ => actual != target,
+    }
 }
 
 /// Table option naming the number of concurrent writers, read from table
@@ -189,12 +241,14 @@ impl PaimonDataSink {
             }));
         }
 
+        let table_schema =
+            build_target_arrow_schema(self.table.schema().fields()).map_err(to_datafusion_error)?;
         let strip_internal_row_id = self.strip_internal_row_id;
         let dispatch = async move {
             let mut row_count = 0u64;
             let mut next = 0;
             while let Some(batch) = data.next().await {
-                let batch = to_paimon_batch(batch?, strip_internal_row_id)?;
+                let batch = to_paimon_batch(batch?, &table_schema, strip_internal_row_id)?;
                 row_count += batch.num_rows() as u64;
                 if senders[next].send(batch).await.is_err() {
                     // The writer stopped on an error, which its task reports.
@@ -282,9 +336,11 @@ impl DataSink for PaimonDataSink {
                     .collect();
                 tw.with_write_type(columns).map_err(to_datafusion_error)?;
             }
+            let table_schema = build_target_arrow_schema(self.table.schema().fields())
+                .map_err(to_datafusion_error)?;
             let mut row_count = 0u64;
             while let Some(batch) = data.next().await {
-                let batch = to_paimon_batch(batch?, self.strip_internal_row_id)?;
+                let batch = to_paimon_batch(batch?, &table_schema, self.strip_internal_row_id)?;
                 row_count += batch.num_rows() as u64;
                 tw.write_arrow_batch(&batch)
                     .await
@@ -313,7 +369,6 @@ impl DataSink for PaimonDataSink {
 mod tests {
     use super::*;
     use datafusion::arrow::array::{Int32Array, Int64Array, StringViewArray};
-    use datafusion::arrow::datatypes::Field;
 
     #[test]
     fn test_to_paimon_batch_strips_internal_row_id_and_casts_string_views() {
@@ -332,7 +387,11 @@ mod tests {
         )
         .unwrap();
 
-        let converted = to_paimon_batch(batch, true).unwrap();
+        let table_schema = Schema::new(vec![
+            Field::new("id", ArrowDataType::Int32, false),
+            Field::new("name", ArrowDataType::Utf8, true),
+        ]);
+        let converted = to_paimon_batch(batch, &table_schema, true).unwrap();
 
         assert_eq!(converted.num_rows(), 2);
         assert_eq!(converted.num_columns(), 2);

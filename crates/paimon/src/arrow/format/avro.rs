@@ -722,6 +722,40 @@ fn build_column(
                 .collect();
             Arc::new(arr)
         }
+        DataType::Decimal(d) if d.is_wide() => {
+            use crate::common::decimal::{decimal_text, decode_decimal256};
+            let invalid = || Error::DataInvalid {
+                message: format!("Invalid Avro {d} value"),
+                source: None,
+            };
+            let values = records
+                .iter()
+                .take(num_rows)
+                .map(|record| {
+                    let Some(value) = get_field_at(record, idx) else {
+                        return Ok(None);
+                    };
+                    let coefficient = match value {
+                        Value::Bytes(b) | Value::Fixed(_, b) => decode_decimal256(b),
+                        Value::Decimal(v) => Vec::<u8>::try_from(v)
+                            .ok()
+                            .and_then(|b| decode_decimal256(&b)),
+                        Value::BigDecimal(v) => {
+                            decimal_text(&v.to_string(), d.precision(), d.scale())?
+                        }
+                        _ => None,
+                    };
+                    coefficient.map(Some).ok_or_else(invalid)
+                })
+                .collect::<crate::Result<Vec<_>>>()?;
+            let array = arrow_array::Decimal256Array::from(values)
+                .with_precision_and_scale(d.precision() as u8, d.scale() as i8)
+                .map_err(|_| invalid())?;
+            array
+                .validate_decimal_precision(d.precision() as u8)
+                .map_err(|_| invalid())?;
+            Arc::new(array)
+        }
         DataType::Decimal(d) => {
             let precision = u8::try_from(d.precision()).map_err(|_| Error::Unsupported {
                 message: "Decimal precision exceeds u8".to_string(),

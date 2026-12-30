@@ -29,8 +29,8 @@ use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use paimon::api::ConfigResponse;
 use paimon::catalog::{Catalog, Identifier, RESTCatalog};
 use paimon::spec::{
-    BigIntType, BooleanType, DataType, DateType, DoubleType, FloatType, IntType, Schema,
-    VarCharType,
+    BigIntType, BooleanType, DataType, DateType, DecimalType, DoubleType, FloatType, IntType,
+    Schema, VarCharType,
 };
 use paimon::{CatalogOptions, Options};
 use paimon_datafusion::SQLContext;
@@ -393,6 +393,47 @@ async fn test_floating_point_partition_commands() {
         .await;
         assert_eq!(ids(&context, &select).await, [1, 3]);
     }
+}
+
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_decimal_partition_commands() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let schema =
+        format_table_schema(&[("pt", DataType::Decimal(DecimalType::new(25, 4).unwrap()))]);
+    let (_server, context) = setup_rest_table(&temp_dir, schema).await;
+    common::exec(
+        &context,
+        &format!("ALTER TABLE {TABLE_NAME} ADD PARTITION (pt = -2.50)"),
+    )
+    .await;
+    assert!(temp_dir.path().join("pt=-2.5000").is_dir());
+    let target = "-12345678901234567890.1234";
+    common::exec(
+        &context,
+        &format!(
+            "INSERT INTO {TABLE_NAME} VALUES (CAST('{target}' AS DECIMAL(25,4)), 1), (-2.50, 2)"
+        ),
+    )
+    .await;
+    assert_eq!(
+        show_partitions(&context, " PARTITION (pt = -2.50)").await,
+        ["pt=-2.5000"]
+    );
+    common::exec(
+        &context,
+        &format!(
+            "INSERT OVERWRITE {TABLE_NAME} PARTITION (pt = {target}) \
+             SELECT CAST(3 AS BIGINT) AS id"
+        ),
+    )
+    .await;
+    let select = format!("SELECT id FROM {TABLE_NAME}");
+    assert_eq!(ids(&context, &select).await, [2, 3]);
+    assert_eq!(
+        show_partitions(&context, "").await,
+        [format!("pt={target}"), "pt=-2.5000".to_string()]
+    );
 }
 
 /// A value that folds to the default partition for a string column is written to the default

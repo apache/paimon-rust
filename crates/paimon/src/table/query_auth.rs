@@ -26,6 +26,8 @@ mod mask_output;
 mod rules;
 
 use crate::api::AuthTableQueryResponse;
+#[cfg(feature = "internal-api")]
+pub(crate) use rules::mask_schema;
 pub(crate) use rules::{filter_batch, mask_batch, mask_inputs, ColumnMask, Rules};
 
 /// The server's answer for one user on one table; `session` ties it to the
@@ -199,7 +201,10 @@ pub(crate) fn historical_rule_fields(
     Ok(fields)
 }
 
-fn contains_field(wide: &crate::spec::DataField, narrow: &crate::spec::DataField) -> bool {
+pub(super) fn contains_field(
+    wide: &crate::spec::DataField,
+    narrow: &crate::spec::DataField,
+) -> bool {
     if let (crate::spec::DataType::Map(map), crate::spec::DataType::Row(row)) =
         (wide.data_type(), narrow.data_type())
     {
@@ -591,16 +596,26 @@ mod tests {
         );
         let mut travelled = table.clone();
         travelled.time_traveled = true;
-        let pinned = table.copy_with_pinned_snapshot(None);
-        for view in [travelled, pinned] {
-            let schema = view
-                .schema()
-                .copy_with_replaced_options(table.schema().options().clone());
-            let copy = view.copy_with_resolved_schema(schema, "main").unwrap();
-            assert_eq!(copy.query_auth_session(), table.query_auth_session());
-            assert!(copy.is_time_traveled());
-            assert!(!grant.matches_table(&copy));
-        }
+        let schema = travelled
+            .schema()
+            .copy_with_replaced_options(table.schema().options().clone());
+        let copy = travelled.copy_with_resolved_schema(schema, "main").unwrap();
+        assert_eq!(copy.query_auth_session(), table.query_auth_session());
+        assert!(copy.is_time_traveled());
+        assert!(!grant.matches_table(&copy));
+
+        // Removing a selector releases the snapshot, not the historical row type.
+        let selected = copy.copy_with_options(std::collections::HashMap::from([(
+            "scan.snapshot-id".into(),
+            "7".into(),
+        )]));
+        assert!(selected.ensure_read_snapshot_current().is_err());
+        let resumed = selected
+            .copy_with_resolved_schema(copy.schema().clone(), "main")
+            .unwrap();
+        resumed.ensure_read_snapshot_current().unwrap();
+        assert!(resumed.is_time_traveled());
+        assert!(!grant.matches_table(&resumed));
     }
 
     #[tokio::test]
@@ -720,9 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_grant_is_bound_to_the_verified_read_schema_and_branch() {
-        let table = rest_query_auth_table()
-            .await
-            .copy_with_pinned_snapshot(None);
+        let table = rest_query_auth_table().await;
         let grant = super::QueryAuthGrant::new(
             table.query_auth_session().unwrap(),
             None,

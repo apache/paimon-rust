@@ -92,7 +92,7 @@ impl<'a> FormatTableTruncator<'a> {
     /// too. Staging trees such as `_temporary` hold another writer's uncommitted output and stay.
     async fn delete_data_files(&self, directory: &str) -> crate::Result<()> {
         let file_io = self.table.file_io();
-        let files = list_format_table_files(file_io, directory, 0, None).await?;
+        let files = list_format_table_files(file_io, directory, None, None).await?;
         for file in files.iter().filter(|file| !file.is_dir) {
             file_io.delete_file(&file.path).await?;
         }

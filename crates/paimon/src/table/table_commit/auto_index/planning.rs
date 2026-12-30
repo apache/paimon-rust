@@ -231,12 +231,17 @@ async fn plan_impl(
                     })
         })
         .collect::<Vec<_>>();
-    let stale = if definition.index_type == "rtree"
+    let refresh_supported = definition.index_type == "rtree"
+        || (definition.index_type == "multivalue"
+            && crate::table::index_build::array_row::row_element(fields[0]).is_some());
+    let stale = if refresh_supported
         && table.schema().core_options().data_evolution_enabled()
         && core.global_index_column_update_action()? == GlobalIndexColumnUpdateAction::Ignore
     {
-        crate::table::global_index_freshness::stale_rtree_files(table, data, &selected, fields[0])
-            .await?
+        crate::table::global_index_freshness::stale_single_column_index_files(
+            table, data, &selected, fields[0],
+        )
+        .await?
     } else {
         HashSet::new()
     };

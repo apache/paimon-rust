@@ -22,11 +22,13 @@ use std::sync::Arc;
 use arrow_array::{
     cast::AsArray,
     types::{Float32Type, Float64Type, Int64Type},
-    ArrayRef, Decimal128Array, StringArray,
+    ArrayRef, Decimal128Array, Decimal256Array, StringArray,
 };
 
+use crate::common::decimal::{decimal_text, format_decimal_plain};
 use crate::common::number::java_double_decimal_text;
 use crate::spec::DataType;
+use arrow_buffer::i256;
 
 /// Match NumericPrimitiveToDecimalCastRule and StringToDecimalCastRule.
 /// Java first builds a BigDecimal from decimal text, rounds HALF_UP, then
@@ -81,127 +83,59 @@ pub(super) fn cast_decimal(
         _ => return Ok(None),
     };
     let values = values.into_iter().map(Option::flatten);
-    let result = Decimal128Array::from_iter(values)
-        .with_precision_and_scale(precision as u8, scale as i8)
-        .map_err(|e| invalid(e.to_string()))?;
-    Ok(Some(Arc::new(result)))
+    build_decimal_array(values, &super::paimon_type_to_arrow(target_type)?).map(Some)
 }
 
-/// Decimal.toString delegates to BigDecimal.toPlainString, including scaled zero.
+/// The coefficients have already been checked against the declared precision.
+pub(crate) fn build_decimal_array(
+    values: impl IntoIterator<Item = Option<i256>>,
+    target: &arrow_schema::DataType,
+) -> crate::Result<ArrayRef> {
+    use arrow_schema::DataType as ArrowType;
+    Ok(match target {
+        ArrowType::Decimal128(p, s) => {
+            let values = values.into_iter().map(|v| v.map(i256::as_i128));
+            Arc::new(
+                Decimal128Array::from_iter(values)
+                    .with_precision_and_scale(*p, *s)
+                    .map_err(|e| invalid(e.to_string()))?,
+            )
+        }
+        ArrowType::Decimal256(p, s) => Arc::new(
+            Decimal256Array::from_iter(values)
+                .with_precision_and_scale(*p, *s)
+                .map_err(|e| invalid(e.to_string()))?,
+        ),
+        _ => return Err(invalid("Expected DECIMAL target")),
+    })
+}
+
 pub(super) fn decimal_to_string(source: &ArrayRef) -> crate::Result<ArrayRef> {
-    let arrow_schema::DataType::Decimal128(_, scale) = source.data_type() else {
-        return Err(invalid("Expected DECIMAL array"));
-    };
-    let scale = u32::try_from(*scale).map_err(|_| invalid("Invalid DECIMAL scale"))?;
-    let divisor = 10_u128.pow(scale);
-    Ok(Arc::new(StringArray::from_iter(
-        source
-            .as_primitive::<arrow_array::types::Decimal128Type>()
-            .iter()
-            .map(|value| {
-                value.map(|value| {
-                    let negative = if value < 0 { "-" } else { "" };
-                    let value = value.unsigned_abs();
-                    if scale == 0 {
-                        format!("{negative}{value}")
-                    } else {
-                        format!(
-                            "{negative}{}.{:0width$}",
-                            value / divisor,
-                            value % divisor,
-                            width = scale as usize
-                        )
-                    }
-                })
-            }),
-    )))
+    use arrow_array::types::{Decimal128Type, Decimal256Type};
+    use arrow_schema::DataType as ArrowType;
+    macro_rules! strings {
+        ($ty:ty, $scale:expr) => {{
+            let scale = u32::try_from(*$scale).map_err(|_| invalid("Invalid DECIMAL scale"))?;
+            StringArray::from_iter(
+                source
+                    .as_primitive::<$ty>()
+                    .iter()
+                    .map(|v| v.map(|v| format_decimal_plain(v, scale))),
+            )
+        }};
+    }
+    Ok(Arc::new(match source.data_type() {
+        ArrowType::Decimal128(_, scale) => strings!(Decimal128Type, scale),
+        ArrowType::Decimal256(_, scale) => strings!(Decimal256Type, scale),
+        _ => return Err(invalid("Expected DECIMAL array")),
+    }))
 }
 
-fn float_decimal(value: f64, precision: u32, scale: u32) -> crate::Result<Option<i128>> {
+fn float_decimal(value: f64, precision: u32, scale: u32) -> crate::Result<Option<i256>> {
     if !value.is_finite() {
         return Err(invalid("Non-finite decimal schema-evolution value"));
     }
     decimal_text(&java_double_decimal_text(value), precision, scale)
-}
-
-/// Parse only the digits needed by the target, so a long mantissa or exponent
-/// never requires a large power of ten. Invalid text is an error; a valid
-/// number exceeding target precision returns NULL, as Decimal.fromBigDecimal.
-fn decimal_text(text: &str, precision: u32, scale: u32) -> crate::Result<Option<i128>> {
-    // BigDecimal accepts BMP decimal digits; BinaryStringUtils integer casts
-    // deliberately use a different ASCII-only grammar.
-    let normalized;
-    let text = if text.is_ascii() {
-        text
-    } else {
-        normalized = text
-            .chars()
-            .map(|ch| {
-                crate::common::number::java_decimal_digit(ch)
-                    .map_or(ch, |digit| char::from(b'0' + digit))
-            })
-            .collect::<String>();
-        &normalized
-    };
-    let invalid_text = || invalid(format!("Invalid decimal schema-evolution value: {text}"));
-    let (mantissa, exponent) = text
-        .split_once(['e', 'E'])
-        .map_or(Ok((text, 0)), |(m, e)| {
-            e.parse::<i64>().map(|e| (m, e)).map_err(|_| invalid_text())
-        })?;
-    let negative = mantissa.starts_with('-');
-    let mantissa = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
-    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    if whole.is_empty() && fraction.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return Err(invalid_text());
-    }
-    // BigDecimal checks the adjusted input scale, rather than the exponent
-    // alone: 0e2147483648 is valid, but 0e-2147483648 is not.
-    let input_scale = (fraction.len() as i64)
-        .checked_sub(exponent)
-        .and_then(|scale| i32::try_from(scale).ok())
-        .ok_or_else(invalid_text)?;
-    let digits = format!("{whole}{fraction}");
-    let digits = digits.trim_start_matches('0');
-    if digits.is_empty() {
-        return Ok(Some(0));
-    }
-    let shift = i64::from(scale) - i64::from(input_scale);
-    let power = shift.abs();
-    // Match setScale's checkScale and BigInteger.TEN.pow supported-range
-    // check. Java evaluates this before target precision, except for zero.
-    let max_magnitude_length = i64::from(i32::MAX) / 32 + 1;
-    if power > i64::from(i32::MAX) || 4 * power / 32 > max_magnitude_length {
-        return Err(invalid(
-            "Decimal scale conversion exceeds Java's supported range",
-        ));
-    }
-    let kept = digits.len() as i64 + shift.min(0);
-    if kept + shift.max(0) > i64::from(precision) {
-        return Ok(None);
-    }
-    let (mut value, round) = if kept > 0 {
-        let kept = kept as usize;
-        (
-            digits[..kept].parse::<i128>().map_err(|_| invalid_text())?,
-            digits.as_bytes().get(kept).is_some_and(|b| *b >= b'5'),
-        )
-    } else {
-        (0, kept == 0 && digits.as_bytes()[0] >= b'5')
-    };
-    if shift > 0 {
-        value *= 10_i128.pow(shift as u32);
-    }
-    value += i128::from(round);
-    if value >= 10_i128.pow(precision) {
-        return Ok(None);
-    }
-    Ok(Some(if negative { -value } else { value }))
 }
 
 fn invalid(message: impl Into<String>) -> crate::Error {

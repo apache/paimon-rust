@@ -61,7 +61,26 @@ impl AuditLogTable {
                 DataType::BigInt(BigIntType::new()),
             ));
         }
-        fields.extend(self.wrapped.schema().fields().iter().cloned());
+        // The schema is published before the other branch is resolved.
+        // Branch compatibility permits different top-level nullability.
+        let schema = self.wrapped.schema();
+        let branch_read = ["scan.primary-branch", "scan.fallback-branch"]
+            .iter()
+            .any(|key| {
+                schema
+                    .options()
+                    .get(*key)
+                    .is_some_and(|name| !name.trim().is_empty())
+            });
+        for field in schema.fields() {
+            fields.push(if branch_read && !field.data_type().is_nullable() {
+                field
+                    .clone()
+                    .with_data_type(field.data_type().copy_with_nullable(true)?)
+            } else {
+                field.clone()
+            });
+        }
         Ok(fields)
     }
 

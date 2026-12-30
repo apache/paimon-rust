@@ -15,20 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Current-state audit reads over audit-planned or externally assigned splits.
+//! Audit and binlog reads over assigned splits.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 
 use arrow_array::ffi::FFI_ArrowSchema;
 use paimon::table::{AuditLogRead, AuditLogTable, Table};
-use paimon::Plan;
+use paimon::{IncrementalPlan, IncrementalScanMode, IncrementalSplit, Plan};
 
-use crate::error::{check_non_null, paimon_error, PaimonErrorCode};
+use crate::error::{check_non_null, paimon_error, validate_cstr, PaimonErrorCode};
 use crate::result::{paimon_result_plan, paimon_result_record_batch_reader};
 use crate::runtime;
 use crate::types::*;
 
-/// Export the full current-state audit schema, including rowkind and the
+/// Export the full audit schema, including rowkind and the
 /// optional configured sequence number, through the Arrow C Data Interface.
 /// The output remains valid after the table is freed. Release it using its
 /// ArrowSchema release callback. Errors leave the output unchanged.
@@ -138,22 +138,107 @@ pub unsafe extern "C" fn paimon_table_read_to_audit_log_arrow(
     offset: usize,
     length: usize,
 ) -> paimon_result_record_batch_reader {
+    read_log(read, plan, offset, length, LogRead::CurrentAudit)
+}
+
+/// Read physical audit events from assigned streaming DataSplits. The planner
+/// must supply the resolved mode ("delta" or "changelog") and complete splits
+/// from that mode. This call never resolves a snapshot or replans the interval.
+/// A DataSplit does not identify which manifest supplied its files.
+///
+/// Delta on append-only tables yields +I. Primary-key Delta and Changelog
+/// preserve physical row kinds, including repeated keys and retracts. Output
+/// starts with rowkind and the optional configured _SEQUENCE_NUMBER, followed
+/// by the user projection. Apply final filters and LIMIT in the caller.
+///
+/// Offset and length select whole splits and saturate at the plan boundary.
+/// The returned reader owns its inputs. Free with paimon_record_batch_reader_free.
+///
+/// # Safety
+/// `read` and `plan` must be live handles. `mode` must point to a NUL-terminated
+/// UTF-8 string borrowed for this call. Null inputs return errors.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_table_read_to_streaming_audit_log_arrow(
+    read: *const paimon_table_read,
+    plan: *const paimon_plan,
+    offset: usize,
+    length: usize,
+    mode: *const c_char,
+) -> paimon_result_record_batch_reader {
+    match streaming_mode(mode) {
+        Ok(mode) => read_log(read, plan, offset, length, LogRead::StreamingAudit(mode)),
+        Err(error) => read_error(error),
+    }
+}
+
+/// Read assigned streaming DataSplits in resolved "delta" or "changelog" mode.
+/// Within each split, -U and the following row form one event, even across
+/// batch boundaries. A trailing -U is a singleton. User columns are lists,
+/// rowkind comes from the last image and optional _SEQUENCE_NUMBER from the first.
+/// Use an unfiltered read and apply predicates and LIMIT after packing.
+///
+/// Offset and length select complete splits and saturate at the plan boundary.
+/// The reader owns its inputs. Free it with paimon_record_batch_reader_free.
+///
+/// # Safety
+/// `read` and `plan` must be live handles. `mode` must point to a NUL-terminated
+/// UTF-8 string borrowed for this call. Null inputs return errors.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_table_read_to_streaming_binlog_arrow(
+    read: *const paimon_table_read,
+    plan: *const paimon_plan,
+    offset: usize,
+    length: usize,
+    mode: *const c_char,
+) -> paimon_result_record_batch_reader {
+    match streaming_mode(mode) {
+        Ok(mode) => read_log(read, plan, offset, length, LogRead::StreamingBinlog(mode)),
+        Err(error) => read_error(error),
+    }
+}
+
+enum LogRead {
+    CurrentAudit,
+    StreamingAudit(IncrementalScanMode),
+    StreamingBinlog(IncrementalScanMode),
+}
+
+unsafe fn streaming_mode(mode: *const c_char) -> Result<IncrementalScanMode, *mut paimon_error> {
+    match validate_cstr(mode, "mode")?.as_str() {
+        "delta" => Ok(IncrementalScanMode::Delta),
+        "changelog" => Ok(IncrementalScanMode::Changelog),
+        _ => Err(paimon_error::new(
+            PaimonErrorCode::InvalidInput,
+            "Streaming log reads require a resolved delta or changelog mode".into(),
+        )),
+    }
+}
+
+fn read_error(error: *mut paimon_error) -> paimon_result_record_batch_reader {
+    paimon_result_record_batch_reader {
+        reader: std::ptr::null_mut(),
+        error,
+    }
+}
+
+unsafe fn read_log(
+    read: *const paimon_table_read,
+    plan: *const paimon_plan,
+    offset: usize,
+    length: usize,
+    kind: LogRead,
+) -> paimon_result_record_batch_reader {
     if let Err(error) = check_non_null(read, "read") {
-        return paimon_result_record_batch_reader {
-            reader: std::ptr::null_mut(),
-            error,
-        };
+        return read_error(error);
     }
     if let Err(error) = check_non_null(plan, "plan") {
-        return paimon_result_record_batch_reader {
-            reader: std::ptr::null_mut(),
-            error,
-        };
+        return read_error(error);
     }
-    let state = &*((*read).inner as *const TableReadState);
-    let plan = &*((*plan).inner as *const Plan);
+    let state = &*(*read).inner.cast::<TableReadState>();
+    let plan = &*(*plan).inner.cast::<Plan>();
     let start = offset.min(plan.splits().len());
     let end = offset.saturating_add(length).min(plan.splits().len());
+    let selected = &plan.splits()[start..end];
     let stream = (|| {
         let all_fields = AuditLogTable::new(state.table.clone()).fields()?;
         let system_count = all_fields.len() - state.table.schema().fields().len();
@@ -163,9 +248,37 @@ pub unsafe extern "C" fn paimon_table_read_to_audit_log_arrow(
                 fields.push(field.clone());
             }
         }
-        AuditLogRead::new(state.table_read(fields.clone()))?
-            .to_arrow(&plan.splits()[start..end])
-            .map(|stream| crate::table::canonicalize_read_stream(stream, fields))
+        let stream = if let LogRead::StreamingAudit(mode) | LogRead::StreamingBinlog(mode) = kind {
+            if selected.iter().any(|split| !split.is_streaming()) {
+                return Err(paimon::Error::DataInvalid {
+                    message: "Streaming log reads require streaming DataSplits".into(),
+                    source: None,
+                });
+            }
+            if state.index_score_name.is_some() {
+                return Err(paimon::Error::Unsupported {
+                    message: "Streaming log reads do not produce index scores".into(),
+                });
+            }
+            let events = selected
+                .iter()
+                .cloned()
+                .map(IncrementalSplit::Data)
+                .collect();
+            let incremental = IncrementalPlan::try_new(mode, events)?;
+            // The incremental reader adds the system prefix itself. The
+            // current-state reader takes the complete output projection.
+            let read = state.table_read(fields[system_count..].to_vec());
+            if matches!(kind, LogRead::StreamingBinlog(_)) {
+                fields = read.streaming_binlog_read_type()?;
+                read.to_streaming_binlog_arrow(&incremental)?
+            } else {
+                read.to_audit_log_arrow(&incremental)?
+            }
+        } else {
+            AuditLogRead::new(state.table_read(fields.clone()))?.to_arrow(selected)?
+        };
+        Ok(crate::table::canonicalize_read_stream(stream, fields))
     })();
     match stream {
         Ok(stream) => paimon_result_record_batch_reader {
@@ -174,9 +287,6 @@ pub unsafe extern "C" fn paimon_table_read_to_audit_log_arrow(
             })),
             error: std::ptr::null_mut(),
         },
-        Err(error) => paimon_result_record_batch_reader {
-            reader: std::ptr::null_mut(),
-            error: paimon_error::from_paimon(error),
-        },
+        Err(error) => read_error(paimon_error::from_paimon(error)),
     }
 }

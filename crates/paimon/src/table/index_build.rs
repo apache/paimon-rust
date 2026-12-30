@@ -20,6 +20,7 @@
 //! Callers provide indexed batches and source metadata. PK/DE source planning,
 //! replacement policy and publication/recovery stay in their maintenance layers.
 
+pub(in crate::table) mod array_row;
 pub(in crate::table) mod extraction;
 pub(in crate::table) mod fields;
 pub(in crate::table) mod full_text;

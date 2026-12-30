@@ -19,6 +19,43 @@ use super::*;
 use crate::spec::{DataType, IntType, Schema, TableSchema};
 
 #[tokio::test]
+async fn mixed_vector_container_preserves_high_positions_and_entry_lengths() {
+    let schema = Schema::builder()
+        .column("id", DataType::Int(IntType::new()))
+        .option("row-tracking.enabled", "true")
+        .option("data-evolution.enabled", "true")
+        .option("deletion-vectors.enabled", "true")
+        .build()
+        .unwrap();
+    let (table, _) =
+        crate::table::maintenance_test_utils::table(TableSchema::new(0, &schema)).await;
+    let partition = BinaryRow::new(0).to_serialized_bytes();
+    let high = (1u64 << 32) + 13;
+    let low = DeletionVector::from_bitmap(RoaringBitmap::from([2, 7]));
+    let mut wide = DeletionVector::empty();
+    wide.insert(high).unwrap();
+    wide.merge(&low);
+    let vectors = IndexMap::from([("a.parquet".into(), low), ("b.parquet".into(), wide)]);
+    let file = write_vectors(&table, &partition, 0, vectors).await.unwrap();
+    let ranges = file.deletion_vectors_ranges.as_ref().unwrap();
+    assert_eq!(ranges["a.parquet"].length + 9, ranges["b.parquet"].offset);
+    assert_eq!(
+        i64::from(ranges["b.parquet"].offset + ranges["b.parquet"].length),
+        file.file_size
+    );
+    let entry = IndexManifestEntry {
+        kind: FileKind::Add,
+        partition: partition.clone(),
+        bucket: 0,
+        index_file: file,
+        version: 1,
+    };
+    let loaded = read_vectors(&table, &partition, 0, &[entry]).await.unwrap();
+    assert_eq!(loaded["a.parquet"].iter().collect::<Vec<_>>(), [2, 7]);
+    assert_eq!(loaded["b.parquet"].iter().collect::<Vec<_>>(), [2, 7, high]);
+}
+
+#[tokio::test]
 async fn unchanged_source_masks_and_new_masks_do_not_open_payloads() {
     for in_data in ["false", "true"] {
         let schema = Schema::builder()

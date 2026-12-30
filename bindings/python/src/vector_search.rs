@@ -21,8 +21,8 @@ use std::sync::Arc;
 use paimon::spec::Predicate;
 use paimon::table::internal::plan_vector_with_partitions;
 use paimon::table::{
-    BatchVectorRead, HybridSearchRouteBuilder, Table, VectorRead, VectorScan, VectorScanPlan,
-    VectorSearchBuilder,
+    BatchVectorRead, HybridSearchRouteBuilder, Table, VectorDistanceRange, VectorRead, VectorScan,
+    VectorScanPlan, VectorSearchBuilder,
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
@@ -35,10 +35,26 @@ use crate::predicate::dict_to_table_predicate;
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
 use crate::snapshot::PySnapshot;
 
+fn build_distance_range(
+    min_distance: Option<f64>,
+    max_distance: Option<f64>,
+) -> PyResult<VectorDistanceRange> {
+    match (min_distance, max_distance) {
+        (Some(min), Some(max)) => VectorDistanceRange::closed(min, max).map_err(to_py_err),
+        (Some(min), None) => VectorDistanceRange::at_least(min).map_err(to_py_err),
+        (None, Some(max)) => VectorDistanceRange::at_most(max).map_err(to_py_err),
+        (None, None) => Err(PyValueError::new_err(
+            "At least one of min_distance or max_distance is required",
+        )),
+    }
+}
+
 #[derive(Clone, Default)]
 struct SearchConfig {
+    snapshot: Option<Option<paimon::spec::Snapshot>>,
     column: Option<String>,
     limit: Option<usize>,
+    distance_range: Option<VectorDistanceRange>,
     options: Vec<HashMap<String, String>>,
     filters: Vec<Predicate>,
     partition_filters: Vec<Predicate>,
@@ -50,11 +66,17 @@ impl SearchConfig {
         table: &'a Table,
     ) -> paimon::Result<paimon::table::BatchVectorSearchBuilder<'a>> {
         let mut builder = table.new_batch_vector_search_builder();
+        if let Some(snapshot) = &self.snapshot {
+            builder.with_snapshot(snapshot.as_ref());
+        }
         if let Some(column) = &self.column {
             builder.with_vector_column(column);
         }
         if let Some(limit) = self.limit {
             builder.with_limit(limit);
+        }
+        if let Some(range) = self.distance_range {
+            builder.with_distance_range(range);
         }
         for options in &self.options {
             builder.with_options(options.clone());
@@ -91,6 +113,16 @@ impl PyVectorSearchBuilder {
 
 #[pymethods]
 impl PyVectorSearchBuilder {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        slf.inner.with_snapshot(snapshot);
+        slf
+    }
+
     fn with_vector_column(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
         slf.inner.with_vector_column(&name);
         slf
@@ -98,6 +130,16 @@ impl PyVectorSearchBuilder {
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.inner.with_limit(limit);
         slf
+    }
+    #[pyo3(signature = (min_distance=None, max_distance=None))]
+    fn with_distance_range<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        min_distance: Option<f64>,
+        max_distance: Option<f64>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let range = build_distance_range(min_distance, max_distance)?;
+        slf.inner.with_distance_range(range);
+        Ok(slf)
     }
     fn with_query_vector(mut slf: PyRefMut<'_, Self>, vector: Vec<f32>) -> PyRefMut<'_, Self> {
         slf.inner.with_query_vector(vector);
@@ -176,6 +218,16 @@ impl PyBatchVectorSearchBuilder {
 
 #[pymethods]
 impl PyBatchVectorSearchBuilder {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        slf.config.snapshot = Some(snapshot.cloned());
+        slf
+    }
+
     fn with_vector_column(mut slf: PyRefMut<'_, Self>, name: String) -> PyRefMut<'_, Self> {
         slf.config.column = Some(name);
         slf
@@ -183,6 +235,16 @@ impl PyBatchVectorSearchBuilder {
     fn with_limit(mut slf: PyRefMut<'_, Self>, limit: usize) -> PyRefMut<'_, Self> {
         slf.config.limit = Some(limit);
         slf
+    }
+    #[pyo3(signature = (min_distance=None, max_distance=None))]
+    fn with_distance_range<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        min_distance: Option<f64>,
+        max_distance: Option<f64>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let range = build_distance_range(min_distance, max_distance)?;
+        slf.config.distance_range = Some(range);
+        Ok(slf)
     }
     fn with_query_vectors(
         mut slf: PyRefMut<'_, Self>,
@@ -275,15 +337,25 @@ pub struct PyVectorScanPlan {
 #[pymethods]
 impl PyVectorScanPlan {
     #[new]
-    #[pyo3(signature = (splits, snapshot=None))]
-    fn new(splits: &Bound<'_, PyAny>, snapshot: Option<PyRef<'_, PySnapshot>>) -> PyResult<Self> {
+    #[pyo3(signature = (splits, snapshot=None, *, scalar_prefilter_ranges=None))]
+    fn new(
+        splits: &Bound<'_, PyAny>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+        scalar_prefilter_ranges: Option<Vec<(i64, i64)>>,
+    ) -> PyResult<Self> {
+        let inner = VectorScanPlan::new(
+            snapshot.map(|snapshot| snapshot.inner.clone()),
+            vector_splits_from_python(splits)?,
+        )
+        .map_err(to_py_err)?;
+        let ranges = crate::search_plan::ranges(scalar_prefilter_ranges.unwrap_or_default())?;
         Ok(Self {
-            inner: VectorScanPlan::new(
-                snapshot.map(|snapshot| snapshot.inner.clone()),
-                vector_splits_from_python(splits)?,
-            )
-            .map_err(to_py_err)?,
+            inner: inner.with_scalar_prefilter_ranges(ranges),
         })
+    }
+
+    fn scalar_prefilter_ranges(&self) -> Vec<(i64, i64)> {
+        crate::search_plan::range_values(self.inner.scalar_prefilter_ranges())
     }
 
     fn snapshot(&self) -> Option<PySnapshot> {

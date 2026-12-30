@@ -457,6 +457,14 @@ fn validate_field(
         validate_field(child, ty, options, bounds)
     };
     let supported = match field.data_type() {
+        ArrowDataType::Decimal256(_, _) => {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "ORC decimal precision cannot exceed 38 for column '{}'",
+                    field.name()
+                ),
+            });
+        }
         ArrowDataType::List(child) | ArrowDataType::LargeList(child) => return visit((0, child)),
         ArrowDataType::Map(entries, _) => {
             if let ArrowDataType::Struct(fields) = entries.data_type() {
@@ -1188,6 +1196,13 @@ impl FormatFileReader for OrcFormatReader {
             &builder.schema(),
             builder.file_metadata().user_custom_metadata(),
         );
+        let missing = if predicates.is_some() {
+            crate::arrow::residual::missing_scan_fields(&scan_fields, |name| {
+                file_schema.index_of(name).is_ok()
+            })?
+        } else {
+            Vec::new()
+        };
         let map_read_plan = MapShreddingReadPlan::create(&scan_fields, &file_schema)?;
         let projected_names: Vec<String> =
             scan_fields.iter().map(|f| f.name().to_string()).collect();
@@ -1238,6 +1253,7 @@ impl FormatFileReader for OrcFormatReader {
         let char_fields = scan_fields
             .iter()
             .filter(|f| has_leaf(f.data_type(), |t| matches!(t, DataType::Char(_))))
+            .filter(|f| file_schema.index_of(f.name()).is_ok())
             .map(|f| (f.name().to_owned(), f.data_type().clone()))
             .collect::<HashMap<_, _>>();
         let residual: Option<(FilePredicates, Vec<DataField>)> = predicates.map(|fp| {
@@ -1277,10 +1293,11 @@ impl FormatFileReader for OrcFormatReader {
                 }
                 match &residual {
                     Some((fp, scan_fields)) => {
-                        crate::arrow::residual::filter_record_batch_by_predicates(
+                        crate::arrow::residual::filter_record_batch_with_missing_columns(
                             batch,
                             fp,
                             scan_fields,
+                            &missing,
                         )
                     }
                     None => Ok(batch),
@@ -1468,6 +1485,8 @@ fn build_orc_leaf_predicate(
         | PredicateOperator::ArraysOverlap
         | PredicateOperator::IsNaN
         | PredicateOperator::BBoxIntersects
+        | PredicateOperator::MatchAny
+        | PredicateOperator::MatchAll
         | PredicateOperator::ArrayContainsAll => None,
     }
 }
@@ -1604,7 +1623,55 @@ impl AsyncChunkReader for OrcFileReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrow::format::missing_column_tests;
     use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
+
+    #[tokio::test]
+    async fn test_orc_missing_partition_column() {
+        missing_column_tests::check_missing_partition_column("orc").await;
+    }
+
+    #[tokio::test]
+    async fn test_orc_missing_column_empty_file() {
+        missing_column_tests::check_empty_file("orc").await;
+    }
+
+    #[tokio::test]
+    async fn test_orc_missing_column_predicates() {
+        missing_column_tests::check_predicates("orc").await;
+    }
+
+    #[tokio::test]
+    async fn test_orc_missing_columns_only() {
+        missing_column_tests::check_all_missing("orc").await;
+    }
+
+    #[tokio::test]
+    async fn test_orc_missing_struct_root() {
+        missing_column_tests::check_missing_struct("orc").await;
+    }
+
+    #[tokio::test]
+    async fn test_orc_missing_column_format_table() {
+        missing_column_tests::check_format_table("orc").await;
+    }
+
+    #[tokio::test]
+    async fn test_orc_missing_char_only() {
+        use crate::spec::{CharType, PredicateBuilder};
+
+        let file = missing_column_tests::TestFile::new("orc", false).await;
+        let fields = [field(2, "score", DataType::Char(CharType::new(4).unwrap()))];
+        let p = PredicateBuilder::new(&fields);
+        let is_null = file_predicates(vec![p.is_null("score").unwrap()], fields.to_vec());
+        let not_null = file_predicates(vec![p.is_not_null("score").unwrap()], fields.to_vec());
+        for (ranges, count) in [(None, 5), (Some(missing_column_tests::selection()), 2)] {
+            for (fp, rows) in [(None, count), (Some(&is_null), count), (Some(&not_null), 0)] {
+                let batch = file.read(&fields, fp, ranges.clone()).await.unwrap();
+                assert_eq!((batch.num_columns(), batch.num_rows()), (0, rows));
+            }
+        }
+    }
 
     #[test]
     fn orc_char_padding_checks_arrow_offset_capacity_before_allocating() {

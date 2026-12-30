@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::common::decimal::format_decimal_plain;
 use crate::common::number::format_java_float;
 use crate::spec::{deserialize_binary_array_float, BinaryRow, DataField, DataType, Datum};
 use crate::{Error, Result};
@@ -195,6 +196,12 @@ pub(super) fn format_field_in_zone(
             },
             DataType::Decimal(_),
         ) => Ok(format_decimal_plain(unscaled, scale)),
+        (
+            Datum::Decimal256 {
+                unscaled, scale, ..
+            },
+            DataType::Decimal(_),
+        ) => Ok(format_decimal_plain(unscaled, scale)),
         (Datum::Timestamp { millis, nanos }, DataType::Timestamp(typ)) => {
             Ok(crate::common::date_time::format_timestamp_millis(
                 millis,
@@ -257,44 +264,6 @@ fn format_time(millis_of_day: i32, precision: u32) -> Result<String> {
     }
 
     Ok(out)
-}
-
-fn format_decimal_plain(unscaled: i128, scale: u32) -> String {
-    if scale == 0 {
-        return unscaled.to_string();
-    }
-
-    let negative = unscaled < 0;
-    let abs = if unscaled == i128::MIN {
-        (i128::MAX as u128) + 1
-    } else {
-        unscaled.unsigned_abs()
-    };
-
-    let digits = abs.to_string();
-    let scale = scale as usize;
-    let result = if digits.len() <= scale {
-        let mut s = String::with_capacity(scale + 2);
-        s.push_str("0.");
-        for _ in 0..(scale - digits.len()) {
-            s.push('0');
-        }
-        s.push_str(&digits);
-        s
-    } else {
-        let int_len = digits.len() - scale;
-        let mut s = String::with_capacity(digits.len() + 1);
-        s.push_str(&digits[..int_len]);
-        s.push('.');
-        s.push_str(&digits[int_len..]);
-        s
-    };
-
-    if negative {
-        format!("-{result}")
-    } else {
-        result
-    }
 }
 
 fn data_invalid(message: String) -> Error {

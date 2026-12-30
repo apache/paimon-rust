@@ -42,7 +42,9 @@ use std::sync::Arc;
 
 use crate::io::FileIO;
 use crate::spec::avro::{visit_slim_index_manifest_entries, SharedSchemaCache, SlimManifestEntry};
-use crate::spec::{BinaryRow, CoreOptions, FileKind, ManifestFileMeta, Predicate};
+use crate::spec::{
+    with_index_manifest_path, BinaryRow, CoreOptions, FileKind, ManifestFileMeta, Predicate,
+};
 use crate::table::manifest_aggregate::{
     aggregate_manifests as aggregate_slim_manifests, PartitionMatcher, SlimPartitionAggregator,
     RETAINED_ADD_BUDGET,
@@ -338,6 +340,7 @@ async fn read_deletion_vectors(
         message: format!("index manifest decode task failed: {e}"),
         source: Some(Box::new(e)),
     })?
+    .map_err(|err| with_index_manifest_path(index_manifest_path, err))
 }
 
 impl Table {
@@ -367,7 +370,7 @@ impl Table {
         filter: Option<Predicate>,
     ) -> crate::Result<Vec<PartitionRowCount>> {
         Ok(self
-            .read_partition_row_counts(filter, false)
+            .read_partition_row_counts(filter, false, None)
             .await?
             .expect("partial partition counts never stop early"))
     }
@@ -382,13 +385,14 @@ impl Table {
         &self,
         filter: Option<Predicate>,
     ) -> crate::Result<Option<Vec<PartitionRowCount>>> {
-        self.read_partition_row_counts(filter, true).await
+        self.read_partition_row_counts(filter, true, None).await
     }
 
-    async fn read_partition_row_counts(
+    pub(super) async fn read_partition_row_counts(
         &self,
         filter: Option<Predicate>,
         require_exact: bool,
+        snapshot: Option<&super::ReadSnapshot>,
     ) -> crate::Result<Option<Vec<PartitionRowCount>>> {
         let schema = self.schema();
         let core = CoreOptions::new(schema.options());
@@ -408,7 +412,10 @@ impl Table {
         }
 
         let file_io = self.file_io();
-        let Some(snapshot) = super::time_travel::resolve_snapshot(self).await? else {
+        let Some(snapshot) = (match snapshot {
+            Some(head) => head.snapshot().cloned(),
+            None => self.resolve_read_snapshot().await?,
+        }) else {
             return Ok(Some(Vec::new()));
         };
 
@@ -700,6 +707,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn corrupt_index_manifest_reports_its_path() {
+        let io = FileIOBuilder::new("memory").build().unwrap();
+        let path = format!("{MANIFEST_DIR}/index-manifest-123");
+        io.new_output(&path)
+            .unwrap()
+            .write(b"broken".as_slice().into())
+            .await
+            .unwrap();
+
+        let err = read_deletion_vectors(&io, &path, None).await.unwrap_err();
+        assert!(
+            matches!(&err, crate::Error::UnexpectedError { message, .. }
+                if message.contains(&path) && message.contains("magic")),
+            "{err}"
+        );
     }
 
     #[tokio::test]

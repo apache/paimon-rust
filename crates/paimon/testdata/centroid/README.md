@@ -61,10 +61,15 @@ The separate `centroid-shard-batches-java.tar.gz` archive contains the table
 from the end of Spark's `add_global_index_shards extends one coverage range
 without rewriting existing files` test. It exercises the 30-byte format,
 adjacent and disconnected batches, added Bitmap fields, and deleted rows.
+The Rust interoperability test extends the last batch, drops the `tag`
+Bitmap, and adds a Full Text index on `tag` using the retained `tier`
+Bitmaps. It checks term matches across both ranges and excludes deleted rows.
 To reproduce it, export the test table `T` as `test.db/centroid_shard_batches`
 and set its schema owners to `paimon-test` before archiving. [Apache Paimon commit](https://github.com/apache/paimon/commit/1fa696b206263da9ae4fe745290abb80541950d0)
 
-To generate Rust tables with Java's current 30-byte descriptors, run the Rust fixture writer.
+To generate Rust tables with Java's current 30-byte descriptors, run the Rust
+fixture writer. It creates a vector-only router for the all-null partition.
+Each range built with scalar fields needs at least one non-null vector.
 Zip the resulting `test.db` directory as `centroid-rust-warehouse.zip` at the
 root of Java's `paimon-vector/src/test/resources`.
 

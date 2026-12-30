@@ -51,8 +51,7 @@ impl PyShardTableUpdator {
 #[pymethods]
 impl PyShardTableUpdator {
     fn arrow_reader(&mut self) -> PyResult<PyRecordBatchReader> {
-        self.inner
-            .arrow_reader()
+        paimon::table::internal::shard_arrow_reader(&mut self.inner)
             .map(PyRecordBatchReader::from_stream)
             .map_err(to_py_err)
     }

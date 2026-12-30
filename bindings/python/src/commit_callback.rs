@@ -73,7 +73,7 @@ impl PyCommitCallbackContext {
 
 #[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
-    inner: ManifestEntry,
+    pub(crate) inner: ManifestEntry,
 }
 
 impl From<ManifestEntry> for PyManifestEntry {
@@ -127,7 +127,15 @@ impl PyManifestEntry {
 
 #[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyDataFileMeta {
-    inner: DataFileMeta,
+    pub(crate) inner: DataFileMeta,
+}
+
+pub(crate) fn data_files(files: &[DataFileMeta]) -> Vec<PyDataFileMeta> {
+    files
+        .iter()
+        .cloned()
+        .map(|inner| PyDataFileMeta { inner })
+        .collect()
 }
 
 #[pymethods]

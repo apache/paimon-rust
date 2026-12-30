@@ -18,9 +18,11 @@
 //! BinaryRow: an implementation of InternalRow backed by raw binary bytes,
 //! and BinaryRowBuilder for constructing BinaryRow instances.
 
+use crate::common::decimal::{decode_decimal256, minimal_bytes};
 use crate::spec::murmur_hash::hash_by_words;
-use crate::spec::{DataType, Datum, VariantType};
+use crate::spec::{DataType, Datum, DecimalType, VariantType};
 use arrow_array::RecordBatch;
+use arrow_buffer::i256;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -62,6 +64,17 @@ impl BinaryRow {
 
     pub const fn cal_fix_part_size_in_bytes(arity: i32) -> i32 {
         Self::cal_bit_set_width_in_bytes(arity) + 8 * arity
+    }
+
+    /// Fixed space in the variable part, reserved even for a null field.
+    pub(crate) fn reserved_bytes(data_type: &DataType) -> usize {
+        match data_type {
+            DataType::Decimal(decimal) if decimal.is_wide() => 32,
+            DataType::Decimal(decimal) if decimal.precision() > 18 => 16,
+            DataType::Timestamp(timestamp) if timestamp.precision() > 3 => 8,
+            DataType::LocalZonedTimestamp(timestamp) if timestamp.precision() > 3 => 8,
+            _ => 0,
+        }
     }
 
     pub const fn new(arity: i32) -> Self {
@@ -273,23 +286,39 @@ impl BinaryRow {
         })
     }
 
+    pub(crate) fn get_decimal(&self, pos: usize, ty: &DecimalType) -> crate::Result<Datum> {
+        if ty.is_wide() {
+            Ok(Datum::Decimal256 {
+                unscaled: self.get_decimal256_unscaled(pos)?,
+                precision: ty.precision(),
+                scale: ty.scale(),
+            })
+        } else {
+            Ok(Datum::Decimal {
+                unscaled: self.get_decimal_unscaled(pos, ty.precision())?,
+                precision: ty.precision(),
+                scale: ty.scale(),
+            })
+        }
+    }
+
+    pub(crate) fn get_decimal256_unscaled(&self, pos: usize) -> crate::Result<i256> {
+        decode_decimal256(self.get_binary(pos)?).ok_or_else(|| crate::Error::DataInvalid {
+            message: format!("BinaryRow: invalid Decimal256 bytes at pos {pos}"),
+            source: None,
+        })
+    }
+
     pub(crate) fn get_decimal_unscaled(&self, pos: usize, precision: u32) -> crate::Result<i128> {
         if precision <= 18 {
             Ok(self.get_long(pos)? as i128)
         } else {
-            let bytes = self.get_binary(pos)?;
-            if bytes.is_empty() {
-                return Err(crate::Error::UnexpectedError {
-                    message: format!("BinaryRow: empty bytes for non-compact Decimal at pos {pos}"),
+            self.get_decimal256_unscaled(pos)?
+                .to_i128()
+                .ok_or_else(|| crate::Error::DataInvalid {
+                    message: format!("BinaryRow: Decimal at pos {pos} exceeds i128"),
                     source: None,
-                });
-            }
-            let negative = bytes[0] & 0x80 != 0;
-            let mut val: i128 = if negative { -1 } else { 0 };
-            for &b in bytes {
-                val = (val << 8) | (b as i128);
-            }
-            Ok(val)
+                })
         }
     }
 
@@ -356,14 +385,7 @@ impl BinaryRow {
                 let (value, metadata) = decode_variant_bytes(self.get_binary(pos)?)?;
                 Datum::Variant { value, metadata }
             }
-            DataType::Decimal(dt) => {
-                let unscaled = self.get_decimal_unscaled(pos, dt.precision())?;
-                Datum::Decimal {
-                    unscaled,
-                    precision: dt.precision(),
-                    scale: dt.scale(),
-                }
-            }
+            DataType::Decimal(dt) => self.get_decimal(pos, dt)?,
             DataType::Timestamp(ts) => {
                 let (millis, nanos) = self.get_timestamp_raw(pos, ts.precision())?;
                 Datum::Timestamp { millis, nanos }
@@ -482,12 +504,10 @@ impl BinaryRowBuilder {
     /// for later updates, and that storage participates in the row hash.
     pub fn write_null(&mut self, pos: usize, data_type: &DataType) {
         self.set_null_at(pos);
-        let reserved = match data_type {
-            DataType::Decimal(decimal) if decimal.precision() > 18 => 16,
-            DataType::Timestamp(timestamp) if timestamp.precision() > 3 => 8,
-            DataType::LocalZonedTimestamp(timestamp) if timestamp.precision() > 3 => 8,
-            _ => return,
-        };
+        let reserved = BinaryRow::reserved_bytes(data_type);
+        if reserved == 0 {
+            return;
+        }
         let variable_offset = self.data.len();
         self.data.resize(variable_offset + reserved, 0);
         self.write_long(pos, ((variable_offset as u64) << 32) as i64);
@@ -583,36 +603,22 @@ impl BinaryRowBuilder {
         self.write_long(pos, unscaled);
     }
 
-    /// Write a non-compact Decimal (precision > 18) as big-endian two's complement bytes.
-    ///
-    /// Always reserves 16 bytes in the variable-length part, zero-filling whatever
-    /// the minimal form does not use, and stores the minimal length in the fixed
-    /// part. This is Java `AbstractBinaryWriter#writeDecimal`, which does
-    /// `ensureCapacity(16)`, zeroes both 8-byte halves and advances the cursor by
-    /// 16 unconditionally. Reserving only a multiple of 8 would diverge from that
-    /// byte image whenever the minimal form fits in 8 bytes, and `hash_code`
-    /// hashes the whole buffer, so the row would hash -- and bucket -- differently
-    /// than in Java.
+    /// Match AbstractBinaryWriter.writeDecimal. The whole slot participates
+    /// in the row hash, while the fixed part stores only the minimal length.
     pub fn write_decimal_var_len(&mut self, pos: usize, unscaled: i128) {
-        const RESERVED_BYTES: usize = 16;
-        let be_bytes = unscaled.to_be_bytes();
-        let mut start = 0;
-        while start < 15 {
-            let b = be_bytes[start];
-            let next = be_bytes[start + 1];
-            if (b == 0x00 && next & 0x80 == 0) || (b == 0xFF && next & 0x80 != 0) {
-                start += 1;
-            } else {
-                break;
-            }
-        }
-        let minimal = &be_bytes[start..];
+        self.write_decimal_bytes(pos, &unscaled.to_be_bytes());
+    }
 
+    pub fn write_decimal256(&mut self, pos: usize, unscaled: i256) {
+        self.write_decimal_bytes(pos, &unscaled.to_be_bytes());
+    }
+
+    fn write_decimal_bytes(&mut self, pos: usize, bytes: &[u8]) {
+        let minimal = minimal_bytes(bytes);
         let var_offset = self.data.len();
         self.data.extend_from_slice(minimal);
         let len = minimal.len();
-        self.data
-            .extend(std::iter::repeat_n(0u8, RESERVED_BYTES - len));
+        self.data.resize(var_offset + bytes.len(), 0);
         let encoded = ((var_offset as u64) << 32) | (len as u64);
         let offset = self.field_offset(pos);
         self.data[offset..offset + 8].copy_from_slice(&encoded.to_le_bytes());
@@ -698,6 +704,7 @@ impl BinaryRowBuilder {
                     self.write_decimal_var_len(pos, *unscaled);
                 }
             }
+            Datum::Decimal256 { unscaled, .. } => self.write_decimal256(pos, *unscaled),
             Datum::String(s) => {
                 if s.len() <= 7 {
                     self.write_string_inline(pos, s);
@@ -1139,6 +1146,17 @@ pub(crate) fn extract_datum_from_array(
                 .ok_or_else(|| type_mismatch_err("Time", col_idx))?;
             Datum::Time(arr.value(row_idx))
         }
+        DataType::Decimal(d) if d.is_wide() => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<arrow_array::Decimal256Array>()
+                .ok_or_else(|| type_mismatch_err("Decimal256", col_idx))?;
+            Datum::Decimal256 {
+                unscaled: arr.value(row_idx),
+                precision: d.precision(),
+                scale: d.scale(),
+            }
+        }
         DataType::Decimal(d) => {
             let arr = col
                 .as_any()
@@ -1383,6 +1401,7 @@ enum TypedColumn<'a> {
     LargeUtf8(&'a arrow_array::LargeStringArray),
     Date32(&'a arrow_array::Date32Array),
     Time32Ms(&'a arrow_array::Time32MillisecondArray),
+    Decimal256(&'a arrow_array::Decimal256Array),
     Decimal128(&'a arrow_array::Decimal128Array, u32, u32), // (array, precision, scale)
     Binary(&'a arrow_array::BinaryArray),
     Variant(&'a arrow_array::StructArray),
@@ -1471,6 +1490,11 @@ fn downcast_columns<'a>(
                     col.as_any()
                         .downcast_ref()
                         .ok_or_else(|| type_mismatch_err("Time", col_idx))?,
+                ),
+                DataType::Decimal(d) if d.is_wide() => TypedColumn::Decimal256(
+                    col.as_any()
+                        .downcast_ref()
+                        .ok_or_else(|| type_mismatch_err("Decimal256", col_idx))?,
                 ),
                 DataType::Decimal(d) => TypedColumn::Decimal128(
                     col.as_any()
@@ -1672,6 +1696,13 @@ fn write_typed_value(
                 builder.set_null_at(pos);
             } else {
                 builder.write_int(pos, arr.value(row_idx));
+            }
+        }
+        TypedColumn::Decimal256(arr) => {
+            if arr.is_null(row_idx) {
+                builder.write_null(pos, data_type);
+            } else {
+                builder.write_decimal256(pos, arr.value(row_idx));
             }
         }
         TypedColumn::Decimal128(arr, precision, _scale) => {
@@ -2245,6 +2276,51 @@ mod tests {
     }
 
     #[test]
+    fn decimal256_matches_java_binary_row_slots() {
+        let wide = DataType::Decimal(DecimalType::new(76, 38).unwrap());
+        let max = "9".repeat(76).parse::<i256>().unwrap();
+        let mut builder = BinaryRowBuilder::new(4);
+        builder.write_decimal256(0, max);
+        builder.write_null(1, &DataType::Decimal(DecimalType::new(39, 0).unwrap()));
+        builder.write_decimal256(2, -max);
+        builder.write_decimal_var_len(3, 123);
+        let row = builder.build();
+        assert_eq!(row.data().len(), 40 + 3 * 32 + 16);
+        assert_eq!(row.get_long(1).unwrap(), 72_i64 << 32);
+        assert!(row.is_null_at(1));
+        assert_eq!(&row.data()[40..72], &max.to_be_bytes());
+        assert_eq!(&row.data()[72..104], &[0; 32]);
+        assert_eq!(&row.data()[104..136], &(-max).to_be_bytes());
+        assert_eq!(row.get_long(3).unwrap(), (136_i64 << 32) | 1);
+        assert_eq!(
+            row.get_datum(2, &wide).unwrap(),
+            Some(Datum::Decimal256 {
+                unscaled: -max,
+                precision: 76,
+                scale: 38
+            })
+        );
+
+        for (n, bytes) in [
+            (-128, vec![128]),
+            (-129, vec![255, 127]),
+            (128, vec![0, 128]),
+            (0, vec![0]),
+        ] {
+            let value = Datum::Decimal256 {
+                unscaled: i256::from(n),
+                precision: 76,
+                scale: 38,
+            };
+            let row = BinaryRow::from_datums(&[(Some(&value), &wide)]);
+            assert_eq!(row.get_binary(0).unwrap(), bytes);
+            assert_eq!(row.data().len(), 48);
+            assert!(row.data()[16 + bytes.len()..].iter().all(|b| *b == 0));
+            assert_eq!(row.get_datum(0, &wide).unwrap(), Some(value));
+        }
+    }
+
+    #[test]
     fn test_get_decimal_var_len() {
         let mut builder = BinaryRowBuilder::new(2);
         let large_pos: i128 = 10_000_000_000_000_000_000;
@@ -2257,7 +2333,7 @@ mod tests {
         assert_eq!(row.get_decimal_unscaled(1, 20).unwrap(), large_neg);
     }
 
-    /// Java reserves 16 bytes for every non-compact Decimal regardless of how few
+    /// Java reserves 16 bytes for a 19–38 digit Decimal regardless of how few
     /// bytes the unscaled value needs (`AbstractBinaryWriter#writeDecimal`:
     /// `ensureCapacity(16)`, zero both halves, `cursor += 16`). Reserving only a
     /// multiple of 8 makes the byte image diverge whenever the minimal form fits

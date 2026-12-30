@@ -21,6 +21,19 @@
 
 This project builds the Rust-powered core for [PyPaimon](https://paimon.apache.org/docs/master/pypaimon/) while also providing DataFusion integration for querying Paimon tables.
 
+## PyPaimon Compatibility
+
+Install matching `pypaimon` and `pypaimon-rust` releases together.
+`pypaimon-rust` 0.7.0+ appends the nullable `scan_snapshot_id` column to
+unprojected `$table_indexes` system-table reads. All native `$table_indexes`
+reads through `pypaimon` (including both filesystem and REST catalogs)
+require a `pypaimon` client that projects the declared columns before reading
+(Apache Paimon PR #12270). Older `pypaimon` clients that cast the whole
+unprojected batch and whose dependency range permits newer `pypaimon-rust`
+wheels without an upper bound (such as `pypaimon-rust>=0.5.0` or
+`pypaimon-rust>=0.6.0rc2`) should pin `pypaimon-rust<0.7.0` or upgrade
+`pypaimon` alongside `pypaimon-rust`.
+
 ## Usage
 
 Import native catalog, table, read, write and search APIs directly from
@@ -130,7 +143,16 @@ limit, option and filter changes affect later `route.execute()` calls. All
 returned routes keep the snapshot captured by `route_builders()`, including
 a captured empty table, even if later writes publish a newer snapshot.
 
+Use `table.new_system_read("physical_files_size").read()` to count manifest,
+data and index files and their bytes on storage, including files outside the
+current snapshot. This reads the storage inventory for the table.
+
 ### Native Read / Write
+
+`table.new_system_read("audit_log")` exposes current-state rows with their
+`rowkind`. The batch `binlog` view wraps each data column in a singleton array
+and keeps `rowkind` and the optional sequence number scalar. Use `with_limit`
+to bound the materialized result.
 
 Beyond SQL, you can use the lower-level read and write APIs directly from Python.
 Time travel is supported via the `options` dict on `new_read_builder`.
@@ -157,11 +179,8 @@ scan = read_builder.new_scan()
 plan = scan.plan()
 batches = read_builder.new_read().read(plan.splits())
 
-# Core schedules a bounded set of split readers and owns their global limit.
-# Set ordered=True to retain the supplied split order. The default emits
-# whichever split group is ready first. Ordered parallel reads disable background
-# Parquet row-group prefetch; split workers still read concurrently.
-reader = read_builder.new_read().read_arrow(plan.splits(), parallelism=4, ordered=False)
+# Stream batches instead of collecting them all.
+reader = read_builder.new_read().read_arrow(plan.splits())
 try:
     for batch in reader:
         print(batch)
@@ -194,12 +213,71 @@ print(f"\nRead: {batches_tt[0].num_rows} rows")
 print(batches_tt[0])
 ```
 
-Parallel BLOB reads with known sizes share a `read.blob.output.max-buffered-bytes`
-budget (default 512 MiB per available core, capped at 4 GiB). Pure unknown-size
-groups retain split concurrency unless this option is explicitly set, which
-makes them run alone. Known-size BLOBs remain budgeted when grouped with
-unknown-size splits. Oversized groups also run alone. Decoder memory and
-caller-held batches are excluded; descriptor reads are unaffected.
+### Split parallelism
+
+By default, `read()` and `read_arrow()` use one worker except for eligible
+filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
+Set `parallelism` to override the worker count and `ordered=True` to preserve
+split order.
+
+Known-size BLOBs share `read.blob.output.max-buffered-bytes` (512 MiB per
+available core, up to 4 GiB). Oversized groups run alone. Setting the budget
+explicitly also isolates groups with only unknown sizes. The budget excludes
+descriptors, decoder memory and batches held by the caller.
+
+### Cache BLOB locations for repeated sampling
+
+For an unfiltered, row-tracked Data Evolution read, project one managed BLOB
+and any scalar columns. Use the same disjoint splits for the index and subsequent
+position lookups. The cache keeps scalar values and a nullable BLOB location
+with a dictionary-encoded file path, byte offset and length. It raises
+`MemoryError` if the Arrow table exceeds `max_bytes`.
+
+```python
+from pypaimon_rust import RowIdReadIndex
+
+builder = table.new_read_builder().with_projection(["id", "image"])
+index = RowIdReadIndex(builder.new_scan().plan().splits())
+cached = builder.new_read().preload_blob_descriptors(index, max_bytes=64 * 1024 * 1024)
+refs = cached.take([2, 0, 2])["image"].to_pylist()
+ranges = [(r["file"], r["offset"], r["length"]) for r in refs if r is not None]
+payloads = iter(table.file_io().read_ranges(ranges))
+images = [None if ref is None else bytes(next(payloads)) for ref in refs]
+```
+
+### Fetch BLOBs by descriptor
+
+Both methods accept an optional positive `parallelism` to limit concurrent
+storage requests independently of the byte budget.
+
+Pass non-null serialized descriptors. `read_blobs()` returns all payloads in input
+order. `stream_blobs()` returns a `BlobBatchReader` that yields batches as reads
+finish, with the original input indices.
+
+```python
+from contextlib import closing
+
+with closing(table.file_io().stream_blobs(descriptors)) as batches:
+    for indices, images in batches:
+        for i, image in zip(indices, images):
+            process(i, image)
+```
+
+`max_buffered_bytes` defaults to 512 MiB for in-flight and queued payloads.
+Oversized payloads run alone. Open-ended ranges share one size lookup per URI.
+After `fork()`, create a new reader in the child process.
+
+For an Arrow binary column, pass it directly to `table.file_io().read_blobs(column)`.
+Tagged BLOB and video-frame descriptors are fetched from storage. Inline bytes
+and nulls are returned unchanged. Pass a list of arrays to coalesce reads across
+columns and receive one flat list in column order.
+
+Use `data.blob_locations(column)` for scheduling by file and offset. Inline bytes
+and nulls have no location. For a known descriptor column, including legacy v0/v1
+descriptors without headers, use `data.deserialize_blob_descriptors(column)`.
+Both return Arrow structs with a dictionary-encoded file, offset and length that
+`FileIO.read_blobs()` can consume directly.
 
 ### Scan statistics
 
@@ -216,6 +294,17 @@ record the work performed; skipped entries are not decoded to reconstruct totals
 Combined incremental scans expose
 the same API for their selected Delta or Changelog window. Snapshot metadata is
 available from `plan.snapshot_id()`.
+
+### Data Evolution snapshot differences
+
+`builder.new_incremental_scan(1, 5, "diff").plan()` selects rows inserted or
+changed between snapshots 1 and 5 that are still visible at snapshot 5.
+The equivalent read options are `incremental-between=1,5` and
+`incremental-between-scan-mode=diff`. Planning compares all data columns in
+changed file groups by row ID before applying the requested projection, filter
+or limit. This can read data during planning. Deleted rows and updates reverted
+by the end snapshot are omitted. The returned splits carry the selected row
+ranges and can be serialized like ordinary indexed splits.
 
 ### Captured row-ID routing
 
@@ -549,28 +638,50 @@ UUID, including for REST external tables. For filesystem tables it joins the
 full table name and the earliest schema file's modification time in milliseconds
 with a dot, matching Java `AbstractFileStoreTable.uuid()`.
 
+Use `catalog.options()` to obtain the effective settings, including defaults and
+overrides returned by a REST server. A worker that unpickles the catalog reuses
+these settings without a second configuration request. The settings can contain
+credentials. Keep them out of logs.
+
 Use `catalog.list_partitions_paged(identifier)` for partition metadata, including
 the bucket count and last file creation time. A filesystem catalog returns one
 page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
 the catalog manages the table's partitions.
 
-A REST client that needs to inspect table type, path or audit fields can use a
-single metadata request before choosing its table implementation.
+A REST catalog returns a table from a single lookup by name or ID. The
+resolved schema includes the registration path, audit fields and any branch
+name. Use `table.uuid()` and `table.is_external()` for registration identity
+and storage ownership. Iceberg and Lance tables expose their metadata but
+require their own engine for reads and writes.
 
 ```python
-response = catalog.get_table_response(("db", "events"))
-table = catalog.table_from_rest_response(("db", "events"), response)
+import pickle
+
+table = catalog.get_table(("db", "events"))  # or catalog.get_table_by_id(table_id)
+payload = pickle.dumps(table.copy({"read.batch-size": "256"}))
+
+# On the worker
+restored = pickle.loads(payload)
 ```
 
-The returned table keeps the catalog's REST client, FileIO, tag cache and token
-refresh path. `initial_data_token=(properties, expires_at_millis)` lets a client
-reuse a valid data token. `rest_options()` returns the effective properties after
-server configuration. Use `config_required=False` with those merged properties
-when recreating a worker's catalog.
+Pickling a table captures its resolved schema, location, identity, branch and
+read options. Tables serialized together share their catalog in the worker.
+The worker opens new clients and FileIO without fetching the table or the
+catalog configuration again. A valid data token can be reused until refresh.
+Treat pickles as sensitive because they can contain credentials. Only load
+pickles from trusted sources.
 
-For a filesystem table, `catalog.table_from_resolved_schema(identifier, location,
-schema_json, branch=None)` restores the captured schema using that catalog's
-FileIO. Catalog DDL, pagination, partitions, snapshots, permissions, policies,
+Use the same resolved table for reads, writes and commits. OSS write builders
+reuse the table's storage backend and credentials, including Jindo and OSS C++.
+Install a write-capable JindoSDK or the ABI v3 C++ bridge on each worker that
+uses it. Set `fs.oss.impl=legacy` to select OpenDAL's built-in OSS service.
+
+`catalog.table_from_resolved_schema(identifier, location, schema_json, branch=None)`
+restores a captured schema. Filesystem catalogs reuse their FileIO directly.
+REST and Hive catalogs load the source table, verify its location and resolve
+the requested branch before applying the schema.
+
+Catalog DDL, pagination, partitions, snapshots, permissions, policies,
 functions and persistent SQL views delegate to core. See the
 [Python type definitions](python/pypaimon_rust/__init__.pyi) for signatures
 and the JSON parameters of the Java REST objects.
@@ -618,8 +729,7 @@ credential scope and action headers as Java. GET requests retry HTTP 429/503 up
 to five times and honor Retry-After; branch mutations are sent once and ignore
 successful response payloads.
 
-`PaimonCatalog(options, config_required=False)` reuses already resolved REST
-options without fetching `/config` again. Branch operation failures raise
+Branch operation failures raise
 `CatalogError`, a `ValueError` subclass with `code`, `resource_type`,
 `resource_name` and `message` attributes. `code=0` identifies transport or
 response-decoding failures without an HTTP error status. Malformed identifiers

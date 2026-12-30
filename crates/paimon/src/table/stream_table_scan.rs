@@ -25,11 +25,14 @@ use std::collections::HashMap;
 
 /// Continuous table scan. `checkpoint` is the next snapshot to consume.
 ///
-/// Without a checkpoint or consumer progress, the first plan resolves its
-/// start from `scan.mode`; every plan still validates the scan options. A
+/// Without a checkpoint, the first plan resumes from consumer progress unless
+/// `consumer.ignore-progress` is true. If progress is absent or ignored, it
+/// starts from `scan.mode`. Every plan still validates the scan options. A
 /// full state holds the merged live rows of its snapshot as inserts. Follow-up
 /// plans keep the physical events of APPEND deltas when no changelog producer
-/// is configured, or of changelogs otherwise. Empty follow-up plans and
+/// is configured, or of changelogs otherwise. Changelog follow-ups can
+/// resume from retained changelogs after snapshot expiration unless append
+/// overwrites are streamed. Empty follow-up plans and
 /// irrelevant commits are skipped, as in Java. `None` means there is no
 /// available next snapshot; clients can poll.
 /// Progress is persisted only by an explicit `notify_checkpoint_complete`.
@@ -156,19 +159,19 @@ fn incremental_in_streaming() -> Error {
 impl StreamTableScan {
     pub(super) fn new(scan: TableScan<'_>) -> Result<Self> {
         let mut scan = scan.into_owned_paimon_scan()?;
-        let options = CoreOptions::new(scan.snapshot_table().schema().options());
+        let options = CoreOptions::new(scan.paimon_table().schema().options());
         let producer = options.try_changelog_producer()?;
         let follow_up_mode = if producer == ChangelogProducer::None {
             SnapshotScanMode::Delta
         } else {
             SnapshotScanMode::Changelog
         };
-        let stream_append_overwrite = streams_append_overwrite(scan.snapshot_table().schema());
+        let stream_append_overwrite = streams_append_overwrite(scan.paimon_table().schema());
         if options.bucket() == -2 && producer != ChangelogProducer::None {
             scan = scan.only_read_snapshot_real_buckets();
         }
         let consumer_id = scan
-            .snapshot_table()
+            .paimon_table()
             .schema()
             .options()
             .get("consumer-id")
@@ -188,7 +191,8 @@ impl StreamTableScan {
         })
     }
 
-    /// Set the consumer whose acknowledged checkpoint will be restored.
+    /// Set the consumer for checkpoint acknowledgements and, unless
+    /// `consumer.ignore-progress` is true, startup progress.
     pub fn with_consumer_id(&mut self, consumer_id: impl Into<String>) -> Result<&mut Self> {
         let consumer_id = consumer_id.into();
         super::ConsumerManager::validate_consumer_id(&consumer_id)?;
@@ -220,7 +224,8 @@ impl StreamTableScan {
         self.watermark
     }
 
-    /// Restore the next snapshot to consume. `None` resets to the configured starting position, including consumer progress.
+    /// Restore the next snapshot to consume. `None` restarts from consumer
+    /// progress or, if it is absent or ignored, from `scan.mode`.
     pub fn restore(&mut self, next_snapshot_id: Option<i64>) -> Result<()> {
         if next_snapshot_id.is_some_and(|id| id < 1) {
             return Err(Error::DataInvalid {
@@ -239,23 +244,31 @@ impl StreamTableScan {
         let scan = self.scan.authorize_snapshot_read().await?;
         if self.next_snapshot_id.is_none() && !self.consumer_restored {
             if let Some(consumer_id) = &self.consumer_id {
-                let next = self
+                if !self
                     .scan
-                    .snapshot_table()
-                    .consumer_manager()
-                    .get(consumer_id)
-                    .await?;
-                if let Some(next) = next {
-                    log::info!(
-                        "Stream scan of {} resumes consumer '{consumer_id}' at snapshot {next}",
-                        self.scan.snapshot_table().identifier().full_name()
-                    );
-                    self.restore(Some(next))?;
+                    .paimon_table()
+                    .schema()
+                    .core_options()
+                    .consumer_ignore_progress()?
+                {
+                    let next = self
+                        .scan
+                        .paimon_table()
+                        .consumer_manager()
+                        .get(consumer_id)
+                        .await?;
+                    if let Some(next) = next {
+                        log::info!(
+                            "Stream scan of {} resumes consumer '{consumer_id}' at snapshot {next}",
+                            self.scan.paimon_table().identifier().full_name()
+                        );
+                        self.restore(Some(next))?;
+                    }
                 }
             }
             self.consumer_restored = true;
         }
-        let manager = self.scan.snapshot_table().snapshot_manager();
+        let manager = self.scan.paimon_table().snapshot_manager();
         if self.next_snapshot_id.is_none() {
             match self.starting_position(&manager).await? {
                 None => return Ok(None),
@@ -273,30 +286,36 @@ impl StreamTableScan {
             }
         }
         let mode = self.follow_up_mode;
+        let changelogs = (mode == SnapshotScanMode::Changelog && !self.stream_append_overwrite)
+            .then(|| self.scan.paimon_table().changelog_manager());
         loop {
             let id = self.next_snapshot_id.expect("initial phase completed");
             let snapshot = match manager.get_snapshot(id).await {
-                Ok(snapshot) => snapshot,
-                Err(Error::SnapshotNotExist { .. }) => {
-                    // Like NextSnapshotFetcher, wait for publication but detect
-                    // expired checkpoints / recreated tables periodically.
-                    self.missing_snapshot_polls += 1;
-                    if self.missing_snapshot_polls.is_multiple_of(16) {
-                        let earliest = manager.earliest_snapshot_id().await?;
-                        let latest = manager.get_latest_snapshot_id().await?;
-                        if earliest.is_some_and(|first| first > id)
-                            || latest.is_some_and(|last| id > last + 1)
-                            || (latest.is_none() && id > 1)
-                        {
-                            return Err(Error::DataInvalid {
-                                message: format!("stream checkpoint {id} is outside the available snapshots {earliest:?}..{latest:?}"),
-                                source: None,
-                            });
-                        }
-                    }
-                    return Ok(None);
-                }
+                Ok(snapshot) => Some(snapshot),
+                Err(Error::SnapshotNotExist { .. }) => match &changelogs {
+                    Some(changelogs) => changelogs.get(id).await?,
+                    None => None,
+                },
                 Err(error) => return Err(error),
+            };
+            let Some(snapshot) = snapshot else {
+                // Like NextSnapshotFetcher, wait for publication but detect
+                // expired checkpoints / recreated tables periodically.
+                self.missing_snapshot_polls += 1;
+                if self.missing_snapshot_polls.is_multiple_of(16) {
+                    let earliest = manager.earliest_snapshot_id().await?;
+                    let latest = manager.get_latest_snapshot_id().await?;
+                    if earliest.is_some_and(|first| first > id)
+                        || latest.is_some_and(|last| id > last + 1)
+                        || (latest.is_none() && id > 1)
+                    {
+                        return Err(Error::DataInvalid {
+                            message: format!("stream checkpoint {id} is outside the available snapshots {earliest:?}..{latest:?}"),
+                            source: None,
+                        });
+                    }
+                }
+                return Ok(None);
             };
             self.missing_snapshot_polls = 0;
             // Java checks overwrite commits before the follow-up scanner.
@@ -333,7 +352,7 @@ impl StreamTableScan {
         &self,
         manager: &SnapshotManager,
     ) -> Result<Option<StartingPosition>> {
-        let table = self.scan.snapshot_table();
+        let table = self.scan.paimon_table();
         let startup = StartupMode::resolve(table.schema().options())?;
         let position = match startup {
             StartupMode::LatestFull => manager
@@ -385,7 +404,7 @@ impl StreamTableScan {
         snapshot: Snapshot,
         mut scan: TableScan<'static>,
     ) -> Result<Plan> {
-        let table = scan.snapshot_table().clone();
+        let table = scan.paimon_table().clone();
         let options = table.schema().options();
         let parse = |key, default| -> Result<i32> {
             options
@@ -400,7 +419,7 @@ impl StreamTableScan {
         };
         match self
             .scan
-            .snapshot_table()
+            .paimon_table()
             .schema()
             .core_options()
             .try_changelog_producer()?
@@ -428,10 +447,11 @@ impl StreamTableScan {
     }
 
     /// Acknowledge a checkpoint after the caller has processed its plan.
+    /// The configured consumer records it even when `consumer.ignore-progress` is true.
     pub async fn notify_checkpoint_complete(&self, next_snapshot: Option<i64>) -> Result<()> {
         if let (Some(consumer_id), Some(next)) = (&self.consumer_id, next_snapshot) {
             self.scan
-                .snapshot_table()
+                .paimon_table()
                 .consumer_manager()
                 .reset(consumer_id, next)
                 .await?;

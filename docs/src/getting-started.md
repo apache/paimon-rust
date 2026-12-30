@@ -45,7 +45,7 @@ Available storage features:
 | `storage-s3`     | Amazon S3        |
 | `storage-oss`    | Alibaba Cloud OSS|
 | `storage-jindo`  | Alibaba Cloud OSS through JindoSDK |
-| `storage-oss-cpp` | Alibaba Cloud OSS through C++ SDK v2 (read-only) |
+| `storage-oss-cpp` | Alibaba Cloud OSS through C++ SDK v2 |
 | `storage-cos`    | Tencent Cloud COS |
 | `storage-azdls`  | Azure Data Lake Storage Gen2 |
 | `storage-obs`    | Huawei Cloud OBS |
@@ -148,6 +148,17 @@ of at most a quarter of the limit and closes the row group once its encoded size
 reaches the limit, so large or skewed batches stay close to it. These options
 affect new writes only.
 
+## Decimal precision
+
+`DECIMAL(p, s)` accepts 1 to 76 digits of precision and a scale from 0 to
+`p`. Rust uses Arrow `Decimal128Array` through precision 38 and
+`Decimal256Array` for precisions 39 to 76. Parquet, Avro and ROW support
+the full range. ORC cannot store decimals above precision 38.
+
+Use the column's declared precision and scale for writes, keys and partition
+values. Use `Datum::Decimal` through precision 38 and `Datum::Decimal256`
+above it. Hive bucket hashing supports decimal keys up to precision 38.
+
 ## Map and Multiset Arrow Values
 
 Paimon schemas can declare nullable MAP keys. Rust reads and writes MAP and
@@ -232,6 +243,15 @@ exception. Explicit commit `abort` deletes newly written files only when the cal
 knows those messages are uncommitted and will never be submitted. Never call it
 when the Paimon Table commit outcome is unknown: publication can succeed even when
 its response fails.
+
+Set `commit.discard-duplicate-files=true` to skip data files already active in
+the latest snapshot during an APPEND. This option defaults to `false`. Each
+attempt checks file identifiers in the affected partitions, so a retry can
+skip files published by another writer and still append the remaining files.
+If all submitted data files are already active, the append still publishes a
+snapshot with zero added rows.
+Two files with the same name in different partitions or buckets are distinct.
+The option does not deduplicate rows or change overwrite and compaction commits.
 
 Snapshot publication never replaces an existing snapshot. The built-in local
 filesystem stages a complete file before publishing it without replacement;
@@ -360,6 +380,20 @@ options.set(CatalogOptions::WAREHOUSE, "my_warehouse");
 let catalog = CatalogFactory::create(options).await?;
 ```
 
+Enable the `hive` feature to read Paimon tables registered in a Hive Metastore over plain Thrift.
+Use `location-in-properties=true` when Hive stores the path in `paimon_location`.
+Use `table$branch_dev` to read the `dev` branch. Primary/fallback scans are unsupported.
+Hive cannot resolve BLOB views. Set `blob-view.resolve.enabled=false` on the table to read references.
+Hive catalog DDL is unsupported. Use read-only storage credentials to prevent writes through returned tables.
+
+```rust
+let mut options = Options::new();
+options.set("metastore", "hive");
+options.set("uri", "thrift://hms:9083");
+options.set("warehouse", "/path/to/warehouse");
+let catalog = CatalogFactory::create(options).await?;
+```
+
 For a DLF REST catalog on ECS, RAM-role credentials can be rotated automatically:
 
 ```rust
@@ -414,11 +448,11 @@ configured. The same loader and refresh behavior apply. Unset or empty
 environment values are ignored.
 
 With `storage-jindo`, set `fs.oss.impl` to `jindo` to use an installed JindoSDK
-for OSS scan planning. Set `fs.jindo.library.path` unless the library is
+for OSS reads and writes. Set `fs.jindo.library.path` unless the library is
 available through `JINDOSDK_HOME` or `JINDOSDK_LIBRARY_PATH`. The Python binding
-also discovers it from an installed `pyjindosdk` package. This initial
-integration supports object stat, reads, and listings, but not writes, deletes,
-or copies. Jindo reads are limited to 8 concurrent requests per OSS operator by
+also discovers it from an installed `pyjindosdk` package. Writes require the
+Jindo C object and multipart APIs, tested with `pyjindosdk==6.10.4`.
+Jindo reads and writes share a limit of 8 concurrent requests per OSS operator by
 default. Set `fs.jindo.max.concurrent.reads` to a positive integer to tune this
 limit for the available network and JindoSDK connection capacity. JindoSDK state
 initialized before `fork` cannot be reused in the child; use `spawn` or initialize
@@ -426,14 +460,27 @@ Jindo only after worker processes start.
 
 With `storage-oss-cpp`, set `fs.oss.impl=cpp` and
 `fs.oss.cpp.library.path` to the installed bridge library. This experimental
-backend supports stat, reads and listings, with 8 concurrent requests per
-operator by default. OpenDAL remains the default backend.
+backend allows 8 concurrent requests per FileIO by default. Rebuild the bridge
+for write support (ABI v3). ABI v2 remains usable for reads.
 See the [build instructions and options](https://github.com/apache/paimon-rust/tree/main/integrations/oss-cpp).
 
-For OSS writes, set `fs.oss.impl=legacy` on the catalog to select OpenDAL
-explicitly. REST data tokens can still supply and refresh the OSS credentials
-and endpoint. A `jindo` or `cpp` setting in a token cannot replace this explicit
-choice with a read-only backend.
+Both SDKs support single and multipart uploads, conditional creation, directory
+markers, copy and delete. Jindo streams copies through the multipart writer
+because its C copy API cannot verify the final ETag. Both adapters reject
+standalone `.` and `..` path components to keep object keys unambiguous.
+Unfinished multipart writes are aborted on a best-effort basis. Configure a
+bucket lifecycle rule to clean up uploads left by process failures.
+
+For filesystem catalogs the OSS bucket must never
+have had versioning enabled. OSS ignores `x-oss-forbid-overwrite` on buckets
+with enabled or suspended versioning, so they require catalog-managed snapshot
+commits. After an uncertain snapshot write, Paimon reads back the snapshot
+to determine whether publication succeeded. Neither SDK adapter supports
+atomic rename or presigning.
+
+OpenDAL's built-in OSS service remains the default. Set `fs.oss.impl=legacy`
+on the catalog to keep using it even when a REST data token selects `jindo`
+or `cpp`. The token can still supply and refresh OSS credentials and the endpoint.
 
 Supported metastore types:
 

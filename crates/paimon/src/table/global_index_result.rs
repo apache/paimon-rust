@@ -25,13 +25,14 @@ use crate::table::pk_vector_orchestrator::{
 };
 use crate::vector_search::ScoredRowIds;
 use crate::vindex::pkvector::metric::VectorSearchMetric;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 mod read;
 pub use read::GlobalIndexResultReadBuilder;
 
 /// One scored physical row in a primary-key table, in relevance order.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrimaryKeySearchPosition {
     pub partition: BinaryRow,
     pub bucket: i32,
@@ -40,19 +41,21 @@ pub struct PrimaryKeySearchPosition {
     pub score: f32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum GlobalIndexSelection {
     RowRanges(Vec<RowRange>),
     ScoredRowIds(ScoredRowIds),
-    Splits(Vec<DataSplit>),
+    Splits {
+        splits: Vec<DataSplit>,
+        positions: Option<Vec<PrimaryKeySearchPosition>>,
+    },
 }
 
 /// Context retained only by table searches, for ranked reads without re-searching.
 #[derive(Debug, Clone)]
 struct IndexReadContext {
-    table: Arc<Table>,
+    table: Arc<super::SnapshotRead>,
     vector_column: Option<String>,
-    positions: Option<Vec<PrimaryKeySearchPosition>>,
 }
 
 /// An evaluated global-index selection, accepted directly by table scans.
@@ -61,10 +64,12 @@ struct IndexReadContext {
 /// retain physical splits and their source snapshot, as in Java's
 /// `GlobalIndexSplitResult`. Table searches also retain the context needed by
 /// [`new_read_builder`](Self::new_read_builder) to read rows in relevance order.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalIndexResult {
     selection: GlobalIndexSelection,
     snapshot_id: Option<i64>,
+    // Transport selection metadata only. Workers supply their own table and read grants.
+    #[serde(skip)]
     read_context: Option<IndexReadContext>,
 }
 
@@ -87,44 +92,45 @@ impl GlobalIndexResult {
 
     pub fn from_splits(snapshot_id: Option<i64>, splits: Vec<DataSplit>) -> Self {
         Self {
-            selection: GlobalIndexSelection::Splits(splits),
+            selection: GlobalIndexSelection::Splits {
+                splits,
+                positions: None,
+            },
             snapshot_id,
             read_context: None,
         }
     }
 
     pub(super) fn from_row_ids(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         vector_column: String,
         hits: ScoredRowIds,
     ) -> Self {
-        let snapshot_id = table.travel_snapshot().map(|snapshot| snapshot.id());
+        let snapshot_id = table.snapshot().map(|snapshot| snapshot.id());
         Self {
             snapshot_id,
             selection: GlobalIndexSelection::ScoredRowIds(hits),
             read_context: Some(IndexReadContext {
                 table,
                 vector_column: Some(vector_column),
-                positions: None,
             }),
         }
     }
 
-    pub(super) fn from_global_search(table: Arc<Table>, hits: ScoredRowIds) -> Self {
-        let snapshot_id = table.travel_snapshot().map(|snapshot| snapshot.id());
+    pub(super) fn from_global_search(table: Arc<super::SnapshotRead>, hits: ScoredRowIds) -> Self {
+        let snapshot_id = table.snapshot().map(|snapshot| snapshot.id());
         Self {
             snapshot_id,
             selection: GlobalIndexSelection::ScoredRowIds(hits),
             read_context: Some(IndexReadContext {
                 table,
                 vector_column: None,
-                positions: None,
             }),
         }
     }
 
     pub(super) fn from_full_text_primary_key(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         snapshot_id: i64,
         candidates: Vec<super::pk_full_text_read::PrimaryKeyFullTextCandidate>,
         source_splits: &[super::pk_full_text_scan::PrimaryKeyFullTextSearchSplit],
@@ -162,11 +168,16 @@ impl GlobalIndexResult {
             })
             .collect();
         let splits = build_indexed_splits(candidates, source_splits, metric)?;
-        Self::from_indexed_splits(table, snapshot_id, positions, splits)
+        Self::from_indexed_splits(
+            Arc::new(super::SnapshotRead::new(table)),
+            snapshot_id,
+            positions,
+            splits,
+        )
     }
 
     fn from_indexed_splits(
-        table: Arc<Table>,
+        table: Arc<super::SnapshotRead>,
         snapshot_id: i64,
         positions: Vec<PrimaryKeySearchPosition>,
         splits: Vec<PkVectorIndexedSplit>,
@@ -182,12 +193,14 @@ impl GlobalIndexResult {
             })
             .collect::<crate::Result<Vec<_>>>()?;
         Ok(Self {
-            selection: GlobalIndexSelection::Splits(splits),
+            selection: GlobalIndexSelection::Splits {
+                splits,
+                positions: Some(positions),
+            },
             snapshot_id: (snapshot_id != 0).then_some(snapshot_id),
             read_context: Some(IndexReadContext {
                 table,
                 vector_column: None,
-                positions: Some(positions),
             }),
         })
     }
@@ -197,11 +210,22 @@ impl GlobalIndexResult {
         self.snapshot_id
     }
 
+    /// Captured read context for scored rows, when available.
+    pub fn read_snapshot(&self) -> Option<&super::ReadSnapshot> {
+        self.source_read()?.selection.as_ref()
+    }
+
+    pub(super) fn source_read(&self) -> Option<&super::SnapshotRead> {
+        self.read_context
+            .as_ref()
+            .map(|context| context.table.as_ref())
+    }
+
     /// Source table retained by a search. External selections have no read context.
     pub fn table(&self) -> Option<&Table> {
         self.read_context
             .as_ref()
-            .map(|context| context.table.as_ref())
+            .map(|context| context.table.table.as_ref())
     }
 
     /// Number of selected rows (a lower bound for splits with unknown row counts).
@@ -216,9 +240,11 @@ impl GlobalIndexResult {
                 })
             }
             GlobalIndexSelection::ScoredRowIds(hits) => hits.len(),
-            GlobalIndexSelection::Splits(splits) => splits.iter().fold(0usize, |count, split| {
-                count.saturating_add(usize::try_from(split.row_count()).unwrap_or(usize::MAX))
-            }),
+            GlobalIndexSelection::Splits { splits, .. } => {
+                splits.iter().fold(0usize, |count, split| {
+                    count.saturating_add(usize::try_from(split.row_count()).unwrap_or(usize::MAX))
+                })
+            }
         }
     }
 
@@ -243,26 +269,29 @@ impl GlobalIndexResult {
 
     /// Scored physical positions in relevance order, available on PK search results.
     pub fn positions(&self) -> crate::Result<&[PrimaryKeySearchPosition]> {
-        if !self.is_split_result() {
-            return Err(crate::Error::Unsupported {
+        match &self.selection {
+            GlobalIndexSelection::Splits { positions, .. } => {
+                positions
+                    .as_deref()
+                    .ok_or_else(|| {
+                        crate::Error::Unsupported {
+                    message:
+                        "Ranked physical positions are only available on primary-key search results"
+                            .into(),
+                }
+                    })
+            }
+            _ => Err(crate::Error::Unsupported {
                 message: "Global row-ID results use global row IDs, not primary-key file positions"
                     .into(),
-            });
+            }),
         }
-        self.read_context
-            .as_ref()
-            .and_then(|context| context.positions.as_deref())
-            .ok_or_else(|| crate::Error::Unsupported {
-                message:
-                    "Ranked physical positions are only available on primary-key search results"
-                        .into(),
-            })
     }
 
     /// Snapshot-scoped PK selections, including ranges and aligned scores.
     pub fn splits(&self) -> crate::Result<&[DataSplit]> {
         match &self.selection {
-            GlobalIndexSelection::Splits(splits) => Ok(splits),
+            GlobalIndexSelection::Splits { splits, .. } => Ok(splits),
             _ => Err(crate::Error::Unsupported {
                 message: "Global row-ID results do not carry primary-key indexed splits".into(),
             }),
@@ -278,7 +307,7 @@ impl GlobalIndexResult {
     }
 
     pub(super) fn is_split_result(&self) -> bool {
-        matches!(self.selection, GlobalIndexSelection::Splits(_))
+        matches!(self.selection, GlobalIndexSelection::Splits { .. })
     }
 
     fn indexed_splits(&self) -> crate::Result<Vec<PkVectorIndexedSplit>> {
@@ -310,7 +339,7 @@ impl GlobalIndexResult {
     pub(crate) fn row_ranges(&self) -> crate::Result<Option<Vec<RowRange>>> {
         match &self.selection {
             GlobalIndexSelection::RowRanges(ranges) => Ok(Some(merge_row_ranges(ranges.clone()))),
-            GlobalIndexSelection::Splits(_) => Ok(None),
+            GlobalIndexSelection::Splits { .. } => Ok(None),
             GlobalIndexSelection::ScoredRowIds(hits) => {
                 if hits.row_ids.len() != hits.scores.len() {
                     return Err(crate::Error::DataInvalid {

@@ -18,7 +18,9 @@
 //! Java full-text scalar coverage and exact candidate refinement.
 
 use super::*;
-use crate::table::global_index_scanner::GlobalIndexScanner;
+use crate::table::global_index_scanner::{
+    normalize_scan_index_type, scalar_search_field_id, GlobalIndexScanner,
+};
 use crate::table::global_index_schema::GlobalIndexSchema;
 use crate::table::global_index_search_filter::matching_row_ids_for_filter;
 use crate::table::global_index_types::normalize_queryable_global_index_type;
@@ -100,10 +102,14 @@ pub(super) async fn matching_rows(
     })?;
     // The caller has already selected which ranges Java permits reading. A
     // candidate refinement must not lose rows to scalar FAST pruning again.
-    let table = table.copy_with_options(HashMap::from([(
+    let options = table.copy_with_options(HashMap::from([(
         "scalar-index.search-mode".into(),
         "full".into(),
     )]));
+    let table = crate::table::SnapshotRead {
+        table: options.into(),
+        selection: table.selection.clone(),
+    };
     let filter = match evaluation.partition_filter {
         Some(partition) => Predicate::and(vec![partition.clone(), filter.clone()]),
         None => filter.clone(),
@@ -116,9 +122,16 @@ pub(super) async fn matching_indexed_rows(
     entries: &[IndexManifestEntry],
     full_text_entries: &[&IndexManifestEntry],
     filter: &Predicate,
+    deleted: Option<&RowRangeIndex>,
 ) -> crate::Result<RoaringTreemap> {
     let core = CoreOptions::new(evaluation.table_options);
     let mode = core.scalar_prefilter_search_mode()?;
+    let term_filter = filter.contains_text_match();
+    let supports_index_type = if term_filter {
+        normalize_scan_index_type
+    } else {
+        normalize_queryable_global_index_type
+    };
     let covered_ranges = full_text_entries
         .iter()
         .map(|entry| {
@@ -127,18 +140,26 @@ pub(super) async fn matching_indexed_rows(
             Ok(RowRange::new(meta.row_range_start, meta.row_range_end))
         })
         .collect::<crate::Result<Vec<_>>>()?;
+    let covered_ranges = merge_row_ranges(covered_ranges);
+    let covered_ranges = match deleted {
+        Some(deleted) => {
+            crate::table::source::exclude_row_ranges(&covered_ranges, deleted.ranges())
+        }
+        None => covered_ranges,
+    };
     let covered = row_ids(&covered_ranges)?;
     let scalar_entries = entries
         .iter()
         .filter(|entry| {
-            normalize_queryable_global_index_type(&entry.index_file.index_type).is_some()
+            supports_index_type(&entry.index_file.index_type).is_some()
+                && scalar_search_field_id(&entry.index_file, evaluation.schema_fields).is_some()
         })
         .cloned()
         .collect::<Vec<_>>();
     let scalar_entries = match evaluation.table {
         Some(table) => {
             GlobalIndexSchema::new(table)
-                .filter_entries(scalar_entries)
+                .filter_entries(scalar_entries, std::slice::from_ref(filter))
                 .await
         }
         None => scalar_entries,
@@ -160,24 +181,12 @@ pub(super) async fn matching_indexed_rows(
         mode,
         evaluation.next_row_id,
         &detail,
-        |file| normalize_queryable_global_index_type(&file.index_type).is_some(),
+        |file| supports_index_type(&file.index_type).is_some(),
     );
     let mut unindexed = row_ids(&unindexed_ranges)? & &covered;
-    let decided = &covered - &unindexed;
+    let mut decided = &covered - &unindexed;
     let mut matched = RoaringTreemap::new();
     if !decided.is_empty() {
-        // Java createForScalarFilters excludes multi-field definitions: search
-        // pre-filters evaluate individual fields rather than composite keys.
-        let scalar_entries = scalar_entries
-            .into_iter()
-            .filter(|entry| {
-                entry
-                    .index_file
-                    .global_index_meta
-                    .as_ref()
-                    .is_some_and(|meta| meta.extra_field_ids.as_ref().is_none_or(Vec::is_empty))
-            })
-            .collect::<Vec<_>>();
         let resolved = GlobalIndexScanner::read_defaults(
             evaluation.table_options,
             &scalar_entries,
@@ -205,21 +214,29 @@ pub(super) async fn matching_indexed_rows(
             Some(scanner) => {
                 scanner
                     .with_field_options(evaluation.table_options, &scalar_entries)?
-                    .matching_ranges_with_exactness(filter)
+                    .for_search_ranges(&covered_ranges)
+                    .indexed_predicate_matches(filter)
                     .await?
             }
             None => None,
         };
         match answer {
-            Some((answer, exact, candidate_ranges)) => {
-                let answer = row_ids(&answer)? & &decided;
+            Some(answer) => {
+                if mode != GlobalIndexSearchMode::Fast {
+                    // A field may have files that cannot answer this predicate.
+                    // Only shards used by the scanner can rule out rows.
+                    let indexed = row_ids(&answer.indexed_coverage)?;
+                    unindexed |= &decided - &indexed;
+                    decided &= &indexed;
+                }
+                let hits = row_ids(&answer.ranges)? & &decided;
                 // With an exact answer, only rows in `candidate_ranges` still need
                 // the data; the rest are proven matches.
-                let (proven, candidates) = if exact {
-                    let candidates = row_ids(&candidate_ranges)? & &answer;
-                    (&answer - &candidates, candidates)
+                let (proven, candidates) = if answer.exact {
+                    let candidates = row_ids(&answer.candidate_ranges)? & &hits;
+                    (&hits - &candidates, candidates)
                 } else {
-                    (RoaringTreemap::new(), answer)
+                    (RoaringTreemap::new(), hits)
                 };
                 if !proven.is_empty() {
                     matched |= if core.data_evolution_enabled() {

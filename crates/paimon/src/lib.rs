@@ -46,15 +46,17 @@ pub mod vindex;
 pub use catalog::Catalog;
 pub use catalog::CatalogFactory;
 pub use catalog::FileSystemCatalog;
+#[cfg(feature = "hive")]
+pub use catalog::HiveCatalog;
 
 pub use table::{
     BlobReader, BlobStream, CommitMessage, DataEvolutionDeleteWriter, DataEvolutionWriter,
     DataSplit, DataSplitBuilder, DeletionFile, IncrementalPlan, IncrementalScan,
     IncrementalScanMode, IncrementalSplit, PartitionBucket, Plan, PostponeBucketPlan,
-    PostponeFixedBucketTableCommit, PostponeFixedBucketTableWrite, RESTEnv, RESTSnapshotCommit,
-    ReadBuilder, RenamingSnapshotCommit, RowRange, ScanStats, SnapshotCommit, SnapshotManager,
-    Table, TableCommit, TableRead, TableScan, TableUpdate, TableUpdateByRowId, TableWrite,
-    TagManager, WriteBuilder,
+    PostponeFixedBucketTableCommit, PostponeFixedBucketTableWrite, PresignedBlobRequest, RESTEnv,
+    RESTSnapshotCommit, ReadBuilder, RenamingSnapshotCommit, RowRange, ScanStats, SnapshotCommit,
+    SnapshotManager, Table, TableCommit, TableRead, TableScan, TableUpdate, TableUpdateByRowId,
+    TableWrite, TagManager, WriteBuilder,
 };
 
 pub use table::{

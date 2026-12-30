@@ -182,6 +182,38 @@ fn test_bsi_writer_rejects_unrepresentable_values_and_types() {
 }
 
 #[test]
+fn test_bsi_decimal_preserves_the_signed_long_range() {
+    use arrow_buffer::i256;
+    for precision in [38, 39] {
+        let decimal_type = DecimalType::new(precision, 2).unwrap();
+        let ty = DataType::Decimal(decimal_type.clone());
+        let decimal = |value: i128| Datum::decimal(i256::from(value), &decimal_type).unwrap();
+        let mut writer = BsiFileIndexWriter::try_new(ty.clone(), &Options::new()).unwrap();
+        for value in [-123, 0, 123] {
+            writer.write(Some(&decimal(value))).unwrap();
+        }
+        let reader =
+            BsiFileIndexReader::try_new(ty.clone(), writer.serialized_bytes().unwrap()).unwrap();
+        assert_eq!(
+            reader.evaluate("amount", 0, &ty, PredicateOperator::Eq, &[decimal(123)]),
+            selection([2])
+        );
+        // Some out-of-range values would look like 0 or -1 after truncation.
+        for value in [1_i128 << 63, 1_i128 << 64, -(1_i128 << 64) - 1] {
+            let overflow = decimal(value);
+            assert!(
+                writer.write(Some(&overflow)).is_err(),
+                "{precision} {value}"
+            );
+            assert_eq!(
+                reader.evaluate("amount", 0, &ty, PredicateOperator::Eq, &[overflow]),
+                FileIndexResult::Remain
+            );
+        }
+    }
+}
+
+#[test]
 fn test_bsi_decimal_and_timestamp_mapping() {
     let decimal_type = DataType::Decimal(DecimalType::new(12, 2).unwrap());
     let mut writer = BsiFileIndexWriter::try_new(decimal_type.clone(), &Options::new()).unwrap();

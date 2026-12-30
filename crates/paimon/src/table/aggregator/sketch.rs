@@ -17,6 +17,7 @@
 
 //! Apache DataSketches HLL union, matching Java `FieldHllSketchAgg`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -293,53 +294,71 @@ fn parse_theta(bytes: &[u8]) -> crate::Result<CompactTheta> {
     })
 }
 
-fn union_theta(left: &[u8], right: &[u8]) -> crate::Result<Vec<u8>> {
-    let mut left = parse_theta(left)?;
-    let right = parse_theta(right)?;
-    left.theta = left.theta.min(right.theta);
-    left.entries.extend(right.entries);
-    left.entries.retain(|hash| *hash < left.theta);
-    left.empty &= right.empty;
+impl CompactTheta {
+    /// Java `Union#union` of `other`, then `getResult`, kept decoded: the
+    /// state is what parsing the serialized result would give back.
+    fn union(&mut self, other: CompactTheta) {
+        self.theta = self.theta.min(other.theta);
+        self.entries.extend(other.entries);
+        if self.entries.last().is_some_and(|last| *last >= self.theta) {
+            self.entries.split_off(&self.theta);
+        }
+        self.empty &= other.empty;
+        // Keep the nominal number of smallest hashes. Theta becomes the
+        // smallest hash dropped. Popping is cheaper for a few hashes,
+        // splitting for many.
+        let excess = self.entries.len().saturating_sub(THETA_NOMINAL_ENTRIES);
+        if excess > 32 {
+            let threshold = *self.entries.iter().nth_back(excess - 1).unwrap();
+            self.entries.split_off(&threshold);
+            self.theta = threshold;
+        } else {
+            for _ in 0..excess {
+                self.theta = self.entries.pop_last().unwrap();
+            }
+        }
+        if self.empty {
+            self.theta = THETA_MAX;
+            self.entries.clear();
+        }
+    }
 
-    if left.entries.len() > THETA_NOMINAL_ENTRIES {
-        let threshold = *left.entries.iter().nth(THETA_NOMINAL_ENTRIES).unwrap();
-        left.theta = left.theta.min(threshold);
-        left.entries.retain(|hash| *hash < left.theta);
+    fn serialize(&self) -> crate::Result<Vec<u8>> {
+        let count = u32::try_from(self.entries.len())
+            .map_err(|_| invalid_theta("Compact Theta retained entry count exceeds u32"))?;
+        if self.empty {
+            return Ok(vec![1, 3, 3, 0, 0, 0x1e, 0, 0]);
+        }
+        let single = self.theta == THETA_MAX && count == 1;
+        let preamble_longs = if single {
+            1
+        } else if self.theta == THETA_MAX {
+            2
+        } else {
+            3
+        };
+        let mut result = vec![
+            preamble_longs,
+            3,
+            3,
+            0,
+            0,
+            if single { 0x3a } else { 0x1a },
+            0xcc,
+            0x93,
+        ];
+        if preamble_longs > 1 {
+            result.extend_from_slice(&count.to_le_bytes());
+            result.extend_from_slice(&1.0f32.to_le_bytes());
+        }
+        if preamble_longs == 3 {
+            result.extend_from_slice(&self.theta.to_le_bytes());
+        }
+        for hash in &self.entries {
+            result.extend_from_slice(&hash.to_le_bytes());
+        }
+        Ok(result)
     }
-    let count = u32::try_from(left.entries.len())
-        .map_err(|_| invalid_theta("Compact Theta retained entry count exceeds u32"))?;
-    if left.empty {
-        return Ok(vec![1, 3, 3, 0, 0, 0x1e, 0, 0]);
-    }
-    let single = left.theta == THETA_MAX && count == 1;
-    let preamble_longs = if single {
-        1
-    } else if left.theta == THETA_MAX {
-        2
-    } else {
-        3
-    };
-    let mut result = vec![
-        preamble_longs,
-        3,
-        3,
-        0,
-        0,
-        if single { 0x3a } else { 0x1a },
-        0xcc,
-        0x93,
-    ];
-    if preamble_longs > 1 {
-        result.extend_from_slice(&count.to_le_bytes());
-        result.extend_from_slice(&1.0f32.to_le_bytes());
-    }
-    if preamble_longs == 3 {
-        result.extend_from_slice(&left.theta.to_le_bytes());
-    }
-    for hash in left.entries {
-        result.extend_from_slice(&hash.to_le_bytes());
-    }
-    Ok(result)
 }
 
 /// Union of Java compact and update Theta sketches. The field stores the interoperable
@@ -347,7 +366,16 @@ fn union_theta(left: &[u8], right: &[u8]) -> crate::Result<Vec<u8>> {
 #[derive(Debug)]
 pub(crate) struct ThetaSketchAgg {
     field_name: String,
-    value: Option<Vec<u8>>,
+    value: Option<ThetaAccumulator>,
+}
+
+/// The first input is kept as bytes, and returned unchanged when it is the
+/// only one. Later inputs are unioned into a decoded sketch that is
+/// serialized once.
+#[derive(Debug)]
+enum ThetaAccumulator {
+    Bytes(Vec<u8>),
+    Union(CompactTheta),
 }
 
 impl ThetaSketchAgg {
@@ -391,10 +419,17 @@ impl FieldAggregator for ThetaSketchAgg {
                 source: None,
             })?
             .value(row_idx);
-        self.value = Some(match self.value.as_ref() {
-            None => bytes.to_vec(),
-            Some(accumulator) => union_theta(accumulator, bytes)?,
-        });
+        let Some(accumulator) = self.value.as_mut() else {
+            self.value = Some(ThetaAccumulator::Bytes(bytes.to_vec()));
+            return Ok(());
+        };
+        if let ThetaAccumulator::Bytes(first) = accumulator {
+            *accumulator = ThetaAccumulator::Union(parse_theta(first)?);
+        }
+        let incoming = parse_theta(bytes)?;
+        if let ThetaAccumulator::Union(union) = accumulator {
+            union.union(incoming);
+        }
         Ok(())
     }
 
@@ -403,7 +438,12 @@ impl FieldAggregator for ThetaSketchAgg {
     }
 
     fn result(&self) -> crate::Result<ArrayRef> {
-        Ok(Arc::new(BinaryArray::from(vec![self.value.as_deref()])))
+        let bytes = match &self.value {
+            None => None,
+            Some(ThetaAccumulator::Bytes(bytes)) => Some(Cow::Borrowed(bytes.as_slice())),
+            Some(ThetaAccumulator::Union(union)) => Some(Cow::Owned(union.serialize()?)),
+        };
+        Ok(Arc::new(BinaryArray::from(vec![bytes.as_deref()])))
     }
 }
 
@@ -588,6 +628,85 @@ mod tests {
             parse_theta(result.value(0)).unwrap().entries,
             parse_theta(&decode(JAVA_THETA_UNION)).unwrap().entries
         );
+    }
+
+    /// The union as it was done before: parse both sides, union and
+    /// serialize, for every input.
+    fn union_by_bytes(left: &[u8], right: &[u8]) -> Vec<u8> {
+        let mut left = parse_theta(left).unwrap();
+        let right = parse_theta(right).unwrap();
+        left.theta = left.theta.min(right.theta);
+        left.entries.extend(right.entries);
+        left.entries.retain(|hash| *hash < left.theta);
+        left.empty &= right.empty;
+        if left.entries.len() > THETA_NOMINAL_ENTRIES {
+            let threshold = *left.entries.iter().nth(THETA_NOMINAL_ENTRIES).unwrap();
+            left.theta = left.theta.min(threshold);
+            left.entries.retain(|hash| *hash < left.theta);
+        }
+        if left.empty {
+            return vec![1, 3, 3, 0, 0, 0x1e, 0, 0];
+        }
+        CompactTheta {
+            theta: left.theta,
+            entries: left.entries,
+            empty: false,
+        }
+        .serialize()
+        .unwrap()
+    }
+
+    #[test]
+    fn decoded_union_matches_union_by_bytes() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let data_type = DataType::VarBinary(VarBinaryType::new(65535).unwrap());
+        for _ in 0..200 {
+            let inputs: Vec<Vec<u8>> = (0..rng.gen_range(1..12))
+                .map(|_| {
+                    let theta = if rng.gen_bool(0.3) {
+                        rng.gen_range(THETA_MAX / 4..THETA_MAX)
+                    } else {
+                        THETA_MAX
+                    };
+                    let len = match rng.gen_range(0..4) {
+                        0 => 0,
+                        1 => 1,
+                        2 => rng.gen_range(2..50),
+                        _ => rng.gen_range(1000..3000),
+                    };
+                    let entries = (0..len).map(|_| rng.gen_range(1..theta)).collect();
+                    CompactTheta {
+                        theta,
+                        entries,
+                        empty: len == 0 && rng.gen_bool(0.5),
+                    }
+                    .serialize()
+                    .unwrap()
+                })
+                .collect();
+            let input = BinaryArray::from(
+                inputs
+                    .iter()
+                    .map(|b| Some(b.as_slice()))
+                    .collect::<Vec<_>>(),
+            );
+            let mut agg = ThetaSketchAgg::new("sketch", &data_type).unwrap();
+            let mut expected: Vec<u8> = Vec::new();
+            for (row, bytes) in inputs.iter().enumerate() {
+                expected = if row == 0 {
+                    bytes.clone()
+                } else {
+                    union_by_bytes(&expected, bytes)
+                };
+                agg.agg(&input, row).unwrap();
+                let result = agg.result().unwrap();
+                let result = result.as_any().downcast_ref::<BinaryArray>().unwrap();
+                assert_eq!(result.value(0), expected.as_slice());
+            }
+            agg.reset();
+            assert!(agg.result().unwrap().is_null(0));
+        }
     }
 
     #[test]

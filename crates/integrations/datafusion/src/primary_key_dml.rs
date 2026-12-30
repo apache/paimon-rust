@@ -74,13 +74,15 @@ pub(crate) async fn write_rows(
     let commit = write_builder
         .try_new_commit()
         .map_err(to_datafusion_error)?;
+    let table_schema = paimon::arrow::build_target_arrow_schema(table.schema().fields())
+        .map_err(to_datafusion_error)?;
     let mut writer = write_builder.new_write().map_err(to_datafusion_error)?;
 
     let staged = async {
         let mut stream = input.execute_stream().await?;
         let mut matched_rows = 0;
         while let Some(batch) = stream.next().await {
-            let batch = to_paimon_batch(batch?, false)?;
+            let batch = to_paimon_batch(batch?, &table_schema, false)?;
             matched_rows += batch.num_rows() as u64;
             let schema = batch.schema();
             let mut fields = schema.fields().to_vec();
@@ -148,15 +150,14 @@ pub(crate) async fn plan_input(
         .await?;
     let is_live_target = |provider: &PaimonTableProvider| {
         let source = provider.table();
+        let options = source.schema().core_options();
         source.identifier() == table.identifier()
             && source.location() == table.location()
             && source.branch() == table.branch()
+            && provider.snapshot.is_none()
             && !source.is_time_traveled()
-            && !source.schema().core_options().has_time_travel_selector()
-            && !source
-                .schema()
-                .options()
-                .contains_key("incremental-between-timestamp")
+            && !options.has_time_travel_selector()
+            && options.incremental_or_creation_time_option().is_none()
     };
     // Validate the direct FROM source: a view can synthesize keys or hide scans.
     let source = match matched.logical_plan() {
@@ -183,6 +184,8 @@ pub(crate) async fn plan_input(
         return Err(target_changed());
     }
     validate_read_options(provider.table(), table, operation)?;
+    // Merge L0 versions before applying mutations, even on compacted-only reads.
+    let head = paimon::table::ReadSnapshot::new(snapshot.as_ref());
     // Pin live self-references; preserve explicit historical and incremental reads.
     let plan = matched
         .into_unoptimized_plan()
@@ -199,7 +202,8 @@ pub(crate) async fn plan_input(
                     scan.source = provider_as_source(Arc::new(
                         provider
                             .clone()
-                            .with_primary_key_mutation_snapshot(snapshot.as_ref()),
+                            .with_merge_on_read()
+                            .with_snapshot(head.clone()),
                     ));
                     return Ok(Transformed::yes(LogicalPlan::TableScan(scan)));
                 }

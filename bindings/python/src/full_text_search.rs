@@ -19,7 +19,7 @@
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::snapshot::PySnapshot;
 use paimon::table::internal::plan_full_text_with_partitions;
@@ -54,6 +54,16 @@ impl PyFullTextSearchBuilder {
 
 #[pymethods]
 impl PyFullTextSearchBuilder {
+    #[pyo3(signature = (snapshot))]
+    fn with_snapshot<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        snapshot: Option<PyRef<'_, PySnapshot>>,
+    ) -> PyRefMut<'py, Self> {
+        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        slf.inner.with_snapshot(snapshot);
+        slf
+    }
+
     fn with_query(
         mut slf: PyRefMut<'_, Self>,
         field_name: String,
@@ -70,7 +80,18 @@ impl PyFullTextSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let schema = slf.table.schema();
+        let filter = if schema.primary_keys().is_empty() {
+            dict_to_table_predicate(predicate, schema, true)?
+        } else {
+            // Java treats every predicate as a data filter without partition keys.
+            if schema.partition_keys().is_empty() {
+                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                    "Primary-key full-text search does not support non-partition filters yet.",
+                ));
+            }
+            dict_to_partition_predicate(predicate, schema)?
+        };
         slf.inner.with_filter(filter);
         Ok(slf)
     }

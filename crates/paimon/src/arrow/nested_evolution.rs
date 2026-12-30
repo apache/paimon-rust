@@ -46,6 +46,22 @@ use crate::spec::{
     is_variant_extraction_row_type, map_selected_keys, DataField, DataType, MapType, RowType,
 };
 
+// Stored comments are not extraction instructions. A physical projection
+// (including a single validity anchor) can leave only VARIANT-marked
+// children. Disambiguate the decoder schema without changing the read type.
+pub(crate) fn physical_row_type(source: &DataType, mut fields: Vec<DataField>) -> DataType {
+    if fields
+        .iter()
+        .all(|field| crate::spec::is_variant_metadata_description(field.description()))
+    {
+        fields = fields
+            .into_iter()
+            .map(|field| field.with_description(None))
+            .collect();
+    }
+    DataType::Row(RowType::with_nullable(source.is_nullable(), fields))
+}
+
 /// Fallback formats decode complete roots. Keep the decoder's actual types,
 /// but do not resurrect descendants omitted by Java-compatible schema pruning.
 pub(crate) fn projected_source_fields(
@@ -71,10 +87,10 @@ fn projected_source_type(decoded: &DataType, projected: &DataType) -> DataType {
         return decoded.clone();
     }
     match (decoded, projected) {
-        (DataType::Row(source), DataType::Row(target)) => DataType::Row(RowType::with_nullable(
-            decoded.is_nullable(),
+        (DataType::Row(source), DataType::Row(target)) => physical_row_type(
+            decoded,
             projected_source_fields(source.fields(), target.fields()),
-        )),
+        ),
         (DataType::Array(source), DataType::Array(target)) => {
             DataType::Array(crate::spec::ArrayType::with_nullable(
                 decoded.is_nullable(),
@@ -96,12 +112,12 @@ pub(crate) fn evolve_field(
     source_field: &DataField,
     target: &DataField,
 ) -> crate::Result<ArrayRef> {
-    if let (DataType::Map(map_type), DataType::Row(row_type), Some(keys)) = (
-        source_field.data_type(),
-        target.data_type(),
-        map_selected_keys(target)?,
-    ) {
-        return selected_map_to_row(source, map_type, row_type, &keys);
+    if let (DataType::Map(map_type), DataType::Row(row_type)) =
+        (source_field.data_type(), target.data_type())
+    {
+        if let Some(keys) = map_selected_keys(target)? {
+            return selected_map_to_row(source, map_type, row_type, &keys);
+        }
     }
     if matches!(source_field.data_type(), DataType::Variant(_)) {
         if let DataType::Row(row) = target.data_type() {
@@ -252,10 +268,8 @@ pub(crate) fn evolve_column(
     source_type: &DataType,
     target_type: &DataType,
 ) -> crate::Result<ArrayRef> {
-    // DECIMAL has at most 38 digits in Paimon, but Arrow metadata may use the
-    // wider Decimal256 storage for the same logical type. Normalize storage
-    // before dispatching Java numeric executors, preserving precision/scale.
-    if matches!(source_type, DataType::Decimal(_))
+    // Parquet may use Decimal256 storage even for a Decimal128 logical type.
+    if matches!(source_type, DataType::Decimal(d) if !d.is_wide())
         && matches!(source.data_type(), ArrowDataType::Decimal256(_, _))
     {
         let source_arrow = paimon_type_to_arrow(source_type)?;
@@ -783,7 +797,7 @@ pub fn visible_generic_list<O: OffsetSizeTrait>(
     })
 }
 
-fn visible_list(source: &ArrayRef) -> crate::Result<ListArray> {
+pub(super) fn visible_list(source: &ArrayRef) -> crate::Result<ListArray> {
     if let Some(list) = source
         .as_any()
         .downcast_ref::<arrow_array::LargeListArray>()

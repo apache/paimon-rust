@@ -40,7 +40,7 @@ use crate::spec::{
     batch_to_serialized_bytes, extract_datum_from_arrow, CoreOptions, Predicate, PredicateBuilder,
 };
 use crate::table::source::{DataSplit, Plan};
-use crate::table::{CommitMessage, Table};
+use crate::table::{CommitMessage, SnapshotRead};
 
 const ROW_ID: &str = "_ROW_ID";
 
@@ -104,7 +104,7 @@ fn selected_rows(batch: &RecordBatch, rows: &[usize]) -> crate::Result<RecordBat
 /// keys are updated by row ID; new keys are appended.
 #[must_use = "upsert must be used to call prepare_commit()"]
 pub(super) struct TableUpsert {
-    table: Table,
+    table: SnapshotRead,
     commit_user: String,
     keys: Vec<String>,
     update_columns: Vec<String>,
@@ -114,7 +114,7 @@ pub(super) struct TableUpsert {
 
 impl TableUpsert {
     pub(super) fn new(
-        table: &Table,
+        table: &SnapshotRead,
         commit_user: String,
         mut keys: Vec<String>,
         update_columns: Vec<String>,
@@ -137,6 +137,12 @@ impl TableUpsert {
                 )));
             }
         }
+        if update_columns.is_empty() {
+            return Err(invalid("upsert update columns must not be empty"));
+        }
+        // Reuse the row-ID writer's precondition and column-path checks.
+        let _validated_update =
+            super::DataEvolutionWriter::for_upsert(table, update_columns.clone())?;
         let arrow_schema = crate::arrow::build_target_arrow_schema(fields)?;
         for key in &keys {
             let field = arrow_schema
@@ -148,12 +154,6 @@ impl TableUpsert {
                 });
             }
         }
-        if update_columns.is_empty() {
-            return Err(invalid("upsert update columns must not be empty"));
-        }
-        // Reuse the row-ID writer's precondition and column-path checks.
-        let _validated_update =
-            super::DataEvolutionWriter::for_row_id(table, update_columns.clone())?;
         Ok(Self {
             table: table.clone(),
             commit_user,
@@ -187,8 +187,23 @@ impl TableUpsert {
                 ))
             })?;
         }
+        // All supplied names have been checked for uniqueness above.
         for key in &self.keys {
-            unique_column_index(&input_schema, key)?;
+            if input_schema.index_of(key).is_err() {
+                let partitions = self.table.schema().partition_keys();
+                if partitions.contains(key) {
+                    let missing = partitions
+                        .iter()
+                        .filter(|name| input_schema.index_of(name).is_err())
+                        .collect::<Vec<_>>();
+                    return Err(invalid(format!(
+                        "Input data is missing partition key columns: {missing:?}"
+                    )));
+                }
+                return Err(invalid(format!(
+                    "upsert_key '{key}' is not in input data columns"
+                )));
+            }
         }
         let mut columns = Vec::with_capacity(target.fields().len());
         let mut fields = Vec::new();
@@ -487,17 +502,16 @@ impl TableUpsert {
             ("scalar-index.search-mode".into(), "full".into()),
             ("blob-view.resolve.enabled".into(), "false".into()),
         ]);
-        let mut lookup_table = self.table.copy_with_options(lookup_options);
+        let mut lookup_table = self.table.with_options(lookup_options);
+        lookup_table.capture().await?;
         if lookup_table.schema().core_options().global_index_enabled() {
-            let snapshot = super::time_travel::resolve_snapshot(&lookup_table).await?;
-            lookup_table = lookup_table.copy_with_pinned_snapshot(snapshot.as_ref());
-            if let Some(snapshot) = snapshot {
+            if let Some(snapshot) = lookup_table.snapshot() {
                 let partitions = self.serialized_partitions(source)?.into_iter().collect();
-                if !indexed_columns_unchanged(&lookup_table, &snapshot, &self.keys, &partitions)
+                if !indexed_columns_unchanged(&lookup_table, snapshot, &self.keys, &partitions)
                     .await
                     .unwrap_or(false)
                 {
-                    lookup_table = lookup_table.copy_with_options(HashMap::from([(
+                    lookup_table = lookup_table.with_options(HashMap::from([(
                         "global-index.enabled".into(),
                         "false".into(),
                     )]));
@@ -544,7 +558,7 @@ impl TableUpsert {
         let mut messages = Vec::new();
         let result: crate::Result<()> = async {
             if !matched_indices.is_empty() {
-                let mut update = super::DataEvolutionWriter::for_row_id(
+                let mut update = super::DataEvolutionWriter::for_upsert(
                     &self.table,
                     self.update_columns.clone(),
                 )?;
@@ -604,7 +618,7 @@ mod tests {
         TimestampType, VarCharType,
     };
     use crate::spec::{DataField, IntType, Schema as PaimonSchema, TableSchema};
-    use crate::table::TableCommit;
+    use crate::table::{Table, TableCommit};
     use arrow_array::{Array, Int32Array, StringArray};
 
     #[test]
@@ -775,7 +789,7 @@ mod tests {
             .await
             .unwrap();
         let mut upsert = TableUpsert::new(
-            &table,
+            &SnapshotRead::new(table.clone()),
             "upsert".into(),
             vec!["key".into()],
             vec!["value".into()],
@@ -970,7 +984,7 @@ mod tests {
 
     async fn numeric_lookup(table: &Table, key: i32) -> (Plan, Vec<i64>, Vec<usize>) {
         let mut upsert = TableUpsert::new(
-            table,
+            &SnapshotRead::new(table.clone()),
             "upsert".into(),
             vec!["key".into()],
             vec!["value".into()],
@@ -1367,7 +1381,7 @@ mod tests {
                 .unwrap();
 
             let mut upsert = TableUpsert::new(
-                &table,
+                &SnapshotRead::new(table.clone()),
                 "upsert".into(),
                 vec!["key".into(), "tag".into()],
                 vec!["value".into()],
@@ -1760,7 +1774,7 @@ mod tests {
         use crate::catalog::Identifier;
         use crate::io::FileIOBuilder;
         use crate::spec::{IntType, Schema, TableSchema};
-        use crate::table::TableCommit;
+        use crate::table::{Table, TableCommit};
         use arrow_array::{Array, Int32Array, LargeStringArray, StringArray};
 
         let schema = Schema::builder()

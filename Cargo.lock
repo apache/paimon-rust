@@ -3282,6 +3282,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hive_metastore"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05f1f409c1d648f0f91ef54f9ca112f7130232e4fe27e31a32dcbdc22e768774"
+dependencies = [
+ "socket2",
+ "tokio",
+]
+
+[[package]]
 name = "hmac"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5042,6 +5052,7 @@ dependencies = [
  "flate2",
  "futures",
  "hex",
+ "hive_metastore",
  "hmac 0.12.1",
  "http",
  "httpdate",
@@ -5084,10 +5095,15 @@ dependencies = [
  "percent-encoding",
  "pretty_assertions",
  "prost 0.13.5",
+ "quick-xml 0.42.0",
  "rand 0.8.7",
  "regex",
+ "reqsign-aliyun-oss",
+ "reqsign-core",
+ "reqsign-file-read-tokio",
  "reqwest 0.12.28",
  "roaring",
+ "rustix",
  "ryu",
  "security-framework",
  "security-framework-sys",
@@ -5112,6 +5128,7 @@ dependencies = [
  "url",
  "uuid",
  "vortex",
+ "windows-sys 0.61.2",
  "zstd 0.13.3",
 ]
 
@@ -5180,9 +5197,9 @@ dependencies = [
 
 [[package]]
 name = "paimon-ftindex-core"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e1535389a0dc1c5ee3ff33db20e115bf9cf8eaec5566b7c72113073331b4f64"
+checksum = "f8151dc78981d9081d46eed681d9df6c2ff517d73062cfb3011a93cfd27ee8d8"
 dependencies = [
  "icu_segmenter",
  "levenshtein_automata",
@@ -5261,9 +5278,9 @@ dependencies = [
 
 [[package]]
 name = "paimon-vindex-core"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c17442460f95709968b242a266fa0eb72332f5d8fb4b5412a2e569e9dac3292d"
+checksum = "127424e0df9ef3d9981e49a826353d4c0552fe80132c3d14f8ac03df58d9588a"
 dependencies = [
  "half",
  "matrixmultiply",
@@ -5848,15 +5865,29 @@ dependencies = [
  "datafusion",
  "datafusion-ffi",
  "futures",
+ "num-rational",
+ "num-traits",
  "paimon",
  "paimon-datafusion",
  "paimon-vindex-core",
+ "percent-encoding",
  "pyo3",
+ "pythonize",
  "roaring",
  "serde",
  "serde_json",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "pythonize"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ec376e1216e0c929a74964ce2020012a1a39f32d80e78aa688721219ea7fb89"
+dependencies = [
+ "pyo3",
+ "serde",
 ]
 
 [[package]]
@@ -6430,9 +6461,9 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 
 [[package]]
 name = "roaring"
-version = "0.11.4"
+version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dedc5658c6ecb3bdb5ef5f3295bb9253f42dcf3fd1402c03f6b1f7659c3c4a9"
+checksum = "18bd8a37d17a58532776dcdf6041ce64929adca78e8489d5cacbafe99229d3e1"
 dependencies = [
  "bytemuck",
  "byteorder",
@@ -6522,9 +6553,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.1",
  "errno",

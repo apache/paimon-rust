@@ -315,3 +315,55 @@ pub unsafe extern "C" fn paimon_blob_reader_free(reader: *mut paimon_blob_reader
         drop(Box::from_raw(reader.inner as *mut BlobReader));
     }
 }
+
+/// Sign a blob-relative, end-exclusive GET range. No payload is read.
+/// `expires_seconds` must be in 1..=604800.
+/// The returned URL may authorize the entire object; Range is not access control.
+///
+/// # Safety
+/// `reader` is valid and `descriptor` points to `descriptor_len` bytes.
+/// Free a successful result's `request` with `paimon_bytes_free`.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_blob_reader_presign(
+    reader: *const paimon_blob_reader,
+    descriptor: *const u8,
+    descriptor_len: usize,
+    start: u64,
+    end: u64,
+    expires_seconds: u64,
+) -> crate::result::paimon_result_presigned_blob {
+    use crate::result::paimon_result_presigned_blob;
+    use crate::types::paimon_bytes;
+    let fail = |error| paimon_result_presigned_blob {
+        request: paimon_bytes::empty(),
+        error,
+    };
+    if let Err(error) = check_non_null(reader, "blob reader") {
+        return fail(error);
+    }
+    if descriptor.is_null() || descriptor_len == 0 {
+        return fail(paimon_error::new(
+            PaimonErrorCode::InvalidInput,
+            "Missing blob descriptor".into(),
+        ));
+    }
+    let bytes = std::slice::from_raw_parts(descriptor, descriptor_len);
+    let reader = &*((*reader).inner as *const BlobReader);
+    match runtime().block_on(reader.presign_blob(
+        bytes,
+        start..end,
+        std::time::Duration::from_secs(expires_seconds),
+    )) {
+        Ok(request) => match serde_json::to_vec(&request) {
+            Ok(json) => paimon_result_presigned_blob {
+                request: paimon_bytes::new(json),
+                error: std::ptr::null_mut(),
+            },
+            Err(_) => fail(paimon_error::new(
+                PaimonErrorCode::InvalidInput,
+                "Cannot serialize presigned request".into(),
+            )),
+        },
+        Err(error) => fail(paimon_error::from_paimon(error)),
+    }
+}

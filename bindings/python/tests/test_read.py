@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import PaimonCatalog, Split
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdReadIndex, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -432,6 +432,121 @@ def test_chunk_shuffle_reads_split_local_ranges_across_files():
         assert sorted(value for chunk in chunks for value in chunk) == [1, 2, 3, 4]
 
 
+def test_index_captured_row_id_selections():
+    with tempfile.TemporaryDirectory() as warehouse:
+        ctx = SQLContext()
+        ctx.register_catalog("paimon", {"warehouse": warehouse})
+        ctx.sql("CREATE SCHEMA paimon.rdb")
+        ctx.sql("""CREATE TABLE paimon.rdb.de (id INT, name STRING) WITH (
+            'row-tracking.enabled' = 'true',
+            'data-evolution.enabled' = 'true')""")
+        ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
+            VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
+        table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
+        request = table.new_read_builder().with_row_ranges(pa.array([1, 3, 0, 3, 2]).slice(1))
+        stream = request.new_read().read_arrow(request.new_scan().plan())
+        assert pa.Table.from_batches(stream, schema=stream.schema).column("id").to_pylist() == [1, 3, 4]
+        assert not table.new_read_builder().with_row_ranges(pa.array([], type=pa.int64())).new_scan().plan()
+        with pytest.raises(ValueError, match="null"):
+            table.new_read_builder().with_row_ranges(pa.array([0, None]))
+        with pytest.raises(TypeError, match="Int64Array"):
+            table.new_read_builder().with_row_ranges(pa.array([1], type=pa.int32()))
+        builder = table.new_read_builder().with_row_ranges([(0, 0), (2, 3)])
+        plan = builder.new_scan().plan()
+        splits = plan.splits()
+        index = pickle.loads(pickle.dumps(RowIdReadIndex(plan)))
+        repeated = Plan(plan.snapshot_id(), splits * 5)
+        assert repeated[-1].serialize() == splits[-1].serialize()
+        assert [s.serialize() for s in repeated[::-2]] == [s.serialize() for s in (splits * 5)[::-2]]
+        assert repeated[:0].snapshot_id() == plan.snapshot_id()
+        assert repeated[:0].split_by_size(2) == []
+        assert repeated[:0].estimated_size() == 0
+        assert len(repeated.split_by_size(len(repeated) + 1)) == len(repeated)
+        with pytest.raises(IndexError):
+            repeated[len(repeated)]
+        with pytest.raises(ValueError, match="positive"):
+            repeated.split_by_size(0)
+        tasks = pickle.loads(pickle.dumps(repeated.split_by_size(2)))
+        assert len(tasks) == 2 and all(task.snapshot_id() == plan.snapshot_id() for task in tasks)
+        assert sum(map(len, tasks)) == len(repeated)
+        assert sum(task.estimated_size() for task in tasks) == 5 * plan.estimated_size()
+        assert sorted(path for task in tasks for path in task.file_paths()) == sorted(plan.file_paths() * 5)
+        assert plan.merged_row_count() == 3
+        assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
+        reader = table.new_read_builder().with_projection(["name", "_ROW_ID"]).new_read()
+        ids = pa.array([1, 3, 2, 0, 2]).slice(1)
+        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
+        assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
+        assert list(reader.read_row_ids(index, ids.slice(0, 0))) == []
+        with pytest.raises(KeyError, match="outside Dataset"):
+            reader.read_row_ids(index, pa.array([0, 1]))
+        # The captured index contains row 0 but the reader can still filter it out.
+        filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
+                    .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
+        with pytest.raises(RuntimeError, match="disappeared"):
+            filtered.new_read().read_row_ids(index, pa.array([0, 2]))
+        with pytest.raises(ValueError, match="projection"):
+            builder.new_read().read_row_ids(index, ids)
+        assert index.position_count() == 3
+        ids = index.row_ids_at([2, 1, 0, 1])
+        assert ids.equals(pa.array([3, 2, 0, 2]))
+        assert index.row_ids_at([]).equals(pa.array([], type=pa.int64()))
+        assert len(index.select(ids)) == len(splits)
+        with pytest.raises(IndexError):
+            index.row_ids_at([3])
+        assert 2 in index and 1 not in index
+        assert index.select(pa.array([9, 2, 0, 2]).slice(1), exact=True)
+        with pytest.raises(KeyError, match="outside.*1"):
+            index.select(pa.array([0, 1, 8]), exact=True)
+        with pytest.raises(KeyError, match="outside.*-1"):
+            index.select(pa.array([-1]), exact=True)
+        assert not index.select(pa.array([], type=pa.int64()), exact=True)
+        assert not index.select(pa.array([], type=pa.int64()))
+        assert index.select(pa.array([1, 4])).splits() == []
+        with pytest.raises(ValueError, match="null"):
+            index.select(pa.array([1, None]))
+
+        selected = index.select(pa.array([2, 3, 1, 0, 3]).slice(1))
+        assert selected.snapshot_id() is None
+        restored = pickle.loads(pickle.dumps(selected))
+        assert [s.row_ranges() for s in restored.splits()] == [s.row_ranges() for s in selected.splits()]
+        reader = builder.new_read().read_arrow(selected)
+        rows = pa.Table.from_batches(reader, schema=reader.schema)
+        assert rows.column("id").to_pylist() == [1, 4]
+        assert len(index.select(pa.array([2]))) == 1
+
+        overlap = RowIdReadIndex(splits * 2)
+        assert overlap.position_count() is None
+        assert len(overlap.select(pa.array([3]))) == 2
+        with pytest.raises(IndexError):
+            overlap.row_ids_at([0])
+        assert RowIdReadIndex([]).position_count() == 0
+
+        # A deletion vector makes the physical row count an unsafe position index.
+        cls, (raw,) = splits[0].__reduce__()
+        payload = json.loads(raw)
+        payload["data_deletion_files"] = [
+            {"path": "dv/idx-0", "offset": 4, "length": 20, "cardinality": 1}
+        ] + [None] * (len(payload["data_files"]) - 1)
+        deleted = RowIdReadIndex(Plan(plan.snapshot_id(), [cls(json.dumps(payload).encode())]))
+        assert pickle.loads(pickle.dumps(deleted)).position_count() is None
+
+
+def test_row_id_take_indices():
+    take = RowIdReadIndex.take_indices
+    found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
+    requested = pa.array([4, 2**63 - 1, 9, 4])
+    assert found.take(take(found, requested)).equals(requested)
+    empty = pa.array([], type=pa.int64())
+    assert take(empty, empty).equals(empty)
+    with pytest.raises(RuntimeError, match="disappeared"):
+        take(found, pa.array([0]))
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        take(pa.array([4, 4]), pa.array([4]))
+    with pytest.raises(RuntimeError, match="Null"):
+        take(found, pa.array([4, None]))
+
+
 def test_with_row_ranges():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = SQLContext()
@@ -537,10 +652,21 @@ def test_primary_key_sequence_metadata_does_not_require_row_tracking():
         ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 11), (2, 22)")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("pksequence.t")
         builder = table.new_read_builder().with_case_sensitive(False)
+        split = builder.new_scan().plan().splits()[0]
+        assert split.row_count() == 2
+        assert split.merged_row_count() == 2  # One raw-convertible file.
         builder.with_projection(["id", "_sequence_number"])
         builder.with_filter({"method": "equal", "field": "_sequence_number", "literals": [1]})
         result = pa.Table.from_batches(builder.new_read().read(builder.new_scan().plan().splits()))
         assert result.to_pylist() == [{"id": 2, "_SEQUENCE_NUMBER": 1}]
+        ctx.sql("INSERT INTO paimon.pksequence.t VALUES (1, 33)")
+        plan = table.new_read_builder().new_scan().plan()
+        assert plan.row_count_upper_bound() == 3
+        assert plan.merged_row_count() is None
+        assert plan[:0].row_count_upper_bound() == 0
+        overlap = plan.splits()[0]
+        assert overlap.row_count() == 3
+        assert overlap.merged_row_count() is None
 
 
 def test_row_tracking_append_row_ranges_keep_global_row_ids():
@@ -555,6 +681,10 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
         ctx.sql("""INSERT INTO paimon.rdb.tracked VALUES
             (4, 'b'), (5, 'b'), (6, 'b')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.tracked")
+        scan = table.new_read_builder().with_projection(["id"]).with_limit(1).new_scan()
+        assert scan.file_group_ranges() == [(0, 2), (3, 5)]
+        selected = table.new_read_builder().with_partition_spec({"pt": "b"}).new_scan()
+        assert selected.file_group_ranges() == [(3, 5)]
         builder = table.new_read_builder().with_row_ranges([(3, 4)])
 
         plan = builder.new_scan().plan()
@@ -633,6 +763,82 @@ def test_plan_without_filter_succeeds():
         assert len(plan.splits()) >= 1
 
 
+def test_output_projection_is_applied_after_filtering():
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_table_with_data(warehouse)
+        builder = table.new_read_builder().with_filter(
+            {"method": "equal", "field": "name", "literals": ["a"]})
+        splits = builder.new_scan().plan().splits()
+        schema = pa.schema([("a", pa.int32()), ("again", pa.int32())])
+        read = builder.new_read()
+        source = read.read_arrow(splits)
+        reader = source.project(columns={"a": "id", "again": "id"})
+        assert reader is source and reader.schema == schema
+        assert reader.schema.field("a").metadata == reader.schema.field("again").metadata
+        batch = next(reader)
+        assert batch.schema == reader.schema == schema
+        assert batch.to_pylist() == [{"a": 1, "again": 1}]
+        assert next(read.read_arrow(splits).project([])).num_rows == 1
+        repeated = next(read.read_arrow(splits).project(["name", "name"]))
+        assert repeated.schema.names == ["name", "name"]
+        assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
+        other = read.read_arrow(splits)
+        for invalid in ([("x", ["id"])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
+            with pytest.raises(TypeError):
+                other.project(invalid)
+        with pytest.raises(ValueError, match="path"):
+            other.project({"alias": ()})
+        other.project({"alias": "name"}).close()
+        assert other.read_next_batch() is None
+        assert read.read(splits)[0].schema.names == ["id", "name"]
+
+
+@pytest.mark.parametrize("row_kind", [False, True])
+def test_table_reader_schema_precedes_batches_and_survives_empty_plans(tmp_path, row_kind):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder().with_include_row_kind(row_kind)
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    reader = read.read_arrow(plan)
+    schema = reader.schema
+    assert schema.names == (["rowkind"] if row_kind else []) + ["id", "name"]
+    assert schema.field("id").metadata[b"PARQUET:field_id"] == b"0"
+    assert next(reader).schema.equals(schema, check_metadata=True)
+    reader.close()
+    for empty in (read.read_arrow([]), builder.with_limit(0).new_read().read_arrow(plan)):
+        assert empty.schema.equals(schema, check_metadata=True)
+        empty.project(["name", "name"])
+        assert empty.schema.names == ["name", "name"]
+        assert list(empty) == []
+
+
+def test_output_projection_nested_row_and_map(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    catalog.create_table("d.t", json.dumps({"fields": [
+        {"id": 0, "name": "r", "type": {"type": "ROW", "fields": [
+            {"id": 1, "name": "m", "type": {"type": "MAP", "key": "STRING NOT NULL", "value": "INT"}}
+        ]}}
+    ], "partitionKeys": [], "primaryKeys": [], "options": {}}))
+    table = catalog.get_table("d.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    try:
+        dtype = pa.struct([("m", pa.map_(pa.string(), pa.int32()))])
+        values = pa.array([{"m": [("k", 3), ("k", 5)]}, None, {"m": []}], dtype)
+        writer.write_arrow(pa.record_batch({"r": values}))
+        write.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    builder = table.new_read_builder()
+    splits = builder.new_scan().plan().splits()
+    reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    assert reader.schema == pa.schema([("v", pa.int32())])
+    batch = next(reader)
+    assert batch.schema == pa.schema([("v", pa.int32())])
+    assert batch.column(0).to_pylist() == [3, None, None]
+
+
 def test_filtered_plan_preserves_snapshot_and_projection():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_string_table(warehouse)
@@ -668,6 +874,7 @@ def test_split_pickle_roundtrip():
         split = splits[0]
         restored = pickle.loads(pickle.dumps(split))
         assert restored.row_count() == split.row_count()
+        assert restored.merged_row_count() == split.merged_row_count() == 3
 
 
 def test_split_wire_roundtrip_reads_same_rows():
@@ -702,6 +909,7 @@ def test_indexed_split_wire_roundtrip_preserves_row_ranges():
         rows = pa.Table.from_batches(builder.new_read().read([restored]))
 
         assert restored.row_count() == 1
+        assert restored.merged_row_count() == 1
         assert rows.column("id").to_pylist() == [2]
 
 
@@ -722,6 +930,23 @@ def _make_partitioned_table(warehouse):
     ctx.sql("INSERT INTO paimon.pdb.pt VALUES ('p1', 1), ('p1', 2), ('p2', 3), ('p3', 4)")
     catalog = PaimonCatalog({"warehouse": warehouse})
     return catalog.get_table("pdb.pt")
+
+
+def test_partition_spec_uses_typed_values_and_the_default_name(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.pdb")
+    ctx.sql("CREATE TABLE paimon.pdb.spec (pt BOOLEAN, id INT) PARTITIONED BY (pt)")
+    ctx.sql("INSERT INTO paimon.pdb.spec VALUES (false, 1), (NULL, 2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("pdb.spec")
+    builder = table.new_read_builder().with_projection(["id"])
+    for value, ids in [("__DEFAULT_PARTITION__", [2]), (None, [2]), ("false", [1]), (False, [1])]:
+        builder.with_partition_spec({"pt": value})
+        assert _read_partition_ids(builder, builder.new_scan().plan()) == ids
+    with pytest.raises(ValueError, match="not a partition column"):
+        builder.with_partition_spec({"id": 2})
+    builder.with_partition_spec({})
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [1, 2]
 
 
 def test_filter_equal_converts_and_plans():
@@ -1077,6 +1302,25 @@ def test_filter_timestamp_literal_prunes_and_reads():
         assert t.column("id").to_pylist() == [2]
 
 
+def test_filter_timestamp_text_preserves_nanoseconds(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.tmp")
+    ctx.sql("CREATE TABLE paimon.tmp.t (id INT, ts TIMESTAMP(9))")
+    ctx.sql("INSERT INTO paimon.tmp.t VALUES "
+            "(1, TIMESTAMP '1969-12-31 23:59:59.999999998'), "
+            "(2, TIMESTAMP '1969-12-31 23:59:59.999999999')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("tmp.t")
+    builder = table.new_read_builder().with_projection(["id"])
+    literal = "1969-12-31 23:59:59.999999999"
+    builder.with_filter({"method": "equal", "field": "ts", "literals": [literal]})
+    batch, = builder.new_read().read(builder.new_scan().plan().splits())
+    assert batch.to_pydict() == {"id": [2]}
+    for invalid in [literal + "Z", literal + "9", "bad"]:
+        with pytest.raises(ValueError, match="timestamp"):
+            builder.with_filter({"method": "equal", "field": "ts", "literals": [invalid]})
+
+
 def test_filter_timestamp_rejects_aware_datetime():
     import datetime
 
@@ -1269,6 +1513,138 @@ def test_read_arrow_close_is_idempotent_and_stops_iteration():
         assert reader.read_next_batch() is None
         assert list(reader) == []
         reader.close()
+
+
+def test_blob_descriptor_budget_counts_bit_packed_chunks(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (flag BOOLEAN, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    for _ in range(3):
+        ctx.sql("INSERT INTO paimon.db.t (flag, payload) VALUES (true, X'01')")
+    builder = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t").new_read_builder()
+    index = RowIdReadIndex(builder.new_scan().plan().splits())
+    read = builder.new_read()
+    cached = read.preload_blob_descriptors(index, 4096)
+    assert cached["flag"].to_pylist() == [True] * 3
+    assert read.preload_blob_descriptors(index, cached.nbytes).equals(cached)
+    with pytest.raises(MemoryError):
+        read.preload_blob_descriptors(index, cached.nbytes - 1)
+
+
+def test_preload_managed_blob_descriptors(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB, caption STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    for ids, payloads, captions in [([1, 2], [b"a", None], ["first", "second"]),
+                                    ([3, 4], [b"c", b"d"], ["third", "last"])]:
+        write = table.new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch([pa.array(ids, pa.int32()), pa.array(payloads, pa.large_binary()),
+                                            pa.array(captions)], names=["id", "payload", "caption"]))
+        write.new_commit().commit(writer.prepare_commit())
+    builder = table.new_read_builder().with_projection(["payload", "caption", "_ROW_ID"])
+    splits = builder.new_scan().plan().splits()[::-1]
+    assert len(splits) == 2
+    index = RowIdReadIndex(splits)
+    read = builder.new_read()
+    data = read.preload_blob_descriptors(index, 4096)
+    assert data.column_names == ["payload", "caption", "_ROW_ID"]
+    assert data["caption"].to_pylist() == ["third", "last", "first", "second"]
+    assert data["_ROW_ID"].combine_chunks().equals(index.row_ids_at(range(4)))
+    locations = data["payload"].chunk(0)
+    assert pa.types.is_dictionary(locations.field("file").type)
+    assert len(locations.field("file").dictionary) == 2
+    assert locations[3].as_py() is None
+    restored = pickle.loads(pickle.dumps(data))
+    refs = restored["payload"].chunk(0).take([2, 1, 3, 0, 2, 1])
+    io = table.file_io()
+    assert io.read_blobs(refs.slice(1), parallelism=2) == [b"d", None, b"c", b"a", b"d"]
+    assert io.read_blobs(refs.slice(2, 1)) == [None]
+    assert io.read_blobs(refs.slice(0, 0)) == []
+    with pytest.raises(TypeError, match="BLOB locations"):
+        io.read_blobs(pa.array([{"file": "a"}]))
+    assert read.preload_blob_descriptors(index, data.nbytes).equals(data)
+    with pytest.raises(MemoryError, match="descriptor_cache_max_bytes"):
+        read.preload_blob_descriptors(index, data.nbytes - 1)
+    only = table.new_read_builder().with_projection(["payload"]).new_read()
+    assert only.preload_blob_descriptors(index, 4096).column_names == ["payload"]
+    empty = RowIdReadIndex([])
+    assert only.preload_blob_descriptors(empty, 4096).num_rows == 0
+    assert read.preload_blob_descriptors(empty, 4096).schema == data.schema
+    for invalid in (table.new_read_builder().with_limit(1),
+                    table.new_read_builder().with_projection(["id"]),
+                    table.copy({"blob-as-descriptor": "true"}).new_read_builder()):
+        with pytest.raises(ValueError, match="managed BLOB"):
+            invalid.new_read().preload_blob_descriptors(index, 4096)
+    with pytest.raises(ValueError, match="managed BLOB"):
+        read.preload_blob_descriptors(RowIdReadIndex(splits * 2), 4096)
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
+@pytest.mark.parametrize("descriptors", [False, True])
+@pytest.mark.parametrize("ordered", [False, True])
+@pytest.mark.parametrize("with_caption", [False, True])
+def test_filtered_blob_read_automatic_parallelism(tmp_path, method, descriptors, ordered, with_caption):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, payload BLOB, caption STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'data-evolution.write-cols-optimization.enabled' = 'true',
+        'write-only' = 'true', 'source.split.target-size' = '1b')""")
+    for i in range(1, 4):
+        ctx.sql(f"INSERT INTO paimon.db.t (id, payload, caption) VALUES ({i}, X'0{i}', 'text-{i}')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    table = table.copy({"blob-as-descriptor": str(descriptors).lower()})
+    builder = table.new_read_builder().with_filter(
+        {"method": "greaterThan", "field": "id", "literals": [0]}
+    )
+    if not with_caption:
+        builder.with_projection(["id", "payload"])
+    splits = list(reversed(builder.new_scan().plan().splits()))
+    assert len(splits) == 3
+    assert all(any(f.path.endswith(".blob") and f.file_size > 0 for f in split.files())
+               for split in splits)
+    read = builder.new_read()
+    expected = [row for batch in read.read(splits, parallelism=1, ordered=True) for row in batch.to_pylist()]
+    actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=ordered)
+              for row in batch.to_pylist()]
+    if ordered:
+        assert actual == expected
+    else:
+        assert sorted(actual, key=lambda row: row["id"]) == sorted(expected, key=lambda row: row["id"])
+    assert sorted(row["id"] for row in actual) == [1, 2, 3]
+    for row in actual:
+        if with_caption:
+            assert row["caption"] == f"text-{row['id']}"
+        if descriptors:
+            assert len(row["payload"]) > 1
+        else:
+            assert row["payload"] == bytes([row["id"]])
+
+
+@pytest.mark.parametrize("method", ["read", "read_arrow"])
+def test_filtered_read_accepts_automatic_parallelism(method):
+    with tempfile.TemporaryDirectory() as warehouse:
+        table = _make_partitioned_table(warehouse)
+        builder = table.new_read_builder().with_projection(["id", "dt"]).with_filter(
+            {"method": "greaterThan", "field": "id", "literals": [0]}
+        )
+        splits = list(reversed(builder.new_scan().plan().splits()))
+        assert len(splits) >= 3
+        read = builder.new_read()
+        expected = [row for batch in read.read(splits, parallelism=1, ordered=True)
+                    for row in batch.to_pylist()]
+        actual = [row for batch in getattr(read, method)(splits, parallelism=None, ordered=True)
+                  for row in batch.to_pylist()]
+        assert actual == expected
 
 
 @pytest.mark.parametrize("method", ["read", "read_arrow"])
@@ -1863,6 +2239,60 @@ def test_incremental_changelog_keeps_filter_projection_and_validates_mode():
                 table.new_read_builder().new_incremental_scan(0, 2, mode)
 
 
+def test_de_snapshot_diff(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.changes")
+    ctx.sql("""CREATE TABLE paimon.changes.t (id INT, name STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true',
+        'deletion-vectors.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.changes.t (id, name) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("changes.t")
+
+    def update(ids, names):
+        builder = table.new_batch_write_builder()
+        writer = builder.new_update().with_update_type(["id"]).new_update_by_row_id()
+        messages = writer.update_columns(pa.table({"_ROW_ID": ids, "name": names}), ["name"])
+        builder.new_commit().commit(messages)
+
+    update([0, 1, 3], ["A", "B", "D"])
+    update([0, 2], ["a", "C"])
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().delete_by_row_id([2]))
+    ctx.sql("INSERT INTO paimon.changes.t (id, name) VALUES (5, 'e')")
+
+    def ids(builder, scan):
+        plan = scan.plan()
+        assert plan.snapshot_id() == 5
+        splits = [Split.deserialize(split.serialize()) for split in plan.splits()]
+        return sorted(value for batch in builder.new_read().read(splits)
+                      for value in batch.column("id").to_pylist())
+
+    # The changed column is absent from the output. Rows 1 and 3 were
+    # subsequently restored and deleted, respectively.
+    reader = table.new_read_builder().with_projection(["id"])
+    assert ids(reader, reader.new_incremental_scan(1, 5, "diff")) == [2, 4, 5]
+    assert ids(reader, reader.new_incremental_scan(4, 5, "diff")) == [5]
+    assert reader.new_incremental_scan(3, 4, "diff").plan().splits() == []
+    assert reader.new_incremental_scan(5, 5, "diff").plan().splits() == []
+    with pytest.raises(ValueError, match="out of available range"):
+        reader.new_incremental_scan(0, 5, "diff").plan()
+    configured = table.new_read_builder({
+        "incremental-between": "1,5", "incremental-between-scan-mode": "DIFF",
+    }).with_projection(["id"])
+    configured.with_filter({"method": "greaterThan", "field": "id", "literals": [2]})
+    assert ids(configured, configured.new_scan()) == [4, 5]
+    with pytest.raises(ValueError, match="plan_all.*DIFF"):
+        reader.new_incremental_scan(1, 4, "diff").plan_all()
+    for scan in (reader.new_incremental_scan(1, 5, "diff"),
+                 reader.new_incremental_scan(5, 5, "diff"), configured.new_scan()):
+        with pytest.raises(NotImplementedError, match="supplied index results"):
+            scan.with_global_index_result(GlobalIndexResult.from_row_ranges([(0, 0)])).plan()
+    selected = table.new_read_builder().with_projection(["id"])
+    selected.with_filter({"method": "equal", "field": "_ROW_ID", "literals": [1]})
+    assert ids(selected, selected.new_incremental_scan(1, 5, "diff")) == [2]
+
+
 def _make_de_position_table(warehouse):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": warehouse})
@@ -1946,7 +2376,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         ):
             plan = builder.new_scan().with_row_position_slice(start, end).plan()
             restored = [Split.deserialize(split.serialize()) for split in plan.splits()]
-            batches = builder.new_read().read(restored)
+            batches = builder.new_read().read(restored, ordered=True)
             actual = pa.Table.from_batches(batches).column("id").to_pylist() if batches else []
             assert actual == expected
             assert plan.snapshot_id() == 3
@@ -1954,7 +2384,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         shards = []
         for index, expected in enumerate(([0, 1, 2], [3, 4], [5, 6], [7, 8])):
             plan = builder.new_scan().with_row_position_shard(index, 4).plan()
-            actual = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+            actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
             values = actual.column("id").to_pylist()
             assert values == expected
             shards.extend(values)
@@ -1976,9 +2406,14 @@ def test_append_row_positions_follow_stats_pruned_file_order_before_limit(row_tr
         plan = builder.new_scan().with_row_position_slice(1, 5).plan()
         # Stats remove the first file before positions are assigned. LIMIT
         # must not truncate the candidate files before applying the slice.
-        full_selection = table.new_read_builder().with_projection(["id"]).new_read().read(plan.splits())
+        full_selection = (
+            table.new_read_builder()
+            .with_projection(["id"])
+            .new_read()
+            .read(plan.splits(), ordered=True)
+        )
         assert pa.Table.from_batches(full_selection).column("id").to_pylist() == [4, 5, 6, 7]
-        actual = pa.Table.from_batches(builder.new_read().read(plan.splits()))
+        actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
         # The configured reader enforces the final LIMIT after selection.
         assert actual.column("id").to_pylist() == expected
 
@@ -1997,7 +2432,7 @@ def test_append_incremental_row_positions_use_combined_delta_order():
                 .plan()
             )
             restored = [pickle.loads(pickle.dumps(split)) for split in plan.splits()]
-            actual = pa.Table.from_batches(builder.new_read().read(restored))
+            actual = pa.Table.from_batches(builder.new_read().read(restored, ordered=True))
             assert actual.column("id").to_pylist() == expected
 
 
@@ -2085,6 +2520,28 @@ def test_explicit_partition_selector_is_independent_from_the_row_filter(selector
         assert _read_partition_ids(normal, all_rows) == [3]
 
 
+def test_format_table_partition_selector_overrides_pruning_only(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT, dt STRING) PARTITIONED BY (dt) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    reader = table.new_read_builder().with_projection(["id"])
+    builder = table.new_read_builder().with_projection(["id"])
+    builder.with_filter({"method": "equal", "field": "dt", "literals": ["a"]})
+    builder.with_partition_filter({"method": "equal", "field": "dt", "literals": ["b"]})
+    plan = builder.new_scan().plan()
+    assert _read_partition_ids(reader, plan) == [2]
+    assert _read_partition_ids(builder, plan) == []
+    assert _read_partition_ids(builder, reader.new_scan().plan()) == [1]
+    with pytest.raises(ValueError, match="only partition keys"):
+        builder.with_partition_filter({"method": "equal", "field": "id", "literals": [1]})
+    builder.with_partition_filter(None)
+    assert _read_partition_ids(reader, builder.new_scan().plan()) == [1]
+
+
 def test_partition_selector_replacement_clear_validation_and_case_sensitivity():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_partitioned_table(warehouse)
@@ -2128,3 +2585,438 @@ def test_conflicting_explicit_selector_and_ordinary_partition_filter_return_no_r
         builder.with_partition_filter({"method": "equal", "field": "dt", "literals": ["p1"]})
         builder.with_filter({"method": "equal", "field": "dt", "literals": ["p3"]})
         assert _read_partition_ids(builder, builder.new_scan().plan()) == []
+
+
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+@pytest.mark.parametrize("key, needle", [("id", 1), ("name", "a")])
+def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, needle):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b'), (1, 'a'), (NULL, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    with pytest.raises(ValueError, match="complete"):
+        table.new_read_builder().new_indexed_lookup(key)
+    table.new_global_index_build_builder().with_index_type(kind).with_index_column(key).execute()
+    lookup = table.new_read_builder().new_indexed_lookup(key)
+    pinned = lookup.snapshot().id()
+    assert not lookup.plan([]).splits()
+    assert not lookup.plan([42 if key == "id" else "absent"]).splits()
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
+    with pytest.raises(ValueError, match="incomplete"):
+        table.new_read_builder().new_indexed_lookup(key)
+    restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
+    assert restored.plan([needle]).snapshot_id() == pinned
+    dtype = pa.int32() if key == "id" else pa.string()
+    keys = pa.array([None, needle, needle], type=dtype)
+    with pytest.raises(ValueError, match="null"):
+        lookup.plan(keys)
+    assert not lookup.plan(keys.slice(0, 0)).splits()
+    arrow_plan = restored.plan(keys.slice(1))
+    assert arrow_plan.snapshot_id() == pinned
+    reader = table.new_read_builder().new_read()
+    assert pa.Table.from_batches(reader.read(arrow_plan.splits()))[key].to_pylist() == [needle, needle]
+    plan = lookup.plan([needle, needle])
+    assert plan.snapshot_id() == pinned
+    batches = table.new_read_builder().new_read().read(plan.splits())
+    assert pa.Table.from_batches(batches).column(key).to_pylist() == [needle, needle]
+
+
+def test_indexed_lookup_checks_previous_writer_updates(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("name").execute()
+    builder = table.copy({"global-index.column-update-action": "IGNORE"}).new_batch_write_builder()
+    messages = builder.new_update().update_by_arrow_with_row_id(pa.table({"_ROW_ID": [0], "name": ["c"]}))
+    builder.new_commit().commit(messages)
+    with pytest.raises(ValueError, match="stale"):
+        table.new_read_builder().new_indexed_lookup("name")
+
+
+def test_indexed_lookup_preserves_split_partitions(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, p STRING) PARTITIONED BY (p) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, p) VALUES (1, 'a'), (2, 'b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    plan = table.new_read_builder().new_indexed_lookup("id").plan([2])
+    assert [split.partition() for split in plan.splits()] == [{"p": "b"}]
+
+
+@pytest.mark.parametrize("kind", ["btree", "bitmap"])
+def test_indexed_lookup_checks_index_key_encoding(tmp_path, kind):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT, name STRING) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a'), (2, 'b')")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type(kind).with_index_column("id").execute()
+
+    # Renaming preserves the field ID and encoding. Widening changes the encoding.
+    catalog.alter_table("rdb.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["id"], newName="key_id")]))
+    lookup = catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
+    catalog.alter_table("rdb.t", json.dumps([
+        dict(action="updateColumnType", fieldNames=["key_id"], newDataType="BIGINT")]))
+    with pytest.raises(ValueError, match="complete"):
+        catalog.get_table("rdb.t").new_read_builder().new_indexed_lookup("key_id")
+    assert lookup.plan([1]).splits()
+
+
+def test_table_type_enum():
+    from enum import Enum
+
+    assert issubclass(TableType, Enum)
+    assert [kind.name for kind in TableType] == [
+        "TABLE", "FORMAT_TABLE", "MATERIALIZED_TABLE", "OBJECT_TABLE", "LANCE_TABLE", "ICEBERG_TABLE",
+    ]
+    for kind in TableType:
+        assert TableType(kind.value.upper()) is kind
+        assert pickle.loads(pickle.dumps(kind)) is kind
+    assert TableType("Format-Table") is TableType.FORMAT_TABLE
+    with pytest.raises(ValueError):
+        TableType("unknown")
+
+
+def test_format_table_type_and_uuid(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("d")
+    catalog.create_table(("d", "fmt"), json.dumps({
+        "fields": [{"id": 0, "name": "id", "type": "INT"}],
+        "partitionKeys": [], "primaryKeys": [],
+        "options": {"type": "FORMAT-TABLE", "file.format": "parquet"},
+    }))
+    table = catalog.get_table(("d", "fmt"))
+    assert table.table_type() is TableType.FORMAT_TABLE
+    assert table.uuid() == "d.fmt"
+
+
+def test_table_file_io(tmp_path):
+    _make_two_snapshot_table(str(tmp_path))
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    table = catalog.get_table("tdb.t")
+    root = table.location() + "/snapshot"
+    io = table.file_io()
+    assert not io.exists(root + "/missing")
+    assert not io.delete(root + "/missing")
+    assert not io.delete(root + "/missing", recursive=True)
+    with pytest.raises(FileNotFoundError):
+        io.get_file_status(root + "/missing")
+    with pytest.raises(FileNotFoundError) as exc:
+        io.list_status(root + "/missing")
+    assert str(exc.value) == root + "/missing"
+    with pytest.raises(FileNotFoundError):
+        io.new_input_stream(root + "/missing")
+    with pytest.raises(IsADirectoryError):
+        io.new_input_stream(root)
+    status = io.get_file_status(root + "/snapshot-1")
+    assert not status.is_dir and status.size > 0
+    assert status.base_name == "snapshot-1"
+    assert status.path in {entry.path for entry in io.list_status(root)}
+    with io.new_input_stream(status.path) as stream:
+        assert stream.read(1) == b"{"
+        assert stream.seek(0, 2) == status.size
+
+    path = table.location() + "/scratch"
+    assert io.mkdirs(path)
+    assert io.get_file_status(path).is_dir
+    with io.new_output_stream(path + "/a") as stream:
+        assert stream.write(b"ab") == 2
+        stream.flush()
+        assert stream.tell() == 2
+        with catalog.file_io().new_input_stream(path + "/a") as reader:
+            assert reader.read() == b"ab"
+        stream.write(b"c")
+    assert catalog.file_io().exists(path + "/a")
+    io.copy_file(path + "/a", path + "/b")
+    with pytest.raises(FileExistsError):
+        io.copy_file(path + "/a", path + "/b")
+    assert not io.rename(path + "/b", path + "/a")
+    assert io.rename(path + "/b", path + "/c")
+    with io.new_input_stream(path + "/c") as stream:
+        assert stream.read() == b"abc"
+    assert io.delete(path + "/a")
+    assert not io.delete(path + "/a")
+    assert io.delete(path, recursive=True)
+    assert not io.exists(path + "/c")
+
+
+def test_file_io_rejects_relative_local_paths(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    source = tmp_path / "data"
+    source.write_bytes(b"keep")
+    for path in ["sample", "./sample", "file:sample", "x" + str(source)]:
+        with pytest.raises(ValueError, match="absolute"):
+            io.exists(path)
+    # The first character must never be dropped to turn a relative path into
+    # the absolute path of an existing file.
+    relative = "x" + str(source)
+    with pytest.raises(ValueError, match="absolute"):
+        io.delete(relative, recursive=True)
+    with pytest.raises(ValueError, match="absolute"):
+        io.rename(str(source), relative)
+    with pytest.raises(ValueError, match="absolute"):
+        io.copy_file(relative, str(tmp_path / "other"))
+    assert source.read_bytes() == b"keep"
+
+
+def test_file_io_preserves_literal_siblings(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    plain, spaced = tmp_path / "data", tmp_path / "data "
+    plain.write_bytes(b"keep")
+    spaced.write_bytes(b"other")
+    (tmp_path / "link").symlink_to(plain)
+    for root in [str(tmp_path), f"file://{tmp_path}"]:
+        entries = {s.base_name: s for s in io.list_status(root)}
+        assert entries["data"].size == 4 and entries["data "].size == 5
+        assert entries["link"].size == io.get_file_status(entries["link"].path).size == 4
+    for path in [str(spaced), f"file://{spaced}"]:
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_input_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.new_output_stream(path)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.rename(path, str(tmp_path / "renamed"))
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(str(plain), path, overwrite=True)
+        with pytest.raises(ValueError, match="whitespace"):
+            io.copy_file(path, str(tmp_path / "copy"))
+    assert plain.read_bytes() == b"keep"
+    assert spaced.read_bytes() == b"other"
+
+
+def test_file_io_output_accepts_buffers(tmp_path):
+    from io import BufferedWriter, TextIOWrapper
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    path = tmp_path / "buffer"
+    with io.new_output_stream(str(path)) as stream:
+        buf = bytearray(b"abc")
+        assert stream.write(buf) == 3
+        buf[0] = ord("x")
+        assert stream.write(memoryview(buf)[1:]) == 2
+        assert stream.tell() == 5
+        with pytest.raises(TypeError):
+            stream.write(3)
+        with BufferedWriter(stream) as buffered:
+            buffered.write(b"end")
+            buffered.flush()
+    assert path.read_bytes() == b"abcbcend"
+    with TextIOWrapper(io.new_output_stream(str(path)), encoding="utf-8") as text:
+        text.write("你好")
+    assert path.read_text(encoding="utf-8") == "你好"
+
+
+def test_file_io_directory_prefix_round_trip():
+    io = PaimonCatalog({"warehouse": "memory:/warehouse/"}).file_io()
+    directory = "memory:/warehouse/folder "
+    child = directory + "/data"
+    assert io.mkdirs(directory)
+    assert io.exists(directory)
+    assert io.get_file_status(directory).is_dir
+    with io.new_output_stream(child) as stream:
+        stream.write(b"hello")
+    assert [s.path for s in io.list_status(directory)] == [child]
+    assert not io.delete(directory)
+    assert io.exists(child)
+    assert io.delete(directory, recursive=True)
+    assert not io.exists(directory)
+
+
+def test_file_io_recursive_delete_preserves_sibling(tmp_path):
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("Windows normalizes trailing spaces in paths")
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    sibling = tmp_path / "data"
+    sibling.write_bytes(b"keep")
+    directory = tmp_path / "data "
+    assert io.mkdirs(str(directory))
+    assert io.exists(str(directory))
+    assert io.get_file_status(str(directory)).is_dir
+    (directory / "item").write_bytes(b"delete")
+    assert not io.delete(str(directory))
+    assert (directory / "item").exists()
+    assert io.delete(str(directory), recursive=True)
+    assert not directory.exists()
+    assert not io.delete(str(directory), recursive=True)
+    assert sibling.read_bytes() == b"keep"
+
+
+def test_file_io_directory_rename(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "item", tmp_path / "folder"
+    dst.mkdir()
+    assert not io.rename(str(src), str(dst))
+    src.write_bytes(b"first")
+    assert io.rename(str(src), str(dst))
+    src.write_bytes(b"second")
+    assert not io.rename(str(src), str(dst))
+    assert (dst / "item").read_bytes() == b"first"
+    assert src.read_bytes() == b"second"
+
+
+def test_file_io_copy_preserves_target_for_invalid_source(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "dir", tmp_path / "data"
+    src.mkdir()
+    dst.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="directory"):
+        io.copy_file(str(src), str(dst), overwrite=True)
+    assert dst.read_bytes() == b"keep"
+    empty = tmp_path / "empty"
+    empty.touch()
+    io.copy_file(str(empty), str(dst), overwrite=True)
+    assert dst.read_bytes() == b""
+
+
+def test_file_io_long_copy_name(tmp_path):
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    src, dst = tmp_path / "data", tmp_path / ("x" * 220)
+    src.write_bytes(b"content")
+    io.copy_file(str(src), str(dst))
+    assert dst.read_bytes() == b"content"
+    assert set(tmp_path.iterdir()) == {src, dst}
+
+
+def test_file_io_atomic_without_rename():
+    root = "memory:/warehouse"
+    io = PaimonCatalog({"warehouse": root}).file_io()
+    assert io.mkdirs(root + "/folder")
+    assert not io.try_to_write_atomic(root + "/folder", "hidden")
+    assert io.get_file_status(root + "/folder").is_dir
+    assert io.try_to_write_atomic(root + "/meta", "first")
+    assert not io.try_to_write_atomic(root + "/meta", "second")
+    io.copy_file(root + "/meta", root + "/copy")
+    with io.new_input_stream(root + "/copy") as stream:
+        assert stream.read() == b"first"
+    payload = b"x" * (8 * 1024 * 1024) + b"end"
+    with io.new_output_stream(root + "/large") as stream:
+        stream.write(payload)
+    with pytest.raises(FileExistsError):
+        io.copy_file(root + "/large", root + "/folder")
+    assert io.get_file_status(root + "/folder").is_dir
+    io.copy_file(root + "/large", root + "/large-copy")
+    with io.new_input_stream(root + "/large-copy") as stream:
+        assert stream.read() == payload
+
+
+@pytest.mark.parametrize("operation", ["rename", "copy_file", "write"])
+def test_file_io_concurrent_no_overwrite(tmp_path, operation):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    io = PaimonCatalog({"warehouse": str(tmp_path)}).file_io()
+    target = str(tmp_path / "published")
+    sources = [tmp_path / f"source-{i}" for i in range(8)]
+    for src in sources:
+        src.write_bytes(src.name.encode())
+    ready = Barrier(len(sources))
+
+    def publish(src):
+        ready.wait(timeout=10)
+        if operation == "write":
+            return io.try_to_write_atomic(target, src.name)
+        if operation == "rename":
+            return io.rename(str(src), target)
+        try:
+            io.copy_file(str(src), target)
+            return True
+        except FileExistsError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        results = list(pool.map(publish, sources))
+    assert sum(results) == 1
+    winner = sources[results.index(True)]
+    assert (tmp_path / "published").read_bytes() == winner.name.encode()
+    for src in sources:
+        assert src.exists() == (operation != "rename" or src != winner)
+    if operation == "copy_file":
+        other = next(src for src in sources if src != winner)
+        io.copy_file(str(other), target, overwrite=True)
+        assert (tmp_path / "published").read_bytes() == other.name.encode()
+
+
+def test_export_arrow_stream(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder()
+    plan = builder.new_scan().plan()
+    for splits in [plan, []]:
+        reader = builder.new_read().read_arrow(splits).project({"alias": "id"})
+        with pytest.raises(NotImplementedError):
+            reader.__arrow_c_stream__(object())
+        with pa.RecordBatchReader.from_stream(reader) as stream:
+            assert stream.schema == reader.schema
+            assert stream.read_all()["alias"].to_pylist() == ([1, 2, 3] if splits else [])
+        with pytest.raises(RuntimeError, match="exported"):
+            reader.__arrow_c_stream__()
+    reader = builder.new_read().read_arrow(plan)
+    with pa.RecordBatchReader.from_stream(reader) as stream:
+        reader.close()
+        assert stream.read_all().num_rows == 0
+
+
+def test_export_arrow_stream_renames_by_position(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder().with_include_row_kind(True)
+    for splits in [builder.new_scan().plan(), []]:
+        reader = builder.new_read().read_arrow(splits).project(["rowkind", "id", "id"])
+        with pytest.raises(ValueError, match="one name"):
+            reader.rename_columns(["id"])
+        assert reader.rename_columns(["_row_kind", "id", "id"]) is reader
+        with pa.RecordBatchReader.from_stream(reader) as stream:
+            data = stream.read_all()
+            assert data.column_names == ["_row_kind", "id", "id"]
+            assert data.column(1).equals(data.column(2))
+            assert data.column(1).to_pylist() == ([1, 2, 3] if splits else [])
+
+
+def test_plan_summary_uses_only_selected_splits(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    plan = table.new_read_builder().new_scan().plan()
+    summary = plan.summary()
+    assert summary.file_count == summary.split_count == 1
+    assert summary.estimated_row_count == summary.estimated_merged_row_count == 3
+    assert summary.total_file_size == plan[0].total_size()
+    assert summary.split_size_p50 == summary.split_size_p95 == summary.total_file_size
+    assert summary.level_histogram == {0: 1}
+    assert summary.deletion_file_count == summary.splits_with_deletion_vectors == 0
+    assert summary.splits_raw_convertible == 1
+    assert not summary.has_auth
+    empty = plan[:0].summary()
+    assert empty.split_count == empty.total_file_size == empty.split_size_p95 == 0
+    assert empty.estimated_row_count == 0
+    assert empty.estimated_merged_row_count is None
+    assert not empty.level_histogram
+
+
+def test_plan_summary_distinguishes_unknown_counts_from_empty_plans(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT) WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES (1), (2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    summary = table.new_read_builder().new_scan().plan().summary()
+    assert summary.file_count > 0
+    assert summary.estimated_row_count is None
+    assert summary.estimated_merged_row_count is None

@@ -2654,7 +2654,7 @@ fn merge_inferred_types(left: DataType, right: DataType) -> Result<DataType> {
 fn merge_inferred_decimals(left: &DecimalType, right: &DecimalType) -> Result<DataType> {
     let scale = left.scale().max(right.scale());
     let range = (left.precision() - left.scale()).max(right.precision() - right.scale());
-    if range + scale > DecimalType::MAX_PRECISION {
+    if range + scale > DecimalType::MAX_DECIMAL128_PRECISION {
         Ok(inferred_variant_type())
     } else {
         Ok(DataType::Decimal(DecimalType::new(range + scale, scale)?))
@@ -2829,7 +2829,7 @@ fn finalize_inferred_schema(
                 DataType::Decimal(DecimalType::new(18, decimal.scale())?)
             } else {
                 DataType::Decimal(DecimalType::new(
-                    DecimalType::MAX_PRECISION,
+                    DecimalType::MAX_DECIMAL128_PRECISION,
                     decimal.scale(),
                 )?)
             }

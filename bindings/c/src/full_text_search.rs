@@ -55,10 +55,8 @@ pub unsafe extern "C" fn paimon_table_new_full_text_search_builder(
         let snapshot = runtime()
             .block_on(table.snapshot_manager().get_snapshot(snapshot_id))
             .map_err(paimon_error::from_paimon)?;
-        let builder = table
-            .copy_with_pinned_snapshot(Some(&snapshot))
-            .new_full_text_search_builder()
-            .into_owned();
+        let mut builder = table.new_full_text_search_builder().into_owned();
+        builder.with_snapshot(Some(&snapshot));
         Ok(paimon_full_text_search_builder(builder))
     };
     match create() {

@@ -62,6 +62,7 @@ mod index_commit;
 mod rest_lease;
 mod row_id_fields;
 mod row_id_rewrite;
+pub use row_id_rewrite::{RowIdRewriteGroup, RowIdRewritePlan};
 
 use index_commit::IndexChanges;
 use rest_lease::{CommitLock, Lease};
@@ -213,6 +214,7 @@ pub struct TableCommit {
     ignore_empty_commit: bool,
     total_buckets: i32,
     // commit config
+    discard_duplicate_files: bool,
     commit_max_retries: u32,
     commit_timeout_ms: u64,
     commit_min_retry_wait_ms: u64,
@@ -232,16 +234,11 @@ pub struct TableCommit {
 impl TableCommit {
     pub fn new(table: Table, commit_user: String) -> Self {
         let snapshot_manager = table.snapshot_manager();
-        let snapshot_commit = if let Some(env) = &table.rest_env {
-            env.snapshot_commit()
-        } else {
-            Arc::new(crate::table::snapshot_commit::RenamingSnapshotCommit::new(
-                snapshot_manager.clone(),
-            ))
-        };
+        let snapshot_commit = table.new_snapshot_commit(&snapshot_manager);
         let core_options = CoreOptions::new(table.schema().options());
         let ignore_empty_commit = core_options.snapshot_ignore_empty_commit();
         let total_buckets = core_options.bucket();
+        let discard_duplicate_files = core_options.commit_discard_duplicate_files();
         let commit_max_retries = core_options.commit_max_retries();
         let commit_timeout_ms = core_options.commit_timeout_ms();
         let commit_min_retry_wait_ms = core_options.commit_min_retry_wait_ms();
@@ -260,6 +257,7 @@ impl TableCommit {
             commit_user,
             ignore_empty_commit,
             total_buckets,
+            discard_duplicate_files,
             commit_max_retries,
             commit_timeout_ms,
             commit_min_retry_wait_ms,
@@ -1202,8 +1200,13 @@ impl TableCommit {
         // Java records static overwrite/truncate operations even when no files
         // match. Dynamic empty overwrite exits before constructing this plan.
         let commit_empty_overwrite = plan.commit_kind_hint() == CommitKind::OVERWRITE;
-        let commit_empty_append =
-            !self.ignore_empty_commit && matches!(plan, CommitEntriesPlan::Direct { .. });
+        // Java checks for an empty append before filtering active files on each attempt.
+        // A replay can therefore publish a snapshot with an empty delta.
+        let commit_empty_append = matches!(
+            &plan,
+            CommitEntriesPlan::Direct { entries, .. }
+                if !self.ignore_empty_commit || (self.discard_duplicate_files && !entries.is_empty())
+        );
         let mut check_recovery = filter_committed;
 
         let mut publication_uncertain = false;
@@ -1269,9 +1272,8 @@ impl TableCommit {
                         .check_inputs(self, entries, latest, publication_uncertain)
                         .await?
                     {
-                        let table = self.table.copy_with_pinned_snapshot(Some(latest));
                         let Some(replanned) =
-                            self.prepare_auto_compaction(&table, buckets, None).await?
+                            self.prepare_auto_compaction(latest, buckets, None).await?
                         else {
                             break CommitOutcome::Empty;
                         };
@@ -1776,20 +1778,7 @@ impl TableCommit {
                     source: None,
                 });
         }
-        let latest = self.table.schema_manager().latest().await?;
-        if let Some(schema) = latest {
-            return Ok(schema.id());
-        }
-        // A resolved schema may open a main table without on-disk metadata.
-        // Selecting a branch must never implicitly create it during publication.
-        if self.table.is_main_branch() {
-            Ok(self.table.schema().id())
-        } else {
-            Err(crate::Error::DataInvalid {
-                message: format!("Branch '{}' does not exist.", self.table.branch()),
-                source: None,
-            })
-        }
+        self.table.latest_filesystem_schema_id().await
     }
 
     async fn inherited_statistics(
@@ -2346,9 +2335,14 @@ impl TableCommit {
                         && (check_from_snapshot.is_some() || adds_global_index))
                     || has_partition_bucket_counts
                     || has_postpone_entries;
-                let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
-                let mut updates = self.row_id_update_candidates(entries, next_row_id);
-                let base_data_files = if detect_conflicts {
+                let discard_duplicates = self.discard_duplicate_files
+                    && kind == CommitKind::APPEND
+                    && latest_snapshot.is_some()
+                    && !entries.is_empty();
+                // Filter only this attempt. A retry must reconsider the original
+                // files against the new snapshot, including concurrent removals.
+                let mut entries = entries.clone();
+                let base_data_files = if detect_conflicts || discard_duplicates {
                     // A fast-forward can replace an earlier snapshot in the retry
                     // history. Check retained index coverage against the same
                     // snapshot as the index manifest, even after a lost commit.
@@ -2360,13 +2354,20 @@ impl TableCommit {
                             || !entries.iter().any(deletes_tracked_rows)
                     });
                     let base = self
-                        .resolve_conflict_base_entries(latest_snapshot, retry_state, entries)
+                        .resolve_conflict_base_entries(latest_snapshot, retry_state, &entries)
                         .await?;
+                    if discard_duplicates {
+                        let active = base
+                            .iter()
+                            .map(commit_file_identifier)
+                            .collect::<HashSet<_>>();
+                        entries.retain(|entry| !active.contains(&commit_file_identifier(entry)));
+                    }
                     if let Err(error) = self
                         .check_commit_conflicts(
                             latest_snapshot.as_ref(),
                             &base,
-                            entries,
+                            &entries,
                             &kind,
                             *check_from_snapshot,
                         )
@@ -2387,7 +2388,7 @@ impl TableCommit {
                         let Some(replacement) = Box::pin(self.rewrite_row_id_conflict(
                             latest_snapshot.as_ref(),
                             &base,
-                            entries,
+                            &entries,
                             *check_from_snapshot,
                             retries,
                         ))
@@ -2399,19 +2400,24 @@ impl TableCommit {
                     }
                     Some(base)
                 } else {
+                    None
+                };
+
+                let next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
+                let mut updates = self.row_id_update_candidates(&entries, next_row_id);
+                if !detect_conflicts {
                     if self.row_tracking_enabled {
                         self.validate_row_id_alignment(&mut updates, latest_snapshot)
                             .await?;
                     }
-                    self.validate_deleted_files(entries, latest_snapshot)
+                    self.validate_deleted_files(&entries, latest_snapshot)
                         .await?;
-                    None
-                };
+                }
 
                 let indexes = self
                     .resolve_indexes(
                         latest_snapshot,
-                        entries,
+                        &entries,
                         IndexChanges::Direct {
                             base: base_data_files.as_deref().unwrap_or_default(),
                             entries: new_index_entries,
@@ -2422,8 +2428,8 @@ impl TableCommit {
                     .await?;
 
                 Ok(CommitResolution::Ready(ResolvedCommit {
-                    entries: entries.clone(),
                     update_files: self.row_id_update_files(&updates, next_row_id),
+                    entries,
                     changelog_entries: changelog_entries.clone(),
                     deletion_vector_updates: vec![],
                     kind,
@@ -2520,19 +2526,19 @@ impl TableCommit {
                     && domain.index_type(entry) == domain.index_type(deleted)
             })
         };
-        let retained_bitmaps = if ignore {
+        let retained_scalars = if ignore {
             previous_entries
                 .iter()
                 .filter(|entry| {
                     entry.kind == FileKind::Add
-                        && super::centroid_index::Descriptor::has_bitmaps(&entry.index_file)
+                        && super::centroid_index::Descriptor::has_scalar_fields(&entry.index_file)
                         && !explicitly_deleted(entry)
                 })
                 .collect::<Vec<_>>()
         } else {
             vec![]
         };
-        if ignore && retained_bitmaps.is_empty() {
+        if ignore && retained_scalars.is_empty() {
             return Ok(vec![]);
         }
         let mut updated_cols = HashSet::new();
@@ -2540,13 +2546,13 @@ impl TableCommit {
         let mut written_partitions: Vec<Vec<u8>> = Vec::new();
         for entry in updates {
             let file = entry.file();
-            let overlapping_bitmaps = if ignore {
+            let overlapping_scalars = if ignore {
                 // Unlike the partition-wide drop policy, IGNORE protects only
-                // retained Bitmap generations covering the updated row IDs.
+                // retained centroid generations covering the updated row IDs.
                 let Some((start, end)) = file.row_id_range() else {
                     continue;
                 };
-                let overlapping = retained_bitmaps
+                let overlapping = retained_scalars
                     .iter()
                     .filter_map(|index| {
                         let meta = index.index_file.global_index_meta.as_ref()?;
@@ -2588,13 +2594,13 @@ impl TableCommit {
                 None => schema.data_file_fields(None),
             };
             if ignore {
-                if overlapping_bitmaps.iter().any(|meta| {
+                if overlapping_scalars.iter().any(|meta| {
                     std::iter::once(&meta.index_field_id)
                         .chain(meta.extra_field_ids.iter().flatten())
                         .any(|id| fields.iter().any(|field| field.id() == *id))
                 }) {
                     return Err(crate::Error::DataInvalid {
-                        message: "Update affects an active centroid index with Bitmap fields. Drop the index or use DROP_PARTITION_INDEX before updating.".into(),
+                        message: "Update affects an active centroid index with scalar fields. Drop the index or use DROP_PARTITION_INDEX before updating.".into(),
                         source: None,
                     });
                 }

@@ -333,6 +333,18 @@ impl PyGlobalIndexBuildBuilder {
             .map_err(to_py_err)
     }
 
+    fn add_fields(&self, py: Python<'_>) -> PyResult<usize> {
+        let builder = self.builder().map_err(to_py_err)?;
+        py.detach(|| runtime().block_on(builder.add_fields()))
+            .map_err(to_py_err)
+    }
+
+    fn drop_fields(&self, py: Python<'_>) -> PyResult<usize> {
+        let builder = self.builder().map_err(to_py_err)?;
+        py.detach(|| runtime().block_on(builder.drop_fields()))
+            .map_err(to_py_err)
+    }
+
     fn execute(&self, py: Python<'_>) -> PyResult<usize> {
         let builder = self.builder().map_err(to_py_err)?;
         py.detach(|| runtime().block_on(builder.execute()))

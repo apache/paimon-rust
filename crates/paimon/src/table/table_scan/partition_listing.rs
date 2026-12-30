@@ -15,97 +15,25 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Mirrors Java [CatalogUtils.listPartitionsFromFileSystem](https://github.com/apache/paimon/blob/release-1.4/paimon-core/src/main/java/org/apache/paimon/catalog/CatalogUtils.java).
-//!
-//! Used as the catalog-side fallback when a backend doesn't track partitions
-//! (e.g. `FileSystemCatalog`, or `RESTCatalog` against a non-metastore server).
+//! Partition-scoped metadata for batch scans.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
+use super::file_scan::FileScanOptions;
+use super::{unsupported_object_scan, PaimonTableScan, PartitionFilter, TableScan, TableScanKind};
 use crate::io::FileIO;
 use crate::spec::avro::SlimManifestEntry;
 use crate::spec::{
-    creation_time_epoch_millis_in_zone, BinaryRow, CoreOptions, ManifestFileMeta, Partition,
-    PartitionComputer, POSTPONE_BUCKET,
+    creation_time_epoch_millis_in_zone, BinaryRow, ManifestFileMeta, PartitionEntry,
+    POSTPONE_BUCKET,
 };
 use crate::table::manifest_aggregate::{
     aggregate_manifests, SlimPartitionAggregator, RETAINED_ADD_BUDGET,
 };
-use crate::table::Table;
 use crate::Result;
-
-/// Scan a table's manifest entries and aggregate them into [`Partition`] rows,
-/// matching the shape catalogs would otherwise return from a metastore.
-///
-/// Streams slim manifest entries in two phases without decoding column-level
-/// statistics. Like Java `AbstractFileStoreScan.readPartitionEntries`,
-/// [`crate::TableScan`], and [`Table::partition_row_counts`], this assumes
-/// Paimon's manifest invariant that each file [`crate::spec::Identifier`] is
-/// added at most once and deleted at most once across a snapshot's base and
-/// delta manifests; duplicate `ADD` entries for the same identifier are
-/// unsupported and are not deduplicated.
-pub async fn list_partitions_from_file_system(table: &Table) -> Result<Vec<Partition>> {
-    let schema = table.schema();
-    let core = CoreOptions::new(schema.options());
-    let computer = PartitionComputer::new(
-        schema.partition_keys(),
-        schema.fields(),
-        core.partition_default_name(),
-        core.legacy_partition_name(),
-    )?;
-    list_partition_entries(table)
-        .await?
-        .into_iter()
-        .map(|entry| {
-            let spec = computer
-                .generate_part_values(&entry.partition)?
-                .into_iter()
-                .collect();
-            Ok(Partition {
-                spec,
-                record_count: entry.record_count,
-                file_size_in_bytes: entry.file_size_in_bytes,
-                file_count: entry.file_count,
-                last_file_creation_time: entry.last_file_creation_time.unwrap_or(0),
-                total_buckets: entry.total_buckets,
-                done: false,
-                created_at: None,
-                created_by: None,
-                updated_at: None,
-                updated_by: None,
-                options: None,
-            })
-        })
-        .collect()
-}
-
-/// Typed file statistics shared by filesystem catalog listings and metadata reads.
-#[derive(Debug)]
-pub(crate) struct FileSystemPartitionEntry {
-    pub partition: BinaryRow,
-    pub record_count: i64,
-    pub file_size_in_bytes: i64,
-    pub file_count: i64,
-    // Epoch instant, matching Java DataFileMeta.creationTimeEpochMillis.
-    pub last_file_creation_time: Option<i64>,
-    pub total_buckets: i32,
-}
-
-impl Default for FileSystemPartitionEntry {
-    fn default() -> Self {
-        Self {
-            partition: BinaryRow::from_datums(&[]),
-            record_count: 0,
-            file_size_in_bytes: 0,
-            file_count: 0,
-            last_file_creation_time: None,
-            total_buckets: 0,
-        }
-    }
-}
 
 #[derive(Debug, Default)]
 struct PartitionEntryAccum {
@@ -221,59 +149,101 @@ impl SlimPartitionAggregator for PartitionListingAggregator {
     }
 }
 
-pub(crate) async fn list_partition_entries(table: &Table) -> Result<Vec<FileSystemPartitionEntry>> {
-    let options = table.schema().core_options();
-    options.ensure_read_authorized()?;
-    if options.incremental_or_creation_time_option().is_some() || options.scan_bucket()?.is_some() {
-        // CatalogUtils keeps level 0 visible but skips postponed buckets.
-        let plan = table
-            .new_read_builder()
-            .new_scan()
-            .with_file_filters(false, options.bucket() == POSTPONE_BUCKET)?
-            .plan_files()
-            .await?;
-        let mut totals = BTreeMap::<_, PartitionEntryAccum>::new();
-        let zone = jiff::tz::TimeZone::system();
-        for entry in plan.files() {
-            let file = entry.file();
-            totals.entry(entry.partition().to_vec()).or_default().add(
-                file.row_count,
-                file.file_size,
-                entry.total_buckets(),
-                file.creation_time,
-                &zone,
-            )?;
+impl TableScan<'_> {
+    /// Catalog and system partitions include files that are still at level zero.
+    pub(crate) fn with_all_levels(mut self) -> Self {
+        if let TableScanKind::Paimon(scan) = &mut self.0 {
+            scan.file_scan_options = Some(FileScanOptions {
+                skip_level0: false,
+                only_read_real_buckets: scan.partition_file_filters().only_read_real_buckets,
+            });
         }
-        return partition_entries(totals);
+        self
     }
-    let Some(snapshot) = table.resolve_read_snapshot().await? else {
-        return Ok(Vec::new());
-    };
-    let file_io = table.file_io();
-    let manager = table.snapshot_manager();
-    let manifests = manager.read_data_manifests(&snapshot).await?;
-    aggregate_partition_manifests(
-        file_io,
-        &manager.manifest_dir(),
-        manifests,
-        jiff::tz::TimeZone::system(),
-        RETAINED_ADD_BUDGET,
-    )
-    .await
+
+    /// List physical partition statistics before split packing, projection or LIMIT.
+    /// Uses the scan's snapshot selection, partition filters and file policies.
+    pub async fn list_partition_entries(&self) -> Result<Vec<PartitionEntry>> {
+        let filters = match &self.0 {
+            TableScanKind::Paimon(scan) => scan.partition_file_filters(),
+            TableScanKind::Format(scan) => return scan.list_partition_entries().await,
+            TableScanKind::Object { .. } => {
+                return Err(unsupported_object_scan("partition listing"))
+            }
+        };
+        let scan = self.authorized_file_scan(filters).await?;
+        let entries = scan.partition_entries(filters).await?;
+        scan.check_planned_files().await?;
+        Ok(entries)
+    }
+}
+
+impl PaimonTableScan<'_> {
+    fn partition_file_filters(&self) -> FileScanOptions {
+        self.file_scan_options.unwrap_or_else(|| FileScanOptions {
+            skip_level0: self.skip_level_zero(),
+            only_read_real_buckets: self.only_real_buckets()
+                || self.table.schema().core_options().bucket() == POSTPONE_BUCKET,
+        })
+    }
+
+    async fn partition_entries(&self, filters: FileScanOptions) -> Result<Vec<PartitionEntry>> {
+        let options = self.table.schema().core_options();
+        if (!self.full_scan && options.incremental_or_creation_time_option().is_some())
+            || self.selected_bucket()?.is_some()
+            || filters.skip_level0
+            || filters.only_read_real_buckets
+            || !self.data_predicates.is_empty()
+            || self.bucket_predicate.is_some()
+        {
+            let plan = self
+                .plan_file_entries(filters.skip_level0, filters.only_read_real_buckets)
+                .await?;
+            let mut totals = BTreeMap::<_, PartitionEntryAccum>::new();
+            let zone = jiff::tz::TimeZone::system();
+            for entry in plan.files() {
+                let file = entry.file();
+                totals.entry(entry.partition().to_vec()).or_default().add(
+                    file.row_count,
+                    file.file_size,
+                    entry.total_buckets(),
+                    file.creation_time,
+                    &zone,
+                )?;
+            }
+            return partition_entries(totals);
+        }
+        // Stream slim manifests for full snapshots, keeping only partition totals and deletes.
+        let (Some(snapshot), _) = self.batch_snapshot().await? else {
+            return Ok(Vec::new());
+        };
+        let manager = self.table.snapshot_manager();
+        let manifests = manager.read_data_manifests(&snapshot).await?;
+        aggregate_partition_manifests(
+            self.table.file_io(),
+            &manager.manifest_dir(),
+            manifests,
+            self.partition_filter.clone().map(Arc::new),
+            jiff::tz::TimeZone::system(),
+            RETAINED_ADD_BUDGET,
+        )
+        .await
+    }
 }
 
 async fn aggregate_partition_manifests(
     file_io: &FileIO,
     manifest_dir: &str,
     manifests: Vec<ManifestFileMeta>,
+    filter: Option<Arc<PartitionFilter>>,
     zone: jiff::tz::TimeZone,
     retained_add_budget: i64,
-) -> Result<Vec<FileSystemPartitionEntry>> {
+) -> Result<Vec<PartitionEntry>> {
     let totals = aggregate_manifests(
         file_io,
         manifest_dir,
         manifests,
-        None,
+        filter,
         Arc::new(PartitionListingAggregator { zone }),
         retained_add_budget,
     )
@@ -283,7 +253,7 @@ async fn aggregate_partition_manifests(
 
 fn partition_entries(
     totals: BTreeMap<Vec<u8>, PartitionEntryAccum>,
-) -> Result<Vec<FileSystemPartitionEntry>> {
+) -> Result<Vec<PartitionEntry>> {
     totals
         .into_iter()
         .map(|(bytes, accum)| {
@@ -292,7 +262,7 @@ fn partition_entries(
             } else {
                 BinaryRow::from_serialized_bytes(&bytes)?
             };
-            Ok(FileSystemPartitionEntry {
+            Ok(PartitionEntry {
                 partition,
                 record_count: accum.record_count,
                 file_size_in_bytes: accum.file_size_in_bytes,
@@ -396,6 +366,7 @@ mod tests {
             &file_io,
             MANIFEST_DIR,
             vec![meta],
+            None,
             jiff::tz::TimeZone::get("America/New_York").unwrap(),
             RETAINED_ADD_BUDGET,
         )
@@ -549,6 +520,7 @@ mod tests {
                 &file_io,
                 MANIFEST_DIR,
                 metas.clone(),
+                None,
                 jiff::tz::TimeZone::UTC,
                 budget,
             )
@@ -650,6 +622,7 @@ mod tests {
             &file_io,
             MANIFEST_DIR,
             metas,
+            None,
             jiff::tz::TimeZone::UTC,
             RETAINED_ADD_BUDGET,
         )
@@ -681,7 +654,9 @@ mod tests {
     #[tokio::test]
     async fn test_query_auth_table_refuses_partition_listing() {
         let table = crate::table::query_auth_table();
-        let err = list_partitions_from_file_system(&table).await.unwrap_err();
+        let err = crate::catalog::list_partitions_from_file_system(&table)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, crate::Error::Unsupported { ref message }
                 if message.contains("query-auth.enabled")),

@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::{cast::AsArray, types::*, Array, ArrayRef, Decimal128Array, Int64Array};
+use arrow_array::{cast::AsArray, types::*, Array, ArrayRef, Int64Array};
 use arrow_schema::{DataType, TimeUnit};
 
 fn integer_object(data_type: &DataType) -> bool {
@@ -44,37 +44,9 @@ pub(super) fn convert(array: &ArrayRef, to: &DataType) -> crate::Result<ArrayRef
         return Ok(Arc::clone(array));
     }
     match (array.data_type(), to) {
-        (DataType::Decimal128(_, source_scale), DataType::Decimal128(precision, target_scale)) => {
-            let delta = i32::from(*target_scale) - i32::from(*source_scale);
-            let factor = 10_i128.pow(delta.unsigned_abs());
-            let bound = 10_i128.pow(u32::from(*precision));
-            let values = array
-                .as_primitive::<Decimal128Type>()
-                .iter()
-                .map(|value| {
-                    value
-                        .map(|value| {
-                            let result = if delta >= 0 {
-                                value.checked_mul(factor).ok_or_else(invalid)?
-                            } else {
-                                if value % factor != 0 {
-                                    return Err(invalid());
-                                }
-                                value / factor
-                            };
-                            if result <= -bound || result >= bound {
-                                return Err(invalid());
-                            }
-                            Ok(result)
-                        })
-                        .transpose()
-                })
-                .collect::<crate::Result<Vec<_>>>()?;
-            Ok(Arc::new(
-                Decimal128Array::from(values)
-                    .with_precision_and_scale(*precision, *target_scale)
-                    .map_err(|_| invalid())?,
-            ))
+        (from, DataType::Decimal128(..) | DataType::Decimal256(..)) if from.is_decimal() => {
+            crate::table::update_input::decimal::cast_exact_decimal(array, to)
+                .map_err(|_| invalid())
         }
         (DataType::Timestamp(from_unit, _), DataType::Timestamp(to_unit, _)) => {
             let quantum = |unit| match unit {
@@ -115,6 +87,7 @@ pub(super) fn convert(array: &ArrayRef, to: &DataType) -> crate::Result<ArrayRef
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::Decimal128Array;
     use arrow_array::{Array, TimestampMicrosecondArray};
 
     #[test]

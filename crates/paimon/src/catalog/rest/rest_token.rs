@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 /// Token for REST data access, containing credentials and expiration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RESTToken {
     /// Token key-value pairs (e.g. access_key_id, access_key_secret, etc.)
     pub token: HashMap<String, String>,

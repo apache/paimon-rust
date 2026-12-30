@@ -113,7 +113,7 @@ file row offsets.
 
 Scans declare DataFusion `Range` partitioning when every table partition key is
 present unchanged in the scan output and uses a supported type: Boolean,
-integers, strings, Date, millisecond Time, or Decimal128. Composite keys use
+integers, strings, Date, millisecond Time, Decimal128, or Decimal256. Composite keys use
 lexicographic order with `ASC NULLS LAST`. Whole splits with equal partition
 keys stay together; adjacent key groups are combined into at most the configured
 `datafusion.execution.target_partitions`. This can avoid exchanges for compatible
@@ -447,7 +447,7 @@ The following SQL data types are supported in CREATE TABLE and mapped to their c
 | `DATE` | DateType | |
 | `TIMESTAMP[(p)]` | TimestampType | Precision p: 0/3/6/9, default 3 |
 | `TIMESTAMP WITH TIME ZONE` | LocalZonedTimestampType | |
-| `DECIMAL(p, s)` | DecimalType | |
+| `DECIMAL(p, s)` | DecimalType | Precision 1–76, scale 0–p. Precisions above 38 use Arrow Decimal256. |
 | `ARRAY<element>` | ArrayType | e.g. `ARRAY<INT>` |
 | `VECTOR<element, n>` | VectorType | Fixed-size vector; `n` is between 1 and 2147483647 |
 | `MAP(key, value)` | MapType | e.g. `MAP(STRING, INT)` |
@@ -462,9 +462,18 @@ Equality compares WKB bytes, even across different CRSs.
 default CRS. `ST_AsText(shape)` formats WKB as WKT. `ST_Contains(a, b)` tests
 geometry containment and `ST_Intersects(a, b)` tests whether the geometries
 share any point. Boundary touches satisfy `ST_Intersects` and are insufficient
-for `ST_Contains` on their own. Both predicates require a shared planar CRS
-and reject WKB with embedded SRIDs. Supply untagged WKB in the same CRS as the
-other geometry.
+for `ST_Contains` on their own.
+
+`ST_Contains` returns `NULL` if either argument is `NULL`. When both arguments
+are non-null, it rejects geometry collections whose non-empty members have
+different dimensions or include multiple non-empty polygons. Use `MULTIPOLYGON`
+for disjoint polygons. An unsupported collection passed as a constant disables
+R-tree pruning for this predicate. For collections stored in a column, an R-tree
+global index may skip rows with disjoint envelopes before `ST_Contains` evaluates
+them. `ST_Intersects` accepts both kinds of collections.
+
+Both predicates require a shared planar CRS and reject WKB with embedded SRIDs.
+Supply untagged WKB in the same CRS as the other geometry.
 Use Parquet when exchanging geospatial data with Java Paimon. The Rust Row
 format also accepts WKB, but the Java Row reader and writer do not handle these types.
 For an array of WKB literals, use `INSERT INTO shapes VALUES ([decode('0101000000000000000000F03F0000000000000040', 'hex')])`.
@@ -615,6 +624,109 @@ RESET 'paimon.blob-view.resolve.enabled';
 Like ordinary BLOB reads, `paimon.blob-as-descriptor = true` makes resolved Blob
 View columns return serialized BLOB descriptors instead of loading the BLOB
 bytes.
+
+### Selecting nested ROW fields
+
+`SQLContext` can push named fields from a `STRUCT` (Paimon `ROW`) in the
+SELECT list into a Paimon scan. For example, Parquet can skip `bio` and
+`address.city` in this query.
+
+```sql
+CREATE TABLE paimon.my_db.profiles (
+    id BIGINT,
+    user_info STRUCT<age INT, bio STRING, address STRUCT<city STRING, zip INT>>
+);
+
+EXPLAIN SELECT id, user_info.age + 1 AS next_age, user_info.address.zip
+FROM paimon.my_db.profiles;
+```
+
+The physical plan shows
+`PushedNestedProjection=[user_info.age, user_info.address.zip]` on
+`PaimonTableScan`. Paths follow table field order. Repeated references share
+a read and retain their SELECT positions and aliases. Field names are
+case-sensitive. For example, `r."a.b"` selects one field and `r.a.b`
+selects a field inside `a`. A NULL parent yields NULL for its children.
+
+Selecting `user_info.address` keeps that entire subtree. Selecting
+`user_info` or using it in a scan or residual filter keeps the entire
+column. The optimizer also traces filtered values through projections,
+joins, windows, aggregates and `UNNEST`. For example, a `HAVING` filter on
+`MAX(user_info.age)` keeps `user_info` complete. Other ROW columns and
+shared-shredding MAP keys can still be pruned independently.
+
+Only static ROW paths are eligible. The rule does not traverse MAP values or
+ARRAY elements, or push down nested predicates or statistics. Scans with
+query authorization or aggregation merges keep the original ROW inputs.
+ROW columns used as primary keys, sequence fields or sequence-group
+ordering fields also stay complete. The same applies to paths whose
+field comments could be mistaken for VARIANT extraction metadata.
+
+When a projected child was added after a file was written, the reader
+returns NULL for the missing child. It may read a sibling to preserve
+the parent's validity. This distinction matters for `partial-update`,
+where a non-NULL ROW replaces an older value even if the requested child
+is NULL.
+
+### Selecting keys from a shared-shredding MAP
+
+For a top-level `MAP(STRING, T)` column with shared shredding, `SQLContext`
+can select the keys used by literal lookups in `SELECT` and `WHERE`.
+The rule also finds lookups inside scalar expressions such as arithmetic,
+`CAST`, `COALESCE`, and `CASE`. It skips nested lookups computed solely
+for aggregation, sorting, or window functions.
+
+```sql
+CREATE TABLE paimon.my_db.events (
+    id BIGINT,
+    features MAP(STRING, BIGINT)
+) WITH (
+    'file.format' = 'parquet',
+    'fields.features.map.storage-layout' = 'shared-shredding'
+);
+
+EXPLAIN SELECT id, features['click'] + features['like'] AS total
+FROM paimon.my_db.events
+WHERE features['score'] > 80 AND features['click'] IS NOT NULL;
+```
+
+The physical plan shows `PushedMapKeys=[features=["click", "like", "score"]]`
+on `PaimonTableScan`. Each scan collects keys separately for each MAP column.
+It reads `click` once for both expressions and keeps `score` out of the
+result. The following query selects just `score` even though the result
+contains only a count.
+
+```sql
+SELECT COUNT(*) FROM paimon.my_db.events WHERE features['score'] IS NOT NULL;
+```
+
+Key selection only changes which data the scan reads. DataFusion still
+evaluates the filter before applying `LIMIT`, either in a filter operator
+or as a runtime filter on the scan. Keys are case-sensitive, and a dot in
+a key is literal. Missing keys, NULL values, NULL maps and empty maps all
+yield SQL `NULL` for the lookup. These rows match `features['score'] IS NULL`
+and do not match `features['score'] > 80`.
+
+For each shredded Parquet file, the reader keeps `__field_mapping`, the
+physical columns that can contain the requested keys, and `__overflow` when
+needed. Older files with ordinary MAPs still work. The amount of data skipped
+depends on key placement and how the reader combines byte ranges.
+
+The scan keeps the full MAP for join conditions and for indirect filter
+dependencies through `LIMIT`, `DISTINCT`, `UNNEST`, aggregates, window
+functions, or joins. This includes a MAP that supplies a join key through
+a grouping expression or an aggregate such as `MAX(features['score'])`.
+The same rule applies when DataFusion rewrites an `IN` subquery as a semi join.
+
+Returning the whole MAP or passing it to `map_keys`, `map_extract`, or
+`element_at` also requires the original MAP, even when the same expression
+contains a literal lookup. Other MAP columns can still use key selection.
+
+Dynamic keys, NULL or empty keys, keys containing `;`, and keys starting with
+`__PAIMON_MAP_SELECTED_KEYS:` are ineligible. A configured field or default
+aggregate function also disables selection for that column. Tables with
+query authorization keep their original read schema. This optimization
+adds no Paimon predicate, statistics, or page index pushdown.
 
 ### Variant Usage
 
@@ -2061,9 +2173,8 @@ CALL sys.create_global_index(
 );
 ```
 
-Index coverage outside the selected partitions is preserved. If the selected
-data is already indexed and unchanged, or no data matches, no snapshot is
-committed.
+Index coverage outside the selected partitions is preserved. A build with no
+new files or index entries to retire does not commit a snapshot.
 
 `index_type` defaults to `btree`. It is case-insensitive and surrounding
 whitespace is ignored. BTree and bitmap global indexes support scalar columns.
@@ -2080,6 +2191,13 @@ are `btree-index.block-size`, `bitmap-index.dictionary-block-size`, or
 options. BTree additionally accepts `btree-index.bloom-filter.enabled` (default
 `false`) to accelerate equality and `IN` lookups. Per-call options override table
 options. Bitmap and multivalue global indexes use Java-compatible bitmap files.
+
+For a Data Evolution column `items ARRAY<ROW<...>>`, set the table option
+`fields.items.index-options` to `{"fields":"id,label"}` to choose direct scalar
+children. Pass `index_column => 'items', index_type => 'multivalue'` to
+`create_global_index`. Each file stores the IDs of the children it covers.
+Incremental builds use the current selection for the ranges they build. Drop and
+rebuild existing ranges to change their child selection.
 
 BTree reads both Java-compatible V1 and V2 index files. Writing defaults to V1
 for compatibility with older readers. Set `btree-index.file-version=2` explicitly
@@ -2392,15 +2510,53 @@ CALL sys.add_global_index_shards(
 ```
 
 An adjacent batch extends the previous range in one commit and reuses its
-routing model and index files. A row-ID gap starts a separate range. An all-null
-batch extends coverage. The first batch with vectors trains a router for a
-previously all-null range.
+routing model and index files, even if every new vector is null. A row-ID gap
+starts a separate range. When the index has scalar fields, each independent
+range must contain at least one non-null vector. A vector-only range can reuse
+a trained router or start with an empty one until the first populated batch.
 For an array column with an empty router, supply the dimension if it is absent
 from the table options. The call returns `true` on success and skips the commit
 when every row is covered.
 
 Rust and Python callers can use `append_shards()` on a global index build
 builder. It returns the number of newly written files.
+
+### add_global_index_fields and drop_global_index_fields
+
+Change the scalar fields of an existing centroid index. Use `extra_fields` to
+name just the fields to add or remove. An optional `partitions` argument
+selects partitions as in `add_global_index_shards`.
+
+```sql
+CALL sys.add_global_index_fields(
+  table => 'my_db.items',
+  index_column => 'embedding',
+  index_type => 'ivf-flat',
+  extra_fields => '{"content":"full-text"}'
+);
+
+CALL sys.drop_global_index_fields(
+  table => 'my_db.items',
+  index_column => 'embedding',
+  index_type => 'ivf-flat',
+  extra_fields => '{"status":"bitmap"}'
+);
+```
+
+Adding a field writes only its scalar files. Paimon recovers vector positions
+from an existing Bitmap when available. For ranges with only Full Text fields,
+it reads the vectors and applies the stored routing model. This includes rows
+with null text. Both operations reuse the router and vector shards.
+
+Each affected range must have at least one scalar field before and after the
+change. To add the first field, remove the last one, or change a field's index
+type, rebuild the index with `create_global_index`. All ranges in a partition
+must agree on field IDs and index types. If a concurrent append conflicts
+with a field change, retry against the latest snapshot.
+
+In Rust and Python, set `extra_fields` with the global index build builder's
+`with_options` method. Call `add_fields()` or `drop_fields()` to get the number
+of scalar files added or removed.
 
 ### drop_global_index
 
@@ -3091,15 +3247,16 @@ register_vector_search(&ctx, catalog.clone(), "default");
 ### Usage
 
 ```sql
-SELECT * FROM vector_search('table_name', 'column_name', query_vector, limit)
+SELECT * FROM vector_search('table_name', 'column_name', query_vector, k[, options])
 ```
 
 | Argument | Type | Description |
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The vector column to search |
-| `query_vector` | ARRAY or STRING | Constant numeric array or JSON vector. An embedding-list column can also take a rectangular numeric matrix for MaxSim. |
-| `limit` | INT | Maximum number of results (top-k) |
+| `query_vector` | ARRAY or STRING | Constant numeric array, JSON vector, or a vector column in a lateral join. MaxSim also accepts a rectangular query matrix without distance bounds. |
+| `k` | INT | Constant non-negative integer. A positive value selects up to `k` matches per query. Zero returns all matches within a distance range. |
+| `options` | MAP or STRING | Optional constant DataFusion map or semicolon-separated `key=value` string. Can contain distance bounds, search options, or both. |
 
 The same query can pass its vector as a SQL array or JSON string.
 
@@ -3108,9 +3265,81 @@ SELECT * FROM vector_search('paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0
 SELECT * FROM vector_search('paimon.my_db.items', 'embedding', '[1.0, 0.0, 0.0, 0.0]', 10);
 ```
 
-The function performs ANN search across all matching vector index files for the
-target column, merges results, and returns the top-k rows ordered by relevance
-score. If no matching index is found, an empty result is returned.
+Without distance bounds, `vector_search` requires a positive `k`. It searches
+the matching vector indexes and merges the results by relevance. Passing
+search options alone keeps the original four-argument output schema.
+
+```sql
+SELECT * FROM vector_search(
+    'paimon.my_db.items', 'embedding', [1.0, 0.0, 0.0, 0.0], 10, 'ivf.nprobe=32'
+);
+```
+
+### Distance range search
+
+On primary-key (PK) and Data Evolution (DE) tables, pass `min_distance`,
+`max_distance`, or both in the fifth argument of `vector_search`. Each bound
+must be finite and is inclusive. Range queries accept one vector per query
+row and expose `__paimon_search_score` alongside the table columns.
+
+- Set `k = 0` to return every match. This requires at least one distance
+  bound. The result order is unspecified unless you use `ORDER BY`. An outer
+  SQL `LIMIT 0` returns no rows.
+- Set `k > 0` to select the top `k` matches after applying the distance bounds.
+
+For a squared L2 index with distances 0, 1, 4 and 9, the first query matches
+the rows at distances 1, 4 and 9. The second selects the two nearest matches
+at distances 1 and 4.
+
+```sql
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'items', 'embedding', [0, 0], 0,
+    map(['min_distance', 'max_distance'], [1, 9])
+)
+ORDER BY __paimon_search_score DESC, id;
+
+SELECT id, __paimon_search_score
+FROM vector_search(
+    'items', 'embedding', [0, 0], 2,
+    'min_distance=1;max_distance=9'
+);
+```
+
+Distances use squared L2, cosine distance (1 minus cosine similarity), or negative
+inner product, according to the metric. Bounds apply to distances before
+conversion to scores.
+
+For all three metrics, range queries compute distances on unindexed rows
+using the same float32 calculations as IVF-Flat. They compare these
+distances with the supplied float64 bounds for both zero and positive `k`.
+For Top-K, DE selects the highest float32 scores and breaks ties by smaller row ID.
+PK selects the smallest distances, so it can distinguish distances that
+round to the same score.
+
+A lateral join searches once per input vector and keeps each query's scores
+separate. This example combines a distance bound with a search option.
+
+```sql
+SELECT q.id AS query_id, r.id AS result_id, r.__paimon_search_score
+FROM queries q
+CROSS JOIN LATERAL vector_search(
+    'items', 'embedding', q.embedding, 0,
+    'max_distance=9;vector-index.search-mode=detail'
+) AS r;
+```
+
+With `k = 0`, DataFusion reads matching rows in batches. The Rust search
+engine first collects matching row IDs or file positions and their scores,
+so memory use can grow with the number of matches. Use a positive `k` to
+bound the result size.
+When DataFusion pushes a SQL `LIMIT` into a PK range scan, the search keeps
+only the positions needed for that limit and any `OFFSET`, capped by `k` if
+positive. An outer sort can require all matches.
+
+Range search uses detail mode by default, including eligible unindexed rows.
+PK searches use compacted files. Explicit search widths can reduce recall,
+and quantized indexes use estimated distances.
 
 ### Centroid Sharding
 
@@ -3156,10 +3385,11 @@ Automatic inner-product routing searches all centroids. The layout is stored
 in the index manifest and is available when searching Java-built indexes.
 The current native DiskANN reader supports up to 1,024 dimensions.
 
-### Bitmap Filters for Centroid Indexes
+### Scalar Filters for Centroid Indexes
 
 Supply a JSON object named `extra_fields` when building a centroid index.
-Each batch with indexed vectors gets one Bitmap file per scalar column.
+Each batch with indexed vectors gets one file per scalar column. Use `bitmap`
+for value comparisons and `full-text` for term matching on string columns.
 
 ```sql
 CALL sys.create_global_index(
@@ -3167,21 +3397,38 @@ CALL sys.create_global_index(
     index_column => 'embedding',
     index_type => 'ivf-flat',
     options => 'ivf-flat.sharding=centroid,ivf-flat.dimension=4',
-    extra_fields => '{"tenant_id":"bitmap","status":"bitmap"}'
+    extra_fields => '{"tenant_id":"bitmap","content":"full-text"}'
 );
+
+SELECT id FROM vector_search('paimon.my_db.items', 'embedding', '[1,0,0,0]', 10)
+WHERE tenant_id = 42 AND MATCH_ALL(content, 'lake storage');
 ```
 
-In Rust, pass the same JSON as the `extra_fields` build option.
-A search can prefilter exactly with equality, `IN`, `IS NULL`, `IS NOT NULL`,
-and `AND` or `OR` over those predicates, including across columns. An eligible
-shard with no visible matches can skip its ANN file. After a schema change,
-the Bitmap remains usable when each field referenced by the predicate has the
-same ID and type in the build schema, ignoring nullability. Unsupported
-predicates and incompatible field changes use ordinary scalar filtering.
-Rebuilding replaces the selected partitions' groups. Dropping the index on
-the vector column also drops its Bitmap files.
-Use `THROW_ERROR` or `DROP_PARTITION_INDEX` for
-`global-index.column-update-action` when building centroid Bitmap indexes.
+Bitmap fields support equality, `IN`, `IS NULL`, `IS NOT NULL`, and negated
+equality and membership on supported types. Use `MATCH_ANY` or `MATCH_ALL`
+with a direct text column and a literal query. Combine predicates with
+`AND` or `OR`. Paimon applies eligible filters before ranking and skips the
+ANN file for a shard with no visible matches.
+
+In Rust, pass the same JSON as the `extra_fields` build option. Build the
+filter with `PredicateBuilder::match_any` or `match_all` and pass it to
+`with_filter`. For a custom analyzer, use `PredicateBuilder::text_match` with
+the JSON returned by `CoreOptions::full_text_match_options` for that column.
+In Python, `with_filter` accepts a predicate such as
+`{"method":"matchAll","field":"content","literals":["lake storage"]}`.
+An optional second literal supplies the analysis options as a JSON string.
+
+Each referenced field must retain its ID and type, ignoring nullability.
+The text analysis options must match the options stored in every batch.
+If a branch cannot use the centroid files, Paimon tries standalone scalar
+indexes and may filter candidates after ranking, returning fewer than Top-K
+rows.
+
+Each independent row-ID range must contain at least one non-null vector.
+Scalar values can all be null. Full Text indexes only non-null strings on
+rows with indexed vectors. Set `global-index.column-update-action` to
+`THROW_ERROR` or `DROP_PARTITION_INDEX`. Dropping the index on the vector
+column also drops its scalar files.
 
 ### MultiVector MaxSim
 
@@ -3316,6 +3563,9 @@ smallest factor that provides the desired recall.
 
 ### Exact Cosine Scoring in Rust and Java
 
+This comparison covers Top-K queries without distance bounds. For queries
+with bounds, see [Distance range search](#distance-range-search).
+
 For the cosine metric on Data Evolution tables, exact raw scans and reranking
 rank by similarity. Rust accumulates the dot product in wider precision. Java
 can accumulate it in `float`, where cancellation can change scores and the
@@ -3344,7 +3594,7 @@ CROSS JOIN LATERAL vector_search(
 ORDER BY query_id, result_id;
 ```
 
-The query-vector column must have Arrow type `List<Float32>` or `FixedSizeList<Float32>`. Null query-vector rows produce no joined results, and null elements inside a vector are rejected. The lateral form returns the left row joined with the top-k matching rows from the target Paimon table for that row's query vector.
+The query-vector column must have Arrow type `List<Float32>` or `FixedSizeList<Float32>`. Null query-vector rows produce no joined results, and null elements inside a vector are rejected. Each left row joins with up to `k` matches, or all matches in the [distance range](#distance-range-search) when `k = 0`.
 
 Fully translatable target-table predicates are also applied before each lateral
 Top-K:
@@ -3538,6 +3788,42 @@ The metadata column is part of the DataFusion table function schema, so `SELECT 
 
 ## Full-Text Search
 
+### Boolean term filters
+
+`MATCH_ANY(text, query)` returns true when at least one analyzed query term
+occurs in the text. `MATCH_ALL(text, query)` requires every distinct term in any
+order. Both arguments are strings. A null argument returns null, and a query
+that produces no terms returns false. These predicates return every matching
+row without ranking or a top-k limit.
+
+```sql
+SELECT id FROM paimon.my_db.docs
+WHERE MATCH_ANY(content, 'timeout retry');
+
+SELECT id FROM paimon.my_db.docs
+WHERE category = 'network' AND MATCH_ALL(content, 'timeout retry');
+```
+
+Direct Paimon columns use the table's `full-text.*` options with any
+`fields.<column>.index-options` overrides. Derived text expressions use the
+default analyzer. The functions work in projections and accept query strings
+from other columns. A directly sourced `CHAR` argument is padded to its
+declared character width before analysis.
+
+Data Evolution batch scans can use full-text indexes for filters with a direct
+STRING or VARCHAR column and a literal query. An index shard is eligible when
+its recorded analysis options match the predicate. In ordinary scans the
+default `scalar-index.search-mode=full` also evaluates rows outside eligible
+index coverage. In `fast` mode a scan that uses the index can omit those rows.
+On Data Evolution tables, `full_text_search` and `vector_search` apply eligible
+MATCH filters before ranking. The `scalar-index.prefilter.search-mode` option
+controls coverage for standalone scalar indexes.
+
+`SQLContext` registers the predicates automatically. For a raw DataFusion
+`SessionContext`, call `paimon_datafusion::register_full_text_match(&ctx)`.
+
+### Ranked search
+
 Paimon supports full-text search via the Tantivy search engine. The `full_text_search` table-valued function is registered as a UDTF on the DataFusion session context.
 
 Full-text search is built into both `paimon` and `paimon-datafusion`; no Cargo feature flag is required.
@@ -3570,7 +3856,7 @@ SELECT * FROM full_text_search('table_name', 'column_name', 'query_text', limit)
 |---|---|---|
 | `table_name` | STRING | Table name, fully qualified (`catalog.db.table`) or short form |
 | `column_name` | STRING | The text column to search |
-| `query_text` | STRING | Search query (Tantivy query syntax) |
+| `query_text` | STRING | Plain text or a full-text JSON query such as `{"match":{"query":"paimon"}}` |
 | `limit` | INT | Maximum number of results (top-k) |
 
 Example:
@@ -3581,7 +3867,40 @@ SELECT * FROM full_text_search('paimon.my_db.docs', 'content', 'paimon search', 
 
 The function searches across all Tantivy full-text index files for the target column, merges results by relevance score, and returns the top-k matching rows. If no matching index is found, an empty result is returned.
 
-Build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)), or with Java Paimon; both write the same format.
+For Data Evolution tables, build the index files with `CALL sys.create_global_index(..., index_type => 'full-text')` (see [create_global_index](#create_global_index)) or with Java Paimon.
+
+### Primary-key full-text search
+
+On primary-key tables, compaction builds the full-text index. The following
+example uses deletion vectors, which require `local-cache.enabled=true` on the
+catalog for compaction.
+
+```sql
+CREATE TABLE paimon.my_db.pk_docs (
+    id INT NOT NULL, content STRING, PRIMARY KEY (id)
+) WITH (
+    'bucket' = '1',
+    'deletion-vectors.enabled' = 'true',
+    'pk-full-text.index.columns' = 'content'
+);
+INSERT INTO paimon.my_db.pk_docs VALUES (1, 'paimon search'), (2, 'apache paimon');
+CALL sys.compact(table => 'my_db.pk_docs');
+
+SELECT id, _score
+FROM full_text_search('paimon.my_db.pk_docs', 'content', 'paimon', 10)
+ORDER BY _score DESC, id;
+```
+
+Primary-key searches support only `fast` mode (the default). They search
+indexed, compacted rows and apply deletion vectors from the same snapshot.
+Compact again to include new writes and updates. Searches on the configured
+column append a non-null `FLOAT` column named `_score`. Higher scores rank
+first. The names `_score` and `__paimon_search_score` are reserved for these
+searches.
+
+An empty query string raises an error. A valid query with no matches returns
+zero rows. An outer `WHERE` filters the top-k hits, so fewer than k rows can
+remain. An outer `LIMIT` further restricts the result.
 
 ### Rust full-text builder
 
@@ -3601,13 +3920,24 @@ let result = builder.new_read()?.read(plan).await?;
 ```
 
 `FullTextScanPlan` owns a pinned snapshot and can outlive its scan. Readers
-for the same table, branch, column and filter can reuse the plan with different
-queries or limits. Pinning preserves the query's bound schema, including
-schema-only column renames. `execute()` performs both stages directly and returns
-`GlobalIndexResult`, including scores and the captured read context.
+for the same table, branch and column can reuse the plan with new queries,
+limits or row filters within the planned ranges. Pinning preserves the query's
+bound schema, including schema-only column renames. `execute()` performs both
+stages directly and returns `GlobalIndexResult`, including scores and the
+captured read context.
+
+On primary-key tables, full-text search supports `fast` mode only. The scan
+prunes partitions and checks index coverage against all active files in each
+selected bucket. The reader evaluates `with_filter()` on the predicate columns
+of covered files, so those columns need no scalar index. Only matching,
+visible rows compete for Top-K. BM25 scores use the original index corpus.
+The filter requires compacted first-row data or deletion vectors with
+merge-on-read disabled. Unindexed files do not contribute hits.
 
 For Data Evolution, full-text and scalar `fast`, `full`, and `detail` modes
-follow Java's coverage rules. Inexact scalar candidates are read back only
+control coverage. In `fast` mode, term prefilters keep hits proved by compatible
+shards when the index contains shards built with different analyzer options.
+Inexact scalar candidates are read back only
 when `global-index.filter.refine-from-data=true`. Composite scalar indexes
 are excluded from search pre-filters, as in Java. Filtering preserves the
 unfiltered corpus for BM25 scores; Boolean and boosted queries collect leaf
@@ -3623,10 +3953,11 @@ snapshot's live rows and deletion vectors before selecting the top K hits
 and preserves the original index corpus for BM25 scoring.
 
 The existing `with_text_column()` / `with_query_text()` API continues to
-accept plain text for the SQL table function. These pre-filters are configured
-through the Rust core builder's `with_filter()`; the SQL table function does not
-push an outer `WHERE` into full-text search. Primary-key materialized reads use
-`execute_read()`.
+accept plain text for the SQL table function. Set prefilters through the Rust
+core builder's `with_filter()` or use an eligible [SQL MATCH filter](#boolean-term-filters).
+For primary-key tables, use `execute_read()` to retrieve all columns or
+`result.new_read_builder().with_projection(&["id"]).read().await?` to read
+selected columns and the score in relevance order.
 
 
 ## Time Travel
@@ -3635,8 +3966,11 @@ Paimon supports time travel queries to read historical data.
 
 ### By Snapshot ID
 
+`FOR VERSION AS OF` is an alias for `VERSION AS OF` for both snapshot IDs and tag names.
+
 ```sql
 SELECT * FROM paimon.default.my_table VERSION AS OF 1;
+SELECT * FROM paimon.default.my_table FOR VERSION AS OF 1;
 ```
 
 ### By Tag Name
@@ -3890,6 +4224,8 @@ Columns:
 | `changelog_record_count` | BIGINT | Changelog record count |
 | `watermark` | BIGINT | Watermark |
 | `next_row_id` | BIGINT | Next row id |
+| `operation` | STRING | Logical operation recorded by the writer, such as `WRITE` or `MERGE`. NULL when absent. |
+| `writer_version` | STRING | Engine version recorded by the writer. NULL when absent. |
 
 ### $consumers
 
@@ -4070,6 +4406,7 @@ Columns:
 | `row_range_end` | BIGINT | Last row id covered by the index file |
 | `index_field_id` | INT | Field id of the indexed column |
 | `index_field_name` | STRING | Name of the indexed column |
+| `scan_snapshot_id` | BIGINT | Snapshot id scanned to build a global index; `NULL` when unavailable or not applicable |
 
 ### $physical_files_size
 
@@ -4157,6 +4494,12 @@ SELECT * FROM paimon.default.my_table$branch_b1$snapshots;
 Branch references are read-only in DataFusion. `INSERT`, `UPDATE`, `DELETE`,
 `MERGE INTO`, `TRUNCATE TABLE`, and `ALTER TABLE` against a branch reference are
 rejected.
+
+You can also select a branch for session reads with `SET 'paimon.branch' = 'b1'`.
+While a non-main branch is selected, `UPDATE`, `DELETE`, `INSERT OVERWRITE ... PARTITION`,
+`ALTER TABLE ... DROP PARTITION`, and `TRUNCATE TABLE` fail before changing the main
+table. Use `RESET 'paimon.branch'` to return to the default branch. These statements
+also reject a target that the catalog has pinned to a historical snapshot.
 
 ## Table Options
 
@@ -4296,8 +4639,8 @@ Field-scoped options used by these functions:
 - `fields.<field>.list-agg-delimiter` and `fields.<field>.distinct` for
   `listagg`; `fields.<field>.distinct` also applies to `collect`.
 - `fields.<field>.sum.fail-on-overflow` / `fields.<field>.product.fail-on-overflow`
-  reject integer overflow instead of wrapping. Floating-point addition is
-  unaffected; Decimal overflow still yields NULL as in Java.
+  reject overflow. By default integers wrap and a Decimal result that exceeds
+  the declared precision becomes NULL. Floating-point fields are unaffected.
 - `fields.<field>.ts-field` selects the key-time field for
   `merge_map_with_keytime` (defaults to the last ROW field).
 - `fields.<field>.nested-key`, `fields.<field>.nested-sequence-field`,
@@ -4322,7 +4665,11 @@ arrives or, with `changelog-producer=lookup`, until it is compacted.
 `DELETE` / `UPDATE_BEFORE` rows are fed to each field aggregator's retract path
 (`AggregateMergeFunction`), except that
 `aggregation.remove-record-on-delete=true` turns a `DELETE` into a full-row
-tombstone via `replace_with_delete` instead of `retract`. Native retract is
+tombstone via `replace_with_delete` instead of `retract`. As in Java, rows
+written for the key after that `DELETE` start a new aggregate, but only when the
+`DELETE` is merged together with the older rows of the key, such as during a
+read or a full compaction. If the `DELETE` and the later rows are merged first,
+for example in one write buffer, the older aggregate is kept. Native retract is
 implemented for `sum`, `product`, `collect`, `merge_map`, `nested_update`,
 `last_value`, `last_non_null_value`, and `primary-key` (which applies `agg` on
 retract). Aggregators without native retract — including `min`, `max`,

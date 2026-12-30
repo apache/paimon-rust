@@ -17,6 +17,7 @@
 
 import copy
 import json
+import pickle
 import shutil
 from pathlib import Path
 
@@ -50,6 +51,88 @@ def _read(table, predicate=None):
     return plan.snapshot_id(), pa.Table.from_batches(batches).to_pylist() if batches else []
 
 
+@pytest.mark.parametrize("source", ["catalog", "hive", "path", "schema"])
+def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, source):
+    root, schema = resolved_source
+    if source == "catalog":
+        catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+        table = catalog.get_table("db.t")
+    elif source == "hive":
+        catalog = PaimonCatalog({
+            "metastore": "hive",
+            "uri": "thrift://127.0.0.1:9083",
+            "warehouse": str(root.parent.parent),
+            "local-cache.enabled": "true",
+        })
+        table = Table.from_path(str(root))._with_catalog(catalog)
+    elif source == "path":
+        table = Table.from_path(str(root))
+    else:
+        table = Table.from_resolved_schema(str(root), json.dumps(schema))
+    selected = table.copy({"read.batch-size": "3", "scan.snapshot-id": "1"})
+    payload = pickle.dumps((table, selected))
+    schema_dir = root / "schema"
+    schema_dir.rename(root / "hidden")
+    try:
+        latest, restored = pickle.loads(payload)
+        assert restored.location() == selected.location()
+        assert restored.identifier_parts() == selected.identifier_parts()
+        assert json.loads(restored.schema_json()) == json.loads(selected.schema_json())
+    finally:
+        (root / "hidden").rename(schema_dir)
+    assert _read(restored) == (1, [{"id": 1, "name": "a"}])
+    assert _read(latest)[0] == 2
+
+
+@pytest.fixture
+def evolved_table(resolved_source):
+    root, _ = resolved_source
+    catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+    catalog.alter_table("db.t", json.dumps([
+        dict(action="renameColumn", fieldNames=["name"], newName="renamed"),
+    ]))
+    return catalog.get_table("db.t")
+
+
+def test_copy_without_time_travel_keeps_fields_and_applies_removals(evolved_table):
+    table = evolved_table.copy({"read.batch-size": "123"})
+    pinned = table.copy_without_time_travel({"scan.snapshot-id": "1"})
+    assert _read(pinned) == (1, [{"id": 1, "renamed": "a"}])
+    selected = table.copy({"scan.snapshot-id": "1"})
+    assert _read(selected) == (1, [{"id": 1, "name": "a"}])
+    resumed = selected.copy_without_time_travel({"scan.snapshot-id": None, "read.batch-size": None})
+    assert json.loads(resumed.schema_json())["fields"] == json.loads(selected.schema_json())["fields"]
+    assert "read.batch-size" not in resumed.schema().options()
+    assert "scan.snapshot-id" not in resumed.schema().options()
+    assert _read(pickle.loads(pickle.dumps(resumed)))[0] == 2
+    assert _read(selected)[0] == 1
+    assert table.schema().options()["read.batch-size"] == "123"
+
+
+@pytest.mark.parametrize("changes", [
+    {"scan.mode": "from-snapshot"},
+    {"scan.tag-name": None, "scan.snapshot-id": "1"},
+])
+def test_copy_without_time_travel_preserves_historical_snapshot(evolved_table, changes):
+    evolved_table.create_tag("first", 1)
+    historical = evolved_table.copy({"scan.tag-name": "first"})
+    pinned = historical.copy_without_time_travel(changes)
+    expected = (1, [{"id": 1, "name": "a"}])
+    assert _read(pinned) == expected
+    assert _read(pickle.loads(pickle.dumps(pinned))) == expected
+
+
+@pytest.mark.parametrize("changes", [
+    {"scan.snapshot-id": "2"},
+    {"scan.snapshot-id": "1", "scan.tag-name": "other"},
+])
+def test_copy_without_time_travel_invalidates_changed_selection(evolved_table, changes):
+    historical = evolved_table.copy({"scan.snapshot-id": "1"})
+    changed = historical.copy_without_time_travel(changes)
+    with pytest.raises(ValueError, match="options changed after time travel"):
+        changed.new_read_builder().new_scan()
+
+
 def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
     root, schema = resolved_source
     # An external catalog has resolved a rename; on-disk data still uses `name`.
@@ -70,9 +153,10 @@ def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
 def test_resolved_options_replace_persisted_options(resolved_source):
     root, schema = resolved_source
     persisted = copy.deepcopy(schema)
-    persisted["options"]["scan.snapshot-id"] = "1"
+    persisted["options"]["scan.mode"] = "latest-delta"
     (root / "schema" / "schema-0").write_text(json.dumps(persisted))
     latest = Table.from_resolved_schema(str(root), json.dumps(schema))
+    assert "scan.mode" not in latest.schema().options()
     assert _read(latest)[0] == 2
     assert sorted(row["id"] for row in _read(latest)[1]) == [1, 2]
     schema["options"]["scan.snapshot-id"] = "1"
@@ -183,6 +267,21 @@ def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
     assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id() == 2
 
 
+def test_bind_view_switches_branch_before_applying_the_schema(resolved_source):
+    root, schema = resolved_source
+    catalog = PaimonCatalog({"warehouse": str(root.parent.parent)})
+    table = catalog.get_table("db.t")
+    table.create_tag("base", 1)
+    table.create_branch("dev", "base")
+    schema["options"]["read.batch-size"] = "16"
+    view = table._with_catalog(catalog, branch="dev", schema_json=json.dumps(schema))
+    assert view.branch() == "dev"
+    assert view.schema().options()["read.batch-size"] == "16"
+    assert view.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id() == 2
+    assert table._with_catalog(catalog, branch="main") is table
+
+
 @pytest.mark.parametrize("schema_json", ["{", "{}"])
 def test_catalog_schema_copy_rejects_invalid_json(resolved_source, schema_json):
     root, schema = resolved_source
@@ -268,6 +367,8 @@ def test_resolved_rest_response_uses_snapshot_owner_and_refreshes_managed_tokens
         builder.new_commit().close()
         assert len(token_requests) == (0 if external else 1)
         assert all(path.endswith('/token') for path in requests)
+        # Workers must refresh an expired token and keep the original snapshot owner.
+        table = pickle.loads(pickle.dumps(table))
         rows = [{'id': 1, 'name': 'a'}]
         if external:
             expected = (1, rows) if expected_branch == 'dev' else (2, rows + [{'id': 2, 'name': 'b'}])
@@ -283,6 +384,7 @@ def test_resolved_rest_response_uses_snapshot_owner_and_refreshes_managed_tokens
         assert snapshot_paths
         assert all(path.endswith(
             f'/databases/db/tables/{encoded_name}/snapshot') for path in snapshot_paths)
+        assert _read(pickle.loads(pickle.dumps(table))) == (1, rows)
         assert len(token_requests) == 2
     finally:
         server.shutdown()

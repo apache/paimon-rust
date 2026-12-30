@@ -651,12 +651,26 @@ async fn test_copy_on_write_update_rejects_null_in_not_null_column() {
     .await;
     let before = query(&ctx).await;
 
-    for sql in [
-        "UPDATE paimon.test_db.t SET age = NULL WHERE id = 1",
-        "UPDATE paimon.test_db.t SET age = CASE WHEN id = 1 THEN 99 ELSE NULL END",
-        "UPDATE paimon.test_db.t SET age = 'invalid' WHERE id = 1",
+    let non_nullable = "Column 'age' is declared as non-nullable";
+    for (sql, message) in [
+        (
+            "UPDATE paimon.test_db.t SET age = NULL WHERE id = 1",
+            non_nullable,
+        ),
+        (
+            "UPDATE paimon.test_db.t SET age = CASE WHEN id = 1 THEN 99 ELSE NULL END",
+            non_nullable,
+        ),
+        (
+            "UPDATE paimon.test_db.t SET age = TRY_CAST('invalid' AS INT) WHERE id = 1",
+            non_nullable,
+        ),
+        (
+            "UPDATE paimon.test_db.t SET age = 'invalid' WHERE id = 1",
+            "Cannot cast string 'invalid' to value of Int32 type",
+        ),
     ] {
-        assert_sql_error(&ctx, sql, "Column 'age' is declared as non-nullable").await;
+        assert_sql_error(&ctx, sql, message).await;
         assert_eq!(query(&ctx).await, before, "{sql}");
     }
 
@@ -962,4 +976,42 @@ async fn test_update_rejects_table_alias() {
         "Table alias 'target' in UPDATE is not yet supported",
     )
     .await;
+}
+
+/// A value that can't be converted to the column type must not become NULL.
+#[tokio::test]
+async fn test_update_rejects_values_that_do_not_fit_the_column() {
+    let (_tmp, sql_context) = setup().await;
+    let before = query(&sql_context).await;
+
+    for (value, message) in [
+        ("5000000000", "Can't cast value 5000000000 to type Int32"),
+        (
+            "CASE WHEN id = 1 THEN age ELSE 5000000000 END",
+            "Can't cast value 5000000000 to type Int32",
+        ),
+        ("name", "Cannot cast string 'a' to value of Int32 type"),
+    ] {
+        assert_sql_error(
+            &sql_context,
+            &format!("UPDATE paimon.test_db.t SET age = {value} WHERE id <= 2"),
+            message,
+        )
+        .await;
+        assert_eq!(query(&sql_context).await, before, "{value}");
+    }
+}
+
+#[tokio::test]
+async fn test_insert_overwrite_partition_rejects_values_that_do_not_fit_the_column() {
+    let (_tmp, sql_context) = setup_partitioned().await;
+    let before = query_pt(&sql_context).await;
+
+    assert_sql_error(
+        &sql_context,
+        "INSERT OVERWRITE paimon.test_db.t PARTITION (pt = 1) SELECT 5000000000, 'x'",
+        "Can't cast value 5000000000 to type Int32",
+    )
+    .await;
+    assert_eq!(query_pt(&sql_context).await, before);
 }

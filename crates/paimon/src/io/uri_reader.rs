@@ -61,6 +61,46 @@ impl UriInput {
         }
     }
 
+    /// Yield full blocks except for the last, including for an HTTP
+    /// descriptor of unknown length. Never reopen the response to size it.
+    pub(crate) fn payload_chunks(
+        self,
+        start: u64,
+        length: Option<u64>,
+        block_size: u64,
+    ) -> impl futures::Stream<Item = Result<Bytes>> {
+        async_stream::try_stream! {
+            if let (Self::Http(reader), None) = (&self, length) {
+                let mut state = reader.open(start..u64::MAX).await?.state.into_inner();
+                loop {
+                    let bytes = state.read_up_to(block_size).await?;
+                    if bytes.is_empty() {
+                        break;
+                    }
+                    yield bytes;
+                }
+            } else {
+                let end = match length {
+                    Some(len) => start.checked_add(len).ok_or_else(|| invalid("BLOB payload range overflows u64"))?,
+                    None => self.size().await?,
+                };
+                if start < end {
+                    let reader = self.reader_for_range(start..end).await?;
+                    let mut pos = start;
+                    while pos < end {
+                        let next = end.min(pos.saturating_add(block_size));
+                        let bytes = reader.read(pos..next).await?;
+                        if bytes.len() as u64 != next - pos {
+                            Err(invalid("Unexpected EOF comparing BLOB payloads"))?;
+                        }
+                        yield bytes;
+                        pos = next;
+                    }
+                }
+            }
+        }
+    }
+
     /// Reuse one HTTP response while copying a descriptor into a Blob file.
     /// Reopening a Range-ignoring endpoint per chunk would reread every prefix.
     pub(crate) async fn reader_for_range(&self, range: Range<u64>) -> Result<Arc<dyn FileRead>> {
@@ -229,27 +269,37 @@ impl FileRead for HttpRangeReader {
             return Err(invalid("HTTP Blob copy requires consecutive ranges"));
         }
         let length = range.end - range.start;
+        let result = state.read_up_to(length).await?;
+        if result.len() as u64 != length {
+            return Err(invalid(&format!(
+                "HTTP Blob short read: expected {length} bytes, received {}",
+                result.len()
+            )));
+        }
+        state.position = range.end;
+        Ok(result)
+    }
+}
+
+impl HttpRangeState {
+    async fn read_up_to(&mut self, length: u64) -> Result<Bytes> {
         let mut remaining = length;
         let mut result = BytesMut::new();
         while remaining > 0 {
-            if state.pending.is_empty() {
-                let Some(chunk) = state.response.chunk().await.map_err(http_error)? else {
-                    return Err(invalid(&format!(
-                        "HTTP Blob short read: expected {length} bytes, received {}",
-                        length - remaining
-                    )));
+            if self.pending.is_empty() {
+                let Some(chunk) = self.response.chunk().await.map_err(http_error)? else {
+                    break;
                 };
-                state.pending = chunk;
+                self.pending = chunk;
             }
-            let skip = state.skip.min(state.pending.len() as u64) as usize;
-            state.skip -= skip as u64;
-            state.pending.advance(skip);
-            let count = remaining.min(state.pending.len() as u64) as usize;
-            result.extend_from_slice(&state.pending[..count]);
-            state.pending.advance(count);
+            let skip = self.skip.min(self.pending.len() as u64) as usize;
+            self.skip -= skip as u64;
+            self.pending.advance(skip);
+            let count = remaining.min(self.pending.len() as u64) as usize;
+            result.extend_from_slice(&self.pending[..count]);
+            self.pending.advance(count);
             remaining -= count as u64;
         }
-        state.position = range.end;
         Ok(result.freeze())
     }
 }
