@@ -301,6 +301,14 @@ pub fn new_system_read_with_catalog_location(
     SystemRead::new(table.clone(), name, Some(catalog_location))
 }
 
+/// Compare the roots retained by a writer and committer using Java Path
+/// resolution, preserving URI authorities and literal path characters.
+pub fn same_table_location(left: &str, right: &str) -> bool {
+    left == right
+        || crate::spec::data_file_path(left, Some("."))
+            == crate::spec::data_file_path(right, Some("."))
+}
+
 /// Final location of a staged Format Table file. Ordinary manifest messages
 /// have no single publication target.
 pub fn format_target_path(message: &CommitMessage) -> Option<&str> {

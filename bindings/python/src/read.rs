@@ -1473,17 +1473,27 @@ impl PyTableRead {
     }
 
     /// Read each plan in input order with a separate limit and output stream.
+    #[pyo3(signature = (plans, *, parallelism = None))]
     fn read_plans(
         &self,
         py: Python<'_>,
         plans: Vec<PyRef<'_, PyPlan>>,
+        parallelism: Option<usize>,
     ) -> PyResult<Vec<PyRecordBatchReader>> {
         let plans: Vec<_> = plans.iter().map(|plan| &plan.inner).collect();
-        let read = self.configured_read()?.with_ordered(true);
-        let streams = crate::catalog::execute(
-            py,
-            paimon::table::internal::read_plans(&read, &plans, self.include_row_kind),
-        )?;
+        let streams = py.detach(|| {
+            let mut read = self.configured_read()?.with_ordered(true);
+            if let Some(workers) = parallelism {
+                read = read.with_parallelism(workers).map_err(to_py_err)?;
+            }
+            runtime()
+                .block_on(paimon::table::internal::read_plans(
+                    read,
+                    &plans,
+                    self.include_row_kind,
+                ))
+                .map_err(to_py_err)
+        })?;
         Ok(streams
             .into_iter()
             .map(PyRecordBatchReader::from_stream)

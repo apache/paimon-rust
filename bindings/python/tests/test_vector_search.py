@@ -1226,8 +1226,45 @@ def test_shared_result_selection_and_explicit_prefilter_ranges():
         VectorScanPlan([], scalar_prefilter_ranges=[(2, 1)])
 
 
+def test_read_plans_defers_shared_file_io_and_honors_zero_limit(tmp_path):
+    import shutil
+
+    fixture = Path(__file__).resolve().parents[3] / "crates/paimon/testdata/pkvector/pk_vector_ivf_flat"
+    table = Table.from_path(shutil.copytree(fixture, tmp_path / "t").as_uri())
+    result, = (table.new_batch_vector_search_builder().with_query_vectors([[0, 0]])
+               .with_vector_column("embedding").with_limit(3).execute())
+    builder = table.new_read_builder().with_projection(["id"])
+    plan = builder.new_scan().with_global_index_result(result).plan()
+    assert len(plan) > 0
+    for file in (tmp_path / "t" / "bucket-0").glob("*.parquet"):
+        file.unlink()
+
+    # The scan is non-empty; the quota belongs to the reader.
+    zero = builder.with_limit(0).new_read()
+    assert [list(reader) for reader in zero.read_plans([plan, plan])] == [[], []]
+    read = builder.with_limit(1).new_read()
+    for plans in ([plan], [plan, plan]):
+        readers = read.read_plans(plans)
+        for reader in readers:
+            with pytest.raises(ValueError, match="NotFound"):
+                list(reader)
+
+
+def test_read_plans_parallelism(pk_table):
+    builder = pk_table.new_read_builder().with_projection(["id"])
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    with pytest.raises(ValueError, match="parallelism"):
+        read.read_plans([plan], parallelism=0)
+    expected = [row for batch in read.read(plan, ordered=True) for row in batch.to_pylist()]
+    for reader in read.read_plans([plan, plan], parallelism=2):
+        assert [row for batch in reader for row in batch.to_pylist()] == expected
+
+
 @pytest.mark.parametrize('limit', [None, 1])
-def test_read_overlapping_primary_key_results(pk_table, limit):
+@pytest.mark.parametrize('batch_size', [1, 1024])
+def test_read_overlapping_primary_key_results(pk_table, limit, batch_size):
+    pk_table = pk_table.copy({"read.batch-size": str(batch_size)})
     builder = pk_table.new_read_builder().with_projection(['id', 'embedding'])
     if limit:
         builder.with_limit(limit)
@@ -1238,10 +1275,11 @@ def test_read_overlapping_primary_key_results(pk_table, limit):
     plans = [builder.new_scan().with_global_index_result(result).plan() for result in results]
     read = builder.new_read()
     expected = [[row for batch in read.read(plan) for row in batch.to_pylist()] for plan in plans]
-    readers = read.read_plans(plans)
+    readers = read.read_plans(plans, parallelism=2)
     assert [reader.schema.names for reader in readers] == [['id', 'embedding']] * 4
     batches = [list(reader) for reader in readers]
     assert [[row for batch in query for row in batch.to_pylist()] for query in batches] == expected
-    # Two independent scans would allocate different Arrow buffers.
-    assert batches[0][0].column(0).buffers()[1].address == batches[3][0].column(0).buffers()[1].address
+    if batch_size == 1024:
+        # A small union fits one batch. Two independent scans would allocate different buffers.
+        assert batches[0][0].column(0).buffers()[1].address == batches[3][0].column(0).buffers()[1].address
     assert read.read_plans([]) == []

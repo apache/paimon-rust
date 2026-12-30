@@ -16,40 +16,40 @@
 // under the License.
 
 //! A PK search hit is a file-local position, not a table-wide row ID.
-use super::{DataFileReader, PaimonTableRead, TableRead, TableReadKind};
+use super::{PaimonTableRead, TableRead, TableReadKind};
 use crate::spec::should_read_pk_index_source;
 use crate::table::pk_vector_indexed_split_read::expand_ranges;
 use crate::table::{merge_row_ranges, ArrowRecordBatchStream, DataSplit, Plan, RowRange};
-use arrow_array::UInt64Array;
+use arrow_array::{RecordBatch, UInt64Array};
 use arrow_schema::SchemaRef;
 use futures::{stream, TryStreamExt};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 
-type Output = (SchemaRef, ArrowRecordBatchStream);
-
-/// Keep each plan's authorization, split order and limit independent. Only
-/// compatible primary-key position selections can share physical reads.
+/// Use the ordinary ordered split scheduler for every plan. Only physical
+/// positions inside a compatible PK file can be shared across readers.
 pub async fn read_plans(
-    read: &TableRead<'_>,
+    mut read: TableRead<'_>,
     plans: &[&Plan],
     include_row_kind: bool,
-) -> crate::Result<Vec<Output>> {
+) -> crate::Result<Vec<(SchemaRef, ArrowRecordBatchStream)>> {
     let mut authorized = Vec::with_capacity(plans.len());
     for plan in plans {
         authorized.push(read.authorize_splits(plan.splits()).await?);
     }
-    if let TableReadKind::Paimon(inner) = &read.kind {
-        if !include_row_kind && can_share(inner) {
-            if let Some(groups) = group_files(&authorized) {
-                if let Some(outputs) = read_shared(inner, groups, plans.len()).await? {
-                    return Ok(outputs);
-                }
-            }
+    if let TableReadKind::Paimon(inner) = &mut read.kind {
+        if !include_row_kind && plans.len() > 1 && can_share(inner) {
+            inner.shared_files = SharedFiles::new(
+                &authorized,
+                inner.table.schema().core_options().read_batch_size()?,
+            );
         }
     }
     authorized
         .iter()
-        .map(|splits| crate::table::internal::read_arrow(read, splits, include_row_kind))
+        .map(|splits| crate::table::internal::read_arrow(&read, splits, include_row_kind))
         .collect()
 }
 
@@ -57,6 +57,8 @@ fn can_share(read: &PaimonTableRead<'_>) -> bool {
     !read.table.schema().primary_keys().is_empty()
         && !read.table.schema().core_options().query_auth_enabled()
         && !read.update_read
+        && read.limit != Some(0)
+        && read.resources.is_none()
         && read.data_predicates.is_empty()
         && read.partition_predicate.is_none()
         && !read.resolves_inline_views()
@@ -68,149 +70,182 @@ fn can_share(read: &PaimonTableRead<'_>) -> bool {
             .is_empty()
 }
 
-struct FileGroup {
-    split: DataSplit,
-    requests: Vec<(usize, usize, Vec<RowRange>)>,
+// Readers may be drained in any order or abandoned. Never wait for another
+// reader to release space. Large lookups use the ordinary streaming reader.
+const MAX_SHARED_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(super) struct SharedFiles {
+    files: HashMap<String, SharedFile>,
+    remaining: AtomicUsize,
 }
 
-fn group_files(plans: &[Vec<DataSplit>]) -> Option<Vec<FileGroup>> {
-    let mut files = HashMap::new();
-    let mut groups: Vec<FileGroup> = Vec::new();
-    let mut shared = false;
-    for (query, splits) in plans.iter().enumerate() {
-        for (order, split) in splits.iter().enumerate() {
-            let [file] = split.data_files() else {
-                return None;
+#[derive(Debug)]
+struct SharedFile {
+    split: DataSplit,
+    rows: usize,
+    cached: OnceCell<Option<SharedBatch>>,
+}
+
+#[derive(Debug)]
+struct SharedBatch {
+    positions: Vec<i64>,
+    batch: RecordBatch,
+}
+
+impl SharedFiles {
+    fn new(plans: &[Vec<DataSplit>], batch_size: usize) -> Option<Arc<Self>> {
+        let mut groups = HashMap::new();
+        for split in plans.iter().flatten() {
+            let [file] = split.data_files() else { continue };
+            let Some(ranges) = split.row_ranges() else {
+                continue;
             };
             if !should_read_pk_index_source(file)
                 || split.is_streaming()
                 || split.diff_before.is_some()
                 || split.query_auth_required()
-            {
-                return None;
-            }
-            let ranges = split.row_ranges()?;
-            if ranges.is_empty()
+                || ranges.is_empty()
                 || ranges
                     .iter()
                     .any(|r| r.from() < 0 || r.to() < r.from() || r.to() >= file.row_count)
             {
                 return None;
             }
-            let key = (
-                split.snapshot_id(),
-                split.partition().to_serialized_bytes(),
-                split.bucket(),
-                &file.file_name,
-            );
             let normalized = split.clone().with_selected_row_ranges(Vec::new());
-            let id = *files.entry(key).or_insert_with(|| {
-                groups.push(FileGroup {
-                    split: normalized.clone(),
-                    requests: Vec::new(),
-                });
-                groups.len() - 1
-            });
-            let group = &mut groups[id];
-            // Different file metadata or deletion vectors must never share a reader.
-            if group.split != normalized
-                || group.requests.last().is_some_and(|(id, _, _)| *id == query)
-            {
-                return None;
+            let (first, count, union) = groups
+                .entry(&file.file_name)
+                .or_insert_with(|| (normalized.clone(), 0, Vec::new()));
+            // Includes snapshot, partition, bucket, file metadata and DV.
+            if *first == normalized {
+                *count += 1;
+                union.extend_from_slice(ranges);
             }
-            shared |= !group.requests.is_empty();
-            group
-                .requests
-                .push((query, order, merge_row_ranges(ranges.to_vec())));
         }
+        let mut files = HashMap::new();
+        for (name, (split, count, ranges)) in groups {
+            if count < 2 {
+                continue;
+            }
+            let ranges = merge_row_ranges(ranges);
+            let rows = usize::try_from(ranges.iter().map(RowRange::count).sum::<i64>()).ok()?;
+            if rows > batch_size || rows > MAX_SHARED_BYTES / size_of::<i64>() {
+                continue;
+            }
+            files.insert(
+                name.clone(),
+                SharedFile {
+                    split: split.with_selected_row_ranges(ranges),
+                    rows,
+                    cached: OnceCell::new(),
+                },
+            );
+        }
+        (!files.is_empty()).then(|| {
+            Arc::new(Self {
+                files,
+                remaining: AtomicUsize::new(MAX_SHARED_BYTES),
+            })
+        })
     }
-    shared.then_some(groups)
-}
 
-async fn read_shared(
-    read: &PaimonTableRead<'_>,
-    groups: Vec<FileGroup>,
-    count: usize,
-) -> crate::Result<Option<Vec<Output>>> {
-    let schema = crate::arrow::build_target_arrow_schema(&read.read_type)?;
-    let options = read.table.schema().core_options();
-    let mut unbounded = read.clone();
-    unbounded.limit = None;
-    let mut outputs = vec![Vec::new(); count];
-    for group in groups {
-        let mut ranges = merge_row_ranges(
-            group
-                .requests
-                .iter()
-                .flat_map(|(_, _, r)| r.iter().cloned())
-                .collect(),
-        );
-        let file = &group.split.data_files()[0];
-        let mut positions = expand_ranges(&ranges, file.row_count)?;
-        if group.split.deletion_file_for_data_file_index(0).is_some() {
-            let factory = read
-                .new_data_file_reader()?
-                .build_split_dv_factory(&group.split)
-                .await?;
-            if let Some(dv) =
-                DataFileReader::deletion_vector_for_file(factory.as_ref(), &file.file_name)
-            {
-                positions.retain(|&p| !dv.is_deleted(p as u64));
-                if positions.is_empty() {
-                    continue;
-                }
-                ranges = merge_row_ranges(positions.iter().map(|&p| RowRange::new(p, p)).collect());
-            }
-        }
-        // Use the regular PK reader, including LSM merge and retract handling.
-        // Even a compact file can contain old retracts or repeated keys. If
-        // merging changed cardinality the results cannot be mapped by position.
-        let split = group.split.with_visible_positions(ranges);
-        let batches = unbounded
-            .read_pk(&[split], &options)?
-            .try_collect::<Vec<_>>()
-            .await?;
-        if batches.iter().map(|b| b.num_rows()).sum::<usize>() != positions.len() {
+    pub(super) fn read(
+        self: &Arc<Self>,
+        read: &PaimonTableRead<'_>,
+        split: &DataSplit,
+    ) -> crate::Result<Option<ArrowRecordBatchStream>> {
+        let [file] = split.data_files() else {
+            return Ok(None);
+        };
+        let Some(group) = self.files.get(&file.file_name) else {
+            return Ok(None);
+        };
+        let Some(ranges) = split.row_ranges() else {
+            return Ok(None);
+        };
+        if split.clone().with_selected_row_ranges(Vec::new())
+            != group.split.clone().with_selected_row_ranges(Vec::new())
+        {
             return Ok(None);
         }
-        let mut offset = 0;
-        for values in batches {
-            let positions = &positions[offset..offset + values.num_rows()];
-            offset += values.num_rows();
-            for (query, order, ranges) in &group.requests {
-                let indices = UInt64Array::from_iter_values(ranges.iter().flat_map(|r| {
-                    let start = positions.partition_point(|&p| p < r.from());
-                    let end = positions.partition_point(|&p| p <= r.to());
-                    start as u64..end as u64
-                }));
-                if indices.is_empty() {
-                    continue;
+        let ranges = merge_row_ranges(ranges.to_vec());
+        if let Some(cached) = group.cached.get() {
+            return Ok(cached.as_ref().map(|rows| {
+                Box::pin(stream::iter([rows.select(&ranges)])) as ArrowRecordBatchStream
+            }));
+        }
+        let files = Arc::clone(self);
+        let name = file.file_name.clone();
+        let options = read.table.schema().core_options();
+        // Stream construction does no I/O. Only the first reader polls the
+        // union; the original split remains available if sharing is unsafe.
+        let union = read.read_pk(std::slice::from_ref(&group.split), &options)?;
+        let mut individual = read.read_pk(std::slice::from_ref(split), &options)?;
+        Ok(Some(Box::pin(async_stream::try_stream! {
+            let group = &files.files[&name];
+            let cached = group.cached.get_or_try_init(|| group.load(union, &files.remaining)).await?;
+            if let Some(rows) = cached {
+                yield rows.select(&ranges)?;
+            } else {
+                while let Some(batch) = individual.try_next().await? {
+                    yield batch;
                 }
-                let first = indices.value(0);
-                // Contiguous selections can share the original Arrow buffers.
-                // A noncontiguous selection needs a gather in physical order.
-                let rows = if indices.value(indices.len() - 1) - first + 1 == indices.len() as u64 {
-                    values.slice(first as usize, indices.len())
-                } else {
-                    arrow_select::take::take_record_batch(&values, &indices).map_err(arrow_error)?
-                };
-                outputs[*query].push((*order, rows));
             }
+        })))
+    }
+}
+
+impl SharedFile {
+    async fn load(
+        &self,
+        mut union: ArrowRecordBatchStream,
+        remaining: &AtomicUsize,
+    ) -> crate::Result<Option<SharedBatch>> {
+        // Retain at most one batch. DVs and LSM merges may remove rows,
+        // in which case physical positions cannot index the returned batch.
+        let Some(batch) = union.try_next().await? else {
+            return Ok(None);
+        };
+        if batch.num_rows() != self.rows {
+            return Ok(None);
+        }
+        let bytes = batch
+            .get_array_memory_size()
+            .saturating_add(self.rows * size_of::<i64>());
+        if remaining
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(bytes)
+            })
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let positions = expand_ranges(
+            self.split.row_ranges().unwrap(),
+            self.split.data_files()[0].row_count,
+        )?;
+        Ok(Some(SharedBatch { positions, batch }))
+    }
+}
+
+impl SharedBatch {
+    fn select(&self, ranges: &[RowRange]) -> crate::Result<RecordBatch> {
+        let indices = UInt64Array::from_iter_values(ranges.iter().flat_map(|r| {
+            let start = self.positions.partition_point(|&p| p < r.from());
+            let end = self.positions.partition_point(|&p| p <= r.to());
+            start as u64..end as u64
+        }));
+        if indices.is_empty() {
+            return Ok(self.batch.slice(0, 0));
+        }
+        // Contiguous selections can share the original Arrow buffers.
+        let first = indices.value(0);
+        if indices.value(indices.len() - 1) - first + 1 == indices.len() as u64 {
+            Ok(self.batch.slice(first as usize, indices.len()))
+        } else {
+            arrow_select::take::take_record_batch(&self.batch, &indices).map_err(arrow_error)
         }
     }
-    outputs
-        .into_iter()
-        .map(|mut batches| {
-            batches.sort_by_key(|(order, _)| *order);
-            let batches = batches.into_iter().map(|(_, batch)| Ok(batch));
-            // Ordinary reads enforce the per-query limit before opening managed
-            // BLOB ranges, including ARRAY and MAP elements.
-            let stream = read
-                .resolving_primary_key_blobs(&options, |_| Ok(Box::pin(stream::iter(batches))))?;
-            Ok((schema.clone(), stream))
-        })
-        .collect::<crate::Result<Vec<_>>>()
-        .map(Some)
 }
 
 fn arrow_error(error: arrow_schema::ArrowError) -> crate::Error {
