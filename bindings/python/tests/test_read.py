@@ -3000,5 +3000,19 @@ def test_plan_summary_uses_only_selected_splits(tmp_path):
     assert not summary.has_auth
     empty = plan[:0].summary()
     assert empty.split_count == empty.total_file_size == empty.split_size_p95 == 0
+    assert empty.estimated_row_count == 0
     assert empty.estimated_merged_row_count is None
     assert not empty.level_histogram
+
+
+def test_plan_summary_distinguishes_unknown_counts_from_empty_plans(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.ft (id INT) WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.rdb.ft VALUES (1), (2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.ft")
+    summary = table.new_read_builder().new_scan().plan().summary()
+    assert summary.file_count > 0
+    assert summary.estimated_row_count is None
+    assert summary.estimated_merged_row_count is None

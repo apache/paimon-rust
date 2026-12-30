@@ -28,7 +28,7 @@ pub(crate) struct PyPlanSummary {
     split_count: usize,
     file_count: usize,
     total_file_size: u64,
-    estimated_row_count: i64,
+    estimated_row_count: Option<i64>,
     estimated_merged_row_count: Option<i64>,
     level_histogram: BTreeMap<i32, usize>,
     deletion_file_count: usize,
@@ -48,7 +48,10 @@ pub(crate) struct PyPlanSummary {
 
 impl PyPlanSummary {
     pub(super) fn from_splits(splits: &[DataSplit]) -> paimon::Result<Self> {
-        let mut summary = Self::default();
+        let mut summary = Self {
+            estimated_row_count: Some(0),
+            ..Self::default()
+        };
         if splits.is_empty() {
             return Ok(summary);
         }
@@ -64,9 +67,11 @@ impl PyPlanSummary {
             summary.file_count += files.len();
             summary.files_per_split_min = summary.files_per_split_min.min(files.len());
             summary.files_per_split_max = summary.files_per_split_max.max(files.len());
+            // A format or object split can have files but no manifest row count.
             summary.estimated_row_count = summary
                 .estimated_row_count
-                .saturating_add(split.row_count());
+                .filter(|_| split.row_counts_known())
+                .and_then(|total| total.checked_add(split.row_count()));
             summary.estimated_merged_row_count = summary
                 .estimated_merged_row_count
                 .and_then(|total| total.checked_add(split.merged_row_count()?));
