@@ -35,10 +35,10 @@ impl CatalogOptions {
     /// Namespace in the JDBC metadata tables (default: "jdbc").
     pub const CATALOG_KEY: &'static str = "catalog-key";
 
-    /// Maximum number of JDBC connections (default: 2).
+    /// Size of the connection pool (default: 2).
     pub const CLIENT_POOL_SIZE: &'static str = "client-pool-size";
 
-    /// Mirror table options in paimon_table_properties (default: true).
+    /// Whether to sync all table properties to the catalog metastore (default: true).
     pub const SYNC_ALL_PROPERTIES: &'static str = "sync-all-properties";
 
     /// Token provider type.
