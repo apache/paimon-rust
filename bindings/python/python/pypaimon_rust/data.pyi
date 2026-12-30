@@ -86,6 +86,11 @@ class VideoFrameDescriptor:
     @staticmethod
     def deserialize(value: bytes) -> "VideoFrameDescriptor": ...
 
+def video_frame_descriptors(uri: str, offset: int, length: int,
+                            frame_indices: pyarrow.Int64Array) -> pyarrow.LargeBinaryArray:
+    """Encode one video payload's frame ordinals in input order, including repeats."""
+    ...
+
 class VideoFormatWriter:
     """Own an output stream and pack encoded videos without decoding them.
 
