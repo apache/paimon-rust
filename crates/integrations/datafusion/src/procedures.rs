@@ -1449,7 +1449,7 @@ async fn proc_drop_global_index(
 
     let mut builder = table.new_global_index_drop_builder();
     builder.with_index_column(index_column);
-    builder.with_index_type(&normalize_index_type(index_type));
+    builder.with_index_type(index_type);
     builder.with_dry_run(dry_run);
     if let Some(partitions) = args.get("partitions") {
         builder
@@ -1770,14 +1770,6 @@ fn parse_partition_timestamp(
         DataType::LocalZonedTimestamp(_) => Some(Datum::LocalZonedTimestamp { millis, nanos }),
         _ => None,
     }
-}
-
-/// Canonicalize a procedure's `index_type` argument: trim, then lowercase.
-/// Mirrors `indexType.toLowerCase(Locale.ROOT).trim()` in Java's Flink and Spark
-/// `CreateGlobalIndexProcedure` / `DropGlobalIndexProcedure`. Normalizing at this
-/// boundary and the core builder both accept procedure-style identifiers.
-fn normalize_index_type(index_type: &str) -> String {
-    index_type.trim().to_ascii_lowercase()
 }
 
 fn parse_key_value_options(options: &str) -> DFResult<HashMap<String, String>> {
@@ -2695,21 +2687,6 @@ mod tests {
 
         let result = earlier_or_equal_from_all(&sm, &tm, 1500).await.unwrap();
         assert_eq!(result.unwrap().id(), 1);
-    }
-
-    #[test]
-    fn test_normalize_index_type() {
-        // Casing and surrounding whitespace are both absorbed, matching Java's
-        // `indexType.toLowerCase(Locale.ROOT).trim()`.
-        assert_eq!(normalize_index_type("BTREE"), "btree");
-        assert_eq!(normalize_index_type(" btree "), "btree");
-        assert_eq!(normalize_index_type(" BitMap\t"), "bitmap");
-        assert_eq!(normalize_index_type("IVF-FLAT"), "ivf-flat");
-        assert_eq!(normalize_index_type("Ivf-Pq"), "ivf-pq");
-        assert_eq!(normalize_index_type("DiskANN"), "diskann");
-        // Already canonical values are returned unchanged.
-        assert_eq!(normalize_index_type("ivf-flat"), "ivf-flat");
-        assert_eq!(normalize_index_type(" Full-Text "), "full-text");
     }
 
     #[test]
