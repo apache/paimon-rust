@@ -640,10 +640,17 @@ Bitmap and multivalue queries load matching Roaring bitmaps on demand.
 These bitmaps share the content LRU with their dictionary blocks.
 BLOB payloads are read on demand and stay outside the metadata cache.
 
+When a Parquet row selection reads an entire immutable file in its
+512 KiB footer request, the file-format metadata cache can also retain
+those bytes within the same budget. This requires a storage namespace.
+Whole-file bytes use only capacity left over by metadata. They are
+evicted before parsed footers, even when the file was read recently.
+Partial reads keep their original ranges, even on a cache miss.
+
 Entries match by storage location, immutable file path and file size.
 When a provider supplies no storage namespace, the in-memory caches use
 the full path and size of each immutable data or index file. The local
-block cache stays disabled for that provider. Parquet entries also
+block cache stays disabled for that provider. Parsed Parquet entries also
 include the page index policies. Cache hits can skip a storage request,
 so use a separate catalog for readers with different access permissions.
 
