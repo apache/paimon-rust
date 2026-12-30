@@ -990,10 +990,19 @@ async fn merge_workers_refresh_whole_table_authorization_before_reading_row_ids(
     fixture.state.deny_query.store(false, Ordering::SeqCst);
     let mut builder = fixture.table.new_read_builder();
     builder.with_projection(&["_ROW_ID", "id"]).unwrap();
-    let plan = builder.new_scan().plan_for_update().await.unwrap();
+    builder.for_update();
+    assert!(builder.new_stream_scan().is_err());
+    let changes = builder.new_incremental_scan(crate::table::IncrementalScanMode::Delta, 0, 1);
+    assert!(changes.plan().await.is_err());
+    assert!(changes.plan_combined().await.is_err());
+    let plan = builder.new_scan().plan().await.unwrap();
+    assert_eq!(
+        builder.new_scan().plan_all().await.unwrap().snapshot_id(),
+        plan.snapshot_id()
+    );
     let serialized = serde_json::to_vec(plan.splits()).unwrap();
     let replay: Vec<DataSplit> = serde_json::from_slice(&serialized).unwrap();
-    let read = builder.new_read().unwrap().for_update();
+    let read = builder.new_read().unwrap();
     let restored = read.authorize_splits(&replay).await.unwrap();
     let batches: Vec<_> = read
         .to_arrow(&restored)
@@ -1003,12 +1012,14 @@ async fn merge_workers_refresh_whole_table_authorization_before_reading_row_ids(
         .unwrap();
     assert_eq!(batches[0].num_rows(), 1);
     assert_eq!(batches[0].schema().field(0).name(), "_ROW_ID");
-    assert!(builder.new_read().unwrap().to_arrow(&restored).is_err());
+    let mut ordinary = fixture.table.new_read_builder();
+    ordinary.with_projection(&["_ROW_ID", "id"]).unwrap();
+    assert!(ordinary.new_read().unwrap().to_arrow(&restored).is_err());
 
     for response in restricted_responses() {
         *fixture.state.query_response.lock().await = response;
         assert!(read.authorize_splits(&replay).await.is_err());
-        assert!(builder.new_scan().plan_for_update().await.is_err());
+        assert!(builder.new_scan().plan().await.is_err());
     }
     fixture.state.deny_query.store(true, Ordering::SeqCst);
     assert!(read.authorize_splits(&replay).await.is_err());

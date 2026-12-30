@@ -115,7 +115,7 @@ pub(super) fn preload(
     if read.filter.is_some()
         || read.limit.is_some()
         || read.include_row_kind
-        || read.for_merge
+        || read.update_read
         || !options.data_evolution_enabled()
         || !options.row_tracking_enabled()
         || options.query_auth_enabled()
