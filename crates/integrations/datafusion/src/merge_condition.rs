@@ -76,6 +76,46 @@ async fn evaluate_query(sql: &str, batch: RecordBatch) -> paimon::Result<Boolean
     Ok(BooleanArray::from(mask))
 }
 
+/// Bind qualified SQL identifiers to the flat fields of a joined Arrow batch.
+/// A distributed join may keep only the target copy of an equality key.
+/// Report dependencies before remapping so the caller can project both inputs.
+pub fn bind_merge_condition(
+    sql: &str,
+    source_keys: &std::collections::HashMap<String, String>,
+) -> paimon::Result<(String, Vec<String>)> {
+    use datafusion::sql::sqlparser::{
+        ast::{visit_expressions_mut, Expr, Ident},
+        dialect::GenericDialect,
+        parser::Parser,
+        tokenizer::Token,
+    };
+    use std::ops::ControlFlow;
+
+    let mut parser = Parser::new(&GenericDialect)
+        .try_with_sql(sql)
+        .map_err(invalid)?;
+    let mut expression = parser.parse_expr().map_err(invalid)?;
+    parser.expect_token(&Token::EOF).map_err(invalid)?;
+    let mut columns = BTreeSet::new();
+    let _ = visit_expressions_mut(&mut expression, |expr| {
+        let name = match expr {
+            Expr::CompoundIdentifier(parts) if parts.len() == 2 => {
+                format!("{}.{}", parts[0].value, parts[1].value)
+            }
+            Expr::Identifier(id) if id.quote_style.is_some() => id.value.clone(),
+            _ => return ControlFlow::<()>::Continue(()),
+        };
+        if name.starts_with("t.") || name.starts_with("s.") {
+            columns.insert(name.clone());
+            let target = name.strip_prefix("s.").and_then(|s| source_keys.get(s));
+            let field = target.map(|t| format!("t.{t}")).unwrap_or(name);
+            *expr = Expr::Identifier(Ident::with_quote('"', field));
+        }
+        ControlFlow::Continue(())
+    });
+    Ok((expression.to_string(), columns.into_iter().collect()))
+}
+
 /// Compile a SQL condition over `t.<column>` and `s.<column>` Arrow fields.
 /// Target and source dependencies include correlated subquery references.
 /// Core controls matching and action order; this adapter only evaluates SQL.
@@ -83,6 +123,7 @@ pub async fn compile_merge_condition(
     sql: String,
     schema: SchemaRef,
 ) -> paimon::Result<MergeCondition> {
+    let (sql, _) = bind_merge_condition(&sql, &Default::default())?;
     let context = SessionContext::new();
     context
         .register_batch("_merge_batch", RecordBatch::new_empty(schema))
@@ -198,6 +239,19 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn bind_only_column_references() {
+        let keys = std::collections::HashMap::from([("id".to_string(), "key".to_string())]);
+        let (sql, columns) = super::bind_merge_condition(
+            r#"s.id = "t.key" AND s."Text" = 's.id' /* t.absent */"#,
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(columns, ["s.Text", "s.id", "t.key"]);
+        assert_eq!(sql, r#""t.key" = "t.key" AND "s.Text" = 's.id'"#);
+        assert!(super::bind_merge_condition("s.id > 0; SELECT 1", &keys).is_err());
+    }
+
     // Runs on a current-thread runtime: condition evaluation must await its
     // plan rather than synchronously blocking on another Tokio runtime.
     #[tokio::test]
@@ -210,9 +264,12 @@ mod tests {
                 vec![Some(11), None],
             ],
         );
-        let condition = compile_merge_condition("\"s.value\" > \"t.value\"".into(), input.schema())
-            .await
-            .unwrap();
+        let condition = compile_merge_condition(
+            "s.value > \"t.value\" /* t.missing */".into(),
+            input.schema(),
+        )
+        .await
+        .unwrap();
         let projected = input.project(&[2, 1]).unwrap();
         let result = (condition.evaluate)(projected).await.unwrap();
         assert_eq!(result.iter().collect::<Vec<_>>(), vec![Some(true), None]);
@@ -249,7 +306,7 @@ mod tests {
             ],
         );
         let condition = compile_merge_condition(
-            "EXISTS (SELECT 1 WHERE \"s.id\" = 1 AND \"t.value\" > 5)".into(),
+            "EXISTS (SELECT 1 WHERE s.id = 1 AND t.value > 5)".into(),
             input.schema(),
         )
         .await

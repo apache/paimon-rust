@@ -27,6 +27,16 @@ from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
 
+def test_merge_condition_preserves_literals_and_binds_join_key():
+    from pypaimon_rust import MergeBatchExecution
+
+    sql, columns = MergeBatchExecution._bind_condition(
+        "s.id = t.key AND s.val = 's.id' /* t.absent */", {"id": "key"}
+    )
+    assert columns == ["s.id", "s.val", "t.key"]
+    assert sql == '"t.key" = "t.key" AND "s.val" = \'s.id\''
+
+
 def test_read_arrow_schema_preserves_declared_nullability():
     fields = [
         {"id": 0, "name": "id", "type": "INT NOT NULL"},

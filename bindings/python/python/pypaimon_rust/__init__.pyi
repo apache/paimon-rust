@@ -320,6 +320,8 @@ class MergeBatchExecution:
     contains only ``_ROW_ID``. Insert output uses the target schema.
     """
     @staticmethod
+    def _bind_condition(sql: str, source_keys: Optional[Dict[str, str]] = None) -> Tuple[str, List[str]]: ...
+    @staticmethod
     def for_updates(
         input_schema: pyarrow.Schema, update_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched],
