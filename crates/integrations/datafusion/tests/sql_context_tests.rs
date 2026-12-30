@@ -2526,6 +2526,54 @@ async fn test_alter_table_rename() {
 }
 
 #[tokio::test]
+async fn test_time_travel_keeps_table_name() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog).await;
+    for sql in [
+        "CREATE SCHEMA paimon.mydb",
+        "CREATE TABLE paimon.mydb.t (id INT)",
+        "INSERT INTO paimon.mydb.t VALUES (1)",
+        "INSERT INTO paimon.mydb.t VALUES (2), (3)",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+
+    let v1 = "paimon.mydb.t VERSION AS OF 1";
+    let v2 = "paimon.mydb.t FOR VERSION AS OF 2";
+    let latest = "paimon.mydb.t TIMESTAMP AS OF '2100-01-01 00:00:00'";
+    for (sql, expected) in [
+        (format!("SELECT t.id FROM {v1}"), 1),
+        (format!("SELECT T.id FROM {v2} WHERE t.id > 1"), 2),
+        (format!("SELECT t.* FROM {latest} ORDER BY t.id"), 3),
+        (format!("SELECT a.id FROM {v1} a"), 1),
+        // Each query has its own names
+        (
+            format!("SELECT t.id FROM {v2} WHERE t.id NOT IN (SELECT t.id FROM {v1})"),
+            2,
+        ),
+        (
+            format!("SELECT t.id FROM {v1} JOIN {v2} AS new ON t.id = new.id"),
+            1,
+        ),
+        // Two snapshots of a table don't need aliases
+        (format!("SELECT * FROM {v1} CROSS JOIN {v2}"), 3),
+        (
+            format!("SELECT * FROM {v1} CROSS JOIN (paimon.mydb.t CROSS JOIN {v2})"),
+            9,
+        ),
+    ] {
+        let rows = sql_context
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .count()
+            .await
+            .unwrap();
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn test_create_table_like_and_clone_are_rejected() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;

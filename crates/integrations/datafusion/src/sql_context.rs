@@ -81,9 +81,9 @@ use datafusion::sql::sqlparser::ast::{
     CreateTableOptions, CreateView, DataType as SqlDataType, Delete, ExcludeSelectItem,
     Expr as SqlExpr, ExprWithAlias, FromTable, FunctionBehavior, FunctionReturnType, Ident, Insert,
     Merge, MySQLColumnPosition, ObjectName, ObjectNamePart, ObjectType, OnInsert, Query,
-    RenameTableNameKind, Reset, ResetStatement, SelectItem, Set, SetExpr, ShowCreateObject,
-    SqlOption, Statement, TableFactor, TableObject, Truncate, Update, Use, Value as SqlValue,
-    Visit, Visitor, WildcardAdditionalOptions,
+    RenameTableNameKind, Reset, ResetStatement, Select, SelectItem, Set, SetExpr, ShowCreateObject,
+    SqlOption, Statement, TableAlias, TableFactor, TableObject, TableWithJoins, Truncate, Update,
+    Use, Value as SqlValue, Visit, Visitor, VisitorMut, WildcardAdditionalOptions,
 };
 use datafusion::sql::sqlparser::dialect::{GenericDialect, HiveDialect};
 use datafusion::sql::sqlparser::keywords::Keyword;
@@ -1146,6 +1146,7 @@ impl SQLContext {
         }
 
         let mut replacements: Vec<((usize, usize), String)> = Vec::new();
+        let mut names = HashMap::new();
 
         for info in &version_clauses {
             let table_ref: datafusion::common::TableReference = info.table_name.as_str().into();
@@ -1163,6 +1164,7 @@ impl SQLContext {
             let uuid_name = format!("__paimon_tt_{}", uuid::Uuid::new_v4().as_simple());
             self.register_temp_table(uuid_name.as_str(), provider)?;
             tracker.register(&uuid_name);
+            names.insert(uuid_name.clone(), info.name.clone());
             replacements.push((info.clause_range, uuid_name));
         }
 
@@ -1183,6 +1185,7 @@ impl SQLContext {
             let uuid_name = format!("__paimon_tt_{}", uuid::Uuid::new_v4().as_simple());
             self.register_temp_table(uuid_name.as_str(), provider)?;
             tracker.register(&uuid_name);
+            names.insert(uuid_name.clone(), info.name.clone());
             replacements.push((info.clause_range, uuid_name));
         }
 
@@ -1208,6 +1211,16 @@ impl SQLContext {
             .default_schema
             .clone();
         if let Ok((mut statements, _)) = parse_sql_statements(&rewritten_sql) {
+            if let [statement] = statements.as_mut_slice() {
+                let mut aliases = TimeTravelAliases {
+                    names,
+                    changed: false,
+                };
+                let _ = datafusion::sql::sqlparser::ast::VisitMut::visit(statement, &mut aliases);
+                if aliases.changed {
+                    rewritten_sql = statement.to_string();
+                }
+            }
             if statements.len() == 1
                 && statement_insert(&statements[0]).is_some_and(sparse_insert_needs_planning)
             {
@@ -5368,8 +5381,97 @@ fn datum_to_constant_array(
     }
 }
 
+/// Aliases the temporary time-travel tables to the original table names, so that columns
+/// can still be qualified: `SELECT t.id FROM t VERSION AS OF 1`.
+struct TimeTravelAliases {
+    /// Temporary table name to the last part of the original name
+    names: HashMap<String, Ident>,
+    changed: bool,
+}
+
+impl TimeTravelAliases {
+    /// The name that qualifies the columns of a relation in FROM.
+    fn relation_name(&self, relation: &TableFactor) -> Option<String> {
+        let name = match relation {
+            TableFactor::Table {
+                alias: Some(alias), ..
+            }
+            | TableFactor::Derived {
+                alias: Some(alias), ..
+            } => &alias.name,
+            TableFactor::Table { name, .. } => {
+                let name = name.0.last()?.as_ident()?;
+                self.names.get(&name.value).unwrap_or(name)
+            }
+            _ => return None,
+        };
+        Some(match name.quote_style {
+            Some(_) => name.value.clone(),
+            None => name.value.to_lowercase(),
+        })
+    }
+}
+
+fn for_each_relation(tables: &mut [TableWithJoins], f: &mut impl FnMut(&mut TableFactor)) {
+    for table in tables {
+        let joined = table.joins.iter_mut().map(|join| &mut join.relation);
+        for relation in std::iter::once(&mut table.relation).chain(joined) {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = relation
+            {
+                for_each_relation(std::slice::from_mut(table_with_joins), f);
+            } else {
+                f(relation);
+            }
+        }
+    }
+}
+
+impl VisitorMut for TimeTravelAliases {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for_each_relation(&mut select.from, &mut |relation| {
+            if let Some(name) = self.relation_name(relation) {
+                *counts.entry(name).or_default() += 1;
+            }
+        });
+        for_each_relation(&mut select.from, &mut |relation| {
+            // Two snapshots of one table can be joined without aliases, so leave them apart.
+            if self
+                .relation_name(relation)
+                .is_none_or(|name| counts[&name] > 1)
+            {
+                return;
+            }
+            if let TableFactor::Table {
+                name,
+                alias: alias @ None,
+                ..
+            } = relation
+            {
+                let temp_name = name.0.last().and_then(|part| part.as_ident());
+                if let Some(original) = temp_name.and_then(|name| self.names.get(&name.value)) {
+                    *alias = Some(TableAlias {
+                        explicit: true,
+                        name: original.clone(),
+                        columns: vec![],
+                        at: None,
+                    });
+                    self.changed = true;
+                }
+            }
+        });
+        ControlFlow::Continue(())
+    }
+}
+
 struct VersionAsOfInfo {
     table_name: String,
+    /// Last part of `table_name`
+    name: Ident,
     version: String,
     /// Byte range (start, end) covering "table_name VERSION AS OF n"
     clause_range: (usize, usize),
@@ -5377,6 +5479,8 @@ struct VersionAsOfInfo {
 
 struct TimestampAsOfInfo {
     table_name: String,
+    /// Last part of `table_name`
+    name: Ident,
     timestamp: String,
     /// Byte range (start, end) covering "table_name TIMESTAMP AS OF 'ts'"
     clause_range: (usize, usize),
@@ -5455,6 +5559,7 @@ fn extract_all_version_as_of(sql: &str) -> Vec<VersionAsOfInfo> {
     .into_iter()
     .map(|clause| VersionAsOfInfo {
         table_name: clause.table_name,
+        name: clause.name,
         version: clause.value,
         clause_range: clause.range,
     })
@@ -5471,6 +5576,7 @@ fn extract_all_timestamp_as_of(sql: &str) -> Vec<TimestampAsOfInfo> {
     .into_iter()
     .map(|clause| TimestampAsOfInfo {
         table_name: clause.table_name,
+        name: clause.name,
         timestamp: clause.value,
         clause_range: clause.range,
     })
@@ -5479,6 +5585,7 @@ fn extract_all_timestamp_as_of(sql: &str) -> Vec<TimestampAsOfInfo> {
 
 struct AsOfClause {
     table_name: String,
+    name: Ident,
     value: String,
     /// Byte range (start, end) from the table name to the value
     range: (usize, usize),
@@ -5536,9 +5643,10 @@ fn extract_all_as_of(
                 last = prev;
             }
         }
-        if !matches!(tokens[last].token, Token::Word(_)) {
+        let Token::Word(word) = &tokens[last].token else {
             continue;
-        }
+        };
+        let name = word.clone().into_ident(tokens[last].span);
         let mut first = last;
         while first >= 2
             && tokens[first - 1].token == Token::Period
@@ -5550,6 +5658,7 @@ fn extract_all_as_of(
         let end = offset(tokens[last].span.end);
         results.push(AsOfClause {
             table_name: sql[start..end].to_string(),
+            name,
             value,
             range: (start, offset(value_token.span.end)),
         });
