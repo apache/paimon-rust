@@ -636,6 +636,8 @@ BLOB payloads are read on demand and stay outside the metadata cache.
 When a Parquet row selection reads an entire immutable file in its
 512 KiB footer request, the file-format metadata cache can also retain
 those bytes within the same budget. This requires a storage namespace.
+Whole-file bytes use only capacity left over by metadata. They are
+evicted before parsed footers, even when the file was read recently.
 Partial reads keep their original ranges, even on a cache miss.
 
 Entries match by storage location, immutable file path and file size.

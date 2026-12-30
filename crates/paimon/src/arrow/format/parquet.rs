@@ -1074,7 +1074,7 @@ impl FormatFileReader for ParquetFormatReader {
         )
         .await?;
         if let Some(file) = small_file {
-            file.publish(batch_stream_builder.metadata());
+            file.publish();
         }
         // Only extraction reads keep Variant metadata dictionary-encoded.
         let variant_schema =
@@ -3319,7 +3319,7 @@ impl SmallParquetFile {
         }))
     }
 
-    fn publish(&self, metadata: &ParquetMetaData) {
+    fn publish(&self) {
         let Some(bytes) = self.fetched.lock().unwrap().take() else {
             return;
         };
@@ -3327,14 +3327,7 @@ impl SmallParquetFile {
             return;
         };
         let key_bytes = self.cache_key().map_or(0, str::len);
-        let weight = key_bytes + bytes.len() + std::mem::size_of::<Bytes>();
-        // Do not evict the footer that led to this read on a tight budget.
-        let entry = FileMetadataCache::<FormatKey>::entry_weight;
-        if entry(0, weight).saturating_add(entry(key_bytes, parquet_footer_weight(metadata)))
-            <= cache.max_bytes()
-        {
-            cache.insert(self.key.clone(), Arc::new(bytes), weight);
-        }
+        cache.insert_file_bytes(self.key.clone(), key_bytes, bytes);
     }
 }
 
@@ -3342,8 +3335,8 @@ impl SmallParquetFile {
 impl FileRead for SmallParquetFile {
     async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
         if range.start <= range.end && range.end <= self.size {
-            if let Some(bytes) = metadata_cache(self.source.as_ref())
-                .and_then(|cache| cache.get::<Bytes>(self.key.clone()))
+            if let Some(bytes) =
+                metadata_cache(self.source.as_ref()).and_then(|cache| cache.file_bytes(&self.key))
             {
                 return Ok(bytes.slice(range.start as usize..range.end as usize));
             }
@@ -6849,6 +6842,40 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r.end - r.start <= super::METADATA_SIZE_HINT as u64));
+    }
+
+    #[tokio::test]
+    async fn parquet_small_files_never_displace_cached_footers() {
+        let data = Bytes::from(
+            write_multi_row_group_parquet(4096, 8192, EnabledStatistics::Chunk, false).await,
+        );
+        assert!(data.len() < super::METADATA_SIZE_HINT);
+        let budget = data.len() * 2;
+        let context = TrackingFileRead::new(data.clone())
+            .with_metadata_cache_max_bytes(budget)
+            .metadata_cache
+            .unwrap();
+        let cache = context.metadata_cache().unwrap();
+        let files: Vec<_> = (0..4)
+            .map(|n| {
+                TrackingFileRead::new(data.clone())
+                    .with_cache_key(&format!("storage-a\0{n}.parquet"))
+                    .with_metadata_cache(context.clone())
+            })
+            .collect();
+        let reader = ParquetFormatReader::default();
+        for file in &files {
+            read_selected_ids(&reader, file).await;
+            assert_eq!(file.bytes_read(), data.len() as u64);
+            file.reset();
+        }
+        // The four footers fit, but their full files do not. In a cyclic
+        // workload every read would fetch the whole file if both used one LRU.
+        for file in &files {
+            read_selected_ids(&reader, file).await;
+            assert!(file.bytes_read() < data.len() as u64);
+            assert!(cache.retained_bytes() <= budget);
+        }
     }
 
     #[tokio::test]
