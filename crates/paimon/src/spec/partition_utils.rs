@@ -230,7 +230,7 @@ pub(crate) fn bucket_path_under(table_path: &str, partition_path: &str, bucket: 
 /// (escaped directory path).
 ///
 /// Reference: `org.apache.paimon.utils.InternalRowPartitionComputer` in Java Paimon.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PartitionComputer {
     partition_keys: Vec<String>,
     pub(crate) partition_fields: Vec<DataField>,

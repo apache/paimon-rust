@@ -1710,6 +1710,7 @@ impl CommitCallback for PythonCommitCallback {
 
 struct CommitContext {
     inner: TableCommit,
+    paths: BucketPaths,
     callbacks: Vec<Arc<PythonCommitCallback>>,
     table: Arc<Table>,
     commit_user: String,
@@ -1729,6 +1730,7 @@ impl CommitContext {
         Ok(Self {
             inner,
             callbacks: Vec::new(),
+            paths: BucketPaths::for_schema(table.location(), table.schema()).map_err(to_py_err)?,
             table: Arc::clone(table),
             commit_user: commit_user.to_string(),
         })
@@ -1740,13 +1742,67 @@ impl CommitContext {
         method: &str,
         overwrite: bool,
     ) -> PyResult<Vec<CommitMessage>> {
-        collect_and_validate_messages(
-            messages,
-            self.table.location(),
-            &self.commit_user,
-            method,
-            overwrite,
-        )
+        let table_location = self.table.location();
+        let mut inner_messages = Vec::new();
+        let iter = messages.try_iter().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "{method}() expects a sequence of CommitMessage objects"
+            ))
+        })?;
+        for item in iter {
+            let item = item?;
+            let msg: PyRef<'_, PyCommitMessage> = item.extract().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "{method}() expects a sequence of CommitMessage objects"
+                ))
+            })?;
+            let mut inner = msg.inner.clone();
+            if let Some(origin) = &msg.origin {
+                if !paimon::table::internal::same_table_location(
+                    &origin.table_location,
+                    table_location,
+                ) {
+                    return Err(PyValueError::new_err(format!(
+                        "commit message was prepared for a different table \
+                         (message table '{}', committer table '{}')",
+                        origin.table_location, table_location
+                    )));
+                }
+                if let Some(paths) = &origin.paths {
+                    // Different rules can still resolve to the same directory for this partition.
+                    if paths != &self.paths
+                        && msg.bucket_path()?
+                            != self
+                                .paths
+                                .resolve(&inner.partition, inner.bucket)
+                                .map_err(to_py_err)?
+                    {
+                        return Err(PyValueError::new_err(
+                            "commit message was prepared for a different bucket path",
+                        ));
+                    }
+                }
+                // File-store messages carry partition and bucket changes independently
+                // of the committer. Only two-phase files belong to a staging user.
+                if origin
+                    .staging_user
+                    .as_deref()
+                    .is_some_and(|user| user != self.commit_user)
+                {
+                    return Err(PyValueError::new_err(
+                        "commit message has a different commit_user \
+                         (writer and committer must share one commit_user)"
+                            .to_string(),
+                    ));
+                }
+            } else if overwrite {
+                // The Java body has no operation flag. Apply the target committer's
+                // mode to imported messages without changing the Python object.
+                inner.mark_fixed_bucket_overwrite();
+            }
+            inner_messages.push(inner);
+        }
+        Ok(inner_messages)
     }
 
     fn abort(&self, py: Python<'_>, messages: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -2035,61 +2091,6 @@ impl PyStreamTableCommit {
     fn abort(&self, py: Python<'_>, messages: &Bound<'_, PyAny>) -> PyResult<()> {
         self.context.abort(py, messages)
     }
-}
-
-/// Collect and validate commit messages from a Python iterable, returning the
-/// inner Rust `CommitMessage` values for every operation accepting messages.
-fn collect_and_validate_messages<'py>(
-    messages: &Bound<'py, PyAny>,
-    table_location: &str,
-    commit_user: &str,
-    method: &str,
-    overwrite: bool,
-) -> PyResult<Vec<CommitMessage>> {
-    let mut inner_messages = Vec::new();
-    let iter = messages.try_iter().map_err(|_| {
-        PyTypeError::new_err(format!(
-            "{method}() expects a sequence of CommitMessage objects"
-        ))
-    })?;
-    for item in iter {
-        let item = item?;
-        let msg: PyRef<'py, PyCommitMessage> = item.extract().map_err(|_| {
-            PyTypeError::new_err(format!(
-                "{method}() expects a sequence of CommitMessage objects"
-            ))
-        })?;
-        let mut inner = msg.inner.clone();
-        if let Some(origin) = &msg.origin {
-            if !paimon::table::internal::same_table_location(&origin.table_location, table_location)
-            {
-                return Err(PyValueError::new_err(format!(
-                    "commit message was prepared for a different table \
-                     (message table '{}', committer table '{}')",
-                    origin.table_location, table_location
-                )));
-            }
-            // File-store messages carry partition and bucket changes independently
-            // of the committer. Only two-phase files belong to a staging user.
-            if origin
-                .staging_user
-                .as_deref()
-                .is_some_and(|user| user != commit_user)
-            {
-                return Err(PyValueError::new_err(
-                    "commit message has a different commit_user \
-                     (writer and committer must share one commit_user)"
-                        .to_string(),
-                ));
-            }
-        } else if overwrite {
-            // The Java body has no operation flag. Apply the target committer's
-            // mode to imported messages without changing the Python object.
-            inner.mark_fixed_bucket_overwrite();
-        }
-        inner_messages.push(inner);
-    }
-    Ok(inner_messages)
 }
 
 /// The writer shares one immutable set of partition rules and key types

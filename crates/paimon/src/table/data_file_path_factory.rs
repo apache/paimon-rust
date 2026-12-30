@@ -71,7 +71,7 @@ impl Table {
 }
 
 /// The data directory and partition rules, independent of the table's FileIO.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BucketPaths {
     location: String,
     computer: Option<PartitionComputer>,

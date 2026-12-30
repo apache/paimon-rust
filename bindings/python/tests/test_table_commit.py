@@ -61,6 +61,21 @@ def _append(table, ids, partitions):
     builder.new_commit().commit(_prepare(builder, ids, partitions))
 
 
+def test_commit_validates_resolved_partition_directory_after_pickle(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    source = table.copy({"partition.default-name": "other"})
+    builder = source.new_batch_write_builder()
+    messages = pickle.loads(pickle.dumps(_prepare(builder, [1], [None])))
+    with pytest.raises(ValueError, match="different bucket path"):
+        table.new_batch_write_builder().new_commit().commit(messages)
+    assert table.latest_snapshot() is None
+    builder.new_commit().commit(messages)
+
+    # The null marker has no effect on the path of a non-null partition.
+    messages = _prepare(source.new_batch_write_builder(), [2], [42])
+    table.new_batch_write_builder().new_commit().commit(messages)
+
+
 @pytest.mark.parametrize("key", [
     "manifest.compression", "manifest.target-file-size", "manifest.target-size",
     "commit.timeout", "commit.max-retries", "commit.min-retry-wait", "commit.max-retry-wait",
