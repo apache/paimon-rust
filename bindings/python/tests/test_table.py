@@ -1579,6 +1579,9 @@ def test_physical_manifest_readers(branch_tables):
             assert after.key_stats.max_values == before.key_stats.max_values
             assert after.value_stats.null_counts == []
             assert after.value_stats_cols == []
+            assert after.value_stats.fields == []
+            assert before.physical_columns == after.physical_columns
+            assert before.write_cols == after.write_cols
         assert read(arg)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
@@ -1604,6 +1607,38 @@ def test_manifest_data_file_paths(tmp_path):
     for entry, path in zip(entries, paths):
         assert path.endswith("/" + entry.file.file_name)
         assert table.file_io().exists(path)
+        parent = table.bucket_path(entry.partition, entry.bucket)
+        assert parent == path.rsplit("/", 1)[0]
+        relative = table.bucket_path(entry.partition, entry.bucket, relative=True)
+        assert parent == table.location() + "/" + relative
+        assert table.partition_spec(entry.partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
+
+
+def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.src (id INT, pt STRING) PARTITIONED BY (pt)")
+    ctx.sql("INSERT INTO paimon.default.src VALUES (1, 'a')")
+    ctx.sql("CREATE TABLE paimon.default.dst (id INT, pt STRING)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    source, target = catalog.get_table("default.src"), catalog.get_table("default.dst")
+    [entry] = source.read_snapshot_entries(source.latest_snapshot())
+    root = "s3://bucket/warehouse//t"
+    remote = Table.from_resolved_schema(root, target.schema_json())
+    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
+    for empty in (b"", bytes(4), bytes(12)):
+        assert target.partition_spec(empty) == []
+    for bad in (entry.partition, bytes(13)):
+        with pytest.raises(ValueError, match="partitioned schema"):
+            target.partition_spec(bad)
+    for relative in (False, True):
+        with pytest.raises(ValueError, match="partitioned schema"):
+            target.bucket_path(entry.partition, entry.bucket, relative=relative)
+        root = "s3://bucket/warehouse//t"
+    remote = Table.from_resolved_schema(root, target.schema_json())
+    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
+    for empty in (b"", bytes(4), bytes(12)):
+            assert target.bucket_path(empty, entry.bucket, relative=relative).endswith("bucket-0")
 
 
 def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
@@ -1619,6 +1654,9 @@ def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
     for entry, path in zip(entries, paths):
         assert path.startswith("file:/") and not path.startswith("file:///")
         assert path.endswith(f"/bucket-{entry.bucket}/{entry.file.file_name}")
+        assert table.bucket_path(entry.partition, entry.bucket) == path.rsplit("/", 1)[0]
+        assert table.bucket_path(entry.partition, entry.bucket, relative=True) == f"bucket-{entry.bucket}"
+        assert table.partition_spec(entry.partition) == []
 
 
 def test_manifest_data_file_paths_preserve_external_paths(tmp_path):

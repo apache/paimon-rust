@@ -48,6 +48,56 @@ def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_primary_key_write_type_accepts_all_columns(tmp_path, streaming):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.wdb")
+    ctx.sql("CREATE TABLE paimon.wdb.t (id INT, name STRING, PRIMARY KEY (id) NOT ENFORCED) "
+            "WITH ('bucket' = '1')")
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        for columns in (["id", "name"], ["name", "id"]):
+            assert writer.with_write_type(columns) is writer
+        with pytest.raises(ValueError, match="sparse-update"):
+            writer.with_write_type(["id"])
+        with pytest.raises(ValueError, match="Duplicate"):
+            writer.with_write_type(["id", "id"])
+        writer.write_arrow(_batch([7], ["seven"]))
+        writer.write_arrow(_batch([8], ["eight"]).select(["name", "id"]))
+        messages = writer.prepare_commit(True, 1) if streaming else writer.prepare_commit()
+        assert messages
+    finally:
+        writer.close()
+
+
+def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
+                  primaryKeys=["id"], partitionKeys=[], options={"bucket": "1", "merge-engine": "sparse-update"})
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    try:
+        writer.write_arrow(pa.record_batch([[1], [5]], schema=pa.schema([("id", pa.int32()), ("v", pa.int32())])))
+        builder.new_commit().commit(writer.prepare_commit())
+    finally:
+        writer.close()
+    entry, = table.read_snapshot_entries(table.latest_snapshot())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split.data_files()
+    for resolved in [entry.file, file]:
+        assert resolved.physical_columns == ["id", "v", "_SPARSE_UPDATE"]
+        assert resolved.write_cols is None
+        assert [field["name"] for field in resolved.key_stats.fields] == ["id"]
+    assert file.value_stats_cols == entry.file.value_stats_cols
+    assert [field.name() for field in table.schema().fields()] == ["id", "v"]
+
+
 def test_writer_schema_tracks_projection_and_delete_fields(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

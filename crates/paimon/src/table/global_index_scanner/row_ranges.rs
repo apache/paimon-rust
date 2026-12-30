@@ -53,7 +53,7 @@ fn collect_ranges(runs: impl Iterator<Item = RowRange>, limit: usize) -> Option<
     Some(ranges)
 }
 
-pub(super) fn bitmap_to_ranges(bitmap: &RoaringTreemap) -> Vec<RowRange> {
+pub(in crate::table) fn bitmap_to_ranges(bitmap: &RoaringTreemap) -> Vec<RowRange> {
     collect_ranges(bitmap_runs(bitmap), usize::MAX).expect("unlimited range collection")
 }
 

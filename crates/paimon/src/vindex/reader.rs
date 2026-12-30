@@ -17,7 +17,7 @@
 
 mod range;
 
-use crate::vector_search::{GlobalIndexIOMeta, VectorSearch};
+use crate::vector_search::{GlobalIndexIOMeta, ScoredRowIds, VectorSearch};
 use crate::vindex::vector_search_timing_enabled;
 use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::index::{
@@ -116,7 +116,37 @@ struct VindexBatchStats {
     batch_index_parallelism: usize,
 }
 
-type VindexBatchSearchResult = (Vec<Option<HashMap<u64, f32>>>, Option<VindexBatchStats>);
+type VindexBatchSearchResult<T> = (Vec<Option<T>>, Option<VindexBatchStats>);
+
+// Map consumers look up individual scores. Native ranking consumes aligned
+// vectors directly, without building a map and immediately unpacking it.
+trait SearchHits: Sized {
+    fn from_map(map: HashMap<u64, f32>) -> Self;
+    fn collect_hits(hits: impl DoubleEndedIterator<Item = (u64, f32)> + ExactSizeIterator) -> Self;
+}
+
+impl SearchHits for HashMap<u64, f32> {
+    fn from_map(map: Self) -> Self {
+        map
+    }
+
+    fn collect_hits(hits: impl DoubleEndedIterator<Item = (u64, f32)> + ExactSizeIterator) -> Self {
+        hits.collect()
+    }
+}
+
+impl SearchHits for ScoredRowIds {
+    fn from_map(map: HashMap<u64, f32>) -> Self {
+        Self::from_scored_map(map)
+    }
+
+    fn collect_hits(hits: impl DoubleEndedIterator<Item = (u64, f32)> + ExactSizeIterator) -> Self {
+        // Preserve last-write-wins when several labels identify the same row.
+        let mut seen = std::collections::HashSet::with_capacity(hits.len());
+        let (row_ids, scores) = hits.rev().filter(|(id, _)| seen.insert(*id)).unzip();
+        Self::new(row_ids, scores)
+    }
+}
 
 trait ErasedSeekRead: Send {
     fn pread_erased(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()>;
@@ -247,6 +277,40 @@ impl VindexVectorGlobalIndexReader {
         vector_searches: &[impl Borrow<VectorSearch>],
         nprobe_override: Option<usize>,
     ) -> crate::Result<Vec<Option<HashMap<u64, f32>>>> {
+        self.search_loaded(vector_searches, nprobe_override)
+    }
+
+    /// Collect shard-local hits directly into maps for dictionary consumers.
+    #[cfg(any(test, feature = "internal-api"))]
+    pub fn search_maps(
+        &mut self,
+        vectors: Vec<Vec<f32>>,
+        limit: usize,
+        filter: Option<roaring::RoaringTreemap>,
+        options: HashMap<String, String>,
+    ) -> crate::Result<Vec<Option<HashMap<u64, f32>>>> {
+        let searches = shard_queries(vectors, limit, filter, options)?;
+        self.search_loaded_batch(&searches, None)
+    }
+
+    /// Search an open shard with one candidate bitmap shared by all queries.
+    /// Returned IDs are relative to the shard.
+    pub fn search_scored(
+        &mut self,
+        vectors: Vec<Vec<f32>>,
+        limit: usize,
+        filter: Option<roaring::RoaringTreemap>,
+        options: HashMap<String, String>,
+    ) -> crate::Result<Vec<Option<ScoredRowIds>>> {
+        let searches = shard_queries(vectors, limit, filter, options)?;
+        self.search_loaded(&searches, None)
+    }
+
+    fn search_loaded<T: SearchHits>(
+        &mut self,
+        vector_searches: &[impl Borrow<VectorSearch>],
+        nprobe_override: Option<usize>,
+    ) -> crate::Result<Vec<Option<T>>> {
         let search_start = self.timing_enabled.then(Instant::now);
         let results = self.search_batch(vector_searches, nprobe_override)?;
         // A preloaded reader reports its loading cost with its first search only.
@@ -319,11 +383,11 @@ impl VindexVectorGlobalIndexReader {
             })
     }
 
-    fn search_batch(
+    fn search_batch<T: SearchHits>(
         &mut self,
         vector_searches: &[impl Borrow<VectorSearch>],
         nprobe_override: Option<usize>,
-    ) -> crate::Result<Vec<Option<HashMap<u64, f32>>>> {
+    ) -> crate::Result<Vec<Option<T>>> {
         if let Some(range) = vector_searches
             .first()
             .and_then(|s| s.borrow().distance_range)
@@ -340,7 +404,10 @@ impl VindexVectorGlobalIndexReader {
                     *value = convert_distance_to_score(*value, metric);
                 }
             }
-            return Ok(results);
+            return Ok(results
+                .into_iter()
+                .map(|hits| hits.map(T::from_map))
+                .collect());
         }
         let reader = self
             .reader
@@ -370,6 +437,7 @@ impl VindexVectorGlobalIndexReader {
                 .map(|(query, prepared)| match prepared {
                     Some(prepared) => {
                         search_distinct_rows(reader, metadata, query.borrow(), row_count, prepared)
+                            .map(|hits| hits.map(T::from_map))
                     }
                     None => Ok(None),
                 })
@@ -503,12 +571,12 @@ fn search_vindex(
         return Ok(None);
     };
     let (labels, distances) = execute_scalar_search(reader, &vector_search.vector, &prepared)?;
-    let id_to_scores = collect_results(&labels, &distances, prepared.params.top_k, metadata.metric);
-    if id_to_scores.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(id_to_scores))
+    Ok(collect_results(
+        &labels,
+        &distances,
+        prepared.params.top_k,
+        metadata.metric,
+    ))
 }
 
 #[derive(Clone)]
@@ -643,6 +711,26 @@ fn serialize_row_id_filter(include_ids: &roaring::RoaringTreemap) -> crate::Resu
             source: Some(Box::new(e)),
         })?;
     Ok(Arc::from(bytes))
+}
+
+fn shard_queries(
+    vectors: Vec<Vec<f32>>,
+    limit: usize,
+    filter: Option<roaring::RoaringTreemap>,
+    options: HashMap<String, String>,
+) -> crate::Result<Vec<VectorSearch>> {
+    let filter = filter.map(Arc::new);
+    vectors
+        .into_iter()
+        .map(|vector| {
+            let mut query =
+                VectorSearch::new(vector, limit, "vector".into())?.with_options(options.clone());
+            if let Some(filter) = &filter {
+                query.set_shared_include_row_ids(Arc::clone(filter));
+            }
+            Ok(query)
+        })
+        .collect()
 }
 
 fn shared_batch_include_row_ids(
@@ -856,7 +944,7 @@ fn group_searches(prepared: Vec<Option<PreparedSearch>>) -> Vec<(PreparedSearch,
     groups
 }
 
-fn search_batch_vindex(
+fn search_batch_vindex<T: SearchHits>(
     reader: &mut VIndexReader<impl SeekRead>,
     metadata: &VectorIndexMetadata,
     options: &HashMap<String, String>,
@@ -864,9 +952,8 @@ fn search_batch_vindex(
     nprobe_override: Option<usize>,
     index_parallelism: usize,
     timing_enabled: bool,
-) -> crate::Result<VindexBatchSearchResult> {
-    let mut results: Vec<Option<HashMap<u64, f32>>> =
-        (0..vector_searches.len()).map(|_| None).collect();
+) -> crate::Result<VindexBatchSearchResult<T>> {
+    let mut results: Vec<Option<T>> = (0..vector_searches.len()).map(|_| None).collect();
     let mut batch_stats = timing_enabled.then(|| VindexBatchStats {
         memory_budget_bytes: native_batch_memory_reservation(index_parallelism),
         batch_index_parallelism: index_parallelism,
@@ -897,11 +984,8 @@ fn search_batch_vindex(
                     &vector_searches[index].borrow().vector,
                     &prepared,
                 )?;
-                let map =
+                results[index] =
                     collect_results(&labels, &distances, prepared.params.top_k, metadata.metric);
-                if !map.is_empty() {
-                    results[index] = Some(map);
-                }
                 continue;
             }
             if let Some(stats) = &mut batch_stats {
@@ -945,15 +1029,12 @@ fn search_batch_vindex(
             for (query_index, &result_index) in indices.iter().enumerate() {
                 let start = query_index * prepared.params.top_k;
                 let end = start + prepared.params.top_k;
-                let map = collect_results(
+                results[result_index] = collect_results(
                     &labels[start..end],
                     &distances[start..end],
                     prepared.params.top_k,
                     metadata.metric,
                 );
-                if !map.is_empty() {
-                    results[result_index] = Some(map);
-                }
             }
         }
     }
@@ -1044,12 +1125,12 @@ fn native_batch_query_working_set_bytes(
         .max(1)
 }
 
-fn collect_results(
+fn collect_results<T: SearchHits>(
     labels: &[i64],
     distances: &[f32],
     top_k: usize,
     metric: MetricType,
-) -> HashMap<u64, f32> {
+) -> Option<T> {
     #[derive(PartialEq)]
     struct ScoredRow {
         row_id: u64,
@@ -1084,11 +1165,14 @@ fn collect_results(
         }
     }
 
-    let mut result = HashMap::with_capacity(min_heap.len());
-    for entry in min_heap {
-        result.insert(entry.row_id, entry.score);
-    }
-    result
+    (!min_heap.is_empty()).then(|| {
+        T::collect_hits(
+            min_heap
+                .into_vec()
+                .into_iter()
+                .map(|entry| (entry.row_id, entry.score)),
+        )
+    })
 }
 
 fn convert_distance_to_score(distance: f32, metric: MetricType) -> f32 {
@@ -1473,7 +1557,8 @@ mod tests {
         let labels = vec![9, 5, 1];
         let distances = vec![-0.9, -0.5, -0.1];
 
-        let result = collect_results(&labels, &distances, 2, MetricType::InnerProduct);
+        let result: HashMap<u64, f32> =
+            collect_results(&labels, &distances, 2, MetricType::InnerProduct).unwrap();
 
         assert_eq!(result.len(), 2);
         assert!(result.contains_key(&9), "0.9 similarity should be retained");
@@ -1487,7 +1572,8 @@ mod tests {
     fn test_collect_results_skips_negative_labels() {
         let labels = vec![0, -1, 2, 3];
         let distances = vec![0.5, 0.0, 0.1, 0.9];
-        let result = collect_results(&labels, &distances, 2, MetricType::L2);
+        let result: HashMap<u64, f32> =
+            collect_results(&labels, &distances, 2, MetricType::L2).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.contains_key(&2));
         assert!(result.contains_key(&0));
@@ -1628,6 +1714,25 @@ mod tests {
     }
 
     #[test]
+    fn scored_hits_preserve_duplicate_labels_and_ignore_empty_queries() {
+        let labels = [3, 1, -1, 3];
+        let distances = [0.1, 0.2, 0.3, 0.4];
+        let scores: ScoredRowIds = collect_results(&labels, &distances, 4, MetricType::L2).unwrap();
+        let map: HashMap<u64, f32> =
+            collect_results(&labels, &distances, 4, MetricType::L2).unwrap();
+        assert_eq!(scores.len(), 2);
+        assert_eq!(
+            scores
+                .row_ids
+                .into_iter()
+                .zip(scores.scores)
+                .collect::<HashMap<_, _>>(),
+            map
+        );
+        assert!(collect_results::<ScoredRowIds>(&[-1], &[1.0], 1, MetricType::L2).is_none());
+    }
+
+    #[test]
     fn batch_preparation_serializes_shared_filter_once() {
         let metadata = VectorIndexMetadata {
             index_type: paimon_vindex_core::index::IndexType::IvfFlat,
@@ -1640,11 +1745,14 @@ mod tests {
             rq_bits: None,
             diskann: None,
         };
-        let shared_filter = Arc::new(roaring::RoaringTreemap::from_iter(0..100_000));
-        let mut searches = vec![query(); 128];
-        for search in &mut searches {
-            search.set_shared_include_row_ids(Arc::clone(&shared_filter));
-        }
+        let searches = shard_queries(
+            vec![query().vector; 128],
+            10,
+            Some((0..100_000).collect()),
+            HashMap::new(),
+        )
+        .unwrap();
+        assert!(shared_batch_include_row_ids(&searches).is_some());
 
         let prepared =
             prepare_batch_searches(&metadata, &HashMap::new(), &searches, false, None).unwrap();
@@ -2059,6 +2167,47 @@ mod tests {
                 .all(|range| range.start != 0 || range.end != index_size as u64),
             "range search unexpectedly read the entire index"
         );
+    }
+
+    #[test]
+    fn map_and_scored_shard_search_share_filter_and_query_order() {
+        let index = build_ivf_flat_index();
+        let meta =
+            GlobalIndexIOMeta::new("batch.index".to_string(), index.len() as u64, Vec::new());
+        let mut reader = VindexVectorGlobalIndexReader::new(meta, HashMap::new());
+        reader.load(|_| Ok(Cursor::new(index))).unwrap();
+        let vectors = vec![
+            query_for_cluster(0, 10).vector,
+            query_for_cluster(5, 10).vector,
+        ];
+        for filter in [
+            None,
+            Some(roaring::RoaringTreemap::new()),
+            Some([0, 16, 32].into_iter().collect()),
+        ] {
+            let options = HashMap::from([(NPROBE_PARAMETER.to_string(), "1".to_string())]);
+            let maps = reader
+                .search_maps(vectors.clone(), 10, filter.clone(), options.clone())
+                .unwrap();
+            let scored = reader
+                .search_scored(vectors.clone(), 10, filter.clone(), options)
+                .unwrap();
+            assert_eq!(maps.len(), vectors.len());
+            assert_eq!(
+                maps,
+                scored
+                    .into_iter()
+                    .map(|hits| {
+                        hits.map(|hits| hits.row_ids.into_iter().zip(hits.scores).collect())
+                    })
+                    .collect::<Vec<_>>()
+            );
+            if filter.as_ref().is_some_and(|f| f.is_empty()) {
+                assert!(maps.iter().all(Option::is_none));
+            } else {
+                assert!(maps[0].is_some());
+            }
+        }
     }
 
     #[test]

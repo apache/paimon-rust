@@ -22,6 +22,88 @@ use crate::spec::{
     ManifestFileMeta, ManifestList, Snapshot,
 };
 use futures::{stream, StreamExt, TryStreamExt};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Physical columns shared by files of the same schema version. Keep the raw
+/// manifest column lists untouched, including omitted and empty projections.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileColumns {
+    pub keys: Vec<crate::spec::DataField>,
+    pub values: Option<Vec<String>>,
+    fields: HashMap<String, crate::spec::DataField>,
+}
+
+impl FileColumns {
+    /// A scan or manifest read resolves each schema version once.
+    pub async fn resolve(
+        table: &Table,
+        schema_id: i64,
+        schemas: &mut HashMap<i64, Option<Arc<Self>>>,
+    ) -> crate::Result<Option<Arc<Self>>> {
+        if let Some(columns) = schemas.get(&schema_id) {
+            return Ok(columns.clone());
+        }
+        let columns = if table.schema().id() == schema_id {
+            Some(Arc::new(Self::from_schema(table.schema())?))
+        } else if let Some(schema) = table.schema_manager().schema_if_exists(schema_id).await? {
+            Some(Arc::new(Self::from_schema(&schema)?))
+        } else {
+            Self::keys_only(table.schema())
+        };
+        schemas.insert(schema_id, columns.clone());
+        Ok(columns)
+    }
+
+    // Primary-key types are stable across schema versions. Never infer historical
+    // value columns from the scan schema when the file schema is unavailable.
+    pub fn keys_only(schema: &crate::spec::TableSchema) -> Option<Arc<Self>> {
+        let keys = schema.data_file_fields(Some(&schema.trimmed_primary_keys()));
+        (!keys.is_empty()).then(|| {
+            Arc::new(Self {
+                keys,
+                values: None,
+                fields: HashMap::new(),
+            })
+        })
+    }
+
+    pub(super) fn from_schema(schema: &crate::spec::TableSchema) -> crate::Result<Self> {
+        let mut fields = schema
+            .fields()
+            .iter()
+            .map(|f| (f.name().to_owned(), f.clone()))
+            .collect::<HashMap<_, _>>();
+        let keys = schema.data_file_fields(Some(&schema.trimmed_primary_keys()));
+        let mut values = schema.data_file_fields(None);
+        if !schema.primary_keys().is_empty()
+            && schema.core_options().merge_engine()? == crate::spec::MergeEngine::SparseUpdate
+        {
+            let metadata = super::super::sparse_update::storage_field();
+            fields.insert(metadata.name().to_owned(), metadata.clone());
+            values.push(metadata);
+        }
+        Ok(Self {
+            fields,
+            keys,
+            values: Some(
+                values
+                    .into_iter()
+                    .map(|field| field.name().to_owned())
+                    .collect(),
+            ),
+        })
+    }
+
+    pub fn project(&self, names: Option<&[String]>) -> Vec<&crate::spec::DataField> {
+        names
+            .or(self.values.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| self.fields.get(name))
+            .collect()
+    }
+}
 
 fn path(table: &Table, name: &str) -> crate::Result<String> {
     CoreOptions::new(table.schema().options()).ensure_read_authorized()?;

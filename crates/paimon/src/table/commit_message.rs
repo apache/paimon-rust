@@ -142,7 +142,8 @@ impl CommitMessage {
         self.fixed_bucket_overwrite = true;
     }
 
-    pub(crate) fn is_fixed_bucket_overwrite(&self) -> bool {
+    /// Whether the writer prepared a fixed-bucket overwrite, omitted from the Java body.
+    pub fn is_fixed_bucket_overwrite(&self) -> bool {
         self.fixed_bucket_overwrite
     }
 
