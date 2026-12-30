@@ -208,7 +208,12 @@ impl RowIdPlan {
                     .with_selected_row_ranges(super::source::merge_row_ranges(ranges))
             })
             .collect();
-        self.plan.clone().map_splits(|_| Ok(splits))
+        // Only the selected groups need to be cloned. Keep the original planning
+        // counters and refresh the final counters for this selection.
+        Ok(
+            Plan::from_splits(self.snapshot_id(), splits)
+                .with_scan_stats(self.plan.stats().clone()),
+        )
     }
 
     fn group_indices(&self, row_ids: &Int64Array) -> crate::Result<Vec<usize>> {

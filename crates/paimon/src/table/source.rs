@@ -2223,6 +2223,28 @@ mod tests {
     }
 
     #[test]
+    fn row_id_selection_retains_planning_work_and_counts_only_selected_files() {
+        let scan = Plan::from_splits(
+            Some(1),
+            vec![
+                split(vec![file("a.parquet", 10, Some(0))], true),
+                split(vec![file("b.parquet", 10, Some(10))], true),
+            ],
+        );
+        let routing = row_id_plan_for_scan(scan).unwrap();
+        for ids in [vec![12, 12], vec![]] {
+            let count = usize::from(!ids.is_empty());
+            let selected = routing.select(&arrow_array::Int64Array::from(ids)).unwrap();
+            assert_eq!(selected.snapshot_id(), Some(1));
+            assert_eq!(selected.stats().split_candidates_built, 2);
+            assert_eq!(selected.stats().final_splits, count);
+            assert_eq!(selected.stats().final_files, count);
+            assert_eq!(selected.stats().planned_data_file_bytes, 128 * count as u64);
+        }
+        assert_eq!(routing.plan().stats().final_files, 2);
+    }
+
+    #[test]
     fn routing_drops_only_the_selection_and_keeps_the_captured_metadata() {
         let selected = split(vec![file("a.parquet", 10, Some(0))], true)
             .with_selected_row_ranges(vec![RowRange::new(2, 3)])
