@@ -257,6 +257,9 @@ class RowIdPlan:
     def groups(self) -> List[Tuple[int, int, Split]]:
         """Inclusive row-ID bounds and all physical files of each logical group."""
         ...
+    def for_first_row_id(self, first_row_id: int) -> "RowIdPlan":
+        """Return the complete group identified by a key from route()."""
+        ...
     def for_group(self, index: int) -> "RowIdPlan":
         """Return one complete group by its zero-based position in row-ID order."""
         ...
