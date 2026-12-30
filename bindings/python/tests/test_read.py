@@ -57,9 +57,23 @@ def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     ctx.sql("INSERT INTO paimon.rdb.t VALUES (1), (2), (3)")
     table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t")
     scan = table.new_read_builder().new_scan()
-    assert len(scan.plan_for_bucket_join(2).splits()) == len(scan.plan().splits()) > 0
+    assert len(scan._plan_for_bucket_join(2).splits()) == len(scan.plan().splits()) > 0
     with pytest.raises(ValueError, match="rescale in progress"):
-        scan.plan_for_bucket_join(3)
+        scan._plan_for_bucket_join(3)
+
+
+def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT PRIMARY KEY, v STRING) WITH ('bucket'='2')")
+    ctx.sql("INSERT INTO paimon.rdb.t VALUES (1, 'a'), (2, 'b')")
+    scan = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.t").new_read_builder().new_scan()
+    plan = scan.plan()
+    selected = GlobalIndexResult.from_splits(plan.snapshot_id(), plan.splits())
+    with pytest.raises(ValueError, match="split-based"):
+        scan.with_global_index_result(selected)._plan_for_bucket_join(3)
 
 
 def _make_variant_table_with_data(warehouse):

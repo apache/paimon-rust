@@ -225,6 +225,14 @@ pub async fn authorize_update(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
+/// Distributed bucket joins require a verified physical layout.
+pub async fn plan_for_bucket_join(
+    scan: super::TableScan<'_>,
+    expected: i32,
+) -> crate::Result<super::Plan> {
+    scan.plan_for_bucket_join(expected).await
+}
+
 /// Distributed MERGE uses the same physical-row scan as the local writer.
 pub async fn plan_for_merge(scan: &super::TableScan<'_>) -> crate::Result<super::Plan> {
     scan.plan_for_update().await

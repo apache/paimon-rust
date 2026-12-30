@@ -1775,27 +1775,52 @@ impl<'a> TableScan<'a> {
         self.plan_for(SplitConsumer::TableRead).await
     }
 
-    /// Plan a co-located bucket join in a single manifest pass. Like file
-    /// planning, inspecting the physical layout requires an unrestricted grant.
-    pub async fn plan_for_bucket_join(&self, expected_bucket_count: i32) -> crate::Result<Plan> {
-        if expected_bucket_count <= 0 {
+    /// Check the layout while grouping manifest entries. Keep the ordinary
+    /// read projection and L0 selection, unlike plan_all.
+    #[cfg(feature = "internal-api")]
+    pub(super) async fn plan_for_bucket_join(mut self, expected: i32) -> crate::Result<Plan> {
+        let TableScanKind::Paimon(scan) = &mut self.0 else {
+            return Err(crate::Error::Unsupported {
+                message: "Bucket join requires a Paimon table".into(),
+            });
+        };
+        if expected <= 0 {
             return Err(crate::Error::DataInvalid {
                 message: "Bucket join requires a positive bucket count".into(),
                 source: None,
             });
         }
-        let mut source = self.authorize_all_files().await?;
-        let TableScanKind::Paimon(scan) = &mut source.0 else {
-            return Err(crate::Error::Unsupported {
-                message: "Bucket join requires a Paimon table".into(),
+        if !scan.full_scan && scan.table.schema().core_options().has_incremental_scan() {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket join requires a snapshot scan".into(),
+                source: None,
             });
-        };
+        }
+        if scan
+            .global_index_result()
+            .is_some_and(GlobalIndexResult::is_split_result)
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Bucket join cannot validate split-based index results".into(),
+                source: None,
+            });
+        }
         scan.split_selection
             .get_or_insert_with(Default::default)
-            .expected_bucket_count = Some(expected_bucket_count);
-        let (plan, _) =
-            Box::pin(scan.plan_authorized_with_snapshot(SplitConsumer::TableRead)).await?;
-        Ok(plan)
+            .expected_bucket_count = Some(expected);
+        if scan.table.schema().core_options().query_auth_enabled() {
+            // A partial projection cannot establish a whole-table grant.
+            // Authorize layout inspection separately from the projected read.
+            if scan.projected_read_field_ids.is_none() {
+                return self.authorize_all_files().await?.plan().await;
+            }
+            scan.table
+                .new_read_builder()
+                .new_scan()
+                .authorize_all_files()
+                .await?;
+        }
+        self.plan().await
     }
 
     async fn plan_for(&self, consumer: SplitConsumer) -> crate::Result<Plan> {
