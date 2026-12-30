@@ -46,6 +46,10 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+#[cfg(feature = "internal-api")]
+#[path = "index_batch.rs"]
+pub(super) mod index_batch;
+
 #[path = "scored_split_read.rs"]
 mod scored_split;
 
@@ -797,6 +801,8 @@ struct PaimonTableRead<'a> {
     update_read: bool,
     defer_external_blobs: bool,
     budget_split_output: bool,
+    #[cfg(feature = "internal-api")]
+    shared_files: Option<Arc<index_batch::SharedFiles>>,
 }
 
 // The default is per worker. An explicit limit applies to the entire read,
@@ -899,6 +905,8 @@ impl<'a> PaimonTableRead<'a> {
             update_read: false,
             defer_external_blobs: false,
             budget_split_output: false,
+            #[cfg(feature = "internal-api")]
+            shared_files: None,
         }
     }
 
@@ -1120,6 +1128,8 @@ impl<'a> PaimonTableRead<'a> {
             .filter(|&limit| workers > limit)
             .map(|limit| BlobReadLimiter::for_workers(limit, blob_parallelism));
         let defer_external_blobs = self.defer_external_blobs;
+        #[cfg(feature = "internal-api")]
+        let shared_files = self.shared_files.clone();
         Arc::new(move |splits, limit| {
             let split_budget = pool
                 .as_ref()
@@ -1140,6 +1150,8 @@ impl<'a> PaimonTableRead<'a> {
                 update_read,
                 defer_external_blobs,
                 budget_split_output: false,
+                #[cfg(feature = "internal-api")]
+                shared_files: shared_files.clone(),
             };
             let stream = if include_row_kind {
                 read.to_arrow_with_row_kind(splits)
@@ -1425,6 +1437,8 @@ impl<'a> PaimonTableRead<'a> {
                     update_read,
                     defer_external_blobs,
                     budget_split_output: false,
+                    #[cfg(feature = "internal-api")]
+                    shared_files: None,
                 };
                 let mut stream = read.to_arrow_with_row_kind(&group)?;
                 while remaining != Some(0) {
@@ -2310,6 +2324,12 @@ impl<'a> PaimonTableRead<'a> {
         core_options: &CoreOptions<'_>,
     ) -> crate::Result<ArrowRecordBatchStream> {
         self.resolving_primary_key_blobs(core_options, |read| {
+            #[cfg(feature = "internal-api")]
+            if let (Some(files), [split]) = (&read.shared_files, data_splits) {
+                if let Some(rows) = files.read(read, split)? {
+                    return Ok(rows);
+                }
+            }
             read.read_pk(data_splits, core_options)
         })
     }

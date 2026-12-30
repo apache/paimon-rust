@@ -2095,7 +2095,8 @@ fn collect_and_validate_messages<'py>(
         })?;
         let mut inner = msg.inner.clone();
         if let Some(origin) = &msg.origin {
-            if origin.table_location != table_location {
+            if !paimon::table::internal::same_table_location(&origin.table_location, table_location)
+            {
                 return Err(PyValueError::new_err(format!(
                     "commit message was prepared for a different table \
                      (message table '{}', committer table '{}')",
