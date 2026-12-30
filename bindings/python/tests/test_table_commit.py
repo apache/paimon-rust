@@ -19,6 +19,7 @@ import base64
 import json
 import os
 import pickle
+import struct
 from pathlib import Path
 
 import pyarrow as pa
@@ -251,8 +252,15 @@ def test_static_deserialize_checks_version_and_payload():
             CommitMessage.deserialize(invalid)
     message = CommitMessage.deserialize(body)
     assert message.is_empty()
+    assert CommitMessage._non_empty_mask([message]) == [False]
     assert message.partition() == bytes(12)
     assert (message.bucket(), message.total_buckets(), message.check_from_snapshot()) == (3, None, 7)
+    # Replace one empty list in the Java fixture with a malformed file or index row.
+    increment = 4 + len(message.partition()) + 4 + 1
+    for offset in (increment, increment + 3 * 4):
+        invalid = body[:offset] + struct.pack(">ii", 1, 3) + b"bad" + body[offset + 4:]
+        with pytest.raises(ValueError):
+            CommitMessage.deserialize(invalid)
     assert message.new_files_increment().is_empty()
     assert message.compact_increment().is_empty()
     assert type(message) is CommitMessage

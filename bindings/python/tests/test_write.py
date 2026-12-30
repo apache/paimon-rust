@@ -48,25 +48,6 @@ def _get_table(warehouse):
     return PaimonCatalog({"warehouse": warehouse}).get_table("wdb.t")
 
 
-def test_import_commit_file_rows():
-    partition = bytes(12)
-    empty = ([], [], [])
-    indexes = ([], [])
-    message = CommitMessage._from_file_rows(
-        partition, 3, empty, indexes, total_buckets=5, check_from_snapshot=7)
-    restored = CommitMessage.deserialize(message.serialize())
-    assert restored.partition() == partition
-    assert restored.bucket() == 3
-    assert restored.total_buckets() == 5
-    assert restored.check_from_snapshot() == 7
-    assert restored.is_empty()
-    assert CommitMessage._non_empty_mask([message, restored]) == [False, False]
-    for files, index in [(([b"bad"], [], []), indexes), (empty, ([], [b"bad"]))]:
-        with pytest.raises(ValueError):
-            CommitMessage._from_file_rows(
-                partition, 3, files, index, total_buckets=None, check_from_snapshot=None)
-
-
 def test_writer_schema_tracks_projection_and_delete_fields(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
