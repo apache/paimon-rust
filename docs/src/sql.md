@@ -1032,6 +1032,24 @@ CREATE TABLE paimon.my_db.preserved_example (ID INT);  -- stores `ID`
 Changing the option does not rename existing schema fields. Quote an existing
 mixed-case or uppercase field when normalization is enabled.
 
+A column can have a default value:
+
+```sql
+CREATE TABLE paimon.my_db.scores (
+    id INT,
+    name STRING DEFAULT 'unknown',
+    score INT NOT NULL DEFAULT 0
+);
+INSERT INTO paimon.my_db.scores (id) VALUES (1);  -- stores (1, 'unknown', 0)
+```
+
+The default must be a string, number, boolean or typed literal such as
+`DATE '2024-01-01'`, and its value must fit the column type. Functions, casts
+and other expressions return an error. `DEFAULT NULL` is the same as no default.
+As in Paimon Java, an explicit `NULL` in a nullable column is also replaced by
+the default, except in `sparse-update` tables. An explicit `NULL` in a
+`NOT NULL` column is rejected.
+
 Unsupported syntax (will return an error):
 - `CREATE EXTERNAL TABLE`
 - `LOCATION`

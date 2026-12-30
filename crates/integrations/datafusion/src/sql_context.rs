@@ -1462,13 +1462,6 @@ impl SQLContext {
         }
         let table_options: HashMap<_, _> =
             extract_options(&ct.table_options)?.into_iter().collect();
-        let core_options = CoreOptions::new(&table_options);
-        let sparse = matches!(
-            core_options.table_type(),
-            Ok(TableType::Table | TableType::MaterializedTable)
-        ) && core_options
-            .merge_engine()
-            .is_ok_and(|engine| engine == MergeEngine::SparseUpdate);
         let column_names: Vec<String> = ct
             .columns
             .iter()
@@ -1479,11 +1472,7 @@ impl SQLContext {
         for (col, column_name) in ct.columns.iter().zip(&column_names) {
             let paimon_type = column_def_to_paimon_type(col)?;
             let comment = column_def_comment(col);
-            let default = if sparse {
-                sparse_column_default(col)?
-            } else {
-                None
-            };
+            let default = column_def_default(col)?;
             builder = builder.field(
                 PaimonDataField::new(0, column_name.clone(), paimon_type)
                     .with_description(comment)
@@ -4273,7 +4262,7 @@ fn column_def_comment(col: &ColumnDef) -> Option<String> {
     })
 }
 
-fn sparse_column_default(column: &ColumnDef) -> DFResult<Option<String>> {
+fn column_def_default(column: &ColumnDef) -> DFResult<Option<String>> {
     let Some(default) = column.options.iter().find_map(|opt| match &opt.option {
         ColumnOption::Default(expr) => Some(expr),
         _ => None,
@@ -4291,7 +4280,12 @@ fn sparse_column_default(column: &ColumnDef) -> DFResult<Option<String>> {
             )),
         },
         SqlExpr::TypedString(value) => Ok(Some(value.value.to_string())),
-        SqlExpr::UnaryOp { expr, .. } if matches!(expr.as_ref(), SqlExpr::Value(value) if matches!(value.value, SqlValue::Number(..))) => {
+        SqlExpr::UnaryOp {
+            op:
+                datafusion::sql::sqlparser::ast::UnaryOperator::Plus
+                | datafusion::sql::sqlparser::ast::UnaryOperator::Minus,
+            expr,
+        } if matches!(expr.as_ref(), SqlExpr::Value(value) if matches!(value.value, SqlValue::Number(..))) => {
             Ok(Some(default.to_string()))
         }
         _ => Err(plan_datafusion_err!(
