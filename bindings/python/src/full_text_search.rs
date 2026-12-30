@@ -19,10 +19,9 @@
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::snapshot::PySnapshot;
-use paimon::spec::Predicate;
 use paimon::table::internal::plan_full_text_with_partitions;
 use paimon::table::{
     FullTextRead, FullTextScan, FullTextScanPlan, FullTextSearchBuilder, HybridSearchRouteBuilder,
@@ -81,22 +80,19 @@ impl PyFullTextSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
-        // Java's primary-key full-text search accepts only partition predicates.
-        // Reuse Core's field binding, including mixed and nested predicates.
-        if !slf.table.schema().primary_keys().is_empty() {
-            // A folded row predicate no longer carries its column. Explicit
-            // partition predicates use with_partition_filter directly.
-            if matches!(filter, Predicate::AlwaysTrue | Predicate::AlwaysFalse)
-                || slf.inner.with_partition_filter(filter).is_err()
-            {
+        let schema = slf.table.schema();
+        let filter = if schema.primary_keys().is_empty() {
+            dict_to_table_predicate(predicate, schema, true)?
+        } else {
+            // Java treats every predicate as a data filter without partition keys.
+            if schema.partition_keys().is_empty() {
                 return Err(pyo3::exceptions::PyNotImplementedError::new_err(
                     "Primary-key full-text search does not support non-partition filters yet.",
                 ));
             }
-        } else {
-            slf.inner.with_filter(filter);
-        }
+            dict_to_partition_predicate(predicate, schema)?
+        };
+        slf.inner.with_filter(filter);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
