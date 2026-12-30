@@ -399,6 +399,28 @@ pub fn bucket_dir_name(bucket: i32) -> String {
     }
 }
 
+// A region such as Europe/London can have a zero offset today but a
+// different offset at the stored instant. Only collapse fixed UTC aliases.
+fn is_fixed_zero_zone(zone: &str) -> bool {
+    if matches!(
+        zone.strip_prefix("Etc/").unwrap_or(zone),
+        "UTC" | "UCT" | "Universal" | "Zulu" | "GMT" | "GMT0" | "GMT+0" | "GMT-0" | "Greenwich"
+    ) {
+        return true;
+    }
+    // Java GMT IDs also allow a single hour digit and compact HHMM.
+    if let Some(offset) = zone
+        .strip_prefix("GMT")
+        .and_then(|s| s.strip_prefix(['+', '-']))
+    {
+        return matches!(
+            offset,
+            "0" | "00" | "000" | "0000" | ":00" | "0:00" | "00:00"
+        );
+    }
+    matches!(zone.strip_prefix(['+', '-']), Some("00" | "0000" | "00:00"))
+}
+
 /// Typed accessors for common table options.
 ///
 /// This mirrors pypaimon's `CoreOptions` pattern while staying lightweight.
@@ -1169,6 +1191,20 @@ impl<'a> CoreOptions<'a> {
                 message: format!("Invalid file-index.in-manifest-threshold: {raw}"),
             }),
         }
+    }
+
+    pub(crate) fn orc_legacy_ltz(&self) -> bool {
+        self.options
+            .get("orc.timestamp-ltz.legacy.type")
+            .is_none_or(|value| !value.eq_ignore_ascii_case("false"))
+    }
+
+    /// Fixed zero-offset zones leave every stored ORC instant unchanged.
+    pub(crate) fn orc_legacy_ltz_zone(&self) -> Option<&'a str> {
+        self.options
+            .get("orc.timestamp-ltz.legacy.time-zone")
+            .map(String::as_str)
+            .filter(|zone| self.orc_legacy_ltz() && !is_fixed_zero_zone(zone))
     }
 
     /// Whether raw data-file reads use FileIndex pruning. Default is true.
@@ -2650,6 +2686,22 @@ pub(crate) fn parse_duration_millis(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_orc_zone_only_normalizes_fixed_zero_offsets() {
+        for zone in ["Etc/GMT-0", "GMT-0:00", "GMT+0000", "+00:00", "Zulu"] {
+            assert!(is_fixed_zero_zone(zone), "{zone}");
+        }
+        for zone in [
+            "Europe/London",
+            "Africa/Abidjan",
+            "Etc/GMT+1",
+            "GMT+00:30",
+            "GMT+00:0",
+        ] {
+            assert!(!is_fixed_zero_zone(zone), "{zone}");
+        }
+    }
 
     #[test]
     fn test_read_batch_size() {

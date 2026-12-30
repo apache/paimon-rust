@@ -120,6 +120,12 @@ pub(crate) trait FieldAggregator: Send + Sync + std::fmt::Debug {
     fn result(&self) -> crate::Result<ArrayRef>;
 }
 
+pub(super) fn collect_distinct(field_name: &str, options: &HashMap<String, String>) -> bool {
+    options
+        .get(&format!("fields.{field_name}.distinct"))
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 /// Construct an aggregator by `name` for a column of type `data_type`.
 ///
 /// `field_name` and `table_options` are forwarded for per-field configuration
@@ -173,9 +179,7 @@ pub(crate) fn new_aggregator(
         "collect" => Ok(Box::new(CollectAgg::new(
             field_name,
             data_type,
-            table_options
-                .get(&format!("fields.{field_name}.distinct"))
-                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            collect_distinct(field_name, table_options),
             table_options
                 .get(&format!("fields.{field_name}.count-limit"))
                 .map(|value| {

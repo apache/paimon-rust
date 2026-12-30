@@ -263,6 +263,15 @@ impl LookupProvider for LevelLookup {
                         physical.level = 0;
                         let mut digest = Sha256::new();
                         digest.update(b"paimon-lookup-sst-v1");
+                        // Older SSTs contain raw instants, including when the last
+                        // LTZ field has been cast away but output is still ORC.
+                        let options = self.table.schema().core_options();
+                        if file.meta.is_orc()
+                            && options.orc_legacy_ltz_zone().is_some()
+                            && !super::preserve_stored_ltz(&self.table)
+                        {
+                            digest.update(b"legacy-orc-visible-ltz");
+                        }
                         digest.update((namespace.len() as u64).to_le_bytes());
                         digest.update(namespace.as_bytes());
                         digest.update(serde_json::to_vec(&physical).map_err(invalid)?);
