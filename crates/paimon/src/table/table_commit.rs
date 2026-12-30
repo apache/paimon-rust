@@ -2570,8 +2570,7 @@ impl TableCommit {
             return Ok(vec![]);
         }
         let mut updated_cols = HashSet::new();
-        let mut updated_field_ids = HashSet::new();
-        let mut written_partitions: Vec<Vec<u8>> = Vec::new();
+        let mut updated_fields_by_partition: Vec<(Vec<u8>, HashSet<i32>)> = Vec::new();
         for entry in updates {
             let file = entry.file();
             let overlapping_scalars = if ignore {
@@ -2634,18 +2633,24 @@ impl TableCommit {
                 }
                 continue;
             }
+            if fields.is_empty() {
+                continue;
+            }
+            // A single commit can update different columns in each partition.
+            let partition = updated_fields_by_partition
+                .iter()
+                .position(|(partition, _)| same_index_partition(partition, entry.partition()))
+                .unwrap_or_else(|| {
+                    updated_fields_by_partition.push((entry.partition().to_vec(), HashSet::new()));
+                    updated_fields_by_partition.len() - 1
+                });
+            let updated_field_ids = &mut updated_fields_by_partition[partition].1;
             for field in fields {
                 updated_field_ids.insert(field.id());
                 updated_cols.insert(field.name().to_string());
             }
-            if !written_partitions
-                .iter()
-                .any(|partition| same_index_partition(partition, entry.partition()))
-            {
-                written_partitions.push(entry.partition().to_vec());
-            }
         }
-        if updated_cols.is_empty() || written_partitions.is_empty() {
+        if updated_fields_by_partition.is_empty() {
             return Ok(vec![]);
         }
 
@@ -2660,15 +2665,16 @@ impl TableCommit {
         let mut affected = Vec::new();
         let mut conflicted_cols = HashSet::new();
         for entry in previous_entries {
-            if entry.kind != FileKind::Add
-                || explicitly_deleted(entry)
-                || !written_partitions
-                    .iter()
-                    .any(|partition| same_index_partition(partition, &entry.partition))
-            {
+            if entry.kind != FileKind::Add || explicitly_deleted(entry) {
                 continue;
             }
             let Some(global_meta) = entry.index_file.global_index_meta.as_ref() else {
+                continue;
+            };
+            let Some((_, updated_field_ids)) = updated_fields_by_partition
+                .iter()
+                .find(|(partition, _)| same_index_partition(partition, &entry.partition))
+            else {
                 continue;
             };
             let mut indexed_field_ids = vec![global_meta.index_field_id];

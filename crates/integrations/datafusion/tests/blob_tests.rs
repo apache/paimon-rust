@@ -340,6 +340,31 @@ async fn test_merge_into_updates_non_blob_on_raw_blob_table() {
     );
 }
 
+#[tokio::test]
+async fn test_merge_disjoint_raw_blob_and_name_updates() {
+    let (_tmp, ctx) = setup(BLOB_TABLE_DDL).await;
+    exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.t (id, name, picture)
+         VALUES (1, 'Alice', X'4141'), (2, 'Bob', X'4242')",
+    )
+    .await;
+    exec(
+        &ctx,
+        "MERGE INTO paimon.test_db.t t USING (VALUES (1), (2)) s(id) ON t.id = s.id
+         WHEN MATCHED AND s.id = 1 THEN UPDATE SET picture = X'4343'
+         WHEN MATCHED THEN UPDATE SET name = 'Robert'",
+    )
+    .await;
+    assert_eq!(
+        query_id_name_picture(&ctx, "SELECT id, name, picture FROM paimon.test_db.t").await,
+        [
+            (1, "Alice".into(), Some(b"CC".to_vec())),
+            (2, "Robert".into(), Some(b"BB".to_vec()))
+        ]
+    );
+}
+
 /// Reference: Java Spark BlobUpdateTestBase raw-data BLOB and NULL updates.
 #[tokio::test]
 async fn test_merge_into_updates_raw_blob_and_preserves_unmatched_rows() {
@@ -650,6 +675,47 @@ async fn test_merge_into_updates_blob_on_descriptor_table() {
             (2, "Bob".into(), Some(b"BB".to_vec())),
         ]
     );
+}
+
+#[tokio::test]
+async fn test_merge_disjoint_descriptor_and_name_updates() {
+    let (tmp, ctx) = setup(
+        "CREATE TABLE paimon.test_db.t (id INT, name STRING, picture BLOB)
+         WITH ('data-evolution.enabled' = 'true', 'row-tracking.enabled' = 'true',
+               'blob-descriptor-field' = 'picture')",
+    )
+    .await;
+    let original = descriptor_hex(tmp.path(), "original.bin", b"AA");
+    let updated = descriptor_hex(tmp.path(), "updated.bin", b"BB");
+    exec(
+        &ctx,
+        &format!(
+            "INSERT INTO paimon.test_db.t (id, name, picture)
+                  VALUES (1, 'Alice', NULL), (2, 'Bob', X'{original}')"
+        ),
+    )
+    .await;
+    exec(
+        &ctx,
+        &format!(
+            "MERGE INTO paimon.test_db.t t USING (VALUES (1), (2)) s(id) ON t.id = s.id
+                  WHEN MATCHED AND s.id = 1 THEN UPDATE SET picture = X'{updated}'
+                  WHEN MATCHED THEN UPDATE SET name = 'Robert'"
+        ),
+    )
+    .await;
+    let sql = "SELECT id, name, picture FROM paimon.test_db.t ORDER BY id";
+    assert_eq!(
+        query_id_name_picture(&ctx, sql).await,
+        [
+            (1, "Alice".into(), Some(b"BB".to_vec())),
+            (2, "Robert".into(), Some(b"AA".to_vec()))
+        ]
+    );
+    exec(&ctx, "SET 'paimon.blob-as-descriptor' = 'true'").await;
+    let rows = query_id_name_picture(&ctx, sql).await;
+    assert_eq!(to_hex(rows[0].2.as_ref().unwrap()), updated);
+    assert_eq!(to_hex(rows[1].2.as_ref().unwrap()), original);
 }
 
 /// Blob with partitioned table.
