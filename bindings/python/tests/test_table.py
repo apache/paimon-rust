@@ -203,6 +203,31 @@ def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables,
     assert blue.latest_snapshot().id() == 1
 
 
+def test_historical_branch_head_cannot_be_updated(branch_tables):
+    table = branch_tables[0]
+    for view in (table.copy({"scan.snapshot-id": "1"}),
+                 table.copy_without_time_travel({"scan.snapshot-id": "1"})):
+        with pytest.raises(ValueError, match="historical"):
+            view.create_branch("work")
+        with pytest.raises(ValueError, match="historical"):
+            view.fast_forward("blue")
+    assert not table.branch_exists("work")
+
+
+def test_create_branch_if_absent(branch_tables):
+    table = branch_tables[0]
+    assert table.branch_exists("main")
+    table.create_branch("main", ignore_if_exists=True)
+    table.create_branch("main", "unknown", ignore_if_exists=True)
+    with pytest.raises(CatalogError, match="default branch"):
+        table.create_branch("main")
+    table.create_branch("work", ignore_if_exists=True)
+    table.create_branch("work", "unknown", ignore_if_exists=True)
+    assert table.list_branches().count("work") == 1
+    with pytest.raises(CatalogError):
+        table.create_branch("work")
+
+
 def test_catalog_tag_operations_and_branch_source(tmp_path, branch_tables):
     main, blue, _ = branch_tables
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})

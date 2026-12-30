@@ -482,6 +482,12 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
             stored = json.loads(resolved.schema_manager().schema(7).to_json())["options"]
             assert stored["owner"] == "old"
             assert "createdAt" not in stored and "path" not in stored
+        if kind != "table" and not external:
+            for operation in (resolved.create_branch, resolved.drop_branch, resolved.fast_forward):
+                with pytest.raises(NotImplementedError):
+                    operation("work")
+            with pytest.raises(NotImplementedError):
+                resolved.list_branches()
         if kind in ("iceberg-table", "lance-table"):
             with pytest.raises(NotImplementedError, match="external table engine"):
                 resolved.new_read_builder()
@@ -1010,3 +1016,48 @@ def test_filesystem_pages_ignore_cursor_and_reject_filters(tmp_path):
         catalog.list_tables_paged("a", table_name_pattern="t*")
     with pytest.raises(NotImplementedError):
         catalog.list_tables_paged("a", table_type="TABLE")
+
+
+@pytest.mark.parametrize("name,encoded", [("t", "t"), ("t$branch_blue", "t%24branch_blue")])
+def test_table_branches_use_the_owning_catalog(transport, tmp_path, name, encoded):
+    server, catalog = transport
+    server.body = dict(id="u", database="db", name=name, schemaId=7, path=str(tmp_path),
+                       isExternal=False, schema=dict(fields=[dict(id=0, name="id", type="INT")],
+                                                     partitionKeys=[], primaryKeys=[], options={}))
+    table = pickle.loads(pickle.dumps(catalog.get_table(("db", name))))
+    base = f"/v1/tenant/databases/db/tables/{encoded}/branches"
+    server.requests.clear()
+    server.body = {"branches": ["dev"]}
+    assert table.list_branches() == ["dev"]
+    assert table.branch_exists("dev")
+    table.create_branch("dev", ignore_if_exists=True)
+    assert server.requests == [("GET", base, None)] * 3
+    server.requests.clear()
+    with pytest.raises(ValueError, match="default branch"):
+        table.create_branch("main", ignore_if_exists=True)
+    historical = table.copy_without_time_travel({"scan.snapshot-id": "1"})
+    for op in (historical.create_branch, historical.fast_forward):
+        with pytest.raises(ValueError, match="historical"):
+            op("dev")
+    for option in ("scan.primary-branch", "scan.fallback-branch"):
+        protected = table.copy_without_time_travel({option: "dev"})
+        with pytest.raises(ValueError, match=option):
+            protected.drop_branch("dev")
+    assert not server.requests
+    # A second creator may win after list_branches.
+    responses = iter([(200, {"branches": []}), (409, {"message": "exists"})])
+    server.body = lambda _: next(responses)
+    table.create_branch("race", ignore_if_exists=True)
+    server.body = {}
+    table.create_branch("work", "v1")
+    table.fast_forward("work")
+    table.drop_branch("work")
+    with pytest.raises(NotImplementedError):
+        table.rename_branch("dev", "new")
+    assert server.requests == [
+        ("GET", base, None),
+        ("POST", base, {"branch": "race", "fromTag": None}),
+        ("POST", base, {"branch": "work", "fromTag": "v1"}),
+        ("POST", f"{base}/work/forward", {}),
+        ("DELETE", f"{base}/work", None),
+    ]
