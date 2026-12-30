@@ -270,7 +270,11 @@ class RowIdReadIndex:
         ...
 
 class RowIdPlan:
-    """Route integer Arrow arrays or chunks within one captured file index."""
+    """Route integer Arrow arrays or chunks within one captured file index.
+
+    Worker plans retain the source table, branch and schema of a row-tracked
+    scan. Updates reject a plan captured from a different source.
+    """
     def __init__(self, plan: Plan) -> None:
         """Route the full file groups of a scan without changing its read selection."""
         ...
