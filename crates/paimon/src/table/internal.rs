@@ -637,6 +637,18 @@ impl SplitPartitions {
     }
 }
 
+/// An unpartitioned table has no partition computer to validate a worker's
+/// serialized partition. Reject it before resolving paths or importing commits.
+pub fn validate_unpartitioned_input(table: &Table, partition: &[u8]) -> crate::Result<()> {
+    if table.schema().partition_keys().is_empty() && !super::source::is_empty_partition(partition) {
+        return Err(crate::Error::DataInvalid {
+            message: "A non-empty partition requires a partitioned schema".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
 /// Resolve the bucket of a serialized partition without reconstructing a manifest entry.
 pub fn bucket_path(
     table: &Table,
@@ -644,6 +656,7 @@ pub fn bucket_path(
     bucket: i32,
     relative: bool,
 ) -> crate::Result<String> {
+    validate_unpartitioned_input(table, partition)?;
     if !relative {
         let path = table.data_file_bucket_path(partition, bucket)?;
         return Ok(super::data_file_path_factory::java_file_path(&path));

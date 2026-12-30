@@ -1514,23 +1514,17 @@ fn data_schema_fields_for_file(
 /// `first_row_id` is the coordinate base selected by the table's read path:
 /// stable row ID for row-tracked tables, or cumulative split-local physical
 /// offset for raw tables without row tracking.
-fn to_local_row_ranges(
+pub(super) fn to_local_row_ranges(
     row_ranges: &[RowRange],
     first_row_id: i64,
     row_count: i64,
 ) -> Vec<RowRange> {
-    let file_end = first_row_id + row_count - 1;
+    let file_end = first_row_id.saturating_add(row_count - 1);
     crate::table::merge_row_ranges(
         row_ranges
             .iter()
-            .filter_map(|r| {
-                if r.to() < first_row_id || r.from() > file_end {
-                    return None;
-                }
-                let local_from = (r.from() - first_row_id).max(0);
-                let local_to = (r.to() - first_row_id).min(row_count - 1);
-                Some(RowRange::new(local_from, local_to))
-            })
+            .filter_map(|r| r.intersect_inclusive(first_row_id, file_end))
+            .map(|r| RowRange::new(r.from() - first_row_id, r.to() - first_row_id))
             .collect(),
     )
 }
@@ -2776,6 +2770,11 @@ mod tests {
         assert_eq!(
             to_local_row_ranges(&[RowRange::new(103, 104)], 100, 6),
             vec![RowRange::new(3, 4)]
+        );
+        let all = [RowRange::new(i64::MIN, i64::MAX)];
+        assert_eq!(
+            to_local_row_ranges(&all, i64::MAX - 1, 2),
+            vec![RowRange::new(0, 1)]
         );
     }
 

@@ -1593,6 +1593,22 @@ def test_manifest_data_file_paths(tmp_path):
         assert table.partition_spec(entry.partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
 
 
+def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.src (id INT, pt STRING) PARTITIONED BY (pt)")
+    ctx.sql("INSERT INTO paimon.default.src VALUES (1, 'a')")
+    ctx.sql("CREATE TABLE paimon.default.dst (id INT, pt STRING)")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    source, target = catalog.get_table("default.src"), catalog.get_table("default.dst")
+    [entry] = source.read_snapshot_entries(source.latest_snapshot())
+    for relative in (False, True):
+        with pytest.raises(ValueError, match="partitioned schema"):
+            target.bucket_path(entry.partition, entry.bucket, relative=relative)
+        for empty in (b"", bytes(4), bytes(12)):
+            assert target.bucket_path(empty, entry.bucket, relative=relative).endswith("bucket-0")
+
+
 def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

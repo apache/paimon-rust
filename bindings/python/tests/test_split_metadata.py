@@ -120,6 +120,43 @@ def test_unpartitioned_format_file(tmp_path):
     assert Split.deserialize(split.serialize()).partition() == {}
 
 
+def test_merge_read_rejects_split_positions_across_primary_key_runs(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT PRIMARY KEY, v INT)
+               WITH ('bucket'='1', 'write-only'='true')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 10), (2, 20), (3, 30)")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 11), (3, 31), (4, 40)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    builder = table.new_read_builder()
+    [split] = builder.new_scan().plan().splits()
+    first, second = split.data_files()
+    assert not split.raw_convertible()
+    for selected, skipped in [(first, second), (second, first)]:
+        slices = {selected.file_name: (1, 2), skipped.file_name: (0, 0)}
+        with pytest.raises(NotImplementedError, match="primary-key merge"):
+            builder.new_read().read([split.select_file_slices(slices, row_tracking_enabled=False)])
+    with pytest.raises(NotImplementedError, match="primary-key merge"):
+        builder.new_read().read([split.select_row_ranges([(1, 1)])])
+    rows = pa.Table.from_batches(builder.new_read().read([split]))
+    assert sorted(zip(rows["id"].to_pylist(), rows["v"].to_pylist())) == [(1, 11), (2, 20), (3, 31), (4, 40)]
+
+
+def test_single_file_merge_clips_signed_ranges_before_reading_row_format(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT PRIMARY KEY, v INT)
+               WITH ('bucket'='1', 'file.format'='row', 'merge-engine'='partial-update')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 10), (2, 20), (3, 30)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    builder = table.new_read_builder()
+    [split] = builder.new_scan().plan().splits()
+    assert not split.raw_convertible()
+    selected = split.select_row_ranges([(-1, 1)])
+    rows = pa.Table.from_batches(builder.new_read().read([selected]))
+    assert rows["id"].to_pylist() == [1, 2]
+
+
 def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -157,6 +194,9 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
     assert selection.row_ranges() == [(1, 1)]
     assert selection.select_row_ranges([(0, 0)]).row_ranges() == []
     assert selection.select_row_ranges([(1, 3), (0, 2)]).row_ranges() == [(1, 1)]
+    assert selection.select_row_ranges([(-1, 1)]).row_ranges() == [(1, 1)]
+    with pytest.raises(ValueError, match="exceeds end"):
+        selection.select_row_ranges([(1, 0)])
     assert selection.snapshot_id() == split.snapshot_id()
     assert selection.partition() == split.partition()
     assert split.row_ranges() is None

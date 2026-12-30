@@ -510,18 +510,7 @@ impl PyReadBuilder {
                     .collect()
             })
         } else {
-            ranges
-                .extract::<Vec<(i64, i64)>>()?
-                .into_iter()
-                .map(|(from, to)| {
-                    if from > to {
-                        return Err(PyValueError::new_err(format!(
-                            "row range start {from} exceeds end {to}"
-                        )));
-                    }
-                    Ok(RowRange::new(from, to))
-                })
-                .collect::<PyResult<_>>()?
+            read_row_ranges(ranges.extract()?)?
         };
         slf.row_ranges = Some(ranges);
         Ok(slf)
@@ -1864,6 +1853,22 @@ fn row_id_positions<T: Copy>(
         })
 }
 
+// Read ranges can extend past either file boundary. Search inputs have
+// stricter requirements because they reference actual row IDs.
+fn read_row_ranges(ranges: Vec<(i64, i64)>) -> PyResult<Vec<RowRange>> {
+    ranges
+        .into_iter()
+        .map(|(from, to)| {
+            if from > to {
+                return Err(PyValueError::new_err(format!(
+                    "row range start {from} exceeds end {to}"
+                )));
+            }
+            Ok(RowRange::new(from, to))
+        })
+        .collect()
+}
+
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
     crate::arrow_input::array_from_pyarrow(value)?
         .as_any()
@@ -2144,9 +2149,7 @@ impl PySplit {
     }
     fn select_row_ranges(&self, ranges: Vec<(i64, i64)>) -> PyResult<Self> {
         Ok(Self {
-            inner: self
-                .inner
-                .select_row_ranges(crate::search_plan::ranges(ranges)?),
+            inner: self.inner.select_row_ranges(read_row_ranges(ranges)?),
         })
     }
     #[pyo3(signature = (slices, *, row_tracking_enabled))]
