@@ -110,6 +110,8 @@ class TableSchema:
 class SplitFile:
     """A physical data file referenced by a split."""
     @property
+    def file_format(self) -> Optional[str]: ...
+    @property
     def path(self) -> str: ...
     @property
     def file_size(self) -> int: ...
@@ -149,6 +151,9 @@ class Split:
     @staticmethod
     def deserialize(state: bytes, *, schema: Optional[TableSchema] = None) -> "Split":
         """Decode a Java SplitSerializer v1 frame. Supply the source schema for partition and file fields."""
+        ...
+    def convert_to_raw_files(self) -> Optional[List[SplitFile]]:
+        """Return the physical files for a raw-convertible split, without applying a projection."""
         ...
     def files(self) -> List[SplitFile]:
         """Data files in read order, with resolved paths and physical sizes in bytes."""
@@ -737,6 +742,9 @@ class RecordBatchReader:
         ...
 
 class TableRead:
+    def raw_files(self, split: Split) -> Optional[List[SplitFile]]:
+        """Return complete files covering this projection by name, or None if table processing is required."""
+        ...
     def read_row_ids(self, plan: Plan, row_ids: pyarrow.Int64Array, *,
                      parallelism: Optional[int] = None, blob_parallelism: Optional[int] = None) -> RecordBatchReader:
         """Gather a selected plan in request order, including duplicates.
