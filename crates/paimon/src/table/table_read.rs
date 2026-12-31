@@ -2447,12 +2447,7 @@ impl<'a> PaimonTableRead<'a> {
         }
         let merge_engine = core_options.merge_engine()?;
         let dv_enabled = core_options.deletion_vectors_enabled();
-        if merge_engine == MergeEngine::SparseUpdate
-            || (matches!(
-                merge_engine,
-                MergeEngine::PartialUpdate | MergeEngine::Aggregation
-            ) && !dv_enabled)
-        {
+        if pk_engine_needs_merge(merge_engine, dv_enabled) {
             return self.read_kv(data_splits, core_options);
         }
 
@@ -3400,6 +3395,14 @@ fn scalar_compare(
 
 /// Whether a primary-key split must go through the sort-merge reader.
 ///
+pub(super) fn pk_engine_needs_merge(merge_engine: MergeEngine, dv_enabled: bool) -> bool {
+    merge_engine == MergeEngine::SparseUpdate
+        || (matches!(
+            merge_engine,
+            MergeEngine::PartialUpdate | MergeEngine::Aggregation
+        ) && !dv_enabled)
+}
+
 /// Mirrors Java `PrimaryKeyTableRawFileSplitReadProvider#match`: a raw read
 /// needs the split marked raw convertible AND a known `delete_row_count` on
 /// every file. Legacy files without the stat may hide delete rows — scan
@@ -3409,7 +3412,7 @@ fn scalar_compare(
 /// Deletion-vector tables also merge any split that is not fully materialized,
 /// including level-0 data and legacy or retract-containing compacted files.
 /// The merge reader applies attached DVs before reconciling key versions.
-fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool {
+pub(super) fn pk_split_needs_merge(split: &DataSplit, dv_enabled: bool) -> bool {
     if dv_enabled {
         return !split.is_fully_materialized_pk_dv();
     }

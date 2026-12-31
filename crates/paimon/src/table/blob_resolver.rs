@@ -982,13 +982,13 @@ mod tests {
 
     #[cfg(feature = "storage-oss")]
     #[derive(Debug)]
-    struct PresignProvider(opendal::Operator);
+    struct PresignProvider(opendal::Operator, &'static str);
 
     #[cfg(feature = "storage-oss")]
     #[async_trait::async_trait]
     impl crate::io::FileIOProvider for PresignProvider {
         async fn create(&self, _: &str) -> Result<(opendal::Operator, String)> {
-            Ok((self.0.clone(), "payload".into()))
+            Ok((self.0.clone(), self.1.into()))
         }
     }
 
@@ -1005,7 +1005,7 @@ mod tests {
         let io = crate::io::FileIOBuilder::new("memory")
             .build()
             .unwrap()
-            .with_provider(Arc::new(PresignProvider(op)));
+            .with_provider(Arc::new(PresignProvider(op, "payload")));
         let reader = BlobReader::from_file_io(io);
         let descriptor = BlobDescriptor::new("oss://bucket/payload".into(), 0, 1).serialize();
         for seconds in [60, 120] {
@@ -1020,8 +1020,14 @@ mod tests {
 
     #[cfg(feature = "storage-oss")]
     #[tokio::test]
-    async fn presign_rejects_dot_segments_in_provider_root() {
-        for root in ["a/./b", "a/../b"] {
+    async fn presign_rejects_dot_segments_in_provider_paths() {
+        // OpenDAL 0.60 removes "." from roots during construction. FileIO
+        // can still reject ".." in a root and either segment in a relative key.
+        for (root, key) in [
+            ("a/../b", "payload"),
+            ("a/b", "./payload"),
+            ("a/b", "c/../payload"),
+        ] {
             let op = opendal::Operator::new(
                 opendal_service_oss::Oss::default()
                     .bucket("bucket")
@@ -1034,7 +1040,7 @@ mod tests {
             let io = crate::io::FileIOBuilder::new("memory")
                 .build()
                 .unwrap()
-                .with_provider(Arc::new(PresignProvider(op)));
+                .with_provider(Arc::new(PresignProvider(op, key)));
             let reader = BlobReader::from_file_io(io);
             for length in [1, -1] {
                 let descriptor =
@@ -1073,7 +1079,7 @@ mod tests {
         let io = crate::io::FileIOBuilder::new("memory")
             .build()
             .unwrap()
-            .with_provider(Arc::new(PresignProvider(op)));
+            .with_provider(Arc::new(PresignProvider(op, "payload")));
         let uri = "oss://bucket/payload";
         let mut reader = BlobReader::from_file_io(io);
         reader.limiter = BlobReadLimiter::with_limits(1, 4, 1);

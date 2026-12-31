@@ -54,8 +54,10 @@ vortex = ["dep:vortex"]
 storage-memory = ["opendal/services-memory"]
 storage-fs = ["dep:opendal-service-fs", "dep:rustix", "dep:windows-sys"]
 storage-oss = [
+    "opendal/reqsign-rustcrypto",
     "dep:opendal-http-transport-reqwest",
     "dep:opendal-layer-retry",
+    "dep:opendal-executor-tokio",
     "dep:opendal-service-oss",
     "dep:reqsign-aliyun-oss",
     "dep:reqsign-core",
@@ -63,17 +65,21 @@ storage-oss = [
     "dep:quick-xml",
 ]
 storage-s3 = [
+    "opendal/reqsign-rustcrypto",
     "dep:opendal-http-transport-reqwest",
     "dep:opendal-service-s3",
     "dep:opendal-layer-retry",
+    "dep:opendal-executor-tokio",
 ]
-storage-cos = ["dep:opendal-http-transport-reqwest", "dep:opendal-service-cos"]
+storage-cos = ["opendal/reqsign-rustcrypto", "dep:opendal-http-transport-reqwest", "dep:opendal-service-cos", "dep:opendal-executor-tokio"]
 storage-azdls = [
+    "opendal/reqsign-rustcrypto",
     "dep:opendal-http-transport-reqwest",
     "dep:opendal-service-azdls",
+    "dep:opendal-executor-tokio",
 ]
-storage-obs = ["dep:opendal-http-transport-reqwest", "dep:opendal-service-obs"]
-storage-gcs = ["dep:opendal-http-transport-reqwest", "dep:opendal-service-gcs"]
+storage-obs = ["opendal/reqsign-rustcrypto", "dep:opendal-http-transport-reqwest", "dep:opendal-service-obs", "dep:opendal-executor-tokio"]
+storage-gcs = ["opendal/reqsign-rustcrypto", "dep:opendal-http-transport-reqwest", "dep:opendal-service-gcs", "dep:opendal-executor-tokio"]
 storage-hdfs = ["dep:opendal-service-hdfs-native", "dep:quick-xml"]
 storage-jindo = ["storage-oss"]
 storage-oss-cpp = ["storage-oss"]
@@ -94,9 +100,9 @@ url = "2.5.2"
 # Already in the tree via `url`; direct dep for `RESTUtil::decode_string`.
 percent-encoding = "2.3"
 quick-xml = { version = "0.42", default-features = false, features = ["serialize"], optional = true }
-reqsign-aliyun-oss = { version = "3.1.5", optional = true }
-reqsign-core = { version = "3.3.1", optional = true }
-reqsign-file-read-tokio = { version = "3.0.6", optional = true }
+reqsign-aliyun-oss = { version = "4.0.0", optional = true }
+reqsign-core = { version = "4.0.0", optional = true }
+reqsign-file-read-tokio = { version = "4.0.0", optional = true }
 async-trait = "0.1.81"
 bytes = "1.7.1"
 httpdate = "1.0"
@@ -117,17 +123,18 @@ serde_with = "3.9.0"
 serde_repr = "0.1"
 snafu = "0.9.0"
 typed-builder = "^0.19"
-opendal = { package = "opendal-core", version = "0.59.5" }
-opendal-http-transport-reqwest = { version = "0.59.5", optional = true }
-opendal-layer-retry = { version = "0.59.5", optional = true }
-opendal-service-azdls = { version = "0.59.5", optional = true }
-opendal-service-cos = { version = "0.59.5", optional = true }
-opendal-service-fs = { version = "0.59.5", optional = true }
-opendal-service-gcs = { version = "0.59.5", optional = true }
-opendal-service-hdfs-native = { version = "0.59.5", optional = true }
-opendal-service-obs = { version = "0.59.5", optional = true }
-opendal-service-oss = { version = "0.59.5", optional = true }
-opendal-service-s3 = { version = "0.59.5", optional = true }
+opendal = { package = "opendal-core", version = "0.60.0" }
+opendal-http-transport-reqwest = { version = "0.60.0", optional = true }
+opendal-executor-tokio = { version = "0.60.0", optional = true }
+opendal-layer-retry = { version = "0.60.0", optional = true }
+opendal-service-azdls = { version = "0.60.0", optional = true }
+opendal-service-cos = { version = "0.60.0", optional = true }
+opendal-service-fs = { version = "0.60.0", optional = true }
+opendal-service-gcs = { version = "0.60.0", optional = true }
+opendal-service-hdfs-native = { version = "0.60.0", optional = true }
+opendal-service-obs = { version = "0.60.0", optional = true }
+opendal-service-oss = { version = "0.60.0", optional = true }
+opendal-service-s3 = { version = "0.60.0", optional = true }
 pretty_assertions = "1"
 apache-avro = { version = "0.21", features = ["snappy", "zstandard", "bzip", "xz"] }
 indexmap = { version = "2.5.0", features = ["serde"] }
