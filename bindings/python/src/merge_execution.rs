@@ -18,7 +18,7 @@
 //! Arrow and Python transport for the core prejoined MERGE evaluator.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
@@ -95,7 +95,14 @@ fn joined_columns(
     let mut fields = schema.fields().to_vec();
     let mut indices: Vec<_> = (0..fields.len()).collect();
     for (source, target) in keys {
-        let Ok(index) = schema.index_of(&format!("t.{target}")) else {
+        let target_name = format!("t.{target}");
+        let Some((index, _)) = schema.column_with_name(&target_name).or_else(|| {
+            if target == ROW_ID {
+                schema.column_with_name(target)
+            } else {
+                None
+            }
+        }) else {
             continue;
         };
         let alias = format!("s.{source}");
@@ -111,71 +118,95 @@ fn joined_columns(
     (fields, indices)
 }
 
-/// Only the callback sees the projected view. Conditions and column references
-/// continue to use the full joined batch. Local joins still have both key arrays.
+/// Conditions see the full join. All callbacks on each side share one
+/// projection, compiled from that side's first batch (local joins can
+/// supply a different schema for inserts).
 pub(crate) fn project_callbacks(
     matched: &mut [WhenMatched],
     inserts: &mut [WhenNotMatched],
     on: &[(String, String)],
-    projection: &[String],
+    columns: &[String],
 ) {
     let keys: Arc<[_]> = on.iter().map(|(t, s)| (s.clone(), t.clone())).collect();
-    let columns: Arc<[_]> = projection.into();
+    let columns: Arc<[_]> = columns.into();
+    let updates = Arc::new(OnceLock::new());
+    let appends = Arc::new(OnceLock::new());
     let assignments = matched
         .iter_mut()
-        .flat_map(|c| &mut c.assignments)
-        .chain(inserts.iter_mut().flat_map(|c| &mut c.assignments));
-    for (_, assignment) in assignments {
-        let MergeAssignment::Value(UpdateAssignment::Function(function)) = assignment else {
-            continue;
-        };
-        let columns = Arc::clone(&columns);
-        let original = function.clone();
-        let keys = Arc::clone(&keys);
-        *function = Arc::new(move |batches| {
-            let Some(first) = batches.first() else {
-                return original(batches);
+        .map(|c| (&mut c.assignments, &updates, true))
+        .chain(
+            inserts
+                .iter_mut()
+                .map(|c| (&mut c.assignments, &appends, false)),
+        );
+    for (values, projection, matched) in assignments {
+        for (_, assignment) in values {
+            let MergeAssignment::Value(UpdateAssignment::Function(function)) = assignment else {
+                continue;
             };
-            let schema = first.schema();
-            let mut view = Vec::new();
-            if columns.is_empty() {
-                let (fields, indices) = joined_columns(&schema, &keys);
-                view.extend(fields.into_iter().zip(indices).filter(|(field, _)| {
-                    field.name().starts_with("s.") || field.name().starts_with("t.")
-                }));
-                view.sort_by(|a, b| a.0.name().cmp(b.0.name()));
+            let original = function.clone();
+            // Inserts have the original source keys and a synthetic action ID.
+            let keys = if matched {
+                Arc::clone(&keys)
             } else {
-                for name in columns.iter() {
-                    let (index, field) =
-                        schema
-                            .column_with_name(&format!("t.{name}"))
-                            .ok_or_else(|| paimon::Error::DataInvalid {
-                                message: format!("Missing MERGE callback input t.{name}"),
-                                source: None,
-                            })?;
-                    view.push((Arc::new(field.clone().with_name(name)), index));
-                }
-            }
-            let (fields, indices): (Vec<_>, Vec<_>) = view.into_iter().unzip();
-            let schema = Arc::new(Schema::new(fields));
-            let projected = batches
-                .iter()
-                .map(|batch| {
-                    let columns = indices.iter().map(|i| batch.column(*i).clone()).collect();
-                    RecordBatch::try_new(schema.clone(), columns).map_err(|err| {
-                        paimon::Error::DataInvalid {
-                            message: err.to_string(),
+                Arc::from([])
+            };
+            let columns = Arc::clone(&columns);
+            let projection = Arc::clone(projection);
+            *function = Arc::new(move |batches| {
+                let Some(first) = batches.first() else {
+                    return original(batches);
+                };
+                let view = projection
+                    .get_or_init(|| MatchedInput::callback(&first.schema(), &keys, &columns))
+                    .as_ref()
+                    .map_err(|message| paimon::Error::DataInvalid {
+                        message: message.clone(),
+                        source: None,
+                    })?;
+                let projected = batches
+                    .iter()
+                    .map(|batch| {
+                        view.apply(batch).map_err(|e| paimon::Error::DataInvalid {
+                            message: e.to_string(),
                             source: None,
-                        }
+                        })
                     })
-                })
-                .collect::<paimon::Result<Vec<_>>>()?;
-            original(&projected)
-        });
+                    .collect::<paimon::Result<Vec<_>>>()?;
+                original(&projected)
+            });
+        }
     }
 }
 
 impl MatchedInput {
+    fn callback(
+        schema: &Schema,
+        keys: &[(String, String)],
+        columns: &[String],
+    ) -> Result<Self, String> {
+        let mut view = Vec::new();
+        if columns.is_empty() {
+            let (fields, indices) = joined_columns(schema, keys);
+            view.extend(fields.into_iter().zip(indices).filter(|(field, _)| {
+                field.name().starts_with("s.") || field.name().starts_with("t.")
+            }));
+            view.sort_by(|a, b| a.0.name().cmp(b.0.name()));
+        } else {
+            for name in columns {
+                let (index, field) = schema
+                    .column_with_name(&format!("t.{name}"))
+                    .ok_or_else(|| format!("Missing MERGE callback input t.{name}"))?;
+                view.push((Arc::new(field.clone().with_name(name)), index));
+            }
+        }
+        let (fields, indices): (Vec<_>, Vec<_>) = view.into_iter().unzip();
+        Ok(Self {
+            schema: Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            indices,
+        })
+    }
+
     fn new(schema: &Schema, layout: &MergeInput, row_id: &str) -> PyResult<Self> {
         let canonical = unique_row_id(schema, ROW_ID)?;
         let (mut fields, mut indices, index) = match layout {
@@ -195,7 +226,12 @@ impl MatchedInput {
                         )))
                     }
                 };
-                let (fields, indices) = joined_columns(schema, pairs);
+                let (mut fields, mut indices) = joined_columns(schema, pairs);
+                // Keep the target alias available to callbacks on canonical ID-only inputs.
+                if canonical.is_some() {
+                    fields.push(Arc::new(schema.field(index).clone().with_name(qualified)));
+                    indices.push(index);
+                }
                 (fields, indices, index)
             }
             MergeInput::SelfMerge { .. } => {
@@ -229,14 +265,17 @@ impl MatchedInput {
         })
     }
 
-    fn project(&self, batch: RecordBatch) -> PyResult<RecordBatch> {
+    fn apply(&self, batch: &RecordBatch) -> arrow::error::Result<RecordBatch> {
         let columns = self
             .indices
             .iter()
             .map(|i| batch.column(*i).clone())
             .collect();
-        RecordBatch::try_new(self.schema.clone(), columns)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
     }
 }
 
@@ -622,7 +661,11 @@ impl CompiledMerge {
             Some(input) => (
                 batches
                     .into_iter()
-                    .map(|batch| input.project(batch))
+                    .map(|batch| {
+                        input
+                            .apply(&batch)
+                            .map_err(|e| PyValueError::new_err(e.to_string()))
+                    })
                     .collect::<PyResult<_>>()?,
                 Vec::new(),
             ),
