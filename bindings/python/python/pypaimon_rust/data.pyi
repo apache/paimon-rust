@@ -152,12 +152,14 @@ class VideoFormatWriter:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
 
-def iter_rows(batch: pyarrow.RecordBatch, *, preserve_map: bool = False) -> Iterator[tuple[Any, ...]]:
-    """Keep Arrow MAP pairs, including nested maps, when preserve_map is true."""
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
+
+def to_arrow_schema(fields: str) -> pyarrow.Schema:
+    """Convert Paimon field JSON to an Arrow schema with nested column comments."""
     ...
 
-def read_arrow_schema(fields: str, *, declared: bool = False) -> pyarrow.Schema:
-    """Use declared=True for nested comments in place of storage metadata."""
+def read_arrow_schema(fields: str) -> pyarrow.Schema:
+    """Build the reader's Arrow schema with storage field IDs and generation expressions."""
     ...
 
 def normalize_array_for_write(column: pyarrow.Array, target_type: pyarrow.DataType) -> pyarrow.Array:

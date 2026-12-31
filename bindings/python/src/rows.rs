@@ -64,11 +64,7 @@ fn row_layout(data: ArrayData) -> PyResult<ArrayData> {
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-fn values<'py>(
-    py: Python<'py>,
-    column: &dyn arrow::array::Array,
-    preserve_map: bool,
-) -> PyResult<Bound<'py, PyAny>> {
+fn values<'py>(py: Python<'py>, column: &dyn arrow::array::Array) -> PyResult<Bound<'py, PyAny>> {
     macro_rules! scalar {
         ($ty:ty) => {
             if let Some(array) = column.as_any().downcast_ref::<$ty>() {
@@ -101,13 +97,9 @@ fn values<'py>(
     binary!(BinaryArray);
     binary!(LargeBinaryArray);
     // Arrow owns conversion of decimal, temporal and nested scalars.
-    let data = column.to_data();
-    let data = if preserve_map {
-        data
-    } else {
-        row_layout(data)?
-    };
-    data.to_pyarrow(py)?.call_method0("to_pylist")
+    row_layout(column.to_data())?
+        .to_pyarrow(py)?
+        .call_method0("to_pylist")
 }
 
 // Convert a bounded slice at a time. chain.from_iterable drives the
@@ -116,7 +108,6 @@ fn values<'py>(
 struct RowChunks {
     batch: RecordBatch,
     offset: usize,
-    preserve_map: bool,
 }
 
 #[pymethods]
@@ -134,7 +125,7 @@ impl RowChunks {
         let columns = batch
             .columns()
             .iter()
-            .map(|column| values(py, column.as_ref(), self.preserve_map))
+            .map(|column| values(py, column.as_ref()))
             .collect::<PyResult<Vec<_>>>()?;
         let rows = py
             .import("builtins")?
@@ -146,11 +137,9 @@ impl RowChunks {
 }
 
 #[pyfunction]
-#[pyo3(signature = (batch, *, preserve_map=false))]
 pub(crate) fn iter_rows<'py>(
     py: Python<'py>,
     batch: &Bound<'py, PyAny>,
-    preserve_map: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let batch = RecordBatch::from_pyarrow_bound(batch)?;
     if batch.num_columns() == 0 {
@@ -159,14 +148,7 @@ pub(crate) fn iter_rows<'py>(
             .getattr("repeat")?
             .call1((PyTuple::empty(py), batch.num_rows()));
     }
-    let chunks = Py::new(
-        py,
-        RowChunks {
-            batch,
-            offset: 0,
-            preserve_map,
-        },
-    )?;
+    let chunks = Py::new(py, RowChunks { batch, offset: 0 })?;
     py.import("itertools")?
         .getattr("chain")?
         .call_method1("from_iterable", (chunks,))

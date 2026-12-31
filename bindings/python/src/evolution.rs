@@ -48,17 +48,24 @@ fn cast_array_for_schema_evolution(
     Ok(output.to_data().to_pyarrow(py)?.unbind())
 }
 
-/// Use the same declared Arrow fields as the Rust reader and writer.
+fn parse_fields(fields: &str) -> PyResult<Vec<DataField>> {
+    serde_json::from_str(fields)
+        .map_err(|error| PyValueError::new_err(format!("Invalid Paimon fields: {error}")))
+}
+
+/// Convert logical Paimon fields to Arrow, including nested column comments.
 #[pyfunction]
-#[pyo3(signature = (fields, *, declared=false))]
-fn read_arrow_schema(py: Python<'_>, fields: &str, declared: bool) -> PyResult<Py<PyAny>> {
-    let fields: Vec<DataField> = serde_json::from_str(fields)
-        .map_err(|error| PyValueError::new_err(format!("Invalid Paimon fields: {error}")))?;
-    if declared {
-        let schema = paimon::arrow::build_declared_arrow_schema(&fields).map_err(to_py_err)?;
-        return Ok(schema.to_pyarrow(py)?.unbind());
-    }
-    let schema = paimon::arrow::build_target_arrow_schema(&fields).map_err(to_py_err)?;
+fn to_arrow_schema(py: Python<'_>, fields: &str) -> PyResult<Py<PyAny>> {
+    let schema =
+        paimon::arrow::build_declared_arrow_schema(&parse_fields(fields)?).map_err(to_py_err)?;
+    Ok(schema.to_pyarrow(py)?.unbind())
+}
+
+/// Use the Arrow layout and storage metadata of the Rust reader and writer.
+#[pyfunction]
+fn read_arrow_schema(py: Python<'_>, fields: &str) -> PyResult<Py<PyAny>> {
+    let schema =
+        paimon::arrow::build_target_arrow_schema(&parse_fields(fields)?).map_err(to_py_err)?;
     Ok(schema.as_ref().to_pyarrow(py)?.unbind())
 }
 
@@ -104,6 +111,7 @@ pub(crate) fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
         &data
     )?)?;
     data.add_function(wrap_pyfunction!(crate::rows::iter_rows, &data)?)?;
+    data.add_function(wrap_pyfunction!(to_arrow_schema, &data)?)?;
     data.add_function(wrap_pyfunction!(read_arrow_schema, &data)?)?;
     data.add_function(wrap_pyfunction!(normalize_array_for_write, &data)?)
 }

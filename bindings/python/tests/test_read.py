@@ -23,7 +23,7 @@ import pyarrow as pa
 import pytest
 
 from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdReadIndex, Split, TableType
-from pypaimon_rust.data import read_arrow_schema
+from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -357,7 +357,7 @@ def test_declared_schema_separates_recursive_comments_from_storage_metadata():
         {"id": 3, "name": "m", "type": {"type": "MAP", "key": "INT", "value": row}},
     ])
     storage = read_arrow_schema(fields)
-    declared = read_arrow_schema(fields, declared=True)
+    declared = to_arrow_schema(fields)
     assert declared == storage
     assert storage[0].metadata == {b"PARQUET:field_id": b"1"}
     assert storage[0].type[0].metadata is None
