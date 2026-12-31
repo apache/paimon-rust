@@ -819,6 +819,43 @@ def test_with_blob_parallelism():
             table.new_read_builder().with_blob_parallelism(0)
 
 
+def test_balanced_append_shards_share_a_single_file(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    read = builder.new_read()
+    parts = []
+    for index in range(2):
+        scan = builder.new_scan().with_shard(index, 2, balanced=True)
+        parts.append(pa.Table.from_batches(read.read(scan.plan()))["id"].to_pylist())
+    assert sorted(map(len, parts)) == [1, 2]
+    assert parts[0] + parts[1] == [1, 2, 3]
+
+
+def test_read_options_and_output_columns_are_local_to_each_stream(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    plan = builder.new_scan().plan()
+    read = builder.new_read()
+    projected = read.read_arrow(plan, include_row_kind=True, blob_parallelism=2)
+    projected.project([("same", ["id"]), ("same", ("name",))], row_kind_name="_row_kind")
+    assert projected.schema.names == ["_row_kind", "same", "same"]
+    plain = read.read_arrow(plan)
+    assert plain.schema.names == ["id", "name"]
+    with pytest.raises(ValueError, match="leading rowkind"):
+        plain.project(None, row_kind_name="_row_kind")
+    assert next(plain).column(0).to_pylist() == [1, 2, 3]
+    batch = next(projected)
+    assert batch.column(0).to_pylist() == ["+I"] * 3
+    assert batch.column(1).to_pylist() == [1, 2, 3]
+    assert batch.column(2).to_pylist() == ["a", "b", "c"]
+    read = builder.with_include_row_kind(True).new_read()
+    assert read.read_arrow([], include_row_kind=False).schema.names == ["id", "name"]
+    empty = read.read_arrow([]).project(None, row_kind_name="_row_kind")
+    assert empty.schema.names == ["_row_kind", "id", "name"]
+    with pytest.raises(ValueError, match="path"):
+        empty.project([("x", [])])
+    with pytest.raises(ValueError, match="must be greater than zero"):
+        read.read_arrow([], blob_parallelism=0)
+
+
 def test_chunk_shuffle_takes_seed_and_chunk_size_before_optional_shard():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)
@@ -1024,7 +1061,9 @@ def test_index_captured_row_id_selections():
         ids = pa.array([1, 3, 2, 0, 2]).slice(1)
         result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
-        assert list(reader.read_row_ids(index, ids.slice(0, 0))) == []
+        assert list(reader.read_row_ids(index, ids.slice(0, 0), blob_parallelism=2)) == []
+        with pytest.raises(ValueError, match="must be greater than zero"):
+            reader.read_row_ids(index, ids, blob_parallelism=0)
         with pytest.raises(KeyError, match="outside Dataset: 1"):
             reader.read_row_ids(index, pa.array([0, 1]))
         # The captured index contains row 0 but the reader can still filter it out.
@@ -1358,7 +1397,7 @@ def test_output_projection_is_applied_after_filtering():
         assert repeated.schema.names == ["name", "name"]
         assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
         other = read.read_arrow(splits)
-        for invalid in ([("x", ["id"])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
+        for invalid in ([("x", [0])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
             with pytest.raises(TypeError):
                 other.project(invalid)
         with pytest.raises(ValueError, match="path"):
