@@ -2632,6 +2632,39 @@ async fn test_alter_table_rename_qualified_target() {
 }
 
 #[tokio::test]
+async fn test_option_values_with_quotes() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog.clone()).await;
+    let table_options = || async {
+        let table = catalog
+            .get_table(&Identifier::new("mydb", "t"))
+            .await
+            .unwrap();
+        table.schema().options().clone()
+    };
+    exec(&sql_context, "CREATE SCHEMA paimon.mydb").await;
+    exec(
+        &sql_context,
+        "CREATE TABLE paimon.mydb.t (id INT) WITH ('a' = 'it''s', 'b' = '''', 'c' = 1, 'd' = '')",
+    )
+    .await;
+    let options = table_options().await;
+    for (key, value) in [("a", "it's"), ("b", "'"), ("c", "1"), ("d", "")] {
+        assert_eq!(options.get(key).map(String::as_str), Some(value), "{key}");
+    }
+
+    exec(
+        &sql_context,
+        "ALTER TABLE paimon.mydb.t SET TBLPROPERTIES ('a' = '''x''', 'c' = 2)",
+    )
+    .await;
+    let options = table_options().await;
+    for (key, value) in [("a", "'x'"), ("c", "2")] {
+        assert_eq!(options.get(key).map(String::as_str), Some(value), "{key}");
+    }
+}
+
+#[tokio::test]
 async fn test_create_table_like_and_clone_are_rejected() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
