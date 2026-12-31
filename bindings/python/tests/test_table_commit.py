@@ -310,10 +310,10 @@ def test_commit_increment_views_retain_java_index_metadata():
     assert data.new_files() == data.deleted_files() == data.changelog_files() == []
     assert not data.deleted_index_files()
     index, = data.new_index_files()
-    assert index.external_path() == "file:/index"
-    dv = index.deletion_vectors_ranges()["data.parquet"]
+    assert index.external_path == "file:/index"
+    dv = index.dv_ranges["data.parquet"]
     assert (dv.offset, dv.length, dv.cardinality) == (3, 12, 2)
-    meta = index.global_index_meta()
+    meta = index.global_index_meta
     assert (meta.row_range_start, meta.row_range_end, meta.index_field_id) == (10, 20, 3)
     assert (meta.extra_field_ids, meta.index_meta, meta.source_meta) == ([1, 4], b"\x01\x02", b"\x03")
 

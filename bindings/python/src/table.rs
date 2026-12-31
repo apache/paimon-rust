@@ -41,13 +41,6 @@ use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
 
-type IndexEntry = (
-    i32,
-    Py<pyo3::types::PyBytes>,
-    i32,
-    crate::search_plan::PyIndexFileMeta,
-);
-
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     source: TableSource,
@@ -930,12 +923,14 @@ impl PyTable {
         name: &str,
         size: Option<i64>,
     ) -> PyResult<Vec<crate::manifest::PyManifestFile>> {
+        let table = self.native()?;
+        let fields = Arc::from(table.schema().partition_fields());
         Ok(execute(
             py,
-            paimon::table::internal::read_manifest_list(self.native()?, name, size),
+            paimon::table::internal::read_manifest_list(table, name, size),
         )?
         .into_iter()
-        .map(crate::manifest::PyManifestFile)
+        .map(|meta| crate::manifest::PyManifestFile(meta, Arc::clone(&fields)))
         .collect())
     }
 
@@ -1010,10 +1005,13 @@ impl PyTable {
     fn read_snapshot_entries(
         &self,
         py: Python<'_>,
-        snapshot: &PySnapshot,
+        snapshot: Option<&PySnapshot>,
         drop_stats: bool,
     ) -> PyResult<Vec<PyManifestEntry>> {
         let table = self.native()?;
+        let Some(snapshot) = snapshot else {
+            return Ok(Vec::new());
+        };
         execute(py, async {
             let entries =
                 paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
@@ -1022,21 +1020,21 @@ impl PyTable {
         })
     }
 
-    fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {
+    fn read_index_manifest(
+        &self,
+        py: Python<'_>,
+        name: &str,
+    ) -> PyResult<Vec<crate::manifest::PyIndexManifestEntry>> {
+        let table = self.native()?;
+        let fields = Arc::from(table.schema().partition_fields());
         Ok(execute(
             py,
-            paimon::table::internal::read_index_manifest(self.native()?, name),
+            paimon::table::internal::read_index_manifest(table, name),
         )?
         .into_iter()
-        .map(|e| {
-            (
-                i32::from(e.kind == paimon::spec::FileKind::Delete),
-                pyo3::types::PyBytes::new(py, &e.partition).unbind(),
-                e.bucket,
-                crate::search_plan::PyIndexFileMeta {
-                    inner: e.index_file,
-                },
-            )
+        .map(|inner| crate::manifest::PyIndexManifestEntry {
+            inner,
+            fields: Arc::clone(&fields),
         })
         .collect())
     }

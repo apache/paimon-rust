@@ -28,7 +28,8 @@ use pyo3::types::{PyByteArray, PyBytes, PyDict, PyMapping, PyString};
 use crate::error::to_py_err;
 use crate::read::PySplit;
 
-#[pyclass(name = "IndexFileMeta", module = "pypaimon_rust", frozen)]
+#[pyclass(name = "IndexFileMeta", module = "pypaimon_rust", frozen, eq)]
+#[derive(PartialEq)]
 pub struct PyIndexFileMeta {
     pub(crate) inner: IndexFileMeta,
 }
@@ -52,30 +53,33 @@ pub struct PyGlobalIndexMeta {
 
 #[pymethods]
 impl PyIndexFileMeta {
+    #[getter]
     fn index_type(&self) -> String {
         self.inner.index_type.clone()
     }
 
+    #[getter]
     fn file_name(&self) -> String {
         self.inner.file_name.clone()
     }
 
+    #[getter]
     fn file_size(&self) -> i64 {
         self.inner.file_size
     }
 
+    #[getter]
     fn row_count(&self) -> i64 {
         self.inner.row_count
     }
 
+    #[getter]
     fn external_path(&self) -> Option<&str> {
         self.inner.external_path.as_deref()
     }
 
-    fn deletion_vectors_ranges<'py>(
-        &self,
-        py: Python<'py>,
-    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+    #[getter]
+    fn dv_ranges<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         let Some(ranges) = &self.inner.deletion_vectors_ranges else {
             return Ok(None);
         };
@@ -93,6 +97,7 @@ impl PyIndexFileMeta {
         Ok(Some(result))
     }
 
+    #[getter]
     fn global_index_meta(&self, py: Python<'_>) -> Option<PyGlobalIndexMeta> {
         let bytes = |data: &[u8]| PyBytes::new(py, data).unbind();
         self.inner

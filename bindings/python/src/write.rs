@@ -1042,7 +1042,7 @@ impl UpdateContext {
         let py = source.py();
         let table_source = Self::table_source(source)?;
         let actions = crate::merge_plan::PyMergeActions::resolve(
-            &self.table,
+            &self.builder.table,
             on,
             when_matched,
             when_not_matched,

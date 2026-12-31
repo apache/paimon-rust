@@ -26,7 +26,7 @@ use paimon::spec::{BinaryTableStats, DataFileMeta, FileKind, ManifestEntry};
 use paimon::table::{internal::FileColumns, Table};
 use paimon::table::{CommitCallbackContext, CommitMessage};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyList};
 
 use crate::snapshot::PySnapshot;
 use crate::write::PyCommitMessage;
@@ -75,7 +75,8 @@ impl PyCommitCallbackContext {
             .map(|(inner, path)| PyManifestEntry {
                 inner,
                 columns: self.keys.clone(),
-                location: Some((self.table.clone(), path)),
+                table: self.table.clone(),
+                path,
             })
             .collect())
     }
@@ -95,22 +96,25 @@ impl PyCommitCallbackContext {
 #[derive(Clone)]
 pub struct PyManifestEntry {
     pub(crate) inner: ManifestEntry,
-    location: Option<(Arc<Table>, String)>,
+    table: Arc<Table>,
+    path: String,
     columns: Option<Arc<FileColumns>>,
 }
 
 pub(crate) async fn manifest_entries(
-    table: &Table,
+    table: &Arc<Table>,
     entries: Vec<ManifestEntry>,
 ) -> paimon::Result<Vec<PyManifestEntry>> {
     let mut schemas = HashMap::new();
     let mut result = Vec::with_capacity(entries.len());
-    for inner in entries {
+    let paths = table.data_file_paths(entries.iter())?;
+    for (inner, path) in entries.into_iter().zip(paths) {
         let columns = FileColumns::resolve(table, inner.file().schema_id, &mut schemas).await?;
         result.push(PyManifestEntry {
             inner,
             columns,
-            location: None,
+            table: table.clone(),
+            path,
         });
     }
     Ok(result)
@@ -133,15 +137,19 @@ impl PyManifestEntry {
     }
 
     #[getter]
-    fn partition_spec(&self) -> PyResult<Option<HashMap<String, String>>> {
-        self.location
-            .as_ref()
-            .map(|(table, _)| {
-                paimon::table::internal::partition_spec(table, self.inner.partition())
-                    .map(|pairs| pairs.into_iter().collect())
-                    .map_err(crate::error::to_py_err)
-            })
-            .transpose()
+    fn partition_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        crate::manifest::partition_values(
+            py,
+            self.inner.partition(),
+            &self.table.schema().partition_fields(),
+        )
+    }
+
+    #[getter]
+    fn partition_spec(&self) -> PyResult<HashMap<String, String>> {
+        paimon::table::internal::partition_spec(&self.table, self.inner.partition())
+            .map(|pairs| pairs.into_iter().collect())
+            .map_err(crate::error::to_py_err)
     }
 
     #[getter]
@@ -158,7 +166,7 @@ impl PyManifestEntry {
     fn file(&self) -> PyDataFileMeta {
         PyDataFileMeta {
             inner: self.inner.file().clone(),
-            path: self.location.as_ref().map(|(_, path)| path.clone()),
+            path: Some(self.path.clone()),
             columns: self.columns.clone(),
         }
     }
@@ -182,6 +190,11 @@ pub struct PyDataFileMeta {
 
 #[pymethods]
 impl PyDataFileMeta {
+    #[getter]
+    fn logical_path(&self) -> Option<&str> {
+        self.path.as_deref()
+    }
+
     #[getter]
     fn file_path(&self) -> Option<&str> {
         self.path.as_deref().map(crate::paths::file_io_path)
@@ -329,8 +342,8 @@ impl PyDataFileMeta {
 
 #[pyclass(name = "BinaryTableStats", module = "pypaimon_rust", frozen)]
 pub struct PyBinaryTableStats {
-    inner: BinaryTableStats,
-    fields: Option<Vec<paimon::spec::DataField>>,
+    pub(crate) inner: BinaryTableStats,
+    pub(crate) fields: Option<Vec<paimon::spec::DataField>>,
 }
 
 #[pymethods]

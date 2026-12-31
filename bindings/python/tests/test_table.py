@@ -1567,10 +1567,17 @@ def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
     metas = main.read_manifest_list(snapshot.delta_manifest_list)
+    from pypaimon_rust import BinaryTableStats, ManifestEntry, ManifestFile
+
+    assert isinstance(metas[0], ManifestFile)
+    assert isinstance(metas[0].partition_stats, BinaryTableStats)
+    assert main.read_snapshot_entries(None) == []
     for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
         original = read(arg)
         stripped = read(arg, drop_stats=True)
         assert original and len(original) == len(stripped)
+        assert isinstance(original[0], ManifestEntry)
+        assert original[0].file.logical_path == main.data_file_paths(original[:1])[0]
         assert any(entry.file.value_stats.null_counts for entry in original)
         for entry, projected in zip(original, stripped):
             before, after = entry.file, projected.file
@@ -1588,6 +1595,30 @@ def test_physical_manifest_readers(branch_tables):
         main.read_manifest("../other")
 
 
+def test_index_manifest_entries_have_typed_partitions_and_index_metadata(tmp_path):
+    from pypaimon_rust import GlobalIndexMeta, IndexFileMeta, IndexManifestEntry
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.default.t (id INT, p STRING) PARTITIONED BY (p) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.default.t (id, p) VALUES (1, 'a/b'), (2, NULL)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    name = table.latest_snapshot().index_manifest
+    entries = table.read_index_manifest(name)
+    assert len(entries) == 2
+    assert entries == table.read_index_manifest(name)
+    assert {tuple(e.partition_values) for e in entries} == {("a/b",), (None,)}
+    for entry in entries:
+        assert isinstance(entry, IndexManifestEntry) and entry.kind == 0
+        assert isinstance(entry.partition, bytes)
+        assert isinstance(entry.index_file, IndexFileMeta)
+        assert isinstance(entry.index_file.global_index_meta, GlobalIndexMeta)
+        assert entry.index_file.index_type == "btree"
+        assert table.file_io().exists(table.path_factory().index_file_path(entry.index_file))
+
+
 def test_manifest_data_file_paths(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -1602,6 +1633,13 @@ def test_manifest_data_file_paths(tmp_path):
     paths = table.data_file_paths(entries)
     assert len(paths) == len(entries)
     assert paths[1] == paths[3]
+    assert [entry.file.logical_path for entry in entries] == paths
+    assert sorted(e.partition_values for e in (first, second, third)) == [["a/b"], ["a/b"], ["plain"]]
+    snapshot = table.latest_snapshot()
+    [meta] = table.read_manifest_list(snapshot.delta_manifest_list)
+    assert [field["name"] for field in meta.partition_stats.fields] == ["pt"]
+    planned = table.new_read_builder().new_scan().plan_files().files()
+    assert {entry.file.logical_path for entry in planned} == set(paths)
     assert sum("/data/pt=a%2Fb/bucket-0/" in path for path in paths[:3]) == 2
     assert sum("/data/pt=plain/bucket-0/" in path for path in paths[:3]) == 1
     for entry, path in zip(entries, paths):

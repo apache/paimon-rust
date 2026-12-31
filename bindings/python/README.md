@@ -170,6 +170,20 @@ Use `paths.index_file_path(file)` for global indexes and
 `paths.bucket_index_path(partition, bucket, file)` for bucket-local indexes.
 Both honor the external path recorded in the index metadata.
 
+`table.read_manifest_list(name)` returns `ManifestFile` objects. Their
+`partition_stats` are `BinaryTableStats` with the partition fields in key order.
+`table.read_manifest(name)` preserves ADD and DELETE entries in file order.
+`table.read_snapshot_entries(snapshot)` merges them into live files. Passing
+`None` selects an empty view. Both reads accept `drop_stats=True` to omit
+value statistics while keeping primary key bounds.
+
+Manifest entries from these reads and `scan.plan_files().files()` carry the
+original `partition` bytes, typed `partition_values`, and a file with its
+`logical_path` and FileIO `file_path`. `table.read_index_manifest(name)` returns
+`IndexManifestEntry` objects with the same partition accessors. Index file
+metadata uses properties such as `entry.index_file.index_type`,
+`entry.index_file.dv_ranges` and `entry.index_file.global_index_meta`.
+
 Use `table.new_system_read("physical_files_size").read()` to count manifest,
 data and index files and their bytes on storage, including files outside the
 current snapshot. This reads the storage inventory for the table.
