@@ -682,9 +682,6 @@ class TableScan:
         and all matching Data Evolution column files, retaining filters and limits.
         This mode requires unrestricted access and does not apply to new_incremental_scan()."""
         ...
-    def file_group_ranges(self) -> List[Tuple[int, int]]:
-        """Inclusive ranges of overlapping files before projection, row selection and LIMIT."""
-        ...
     def list_partition_entries(self) -> List["PartitionEntry"]:
         """Physical statistics for each selected partition before projection and LIMIT."""
         ...

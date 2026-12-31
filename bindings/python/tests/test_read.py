@@ -22,7 +22,7 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdReadIndex, Split, TableType
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdPlan, RowIdReadIndex, Split, TableType
 from pypaimon_rust.data import read_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
@@ -1308,10 +1308,10 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
         ctx.sql("""INSERT INTO paimon.rdb.tracked VALUES
             (4, 'b'), (5, 'b'), (6, 'b')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.tracked")
-        scan = table.new_read_builder().with_projection(["id"]).with_limit(1).new_scan()
-        assert scan.file_group_ranges() == [(0, 2), (3, 5)]
+        plan = table.new_read_builder().new_scan().plan(all_files=True)
+        assert [(lo, hi) for lo, hi, _ in RowIdPlan(plan).groups()] == [(0, 2), (3, 5)]
         selected = table.new_read_builder().with_partition_spec({"pt": "b"}).new_scan()
-        assert selected.file_group_ranges() == [(3, 5)]
+        assert [(lo, hi) for lo, hi, _ in RowIdPlan(selected.plan(all_files=True)).groups()] == [(3, 5)]
         builder = table.new_read_builder().with_row_ranges([(3, 4)])
 
         plan = builder.new_scan().plan()

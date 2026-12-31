@@ -695,15 +695,6 @@ fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<Inc
 }
 
 impl PyTableScan {
-    fn file_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
-        if self.incremental_scan.is_some() {
-            return Err(PyValueError::new_err(
-                "file metadata uses table snapshot or incremental-between-timestamp options",
-            ));
-        }
-        self.base_scan()
-    }
-
     fn base_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
         let mut scan = self.read_builder()?.new_scan();
         if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
@@ -1171,23 +1162,19 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    fn file_group_ranges(&self, py: Python<'_>) -> PyResult<Vec<(i64, i64)>> {
-        py.detach(|| {
-            let ranges = runtime()
-                .block_on(self.file_scan()?.file_group_ranges())
-                .map_err(to_py_err)?;
-            Ok(ranges.into_iter().map(|r| (r.from(), r.to())).collect())
-        })
-    }
-
     /// Return one entry per selected partition before projection and LIMIT.
     fn list_partition_entries(
         &self,
         py: Python<'_>,
     ) -> PyResult<Vec<crate::partition::PyPartitionEntry>> {
+        if self.incremental_scan.is_some() {
+            return Err(PyValueError::new_err(
+                "file metadata uses table snapshot or incremental-between-timestamp options",
+            ));
+        }
         py.detach(|| {
             let entries = runtime()
-                .block_on(self.file_scan()?.list_partition_entries())
+                .block_on(self.base_scan()?.list_partition_entries())
                 .map_err(to_py_err)?;
             let partitions =
                 Arc::new(SplitPartitions::new(self.table.schema()).map_err(to_py_err)?);

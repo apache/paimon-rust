@@ -176,6 +176,12 @@ and all matching Data Evolution column files. This requires unrestricted access.
 Both modes respect the scan limit. Explicit incremental scans created with
 `new_incremental_scan()` accept only `plan()` with the default file selection.
 
+For physical file groups on a row-tracked table, start with an unlimited
+`plan(all_files=True)`. Each file covers `first_row_id` through
+`first_row_id + row_count - 1`, inclusive. Merge overlapping ranges across
+splits and keep adjacent ranges separate. A dedicated column file can span
+multiple anchor groups returned by `RowIdPlan.groups()`.
+
 Use `table.new_system_read("manifests").read()`
 for manifest file metadata and `table.new_system_read("table_indexes").read()`
 for index files. Both read builders and system reads accept
