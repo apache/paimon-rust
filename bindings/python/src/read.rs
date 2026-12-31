@@ -1413,13 +1413,23 @@ struct SplitPolicy {
 fn default_split_policy(
     read: &TableRead<'_>,
     splits: &[DataSplit],
-    filtered_without_limit: bool,
+    filtered: bool,
+    limit: Option<usize>,
 ) -> SplitPolicy {
     let serial = SplitPolicy {
         workers: 1,
         budget_strings: false,
     };
-    if !filtered_without_limit || splits.len() <= 1 {
+    if limit.is_some() || splits.len() <= 1 {
+        return serial;
+    }
+    // RowIdReadIndex and index lookups can restrict rows directly on the
+    // splits, without a residual predicate. Keep full and mixed scans serial.
+    if !filtered
+        && !splits
+            .iter()
+            .all(|split| split.row_ranges().is_some_and(|ranges| !ranges.is_empty()))
+    {
         return serial;
     }
     let cap = match blob_read_layout(read, splits) {
@@ -1530,11 +1540,7 @@ impl PyTableRead {
             let (read, parallelism) = if let Some(workers) = parallelism {
                 (read, workers)
             } else {
-                let policy = default_split_policy(
-                    &read,
-                    splits,
-                    self.filter.is_some() && self.limit.is_none(),
-                );
+                let policy = default_split_policy(&read, splits, self.filter.is_some(), self.limit);
                 let read = if policy.budget_strings {
                     read.with_split_output_budget()
                 } else {
@@ -1735,8 +1741,9 @@ impl PyTableRead {
 
     /// Stream PyArrow RecordBatches with a shared row limit.
     ///
-    /// By default, only filtered Data Evolution BLOB batch reads without a
-    /// limit can run in parallel. Set parallelism to a positive worker count to override.
+    /// By default, Data Evolution BLOB batch reads without a limit can run in
+    /// parallel when a filter is set or every split has a row selection.
+    /// Set parallelism to a positive worker count to override.
     /// Ready groups return first. Set ordered=True to preserve split order
     /// and disable background Parquet prefetch. close() cancels pending reads.
     #[pyo3(signature = (splits, *, parallelism=None, ordered=false, blob_parallelism=None, include_row_kind=None))]
@@ -2873,7 +2880,7 @@ mod tests {
 
     fn all_columns_parallelism(table: &Table, splits: &[DataSplit], filtered: bool) -> usize {
         let read = table.new_read_builder().new_read().unwrap();
-        default_split_policy(&read, splits, filtered).workers
+        default_split_policy(&read, splits, filtered, None).workers
     }
 
     #[test]
@@ -2922,7 +2929,7 @@ mod tests {
             let mut builder = table.new_read_builder();
             builder.with_projection(projection).unwrap();
             let read = builder.new_read().unwrap();
-            let policy = default_split_policy(&read, &splits, true);
+            let policy = default_split_policy(&read, &splits, true, None);
             assert_eq!(
                 policy.budget_strings,
                 projection.contains(&"caption") || projection.contains(&"tags")
@@ -2970,7 +2977,7 @@ mod tests {
                 let read = builder.new_read().unwrap();
                 let blob = policy_file("image.blob", 1024, Some(&["image"]));
                 let split = policy_split(vec![file, blob]);
-                default_split_policy(&read, &[split.clone(), split], true)
+                default_split_policy(&read, &[split.clone(), split], true, None)
             };
             let narrow = &["id", "image"];
             let parquet = policy_file("data.parquet", 1024, Some(&["id", "caption", "samples"]));
@@ -3133,6 +3140,32 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn row_id_selections_share_the_filtered_blob_worker_policy() {
+        let table = policy_table(policy_blob_schema());
+        let split = |start, bytes| {
+            let mut image = policy_file("image.blob", bytes, Some(&["image"]));
+            image.first_row_id = Some(start);
+            image.row_count = 10;
+            policy_split(vec![image])
+        };
+        let index = paimon::table::RowIdReadIndex::new(vec![split(0, 1024), split(10, 1024)]);
+        let selected = index.select_exact(&[12, 1, 12]).unwrap();
+        assert_eq!(all_columns_parallelism(&table, &selected, false), 2);
+        assert_eq!(all_columns_parallelism(&table, &selected[..1], false), 1);
+        let read = table.new_read_builder().new_read().unwrap();
+        assert_eq!(
+            default_split_policy(&read, &selected, false, Some(1)).workers,
+            1
+        );
+        let mixed = [selected[0].clone(), index.splits()[1].clone()];
+        assert_eq!(all_columns_parallelism(&table, &mixed, false), 1);
+
+        let unknown = paimon::table::RowIdReadIndex::new(vec![split(0, 1024), split(10, 0)]);
+        let selected = unknown.select_exact(&[0, 10]).unwrap();
+        assert_eq!(all_columns_parallelism(&table, &selected, false), 1);
     }
 
     #[test]

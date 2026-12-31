@@ -816,8 +816,9 @@ class TableRead:
                    include_row_kind: bool | None = None) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
 
-        By default, only filtered Data Evolution BLOB batch reads without a
-        limit can run in parallel. Set parallelism to a positive worker count to override.
+        By default, Data Evolution BLOB batch reads without a limit can run in
+        parallel when a filter is set or every split has a row selection.
+        Set parallelism to a positive worker count to override.
         blob_parallelism and include_row_kind override the builder for this stream only.
         Ready groups return first. Set ordered=True to preserve split order
         and disable background Parquet prefetch. close() cancels pending reads.
