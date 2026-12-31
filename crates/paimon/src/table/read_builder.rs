@@ -118,8 +118,10 @@ fn normalize_filter(table: &Table, filter: Predicate) -> NormalizedFilter {
 /// The head visible to one batch read. An explicit empty head stays empty
 /// after a concurrent commit. Clones share verification, never query grants.
 #[derive(Clone, Debug)]
+#[cfg_attr(feature = "internal-api", derive(serde::Serialize, serde::Deserialize))]
 pub struct ReadSnapshot {
     snapshot: Option<Arc<Snapshot>>,
+    #[cfg_attr(feature = "internal-api", serde(skip))]
     verified: Arc<tokio::sync::OnceCell<u64>>,
 }
 

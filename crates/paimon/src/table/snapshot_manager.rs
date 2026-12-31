@@ -1806,9 +1806,8 @@ mod tests {
     fn non_atomic_backend() -> (FileIO, opendal::Operator) {
         let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
             .unwrap()
-            .layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
-                cap.write_with_if_not_exists = false;
-                cap
+            .layer(opendal::layers::CapabilityOverrideLayer::new(|cap| {
+                cap.with_write_with_if_not_exists(false)
             }));
         let io = FileIOBuilder::new("file")
             .with_fs_operator(op.clone())
@@ -1870,12 +1869,10 @@ mod tests {
     async fn test_commit_snapshot_rename_error_never_falls_back_to_overwrite() {
         let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
             .unwrap()
-            .layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
+            .layer(opendal::layers::CapabilityOverrideLayer::new(|cap| {
                 // Advertise rename but inject an Unsupported error from the
                 // underlying memory service. Conditional put remains available.
-                cap.rename = true;
-                cap.rename_with_if_not_exists = true;
-                cap
+                cap.with_rename(true).with_rename_with_if_not_exists(true)
             }));
         let io = FileIOBuilder::new("file")
             .with_fs_operator(op.clone())
@@ -1899,8 +1896,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = opendal_service_fs::FsConfig::default();
         config.root = Some(dir.path().to_str().unwrap().into());
+        let op = opendal::Operator::from_config(config).unwrap().layer(
+            opendal::layers::CapabilityOverrideLayer::new(|cap| {
+                cap.with_rename_with_if_not_exists(false)
+                    .with_write_with_if_not_exists(false)
+            }),
+        );
         let io = FileIOBuilder::new("file")
-            .with_fs_operator(opendal::Operator::from_config(config).unwrap())
+            .with_fs_operator(op)
             .build()
             .unwrap();
         let manager = SnapshotManager::new(io, "file:/custom-table".into());

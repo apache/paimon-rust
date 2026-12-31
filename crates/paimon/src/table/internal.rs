@@ -27,6 +27,14 @@ pub use manifest::{
     read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
 };
 
+mod raw_files;
+pub use raw_files::RawFileProjection;
+
+/// Physical format of a file before external path resolution.
+pub fn raw_file_format(file: &crate::spec::DataFileMeta) -> Option<&str> {
+    super::data_file_path_factory::data_file_format_identifier(&file.file_name)
+}
+
 mod range_distribution;
 pub use range_distribution::{group_by_range, RangeGroup, RangeInput};
 
@@ -38,6 +46,7 @@ pub use super::blob_resolver::{read_range_views, BlobReadSpan};
 pub use super::branch_manager::create_branch;
 pub use super::chunk_shuffle::PythonRandom;
 pub use super::data_file_path_factory::BucketPaths;
+pub use super::full_text_search_builder::FullTextSearchState;
 pub use super::global_index_build_plan::index_build_source;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
@@ -45,6 +54,7 @@ pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
+pub use super::vector_search_builder::VectorSearchState;
 pub use super::write_builder::new_commit_user;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
@@ -571,14 +581,6 @@ impl PackedVideoWriter {
     }
 }
 
-pub async fn execute_search_task(
-    table: &Table,
-    task: &[u8],
-    context: &[u8],
-) -> crate::Result<Vec<u8>> {
-    table.execute_search_task(task, context).await
-}
-
 pub async fn read_vector_with_executor(
     reader: &VectorRead,
     plan: VectorScanPlan,
@@ -695,7 +697,24 @@ impl SplitPartitions {
     }
 }
 
-pub(super) type SplitFileColumns = std::collections::BTreeMap<i64, std::sync::Arc<FileColumns>>;
+/// Physical schema and selection travel together with a planned split.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct SplitFileColumns {
+    schemas: std::collections::BTreeMap<i64, std::sync::Arc<FileColumns>>,
+    /// An empty set means the scan retained all columns. Java split bytes
+    /// carry no projection information and cannot prove raw DE coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<std::sync::Arc<std::collections::HashSet<i32>>>,
+}
+
+impl SplitFileColumns {
+    pub(super) fn for_scan(fields: Option<&std::collections::HashSet<i32>>) -> Self {
+        Self {
+            retained: Some(std::sync::Arc::new(fields.cloned().unwrap_or_default())),
+            ..Default::default()
+        }
+    }
+}
 
 /// Rebuild typed metadata for Java split frames and primary-key search results
 /// when only the supplied schema is available. This never reads schema files.
@@ -711,19 +730,21 @@ pub fn capture_split_schema(
     let keys = FileColumns::keys_only(schema);
     for split in splits {
         partitions.capture(split)?;
-        let mut columns = SplitFileColumns::new();
+        let mut columns = SplitFileColumns::default();
         for file in split.data_files() {
             if file.schema_id == schema.id() {
                 columns
+                    .schemas
                     .entry(file.schema_id)
                     .or_insert_with(|| current.clone());
             } else if let Some(keys) = &keys {
                 columns
+                    .schemas
                     .entry(file.schema_id)
                     .or_insert_with(|| keys.clone());
             }
         }
-        if !columns.is_empty() {
+        if !columns.schemas.is_empty() {
             split.file_columns = Some(columns.into());
         }
     }
@@ -744,13 +765,16 @@ async fn capture_splits<'a>(
     let mut schemas = std::collections::HashMap::new();
     for split in splits {
         partitions.capture(split)?;
-        let mut columns = SplitFileColumns::new();
+        let mut columns = SplitFileColumns {
+            retained: split.file_columns.as_ref().and_then(|c| c.retained.clone()),
+            ..Default::default()
+        };
         for file in split.data_files() {
             if let Some(fields) = FileColumns::resolve(table, file.schema_id, &mut schemas).await? {
-                columns.entry(file.schema_id).or_insert(fields);
+                columns.schemas.entry(file.schema_id).or_insert(fields);
             }
         }
-        if !columns.is_empty() {
+        if !columns.schemas.is_empty() {
             split.file_columns = Some(columns.into());
         }
     }
@@ -771,7 +795,7 @@ pub fn split_data_files(
         let columns = split
             .file_columns
             .as_ref()
-            .and_then(|schemas| schemas.get(&file.schema_id));
+            .and_then(|columns| columns.schemas.get(&file.schema_id));
         (file, columns.cloned())
     })
 }

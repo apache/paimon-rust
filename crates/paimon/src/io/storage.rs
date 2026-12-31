@@ -306,7 +306,9 @@ impl Storage {
             }
             #[cfg(feature = "storage-memory")]
             Storage::Memory { op } => {
-                Ok((op.clone(), Cow::Borrowed(Self::memory_relative_path(path)?)))
+                let relative = Self::memory_relative_path(path)?;
+                super::file_io::reject_dot_segments(relative)?;
+                Ok((op.clone(), Cow::Borrowed(relative)))
             }
             #[cfg(feature = "storage-fs")]
             Storage::LocalFs {
@@ -380,6 +382,7 @@ impl Storage {
                 operators,
             } => {
                 let relative_path = super::azdls_relative_path(path)?;
+                super::file_io::reject_dot_segments(relative_path)?;
                 let cache_key = super::azdls_operator_cache_key(config, path)?;
                 let op = Self::cached_operator(operators, "Azure", &cache_key, || {
                     super::azdls_config_build(config, path, user_agent)
@@ -862,6 +865,9 @@ mod tests {
     fn built_in_object_paths_reject_lossy_normalization() {
         for path in [
             "oss://bucket/a//b",
+            "oss://bucket/./b",
+            "oss://bucket/a/./b",
+            "oss://bucket/a/.",
             "oss://bucket/key ",
             "oss://bucket/ key",
         ] {

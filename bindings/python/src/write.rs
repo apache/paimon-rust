@@ -2153,6 +2153,7 @@ impl PyStreamTableWrite {
 
 /// Transport only: publication and retry notification belong to Rust core.
 struct PythonCommitCallback {
+    table: Arc<Table>,
     keys: Option<Arc<FileColumns>>,
     // One Python reference shared by the core hook and the GC-visible wrapper.
     callback: Mutex<Option<Py<PyAny>>>,
@@ -2181,6 +2182,7 @@ impl CommitCallback for PythonCommitCallback {
                 callback.bind(py).call1((PyCommitCallbackContext::new(
                     Arc::clone(context),
                     self.keys.clone(),
+                    self.table.clone(),
                 ),))?;
                 Ok(())
             })
@@ -2304,6 +2306,7 @@ impl CommitContext {
             return Err(PyTypeError::new_err("Commit callback must be callable"));
         }
         let callback = Arc::new(PythonCommitCallback {
+            table: self.table.clone(),
             keys: FileColumns::keys_only(self.table.schema()),
             callback: Mutex::new(Some(callback)),
         });
@@ -2649,6 +2652,7 @@ impl PyCommitMessage {
             .iter()
             .cloned()
             .map(|inner| PyDataFileMeta {
+                path: None,
                 inner,
                 columns: columns.cloned(),
             })

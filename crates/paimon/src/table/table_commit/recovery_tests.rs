@@ -181,9 +181,8 @@ async fn concurrent_appends_rebase_without_losing_files_or_reusing_row_ids() {
 async fn unsupported_publication_preserves_prepared_data() {
     let op = opendal::Operator::from_config(opendal::services::MemoryConfig::default())
         .unwrap()
-        .layer(opendal::layers::CapabilityOverrideLayer::new(|mut cap| {
-            cap.write_with_if_not_exists = false;
-            cap
+        .layer(opendal::layers::CapabilityOverrideLayer::new(|cap| {
+            cap.with_write_with_if_not_exists(false)
         }));
     let io = FileIOBuilder::new("file")
         .with_fs_operator(op)

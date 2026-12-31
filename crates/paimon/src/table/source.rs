@@ -906,6 +906,12 @@ impl DataSplit {
         self.raw_convertible
     }
 
+    /// Physical files in scan order, following Java DataSplit.convertToRawFiles.
+    /// A file reader still needs to honor the projection and deletion vectors.
+    pub fn convert_to_raw_files(&self) -> Option<&[DataFileMeta]> {
+        self.raw_convertible().then(|| self.data_files())
+    }
+
     /// Whether this primary-key split is safe to read raw when deletion
     /// vectors provide row-level filtering.
     ///

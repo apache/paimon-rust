@@ -438,9 +438,10 @@ impl PyMergePlan {
                 .cloned()
                 .collect();
             if selected.len() != needed.len() {
-                if let Some(missing) = needed.iter().find(|name| {
-                    !(self_merge && name.as_str() == ROW_ID) && !columns.contains(name)
-                }) {
+                if let Some(missing) = needed
+                    .iter()
+                    .find(|name| !(columns.contains(name) || self_merge && name.as_str() == ROW_ID))
+                {
                     return Err(PyValueError::new_err(format!(
                         "unknown {side} column '{missing}'"
                     )));

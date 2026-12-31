@@ -1443,6 +1443,33 @@ def test_merge_compiles_join_key_aliases_once(coalesced):
         assert operation.execute(batch).to_pydict() == {'_ROW_ID': [3], 'v': [value]}
 
 
+@pytest.mark.parametrize('eager', [True, False])
+def test_merge_callable_transports_request_before_and_after_compilation(eager):
+    import pickle
+    from pypaimon_rust import MergeBatchExecution
+
+    joined = pa.table({'t._ROW_ID': [3], 't.id': [7]})
+    output = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('v', pa.int64())])
+    operation = MergeBatchExecution.for_updates(
+        joined.schema if eager else None, output, [WhenMatched.update({'v': 's.key'})], on_pairs=[('key', 'id')])
+    for value in (7, 12):
+        operation = pickle.loads(pickle.dumps(operation))
+        batch = joined.set_column(1, 't.id', pa.array([value]))
+        assert operation(batch).to_pydict() == {'_ROW_ID': [3], 'v': [value]}
+        assert operation(batch.to_batches()[0]).equals(operation.execute(batch))
+
+
+def test_projected_merge_resolves_keys_before_filling_missing_columns():
+    from pypaimon_rust import MergeBatchExecution
+
+    batch = pa.table({'t._ROW_ID': [3], 't.id': [7]})
+    output = pa.schema([('_ROW_ID', pa.int64()), ('id', pa.int64()), ('v', pa.int32()), ('label', pa.string())])
+    actions = [WhenMatched.update({'id': 's.key', 'v': 's.absent', 'label': 't.absent'})]
+    operation = MergeBatchExecution.for_updates(None, output, actions, on_pairs=[('key', 'id')])
+    assert operation(batch).equals(pa.Table.from_pylist(
+        [{'_ROW_ID': 3, 'id': 7, 'v': None, 'label': None}], schema=output))
+
+
 def test_prepared_actions_survive_worker_transport():
     import pickle
     from pypaimon_rust import MergeBatchExecution

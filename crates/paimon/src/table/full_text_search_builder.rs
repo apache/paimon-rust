@@ -80,6 +80,7 @@ pub struct FullTextSearchBuilder<'a> {
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "internal-api", derive(serde::Serialize, serde::Deserialize))]
 struct FullTextSearchConfig {
     text_column: Option<String>,
     query_text: Option<String>,
@@ -88,6 +89,37 @@ struct FullTextSearchConfig {
     include_row_ids: Option<RoaringTreemap>,
     row_range: Option<RowRange>,
     filter: Option<Predicate>,
+}
+
+/// A frozen search request. Workers bind it to their own table and read session.
+#[cfg(feature = "internal-api")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct FullTextSearchState {
+    snapshot: Option<super::ReadSnapshot>,
+    config: FullTextSearchConfig,
+}
+
+#[cfg(feature = "internal-api")]
+impl FullTextSearchState {
+    pub fn capture(builder: &FullTextSearchBuilder<'_>) -> Self {
+        let config = builder.config_snapshot();
+        Self {
+            snapshot: builder.snapshot.clone(),
+            config,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&super::ReadSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn bind<'a>(&self, table: &'a Table) -> FullTextSearchBuilder<'a> {
+        FullTextSearchBuilder {
+            table: Cow::Borrowed(table),
+            snapshot: self.snapshot.clone(),
+            config: Arc::new(RwLock::new(self.config.clone())),
+        }
+    }
 }
 
 impl<'a> FullTextSearchBuilder<'a> {
@@ -2025,6 +2057,16 @@ mod tests {
         assert!(result.positions().unwrap().is_empty());
         assert!(result.row_ids().is_err());
         assert!(result.serialize_primary_key_splits().unwrap().is_empty());
+        let plan = table
+            .new_read_builder()
+            .new_scan()
+            .with_global_index_result(result)
+            .unwrap()
+            .plan()
+            .await
+            .unwrap();
+        assert_eq!(plan.snapshot_id(), Some(0));
+        assert!(plan.splits().is_empty());
     }
 
     // (c) FAST-only: FULL / DETAIL global-index search modes must fail loud on the

@@ -340,7 +340,7 @@ mod tests {
                 .unwrap();
             let (op, _) = io.create_static(path).unwrap();
             assert_eq!(op.info().scheme(), "oss");
-            assert!(op.info().capability().write);
+            assert!(op.info().capability().write());
         }
         provider.catalog_options = Options::new();
         assert_eq!(

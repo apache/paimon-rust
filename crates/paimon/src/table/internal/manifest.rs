@@ -31,7 +31,9 @@ use std::sync::Arc;
 pub struct FileColumns {
     pub keys: Vec<crate::spec::DataField>,
     pub values: Option<Vec<String>>,
-    fields: HashMap<String, crate::spec::DataField>,
+    pub(super) fields: HashMap<String, crate::spec::DataField>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) shredded_maps: Vec<i32>,
 }
 
 impl FileColumns {
@@ -64,6 +66,7 @@ impl FileColumns {
                 keys,
                 values: None,
                 fields: HashMap::new(),
+                shredded_maps: Vec::new(),
             })
         })
     }
@@ -83,7 +86,15 @@ impl FileColumns {
             fields.insert(metadata.name().to_owned(), metadata.clone());
             values.push(metadata);
         }
+        let shredded_maps = crate::arrow::shredding::map::detect_map_shredding_fields(
+            schema.fields(),
+            schema.options(),
+        )?
+        .iter()
+        .map(|config| schema.fields()[config.field_index].id())
+        .collect();
         Ok(Self {
+            shredded_maps,
             fields,
             keys,
             values: Some(
