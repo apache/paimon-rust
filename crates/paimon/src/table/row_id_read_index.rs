@@ -27,6 +27,7 @@ use super::{merge_row_ranges, DataSplit, RowRange};
 /// accepts prefiltered ranges, and the same ID may occur in multiple splits.
 pub struct RowIdReadIndex {
     splits: Vec<DataSplit>,
+    supports_lookup: bool,
     intervals: Vec<(i64, i64, usize)>,
     max_ends: Vec<i64>,
     // Exclusive position end and first row ID, in scan order.
@@ -63,30 +64,42 @@ impl RowIdReadIndex {
     /// Build from row-tracked splits in their original scan order.
     pub fn new(splits: Vec<DataSplit>) -> Self {
         let mut intervals = Vec::new();
+        let mut supports_lookup = true;
+        let mut has_deletions = false;
         for (index, split) in splits.iter().enumerate() {
+            // Even an unrestricted grant prevents an ordinary read from projecting _ROW_ID.
+            if split.query_auth_required()
+                || split.scores().is_some()
+                || split
+                    .data_files()
+                    .iter()
+                    .any(|file| file.row_count != 0 && file.first_row_id.is_none())
+            {
+                supports_lookup = false;
+            }
+            has_deletions |= split
+                .data_deletion_files()
+                .is_some_and(|files| files.iter().any(Option::is_some));
             intervals.extend(
                 ranges_in_read_order(split)
                     .into_iter()
                     .map(|r| (r.from(), r.to(), index)),
             );
         }
-        let mut count = 0_u64;
-        let positions = intervals
-            .iter()
-            .map(|&(start, end, _)| {
-                count = count.checked_add(start.abs_diff(end))?.checked_add(1)?;
-                Some((count, start))
-            })
-            .collect::<Option<Vec<_>>>();
+        let positions = if supports_lookup && !has_deletions {
+            let mut count = 0_u64;
+            intervals
+                .iter()
+                .map(|&(start, end, _)| {
+                    count = count.checked_add(start.abs_diff(end))?.checked_add(1)?;
+                    Some((count, start))
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
         intervals.sort_unstable();
         let disjoint = intervals.windows(2).all(|pair| pair[0].1 < pair[1].0);
-        let restricted = splits.iter().any(|split| {
-            split.has_query_auth_rules()
-                || split.scores().is_some()
-                || split
-                    .data_deletion_files()
-                    .is_some_and(|files| files.iter().any(Option::is_some))
-        });
         let mut last = i64::MIN;
         let max_ends = intervals
             .iter()
@@ -99,11 +112,8 @@ impl RowIdReadIndex {
             splits,
             intervals,
             max_ends,
-            positions: if disjoint && !restricted {
-                positions
-            } else {
-                None
-            },
+            supports_lookup,
+            positions: if disjoint { positions } else { None },
         }
     }
 
@@ -112,7 +122,13 @@ impl RowIdReadIndex {
         &self.splits
     }
 
-    /// Positions are available for disjoint ranges without deletions, scores or authorization rules.
+    /// Whether a reader can project global row IDs and fetch the corresponding rows again.
+    /// Filters, deletion vectors or overlapping ranges may still require reading the visible IDs.
+    pub fn supports_lookup(&self) -> bool {
+        self.supports_lookup
+    }
+
+    /// Positions are available for lookup on disjoint ranges without deletions.
     /// Readers with residual predicates still need to read the visible IDs.
     pub fn position_count(&self) -> Option<u64> {
         let positions = self.positions.as_ref()?;
@@ -263,10 +279,30 @@ mod tests {
     }
 
     #[test]
+    fn lookup_requires_projectable_global_ids_and_no_scores() {
+        let tracked = split(vec![tracked_file("a.parquet", 0, 2)], true);
+        let protected = tracked.clone().planned(None);
+        let scored = tracked
+            .clone()
+            .with_selected_row_ranges(vec![RowRange::new(0, 1)])
+            .with_scores(vec![0.3, 0.7])
+            .unwrap();
+        let mut untracked = tracked_file("b.parquet", 2, 1);
+        untracked.first_row_id = None;
+        for other in [protected, scored, split(vec![untracked], true)] {
+            let index = RowIdReadIndex::new(vec![tracked.clone(), other]);
+            assert!(!index.supports_lookup());
+            assert_eq!(index.position_count(), None);
+            assert!(index.contains(0));
+        }
+    }
+
+    #[test]
     fn nested_splits_disable_positions_but_keep_both_matches() {
         let outer = split(vec![tracked_file("a.parquet", 0, 11)], true);
         let inner = split(vec![tracked_file("b.parquet", 2, 3)], true);
         let index = RowIdReadIndex::new(vec![outer, inner]);
+        assert!(index.supports_lookup());
         assert_eq!(index.position_count(), None);
         assert_eq!(index.row_id_at(0), None);
         assert!(index.contains(10));

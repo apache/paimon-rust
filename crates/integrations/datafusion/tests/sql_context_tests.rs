@@ -442,6 +442,68 @@ async fn test_show_tables_preserves_catalog_view_type() {
 }
 
 #[tokio::test]
+async fn test_time_travel_keeps_table_name() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog).await;
+    for sql in [
+        "CREATE SCHEMA paimon.mydb",
+        "CREATE TABLE paimon.mydb.t (id INT)",
+        "INSERT INTO paimon.mydb.t VALUES (1)",
+        "INSERT INTO paimon.mydb.t VALUES (2), (3)",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+
+    let v1 = "paimon.mydb.t VERSION AS OF 1";
+    let v2 = "paimon.mydb.t FOR VERSION AS OF 2";
+    let latest = "paimon.mydb.t TIMESTAMP AS OF '2100-01-01 00:00:00'";
+    for (sql, expected) in [
+        (format!("SELECT t.id FROM {v1}"), 1),
+        (format!("SELECT T.id FROM {v2} WHERE t.id > 1"), 2),
+        (format!("SELECT t.* FROM {latest} ORDER BY t.id"), 3),
+        (format!("SELECT a.id FROM {v1} a"), 1),
+        // Each query has its own names
+        (
+            format!("SELECT t.id FROM {v2} WHERE t.id NOT IN (SELECT t.id FROM {v1})"),
+            2,
+        ),
+        (
+            format!("SELECT t.id FROM {v1} JOIN {v2} AS new ON t.id = new.id"),
+            1,
+        ),
+        // Two snapshots of a table don't need aliases
+        (format!("SELECT * FROM {v1} CROSS JOIN {v2}"), 3),
+        (
+            format!("SELECT * FROM {v1} CROSS JOIN (paimon.mydb.t CROSS JOIN {v2})"),
+            9,
+        ),
+        // Another relation can use the name as its alias
+        (
+            format!("SELECT t.id FROM {v1} CROSS JOIN UNNEST([8, 9]) AS t(id)"),
+            2,
+        ),
+        // Only the alias of a nested join is visible outside of it
+        (
+            format!("SELECT t.id FROM {v1} CROSS JOIN (paimon.mydb.t AS t CROSS JOIN (SELECT 1 AS y) AS y) AS other"),
+            3,
+        ),
+        (
+            format!("SELECT other.id FROM (SELECT 1 AS x) AS t CROSS JOIN ({v2} JOIN {v1} AS old ON t.id >= old.id) AS other(id, old_id)"),
+            3,
+        ),
+    ] {
+        let rows = sql_context
+            .sql(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .count()
+            .await
+            .unwrap();
+        assert_eq!(rows, expected, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn test_select_branch_table_reads_branch_snapshot() {
     let (_tmp, catalog) = create_test_env();
     let sql_context = create_sql_context(catalog.clone()).await;
@@ -2523,6 +2585,83 @@ async fn test_alter_table_rename() {
         tables.contains(&"new_name".to_string()),
         "new_name should exist after rename"
     );
+}
+
+#[tokio::test]
+async fn test_alter_table_rename_qualified_target() {
+    let (_tmp, catalog) = create_test_env();
+    let mut sql_context = create_sql_context(catalog.clone()).await;
+    let (_other_tmp, other) = create_test_env();
+    sql_context.register_catalog("other", other).await.unwrap();
+    for sql in [
+        "CREATE SCHEMA paimon.mydb",
+        "CREATE SCHEMA paimon.archive",
+        "CREATE TABLE paimon.mydb.t (id INT)",
+        "INSERT INTO paimon.mydb.t VALUES (7)",
+        "ALTER TABLE paimon.mydb.t RENAME TO mydb.t2",
+        "ALTER TABLE paimon.mydb.t2 RENAME TO paimon.mydb.t3",
+        "ALTER TABLE paimon.mydb.t3 RENAME TO archive.t4",
+    ] {
+        exec(&sql_context, sql).await;
+    }
+    assert!(catalog.list_tables("mydb").await.unwrap().is_empty());
+    assert_eq!(catalog.list_tables("archive").await.unwrap(), ["t4"]);
+    let rows = sql_context
+        .sql("SELECT * FROM paimon.archive.t4")
+        .await
+        .unwrap()
+        .count()
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+
+    for target in ["missing.t5", "other.archive.t5", "a.b.c.d"] {
+        for if_exists in ["", "IF EXISTS "] {
+            let sql = format!("ALTER TABLE {if_exists}paimon.archive.t4 RENAME TO {target}");
+            assert!(sql_context.sql(&sql).await.is_err(), "{sql}");
+        }
+    }
+    // IF EXISTS skips a missing source, also if the new database does not exist
+    for source in ["archive.no_table", "no_db.no_table"] {
+        for target in ["missing.t5", "mydb.t5"] {
+            let sql = format!("ALTER TABLE IF EXISTS paimon.{source} RENAME TO {target}");
+            exec(&sql_context, &sql).await;
+        }
+    }
+    assert_eq!(catalog.list_tables("archive").await.unwrap(), ["t4"]);
+}
+
+#[tokio::test]
+async fn test_option_values_with_quotes() {
+    let (_tmp, catalog) = create_test_env();
+    let sql_context = create_sql_context(catalog.clone()).await;
+    let table_options = || async {
+        let table = catalog
+            .get_table(&Identifier::new("mydb", "t"))
+            .await
+            .unwrap();
+        table.schema().options().clone()
+    };
+    exec(&sql_context, "CREATE SCHEMA paimon.mydb").await;
+    exec(
+        &sql_context,
+        "CREATE TABLE paimon.mydb.t (id INT) WITH ('a' = 'it''s', 'b' = '''', 'c' = 1, 'd' = '')",
+    )
+    .await;
+    let options = table_options().await;
+    for (key, value) in [("a", "it's"), ("b", "'"), ("c", "1"), ("d", "")] {
+        assert_eq!(options.get(key).map(String::as_str), Some(value), "{key}");
+    }
+
+    exec(
+        &sql_context,
+        "ALTER TABLE paimon.mydb.t SET TBLPROPERTIES ('a' = '''x''', 'c' = 2)",
+    )
+    .await;
+    let options = table_options().await;
+    for (key, value) in [("a", "'x'"), ("c", "2")] {
+        assert_eq!(options.get(key).map(String::as_str), Some(value), "{key}");
+    }
 }
 
 #[tokio::test]

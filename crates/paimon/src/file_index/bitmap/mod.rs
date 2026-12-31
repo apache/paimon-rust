@@ -150,6 +150,20 @@ impl BitmapValueCodec {
             }),
         }
     }
+
+    fn is_lossy_timestamp_literal(self, datum: &Datum) -> bool {
+        match (self, datum) {
+            (Self::TimestampMillis, Datum::Timestamp { nanos, .. })
+            | (Self::LocalZonedTimestampMillis, Datum::LocalZonedTimestamp { nanos, .. }) => {
+                (1..=999_999).contains(nanos)
+            }
+            (Self::TimestampMicros, Datum::Timestamp { nanos, .. })
+            | (Self::LocalZonedTimestampMicros, Datum::LocalZonedTimestamp { nanos, .. }) => {
+                (0..=999_999).contains(nanos) && nanos % 1_000 != 0
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -223,6 +237,14 @@ impl PartialOrd for JavaDouble {
 impl Ord for JavaDouble {
     fn cmp(&self, other: &Self) -> Ordering {
         self.value().total_cmp(&other.value())
+    }
+}
+
+fn is_truncated_timestamp(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Timestamp(timestamp) => timestamp.precision() > 6,
+        DataType::LocalZonedTimestamp(timestamp) => timestamp.precision() > 6,
+        _ => false,
     }
 }
 
@@ -807,6 +829,7 @@ fn deserialize_bitmap(bytes: &[u8], row_count: u32, field: &str) -> Result<Roari
 /// Reader for the supported Java Paimon Bitmap V1 and V2 payload types.
 pub(crate) struct BitmapFileIndexReader {
     codec: BitmapValueCodec,
+    truncated_timestamp: bool,
     row_count: u32,
     serialized: Bytes,
     index: BitmapIndex,
@@ -815,6 +838,7 @@ pub(crate) struct BitmapFileIndexReader {
 impl BitmapFileIndexReader {
     pub(crate) fn try_new(data_type: DataType, serialized: Bytes) -> Result<Self> {
         let codec = BitmapValueCodec::try_new(&data_type)?;
+        let truncated_timestamp = is_truncated_timestamp(&data_type);
         let mut input = Decoder::new(&serialized);
         let version = input.read_u8("Bitmap version")?;
         let (row_count, index) = match version {
@@ -835,6 +859,7 @@ impl BitmapFileIndexReader {
 
         Ok(Self {
             codec,
+            truncated_timestamp,
             row_count,
             serialized,
             index,
@@ -900,6 +925,14 @@ impl BitmapFileIndexReader {
         selection
     }
 
+    fn can_complement(&self, literals: &[Datum]) -> bool {
+        literals.is_empty()
+            || (!self.truncated_timestamp
+                && !literals
+                    .iter()
+                    .any(|literal| self.codec.is_lossy_timestamp_literal(literal)))
+    }
+
     /// Evaluates a predicate while preserving lazy format errors for direct callers.
     pub(crate) fn try_evaluate(
         &self,
@@ -917,12 +950,22 @@ impl BitmapFileIndexReader {
             }
             PredicateOperator::In => self.literals_bitmap(literals, false)?,
             PredicateOperator::NotEq if literals.len() == 1 => {
+                // Complementing a truncated timestamp bucket would drop rows that
+                // differ only in sub-millisecond or sub-microsecond nanoseconds.
+                if !self.can_complement(literals) {
+                    return Ok(FileIndexResult::Remain);
+                }
                 // Arrow's scalar predicate kernels treat NaN as unequal to
                 // itself. A NaN literal therefore cannot exclude any row, even
                 // though Java's bitmap dictionary has a canonical NaN key.
                 self.complement(&self.literals_bitmap(literals, true)?)
             }
-            PredicateOperator::NotIn => self.complement(&self.literals_bitmap(literals, true)?),
+            PredicateOperator::NotIn => {
+                if !self.can_complement(literals) {
+                    return Ok(FileIndexResult::Remain);
+                }
+                self.complement(&self.literals_bitmap(literals, true)?)
+            }
             PredicateOperator::IsNull if literals.is_empty() => self.null_bitmap()?,
             PredicateOperator::IsNotNull if literals.is_empty() => {
                 self.complement(&self.null_bitmap()?)
@@ -2129,5 +2172,236 @@ mod tests {
             selection([0, 3])
         );
         assert_evaluation_invalid(&reader, &data_type, PredicateOperator::IsNull, &[]);
+    }
+
+    #[test]
+    fn test_truncated_timestamp_not_eq_and_not_in_fail_open() {
+        let cases = [
+            DataType::Timestamp(TimestampType::new(7).unwrap()),
+            DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap()),
+        ];
+
+        for data_type in cases {
+            let make_datum = |millis, nanos| match &data_type {
+                DataType::Timestamp(_) => Datum::Timestamp { millis, nanos },
+                DataType::LocalZonedTimestamp(_) => Datum::LocalZonedTimestamp { millis, nanos },
+                _ => unreachable!(),
+            };
+            let rows = [
+                Some((-1_i64, 999_000_i32)),
+                Some((-1, 999_456)),
+                Some((1_000, 123_000)),
+                Some((1_000, 123_456)),
+                None,
+            ];
+            let mut writer =
+                writer::BitmapFileIndexWriter::try_new(data_type.clone(), &Options::new()).unwrap();
+            for row in rows {
+                let datum = row.map(|(millis, nanos)| make_datum(millis, nanos));
+                writer.write(datum.as_ref()).unwrap();
+            }
+            let reader = BitmapFileIndexReader::try_new(
+                data_type.clone(),
+                writer.serialized_bytes().unwrap(),
+            )
+            .unwrap();
+
+            // Eq and In still prune conservatively by microsecond bucket.
+            assert_eq!(
+                evaluate(
+                    &reader,
+                    &data_type,
+                    PredicateOperator::Eq,
+                    &[make_datum(1_000, 123_456)],
+                ),
+                selection([2, 3])
+            );
+            assert_eq!(
+                evaluate(
+                    &reader,
+                    &data_type,
+                    PredicateOperator::Eq,
+                    &[make_datum(3_000, 0)],
+                ),
+                selection([])
+            );
+            assert_eq!(
+                evaluate(
+                    &reader,
+                    &data_type,
+                    PredicateOperator::In,
+                    &[make_datum(-1, 999_456), make_datum(3_000, 0)],
+                ),
+                selection([0, 1])
+            );
+
+            // NotEq and NotIn must fail open even for microsecond-aligned literals,
+            // because stored rows in that bucket can differ in sub-microsecond nanos.
+            for literal in [make_datum(-1, 999_000), make_datum(1_000, 123_456)] {
+                for operator in [PredicateOperator::NotEq, PredicateOperator::NotIn] {
+                    assert_eq!(
+                        reader
+                            .try_evaluate(&data_type, operator, std::slice::from_ref(&literal))
+                            .unwrap(),
+                        FileIndexResult::Remain
+                    );
+                }
+            }
+
+            // Null checks and empty NotIn stay exact.
+            assert_eq!(
+                evaluate(&reader, &data_type, PredicateOperator::IsNull, &[]),
+                selection([4])
+            );
+            assert_eq!(
+                evaluate(&reader, &data_type, PredicateOperator::IsNotNull, &[]),
+                selection([0, 1, 2, 3])
+            );
+            assert_eq!(
+                evaluate(&reader, &data_type, PredicateOperator::NotIn, &[]),
+                selection(0..5)
+            );
+        }
+
+        // Java V1 microsecond payload opened with TIMESTAMP(9) also fails open on NotEq/NotIn.
+        let ts9 = DataType::Timestamp(TimestampType::new(9).unwrap());
+        let v1_ts9 =
+            BitmapFileIndexReader::try_new(ts9.clone(), bytes(JAVA_TIMESTAMP_MICROS_V1)).unwrap();
+        let literal = Datum::Timestamp {
+            millis: -1,
+            nanos: 999_000,
+        };
+        assert_eq!(
+            evaluate(
+                &v1_ts9,
+                &ts9,
+                PredicateOperator::Eq,
+                std::slice::from_ref(&literal)
+            ),
+            selection([0, 3])
+        );
+        for operator in [PredicateOperator::NotEq, PredicateOperator::NotIn] {
+            assert_eq!(
+                v1_ts9
+                    .try_evaluate(&ts9, operator, std::slice::from_ref(&literal))
+                    .unwrap(),
+                FileIndexResult::Remain
+            );
+        }
+    }
+
+    #[test]
+    fn test_finer_timestamp_literals_fail_open_on_not_eq_and_not_in() {
+        let cases = [
+            (
+                DataType::Timestamp(TimestampType::new(3).unwrap()),
+                JAVA_TIMESTAMP_MILLIS_V1,
+                JAVA_TIMESTAMP_MILLIS_V2,
+                Datum::Timestamp {
+                    millis: -123_456_789,
+                    nanos: 0,
+                },
+                Datum::Timestamp {
+                    millis: -123_456_789,
+                    nanos: 500_000,
+                },
+                selection([1, 2, 4]),
+            ),
+            (
+                DataType::Timestamp(TimestampType::new(6).unwrap()),
+                JAVA_TIMESTAMP_MICROS_V1,
+                JAVA_TIMESTAMP_MICROS_V2,
+                Datum::Timestamp {
+                    millis: -1,
+                    nanos: 999_000,
+                },
+                Datum::Timestamp {
+                    millis: -1,
+                    nanos: 999_500,
+                },
+                selection([1, 2, 4]),
+            ),
+            (
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(3).unwrap()),
+                JAVA_TIMESTAMP_MILLIS_V1,
+                JAVA_TIMESTAMP_MILLIS_V2,
+                Datum::LocalZonedTimestamp {
+                    millis: 1_700_000_000_123,
+                    nanos: 0,
+                },
+                Datum::LocalZonedTimestamp {
+                    millis: 1_700_000_000_123,
+                    nanos: 1,
+                },
+                selection([0, 2, 3, 4]),
+            ),
+            (
+                DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(6).unwrap()),
+                JAVA_TIMESTAMP_MICROS_V1,
+                JAVA_TIMESTAMP_MICROS_V2,
+                Datum::LocalZonedTimestamp {
+                    millis: 1_700_000_000_123,
+                    nanos: 456_000,
+                },
+                Datum::LocalZonedTimestamp {
+                    millis: 1_700_000_000_123,
+                    nanos: 456_001,
+                },
+                selection([0, 2, 3, 4]),
+            ),
+        ];
+
+        for (data_type, v1, v2, exact, finer, expected_not_eq) in cases {
+            for payload in [v1, v2] {
+                let reader =
+                    BitmapFileIndexReader::try_new(data_type.clone(), bytes(payload)).unwrap();
+                assert_eq!(
+                    reader
+                        .try_evaluate(
+                            &data_type,
+                            PredicateOperator::NotEq,
+                            std::slice::from_ref(&finer)
+                        )
+                        .unwrap(),
+                    FileIndexResult::Remain
+                );
+                assert_eq!(
+                    reader
+                        .try_evaluate(
+                            &data_type,
+                            PredicateOperator::NotIn,
+                            &[exact.clone(), finer.clone()],
+                        )
+                        .unwrap(),
+                    FileIndexResult::Remain
+                );
+                assert_eq!(
+                    reader
+                        .try_evaluate(
+                            &data_type,
+                            PredicateOperator::NotEq,
+                            std::slice::from_ref(&exact)
+                        )
+                        .unwrap(),
+                    expected_not_eq
+                );
+            }
+        }
+
+        // Out-of-range nanos still error in try_evaluate and fail open in evaluate.
+        let ts6 = DataType::Timestamp(TimestampType::new(6).unwrap());
+        let reader =
+            BitmapFileIndexReader::try_new(ts6.clone(), bytes(JAVA_TIMESTAMP_MICROS_V2)).unwrap();
+        for nanos in [-1, 1_000_000] {
+            let invalid = [Datum::Timestamp { millis: 0, nanos }];
+            assert!(matches!(
+                reader.try_evaluate(&ts6, PredicateOperator::NotEq, &invalid),
+                Err(Error::DataInvalid { .. })
+            ));
+            assert_eq!(
+                evaluate(&reader, &ts6, PredicateOperator::NotEq, &invalid),
+                FileIndexResult::Remain
+            );
+        }
     }
 }

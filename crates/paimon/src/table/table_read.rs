@@ -814,6 +814,36 @@ fn blob_reads_per_worker(configured: Option<usize>, workers: usize) -> usize {
     }
 }
 
+// A sparse batch can concentrate many independent reads in just a few splits.
+// Divide spare slots equally without reducing the normal per-worker allowance.
+fn sparse_blob_reads_per_worker(workers: usize, cpus: usize) -> usize {
+    let total = cpus
+        .saturating_mul(DEFAULT_BLOB_READ_PARALLELISM)
+        .min(MAX_TOTAL_BLOB_READS);
+    blob_reads_per_worker(None, workers).max(total / workers)
+}
+
+fn is_sparse_blob_split(split: &DataSplit) -> bool {
+    let Some(ranges) = split.row_ranges() else {
+        return false;
+    };
+    if ranges.len() <= DEFAULT_BLOB_READ_PARALLELISM
+        || split.is_streaming()
+        || split.diff_before.is_some()
+        || !split
+            .data_files()
+            .iter()
+            .any(|file| file.file_name.ends_with(".blob"))
+    {
+        return false;
+    }
+    // Dense selections also have many ranges, but nearby entries are merged
+    // into larger reads. Keep the usual budget when selected rows outnumber gaps.
+    let span = i128::from(ranges[ranges.len() - 1].to()) - i128::from(ranges[0].from()) + 1;
+    let selected: i128 = ranges.iter().map(|r| i128::from(r.count())).sum();
+    selected * 2 < span
+}
+
 // A projected BLOB can be entirely absent from these splits. Conversely, a
 // reused scan plan can include dedicated files for other BLOB columns.
 fn may_read_blob_ranges(
@@ -1022,11 +1052,11 @@ impl<'a> PaimonTableRead<'a> {
                 && super::read_execution::blob_budget_applies_to_splits(&splits, budget)
         });
         let output_budget_active = blob_output_budget.is_some();
-        let file_groups = if options.data_evolution_enabled()
+        let independent_reads = options.data_evolution_enabled()
             && !self.budget_split_output
             && !self.update_read
-            && !budget.has_resources()
-        {
+            && !budget.has_resources();
+        let file_groups = if independent_reads {
             super::read_execution::independent_file_groups(
                 &splits,
                 parallelism,
@@ -1049,7 +1079,14 @@ impl<'a> PaimonTableRead<'a> {
         };
         let target =
             self.descriptor_batch_target(&options, &splits, workers, &budget, include_row_kind)?;
-        let factory = self.execution_factory(include_row_kind, budget, workers);
+        // The output budget only applies to payload reads without a row limit.
+        let allow_sparse_blob = independent_reads
+            && output_budget_active
+            && !include_row_kind
+            && !resolves_views
+            && self.blob_parallelism.is_none()
+            && workers < MAX_TOTAL_BLOB_READS / DEFAULT_BLOB_READ_PARALLELISM;
+        let factory = self.execution_factory(include_row_kind, budget, workers, allow_sparse_blob);
         let stream = match file_groups {
             Some(groups) => super::read_execution::execute_file_groups(
                 groups,
@@ -1108,6 +1145,7 @@ impl<'a> PaimonTableRead<'a> {
         include_row_kind: bool,
         budget: Arc<ReadBudget>,
         workers: usize,
+        allow_sparse_blob: bool,
     ) -> super::read_execution::SplitReader {
         let pool = (self.budget_split_output && workers > 1).then(ReadBudget::split_output_pool);
         // The returned streams own their table/configuration; neither this
@@ -1120,6 +1158,11 @@ impl<'a> PaimonTableRead<'a> {
         let data_file_read_timing = self.data_file_read_timing.clone();
         let update_read = self.update_read;
         let blob_parallelism = blob_reads_per_worker(self.blob_parallelism, workers);
+        // Detect available CPUs once, only if a split can use the spare slots.
+        let sparse_parallelism = std::sync::LazyLock::new(move || {
+            let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+            sparse_blob_reads_per_worker(workers, cpus)
+        });
         // Readers can open indexes even without a projected BLOB. When the
         // workers outnumber request slots, they must borrow slots on demand.
         let shared_blob_limiter = self
@@ -1131,6 +1174,11 @@ impl<'a> PaimonTableRead<'a> {
         #[cfg(feature = "internal-api")]
         let shared_files = self.shared_files.clone();
         Arc::new(move |splits, limit| {
+            let blob_parallelism = if allow_sparse_blob && splits.iter().any(is_sparse_blob_split) {
+                *sparse_parallelism
+            } else {
+                blob_parallelism
+            };
             let split_budget = pool
                 .as_ref()
                 .map(|pool| Arc::new(budget.for_split(Arc::clone(pool))));
@@ -3471,6 +3519,43 @@ pub(super) mod tests {
                 .contains("read failed"));
             assert!(output.next().await.is_none());
         }
+    }
+
+    #[test]
+    fn sparse_blob_reads_use_spare_slots_within_the_read_limit() {
+        assert_eq!(sparse_blob_reads_per_worker(1, 8), 64);
+        assert_eq!(sparse_blob_reads_per_worker(2, 8), 32);
+        assert_eq!(sparse_blob_reads_per_worker(6, 8), 10);
+        assert_eq!(sparse_blob_reads_per_worker(2, 1), 8);
+        for workers in 1..=MAX_TOTAL_BLOB_READS {
+            for cpus in [1, 2, 4, 8, usize::MAX] {
+                let slots = sparse_blob_reads_per_worker(workers, cpus);
+                assert!(slots >= blob_reads_per_worker(None, workers));
+                assert!(slots * workers <= MAX_TOTAL_BLOB_READS);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_blob_reads_require_many_ranges_and_a_blob_file() {
+        let selected = |name: &str, count: i64, width: i64| {
+            let mut data = file(name, 0, None);
+            data.row_count = 100;
+            let ranges = (0..count)
+                .map(|i| crate::RowRange::new(4 * i, 4 * i + width - 1))
+                .collect();
+            split(vec![data], false).with_selected_row_ranges(ranges)
+        };
+        assert!(!is_sparse_blob_split(&split(
+            vec![file("data.blob", 0, None)],
+            false
+        )));
+        assert!(!is_sparse_blob_split(&selected("data.blob", 1, 1)));
+        assert!(!is_sparse_blob_split(&selected("data.blob", 8, 1)));
+        assert!(!is_sparse_blob_split(&selected("data.parquet", 9, 1)));
+        assert!(is_sparse_blob_split(&selected("data.blob", 9, 1)));
+        // Many short gaps can still cover most rows in a file.
+        assert!(!is_sparse_blob_split(&selected("data.blob", 9, 3)));
     }
 
     #[test]

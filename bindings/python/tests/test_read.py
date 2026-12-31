@@ -949,6 +949,29 @@ def test_chunk_shuffle_reads_split_local_ranges_across_files():
         assert sorted(value for chunk in chunks for value in chunk) == [1, 2, 3, 4]
 
 
+def test_lookup_needs_projectable_global_ids(tmp_path):
+    table = _make_append_position_table(str(tmp_path), row_tracking=True)
+    split = table.new_read_builder().new_scan().plan().splits()[0]
+    index = RowIdReadIndex([split])
+    assert index.supports_lookup()
+    assert index.position_count() == 3
+    assert RowIdReadIndex([]).supports_lookup()
+    restore, (raw,) = split.__reduce__()
+    payload = json.loads(raw)
+    untracked = json.loads(raw)
+    del untracked["data_files"][0]["_FIRST_ROW_ID"]
+    mixed = [split, restore(json.dumps(untracked).encode())]
+    assert not RowIdReadIndex(mixed).supports_lookup()
+    payload["query_auth_required"] = True
+    for grant in ({}, {"filter": ["id > 0"]}, {"columnMasking": {"value": "NULL"}},
+                  {"columnMasking": {"_ROW_ID": "NULL"}}):
+        payload["query_auth_response"] = grant
+        protected = restore(json.dumps(payload).encode())
+        assert protected.auth_result() is not None
+        assert not RowIdReadIndex([protected]).supports_lookup()
+        assert not RowIdReadIndex(Plan(split.snapshot_id(), [split, protected])).supports_lookup()
+
+
 def test_index_captured_row_id_selections():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = SQLContext()
@@ -1041,7 +1064,9 @@ def test_index_captured_row_id_selections():
         assert rows.column("id").to_pylist() == [1, 4]
         assert len(index.select(pa.array([2]))) == 1
 
+        assert index.supports_lookup()
         overlap = RowIdReadIndex(splits * 2)
+        assert overlap.supports_lookup()
         assert overlap.position_count() is None
         assert len(overlap.select(pa.array([3]))) == 2
         with pytest.raises(IndexError):
@@ -1055,7 +1080,9 @@ def test_index_captured_row_id_selections():
             {"path": "dv/idx-0", "offset": 4, "length": 20, "cardinality": 1}
         ] + [None] * (len(payload["data_files"]) - 1)
         deleted = RowIdReadIndex(Plan(plan.snapshot_id(), [cls(json.dumps(payload).encode())]))
-        assert pickle.loads(pickle.dumps(deleted)).position_count() is None
+        restored = pickle.loads(pickle.dumps(deleted))
+        assert restored.supports_lookup()
+        assert restored.position_count() is None
 
 
 def test_indexed_read_checks_membership_before_opening_data_files(tmp_path):
@@ -2915,6 +2942,10 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_append_position_table(warehouse, row_tracking)
         builder = table.new_read_builder().with_projection(["id"])
+        if not row_tracking:
+            assert not RowIdReadIndex(builder.new_scan().plan()).supports_lookup()
+            sliced = builder.new_scan().with_row_position_slice(2, 7).plan()
+            assert not RowIdReadIndex(sliced).supports_lookup()
 
         for start, end, expected in (
             (0, 1, [0]),

@@ -174,7 +174,7 @@ impl TableFunctionImpl for HybridSearchFunction {
 }
 
 #[derive(Debug)]
-struct HybridSearchTableProvider {
+pub(crate) struct HybridSearchTableProvider {
     inner: PaimonTableProvider,
     schema: ArrowSchemaRef,
     routes: Vec<HybridSearchRoute>,
@@ -183,6 +183,10 @@ struct HybridSearchTableProvider {
 }
 
 impl HybridSearchTableProvider {
+    pub(crate) fn table(&self) -> &Table {
+        self.inner.table()
+    }
+
     fn try_new(
         inner: PaimonTableProvider,
         routes: Vec<HybridSearchRoute>,
