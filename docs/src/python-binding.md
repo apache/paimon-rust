@@ -357,13 +357,17 @@ if plan is not None:
 resolves to no snapshot, while `new_stream_scan()` resolves its start at the
 first plan, so snapshot 5 may also be the next commit or an expired one.
 
-For append and Data Evolution tables, select half-open row positions or one
-balanced shard on a scan:
+For ordinary append and Data Evolution tables, select a half-open range of
+row positions or a balanced shard.
 
 ```python
 plan = rb.new_scan().with_row_position_slice(10, 20).plan()
-plan = rb.new_scan().with_row_position_shard(1, 4).plan()
+plan = rb.new_scan().with_shard(1, 4, balanced=True).plan()
 ```
+
+By default, `with_shard` uses file names or buckets. Primary-key tables keep
+that behavior even with `balanced=True`. Configure `with_chunk_shuffle` before
+`with_shard` to distribute whole shuffled chunks.
 
 For ordinary append tables, positions follow the final stats-pruned split and
 file order. Row-tracked tables encode selected stable row IDs; tables without

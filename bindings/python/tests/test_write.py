@@ -87,14 +87,11 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
         builder.new_commit().commit(writer.prepare_commit())
     finally:
         writer.close()
-    entry, = table.read_snapshot_entries(table.latest_snapshot())
     split, = table.new_read_builder().new_scan().plan().splits()
     file, = split.data_files()
-    for resolved in [entry.file, file]:
-        assert resolved.physical_columns == ["id", "v", "_SPARSE_UPDATE"]
-        assert resolved.write_cols is None
-        assert [field["name"] for field in resolved.key_stats.fields] == ["id"]
-    assert file.value_stats_cols == entry.file.value_stats_cols
+    assert file.physical_columns == ["id", "v", "_SPARSE_UPDATE"]
+    assert file.write_cols is None
+    assert [field["name"] for field in file.key_stats.fields] == ["id"]
     assert [field.name() for field in table.schema().fields()] == ["id", "v"]
 
 

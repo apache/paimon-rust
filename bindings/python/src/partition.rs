@@ -16,13 +16,9 @@
 // under the License.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use paimon::spec::PartitionEntry;
-use paimon::table::internal::SplitPartitions;
 use paimon::table::PartitionStat;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
 
 #[pyclass(name = "PartitionStat", module = "pypaimon_rust")]
 pub struct PyPartitionStat {
@@ -51,59 +47,5 @@ impl PyPartitionStat {
 
     fn total_size_bytes(&self) -> u64 {
         self.inner.total_size_bytes
-    }
-}
-
-/// A binary partition row and physical file statistics from a batch scan.
-#[pyclass(name = "PartitionEntry", module = "pypaimon_rust", frozen)]
-pub struct PyPartitionEntry {
-    pub(crate) inner: PartitionEntry,
-    pub(crate) partitions: Arc<SplitPartitions>,
-}
-
-#[pymethods]
-impl PyPartitionEntry {
-    #[getter]
-    fn partition<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-        PyBytes::new(py, &self.inner.partition.to_serialized_bytes())
-    }
-
-    /// Named partition values in schema order.
-    #[getter]
-    fn spec<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let spec = PyDict::new(py);
-        for (key, value) in self
-            .partitions
-            .values(&self.inner.partition)
-            .map_err(crate::error::to_py_err)?
-        {
-            spec.set_item(key, value)?;
-        }
-        Ok(spec)
-    }
-
-    #[getter]
-    fn record_count(&self) -> i64 {
-        self.inner.record_count
-    }
-
-    #[getter]
-    fn file_size_in_bytes(&self) -> i64 {
-        self.inner.file_size_in_bytes
-    }
-
-    #[getter]
-    fn file_count(&self) -> i64 {
-        self.inner.file_count
-    }
-
-    #[getter]
-    fn last_file_creation_time(&self) -> i64 {
-        self.inner.last_file_creation_time.unwrap_or(0)
-    }
-
-    #[getter]
-    fn total_buckets(&self) -> i32 {
-        self.inner.total_buckets
     }
 }

@@ -41,7 +41,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     for values in ['(1, 10), (2, 20)', '(3, 30)']:
         context.sql('INSERT INTO paimon.planned_shards.t (id, value) VALUES ' + values)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('planned_shards.t')
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     with pytest.raises(ValueError, match="upsert_key 'id' is not in input data"):
         table.new_batch_write_builder().new_update().with_update_type(['value']).upsert_by_key(
             pa.table({"value": pa.array([7], type=pa.int32())}), ['id'])
@@ -219,7 +219,7 @@ def test_arrow_row_id_deletes_preserve_captured_bucket_vectors(tmp_path, stream)
 
     # Keep the legacy sequence input and seed a DV for a different anchor.
     commit(delete(builder.new_update(), [0], 40), 40)
-    plan = table.new_read_builder().new_scan().plan_all()
+    plan = table.new_read_builder().new_scan().plan(all_files=True)
     groups = RowIdPlan(plan).groups()
     selected = Plan(plan.snapshot_id(), [split for first, _, split in groups if first >= 2])
     update = builder.new_update().with_plan(selected)
@@ -257,7 +257,7 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
     context.sql('INSERT INTO paimon.delete_inputs.t (id) VALUES (10)')
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('delete_inputs.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
-    update = builder.new_update().with_plan(table.new_read_builder().new_scan().plan_all())
+    update = builder.new_update().with_plan(table.new_read_builder().new_scan().plan(all_files=True))
     options = {'commit_identifier': 7} if stream else {}
 
     for empty in [[], pa.array([], type=pa.int8()), pa.chunked_array([], type=pa.uint64())]:
@@ -1732,7 +1732,7 @@ def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_pa
     builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
     builder.for_update()
     plan = builder.new_scan().plan()
-    assert builder.new_scan().plan_all().snapshot().id() == plan.snapshot_id()
+    assert builder.new_scan().plan(all_files=True).snapshot().id() == plan.snapshot_id()
     with pytest.raises(ValueError, match="snapshot scan"):
         builder.new_incremental_scan(0, 1)
     with pytest.raises(ValueError, match="snapshot scan"):
