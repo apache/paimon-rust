@@ -24,6 +24,14 @@ use paimon::spec::BlobViewStruct;
 use paimon_datafusion::SQLContext;
 
 async fn setup(pk: bool) -> (tempfile::TempDir, SQLContext) {
+    setup_with_rows(pk, false, "(1, 'Alice', X'616C696365'), (2, 'Bob', NULL)").await
+}
+
+async fn setup_with_rows(
+    pk: bool,
+    deletion_vectors: bool,
+    rows: &str,
+) -> (tempfile::TempDir, SQLContext) {
     let (root, ctx) = setup_sql_context().await;
     exec(
         &ctx,
@@ -33,8 +41,7 @@ async fn setup(pk: bool) -> (tempfile::TempDir, SQLContext) {
     .await;
     exec(
         &ctx,
-        "INSERT INTO paimon.test_db.src (id, name, picture)
-                VALUES (1, 'Alice', X'616C696365'), (2, 'Bob', NULL)",
+        &format!("INSERT INTO paimon.test_db.src (id, name, picture) VALUES {rows}"),
     )
     .await;
     if pk {
@@ -47,9 +54,9 @@ async fn setup(pk: bool) -> (tempfile::TempDir, SQLContext) {
     } else {
         exec(
             &ctx,
-            "CREATE TABLE paimon.test_db.v (id INT, name STRING, picture BLOB)
+            &format!("CREATE TABLE paimon.test_db.v (id INT, name STRING, picture BLOB)
                     WITH ('data-evolution.enabled' = 'true', 'row-tracking.enabled' = 'true',
-                          'blob-view-field' = 'picture')",
+                          'deletion-vectors.enabled' = '{deletion_vectors}', 'blob-view-field' = 'picture')"),
         )
         .await;
     }
@@ -85,6 +92,85 @@ async fn assert_reference(ctx: &SQLContext, id: i32) {
     assert_eq!(reference.field_id(), 2);
     assert_eq!(reference.row_id(), i64::from(id) - 1);
     exec(ctx, "RESET 'paimon.blob-view.resolve.enabled'").await;
+}
+
+#[tokio::test]
+async fn evolution_merge_preserves_references_omitted_by_another_clause() {
+    let (_root, ctx) = setup_with_rows(
+        false,
+        false,
+        "(1, 'Alice', X'41'), (2, 'Bob', NULL), (3, 'Carol', X'43')",
+    )
+    .await;
+    assert_eq!(
+        common::row_count(&ctx, "SELECT * FROM paimon.test_db.`v$files`").await,
+        1
+    );
+    for (clear_id, name) in [(0, "first"), (3, "second")] {
+        let merge = format!(
+            "MERGE INTO paimon.test_db.v t USING (VALUES (1), (2), (3)) s(id) ON t.id = s.id
+             WHEN MATCHED AND s.id = {clear_id} AND t.picture IS NOT NULL THEN UPDATE SET picture = NULL
+             WHEN MATCHED THEN UPDATE SET name = '{name}'"
+        );
+        assert_eq!(dml_count(&ctx, &merge).await, 3);
+        assert_reference(&ctx, 1).await;
+        assert_reference(&ctx, 2).await;
+        assert_eq!(
+            collect_id_name(&ctx, "SELECT id, name FROM paimon.test_db.v").await,
+            [(1, name.into()), (2, name.into()), (3, "first".into())]
+        );
+    }
+    exec(&ctx, "SET 'paimon.blob-view.resolve.enabled' = 'false'").await;
+    assert_eq!(
+        collect_id_name(
+            &ctx,
+            "SELECT id, name FROM paimon.test_db.v WHERE picture IS NULL"
+        )
+        .await,
+        [(3, "first".into())]
+    );
+}
+
+#[tokio::test]
+async fn evolution_merge_aborts_staged_name_update_when_blob_view_writer_fails() {
+    let (root, ctx) = setup(false).await;
+    let rows = "SELECT id, name FROM paimon.test_db.v";
+    let snapshots = "SELECT snapshot_id FROM paimon.test_db.`v$snapshots` ORDER BY snapshot_id";
+    let before = collect_id_name(&ctx, rows).await;
+    let before_snapshots = ctx.sql(snapshots).await.unwrap().collect().await.unwrap();
+    let files = common::files_under(root.path());
+
+    // The name writer stages first. The picture writer rejects the bytes during prepare_commit.
+    common::assert_sql_error(
+        &ctx,
+        "MERGE INTO paimon.test_db.v t USING (VALUES (1), (2)) s(id) ON t.id = s.id
+         WHEN MATCHED AND s.id = 1 THEN UPDATE SET name = 'changed'
+         WHEN MATCHED THEN UPDATE SET picture = X'deadbeef'",
+        "blob-view-field 'picture': requires a serialized BlobViewStruct",
+    )
+    .await;
+    assert_eq!(collect_id_name(&ctx, rows).await, before);
+    assert_reference(&ctx, 1).await;
+    assert_reference(&ctx, 2).await;
+    assert_eq!(
+        ctx.sql(snapshots).await.unwrap().collect().await.unwrap(),
+        before_snapshots
+    );
+    assert_eq!(common::files_under(root.path()), files);
+}
+
+#[tokio::test]
+async fn evolution_merge_identity_update_consumes_match_before_delete() {
+    let (_root, ctx) = setup_with_rows(false, true, "(1, 'Alice', X'41'), (2, 'Bob', NULL)").await;
+    let merge = "MERGE INTO paimon.test_db.v t USING (VALUES (1), (2)) s(id) ON t.id = s.id
+                 WHEN MATCHED AND s.id = 2 THEN UPDATE SET picture = t.picture
+                 WHEN MATCHED THEN DELETE";
+    assert_eq!(dml_count(&ctx, merge).await, 2);
+    assert_eq!(
+        collect_id_name(&ctx, "SELECT id, name FROM paimon.test_db.v").await,
+        [(2, "Bob".into())]
+    );
+    assert_reference(&ctx, 2).await;
 }
 
 #[tokio::test]
