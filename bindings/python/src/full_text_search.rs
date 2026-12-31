@@ -65,6 +65,27 @@ impl PyFullTextSearchBuilder {
 
 #[pymethods]
 impl PyFullTextSearchBuilder {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        let builder = slf.borrow();
+        SearchSource::new(
+            &builder.table,
+            &builder.origin,
+            FullTextSearchState::capture(&builder.inner),
+        )
+        .reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<FullTextSearchState> = SearchSource::restore(table, state)?;
+        let inner = source.config.bind(&source.table).into_owned();
+        Ok(Self {
+            table: source.table,
+            origin: source.origin,
+            inner,
+        })
+    }
+
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -138,7 +159,7 @@ impl PyFullTextSearchBuilder {
             inner: self.inner.new_read().map_err(to_py_err)?,
         })
     }
-    fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
+    pub(crate) fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
         py.detach(|| runtime().block_on(self.inner.execute()))
             .map(PyGlobalIndexResult::new)
             .map_err(to_py_err)

@@ -30,7 +30,7 @@ use paimon::table::{
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -84,10 +84,28 @@ impl PyHybridSearchRanker {
     fn rank(
         &self,
         py: Python<'_>,
-        results: Vec<PyRef<'_, PyHybridSearchWeightedResult>>,
+        results: Vec<Bound<'_, PyAny>>,
         limit: usize,
     ) -> PyResult<PyGlobalIndexResult> {
-        let results: Vec<_> = results.iter().map(|result| result.inner.clone()).collect();
+        let results = results
+            .iter()
+            .map(|item| {
+                if let Ok(route) = item.cast::<PyHybridSearchRouteResult>() {
+                    let route = route.borrow();
+                    HybridSearchWeightedResult::new(
+                        route.inner.result().clone(),
+                        route.inner.route().weight(),
+                    )
+                    .map_err(to_py_err)
+                } else {
+                    Ok(item
+                        .cast::<PyHybridSearchWeightedResult>()?
+                        .borrow()
+                        .inner
+                        .clone())
+                }
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         py.detach(|| self.inner.rank(&results, limit))
             .map(PyGlobalIndexResult::new)
             .map_err(to_py_err)
@@ -102,6 +120,28 @@ pub struct PyHybridSearchRoute {
 
 #[pymethods]
 impl PyHybridSearchRoute {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let route = slf.borrow();
+        let py = slf.py();
+        let query = match route.inner.kind() {
+            HybridSearchRouteKind::Vector => route.vector_value().into_pyobject(py)?.into_any(),
+            HybridSearchRouteKind::FullText => {
+                route.full_text_query().into_pyobject(py)?.into_any()
+            }
+        };
+        let args = (
+            route.field_name(),
+            query,
+            route.limit(),
+            route.weight(),
+            route.options(),
+        );
+        Ok((
+            slf.get_type().getattr(route.kind())?.unbind(),
+            args.into_pyobject(py)?.unbind(),
+        ))
+    }
+
     #[staticmethod]
     #[pyo3(signature = (field_name, vector, limit, weight=1.0, options=None))]
     fn vector(
@@ -177,7 +217,8 @@ impl PyHybridSearchRoute {
 /// A core-owned route sharing the snapshot captured by route_builders().
 #[pyclass(name = "HybridSearchRouteBuilder", module = "pypaimon_rust", frozen)]
 pub struct PyHybridSearchRouteBuilder {
-    inner: HybridSearchRouteBuilder,
+    route: HybridSearchRoute,
+    snapshot: Option<Snapshot>,
     search_builder: Py<PyAny>,
 }
 
@@ -200,7 +241,8 @@ impl PyHybridSearchRouteBuilder {
             .into_any(),
         };
         Ok(Self {
-            inner,
+            route: inner.route().clone(),
+            snapshot: inner.snapshot().cloned(),
             search_builder,
         })
     }
@@ -208,14 +250,49 @@ impl PyHybridSearchRouteBuilder {
 
 #[pymethods]
 impl PyHybridSearchRouteBuilder {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let route = slf.borrow();
+        let args = (
+            route.route(),
+            route.snapshot(),
+            route.search_builder(slf.py()),
+        );
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            args.into_pyobject(slf.py())?.unbind(),
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (route, snapshot, builder))]
+    fn _restore(
+        route: &PyHybridSearchRoute,
+        snapshot: Option<&PySnapshot>,
+        builder: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        match route.inner.kind() {
+            HybridSearchRouteKind::Vector => {
+                builder.cast::<PyVectorSearchBuilder>()?;
+            }
+            HybridSearchRouteKind::FullText => {
+                builder.cast::<PyFullTextSearchBuilder>()?;
+            }
+        }
+        Ok(Self {
+            route: route.inner.clone(),
+            snapshot: snapshot.map(|s| s.inner.clone()),
+            search_builder: builder.clone().unbind(),
+        })
+    }
+
     fn route(&self) -> PyHybridSearchRoute {
         PyHybridSearchRoute {
-            inner: self.inner.route().clone(),
+            inner: self.route.clone(),
         }
     }
 
     fn snapshot(&self) -> Option<PySnapshot> {
-        self.inner.snapshot().cloned().map(PySnapshot::new)
+        self.snapshot.clone().map(PySnapshot::new)
     }
 
     fn search_builder(&self, py: Python<'_>) -> Py<PyAny> {
@@ -223,9 +300,17 @@ impl PyHybridSearchRouteBuilder {
     }
 
     fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
-        py.detach(|| runtime().block_on(self.inner.execute()))
-            .map(PyGlobalIndexResult::new)
-            .map_err(to_py_err)
+        let builder = self.search_builder.bind(py);
+        match self.route.kind() {
+            HybridSearchRouteKind::Vector => builder
+                .cast::<PyVectorSearchBuilder>()?
+                .borrow()
+                .execute(py),
+            HybridSearchRouteKind::FullText => builder
+                .cast::<PyFullTextSearchBuilder>()?
+                .borrow()
+                .execute(py),
+        }
     }
 }
 
@@ -236,6 +321,16 @@ pub struct PyHybridSearchRouteResult {
 
 #[pymethods]
 impl PyHybridSearchRouteResult {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let item = slf.borrow();
+        Ok((
+            slf.get_type().into_any().unbind(),
+            (item.route(), item.result())
+                .into_pyobject(slf.py())?
+                .unbind(),
+        ))
+    }
+
     #[new]
     fn new(route: &PyHybridSearchRoute, result: &PyGlobalIndexResult) -> PyResult<Self> {
         HybridSearchRouteResult::new(route.inner.clone(), result.current(None)?.into_owned())
@@ -435,10 +530,7 @@ impl PyHybridSearchBuilder {
         route_builder: &PyHybridSearchRouteBuilder,
         result: &PyGlobalIndexResult,
     ) -> PyResult<PyHybridSearchRouteResult> {
-        self.builder()
-            .to_route_result(&route_builder.inner, result.current(None)?.into_owned())
-            .map(|inner| PyHybridSearchRouteResult { inner })
-            .map_err(to_py_err)
+        PyHybridSearchRouteResult::new(&route_builder.route(), result)
     }
 
     fn rank(

@@ -160,6 +160,10 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<table::PySchemaManager>()?;
+    m.add_class::<table::metadata::PyTagManager>()?;
+    m.add_class::<table::metadata::PySnapshotManager>()?;
+    m.add_class::<table::metadata::PySnapshotCommit>()?;
+    m.add_class::<table::metadata::PyBranchManager>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
     m.add_class::<changelog::PyChangelogManager>()?;

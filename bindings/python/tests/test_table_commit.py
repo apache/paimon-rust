@@ -1152,3 +1152,72 @@ def test_prepared_snapshot_requires_writable_file_store(tmp_path, options, reaso
     view = table.copy_with_resolved_schema(json.dumps(schema))
     with pytest.raises(NotImplementedError, match=reason):
         view.commit_snapshot(None, table.latest_snapshot())
+
+
+def test_pickle_write_configuration(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    _append(table, [1, 2], [0, 1])
+    batch = table.new_batch_write_builder().with_commit_user("batch").with_overwrite({"pt": 1})
+    worker = pickle.loads(pickle.dumps(batch))
+    assert worker.commit_user() == "batch"
+    worker.new_commit().commit(_prepare(worker, [3], [1]))
+    assert _rows(table) == [1, 3]
+    stream = table.new_stream_write_builder().with_commit_user("stream")
+    assert pickle.loads(pickle.dumps(stream)).commit_user() == "stream"
+
+
+def test_fixed_builder_pickle_preserves_explicit_bucket_plan(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, pt INT, PRIMARY KEY (id, pt))
+            PARTITIONED BY (pt) WITH ('bucket' = '-2', 'postpone.default-bucket-num' = '3')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    builder = table.new_postpone_fixed_bucket_write_builder().with_commit_user("fixed")
+    plan = pa.record_batch([pa.array([1], type=pa.int32()), pa.array([7], type=pa.int32())],
+                           names=["pt", "total_buckets"])
+    builder.with_bucket_plan(plan)
+    worker = pickle.loads(pickle.dumps(builder))
+    assert worker.commit_user() == "fixed"
+    messages = _prepare(worker, [1], [1])
+    assert {message.total_buckets() for message in messages} == {7}
+    worker.new_commit().commit(messages)
+    assert _rows(table) == [1]
+
+
+def test_branch_scoped_managers_and_metadata_factories(tmp_path):
+    table = _table(tmp_path)
+    _append(table, [1], [0])
+    snapshots = table.snapshot_manager()
+    snapshot = snapshots.get_latest_snapshot()
+    assert snapshot.id() == 1
+    assert snapshots.list_snapshot_ids() == [1]
+    assert snapshots.get_snapshots_batch([1, 2])[2] is None
+    assert snapshots.read_latest_file() == "1"
+    with table.new_snapshot_commit() as publisher:
+        assert not publisher.commit(None, snapshot)
+    tags = table.tag_manager()
+    tags.create_tag(snapshot, "one")
+    assert tags.get_or_throw("one") == table.get_tag_json("one")
+    branches = table.branch_manager()
+    branches.create_branch("dev", "one")
+    _append(table, [2], [1])
+    ids = table.snapshot_manager(factory=lambda s: s.id())
+    assert ids.list_snapshots() == [1, 2]
+    assert ids.copy_with_branch("dev").list_snapshots() == [1]
+    schema = table.schema_manager(factory=lambda s: s.to_json())
+    assert schema.copy_with_branch("dev").latest() == schema.get_schema(0)
+    consumers = table.consumer_manager()
+    consumers.with_branch("dev").reset_consumer("job", 2)
+    assert consumers.consumer("job") is None
+    dev = consumers.with_branch("dev")
+    assert dev.consumer("job") == 2
+    assert dev.with_branch("dev").consumer("job") == 2
+    consumers.reset_consumer("job", 5)
+    assert dev.with_branch(None).consumer("job") == 5
+    logs = table.changelog_manager(factory=lambda s: s.id())
+    logs.commit_changelog(snapshot, 1)
+    assert list(logs.changelogs()) == [1]
+    assert logs.try_get_changelog(1) == 1
+    with pytest.raises(FileNotFoundError):
+        logs.try_get_changelog(2)

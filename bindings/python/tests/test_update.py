@@ -80,7 +80,12 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         restored = pickle.loads(pickle.dumps(worker))
         with pytest.raises(ValueError, match="different table, branch or schema"):
             other.new_batch_write_builder().new_update().with_plan(restored)
-        table.new_batch_write_builder().new_update().with_plan(restored)
+        builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+        worker_update = builder.new_update(update_cols=["value"]).with_plan(restored)
+        transported = pickle.loads(pickle.dumps(worker_update))
+        assert transported.update_columns == ["value"]
+        with pytest.raises(ValueError, match="with_plan"):
+            transported.upsert_by_key(pa.table({}), ["id"])
     assert len(routing) == 2
     assert routing.bucket_count() == 1
     assert plan.stats().manifest_entries_read > 0
@@ -750,6 +755,25 @@ def update_rows_table(tmp_path):
     context.sql("INSERT INTO paimon.rows.t (id, name, v) VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)")
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('rows.t')
     return context, table
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_pickled_update_keeps_snapshot_and_projection(update_rows_table, stream, empty):
+    import pickle
+
+    context, table = update_rows_table
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update(update_cols=["v"]).with_snapshot(None if empty else table.latest_snapshot())
+    context.sql("INSERT INTO paimon.rows.t (id, name, v) VALUES (4, 'd', 4)")
+    worker = pickle.loads(pickle.dumps(update))
+    assert worker.update_columns == ["v"]
+    shard = worker.new_shard_updator(0, 1, projection=["id"])
+    try:
+        ids = [value for batch in shard.arrow_reader() for value in batch.column("id").to_pylist()]
+        assert sorted(ids) == ([] if empty else [1, 2, 3])
+    finally:
+        shard.close()
 
 
 @pytest.mark.parametrize('as_dict', [False, True])

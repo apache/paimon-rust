@@ -1676,3 +1676,21 @@ def test_read_overlapping_primary_key_results(pk_table, limit, batch_size):
         # A small union fits one batch. Two independent scans would allocate different buffers.
         assert batches[0][0].column(0).buffers()[1].address == batches[3][0].column(0).buffers()[1].address
     assert read.read_plans([]) == []
+
+
+def test_pickle_hybrid_route_preserves_live_builder(table):
+    import pickle
+    hybrid = table.new_hybrid_search_builder().add_vector_route("embedding", [1, 0], 3).with_limit(3)
+    route, = hybrid.route_builders()
+    route.search_builder().with_limit(1)
+    restored, search = pickle.loads(pickle.dumps((route, route.search_builder())))
+    assert restored.search_builder() is search
+    assert restored.snapshot().id() == route.snapshot().id()
+    assert restored.execute().row_ids() == route.execute().row_ids()
+    search.with_limit(2)
+    result = restored.execute()
+    assert len(result.row_ids()) == 2
+    scored = pickle.loads(pickle.dumps(hybrid.to_route_result(restored, result)))
+    assert scored.result().row_ids() == result.row_ids()
+    from pypaimon_rust import HybridSearchRanker
+    assert HybridSearchRanker.RRF.rank([scored], 3).row_ids() == hybrid.rank([scored]).row_ids()

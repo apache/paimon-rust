@@ -130,6 +130,27 @@ impl PyVectorSearchBuilder {
 
 #[pymethods]
 impl PyVectorSearchBuilder {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        let builder = slf.borrow();
+        SearchSource::new(
+            &builder.table,
+            &builder.origin,
+            VectorSearchState::capture(&builder.inner, false),
+        )
+        .reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<VectorSearchState> = SearchSource::restore(table, state)?;
+        let inner = source.config.bind(&source.table).into_owned();
+        Ok(Self {
+            table: source.table,
+            origin: source.origin,
+            inner,
+        })
+    }
+
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -226,7 +247,7 @@ impl PyVectorSearchBuilder {
             ),
         })
     }
-    fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
+    pub(crate) fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
         let results = py
             .detach(|| runtime().block_on(self.inner.execute()))
             .map_err(to_py_err)?;

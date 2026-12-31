@@ -20,9 +20,12 @@ use std::collections::BTreeMap;
 use pyo3::prelude::*;
 
 use crate::catalog::execute;
+use crate::table::metadata::{branch_name, convert, Factory};
 
 #[pyclass(name = "ConsumerManager", module = "pypaimon_rust")]
 pub(crate) struct PyConsumerManager {
+    pub(crate) table: std::sync::Arc<paimon::table::Table>,
+    pub(crate) factory: Factory,
     pub(crate) inner: paimon::table::ConsumerManager,
 }
 
@@ -57,7 +60,63 @@ impl PyConsumerManager {
         execute(py, self.inner.clear(Some(including), excluding))
     }
 
-    fn expire(&self, py: Python<'_>, cutoff_millis: i64) -> PyResult<()> {
-        execute(py, self.inner.expire(cutoff_millis))
+    fn expire(&self, py: Python<'_>, cutoff_millis: &Bound<'_, PyAny>) -> PyResult<()> {
+        let millis = if cutoff_millis.hasattr("timestamp")? {
+            (cutoff_millis.call_method0("timestamp")?.extract::<f64>()? * 1000.) as i64
+        } else {
+            cutoff_millis.extract()?
+        };
+        execute(py, self.inner.expire(millis))
+    }
+
+    #[pyo3(signature = (branch))]
+    fn with_branch(&self, branch: Option<&str>) -> PyResult<Self> {
+        // A switch always starts from the table root, including a return to main.
+        let inner = paimon::table::internal::consumer_manager_for_branch(
+            &self.table,
+            Some(branch_name(branch)),
+        )
+        .map_err(crate::error::to_py_err)?;
+        Ok(Self {
+            inner,
+            table: self.table.clone(),
+            factory: self.factory.clone(),
+        })
+    }
+
+    fn consumer(&self, py: Python<'_>, consumer_id: &str) -> PyResult<Py<PyAny>> {
+        convert(py, &self.factory, self.get(py, consumer_id)?)
+    }
+
+    fn reset_consumer(
+        &self,
+        py: Python<'_>,
+        consumer_id: &str,
+        consumer: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let next = if self.factory.is_some() {
+            consumer.getattr("next_snapshot")?.extract()?
+        } else {
+            consumer.extract()?
+        };
+        self.reset(py, consumer_id, next)
+    }
+
+    fn delete_consumer(&self, py: Python<'_>, consumer_id: &str) -> PyResult<()> {
+        self.delete(py, consumer_id)
+    }
+
+    fn consumers(&self, py: Python<'_>) -> PyResult<BTreeMap<String, i64>> {
+        self.list_all(py)
+    }
+
+    #[pyo3(signature = (including_pattern, excluding_pattern=None))]
+    fn clear_consumers(
+        &self,
+        py: Python<'_>,
+        including_pattern: &str,
+        excluding_pattern: Option<&str>,
+    ) -> PyResult<()> {
+        self.clear(py, including_pattern, excluding_pattern)
     }
 }
