@@ -1034,7 +1034,8 @@ def test_index_captured_row_id_selections():
         assert rows.column("id").to_pylist() == [1, 4]
         assert len(index.select(pa.array([2]))) == 1
 
-        overlap = RowIdReadIndex(splits * 2)
+        assert RowIdReadIndex.for_lookup(plan).position_count() == index.position_count()
+        overlap = RowIdReadIndex.for_lookup(splits * 2)
         assert overlap.position_count() is None
         assert len(overlap.select(pa.array([3]))) == 2
         with pytest.raises(IndexError):

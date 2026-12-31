@@ -2116,15 +2116,28 @@ pub struct PyRowIdReadIndex {
 impl PyRowIdReadIndex {
     #[new]
     fn new(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let splits = if let Ok(plan) = splits.cast::<PyPlan>() {
-            let plan = plan.try_borrow()?;
-            let data = plan.inner.splits();
-            py.detach(|| data.to_vec())
-        } else {
-            extract_splits(splits)?
-        };
-        Ok(Self {
-            inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
+        let splits = Self::capture(py, splits)?;
+        Ok(py.detach(|| Self::build(splits)))
+    }
+
+    /// Positional reads cannot reproduce scores or identify rows by masked IDs.
+    /// Filters and deletions still permit lookup after reading the visible IDs.
+    #[staticmethod]
+    fn for_lookup(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        let splits = Self::capture(py, splits)?;
+        py.detach(|| {
+            for split in &splits {
+                let auth =
+                    paimon::table::internal::split_authorization(split).map_err(to_py_err)?;
+                if split.scores().is_some()
+                    || auth
+                        .and_then(|a| a.column_masking.as_ref())
+                        .is_some_and(|m| m.contains_key("_ROW_ID"))
+                {
+                    return Ok(None);
+                }
+            }
+            Ok(Some(Self::build(splits)))
         })
     }
 
@@ -2193,6 +2206,22 @@ impl PyRowIdReadIndex {
 }
 
 impl PyRowIdReadIndex {
+    fn capture(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSplit>> {
+        if let Ok(plan) = splits.cast::<PyPlan>() {
+            let plan = plan.try_borrow()?;
+            let data = plan.inner.splits();
+            Ok(py.detach(|| data.to_vec()))
+        } else {
+            extract_splits(splits)
+        }
+    }
+
+    fn build(splits: Vec<DataSplit>) -> Self {
+        Self {
+            inner: paimon::table::RowIdReadIndex::new(splits),
+        }
+    }
+
     fn selection(&self, py: Python<'_>, ids: &Int64Array, exact: bool) -> PyResult<Vec<DataSplit>> {
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
