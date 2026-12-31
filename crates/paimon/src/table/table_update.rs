@@ -354,21 +354,27 @@ impl TableUpdate {
         batches: Vec<RecordBatch>,
         upsert_keys: Vec<String>,
     ) -> crate::Result<Vec<CommitMessage>> {
+        let mut writer = self.new_upsert(upsert_keys)?;
+        for batch in batches {
+            writer.add_batch(batch)?;
+        }
+        writer.prepare_commit().await
+    }
+
+    /// Start an incremental keyed upsert. Validate the projection and keys
+    /// before consuming the first input batch or resolving BLOB references.
+    pub fn new_upsert(&self, upsert_keys: Vec<String>) -> crate::Result<super::TableUpsert> {
         self.ensure_unplanned()?;
-        let mut writer = super::table_upsert::TableUpsert::new(
+        let mut writer = super::TableUpsert::new(
             &self.target,
             self.commit_user.clone(),
             upsert_keys,
             self.update_cols
                 .clone()
-                .filter(|columns| !columns.is_empty())
                 .unwrap_or_else(|| self.all_fields()),
         )?;
         writer.with_blob_uri_reader_factory(self.blob_uri_reader_factory.clone());
-        for batch in batches {
-            writer.add_batch(batch)?;
-        }
-        writer.prepare_commit().await
+        Ok(writer)
     }
 
     /// Prepare MERGE actions against one target snapshot. Clauses run in order,
