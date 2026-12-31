@@ -24,13 +24,12 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use paimon::spec::{BinaryTableStats, DataFileMeta, FileKind, ManifestEntry};
 use paimon::table::internal::{BucketPaths, FileColumns};
-use paimon::table::{CommitCallbackContext, CommitMessage, Table};
+use paimon::table::CommitCallbackContext;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::error::to_py_err;
 use crate::snapshot::PySnapshot;
-use crate::write::PyCommitMessage;
 
 /// Retain the shared notification and materialize only the requested fields.
 #[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
@@ -121,29 +120,10 @@ impl PyCommitCallbackContext {
     }
 }
 
-#[pyclass(
-    name = "ManifestEntry",
-    module = "pypaimon_rust",
-    frozen,
-    skip_from_py_object
-)]
-#[derive(Clone)]
+#[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
     inner: ManifestEntry,
     columns: Option<Arc<FileColumns>>,
-}
-
-pub(crate) async fn manifest_entries(
-    table: &Table,
-    entries: Vec<ManifestEntry>,
-) -> paimon::Result<Vec<PyManifestEntry>> {
-    let mut schemas = HashMap::new();
-    let mut result = Vec::with_capacity(entries.len());
-    for inner in entries {
-        let columns = FileColumns::resolve(table, inner.file().schema_id, &mut schemas).await?;
-        result.push(PyManifestEntry { inner, columns });
-    }
-    Ok(result)
 }
 
 #[pymethods]
@@ -178,15 +158,6 @@ impl PyManifestEntry {
             inner: self.inner.file().clone(),
             columns: self.columns.clone(),
         }
-    }
-
-    /// Internal v14 bridge preserves the complete file metadata for PyPaimon.
-    fn _to_commit_message(&self) -> PyCommitMessage {
-        PyCommitMessage::new(CommitMessage::new(
-            self.inner.partition().to_vec(),
-            self.inner.bucket(),
-            vec![self.inner.file().clone()],
-        ))
     }
 }
 

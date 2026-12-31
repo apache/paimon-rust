@@ -1189,24 +1189,6 @@ impl PyTableScan {
         })
     }
 
-    /// Return filtered file metadata before split packing or row selection.
-    fn plan_files(&self, py: Python<'_>) -> PyResult<PyFileScanPlan> {
-        py.detach(|| {
-            runtime().block_on(async {
-                let plan = self.file_scan()?.plan_files().await.map_err(to_py_err)?;
-                Ok(PyFileScanPlan {
-                    snapshot_id: plan.snapshot_id(),
-                    files: crate::commit_callback::manifest_entries(
-                        &self.table,
-                        plan.files().to_vec(),
-                    )
-                    .await
-                    .map_err(to_py_err)?,
-                })
-            })
-        })
-    }
-
     fn file_group_ranges(&self, py: Python<'_>) -> PyResult<Vec<(i64, i64)>> {
         py.detach(|| {
             let ranges = runtime()
@@ -1937,23 +1919,6 @@ pub struct PyPlan {
     pub(crate) inner: paimon::table::Plan,
     // Driver-side schema and authorization context. Only the plan is sent to workers.
     table: Option<Arc<Table>>,
-}
-
-#[pyclass(name = "FileScanPlan", module = "pypaimon_rust", frozen)]
-pub struct PyFileScanPlan {
-    snapshot_id: Option<i64>,
-    files: Vec<crate::commit_callback::PyManifestEntry>,
-}
-
-#[pymethods]
-impl PyFileScanPlan {
-    fn snapshot_id(&self) -> Option<i64> {
-        self.snapshot_id
-    }
-
-    fn files(&self) -> Vec<crate::commit_callback::PyManifestEntry> {
-        self.files.clone()
-    }
 }
 
 impl PyPlan {
@@ -3336,10 +3301,9 @@ assert routing.plan().snapshot_id() == 2
     }
 
     #[test]
-    fn file_planning_binding_keeps_complete_entries_and_independent_query_filters() {
+    fn file_filters_are_independent_of_limits_and_fresh_scans() {
         Python::attach(|py| {
-            // File planning below inspects two raw L0 commits, including
-            // first-row's ordinary-read exclusion of those files.
+            // Ordinary first-row reads exclude both level-zero files.
             let schema = Schema::builder()
                 .column("id", DataType::Int(IntType::new()))
                 .primary_key(["id"])
@@ -3396,15 +3360,6 @@ assert routing.plan().snapshot_id() == 2
             let mut builder = PyReadBuilder::new(Arc::clone(&table));
             builder.limit = Some(0);
             let scan = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
-            for name in ["skip_level0", "only_read_real_buckets"] {
-                let kwargs = PyDict::new(py);
-                kwargs.set_item(name, true).unwrap();
-                let error = scan
-                    .bind(py)
-                    .call_method("plan_files", (), Some(&kwargs))
-                    .unwrap_err();
-                assert!(error.is_instance_of::<pyo3::exceptions::PyTypeError>(py));
-            }
             assert_eq!(
                 scan.bind(py)
                     .call_method0("plan_all")
@@ -3414,64 +3369,31 @@ assert routing.plan().snapshot_id() == 2
                 0,
                 "plan_all retains row LIMIT"
             );
-            let files = scan.bind(py).call_method0("plan_files").unwrap();
+            scan.bind(py)
+                .call_method1("with_file_filters", (false, true))
+                .unwrap();
+            let entries = scan
+                .bind(py)
+                .call_method0("list_partition_entries")
+                .unwrap();
+            let entry = entries.get_item(0).unwrap();
             assert_eq!(
-                files
-                    .call_method0("snapshot_id")
+                entry
+                    .getattr("file_count")
                     .unwrap()
                     .extract::<i64>()
                     .unwrap(),
-                2
-            );
-            let entries = files.call_method0("files").unwrap();
-            assert_eq!(
-                entries.len().unwrap(),
                 2,
-                "metadata planning ignores row LIMIT"
+                "partition metadata ignores row LIMIT"
             );
-            let first = entries.get_item(0).unwrap();
-            assert_eq!(first.getattr("kind").unwrap().extract::<i32>().unwrap(), 0);
             assert_eq!(
-                first
+                entry
                     .getattr("total_buckets")
                     .unwrap()
                     .extract::<i32>()
                     .unwrap(),
                 1
             );
-            let file = first.getattr("file").unwrap();
-            assert_eq!(
-                file.getattr("row_count").unwrap().extract::<i64>().unwrap(),
-                1
-            );
-            assert!(file
-                .getattr("file_name")
-                .unwrap()
-                .extract::<String>()
-                .unwrap()
-                .ends_with(".parquet"));
-            let encoded = first
-                .call_method0("_to_commit_message")
-                .unwrap()
-                .call_method0("serialize")
-                .unwrap();
-            let encoded = encoded.cast::<PyBytes>().unwrap();
-            let restored = paimon::table::CommitMessage::deserialize(
-                paimon::table::COMMIT_MESSAGE_SERIALIZER_VERSION,
-                encoded.as_bytes(),
-            )
-            .unwrap();
-            let expected = py.detach(|| {
-                runtime().block_on(async {
-                    table
-                        .new_read_builder()
-                        .new_scan()
-                        .plan_files()
-                        .await
-                        .unwrap()
-                })
-            });
-            assert_eq!(restored.new_files, vec![expected.files()[0].file().clone()]);
 
             builder.limit = None;
             let scan = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
@@ -3479,29 +3401,10 @@ assert routing.plan().snapshot_id() == 2
                 scan.bind(py).call_method0("plan").unwrap().len().unwrap(),
                 0
             );
-            scan.bind(py)
-                .call_method1("with_file_filters", (false, true))
-                .unwrap();
-            assert_eq!(
-                scan.bind(py).call_method0("plan").unwrap().len().unwrap(),
-                1
-            );
-            for (skip_level0, expected_files, expected_splits) in
-                [(false, 2, 1), (true, 0, 0), (false, 2, 1)]
-            {
+            for (skip_level0, expected_splits) in [(false, 1), (true, 0), (false, 1)] {
                 scan.bind(py)
                     .call_method1("with_file_filters", (skip_level0, true))
                     .unwrap();
-                assert_eq!(
-                    scan.bind(py)
-                        .call_method0("plan_files")
-                        .unwrap()
-                        .call_method0("files")
-                        .unwrap()
-                        .len()
-                        .unwrap(),
-                    expected_files
-                );
                 assert_eq!(
                     scan.bind(py).call_method0("plan").unwrap().len().unwrap(),
                     expected_splits

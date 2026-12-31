@@ -645,7 +645,7 @@ class TableScan:
     def with_file_filters(
         self, skip_level0: Optional[bool] = None, only_read_real_buckets: Optional[bool] = None
     ) -> TableScan:
-        """Use batch scan policies for plan() and plan_files(), optionally
+        """Use batch scan policies for plan(), optionally
         overriding either filter. plan_all() always includes level zero."""
         ...
     def with_global_index_result(self, result: GlobalIndexResult) -> "TableScan":
@@ -673,15 +673,6 @@ class TableScan:
     def list_partition_entries(self) -> List["PartitionEntry"]:
         """Physical statistics for each selected partition before projection and LIMIT."""
         ...
-    def plan_files(self) -> FileScanPlan:
-        """Filtered file entries before projection, LIMIT, row selection and index refinement.
-        Without explicit file filters, includes level zero and pending buckets.
-        Requires unrestricted whole-table query authorization."""
-        ...
-
-class FileScanPlan:
-    def snapshot_id(self) -> Optional[int]: ...
-    def files(self) -> List[ManifestEntry]: ...
 
 class StreamTableScan:
     """Stateful continuous scan; checkpoint is the next snapshot to consume."""
@@ -1685,9 +1676,6 @@ class ManifestEntry:
     def total_buckets(self) -> int: ...
     @property
     def file(self) -> DataFileMeta: ...
-    def _to_commit_message(self) -> CommitMessage:
-        """Internal PyPaimon file metadata bridge; excludes the entry kind."""
-        ...
 
 class CommitCallbackContext:
     """Read-only core notification, retainable after the callback returns."""

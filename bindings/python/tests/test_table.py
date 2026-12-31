@@ -890,9 +890,9 @@ def test_pin_batch_scan_restores_tag_range_from_options_and_snapshot(branch_tabl
     restored = pickle.loads(pickle.dumps(head))
     for snapshot in (head, restored):
         builder = main.copy(options).new_read_builder().with_snapshot(snapshot)
-        scan = builder.new_scan()
-        assert len(scan.plan_files().files()) == 1
-        assert [row["id"] for batch in builder.new_read().read_arrow(scan.plan().splits())
+        splits = builder.new_scan().plan().splits()
+        assert sum(len(split.data_files()) for split in splits) == 1
+        assert [row["id"] for batch in builder.new_read().read_arrow(splits)
                 for row in batch.to_pylist()] == [2]
     earlier = main.copy(options).new_read_builder().with_snapshot(main.earliest_snapshot())
     assert not earlier.new_scan().plan().splits()
@@ -914,7 +914,7 @@ def test_pin_batch_scan_caps_delta_and_creation_time(branch_tables):
     for key in ("scan.file-creation-time-millis", "scan.creation-time-millis"):
         builder = main.copy({key: future}).new_read_builder().with_snapshot(first)
         assert not builder.new_scan().plan().splits()
-        assert not builder.new_scan().plan_files().files()
+        assert not builder.new_scan().list_partition_entries()
     assert len(main.new_read_builder().with_snapshot(first).new_scan().plan().splits()) == 1
 
 
@@ -926,11 +926,12 @@ def test_full_scan_and_window_share_the_original_table(branch_tables):
     delta = builder.new_scan()
     full = builder.with_full_scan().new_scan()
 
-    assert len(full.plan_files().files()) == 2
-    assert sorted(row["id"] for batch in builder.new_read().read_arrow(full.plan().splits())
+    splits = full.plan().splits()
+    assert sum(len(split.data_files()) for split in splits) == 2
+    assert sorted(row["id"] for batch in builder.new_read().read_arrow(splits)
                   for row in batch.to_pylist()) == [1, 2]
-    assert len(delta.plan_files().files()) == 1
-    assert len(window.new_read_builder().new_scan().plan_files().files()) == 1
+    for scan in (delta, window.new_read_builder().new_scan()):
+        assert sum(len(split.data_files()) for split in scan.plan().splits()) == 1
 
 
 def test_metadata_reads_capture_their_own_snapshot(branch_tables):
@@ -1307,9 +1308,9 @@ def test_partition_entries_follow_scan_snapshot(branch_tables):
     assert part.spec == {"dt": "blue"}
     assert part.record_count == part.file_count == 1
     assert part.file_size_in_bytes > 0 and part.last_file_creation_time > 0
-    file, = view.new_read_builder().new_scan().plan_files().files()
-    assert part.partition == file.partition
-    assert part.total_buckets == file.total_buckets
+    split, = view.new_read_builder().new_scan().plan().splits()
+    assert part.partition == split.partition_bytes()
+    assert part.total_buckets == split.total_buckets()
     builder = main.new_read_builder().with_snapshot(main.snapshots_by_id([1])[0])
     pinned, = builder.new_scan().list_partition_entries()
     assert pinned.spec == part.spec
@@ -1617,15 +1618,16 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
     assert view.new_read_builder().new_scan().plan().snapshot_id() == 2
 
 
-def test_manifest_metadata_and_file_plan_use_selected_snapshot(branch_tables):
+def test_manifests_and_splits_use_selected_snapshot(branch_tables):
     main, _, _ = branch_tables
     first = main.snapshots_by_id([1])[0]
     manifests = main.new_system_read("manifests").with_snapshot(first).read()
     assert manifests.column("num_added_files").to_pylist() == [1]
     assert manifests.column("num_deleted_files").to_pylist() == [0]
-    entry, = main.new_read_builder().with_snapshot(first).with_full_scan().new_scan().plan_files().files()
-    assert entry.file.value_stats.null_counts
-    assert len(main.new_read_builder().new_scan().plan_files().files()) == 2
+    split, = main.new_read_builder().with_snapshot(first).with_full_scan().new_scan().plan().splits()
+    file, = split.data_files()
+    assert file.value_stats.null_counts
+    assert main.new_system_read("files").read().num_rows == 2
 
 
 def test_partitioned_bucket_paths(tmp_path):
@@ -1636,15 +1638,17 @@ def test_partitioned_bucket_paths(tmp_path):
     ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b'), (2, 'plain')")
     ctx.sql("INSERT INTO paimon.default.t VALUES (3, 'a/b')")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
-    entries = table.new_read_builder().new_scan().plan_files().files()
-    parents = [table.bucket_path(entry.partition, entry.bucket) for entry in entries]
-    assert sum(path.endswith("/data/pt=a%2Fb/bucket-0") for path in parents) == 2
-    assert sum(path.endswith("/data/pt=plain/bucket-0") for path in parents) == 1
-    for entry, parent in zip(entries, parents):
-        assert table.file_io().exists(parent + "/" + entry.file.file_name)
-        relative = table.bucket_path(entry.partition, entry.bucket, relative=True)
-        assert parent == table.location() + "/" + relative
-        assert table.partition_spec(entry.partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
+    splits = table.new_read_builder().new_scan().plan().splits()
+    paths = [split.bucket_path() + "/" + file.file_name for split in splits for file in split.data_files()]
+    assert sum("/data/pt=a%2Fb/bucket-0/" in path for path in paths) == 2
+    assert sum("/data/pt=plain/bucket-0/" in path for path in paths) == 1
+    assert all(table.file_io().exists(path) for path in paths)
+    for split in splits:
+        partition, bucket = split.partition_bytes(), split.bucket()
+        assert table.bucket_path(partition, bucket) == split.bucket_path()
+        relative = table.bucket_path(partition, bucket, relative=True)
+        assert split.bucket_path() == table.location() + "/" + relative
+        assert table.partition_spec(partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
 
 
 def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
@@ -1655,23 +1659,21 @@ def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
     ctx.sql("CREATE TABLE paimon.default.dst (id INT, pt STRING)")
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     source, target = catalog.get_table("default.src"), catalog.get_table("default.dst")
-    [entry] = source.new_read_builder().new_scan().plan_files().files()
+    split, = source.new_read_builder().new_scan().plan().splits()
+    partition, bucket = split.partition_bytes(), split.bucket()
     root = "s3://bucket/warehouse//t"
     remote = Table.from_resolved_schema(root, target.schema_json())
     assert remote.bucket_path(b"", 0) == root + "/bucket-0"
     for empty in (b"", bytes(4), bytes(12)):
         assert target.partition_spec(empty) == []
-    for bad in (entry.partition, bytes(13)):
+    for bad in (partition, bytes(13)):
         with pytest.raises(ValueError, match="partitioned schema"):
             target.partition_spec(bad)
     for relative in (False, True):
         with pytest.raises(ValueError, match="partitioned schema"):
-            target.bucket_path(entry.partition, entry.bucket, relative=relative)
-        root = "s3://bucket/warehouse//t"
-    remote = Table.from_resolved_schema(root, target.schema_json())
-    assert remote.bucket_path(b"", 0) == root + "/bucket-0"
-    for empty in (b"", bytes(4), bytes(12)):
-            assert target.bucket_path(empty, entry.bucket, relative=relative).endswith("bucket-0")
+            target.bucket_path(partition, bucket, relative=relative)
+        for empty in (b"", bytes(4), bytes(12)):
+            assert target.bucket_path(empty, bucket, relative=relative).endswith("bucket-0")
 
 
 def test_unpartitioned_bucket_paths_distinguish_buckets(tmp_path):
@@ -1680,27 +1682,29 @@ def test_unpartitioned_bucket_paths_distinguish_buckets(tmp_path):
     ctx.sql("CREATE TABLE paimon.default.t (id INT, PRIMARY KEY (id)) WITH ('bucket'='2')")
     ctx.sql("INSERT INTO paimon.default.t VALUES (1), (2), (3), (4)")
     table = PaimonCatalog({"warehouse": tmp_path.as_uri()}).get_table("default.t")
-    entries = table.new_read_builder().new_scan().plan_files().files()
-    assert {entry.bucket for entry in entries} == {0, 1}
-    for entry in entries:
-        parent = table.bucket_path(entry.partition, entry.bucket)
+    splits = table.new_read_builder().new_scan().plan().splits()
+    assert {split.bucket() for split in splits} == {0, 1}
+    for split in splits:
+        partition, bucket = split.partition_bytes(), split.bucket()
+        parent = table.bucket_path(partition, bucket)
         assert parent.startswith("file:/") and not parent.startswith("file:///")
-        assert parent.endswith(f"/bucket-{entry.bucket}")
-        assert table.bucket_path(entry.partition, entry.bucket, relative=True) == f"bucket-{entry.bucket}"
-        assert table.partition_spec(entry.partition) == []
+        assert parent.endswith(f"/bucket-{bucket}")
+        assert table.bucket_path(partition, bucket, relative=True) == f"bucket-{bucket}"
+        assert table.partition_spec(partition) == []
 
 
-def test_file_plan_preserves_primary_key_bounds(tmp_path):
+def test_split_preserves_primary_key_bounds(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("""CREATE TABLE paimon.default.t (id INT, v INT, PRIMARY KEY (id) NOT ENFORCED)
         WITH ('bucket'='1', 'write-only'='true')""")
     ctx.sql("INSERT INTO paimon.default.t VALUES (10, 100), (20, 200)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
-    entry, = table.new_read_builder().new_scan().plan_files().files()
-    assert entry.file.min_key != entry.file.max_key
-    assert entry.file.key_stats.min_values != entry.file.key_stats.max_values
-    assert entry.file.key_stats.null_counts == [0]
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split.data_files()
+    assert file.min_key != file.max_key
+    assert file.key_stats.min_values != file.key_stats.max_values
+    assert file.key_stats.null_counts == [0]
 
 
 def test_changelog_manager_uses_branch_and_java_hints(branch_tables):

@@ -149,8 +149,11 @@ current snapshot. This reads the storage inventory for the table.
 
 ### Native Read / Write
 
-Use `table.new_read_builder().new_scan().plan_files().files()` for live
-manifest entries selected by a scan. Use `table.new_system_read("manifests").read()`
+Use `table.new_system_read("files").read()` for live file metadata. To inspect
+files selected by a scan, call `split.data_files()` on each split returned by
+`scan.plan().splits()`. Use `scan.plan_all()` to include level-zero files and
+all matching Data Evolution column files. Both plans respect the scan limit.
+Use `table.new_system_read("manifests").read()`
 for manifest file metadata and `table.new_system_read("table_indexes").read()`
 for index files. Both read builders and system reads accept
 `with_snapshot(snapshot)` to select a captured snapshot.

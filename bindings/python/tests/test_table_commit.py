@@ -111,19 +111,20 @@ def test_batch_file_filters_apply_independently(tmp_path):
     })
     _append(table, [1], [2])
     scan = table.new_read_builder().new_scan()
-    assert [entry.file.level for entry in scan.plan_files().files()] == [0]
-    assert not scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
-    assert len(scan.with_file_filters(skip_level0=False).plan_files().files()) == 1
+    split, = scan.plan_all().splits()
+    assert [file.level for file in split.data_files()] == [0]
+    assert not scan.with_file_filters(only_read_real_buckets=False).plan().splits()
+    assert len(scan.with_file_filters(skip_level0=False).plan().splits()) == 1
 
     delta = table.copy({"scan.mode": "latest-delta"})
-    assert len(delta.new_read_builder().new_scan().with_file_filters().plan_files().files()) == 1
+    assert len(delta.new_read_builder().new_scan().with_file_filters().plan().splits()) == 1
 
     postpone = _table(tmp_path / "postpone", primary_key=True, options={"bucket": "-2"})
     _append(postpone, [1], [2])
     scan = postpone.new_read_builder().new_scan()
-    assert not scan.with_file_filters(skip_level0=False).plan_files().files()
-    files = scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
-    assert [entry.bucket for entry in files] == [-2]
+    assert not scan.with_file_filters(skip_level0=False).plan().splits()
+    splits = scan.with_file_filters(only_read_real_buckets=False).plan().splits()
+    assert [split.bucket() for split in splits] == [-2]
 
 
 def test_plan_pickle_and_direct_read(tmp_path):
