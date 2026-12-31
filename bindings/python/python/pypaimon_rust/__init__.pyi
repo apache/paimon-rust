@@ -1413,7 +1413,13 @@ class BatchTableWrite:
         Returning true requests a flush after the complete record."""
         ...
     def close(self) -> None: ...
-    def write_row(self, values: Dict[str, Any], kind: int = 0) -> None: ...
+    def abort(self) -> None: ...
+    def write_row(
+        self, values: Union[Dict[str, Any], PositionalRow], kind: Optional[int] = None,
+    ) -> None: ...
+    def write_arrow_batch(
+        self, batch: pyarrow.RecordBatch, bucket: Optional[int] = None
+    ) -> None: ...
     def write_arrow(
         self, batch: pyarrow.RecordBatch | pyarrow.Table, bucket: Optional[int] = None
     ) -> None: ...
@@ -1497,11 +1503,11 @@ class BatchTableUpdate:
         """Prepare partition metadata deletes or matching row deletion vectors in core."""
         ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
-                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
-        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, UpdateRow,
+                          Iterable[pyarrow.RecordBatch], Iterable[UpdateRow]],
+        upsert_keys: List[str],
     ) -> List[CommitMessage]:
-        """Match named rows or Arrow batches by key. Commit the returned messages once."""
+        """Match positional rows, named rows or Arrow batches by key. Commit the returned messages once."""
         ...
 
 class TableUpdateByRowId:
@@ -1598,11 +1604,11 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
     ) -> List[CommitMessage]: ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
-                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
-        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, UpdateRow,
+                          Iterable[pyarrow.RecordBatch], Iterable[UpdateRow]],
+        upsert_keys: List[str],
     ) -> List[CommitMessage]:
-        """Match named rows or Arrow batches by key. Commit the returned messages once."""
+        """Match positional rows, named rows or Arrow batches by key. Commit the returned messages once."""
         ...
 
 class StreamTableWrite:
@@ -1615,10 +1621,19 @@ class StreamTableWrite:
         self, callback: Optional[Callable[[str, Optional[bytes]], bool]]
     ) -> "StreamTableWrite": ...
     def close(self) -> None: ...
-    def write_row(self, values: Dict[str, Any], kind: int = 0) -> None: ...
+    def abort(self) -> None: ...
+    def write_row(
+        self, values: Union[Dict[str, Any], PositionalRow], kind: Optional[int] = None,
+    ) -> None: ...
+    def write_arrow_batch(
+        self, batch: pyarrow.RecordBatch, bucket: Optional[int] = None
+    ) -> None: ...
     def write_arrow(
         self, batch: pyarrow.RecordBatch | pyarrow.Table, bucket: Optional[int] = None
     ) -> None: ...
+    @overload
+    def prepare_commit(self, commit_identifier: int) -> List[CommitMessage]: ...
+    @overload
     def prepare_commit(self, wait_compaction: bool, commit_identifier: int) -> List[CommitMessage]:
         """Flush a checkpoint; submit its messages with the same identifier.
 

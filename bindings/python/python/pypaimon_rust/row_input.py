@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Row inputs for incremental updates by row ID."""
+"""Row inputs for writing and incremental updates by row ID."""
 
 from collections.abc import Callable
 from typing import Any, Protocol, TypeAlias

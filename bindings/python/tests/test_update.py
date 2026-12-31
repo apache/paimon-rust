@@ -1109,20 +1109,20 @@ def test_projected_builder_validates_before_opening_upsert_rows(tmp_path, stream
         with pytest.raises(ValueError, match='empty|missing'):
             update.upsert_by_key(Unread(), keys)
 
-    seen = []
+    class Row:
+        fields = [SimpleNamespace(name='v'), SimpleNamespace(name='id')]
 
-    def adapt(row):
-        seen.append(row)
-        return dict(zip(['id', 'v'], row))
+        def get_field(self, i):
+            return (3, 1)[i]
 
-    messages = update.upsert_by_key(iter([(1, 3)]), ['id'], row_adapter=adapt)
-    assert seen == [(1, 3)]
+    messages = update.upsert_by_key(iter([Row()]) if stream else Row(), ['id'])
     assert pypaimon_rust.CommitMessage.non_empty(messages)[0] is messages[0]
     commit = builder.new_commit()
     if stream:
         commit.commit(5, messages)
     else:
         commit.commit(messages)
+    assert pa.Table.from_batches(ctx.sql('SELECT id, v FROM paimon.projected.t')).to_pylist() == [{'id': 1, 'v': 3}]
 
 
 @pytest.mark.parametrize('coalesced', [False, True])

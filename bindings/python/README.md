@@ -416,9 +416,16 @@ discards superseded rows. Memory still grows with the number of distinct keys.
 Omit the update projection to update all columns. An explicit empty projection
 and invalid key names are rejected before opening the input iterator.
 Use `builder.new_update(update_cols=["v"])` to derive a projected updater
-without changing subsequent operations. The optional `row_adapter` converts
-custom Python rows into dictionaries. Arrow batches bypass this callback.
-For BLOB tables, the binding validates every key before reading live payloads.
+without changing subsequent operations. Both `write_row` and `upsert_by_key`
+accept dictionaries and positional rows with `get_field(index)`. A projected
+row supplies `fields` with column names. A full-width row can supply its length
+and use table order.
+
+A live BLOB supplies `new_input_stream()`. The binding validates keys and lets
+core select the winning rows before opening streams. Optional `blob_source`
+metadata can expose literal bytes or a portable URI descriptor with `uri`,
+`offset` and `length`. Inline descriptor and view columns retain their references.
+Arrow batches continue to use their existing input path.
 
 ### Prepared MERGE operations
 
