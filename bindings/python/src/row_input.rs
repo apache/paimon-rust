@@ -165,14 +165,14 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
 
 // Internal rows expose positional access. A projected row can supply fields
 // in a different order, so only read the requested names at their own positions.
-fn selected_row<'py>(
+pub(crate) fn named_row<'py>(
     row: Bound<'py, PyAny>,
     schema: &TableSchema,
-    names: &HashSet<&str>,
+    names: Option<&HashSet<&str>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // A cursor may reuse its dictionary or positional row on the next iteration.
     let values = PyDict::new(row.py());
-    if let Ok(dict) = row.cast::<PyDict>() {
+    if let (Ok(dict), Some(names)) = (row.cast::<PyDict>(), names) {
         for &name in names {
             if let Some(value) = dict.get_item(name)? {
                 values.set_item(name, value)?;
@@ -181,7 +181,7 @@ fn selected_row<'py>(
         return Ok(values);
     }
     let read = |i: usize, name: &str| -> PyResult<()> {
-        if names.contains(name) {
+        if names.is_none_or(|columns| columns.contains(name)) {
             if values.contains(name)? {
                 return Err(PyValueError::new_err(format!(
                     "duplicate row field: {name}"
@@ -208,7 +208,17 @@ fn selected_row<'py>(
     Ok(values)
 }
 
-type UpdateBatch = (RecordBatch, Option<Py<PyAny>>);
+type EncodedRows<T> = (T, Option<Py<PyAny>>);
+
+fn encode_blobs(
+    rows: &[Bound<'_, PyDict>],
+    encoder: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<Py<PyAny>>> {
+    match encoder {
+        Some(encode) => encode.call1((rows,))?.extract().map_err(PyErr::from),
+        None => Ok(None),
+    }
+}
 
 /// Encode each selected value once. Only repeat Arrow values for rows with
 /// multiple targets. Core orders the matches within each file group.
@@ -218,7 +228,7 @@ pub(crate) fn update_batch(
     row_ids_by_row: Vec<Vec<i64>>,
     names: &[String],
     blob_row_encoder: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Option<UpdateBatch>> {
+) -> PyResult<Option<EncodedRows<RecordBatch>>> {
     if names.is_empty() {
         return Err(PyValueError::new_err("column_names cannot be empty"));
     }
@@ -241,7 +251,7 @@ pub(crate) fn update_batch(
             indices.extend(std::iter::repeat_n(selected.len() as u64, targets.len()));
         }
         ids.extend(targets);
-        selected.push(selected_row(row, schema, &requested)?);
+        selected.push(named_row(row, schema, Some(&requested))?);
     }
     if rows.next().transpose()?.is_some() {
         return Err(length_error());
@@ -249,10 +259,7 @@ pub(crate) fn update_batch(
     if selected.is_empty() {
         return Ok(None);
     }
-    let readers = match blob_row_encoder {
-        Some(encode) => encode.call1((&selected,))?.extract::<Option<Py<PyAny>>>()?,
-        None => None,
-    };
+    let readers = encode_blobs(&selected, blob_row_encoder)?;
     let indices = indices.map(UInt64Array::from);
     let mut fields = vec![Field::new(ROW_ID_FIELD_NAME, DataType::Int64, false)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids))];
@@ -288,7 +295,8 @@ pub(crate) fn upsert_batches(
     schema: &TableSchema,
     rows: &[Bound<'_, PyDict>],
     keys: &[String],
-) -> PyResult<Vec<RecordBatch>> {
+    blob_row_encoder: Option<&Bound<'_, PyAny>>,
+) -> PyResult<EncodedRows<Vec<RecordBatch>>> {
     let fields = schema
         .fields()
         .iter()
@@ -308,6 +316,7 @@ pub(crate) fn upsert_batches(
             encoded.insert(name, column(rows, name, field.data_type(), true)?);
         }
     }
+    let readers = encode_blobs(rows, blob_row_encoder)?;
     let mut batches = Vec::new();
     let mut start = 0;
     while start < rows.len() {
@@ -352,5 +361,5 @@ pub(crate) fn upsert_batches(
         );
         start = end;
     }
-    Ok(batches)
+    Ok((batches, readers))
 }

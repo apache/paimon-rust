@@ -47,6 +47,13 @@ pub(crate) fn matched_output_schema(fields: Vec<FieldRef>) -> Schema {
     )
 }
 
+type PreparedMerge = (
+    Vec<(String, String)>,
+    Vec<PyWhenMatched>,
+    Vec<PyWhenNotMatched>,
+    bool,
+);
+
 /// The source scan and the active branches of an ordered MERGE.
 #[pyclass(name = "MergePlan", module = "pypaimon_rust", frozen, get_all)]
 pub struct PyMergePlan {
@@ -136,6 +143,39 @@ impl PyMergePlan {
             partition_keys,
             self_merge,
         )
+    }
+
+    /// Prepare the ordered keys and clauses together for TableUpdate.merge_into.
+    /// Only the caller knows if the source and target refer to the same read view.
+    #[staticmethod]
+    #[pyo3(signature = (target_columns, on, when_matched, when_not_matched, *, partition_keys=Vec::new(), source_columns=None, same_view=false))]
+    fn prepare(
+        target_columns: Vec<String>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        partition_keys: Vec<String>,
+        source_columns: Option<Vec<String>>,
+        same_view: bool,
+    ) -> PyResult<PreparedMerge> {
+        let (targets, sources) = Self::normalize_on(on)?;
+        let self_merge = same_view && targets == [ROW_ID] && sources == [ROW_ID];
+        let pairs = targets
+            .into_iter()
+            .zip(sources.iter().cloned())
+            .collect::<Vec<_>>();
+        let (matched, inserts, required) = crate::merge_types::prepare_clauses(
+            target_columns,
+            pairs.iter().cloned().collect(),
+            when_matched,
+            when_not_matched,
+            partition_keys,
+            self_merge,
+        )?;
+        if let Some(names) = source_columns {
+            Self::validate_source_columns(on.py(), names, sources, required, true)?;
+        }
+        Ok((pairs, matched, inserts, self_merge))
     }
 
     #[staticmethod]

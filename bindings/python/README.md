@@ -348,7 +348,9 @@ and mutation workers retain those checks. The selected plan is only for reading.
 
 Batch and stream updates accept integer Arrow arrays and chunked arrays through
 `delete_by_row_id`, as well as integer sequences. Arrow chunks and slices are
-imported directly; nulls and values outside Int64 are rejected before writing.
+imported directly. Nulls and values outside Int64 are rejected before writing.
+Set `coerce_sequence=True` to apply Python's `int()` to non-null items of an
+iterable. Arrow inputs always require an integer type.
 
 ### Incremental row-ID updates
 
@@ -408,9 +410,10 @@ messages with the matching builder's committer.
 ### Keyed upserts
 
 `builder.new_update().upsert_by_key(data, keys)` accepts an Arrow table, one
-record batch, one dictionary or an iterable of batches or dictionaries. The
-last input row for a key wins across batches. For tables without BLOB fields,
-the binding converts dictionary iterators in groups of 4096 rows and releases
+record batch, one dictionary, one positional row or an iterable of batches or
+rows. Positional rows follow the same field and arity rules as incremental
+row-ID updates. The last input row for a key wins across batches. For tables
+without BLOB fields, the binding converts rows in groups of 4096 and releases
 the Python rows as it goes. Core receives batches incrementally and periodically
 discards superseded rows. Memory still grows with the number of distinct keys.
 Omit the update projection to update all columns. An explicit empty projection
@@ -418,7 +421,9 @@ and invalid key names are rejected before opening the input iterator.
 Use `builder.new_update(update_cols=["v"])` to derive a projected updater
 without changing subsequent operations. The optional `row_adapter` converts
 custom Python rows into dictionaries. Arrow batches bypass this callback.
-For BLOB tables, the binding validates every key before reading live payloads.
+For BLOB tables, the binding validates match and partition keys before calling
+`blob_row_encoder` once with copies of the rows. The encoder may replace live
+BLOB values with descriptors and return a reader scoped to that upsert.
 
 ### Prepared MERGE operations
 
@@ -437,6 +442,12 @@ mapping or `"*"`. A missing matched spec denotes DELETE. It expands wildcards,
 skips identity assignments without dropping their conditions, fills missing
 INSERT keys from the join mapping and returns the typed actions and required
 source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
+
+For local execution, `MergePlan.prepare` combines key normalization, clause
+preparation and table source validation. Pass `source_columns` for table
+sources and set `same_view` only when both sides share a read view. The result
+contains the ordered key pairs, matched actions, inserts and a flag indicating
+a row-ID self-merge.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core

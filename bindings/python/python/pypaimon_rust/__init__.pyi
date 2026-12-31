@@ -395,6 +395,16 @@ class MergePlan:
         """Resolve (condition, spec) pairs. A missing matched spec means DELETE."""
         ...
     @staticmethod
+    def prepare(
+        target_columns: Sequence[str], on: Union[Mapping[str, str], Sequence[str]],
+        when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
+        when_not_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"]]]],
+        *, partition_keys: Sequence[str] = (), source_columns: Optional[Sequence[str]] = None,
+        same_view: bool = False,
+    ) -> Tuple[List[Tuple[str, str]], List[WhenMatched], List[WhenNotMatched], bool]:
+        """Prepare keys, actions and the self-merge decision. Supply source_columns for table sources."""
+        ...
+    @staticmethod
     def for_join(
         target_schema: pyarrow.Schema, source_columns: Sequence[str],
         on: Mapping[str, str], when_matched: Sequence[WhenMatched],
@@ -1444,11 +1454,13 @@ class BatchTableUpdate:
     def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "BatchTableUpdate": ...
     def delete_by_row_id(
-        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray]
+        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray],
+        *, coerce_sequence: bool = False,
     ) -> List[CommitMessage]:
         """Prepare row deletes from integer IDs; Arrow inputs retain chunks and slices.
 
         Nulls and values outside Int64 are rejected. Duplicate IDs are deleted once.
+        coerce_sequence applies int() to non-null sequence items only.
         """
         ...
     def delete_by_predicate(
@@ -1457,11 +1469,15 @@ class BatchTableUpdate:
         """Prepare partition metadata deletes or matching row deletion vectors in core."""
         ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
-                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, UpdateRow,
+                          Iterable[pyarrow.RecordBatch], Iterable[UpdateRow]],
         upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
+        blob_row_encoder: Optional[BlobRowEncoder] = None,
     ) -> List[CommitMessage]:
-        """Match named rows or Arrow batches by key. Commit the returned messages once."""
+        """Match dictionaries, get_field(i) rows or Arrow batches by key.
+
+        A BLOB encoder receives the copied rows together and may return a reader for this upsert.
+        """
         ...
 
 class TableUpdateByRowId:
@@ -1552,17 +1568,22 @@ class StreamTableUpdate:
     def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "StreamTableUpdate": ...
     def delete_by_row_id(
-        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int
+        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int,
+        *, coerce_sequence: bool = False,
     ) -> List[CommitMessage]: ...
     def delete_by_predicate(
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
     ) -> List[CommitMessage]: ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
-                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, UpdateRow,
+                          Iterable[pyarrow.RecordBatch], Iterable[UpdateRow]],
         upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
+        blob_row_encoder: Optional[BlobRowEncoder] = None,
     ) -> List[CommitMessage]:
-        """Match named rows or Arrow batches by key. Commit the returned messages once."""
+        """Match dictionaries, get_field(i) rows or Arrow batches by key.
+
+        A BLOB encoder receives the copied rows together and may return a reader for this upsert.
+        """
         ...
 
 class StreamTableWrite:

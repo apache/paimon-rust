@@ -620,6 +620,7 @@ fn add_upsert_input<'py>(
     keys: &[String],
     writer: &mut paimon::table::TableUpsert,
     row_adapter: Option<&Bound<'py, PyAny>>,
+    blob_row_encoder: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<()> {
     let mut add = |batch| {
         input
@@ -639,30 +640,43 @@ fn add_upsert_input<'py>(
     if input.hasattr("__arrow_c_array__")? {
         return add(crate::arrow_input::write_batch_from_pyarrow(input)?);
     }
-    let mut add_rows = |rows: &[Bound<'_, PyDict>]| {
-        crate::row_input::upsert_batches(schema, rows, keys)?
-            .into_iter()
-            .try_for_each(&mut add)
-    };
-    // An adapter handles Python row objects and live BLOB descriptors only.
+    // The optional adapter accepts application-specific row objects.
     // Never pull an item until new_upsert has validated the operation.
     let has_blobs = schema
         .fields()
         .iter()
         .any(|f| f.data_type().is_blob_file_field());
+    let add_rows = |writer: &mut paimon::table::TableUpsert, rows: &[Bound<'py, PyDict>]| {
+        let py = input.py();
+        // The BLOB path collects all rows before conversion. Give one encoder
+        // the owned row copies, and keep its reader on this operation only.
+        let (batches, readers) = crate::row_input::upsert_batches(
+            schema,
+            rows,
+            keys,
+            blob_row_encoder.filter(|_| has_blobs),
+        )?;
+        if let Some(factory) = optional_uri_reader_factory(readers, py)? {
+            writer.with_blob_uri_reader_factory(Some(factory));
+        }
+        for batch in batches {
+            py.detach(|| writer.add_batch(batch)).map_err(to_py_err)?;
+        }
+        Ok::<_, PyErr>(())
+    };
     let convert = |row: Bound<'py, PyAny>| {
         if let Some(adapter) = row_adapter {
             if has_blobs || !row.is_instance_of::<PyDict>() {
-                return adapter
-                    .call1((row,))?
-                    .cast_into::<PyDict>()
-                    .map_err(PyErr::from);
+                return adapter.call1((row,))?.cast_into::<PyDict>()?.copy();
             }
         }
-        row.cast_into::<PyDict>().map_err(PyErr::from)
+        if let Ok(dict) = row.cast::<PyDict>() {
+            return dict.copy();
+        }
+        crate::row_input::named_row(row, schema, None)
     };
-    if input.is_instance_of::<PyDict>() {
-        return add_rows(&[convert(input.clone())?]);
+    if input.is_instance_of::<PyDict>() || (row_adapter.is_none() && input.hasattr("get_field")?) {
+        return add_rows(writer, &[convert(input.clone())?]);
     }
     let mut items = input.try_iter()?.peekable();
     match items.peek() {
@@ -677,14 +691,14 @@ fn add_upsert_input<'py>(
     for row in items {
         // A generator or adapter can reuse its dictionary on the next call.
         // Snapshot its fields without reading any live BLOB values.
-        pending.push(convert(row?)?.copy()?);
+        pending.push(convert(row?)?);
         if !has_blobs && pending.len() == 4096 {
-            add_rows(&pending)?;
+            add_rows(writer, &pending)?;
             pending.clear();
         }
     }
     if !pending.is_empty() {
-        add_rows(&pending)?;
+        add_rows(writer, &pending)?;
     }
     Ok(())
 }
@@ -954,10 +968,18 @@ impl UpdateContext {
         data: &Bound<'_, PyAny>,
         keys: Vec<String>,
         row_adapter: Option<&Bound<'_, PyAny>>,
+        blob_row_encoder: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let mut writer = self.inner.new_upsert(keys.clone()).map_err(to_py_err)?;
-        add_upsert_input(self.table.schema(), data, &keys, &mut writer, row_adapter)?;
+        add_upsert_input(
+            self.table.schema(),
+            data,
+            &keys,
+            &mut writer,
+            row_adapter,
+            blob_row_encoder,
+        )?;
         let messages = py
             .detach(|| runtime().block_on(writer.prepare_commit()))
             .map_err(to_callback_error)?;
@@ -983,8 +1005,15 @@ impl UpdateContext {
         &self,
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
+        coerce_sequence: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let arrays = crate::arrow_input::row_id_chunks(row_ids, true)?;
+        use crate::arrow_input::RowIdInput;
+        let input = if coerce_sequence {
+            RowIdInput::CoerceSequence
+        } else {
+            RowIdInput::Integers
+        };
+        let arrays = crate::arrow_input::row_id_chunks(row_ids, input)?;
         let messages = py
             .detach(|| {
                 runtime().block_on(
@@ -1490,27 +1519,30 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
-    #[pyo3(signature = (data, upsert_keys, *, row_adapter=None))]
+    #[pyo3(signature = (data, upsert_keys, *, row_adapter=None, blob_row_encoder=None))]
     fn upsert_by_key(
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
         row_adapter: Option<&Bound<'_, PyAny>>,
+        blob_row_encoder: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.context
-            .upsert_by_key(py, data, upsert_keys, row_adapter)
+            .upsert_by_key(py, data, upsert_keys, row_adapter, blob_row_encoder)
     }
 
+    #[pyo3(signature = (row_ids, commit_identifier, *, coerce_sequence=false))]
     fn delete_by_row_id(
         &self,
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
         commit_identifier: i64,
+        coerce_sequence: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         // The stream committer applies the identifier to the returned messages.
         let _ = commit_identifier;
-        self.context.delete_by_row_id(py, row_ids)
+        self.context.delete_by_row_id(py, row_ids, coerce_sequence)
     }
 
     #[pyo3(signature = (predicate, commit_identifier))]
@@ -1656,24 +1688,27 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
-    #[pyo3(signature = (data, upsert_keys, *, row_adapter=None))]
+    #[pyo3(signature = (data, upsert_keys, *, row_adapter=None, blob_row_encoder=None))]
     fn upsert_by_key(
         &self,
         py: Python<'_>,
         data: &Bound<'_, PyAny>,
         upsert_keys: Vec<String>,
         row_adapter: Option<&Bound<'_, PyAny>>,
+        blob_row_encoder: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.context
-            .upsert_by_key(py, data, upsert_keys, row_adapter)
+            .upsert_by_key(py, data, upsert_keys, row_adapter, blob_row_encoder)
     }
 
+    #[pyo3(signature = (row_ids, *, coerce_sequence=false))]
     fn delete_by_row_id(
         &self,
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
+        coerce_sequence: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context.delete_by_row_id(py, row_ids)
+        self.context.delete_by_row_id(py, row_ids, coerce_sequence)
     }
 }
 
@@ -2427,8 +2462,11 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let arrays =
-                    crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true).unwrap();
+                let arrays = crate::arrow_input::row_id_chunks(
+                    &case.get_item(0).unwrap(),
+                    crate::arrow_input::RowIdInput::Integers,
+                )
+                .unwrap();
                 let values: Vec<i64> = arrays
                     .iter()
                     .flat_map(|array| array.values().iter().copied())
@@ -2451,8 +2489,11 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let error = crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true)
-                    .unwrap_err();
+                let error = crate::arrow_input::row_id_chunks(
+                    &case.get_item(0).unwrap(),
+                    crate::arrow_input::RowIdInput::Integers,
+                )
+                .unwrap_err();
                 let kind: String = case.get_item(1).unwrap().extract().unwrap();
                 assert!(
                     match kind.as_str() {
@@ -3533,14 +3574,14 @@ invalid = source.slice(0, 1)
             .unwrap();
             let source = locals.get_item("source").unwrap().unwrap();
             let messages = context
-                .upsert_by_key(py, &source, vec!["id".into()], None)
+                .upsert_by_key(py, &source, vec!["id".into()], None, None)
                 .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].inner.new_files.len(), 1);
             assert_eq!(messages[0].inner.new_files[0].row_count, 1);
             let invalid = locals.get_item("invalid").unwrap().unwrap();
             let error = context
-                .upsert_by_key(py, &invalid, vec!["id".into()], None)
+                .upsert_by_key(py, &invalid, vec!["id".into()], None, None)
                 .err()
                 .expect("a surviving NULL must still fail the declared target schema")
                 .to_string();

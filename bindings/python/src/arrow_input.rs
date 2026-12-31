@@ -60,12 +60,45 @@ pub(crate) fn array_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef>
     Ok(make_array(data))
 }
 
+pub(crate) enum RowIdInput {
+    Arrow,
+    Integers,
+    CoerceSequence,
+}
+
+impl RowIdInput {
+    fn sequence(&self, ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>> {
+        let values = if matches!(self, Self::CoerceSequence) {
+            // PyPaimon historically accepts int(value) for each non-null item.
+            // Keep the SDK's default strict, including for Arrow arrays.
+            let int = ids.py().get_type::<pyo3::types::PyInt>();
+            ids.try_iter()?
+                .map(|item| {
+                    let item = item?;
+                    if item.is_none() {
+                        return Err(PyValueError::new_err("_ROW_ID value must not be null."));
+                    }
+                    if item.is_exact_instance_of::<pyo3::types::PyInt>() {
+                        item.extract::<i64>()
+                    } else {
+                        int.call1((item,))?.extract::<i64>()
+                    }
+                })
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            ids.extract::<Vec<i64>>()?
+        };
+        Ok(vec![Int64Array::from(values)])
+    }
+}
+
 /// Import integer Arrow chunks independently for routing and deletion.
 /// Only deletion accepts plain sequences when PyArrow is unavailable.
 pub(crate) fn row_id_chunks(
     row_ids: &Bound<'_, PyAny>,
-    allow_sequence: bool,
+    input: RowIdInput,
 ) -> PyResult<Vec<Int64Array>> {
+    let allow_sequence = !matches!(input, RowIdInput::Arrow);
     let py = row_ids.py();
     let pa = match py.import("pyarrow") {
         Ok(pa) => pa,
@@ -81,14 +114,14 @@ pub(crate) fn row_id_chunks(
                     .as_deref()
                     == Some("pyarrow") =>
         {
-            return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
+            return input.sequence(row_ids);
         }
         Err(error) => return Err(error),
     };
     let is_array = row_ids.is_instance(&pa.getattr("Array")?)?;
     let is_chunked = row_ids.is_instance(&pa.getattr("ChunkedArray")?)?;
     if allow_sequence && !is_array && !is_chunked {
-        return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
+        return input.sequence(row_ids);
     }
     // Check the declared type even when a ChunkedArray contains no chunks.
     if (!is_array && !is_chunked)

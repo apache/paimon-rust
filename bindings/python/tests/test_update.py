@@ -274,8 +274,14 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
     def index_files():
         return {path for path in Path(table.location()).rglob('index-*') if path.is_file()}
 
+    # PyPaimon opts into Python int() semantics for plain iterables only.
+    assert update.delete_by_row_id(iter(['0', 0.9, False]), coerce_sequence=True, **options)
     prepared_indexes = index_files()
     assert prepared_indexes
+    for ids, error in [([0, None], ValueError), ([2 ** 63], OverflowError),
+                       (pa.array([0.9]), TypeError), (pa.array([True]), TypeError)]:
+        with pytest.raises(error):
+            update.delete_by_row_id(ids, coerce_sequence=True, **options)
     for ids, error in [
         (pa.array([None], type=pa.int64()), ValueError),
         (pa.chunked_array([[0], [None]], type=pa.int64()), ValueError),
@@ -367,6 +373,44 @@ def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
     builder.new_commit().commit(update.upsert_by_key(data, ['id']))
     rows = pa.Table.from_batches(context.sql('SELECT id, score FROM paimon.nullkeys.t ORDER BY score'))
     assert rows.to_pylist() == [{'id': 1, 'score': 10}, {'id': None, 'score': 30}]
+
+
+def test_upsert_positional_rows_snapshot_cursor_and_preserve_field_order(tmp_path):
+    from types import SimpleNamespace
+
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.positional')
+    context.sql("""CREATE TABLE paimon.positional.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('positional.t')
+
+    class Row(list):
+        def get_field(self, i):
+            return self[i]
+
+    first = table.new_batch_write_builder()
+    first.new_commit().commit(first.new_update().upsert_by_key(Row([1, 10]), ['id']))
+
+    def rows():
+        row = Row()
+        row.fields = [SimpleNamespace(name='v'), SimpleNamespace(name='id')]
+        for i in range(1, 4):
+            row[:] = [11 * i, i]
+            yield row
+
+    second = table.new_batch_write_builder()
+    second.new_commit().commit(second.new_update().upsert_by_key(rows(), ['id']))
+    assert pa.Table.from_batches(context.sql(
+        'SELECT id, v FROM paimon.positional.t ORDER BY id')).to_pydict() == {
+            'id': [1, 2, 3], 'v': [11, 22, 33]}
+    update = second.new_update()
+    duplicate = Row([1, 2])
+    duplicate.fields = [SimpleNamespace(name='id')] * 2
+    with pytest.raises(ValueError, match='duplicate row field'):
+        update.upsert_by_key([duplicate], ['id'])
+    with pytest.raises(ValueError, match='same arity'):
+        update.upsert_by_key([Row([1])], ['id'])
 
 
 @pytest.mark.parametrize("rows", [True, False])
@@ -487,7 +531,19 @@ def test_blob_upsert_validates_keys_beyond_first_chunk_before_converting_payload
 
     update = table.new_batch_write_builder().new_update()
     with pytest.raises(NotImplementedError, match="upsert key 'id'"):
-        update.upsert_by_key(rows(), ['id'])
+        update.upsert_by_key(rows(), ['id'], blob_row_encoder=lambda _: pytest.fail("encoded invalid input"))
+
+    original = [{'id': 1, 'payload': object()}, {'id': 2, 'payload': object()}]
+    calls = []
+
+    def encode(copies):
+        calls.append([row['id'] for row in copies])
+        for row in copies:
+            row['payload'] = b'ok'
+
+    assert update.upsert_by_key(iter(original), ['id'], blob_row_encoder=encode)
+    assert calls == [[1, 2]]
+    assert all(row['payload'] != b'ok' for row in original)
 
 
 def test_upsert_snapshots_reused_dicts_before_advancing_iterator(tmp_path):
@@ -1123,6 +1179,22 @@ def test_projected_builder_validates_before_opening_upsert_rows(tmp_path, stream
         commit.commit(5, messages)
     else:
         commit.commit(messages)
+
+
+def test_prepare_local_merge_preserves_order_and_selected_views():
+    on = {'k2': 'b', 'k1': 'a'}
+    pairs, updates, inserts, same = MergePlan.prepare(
+        ['k1', 'k2', 'v'], on, [(None, {'v': 's.value'})], [(None, '*')],
+        source_columns=['a', 'b', 'v', 'value'], same_view=True)
+    assert pairs == list(on.items()) and not same
+    assert len(updates) == len(inserts) == 1
+    for same_view in (False, True):
+        assert MergePlan.prepare(['v'], iter(['_ROW_ID']), [(None, None)], [],
+                                 same_view=same_view, source_columns=['v'])[3] is same_view
+    with pytest.raises(ValueError, match='missing columns'):
+        MergePlan.prepare(['v'], ['id'], [(None, {'v': 's.unknown'})], [], source_columns=['id'])
+    with pytest.raises(ValueError, match='Self-merge'):
+        MergePlan.prepare(['v'], ['_ROW_ID'], [], [(None, '*')], same_view=True)
 
 
 @pytest.mark.parametrize('coalesced', [False, True])

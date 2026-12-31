@@ -170,11 +170,13 @@ impl TableUpsert {
         })
     }
 
-    pub(super) fn with_blob_uri_reader_factory(
+    /// Set the reader for live BLOB descriptors for this upsert only.
+    pub fn with_blob_uri_reader_factory(
         &mut self,
         factory: Option<Arc<dyn crate::io::UriReaderFactory>>,
-    ) {
+    ) -> &mut Self {
         self.blob_uri_reader_factory = factory;
+        self
     }
 
     /// Add rows containing the keys and columns to write. Column order may
