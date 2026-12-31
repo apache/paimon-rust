@@ -1311,12 +1311,24 @@ def test_offset_keeps_scored_ids_and_rejects_invalid_domains():
     assert hits.offset(100).top_k(1).row_ids() == {103: 0.75}
     assert hits.row_ids() == {1: 0.5, 3: 0.75}
     assert hits.offset((1 << 63) - 4).row_ids()[(1 << 63) - 1] == 0.75
-    for offset in [-1, (1 << 63) - 3]:
+    assert hits.offset(-1).row_ids() == {0: 0.5, 2: 0.75}
+    for offset in [-2, -(1 << 63), (1 << 63) - 3]:
         with pytest.raises(ValueError, match="int64"):
             hits.offset(offset)
     for result in (GlobalIndexResult.from_row_ranges([(0, 1)]), GlobalIndexResult.from_splits(1, [])):
         with pytest.raises(NotImplementedError, match="Scored global row IDs"):
             result.offset(1)
+
+
+def test_selection_uses_only_current_ids_for_offsets():
+    import pickle
+    hits = GlobalIndexResult.from_scored_row_ids({1: 1.0, 3: 0.75, (1 << 63) - 1: 0.25})
+    best = hits.top_k(1).offset(3)
+    assert best.select_row_ids(best.bitmap()).row_ids() == {4: 1.0}
+    restored = pickle.loads(pickle.dumps(best.offset(-2)))
+    selected = GlobalIndexResult.from_scored_row_ids({2: 0.0, 4: 0.0})
+    assert restored.select_row_ids(selected.bitmap()).row_ids() == {2: 1.0, 4: 0.75}
+    assert restored.score(4) == 0.75
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():

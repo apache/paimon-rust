@@ -303,28 +303,19 @@ impl GlobalIndexResult {
     pub fn select_row_ids(
         &self,
         ids: &roaring::RoaringTreemap,
-        default_score: Option<f32>,
+        score: impl Fn(u64) -> Option<f32>,
     ) -> crate::Result<Self> {
-        let hits = self.row_ids()?;
-        let by_id: std::collections::HashMap<_, _> = hits
-            .row_ids
-            .iter()
-            .copied()
-            .zip(hits.scores.iter().copied())
-            .collect();
+        self.row_ids()?;
         let row_ids: Vec<_> = ids.iter().collect();
-        let scores =
-            row_ids
-                .iter()
-                .map(|id| {
-                    by_id.get(id).copied().or(default_score).ok_or_else(|| {
-                        crate::Error::DataInvalid {
-                            message: "Missing score for a selected search row.".into(),
-                            source: None,
-                        }
-                    })
+        let scores = row_ids
+            .iter()
+            .map(|id| {
+                score(*id).ok_or_else(|| crate::Error::DataInvalid {
+                    message: "Missing score for a selected search row.".into(),
+                    source: None,
                 })
-                .collect::<crate::Result<_>>()?;
+            })
+            .collect::<crate::Result<_>>()?;
         Ok(
             self.with_selection(GlobalIndexSelection::ScoredRowIds(ScoredRowIds::new(
                 row_ids, scores,

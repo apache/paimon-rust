@@ -38,12 +38,19 @@ pub(crate) fn decode_bitmap(mut bytes: &[u8]) -> PyResult<roaring::RoaringTreema
     Ok(bitmap)
 }
 
-type ResultPickle = (Py<PyAny>, (Py<PyBytes>,));
+type ResultPickle = (
+    Py<PyAny>,
+    (Py<PyBytes>, Option<Py<PyGlobalIndexResult>>, i64),
+);
 
-#[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust")]
+#[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust", frozen)]
 pub struct PyGlobalIndexResult {
     pub(crate) inner: GlobalIndexResult,
     scores: std::sync::OnceLock<HashMap<u64, f32>>,
+    // Keep one original score getter, even across chained selections. Like Java,
+    // offset shifts the current bitmap and looks scores up in source coordinates.
+    source: Option<Py<Self>>,
+    offset: i64,
 }
 
 impl PyGlobalIndexResult {
@@ -51,6 +58,34 @@ impl PyGlobalIndexResult {
         Self {
             inner,
             scores: Default::default(),
+            source: None,
+            offset: 0,
+        }
+    }
+
+    fn score_getter(&self) -> PyResult<impl Fn(u64) -> Option<f32> + '_> {
+        let source = self.source.as_ref().map_or(self, Py::get);
+        let hits = source.inner.row_ids().map_err(to_py_err)?;
+        let scores = source.scores.get_or_init(|| {
+            hits.row_ids
+                .iter()
+                .copied()
+                .zip(hits.scores.iter().copied())
+                .collect()
+        });
+        Ok(move |id: u64| scores.get(&id.wrapping_sub_signed(self.offset)).copied())
+    }
+
+    fn derived(slf: &Bound<'_, Self>, inner: GlobalIndexResult, shift: i64) -> Self {
+        let current = slf.get();
+        let source = current
+            .source
+            .as_ref()
+            .map_or_else(|| slf.clone().unbind(), |source| source.clone_ref(slf.py()));
+        Self {
+            source: Some(source),
+            offset: current.offset.wrapping_add(shift),
+            ..Self::new(inner)
         }
     }
 }
@@ -98,18 +133,32 @@ impl PyGlobalIndexResult {
     }
 
     #[staticmethod]
-    fn _restore(state: &[u8]) -> PyResult<Self> {
-        serde_json::from_slice(state)
-            .map(Self::new)
-            .map_err(|e| PyValueError::new_err(e.to_string()))
+    #[pyo3(signature = (state, source, offset))]
+    fn _restore(state: &[u8], source: Option<Py<Self>>, offset: i64) -> PyResult<Self> {
+        let inner =
+            serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self {
+            source,
+            offset,
+            ..Self::new(inner)
+        })
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<ResultPickle> {
-        let bytes = serde_json::to_vec(&slf.borrow().inner)
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let current = slf.get();
+        let bytes =
+            serde_json::to_vec(&current.inner).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let source = current
+            .source
+            .as_ref()
+            .map(|value| value.clone_ref(slf.py()));
         Ok((
             slf.get_type().getattr("_restore")?.unbind(),
-            (PyBytes::new(slf.py(), &bytes).unbind(),),
+            (
+                PyBytes::new(slf.py(), &bytes).unbind(),
+                source,
+                current.offset,
+            ),
         ))
     }
 
@@ -129,15 +178,7 @@ impl PyGlobalIndexResult {
     }
 
     fn score(&self, row_id: i64) -> PyResult<Option<f32>> {
-        let hits = self.inner.row_ids().map_err(to_py_err)?;
-        let scores = self.scores.get_or_init(|| {
-            hits.row_ids
-                .iter()
-                .copied()
-                .zip(hits.scores.iter().copied())
-                .collect()
-        });
-        Ok(scores.get(&(row_id as u64)).copied())
+        Ok(self.score_getter()?(row_id as u64))
     }
 
     fn bitmap<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -149,11 +190,19 @@ impl PyGlobalIndexResult {
     }
 
     #[pyo3(signature=(bitmap, *, default_score=None))]
-    fn select_row_ids(&self, bitmap: &[u8], default_score: Option<f32>) -> PyResult<Self> {
-        self.inner
-            .select_row_ids(&decode_bitmap(bitmap)?, default_score)
-            .map(Self::new)
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+    fn select_row_ids(
+        slf: &Bound<'_, Self>,
+        bitmap: &[u8],
+        default_score: Option<f32>,
+    ) -> PyResult<Self> {
+        let current = slf.get();
+        let ids = decode_bitmap(bitmap)?;
+        let score = current.score_getter()?;
+        let selected = current
+            .inner
+            .select_row_ids(&ids, |id| score(id).or(default_score))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self::derived(slf, selected, 0))
     }
 
     /// Align each result with a shared physical read. Limit precedes optional score ordering.
@@ -255,15 +304,21 @@ impl PyGlobalIndexResult {
     fn __len__(&self) -> usize {
         self.inner.len()
     }
-    fn top_k(&self, py: Python<'_>, k: usize) -> PyResult<Self> {
-        py.detach(|| self.inner.top_k(k))
-            .map(Self::new)
-            .map_err(to_py_err)
+    fn top_k(slf: &Bound<'_, Self>, k: usize) -> PyResult<Self> {
+        let current = slf.get();
+        let inner = slf
+            .py()
+            .detach(|| current.inner.top_k(k))
+            .map_err(to_py_err)?;
+        Ok(Self::derived(slf, inner, 0))
     }
-    fn offset(&self, py: Python<'_>, offset: i64) -> PyResult<Self> {
-        py.detach(|| self.inner.offset(offset))
-            .map(Self::new)
-            .map_err(to_py_err)
+    fn offset(slf: &Bound<'_, Self>, offset: i64) -> PyResult<Self> {
+        let current = slf.get();
+        let inner = slf
+            .py()
+            .detach(|| current.inner.offset(offset))
+            .map_err(to_py_err)?;
+        Ok(Self::derived(slf, inner, offset))
     }
     fn row_ids(&self) -> PyResult<HashMap<u64, f32>> {
         let hits = self.inner.row_ids().map_err(to_py_err)?;
