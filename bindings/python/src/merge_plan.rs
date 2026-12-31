@@ -47,12 +47,16 @@ pub(crate) fn matched_output_schema(fields: Vec<FieldRef>) -> Schema {
     )
 }
 
-type PreparedMerge = (
-    Vec<(String, String)>,
-    Vec<PyWhenMatched>,
-    Vec<PyWhenNotMatched>,
-    bool,
-);
+/// Prepared local clauses never need to be materialized as Python lists.
+#[pyclass(name = "PreparedMerge", module = "pypaimon_rust", frozen)]
+pub struct PreparedMerge {
+    #[pyo3(get)]
+    pub(crate) on: Vec<(String, String)>,
+    pub(crate) matched: Vec<PyWhenMatched>,
+    pub(crate) inserts: Vec<PyWhenNotMatched>,
+    #[pyo3(get)]
+    pub(crate) self_merge: bool,
+}
 
 /// The source scan and the active branches of an ordered MERGE.
 #[pyclass(name = "MergePlan", module = "pypaimon_rust", frozen, get_all)]
@@ -175,7 +179,12 @@ impl PyMergePlan {
         if let Some(names) = source_columns {
             Self::validate_source_columns(on.py(), names, sources, required, true)?;
         }
-        Ok((pairs, matched, inserts, self_merge))
+        Ok(PreparedMerge {
+            on: pairs,
+            matched,
+            inserts,
+            self_merge,
+        })
     }
 
     #[staticmethod]

@@ -81,19 +81,23 @@ pub(crate) fn assignments(
         .collect()
 }
 
+pub(crate) fn clauses<'py, T: pyo3::PyClass>(
+    items: &Bound<'py, PyAny>,
+) -> PyResult<Vec<PyRef<'py, T>>> {
+    items.try_iter()?.map(|item| Ok(item?.extract()?)).collect()
+}
+
 pub(crate) fn matched(
     py: Python<'_>,
-    clauses: &Bound<'_, PyAny>,
+    clauses: impl IntoIterator<Item = impl std::ops::Deref<Target = PyWhenMatched>>,
     condition_schema: SchemaRef,
     target_schema: SchemaRef,
     errors: CallbackError,
     include_assignments: bool,
 ) -> PyResult<Vec<WhenMatched>> {
     clauses
-        .try_iter()?
-        .map(|item| {
-            let item = item?;
-            let clause = item.extract::<PyRef<PyWhenMatched>>()?;
+        .into_iter()
+        .map(|clause| {
             Ok(WhenMatched {
                 condition: condition(py, clause.condition.as_deref(), condition_schema.clone())?,
                 delete: clause.delete,
@@ -116,16 +120,14 @@ pub(crate) fn matched(
 
 pub(crate) fn not_matched(
     py: Python<'_>,
-    clauses: &Bound<'_, PyAny>,
+    clauses: impl IntoIterator<Item = impl std::ops::Deref<Target = PyWhenNotMatched>>,
     condition_schema: SchemaRef,
     target_schema: SchemaRef,
     errors: CallbackError,
 ) -> PyResult<Vec<WhenNotMatched>> {
     clauses
-        .try_iter()?
-        .map(|item| {
-            let item = item?;
-            let clause = item.extract::<PyRef<PyWhenNotMatched>>()?;
+        .into_iter()
+        .map(|clause| {
             Ok(WhenNotMatched {
                 condition: condition(py, clause.condition.as_deref(), condition_schema.clone())?,
                 assignments: assignments(
@@ -139,12 +141,12 @@ pub(crate) fn not_matched(
         .collect()
 }
 
-pub(crate) fn from_python(
+pub(crate) fn compile(
     py: Python<'_>,
     table: &paimon::table::Table,
     source_schema: SchemaRef,
-    when_matched: &Bound<'_, PyAny>,
-    when_not_matched: &Bound<'_, PyAny>,
+    when_matched: impl IntoIterator<Item = impl std::ops::Deref<Target = PyWhenMatched>>,
+    when_not_matched: impl IntoIterator<Item = impl std::ops::Deref<Target = PyWhenNotMatched>>,
     errors: CallbackError,
 ) -> PyResult<(Vec<WhenMatched>, Vec<WhenNotMatched>)> {
     let target_schema =

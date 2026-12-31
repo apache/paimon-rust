@@ -168,12 +168,12 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
 pub(crate) fn named_row<'py>(
     row: Bound<'py, PyAny>,
     schema: &TableSchema,
-    names: Option<&HashSet<&str>>,
+    names: Option<&HashSet<String>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // A cursor may reuse its dictionary or positional row on the next iteration.
     let values = PyDict::new(row.py());
     if let (Ok(dict), Some(names)) = (row.cast::<PyDict>(), names) {
-        for &name in names {
+        for name in names {
             if let Some(value) = dict.get_item(name)? {
                 values.set_item(name, value)?;
             }
@@ -234,7 +234,7 @@ pub(crate) fn update_batch(
     }
     let length_error =
         || PyValueError::new_err("rows and row_ids_by_row must have the same length");
-    let requested = names.iter().map(String::as_str).collect::<HashSet<_>>();
+    let requested = names.iter().cloned().collect::<HashSet<_>>();
     let mut selected = Vec::with_capacity(row_ids_by_row.len());
     let mut ids = Vec::with_capacity(row_ids_by_row.len());
     let mut indices = row_ids_by_row

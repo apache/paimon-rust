@@ -70,6 +70,7 @@ from . import (
     MergeAssignment as MergeAssignment,
     MergeBatchExecution as MergeBatchExecution,
     MergePlan as MergePlan,
+    PreparedMerge as PreparedMerge,
     MergeProjection as MergeProjection,
     PaimonCatalog as PaimonCatalog,
     PartitionStat as PartitionStat,

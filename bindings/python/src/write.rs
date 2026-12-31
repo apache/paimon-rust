@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
@@ -121,6 +121,7 @@ impl WriteContext {
             },
             blob_consumers: Vec::new(),
             uri_references: None,
+            row_columns: None,
         })
     }
 }
@@ -423,6 +424,12 @@ impl PyPostponeFixedBucketWriteBuilder {
         })
     }
 
+    fn resolved_plan(&self, py: Python<'_>) -> PyResult<PostponeBucketPlan> {
+        let builder = self.builder(None)?;
+        py.detach(|| runtime().block_on(builder.resolve_bucket_plan()))
+            .map_err(to_py_err)
+    }
+
     fn bucket_plan(&self, plan: &Bound<'_, PyAny>) -> PyResult<PostponeBucketPlan> {
         let batch = RecordBatch::from_pyarrow_bound(plan)?;
         PostponeBucketPlan::from_arrow(self.batch.context.table.schema(), &batch).map_err(to_py_err)
@@ -458,14 +465,22 @@ impl PyPostponeFixedBucketWriteBuilder {
         self.batch.commit_user()
     }
 
+    /// Transfer the resolved metadata directly into a distributed planner.
+    fn new_bucket_planner(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<crate::write_routing::PyPostponeBucketPlanner> {
+        crate::write_routing::PyPostponeBucketPlanner::from_plan(
+            self.batch.context.table.schema(),
+            self.resolved_plan(py)?,
+        )
+    }
+
     /// Existing partitions and their bucket counts, using writer metadata access.
     fn resolve_bucket_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let table = &self.batch.context.table;
-        let builder = self.builder(None)?;
-        let plan = py
-            .detach(|| runtime().block_on(builder.resolve_bucket_plan()))
-            .map_err(to_py_err)?;
-        plan.to_arrow(table.schema())
+        self.resolved_plan(py)?
+            .to_arrow(table.schema())
             .map_err(to_py_err)?
             .to_pyarrow(py)
             .map(Bound::unbind)
@@ -517,6 +532,7 @@ impl PyPostponeFixedBucketWriteBuilder {
                 origin: MessageOrigin::for_table(&context.table)?,
                 blob_consumers: Vec::new(),
                 uri_references: None,
+                row_columns: None,
             },
             prepared: false,
         })
@@ -537,6 +553,7 @@ struct WriteState {
     // every owned Python reference to GC, including replaced consumers.
     blob_consumers: Vec<Arc<PythonBlobConsumer>>,
     uri_references: Option<Arc<PythonUriReferences>>,
+    row_columns: Option<HashSet<String>>,
 }
 
 /// Descriptor serialization and exception transport only; record boundaries,
@@ -793,13 +810,31 @@ impl UpdateContext {
             .map_err(to_py_err)
     }
 
+    fn merge_prepared(
+        &self,
+        py: Python<'_>,
+        source: Option<&Bound<'_, PyAny>>,
+        plan: &crate::merge_plan::PreparedMerge,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        if plan.self_merge != source.is_none() {
+            return Err(PyValueError::new_err(
+                "MERGE source does not match the prepared read view",
+            ));
+        }
+        self.merge_into(py, source, plan.on.clone(), &plan.matched, &plan.inserts)
+    }
+
     fn merge_into(
         &self,
         py: Python<'_>,
         source: Option<&Bound<'_, PyAny>>,
         on: Vec<(String, String)>,
-        when_matched: &Bound<'_, PyAny>,
-        when_not_matched: &Bound<'_, PyAny>,
+        when_matched: impl IntoIterator<
+            Item = impl std::ops::Deref<Target = crate::merge_types::PyWhenMatched>,
+        >,
+        when_not_matched: impl IntoIterator<
+            Item = impl std::ops::Deref<Target = crate::merge_types::PyWhenNotMatched>,
+        >,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let source = match source {
@@ -814,7 +849,7 @@ impl UpdateContext {
         };
         let source_schema = self.merge_source_schema(&source)?;
         let errors = Arc::new(Mutex::new(None));
-        let (matched, not_matched) = crate::merge_into::from_python(
+        let (matched, not_matched) = crate::merge_into::compile(
             py,
             &self.table,
             source_schema,
@@ -1141,18 +1176,51 @@ impl WriteState {
     }
 
     fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let schema = match self.writer_mut()? {
+        Ok(self.row_schema()?.to_pyarrow(py)?.unbind())
+    }
+
+    fn row_schema(&mut self) -> PyResult<ArrowSchema> {
+        match self.writer_mut()? {
             WriteTarget::Table(writer) => writer.input_schema(),
             WriteTarget::PostponeFixed(writer) => writer.input_schema(),
         }
-        .map_err(to_py_err)?;
-        Ok(schema.to_pyarrow(py)?.unbind())
+        .map_err(to_py_err)
     }
 
     fn with_write_type(&mut self, columns: Vec<String>) -> PyResult<()> {
         self.writer_mut()?
             .with_write_type(columns)
-            .map_err(to_py_err)
+            .map_err(to_py_err)?;
+        // Include routing fields even when the write projection omits them.
+        self.row_columns = Some(
+            self.row_schema()?
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect(),
+        );
+        Ok(())
+    }
+
+    fn write_internal_row(
+        &mut self,
+        py: Python<'_>,
+        row: &Bound<'_, PyAny>,
+        blob_encoder: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let values = crate::row_input::named_row(
+            row.clone(),
+            self.table.schema(),
+            self.row_columns.as_ref(),
+        )?;
+        if let Some(encode) = blob_encoder {
+            encode.call1((&values,))?;
+        }
+        let kind = row
+            .call_method0("get_row_kind")?
+            .getattr("value")?
+            .extract()?;
+        self.write_row(py, &values, kind)
     }
 
     fn write_arrow(
@@ -1442,6 +1510,17 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
+    fn merge_prepared(
+        &self,
+        py: Python<'_>,
+        source: Option<&Bound<'_, PyAny>>,
+        plan: &crate::merge_plan::PreparedMerge,
+        commit_identifier: i64,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let _ = commit_identifier;
+        self.context.merge_prepared(py, source, plan)
+    }
+
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched, commit_identifier))]
     fn merge_into(
         &self,
@@ -1454,8 +1533,13 @@ impl PyStreamTableUpdate {
     ) -> PyResult<Vec<PyCommitMessage>> {
         // The stream committer applies the identifier to the returned messages.
         let _ = commit_identifier;
-        self.context
-            .merge_into(py, source, on, when_matched, when_not_matched)
+        self.context.merge_into(
+            py,
+            source,
+            on,
+            crate::merge_into::clauses(when_matched)?,
+            crate::merge_into::clauses(when_not_matched)?,
+        )
     }
 
     #[pyo3(signature = (predicate, assignments, commit_identifier, read_columns=None))]
@@ -1612,6 +1696,15 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
+    fn merge_prepared(
+        &self,
+        py: Python<'_>,
+        source: Option<&Bound<'_, PyAny>>,
+        plan: &crate::merge_plan::PreparedMerge,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.context.merge_prepared(py, source, plan)
+    }
+
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
     fn merge_into(
         &self,
@@ -1621,8 +1714,13 @@ impl PyBatchTableUpdate {
         when_matched: &Bound<'_, PyAny>,
         when_not_matched: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context
-            .merge_into(py, source, on, when_matched, when_not_matched)
+        self.context.merge_into(
+            py,
+            source,
+            on,
+            crate::merge_into::clauses(when_matched)?,
+            crate::merge_into::clauses(when_not_matched)?,
+        )
     }
 
     #[pyo3(signature = (predicate, assignments, read_columns=None))]
@@ -1772,6 +1870,17 @@ impl PyBatchTableWrite {
         self.state.clear_callbacks();
     }
 
+    /// Read a positional row using this writer's projection and routing columns.
+    #[pyo3(signature = (row, *, blob_encoder=None))]
+    fn write_internal_row(
+        &mut self,
+        py: Python<'_>,
+        row: &Bound<'_, PyAny>,
+        blob_encoder: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.state.write_internal_row(py, row, blob_encoder)
+    }
+
     /// Encode exactly one row after applying the table's row kind and null checks.
     #[pyo3(signature = (values, kind=0))]
     fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
@@ -1852,6 +1961,17 @@ impl PyStreamTableWrite {
             py.detach(|| runtime().block_on(writer.close()));
         }
         self.state.clear_callbacks();
+    }
+
+    /// Read a positional row using this writer's projection and routing columns.
+    #[pyo3(signature = (row, *, blob_encoder=None))]
+    fn write_internal_row(
+        &mut self,
+        py: Python<'_>,
+        row: &Bound<'_, PyAny>,
+        blob_encoder: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.state.write_internal_row(py, row, blob_encoder)
     }
 
     /// Encode exactly one row after applying the table's row kind and null checks.
@@ -2833,6 +2953,7 @@ worker = builder.new_write(bucket_plan=plan)
 worker.close()
 assert builder.resolve_bucket_plan().num_rows == 0
 builder.with_bucket_plan(plan)
+assert builder.new_bucket_planner().current_plan().equals(builder.resolve_bucket_plan())
 worker = builder.new_write(bucket_plan=plan.slice(0, 1))
 worker.close()
 try:
@@ -3310,8 +3431,12 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                         py,
                         Some(source.bind(py).as_any()),
                         vec![("id".into(), metadata.into())],
-                        &locals.get_item("matched").unwrap().unwrap(),
-                        &locals.get_item("not_matched").unwrap().unwrap(),
+                        crate::merge_into::clauses(&locals.get_item("matched").unwrap().unwrap())
+                            .unwrap(),
+                        crate::merge_into::clauses(
+                            &locals.get_item("not_matched").unwrap().unwrap(),
+                        )
+                        .unwrap(),
                     )
                     .unwrap();
                 // Conditions must compile even when both snapshots are empty;
@@ -3437,8 +3562,12 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                         py,
                         Some(source.bind(py).as_any()),
                         vec![("id".into(), metadata.into())],
-                        &locals.get_item("matched").unwrap().unwrap(),
-                        &locals.get_item("not_matched").unwrap().unwrap(),
+                        crate::merge_into::clauses(&locals.get_item("matched").unwrap().unwrap())
+                            .unwrap(),
+                        crate::merge_into::clauses(
+                            &locals.get_item("not_matched").unwrap().unwrap(),
+                        )
+                        .unwrap(),
                     )
                     .unwrap();
                 assert!(messages
@@ -3693,8 +3822,8 @@ not_matched = []
                         py,
                         Some(&source),
                         vec![("id".into(), "id".into())],
-                        &matched,
-                        &not_matched,
+                        crate::merge_into::clauses(&matched).unwrap(),
+                        crate::merge_into::clauses(&not_matched).unwrap(),
                     )
                     .unwrap();
                 assert_eq!(messages.len(), 1);

@@ -446,8 +446,18 @@ source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
 For local execution, `MergePlan.prepare` combines key normalization, clause
 preparation and table source validation. Pass `source_columns` for table
 sources and set `same_view` only when both sides share a read view. The result
-contains the ordered key pairs, matched actions, inserts and a flag indicating
-a row-ID self-merge.
+exposes ordered key pairs in `on` and the row-ID self-merge flag in
+`self_merge`. Pass it to `merge_prepared(source, plan)` to execute the
+prepared actions directly. A self-merge uses `None` for the source.
+Stream callers also supply the commit identifier.
+
+For distributed postpone writes, `new_bucket_planner()` transfers the
+builder's writer metadata directly to the Rust planner. The coordinator
+uses `statistics_schema()` to stream worker statistics to `plan()`.
+
+Batch and stream writers accept positional rows through `write_internal_row`.
+The writer selects projected and routing fields before invoking an optional
+BLOB encoder on the row's private dictionary.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core
@@ -622,7 +632,7 @@ array in input order. It accepts reordered columns and ignores unused payload
 fields. It performs no catalog access or file writes:
 
 ```python
-from pypaimon_rust import BucketRouter, PostponeBucketPlanner
+from pypaimon_rust import BucketRouter
 
 buckets = BucketRouter(table.schema()).route(batch)  # Fixed-bucket table
 ```
@@ -633,8 +643,7 @@ counts. The planner retains no input batches:
 
 ```python
 builder = table.new_postpone_fixed_bucket_write_builder()
-known = builder.resolve_bucket_plan()
-planner = PostponeBucketPlanner(table.schema(), known)
+planner = builder.new_bucket_planner()
 statistics = planner.input_statistics(batch)
 plan = planner.plan(statistics)
 buckets = BucketRouter(table.schema()).with_bucket_plan(plan).route(batch)

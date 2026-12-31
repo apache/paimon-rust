@@ -142,7 +142,7 @@ impl PyMergeBatchExecution {
                 Vec::new(),
                 crate::merge_into::not_matched(
                     py,
-                    clauses,
+                    crate::merge_into::clauses(clauses)?,
                     condition_schema,
                     target_schema.clone(),
                     callback_error.clone(),
@@ -152,7 +152,7 @@ impl PyMergeBatchExecution {
             (
                 crate::merge_into::matched(
                     py,
-                    clauses,
+                    crate::merge_into::clauses(clauses)?,
                     condition_schema,
                     target_schema.clone(),
                     callback_error.clone(),

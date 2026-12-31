@@ -1181,16 +1181,39 @@ def test_projected_builder_validates_before_opening_upsert_rows(tmp_path, stream
         commit.commit(messages)
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_prepared_merge_executes_typed_actions(tmp_path, stream):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.prepared')
+    ctx.sql("""CREATE TABLE paimon.prepared.t (id INT, v STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.prepared.t (id, v) VALUES (1, 'original')")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('prepared.t')
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    source = pa.table({'key': pa.array([1, 2], pa.int32()), 'v': ['updated', 'inserted']})
+    plan = MergePlan.prepare(['id', 'v'], {'id': 'key'}, [(None, {'v': 's.v'})],
+                             [(None, {'id': 's.key', 'v': 's.v'})])
+    update = builder.new_update()
+    args = {'commit_identifier': 8} if stream else {}
+    with pytest.raises(ValueError, match='read view'):
+        update.merge_prepared(None, plan, **args)
+    messages = update.merge_prepared(source, plan, **args)
+    commit = builder.new_commit()
+    commit.commit(8, messages) if stream else commit.commit(messages)
+    assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.prepared.t ORDER BY id')).to_pylist() == [
+        {'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'inserted'}]
+
+
 def test_prepare_local_merge_preserves_order_and_selected_views():
     on = {'k2': 'b', 'k1': 'a'}
-    pairs, updates, inserts, same = MergePlan.prepare(
+    plan = MergePlan.prepare(
         ['k1', 'k2', 'v'], on, [(None, {'v': 's.value'})], [(None, '*')],
         source_columns=['a', 'b', 'v', 'value'], same_view=True)
-    assert pairs == list(on.items()) and not same
-    assert len(updates) == len(inserts) == 1
+    assert plan.on == list(on.items()) and not plan.self_merge
     for same_view in (False, True):
         assert MergePlan.prepare(['v'], iter(['_ROW_ID']), [(None, None)], [],
-                                 same_view=same_view, source_columns=['v'])[3] is same_view
+                                 same_view=same_view, source_columns=['v']).self_merge is same_view
     with pytest.raises(ValueError, match='missing columns'):
         MergePlan.prepare(['v'], ['id'], [(None, {'v': 's.unknown'})], [], source_columns=['id'])
     with pytest.raises(ValueError, match='Self-merge'):
