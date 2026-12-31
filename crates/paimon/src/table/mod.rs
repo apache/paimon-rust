@@ -310,6 +310,7 @@ pub use table_read::{AuditLogRead, TableRead};
 pub use table_scan::{AuditLogScan, FileScanPlan, TableScan};
 pub use table_update::TableUpdate;
 pub use table_update_by_row_id::{RowIdPlan, TableUpdateByRowId};
+pub use table_upsert::TableUpsert;
 pub use table_write::TableWrite;
 pub(crate) use tag_manager::TagCache;
 pub use tag_manager::TagManager;

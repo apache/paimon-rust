@@ -39,6 +39,7 @@ type PartitionStatistics = HashMap<Vec<u8>, (u128, u128)>;
 
 /// Owns schema and bucket counts without a table, runtime or retained input batches.
 /// Workers can stream statistics independently for a single planning pass. Existing partition layouts always take precedence.
+#[derive(Clone)]
 pub struct PostponeBucketPlanner {
     fields: Vec<DataField>,
     partition_fields: Vec<DataField>,

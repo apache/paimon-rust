@@ -41,18 +41,24 @@ fn invalid(message: &str) -> crate::Error {
 /// The caller still joins the returned rows with the input keys.
 pub struct IndexedLookup {
     table: Table,
+    state: LookupState,
+    scanner: GlobalIndexScanner,
+}
+
+/// Validated index manifest selection for one table snapshot. Contains no readers or grants.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LookupState {
+    uuid: String,
+    location: String,
+    branch: String,
     snapshot: crate::spec::Snapshot,
     field: DataField,
-    scanner: GlobalIndexScanner,
+    entries: Vec<crate::spec::IndexManifestEntry>,
     required: Vec<RowRange>,
 }
 
-impl IndexedLookup {
-    pub(super) async fn new(
-        table: &Table,
-        key: &str,
-        head: Option<&super::ReadSnapshot>,
-    ) -> Result<Self> {
+impl LookupState {
+    async fn capture(table: &Table, key: &str, head: Option<&super::ReadSnapshot>) -> Result<Self> {
         let schema = table.schema();
         let core = schema.core_options();
         core.ensure_read_authorized()?;
@@ -119,28 +125,6 @@ impl IndexedLookup {
         if entries.is_empty() {
             return Err(missing());
         }
-        let mut coverage = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let meta = entry
-                .index_file
-                .global_index_meta
-                .as_ref()
-                .ok_or_else(missing)?;
-            if meta.row_range_start < 0 || meta.row_range_end < meta.row_range_start {
-                return Err(missing());
-            }
-            if !meta
-                .source_meta
-                .as_deref()
-                .and_then(|bytes| DataEvolutionIndexSourceMeta::deserialize(bytes).ok())
-                .is_some_and(|source| source.scan_snapshot_id() <= snapshot.id())
-            {
-                return Err(invalid(
-                    "Lookup key index is stale or missing its source snapshot",
-                ));
-            }
-            coverage.push(RowRange::new(meta.row_range_start, meta.row_range_end));
-        }
         let data = table
             .new_read_builder()
             .new_scan()
@@ -159,9 +143,7 @@ impl IndexedLookup {
             required.push(RowRange::new(from, to));
         }
         let required = merge_row_ranges(required);
-        if !exclude_row_ranges(&required, &merge_row_ranges(coverage)).is_empty() {
-            return Err(invalid("Lookup index coverage is incomplete"));
-        }
+        Self::validate(&entries, &required, field, snapshot.id())?;
         // An earlier update may have set IGNORE only on the writer.
         let refs: Vec<_> = entries.iter().collect();
         if !stale_single_column_index_files(table, &data, &refs, field)
@@ -170,8 +152,111 @@ impl IndexedLookup {
         {
             return Err(invalid("Lookup key index is stale"));
         }
+        Ok(Self {
+            uuid: table.uuid().await?,
+            location: table.location().to_owned(),
+            branch: table.branch().to_owned(),
+            snapshot,
+            field: field.clone(),
+            entries,
+            required,
+        })
+    }
+
+    fn validate(
+        entries: &[crate::spec::IndexManifestEntry],
+        required: &[RowRange],
+        field: &DataField,
+        snapshot_id: i64,
+    ) -> Result<()> {
+        let missing = || invalid("A complete single-column BTree or Bitmap index is required");
+        if required.is_empty() || required.iter().any(|r| r.from() < 0 || r.to() < r.from()) {
+            return Err(invalid("Invalid lookup data row range"));
+        }
+        let mut coverage = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let meta = entry
+                .index_file
+                .global_index_meta
+                .as_ref()
+                .ok_or_else(missing)?;
+            if entry.kind != FileKind::Add
+                || sorted_run_type(&entry.index_file.index_type).is_none()
+                || meta.index_field_id != field.id()
+                || meta
+                    .extra_field_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.is_empty())
+                || meta.row_range_start < 0
+                || meta.row_range_end < meta.row_range_start
+            {
+                return Err(missing());
+            }
+            if !meta
+                .source_meta
+                .as_deref()
+                .and_then(|bytes| DataEvolutionIndexSourceMeta::deserialize(bytes).ok())
+                .is_some_and(|source| source.scan_snapshot_id() <= snapshot_id)
+            {
+                return Err(invalid(
+                    "Lookup key index is stale or missing its source snapshot",
+                ));
+            }
+            coverage.push(RowRange::new(meta.row_range_start, meta.row_range_end));
+        }
+        if !exclude_row_ranges(required, &merge_row_ranges(coverage)).is_empty() {
+            return Err(invalid("Lookup index coverage is incomplete"));
+        }
+        Ok(())
+    }
+}
+
+impl IndexedLookup {
+    pub(super) async fn new(
+        table: &Table,
+        key: &str,
+        head: Option<&super::ReadSnapshot>,
+    ) -> Result<Self> {
+        let state = LookupState::capture(table, key, head).await?;
+        Self::open(table, state)
+    }
+
+    /// Capture metadata only. The receiving process supplies the serialized table handle.
+    #[cfg(feature = "internal-api")]
+    pub fn serialize(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(&self.state).map_err(|e| invalid(&e.to_string()))
+    }
+
+    /// Restore the exact index selection without reading manifests a second time.
+    #[cfg(feature = "internal-api")]
+    pub async fn deserialize(table: &Table, bytes: &[u8]) -> Result<Self> {
+        let state: LookupState =
+            serde_json::from_slice(bytes).map_err(|e| invalid(&e.to_string()))?;
+        let schema = table.schema();
+        let core = schema.core_options();
+        core.ensure_read_authorized()?;
+        if state.location != table.location()
+            || state.branch != table.branch()
+            || !schema.fields().contains(&state.field)
+            || !core.global_index_enabled()
+            || state.uuid != table.uuid().await?
+        {
+            return Err(invalid("Lookup requires the original table and key"));
+        }
+        LookupState::validate(
+            &state.entries,
+            &state.required,
+            &state.field,
+            state.snapshot.id(),
+        )?;
+        Self::open(table, state)
+    }
+
+    fn open(table: &Table, state: LookupState) -> Result<Self> {
+        let schema = table.schema();
+        let entries = &state.entries;
         let resolved =
-            GlobalIndexScanner::read_defaults(schema.options(), &entries, schema.fields())?;
+            GlobalIndexScanner::read_defaults(schema.options(), entries, schema.fields())?;
         let options = CoreOptions::new(&resolved);
         let scanner = GlobalIndexScanner::create_with_fm_options(
             table.file_io(),
@@ -179,47 +264,48 @@ impl IndexedLookup {
             options.global_index_thread_num()?,
             options.btree_index_fallback_scan_max_size()?,
             options.bitmap_index_fallback_scan_max_size()?,
-            &entries,
+            entries,
             schema.fields(),
             Default::default(),
         )?
-        .ok_or_else(missing)?
-        .with_field_options(schema.options(), &entries)?;
-        Ok(Self {
+        .ok_or_else(|| invalid("A complete single-column BTree or Bitmap index is required"))?
+        .with_field_options(schema.options(), entries)?;
+        Ok(IndexedLookup {
             table: table.clone(),
-            snapshot,
-            field: field.clone(),
+            state,
             scanner,
-            required,
         })
     }
 
     pub fn snapshot(&self) -> &crate::spec::Snapshot {
-        &self.snapshot
+        &self.state.snapshot
     }
 
     pub fn field(&self) -> &DataField {
-        &self.field
+        &self.state.field
     }
 
     /// Only the key index selects candidate rows. Additional filters belong to the reader.
     pub async fn plan(&self, keys: Vec<Datum>) -> Result<Plan> {
+        let used_global_index = !keys.is_empty();
         let ranges = if keys.is_empty() {
             Vec::new()
         } else {
             let predicate = PredicateBuilder::new(self.table.schema().fields())
-                .is_in(self.field.name(), keys)?;
+                .is_in(self.state.field.name(), keys)?;
             self.scanner
-                .matching_exact_ranges(&predicate, &self.required)
+                .matching_exact_ranges(&predicate, &self.state.required)
                 .await?
                 .ok_or_else(|| invalid("Lookup index cannot evaluate these keys exactly"))?
         };
         self.table
             .new_read_builder()
-            .with_snapshot(Some(&self.snapshot))
+            .with_snapshot(Some(&self.state.snapshot))
+            .with_full_scan()
             .new_scan()
             .with_global_index_result(GlobalIndexResult::from_row_ranges(ranges))?
             .plan()
             .await
+            .map(|plan| plan.with_global_index_used(used_global_index))
     }
 }

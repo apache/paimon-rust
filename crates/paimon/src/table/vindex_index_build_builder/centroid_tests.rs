@@ -587,7 +587,7 @@ async fn centroid_scalar_fields_require_vectors_but_accept_null_text() {
 }
 
 #[tokio::test]
-async fn centroid_append_uses_the_latest_snapshot_from_a_pinned_table() {
+async fn centroid_append_requires_the_branch_head() {
     let path = "memory:/centroid_append_pinned_table";
     let table = vindex_e2e_table(path, "8");
     setup_dirs(table.file_io(), path).await;
@@ -614,7 +614,16 @@ async fn centroid_append_uses_the_latest_snapshot_from_a_pinned_table() {
         .unwrap();
     write_vectors(&table, vec![12], vec![vec![0., 0.]]).await;
 
-    let mut append = pinned.new_global_index_build_builder();
+    let error = pinned
+        .new_global_index_build_builder()
+        .with_index_column("embedding")
+        .with_index_type("ivf-flat")
+        .append_shards()
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("branch head"), "{error}");
+
+    let mut append = table.new_global_index_build_builder();
     append
         .with_index_column("embedding")
         .with_index_type("ivf-flat");
@@ -1206,7 +1215,7 @@ async fn centroid_build_replaces_selected_range_files_and_is_queryable() {
         messages.extend(builder.build_shard(&shard).await.unwrap());
     }
     TableCommit::new(table.clone(), "centroid-generation".into())
-        .commit_if_latest_snapshot(messages, plan.snapshot_id().unwrap())
+        .commit(messages)
         .await
         .unwrap();
 

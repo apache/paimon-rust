@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, TypeVar, Union
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TypeVar, Union, overload
 
 import pyarrow
 
@@ -141,7 +141,7 @@ class VideoFormatWriter:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
 
-def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple]: ...
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
     """Build an Arrow schema with the nullability declared in Paimon field JSON."""
@@ -157,12 +157,19 @@ def cast_array_for_schema_evolution(
     """Cast historical Paimon types (JSON) using the core table-reader rules."""
     ...
 
+def variant_to_pylist(column: pyarrow.Array, fields: Sequence[str]) -> List[Optional[Dict[str, Any]]]:
+    """Project literal top-level field names, preserving absent fields and SQL nulls."""
+    ...
+
 def variant_get_numeric_fields(
     column: pyarrow.Array, fields: Sequence[str]
 ) -> pyarrow.FixedSizeListArray:
     """Extract literal top-level numeric fields as float32 in the requested order."""
     ...
 
+@overload
+def variant_get(column: pyarrow.Array, path: Mapping[str, pyarrow.DataType]) -> Dict[str, pyarrow.Array]: ...
+@overload
 def variant_get(
     column: pyarrow.Array, path: str, data_type: pyarrow.DataType
 ) -> pyarrow.Array:
@@ -175,4 +182,13 @@ def variant_get(
     Missing paths, VARIANT nulls and SQL nulls return nulls. Type mismatches
     raise TypeError; malformed input and numeric overflow raise ValueError.
     """
+    ...
+
+def variant_set(column: pyarrow.StructArray, updates: dict[str, pyarrow.Array]) -> pyarrow.StructArray:
+    """Replace paths or insert final object keys. A length-one array broadcasts."""
+    ...
+
+def variant_replace(column: pyarrow.StructArray, updates: dict[str, pyarrow.Array], *,
+                    strict: bool = False) -> pyarrow.StructArray:
+    """Replace exact existing paths. A length-one array broadcasts."""
     ...

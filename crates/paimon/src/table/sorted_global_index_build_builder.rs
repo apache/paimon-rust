@@ -411,10 +411,7 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
         Ok(message)
     }
 
-    pub(super) async fn prepare(
-        &self,
-        read: &IndexBuildRead,
-    ) -> Result<(Option<i64>, Vec<CommitMessage>)> {
+    pub(super) async fn prepare(&self, read: &IndexBuildRead) -> Result<Vec<CommitMessage>> {
         let config = &self.resolve_config()?;
         let parallelism = match config.index_type {
             BTREE_GLOBAL_INDEX_TYPE | BITMAP_GLOBAL_INDEX_TYPE => {
@@ -465,7 +462,7 @@ impl<'a> SortedGlobalIndexBuildBuilder<'a> {
             }
         }
 
-        Ok((planned.snapshot.as_ref().map(Snapshot::id), messages))
+        Ok(messages)
     }
 }
 

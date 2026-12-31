@@ -19,6 +19,7 @@ use pyo3::prelude::*;
 
 mod arrow_input;
 mod batch_shuffle;
+mod bitmap;
 mod blob;
 mod blob_batch;
 mod blob_uri_reader;
@@ -136,12 +137,14 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<search_plan::PyPrimaryKeyFullTextSearchSplit>()?;
     m.add_class::<vector_search::PyVectorRead>()?;
     m.add_class::<vector_search::PyBatchVectorRead>()?;
+    m.add_class::<bitmap::PyBitmap>()?;
     m.add_class::<global_index_result::PyGlobalIndexResult>()?;
     m.add_class::<global_index_result::PyGlobalIndexResultReadBuilder>()?;
     m.add_class::<read::PyReadBuilder>()?;
     m.add_class::<read::PyTableScan>()?;
     m.add_class::<read::PyStreamTableScan>()?;
     m.add_class::<read::PyPlan>()?;
+    m.add_class::<read::PyRangeGroup>()?;
     m.add_class::<read::plan_summary::PyPlanSummary>()?;
     m.add_class::<read::PyRowIdPlan>()?;
     m.add_class::<read::PyRowIdReadIndex>()?;

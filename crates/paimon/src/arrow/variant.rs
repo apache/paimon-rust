@@ -24,11 +24,11 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field};
 
-use crate::variant::VariantFloat32Projection;
+use crate::variant::VariantObjectProjection;
 use crate::{Error, Result};
 
 mod exact;
-pub use exact::variant_get;
+pub use exact::{variant_get, variant_get_many};
 
 /// Extracts literal top-level numeric fields from an Arrow Variant column.
 ///
@@ -100,7 +100,7 @@ pub(crate) fn extract_numeric_fields(
 
         let (metadata, identity) = metadata_column.value(row);
         if !projection_metadata.is_some_and(|previous| previous.same_as(&identity)) {
-            projection = Some(VariantFloat32Projection::new(metadata, fields)?);
+            projection = Some(VariantObjectProjection::new(metadata, fields)?);
             projection_metadata = Some(identity);
         }
         match mode {

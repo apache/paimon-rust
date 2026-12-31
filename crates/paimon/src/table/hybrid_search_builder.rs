@@ -1249,16 +1249,7 @@ fn rank_read_table(results: &[HybridSearchWeightedResult]) -> Option<&super::Sna
     let table = first.result.source_read()?;
     table.selection.as_ref()?;
     for result in nonempty {
-        let other = result.result.source_read()?;
-        if table.identifier() != other.identifier()
-            || table.location() != other.location()
-            || !table.file_io().shares_backend(other.file_io())
-            || table.branch() != other.branch()
-            || table.schema() != other.schema()
-            || first.result.snapshot_id() != result.result.snapshot_id()
-            || table.snapshot() != other.snapshot()
-            || other.selection.is_none()
-        {
+        if !first.result.shares_read_context(&result.result) {
             return None;
         }
     }

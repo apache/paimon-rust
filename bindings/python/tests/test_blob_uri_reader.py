@@ -251,6 +251,33 @@ def _update_table(tmp_path):
     return context, PaimonCatalog({'warehouse': str(tmp_path)}).get_table('blobs.t')
 
 
+def test_row_encoder_restores_configured_reader_after_failure(tmp_path):
+    context, table = _update_table(tmp_path)
+    builder = table.new_batch_write_builder()
+    seed = builder.new_write()
+    try:
+        seed.write_arrow(_batch([0], [b'old']))
+        builder.new_commit().commit(seed.prepare_commit())
+    finally:
+        seed.close()
+    row_id = context.sql('SELECT "_ROW_ID" FROM paimon.blobs.t')[0].column(0)[0].as_py()
+    builder = table.new_batch_write_builder()
+    configured, temporary = ReaderFactory(), ReaderFactory()
+    temporary.failure = OSError('temporary reader failed')
+    update = builder.new_update().with_blob_uri_reader_factory(configured)
+    writer = update.new_update_by_row_id(blob_row_encoder=lambda rows: temporary)
+    ref = descriptor(2, 4)
+    with pytest.raises(OSError, match='temporary reader failed'):
+        writer.update_row_columns({'payload': ref}, [row_id], ['payload'])
+    assert temporary.opens == temporary.closes == 1
+    assert configured.opens == 0
+    data = pa.table({'_ROW_ID': [row_id], 'payload': pa.array([ref], type=pa.large_binary())})
+    messages = writer.update_columns(data, ['payload'])
+    builder.new_commit().commit(messages)
+    assert configured.opens == configured.closes == 1
+    assert _read(context) == {'id': [0], 'payload': [b'2345']}
+
+
 def _reference(uri, offset=0, length=-1):
     encoded = uri.encode('utf-8')
     return (struct.pack('<BQi', 2, 0x424C4F4244455343, len(encoded)) + encoded

@@ -353,11 +353,40 @@ def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
         scan.with_global_index_result(selected).plan().group_by_bucket()
 
 
+def test_scan_tracks_global_index_use_independently_of_split_ranges(tmp_path):
+    import pickle
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id) VALUES (1), (3)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+
+    def plan(key):
+        return table.new_read_builder().with_filter(
+            {"method": "equal", "field": "id", "literals": [key]}).new_scan().plan()
+
+    assert not plan(9).used_global_index()
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    for ranges in ([], [(0, 1)]):
+        explicit = table.new_read_builder().with_row_ranges(ranges).new_scan().plan()
+        assert not explicit.used_global_index()
+    for key in (1, 2, 9):
+        result = plan(key)
+        assert result.used_global_index()
+        assert pickle.loads(pickle.dumps(result[:0])).used_global_index()
+
+
 def test_split_min_max_reuses_one_captured_plan(tmp_path):
     import pickle
 
     table = _make_table_with_data(str(tmp_path))
     plan = table.new_read_builder().new_scan().plan()
+    assert not plan.used_global_index()
+    assert not plan.has_query_auth_rules()
+    assert not plan[:0].used_global_index()
     assert plan.split_min_max("id") == [(1, 3)]
     assert len(plan.splits()) == 1
     ctx = SQLContext()
@@ -389,6 +418,45 @@ def test_split_min_max_keeps_unknown_splits_in_plan_order(tmp_path):
     partitions = [read.read([split])[0].column("p")[0].as_py() for split in plan.splits()]
     expected = {1: (7, 9), 2: None, 3: (4, 4)}
     assert plan.split_min_max("v") == [expected[p] for p in partitions]
+    groups = plan.group_by_range(plan, "v", "v", 2)
+    assert len(groups) == 2
+    assert groups[0].lower is None and groups[-1].upper is None
+    assert groups[0].upper == groups[1].lower
+    for group in groups:
+        lo, hi = group.lower, group.upper
+        for side in (group.left, group.right):
+            assert side.snapshot_id() == plan.snapshot_id()
+            assert side.split_min_max("v") == [
+                pair for pair in plan.split_min_max("v")
+                if pair is None or ((lo is None or pair[1] >= lo) and (hi is None or pair[0] < hi))]
+    with pytest.raises(ValueError, match="positive"):
+        plan.group_by_range(plan, "v", "v", 0)
+    single, = plan.group_by_range(plan, "v", "v", 1)
+    assert single.lower is single.upper is None
+    assert single.left.file_paths() == single.right.file_paths() == plan.file_paths()
+
+
+def test_range_groups_preserve_both_inputs_and_skip_minimum_cut(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    plans = []
+    for name, key in [("a", "k"), ("b", "fk")]:
+        ctx.sql(f"CREATE TABLE paimon.rdb.{name} (p INT, {key} INT, missing STRING) "
+                "PARTITIONED BY (p) WITH ('metadata.stats-mode'='full')")
+        ctx.sql(f"INSERT INTO paimon.rdb.{name} VALUES (1, 1, NULL), (2, 2, NULL)")
+        plans.append(catalog.get_table(f"rdb.{name}").new_read_builder().new_scan().plan())
+    left, right = plans
+    groups = left.group_by_range(right, left_key="k", right_key="fk", count=2)
+    assert [(g.lower, g.upper) for g in groups] == [(None, 2), (2, None)]
+    for value, group in enumerate(groups, 1):
+        assert group.left.split_min_max("k") == group.right.split_min_max("fk") == [(value, value)]
+        assert set(group.left.file_paths()).issubset(left.file_paths())
+        assert set(group.right.file_paths()).issubset(right.file_paths())
+    assert right.split_min_max("missing") == [None, None]
+    with pytest.raises(ValueError, match="same type"):
+        left.group_by_range(right, "k", "missing", 2)
 
 
 def test_split_min_max_preserves_types_and_unknown_ranges(tmp_path):
@@ -3031,12 +3099,19 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
         table.new_read_builder().new_indexed_lookup(key)
     table.new_global_index_build_builder().with_index_type(kind).with_index_column(key).execute()
     lookup = table.new_read_builder().new_indexed_lookup(key)
+    import pickle
+    payload = pickle.dumps(lookup)
     pinned = lookup.snapshot().id()
     assert not lookup.plan([]).splits()
+    assert lookup.plan([needle]).used_global_index()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
     ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
     with pytest.raises(ValueError, match="incomplete"):
         table.new_read_builder().new_indexed_lookup(key)
+    worker_lookup = pickle.loads(payload)
+    assert worker_lookup.snapshot().id() == pinned
+    assert worker_lookup.plan([needle]).file_paths() == lookup.plan([needle]).file_paths()
+    assert pickle.loads(pickle.dumps(worker_lookup)).plan([needle]).snapshot_id() == pinned
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
     assert restored.plan([needle]).snapshot_id() == pinned
     dtype = pa.int32() if key == "id" else pa.string()
@@ -3081,6 +3156,31 @@ def test_indexed_lookup_preserves_split_partitions(tmp_path):
     table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
     plan = table.new_read_builder().new_indexed_lookup("id").plan([2])
     assert [split.partition() for split in plan.splits()] == [{"p": "b"}]
+
+
+def test_indexed_lookup_restores_only_valid_state_for_its_table(tmp_path):
+    import json
+    import pickle
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id) VALUES (1), (2)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    lookup = table.new_read_builder().new_indexed_lookup("id")
+    restore, (source, state) = lookup.__reduce__()
+    for changes in ({"required": []}, {"required": [{"from": 3, "to": 1}]},
+                    {"entries": []}, {"uuid": "replaced"}):
+        with pytest.raises(ValueError, match="lookup|Lookup"):
+            restore(source, json.dumps(dict(json.loads(state), **changes)).encode())
+    for options in ({"scan.file-creation-time-millis": "4102444800000"}, {"incremental-between": "1,2"}):
+        view = table.new_read_builder(options).with_snapshot(lookup.snapshot()).new_indexed_lookup("id")
+        for reader in (view, pickle.loads(pickle.dumps(view))):
+            assert reader.plan([1]).file_paths() == lookup.plan([1]).file_paths()
+            assert reader.plan([1]).snapshot_id() == lookup.snapshot().id()
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])

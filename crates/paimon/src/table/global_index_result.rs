@@ -240,6 +240,22 @@ impl GlobalIndexResult {
             .map(|context| context.table.as_ref())
     }
 
+    /// Snapshot IDs are local to a branch. Only live results can prove a shared origin.
+    pub(super) fn shares_read_context(&self, other: &Self) -> bool {
+        let (Some(left), Some(right)) = (self.source_read(), other.source_read()) else {
+            return false;
+        };
+        left.selection.is_some()
+            && right.selection.is_some()
+            && self.snapshot_id == other.snapshot_id
+            && left.identifier() == right.identifier()
+            && left.location() == right.location()
+            && left.file_io().shares_backend(right.file_io())
+            && left.branch() == right.branch()
+            && left.schema() == right.schema()
+            && left.snapshot() == right.snapshot()
+    }
+
     /// Source table retained by a search. External selections have no read context.
     pub fn table(&self) -> Option<&Table> {
         self.read_context
@@ -279,23 +295,71 @@ impl GlobalIndexResult {
         }
     }
 
-    /// Shift scored IDs and retain the snapshot and read context for subsequent ranking.
-    pub fn offset(&self, offset: i64) -> crate::Result<Self> {
-        Ok(Self {
-            selection: GlobalIndexSelection::ScoredRowIds(self.row_ids()?.checked_offset(offset)?),
-            snapshot_id: self.snapshot_id,
-            read_context: self.read_context.clone(),
+    /// Construct a scored selection at this result's snapshot, retaining its read context.
+    pub fn with_scored_row_ids(&self, hits: ScoredRowIds) -> Self {
+        // Direct reads use the ordinal in the scored vectors as the output rank.
+        self.with_ranked_rows(if self.read_context.is_some() {
+            hits.into_ranked()
+        } else {
+            hits
         })
     }
 
-    /// Keep the highest scoring global row IDs and their original read snapshot.
-    /// Physical primary-key positions and unscored ranges have no row-ID ranking.
-    pub fn top_k(&self, k: usize) -> crate::Result<Self> {
-        Ok(Self {
-            selection: GlobalIndexSelection::ScoredRowIds(self.row_ids()?.top_k(k)),
+    fn with_ranked_rows(&self, hits: ScoredRowIds) -> Self {
+        Self {
+            selection: GlobalIndexSelection::ScoredRowIds(hits),
             snapshot_id: self.snapshot_id,
             read_context: self.read_context.clone(),
+        }
+    }
+
+    /// Shift scored IDs and retain the snapshot and read context for subsequent ranking.
+    pub fn offset(&self, offset: i64) -> crate::Result<Self> {
+        Ok(self.with_ranked_rows(self.row_ids()?.checked_offset(offset)?))
+    }
+
+    /// Keep the highest scoring global row IDs and their original read snapshot.
+    pub fn top_k(&self, k: usize) -> crate::Result<Self> {
+        Ok(self.with_ranked_rows(self.row_ids()?.top_k(k)))
+    }
+
+    /// As in Java ScoredGlobalIndexResult.or, the left score wins for shared IDs.
+    pub fn or(&self, other: &Self) -> crate::Result<Self> {
+        let mut scores = std::collections::HashMap::new();
+        for hits in [other.row_ids()?, self.row_ids()?] {
+            scores.extend(
+                hits.row_ids
+                    .iter()
+                    .copied()
+                    .zip(hits.scores.iter().copied()),
+            );
+        }
+        let hits = ScoredRowIds::from_scored_map(scores);
+        Ok(if self.shares_read_context(other) {
+            self.with_scored_row_ids(hits)
+        } else {
+            Self::from_scored_row_ids(hits)
         })
+    }
+
+    /// Build a shared scan selection, retaining a snapshot only when all inputs agree.
+    pub fn union_row_ids<'a>(results: impl IntoIterator<Item = &'a Self>) -> crate::Result<Self> {
+        let mut ranges = Vec::new();
+        let mut results = results.into_iter();
+        let Some(first) = results.next() else {
+            return Ok(Self::from_row_ranges(ranges));
+        };
+        let mut snapshot_id = first.snapshot_id;
+        ranges.extend(first.row_ids()?.to_row_ranges()?);
+        for result in results {
+            ranges.extend(result.row_ids()?.to_row_ranges()?);
+            if snapshot_id.is_some() && !first.shares_read_context(result) {
+                snapshot_id = None;
+            }
+        }
+        let mut union = Self::from_row_ranges(ranges);
+        union.snapshot_id = snapshot_id;
+        Ok(union)
     }
 
     pub fn into_row_ids(self) -> crate::Result<ScoredRowIds> {

@@ -15,7 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from array import array
 import json
+import pickle
 
 import pyarrow as pa
 import pytest
@@ -45,7 +47,7 @@ def _input():
 def test_input_table_routes_in_order(tmp_path):
     router = BucketRouter(_table(tmp_path, 4).schema())
     batch, table = _input()
-    assert router.route(table).equals(router.route(batch))
+    assert pickle.loads(pickle.dumps(router)).route(table).equals(router.route(batch))
     assert len(router.route(table.slice(0, 0))) == 0
     with pytest.raises(ValueError):
         router.route(table.select(["pt"]).slice(0, 0))
@@ -56,7 +58,7 @@ def test_dynamic_assignment_preserves_state_across_chunks(tmp_path):
     router = DynamicBucketAssignerRouter(target.schema(), 1, 1)
     batch, table = _input()
     routing = router.route(table)
-    assert routing.equals(router.route(batch))
+    assert routing.equals(pickle.loads(pickle.dumps(router)).route(batch))
     hashes = routing.column(1)
     assigner = DynamicBucketAssigner(target, 1, 1, 0)
     for invalid in [pa.array([0, 1, None], type=pa.int32()), hashes.slice(1),
@@ -86,6 +88,37 @@ def test_plan_streams_partial_statistics_before_inferring_buckets(tmp_path):
     batch, _ = _input()
     partials = [planner.input_statistics(batch.slice(0, 1)), planner.input_statistics(batch.slice(1))]
     expected = planner.plan(planner.input_statistics(batch))
+    assert pickle.loads(pickle.dumps(planner)).current_plan().equals(expected)
+    router = BucketRouter(schema).with_bucket_plan(expected)
+    assert pickle.loads(pickle.dumps(router)).route(batch).equals(router.route(batch))
     table = pa.Table.from_batches(partials)
     for source in [table, table.to_reader()]:
         assert PostponeBucketPlanner(schema).plan(source).equals(expected)
+
+
+def test_router_pickle_uses_the_parsed_plan(tmp_path):
+    schema = _table(tmp_path, -2).schema()
+    counts = array('i', [4])
+    values = pa.Array.from_buffers(pa.int32(), 1, [None, pa.py_buffer(counts)])
+    plan = pa.record_batch([['a'], values], names=['pt', 'total_buckets'])
+    router = BucketRouter(schema).with_bucket_plan(plan)
+    counts[0] = 0
+    assert plan.column(1)[0].as_py() == 0
+    restored = pickle.loads(pickle.dumps(router))
+    batch, _ = _input()
+    assert restored.route(batch).equals(router.route(batch))
+
+
+def test_lazy_statistics_can_pickle_worker_planner_during_plan(tmp_path):
+    planner = PostponeBucketPlanner(_table(tmp_path, -2).schema())
+    batch, _ = _input()
+    expected = planner.input_statistics(batch)
+
+    def partials():
+        worker = pickle.loads(pickle.dumps(planner))
+        yield worker.input_statistics(batch)
+
+    stats = pa.RecordBatchReader.from_batches(expected.schema, partials())
+    resolved = planner.plan(stats)
+    assert resolved.num_rows == 1
+    assert planner.current_plan().equals(resolved)

@@ -337,6 +337,58 @@ def test_variant_get_sliced_nonnullable_children(binary_type, metadata):
         assert variant_get(sliced, "$", pa.int64()).to_pylist() == expected
 
 
+@pytest.mark.parametrize("binary_type", [pa.binary(), pa.large_binary()])
+def test_missing_replace_keeps_nonmonotonic_object_offsets(binary_type):
+    from pypaimon_rust.data import variant_replace
+
+    # Java sorts field names independently of the order in which values were appended.
+    value = bytes([2, 2, 1, 0, 2, 0, 4, 12, 2, 12, 1])
+    metadata = b"\x01\x02\x00\x01\x02za"
+    array = pa.StructArray.from_arrays([
+        pa.array([value], type=binary_type), pa.array([metadata], type=binary_type)
+    ], names=["value", "metadata"])
+    result = variant_replace(array, {"$.missing": pa.array([5])})
+    assert result.equals(array)
+    assert result.field(0).buffers()[2].address == array.field(0).buffers()[2].address
+    with pytest.raises(ValueError, match="does not exist"):
+        variant_replace(array, {"$.missing": pa.array([5])}, strict=True)
+
+
+def test_variant_edits_reject_deep_paths_and_extension_storage():
+    from pypaimon_rust.data import variant_replace, variant_set
+
+    column = _json_column({})
+    arrays = [pa.ExtensionArray.from_storage(_LogicalIntType(), pa.array([1]))]
+    if hasattr(pa, "json_"):
+        arrays.append(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"])))
+    for edit in (variant_set, variant_replace):
+        for array in arrays:
+            with pytest.raises(TypeError, match="Unsupported VARIANT update type"):
+                edit(column, {"$.x": array})
+        with pytest.raises(ValueError, match="nesting depth"):
+            edit(column, {"$" + ".x" * 1001: pa.array([1])})
+
+
+def test_typed_variant_edits_preserve_metadata_and_nulls():
+    from pypaimon_rust.data import variant_replace, variant_set
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x02\x01\x00\x00\x02\x0c\x07", None], type=pa.large_binary()),
+        pa.array([b"\x01\x01\x00\x01x", None], type=pa.binary()),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    updated = variant_set(array, {"$.x": pa.array([11]), "$.y": pa.array([True, False])})
+    assert updated.type == array.type
+    assert variant_get(updated, "$.x", pa.int32()).to_pylist() == [11, None]
+    assert variant_get(updated, "$.y", pa.bool_()).to_pylist() == [True, None]
+    restored = variant_replace(updated, {"$.x": pa.array([7]), "$.z": pa.array([2])})
+    assert restored.field(1).equals(updated.field(1))
+    with pytest.raises(TypeError, match="does not match"):
+        variant_replace(updated, {"$.x": pa.array(["bad"])})
+    with pytest.raises(ValueError, match="does not exist"):
+        variant_replace(updated, {"$.z": pa.array([2])}, strict=True)
+    with pytest.raises(ValueError, match="overlap"):
+        variant_set(updated, {"$.x": pa.array([1]), "$['x']": pa.array([2])})
+
+
 def test_variant_get_numeric_fields_returns_ordered_fixed_size_lists():
     # Java-compatible encoding for {"age": 27, "city": "Beijing"}.
     value = bytes(
@@ -379,3 +431,56 @@ def test_variant_get_numeric_fields_returns_ordered_fixed_size_lists():
         variant_get_numeric_fields(column, ["city"])
     with pytest.raises(ValueError, match="must not be empty"):
         variant_get_numeric_fields(column, [])
+
+
+def test_project_literal_fields():
+    from pypaimon_rust.data import variant_to_pylist
+
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x02\x01\x00\x00\x02\x0c\x07", None]),
+        pa.array([b"\x01\x01\x00\x03a.b", None]),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    assert variant_to_pylist(array, ["a.b", "absent"]) == [{"a.b": 7}, None]
+
+
+def test_project_fields_reuses_layout_only_for_matching_dictionaries():
+    from pypaimon_rust.data import variant_to_pylist
+
+    # Reuse the layout with different values, omit a key, then remap key ID 0.
+    first = b"\x01\x02\x00\x01\x02ab"
+    second = b"\x01\x02\x00\x01\x02ba"
+    values = [b"\x02\x01\x00\x00\x02\x0c\x07", b"\x02\x01\x00\x00\x02\x0c\x08",
+              b"\x02\x01\x01\x00\x02\x0c\x09"]
+    column = pa.StructArray.from_arrays([
+        pa.array(values + [values[0], values[1]]), pa.array([first] * 3 + [second, first])
+    ], names=["value", "metadata"])
+    assert variant_to_pylist(column, ["a", "b"]) == [
+        {"a": 7}, {"a": 8}, {"b": 9}, {"b": 7}, {"a": 8}]
+
+
+def test_projection_preserves_decimal_scale_and_accepts_mappings():
+    from collections import UserDict
+    from types import MappingProxyType
+    from pypaimon_rust.data import variant_to_pylist
+
+    values = [b"\x02\x01\x00\x00\x06\x20\x02" + struct.pack("<i", n) for n in (1230, -50, 0)]
+    column = _column(values, b"\x01\x01\x00\x01a")
+    expected = [Decimal("12.30"), Decimal("-0.50"), Decimal("0.00")]
+    assert [item["a"].as_tuple() for item in variant_to_pylist(column, ["a"])] == [
+        v.as_tuple() for v in expected]
+    for mapping in (UserDict, MappingProxyType):
+        result = variant_get(column, mapping({"$.a": pa.decimal128(4, 2)}))
+        assert result["$.a"].to_pylist() == expected
+
+
+def test_extract_paths_in_one_pass():
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x0c\x07", None], type=pa.binary()),
+        pa.array([b"\x01\x00\x00", None], type=pa.binary()),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    result = variant_get(array, {"$": pa.int64(), "$.absent": pa.string()})
+    assert list(result) == ["$", "$.absent"]
+    assert result["$"].to_pylist() == [7, None]
+    assert result["$.absent"].to_pylist() == [None, None]
+    with pytest.raises(TypeError, match="omitted"):
+        variant_get(array, {"$": pa.int64()}, pa.int64())

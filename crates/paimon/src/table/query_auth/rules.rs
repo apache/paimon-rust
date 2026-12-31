@@ -70,7 +70,7 @@ impl Rules {
                 return Err(unsupported("the server sent an empty column mask"));
             }
             // Unprojected system columns need no masking; `_KEY_` names are not exempt.
-            if crate::spec::is_reserved_system_field_name(column) && !column.starts_with("_KEY_") {
+            if super::is_inert_system_mask(column) {
                 // Still reject malformed masks.
                 let parsed = serde_json::from_str::<serde_json::Value>(json);
                 if !parsed.is_ok_and(|value| !value.is_null()) {
