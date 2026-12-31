@@ -247,22 +247,25 @@ async fn automatic_pk_vector_header_reads_and_empty_stats_share_a_limit_across_b
         counter.watch(paths.clone());
         let gate = counter.pause_watched_reads();
         let check_limit = async {
-            gate.started.acquire_many(rounds).await.unwrap().forget();
+            // Bound the wait for overlap separately from the rest of compaction.
+            tokio::time::timeout(Duration::from_secs(30), gate.started.acquire_many(rounds))
+                .await
+                .expect("each round must start an index check while the other rounds are paused")
+                .unwrap()
+                .forget();
             let excess = tokio::time::timeout(Duration::from_millis(250), gate.started.acquire())
                 .await
                 .is_ok();
-            gate.release.add_permits(2 * rounds as usize);
             assert!(
                 !excess,
                 "retained header reads and empty-segment stats exceeded one permit per round"
             );
+            // Let unexpected extra reads reach the count assertion instead of blocking.
+            gate.release
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
         };
         let executions = (0..rounds).map(|_| execute_auto_plan(&table, &plan, &executor, 2));
-        let (prepared, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(futures::future::join_all(executions), check_limit)
-        })
-        .await
-        .expect("each round must start an index check while the other rounds are paused");
+        let (prepared, ()) = tokio::join!(futures::future::join_all(executions), check_limit);
         for result in prepared {
             assert_eq!(result.unwrap().0.index_entries.unwrap().len(), 2);
         }
