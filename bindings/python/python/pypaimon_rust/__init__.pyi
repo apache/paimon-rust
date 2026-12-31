@@ -397,16 +397,20 @@ class MergeProjection:
     @property
     def output_schema(self) -> pyarrow.Schema: ...
 
-class PreparedMerge:
+class _MergeBinding:
     @property
     def on(self) -> List[Tuple[str, str]]: ...
     @property
     def self_merge(self) -> bool: ...
+    def resolve(
+        self, when_matched: Sequence[Tuple[Optional[str], Any]],
+        when_not_matched: Sequence[Tuple[Optional[str], Any]], *, read_columns: Sequence[str] = (),
+    ) -> Tuple[List[WhenMatched], List[WhenNotMatched], set[str]]: ...
 
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
     @staticmethod
-    def distributed_keys(table: "Table", on: Any, same_table: bool, has_delete: bool) -> Tuple[List[str], List[str], bool]: ...
+    def _bind(table: "Table", on: Any, *, same_view: bool = False) -> _MergeBinding: ...
     @staticmethod
     def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
     @staticmethod
@@ -418,19 +422,9 @@ class MergePlan:
         target_columns: Sequence[str], on: Mapping[str, str],
         when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
         when_not_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"]]]],
-        *, partition_keys: Sequence[str] = (), self_merge: bool = False, read_columns: Sequence[str] = (),
+        *, partition_keys: Sequence[str] = (), self_merge: bool = False,
     ) -> Tuple[List[WhenMatched], List[WhenNotMatched], set[str]]:
         """Resolve (condition, spec) pairs. A missing matched spec means DELETE."""
-        ...
-    @staticmethod
-    def prepare(
-        target_columns: Sequence[str], on: Union[Mapping[str, str], Sequence[str]],
-        when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
-        when_not_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"]]]],
-        *, partition_keys: Sequence[str] = (), source_columns: Optional[Sequence[str]] = None,
-        same_view: bool = False,
-    ) -> PreparedMerge:
-        """Prepare keys, actions and the self-merge decision. Supply source_columns for table sources."""
         ...
     @staticmethod
     def for_join(
@@ -1486,9 +1480,6 @@ class BatchTableUpdate:
         self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
         when_not_matched: Sequence[Tuple[Optional[str], Any]], same_view: bool = False,
     ) -> List[CommitMessage]: ...
-    def merge_prepared(
-        self, source: Any, plan: PreparedMerge
-    ) -> List[CommitMessage]: ...
     def merge_into(
         self, source: Optional[Union[pyarrow.Table, Table, ReadBuilder]], *, on: Sequence[Tuple[str, str]],
         when_matched: Sequence[WhenMatched], when_not_matched: Sequence[WhenNotMatched]
@@ -1600,9 +1591,6 @@ class StreamTableUpdate:
     def merge_from(
         self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
         when_not_matched: Sequence[Tuple[Optional[str], Any]], same_view: bool = False,
-    ) -> List[CommitMessage]: ...
-    def merge_prepared(
-        self, source: Any, plan: PreparedMerge, commit_identifier: int
     ) -> List[CommitMessage]: ...
     def merge_into(
         self, source: Optional[Union[pyarrow.Table, Table, ReadBuilder]], *, on: Sequence[Tuple[str, str]],

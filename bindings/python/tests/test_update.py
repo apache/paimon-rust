@@ -1274,7 +1274,7 @@ def test_projected_builder_validates_before_opening_upsert_rows(tmp_path, stream
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_prepared_merge_executes_typed_actions(tmp_path, stream):
+def test_merge_from_resolves_aliased_update_and_insert(tmp_path, stream):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
     ctx.sql('CREATE SCHEMA paimon.prepared')
@@ -1284,13 +1284,15 @@ def test_prepared_merge_executes_typed_actions(tmp_path, stream):
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('prepared.t')
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     source = pa.table({'key': pa.array([1, 2], pa.int32()), 'v': ['updated', 'inserted']})
-    plan = MergePlan.prepare(['id', 'v'], {'id': 'key'}, [(None, {'v': 's.v'})],
-                             [(None, {'id': 's.key', 'v': 's.v'})])
     update = builder.new_update()
-    args = {'commit_identifier': 8} if stream else {}
-    with pytest.raises(ValueError, match='read view'):
-        update.merge_prepared(None, plan, **args)
-    messages = update.merge_prepared(source, plan, **args)
+    with pytest.raises(ValueError, match='missing columns'):
+        update.merge_from(table.new_read_builder(), on=['id'], when_matched=[(None, {'v': 's.unknown'})],
+                          when_not_matched=[])
+    with pytest.raises(ValueError, match='Self-merge'):
+        update.merge_from(table.new_read_builder(), on=iter(['_ROW_ID']), same_view=True,
+                          when_matched=[], when_not_matched=[(None, '*')])
+    messages = update.merge_from(source, on={'id': 'key'}, when_matched=[(None, {'v': 's.v'})],
+                                 when_not_matched=[(None, '*')])
     commit = builder.new_commit()
     commit.commit(8, messages) if stream else commit.commit(messages)
     assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.prepared.t ORDER BY id')).to_pylist() == [
@@ -1323,19 +1325,9 @@ def test_merge_from_exposes_target_key_type_to_callbacks(tmp_path, stream):
         {'id': 1, 'v': 'changed'}]
 
 
-def test_prepare_local_merge_preserves_order_and_selected_views():
-    on = {'k2': 'b', 'k1': 'a'}
-    plan = MergePlan.prepare(
-        ['k1', 'k2', 'v'], on, [(None, {'v': 's.value'})], [(None, '*')],
-        source_columns=['a', 'b', 'v', 'value'], same_view=True)
-    assert plan.on == list(on.items()) and not plan.self_merge
-    for same_view in (False, True):
-        assert MergePlan.prepare(['v'], iter(['_ROW_ID']), [(None, None)], [],
-                                 same_view=same_view, source_columns=['v']).self_merge is same_view
-    with pytest.raises(ValueError, match='missing columns'):
-        MergePlan.prepare(['v'], ['id'], [(None, {'v': 's.unknown'})], [], source_columns=['id'])
-    with pytest.raises(ValueError, match='Self-merge'):
-        MergePlan.prepare(['v'], ['_ROW_ID'], [], [(None, '*')], same_view=True)
+def test_merge_normalizes_ordered_keys_once():
+    assert MergePlan.normalize_on({'k2': 'b', 'k1': 'a'}) == (['k2', 'k1'], ['b', 'a'])
+    assert MergePlan.normalize_on(iter(['k2', 'k1'])) == (['k2', 'k1'], ['k2', 'k1'])
 
 
 @pytest.mark.parametrize('coalesced', [False, True])

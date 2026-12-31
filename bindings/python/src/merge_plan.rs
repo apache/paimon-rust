@@ -18,6 +18,7 @@
 //! Project distributed MERGE inputs without evaluating Python assignments.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
@@ -47,15 +48,114 @@ pub(crate) fn matched_output_schema(fields: Vec<FieldRef>) -> Schema {
     )
 }
 
-/// Prepared local clauses never need to be materialized as Python lists.
-#[pyclass(name = "PreparedMerge", module = "pypaimon_rust", frozen)]
-pub struct PreparedMerge {
+fn ordered_on(on: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
+    let pairs = if on.hasattr("items")? {
+        on.cast::<PyMapping>()?.items()?.extract()?
+    } else {
+        on.try_iter()?
+            .map(|item| {
+                let name = item?.extract::<String>()?;
+                Ok((name.clone(), name))
+            })
+            .collect::<PyResult<Vec<_>>>()?
+    };
+    if pairs.is_empty() {
+        return Err(PyValueError::new_err("'on' must be non-empty."));
+    }
+    Ok(pairs)
+}
+
+/// Bind ON once before adapting callbacks. The target supplies the schema
+/// and write options for both local execution and distributed planning.
+#[pyclass(name = "_MergeBinding", module = "pypaimon_rust", frozen)]
+pub(crate) struct MergeBinding {
+    table: Arc<paimon::table::Table>,
     #[pyo3(get)]
     pub(crate) on: Vec<(String, String)>,
-    pub(crate) matched: Vec<PyWhenMatched>,
-    pub(crate) inserts: Vec<PyWhenNotMatched>,
     #[pyo3(get)]
     pub(crate) self_merge: bool,
+}
+
+impl MergeBinding {
+    pub(crate) fn new(
+        table: &Arc<paimon::table::Table>,
+        on: &Bound<'_, PyAny>,
+        same_view: bool,
+    ) -> PyResult<Self> {
+        let on = ordered_on(on)?;
+        let self_merge =
+            same_view && matches!(on.as_slice(), [(t, s)] if t == ROW_ID && s == ROW_ID);
+        Ok(Self {
+            table: Arc::clone(table),
+            on,
+            self_merge,
+        })
+    }
+}
+
+#[pymethods]
+impl MergeBinding {
+    #[pyo3(signature = (when_matched, when_not_matched, *, read_columns=Vec::new()))]
+    pub(crate) fn resolve(
+        &self,
+        py: Python<'_>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        read_columns: Vec<String>,
+    ) -> PyResult<crate::merge_types::PreparedClauses> {
+        let schema = self.table.schema();
+        let options = schema.core_options();
+        let has_delete = when_matched.iter().any(|(_, spec)| spec.is_none());
+        for (valid, option) in [
+            (options.data_evolution_enabled(), "data-evolution.enabled"),
+            (options.row_tracking_enabled(), "row-tracking.enabled"),
+            (
+                !has_delete || options.deletion_vectors_enabled(),
+                "deletion-vectors.enabled",
+            ),
+        ] {
+            if !valid {
+                return Err(PyValueError::new_err(format!(
+                    "merge_into requires '{option}' = 'true'."
+                )));
+            }
+        }
+        let result = crate::merge_types::prepare_clauses(
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().to_owned())
+                .collect(),
+            self.on.iter().cloned().collect(),
+            when_matched,
+            when_not_matched,
+            schema.partition_keys().to_vec(),
+            self.self_merge,
+        )?;
+        if !read_columns.is_empty() {
+            let has_callback = result.0.iter().any(|c| {
+                c.assignments
+                    .iter()
+                    .any(|(_, a)| matches!(&a.borrow(py).value, AssignmentValue::Function(_)))
+            });
+            if !has_callback {
+                return Err(PyValueError::new_err(
+                    "read_columns requires a callable SET value.",
+                ));
+            }
+            if let Some(name) = read_columns.iter().find(|name| {
+                !schema
+                    .fields()
+                    .iter()
+                    .any(|field| field.name() == name.as_str())
+            }) {
+                return Err(PyValueError::new_err(format!(
+                    "Read column '{name}' is not in target."
+                )));
+            }
+        }
+        Ok(result)
+    }
 }
 
 /// The source scan and the active branches of an ordered MERGE.
@@ -73,54 +173,23 @@ impl PyMergePlan {
     /// Keep ON pairs ordered when converting either form of the Python API.
     #[staticmethod]
     fn normalize_on(on: &Bound<'_, PyAny>) -> PyResult<(Vec<String>, Vec<String>)> {
-        let (target, source) = if on.hasattr("items")? {
-            let pairs: Vec<(String, String)> = on.cast::<PyMapping>()?.items()?.extract()?;
-            pairs.into_iter().unzip()
-        } else {
-            let names = on
-                .try_iter()?
-                .map(|item| item?.extract::<String>())
-                .collect::<PyResult<Vec<_>>>()?;
-            (names.clone(), names)
-        };
-        if target.is_empty() {
-            return Err(PyValueError::new_err("'on' must be non-empty."));
-        }
-        Ok((target, source))
+        Ok(ordered_on(on)?.into_iter().unzip())
     }
 
-    /// Validate the target before Ray starts reading or shuffling the source.
     #[staticmethod]
-    fn distributed_keys(
+    #[pyo3(signature = (table, on, *, same_view=false))]
+    fn _bind(
         table: &crate::table::PyTable,
         on: &Bound<'_, PyAny>,
-        same_table: bool,
-        has_delete: bool,
-    ) -> PyResult<(Vec<String>, Vec<String>, bool)> {
-        let (targets, sources) = Self::normalize_on(on)?;
-        let options = table.native()?.schema().core_options();
-        for (valid, option) in [
-            (options.data_evolution_enabled(), "data-evolution.enabled"),
-            (options.row_tracking_enabled(), "row-tracking.enabled"),
-            (
-                !has_delete || options.deletion_vectors_enabled(),
-                "deletion-vectors.enabled",
-            ),
-        ] {
-            if !valid {
-                return Err(PyValueError::new_err(format!(
-                    "merge_into requires '{option}' = 'true'."
-                )));
-            }
-        }
-        let self_merge = same_table && targets == [ROW_ID] && sources == [ROW_ID];
-        Ok((targets, sources, self_merge))
+        same_view: bool,
+    ) -> PyResult<MergeBinding> {
+        MergeBinding::new(table.native()?, on, same_view)
     }
 
     /// Metadata columns of a table source are visible only as explicit join keys.
     #[staticmethod]
     #[pyo3(signature = (names, keys, required, *, table_source=false))]
-    fn validate_source_columns(
+    pub(crate) fn validate_source_columns(
         py: Python<'_>,
         names: Vec<String>,
         keys: Vec<String>,
@@ -158,85 +227,23 @@ impl PyMergePlan {
 
     /// Resolve ordered SET specs into typed actions and required source columns.
     #[staticmethod]
-    #[pyo3(signature = (target_columns, on, when_matched, when_not_matched, *, partition_keys=Vec::new(), self_merge=false, read_columns=Vec::new()))]
-    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target_columns, on, when_matched, when_not_matched, *, partition_keys=Vec::new(), self_merge=false))]
     fn prepare_clauses(
-        py: Python<'_>,
         target_columns: Vec<String>,
         on: std::collections::HashMap<String, String>,
         when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         partition_keys: Vec<String>,
         self_merge: bool,
-        read_columns: Vec<String>,
     ) -> PyResult<crate::merge_types::PreparedClauses> {
-        let unknown = read_columns
-            .iter()
-            .find(|column| !target_columns.contains(column));
-        let result = crate::merge_types::prepare_clauses(
+        crate::merge_types::prepare_clauses(
             target_columns,
             on,
             when_matched,
             when_not_matched,
             partition_keys,
             self_merge,
-        )?;
-        if !read_columns.is_empty() {
-            let has_callback = result.0.iter().any(|c| {
-                c.assignments
-                    .iter()
-                    .any(|(_, a)| matches!(&a.borrow(py).value, AssignmentValue::Function(_)))
-            });
-            if !has_callback {
-                return Err(PyValueError::new_err(
-                    "read_columns requires a callable SET value.",
-                ));
-            }
-            if let Some(name) = unknown {
-                return Err(PyValueError::new_err(format!(
-                    "Read column '{name}' is not in target."
-                )));
-            }
-        }
-        Ok(result)
-    }
-
-    /// Prepare the ordered keys and clauses together for TableUpdate.merge_into.
-    /// Only the caller knows if the source and target refer to the same read view.
-    #[staticmethod]
-    #[pyo3(signature = (target_columns, on, when_matched, when_not_matched, *, partition_keys=Vec::new(), source_columns=None, same_view=false))]
-    pub(crate) fn prepare(
-        target_columns: Vec<String>,
-        on: &Bound<'_, PyAny>,
-        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        partition_keys: Vec<String>,
-        source_columns: Option<Vec<String>>,
-        same_view: bool,
-    ) -> PyResult<PreparedMerge> {
-        let (targets, sources) = Self::normalize_on(on)?;
-        let self_merge = same_view && targets == [ROW_ID] && sources == [ROW_ID];
-        let pairs = targets
-            .into_iter()
-            .zip(sources.iter().cloned())
-            .collect::<Vec<_>>();
-        let (matched, inserts, required) = crate::merge_types::prepare_clauses(
-            target_columns,
-            pairs.iter().cloned().collect(),
-            when_matched,
-            when_not_matched,
-            partition_keys,
-            self_merge,
-        )?;
-        if let Some(names) = source_columns {
-            Self::validate_source_columns(on.py(), names, sources, required, true)?;
-        }
-        Ok(PreparedMerge {
-            on: pairs,
-            matched,
-            inserts,
-            self_merge,
-        })
+        )
     }
 
     #[staticmethod]

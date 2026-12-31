@@ -173,7 +173,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyTableUpdateByRowId>()?;
     m.add_class::<merge_execution::PyMergeBatchExecution>()?;
     m.add_class::<merge_plan::PyMergePlan>()?;
-    m.add_class::<merge_plan::PreparedMerge>()?;
     m.add_class::<merge_plan::PyMergeProjection>()?;
     m.add_class::<merge_types::PyMergeAssignment>()?;
     m.add_class::<merge_types::PyWhenMatched>()?;

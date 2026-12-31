@@ -858,70 +858,85 @@ impl UpdateContext {
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         same_view: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
+        use paimon::table::MergeSource;
+
         self.ensure_unplanned()?;
-        let schema = self.table.schema();
-        let names = |schema: &TableSchema| {
-            schema
-                .fields()
-                .iter()
-                .map(|f| f.name().to_owned())
-                .collect()
-        };
-        let source_table = if let Ok(read) = source.extract::<PyRef<crate::read::PyReadBuilder>>() {
-            let paimon::table::MergeSource::Table { table, .. } = read.merge_source()? else {
-                unreachable!("a table read builder always provides a table source")
-            };
-            Some(table)
-        } else {
-            None
-        };
-        let plan = crate::merge_plan::PyMergePlan::prepare(
-            names(schema),
+        let py = source.py();
+        let binding = crate::merge_plan::MergeBinding::new(
+            &self.table,
             on,
-            when_matched,
-            when_not_matched,
-            schema.partition_keys().to_vec(),
-            source_table.as_ref().map(|table| names(table.schema())),
-            same_view && source_table.is_some(),
+            same_view && source.is_instance_of::<crate::read::PyReadBuilder>(),
         )?;
-        if !plan.self_merge
-            && source_table.is_some_and(|table| {
-                !table.schema().primary_keys().is_empty()
-                    && table.schema().trimmed_primary_keys().is_empty()
-            })
-        {
-            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                "MERGE source",
-            ));
+        let (matched, inserts, required) =
+            binding.resolve(py, when_matched, when_not_matched, Vec::new())?;
+        let mut source = Self::merge_source(Some(source))?;
+        if let MergeSource::Table { table, .. } = &source {
+            let schema = table.schema();
+            crate::merge_plan::PyMergePlan::validate_source_columns(
+                py,
+                schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().to_owned())
+                    .collect(),
+                binding.on.iter().map(|(_, name)| name.clone()).collect(),
+                required,
+                true,
+            )?;
+            if binding.self_merge {
+                source = MergeSource::SelfTable;
+            } else if !schema.primary_keys().is_empty() && schema.trimmed_primary_keys().is_empty()
+            {
+                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                    "MERGE source",
+                ));
+            }
         }
-        self.merge_prepared(source.py(), (!plan.self_merge).then_some(source), &plan)
+        self.execute_merge(py, source, binding.on, &matched, &inserts, true)
     }
 
-    fn merge_prepared(
-        &self,
-        py: Python<'_>,
-        source: Option<&Bound<'_, PyAny>>,
-        plan: &crate::merge_plan::PreparedMerge,
-    ) -> PyResult<Vec<PyCommitMessage>> {
-        if plan.self_merge != source.is_none() {
-            return Err(PyValueError::new_err(
-                "MERGE source does not match the prepared read view",
-            ));
+    fn merge_source(source: Option<&Bound<'_, PyAny>>) -> PyResult<paimon::table::MergeSource> {
+        use paimon::table::MergeSource;
+        match source {
+            None => Ok(MergeSource::SelfTable),
+            Some(source) if source.is_instance_of::<crate::read::PyReadBuilder>() => source
+                .extract::<PyRef<crate::read::PyReadBuilder>>()?
+                .merge_source(),
+            Some(source) if source.is_instance_of::<crate::table::PyTable>() => {
+                Ok(MergeSource::table(
+                    source
+                        .extract::<PyRef<crate::table::PyTable>>()?
+                        .native()?
+                        .clone(),
+                ))
+            }
+            Some(source) => Ok(MergeSource::Batches(arrow_table_batches(source)?)),
         }
-        self.merge_into(
-            py,
-            source,
-            plan.on.clone(),
-            &plan.matched,
-            &plan.inserts,
-            true,
-        )
     }
 
     fn merge_into(
         &self,
         py: Python<'_>,
         source: Option<&Bound<'_, PyAny>>,
+        on: Vec<(String, String)>,
+        when_matched: Vec<PyRef<'_, crate::merge_types::PyWhenMatched>>,
+        when_not_matched: Vec<PyRef<'_, crate::merge_types::PyWhenNotMatched>>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.ensure_unplanned()?;
+        self.execute_merge(
+            py,
+            Self::merge_source(source)?,
+            on,
+            when_matched,
+            when_not_matched,
+            false,
+        )
+    }
+
+    fn execute_merge(
+        &self,
+        py: Python<'_>,
+        source: paimon::table::MergeSource,
         on: Vec<(String, String)>,
         when_matched: impl IntoIterator<
             Item = impl std::ops::Deref<Target = crate::merge_types::PyWhenMatched>,
@@ -931,17 +946,6 @@ impl UpdateContext {
         >,
         coalesce_keys: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.ensure_unplanned()?;
-        let source = match source {
-            Some(source) => match source.extract::<PyRef<crate::table::PyTable>>() {
-                Ok(table) => paimon::table::MergeSource::table(table.native()?.clone()),
-                Err(_) if source.is_instance_of::<crate::read::PyReadBuilder>() => source
-                    .extract::<PyRef<crate::read::PyReadBuilder>>()?
-                    .merge_source()?,
-                Err(_) => paimon::table::MergeSource::Batches(arrow_table_batches(source)?),
-            },
-            None => paimon::table::MergeSource::SelfTable,
-        };
         let source_schema = self.merge_source_schema(&source)?;
         let errors = Arc::new(Mutex::new(None));
         let (mut matched, not_matched) = crate::merge_into::compile(
@@ -1645,17 +1649,6 @@ impl PyStreamTableUpdate {
             .merge_from(source, on, when_matched, when_not_matched, same_view)
     }
 
-    fn merge_prepared(
-        &self,
-        py: Python<'_>,
-        source: Option<&Bound<'_, PyAny>>,
-        plan: &crate::merge_plan::PreparedMerge,
-        commit_identifier: i64,
-    ) -> PyResult<Vec<PyCommitMessage>> {
-        let _ = commit_identifier;
-        self.context.merge_prepared(py, source, plan)
-    }
-
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched, commit_identifier))]
     fn merge_into(
         &self,
@@ -1674,7 +1667,6 @@ impl PyStreamTableUpdate {
             on,
             crate::merge_into::clauses(when_matched)?,
             crate::merge_into::clauses(when_not_matched)?,
-            false,
         )
     }
 
@@ -1840,15 +1832,6 @@ impl PyBatchTableUpdate {
             .merge_from(source, on, when_matched, when_not_matched, same_view)
     }
 
-    fn merge_prepared(
-        &self,
-        py: Python<'_>,
-        source: Option<&Bound<'_, PyAny>>,
-        plan: &crate::merge_plan::PreparedMerge,
-    ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context.merge_prepared(py, source, plan)
-    }
-
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
     fn merge_into(
         &self,
@@ -1864,7 +1847,6 @@ impl PyBatchTableUpdate {
             on,
             crate::merge_into::clauses(when_matched)?,
             crate::merge_into::clauses(when_not_matched)?,
-            false,
         )
     }
 
@@ -3607,7 +3589,6 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                             &locals.get_item("not_matched").unwrap().unwrap(),
                         )
                         .unwrap(),
-                        false,
                     )
                     .unwrap();
                 // Conditions must compile even when both snapshots are empty;
@@ -3739,7 +3720,6 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                             &locals.get_item("not_matched").unwrap().unwrap(),
                         )
                         .unwrap(),
-                        false,
                     )
                     .unwrap();
                 assert!(messages
@@ -3996,7 +3976,6 @@ not_matched = []
                         vec![("id".into(), "id".into())],
                         crate::merge_into::clauses(&matched).unwrap(),
                         crate::merge_into::clauses(&not_matched).unwrap(),
-                        false,
                     )
                     .unwrap();
                 assert_eq!(messages.len(), 1);

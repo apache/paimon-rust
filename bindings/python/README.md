@@ -455,7 +455,11 @@ metadata can expose literal bytes or a portable URI descriptor with `uri`,
 `offset` and `length`. Inline descriptor and view columns retain their references.
 Arrow batches continue to use their existing input path.
 
-### Prepared MERGE operations
+For distributed postpone writes, `new_bucket_planner()` transfers the
+builder's writer metadata directly to the Rust planner. The coordinator
+uses `statistics_schema()` to stream worker statistics to `plan()`.
+
+### MERGE operations
 
 `MergePlan.normalize_on` preserves the order of key names and mappings.
 Pass `on_pairs=[("source_id", "id")]` to the matched batch executor when
@@ -479,18 +483,6 @@ The SDK obtains the schemas from the target and any source read builder.
 Set `same_view=True` only for a table source sharing the target read view.
 Matched callbacks see the target key type under both join aliases.
 For streams, pass the checkpoint identifier to the committer.
-
-To prepare a reusable plan, `MergePlan.prepare` combines key normalization, clause
-preparation and table source validation. Pass `source_columns` for table
-sources and set `same_view` only when both sides share a read view. The result
-exposes ordered key pairs in `on` and the row-ID self-merge flag in
-`self_merge`. Pass it to `merge_prepared(source, plan)` to execute the
-prepared actions directly. A self-merge uses `None` for the source.
-Stream callers also supply the commit identifier.
-
-For distributed postpone writes, `new_bucket_planner()` transfers the
-builder's writer metadata directly to the Rust planner. The coordinator
-uses `statistics_schema()` to stream worker statistics to `plan()`.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core
