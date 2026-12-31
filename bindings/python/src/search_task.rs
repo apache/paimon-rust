@@ -55,7 +55,11 @@ impl PySearchTask {
             .map_err(to_py_err)
     }
 
-    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+    /// Return a task constructor, shared batch context and per-task payload.
+    /// The scheduler can send the context once without inspecting the data.
+    fn worker_args<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>, Bound<'py, PyBytes>)> {
         let py = slf.py();
         let task = slf.get();
         let batch = &task.batch;
@@ -66,8 +70,17 @@ impl PySearchTask {
             let context = (batch.table.bind(py), PyBytes::new(py, &shared)).into_pyobject(py)?;
             Ok::<_, PyErr>((context.unbind(), frames))
         })?;
-        let args = (context.bind(py), PyBytes::new(py, &frames[task.index])).into_pyobject(py)?;
-        Ok((slf.get_type().getattr("_restore")?.unbind(), args.unbind()))
+        Ok((
+            slf.get_type().getattr("_restore")?,
+            context.bind(py).clone(),
+            PyBytes::new(py, &frames[task.index]),
+        ))
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let (restore, context, frame) = Self::worker_args(slf)?;
+        let args = (context, frame).into_pyobject(slf.py())?;
+        Ok((restore.unbind(), args.unbind()))
     }
 
     #[staticmethod]

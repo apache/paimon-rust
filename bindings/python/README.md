@@ -128,8 +128,10 @@ splits and the original snapshot. For an unplanned list of splits, use
 `executor`. A `SearchTaskExecutor` implements `map(tasks, ordered=True)`.
 Call `SearchTask.execute()` and yield `(ordinal, SearchTaskResult)` pairs
 in input order. Local execution keeps the tasks and results in Rust. For
-remote workers both objects support pickle, including shared inputs across
-tasks in a batch.
+remote workers both objects support pickle. To avoid sending the same inputs
+for every task, unpack `restore, context, payload = task.worker_args()`.
+Store each shared context once per batch. The worker reconstructs the task
+with `restore(context, payload)` and calls `task.execute()` as usual.
 
 The SDK shares one cancellation event across all routes of a query. A
 scheduler can observe this event in `cancellation_scope(event)` and return

@@ -102,7 +102,8 @@ def test_transport_captures_search_and_empty_snapshot(table, batch):
             assert result.score_getter()(row_id) == score
 
 
-def test_scheduler_receives_pickleable_sdk_tasks(table):
+@pytest.mark.parametrize("share_context", [False, True])
+def test_scheduler_receives_pickleable_sdk_tasks(table, share_context):
     import pickle
     from pypaimon_rust import SearchTask, SearchTaskExecutor, SearchTaskResult, VectorSearchSplit
 
@@ -113,7 +114,17 @@ def test_scheduler_receives_pickleable_sdk_tasks(table):
             assert ordered and tasks
             assert all(type(task) is SearchTask and not task.dependencies for task in tasks)
             calls.append(len(tasks))
-            for index, task in enumerate(pickle.loads(pickle.dumps(tasks))):
+            if share_context:
+                parts = [task.worker_args() for task in tasks]
+                context = parts[0][1]
+                assert all(shared is context for _, shared, _ in parts)
+                shared = pickle.loads(pickle.dumps(context))
+                items = [(restore, payload) for restore, _, payload in parts]
+                transported = [restore(shared, payload) for restore, payload in pickle.loads(pickle.dumps(items))]
+            else:
+                transported = pickle.loads(pickle.dumps(tasks))
+            for index, task in enumerate(transported):
+                assert type(task) is SearchTask
                 result = task.execute()
                 assert type(result) is SearchTaskResult
                 yield index, pickle.loads(pickle.dumps(result))
@@ -863,7 +874,7 @@ def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
     # The transport should contain one shared constraint and one set of
     # proven hits for both queries, including the fallback query.
     task, = executor.tasks
-    _, (_, frame) = task.__reduce__()
+    _, _, frame = task.worker_args()
     payload = json.loads(frame)["task"]["payload"]
     assert len(payload["queries"]["filters"]) == 1 and payload["proven"]
 
