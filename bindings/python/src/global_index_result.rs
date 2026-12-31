@@ -74,7 +74,7 @@ impl PyGlobalIndexResult {
         }
     }
 
-    fn score_getter(&self) -> PyResult<impl Fn(u64) -> Option<f32> + '_> {
+    fn score_lookup(&self) -> PyResult<impl Fn(u64) -> Option<f32> + '_> {
         let source = self.source.as_ref().map_or(self, Py::get);
         let hits = source.inner.row_ids().map_err(to_py_err)?;
         let scores = source.scores.get_or_init(|| {
@@ -100,7 +100,7 @@ impl PyGlobalIndexResult {
                 if ids.max().is_some_and(|id| id > i64::MAX as u64) {
                     return Err(PyValueError::new_err("Global row ID exceeds i64"));
                 }
-                let score = self.score_getter()?;
+                let score = self.score_lookup()?;
                 let size = ids.len() as usize;
                 let mut hits =
                     ScoredRowIds::new(Vec::with_capacity(size), Vec::with_capacity(size));
@@ -230,11 +230,27 @@ impl PyGlobalIndexResult {
             .map_err(to_py_err)
     }
 
+    fn score_getter(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        Ok(slf.getattr("score")?.unbind())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.__len__() == 0
+    }
+
+    fn is_split_result(&self) -> bool {
+        self.inner.is_split_result()
+    }
+
+    fn is_scored(&self) -> bool {
+        self.inner.row_ids().is_ok()
+    }
+
     fn score(&self, row_id: i64) -> PyResult<Option<f32>> {
         let Ok(id) = u64::try_from(row_id) else {
             return Ok(None);
         };
-        Ok(self.score_getter()?(id))
+        Ok(self.score_lookup()?(id))
     }
 
     /// Mutable row IDs shared by all consumers of this result.
@@ -353,10 +369,14 @@ impl PyGlobalIndexResult {
             .get()
             .map_or_else(|| self.inner.len(), |r| r.get().len())
     }
-    fn top_k(slf: &Bound<'_, Self>, k: usize) -> PyResult<Self> {
+    fn top_k(slf: &Bound<'_, Self>, k: i64) -> PyResult<Py<Self>> {
+        let k = usize::try_from(k).map_err(|_| PyValueError::new_err("k must be non-negative"))?;
+        if slf.get().is_scored() && slf.get().__len__() <= k {
+            return Ok(slf.clone().unbind());
+        }
         let current = slf.get().current(None)?;
         let inner = slf.py().detach(|| current.top_k(k)).map_err(to_py_err)?;
-        Self::derived(slf, inner, 0)
+        Py::new(slf.py(), Self::derived(slf, inner, 0)?)
     }
     fn offset(slf: &Bound<'_, Self>, offset: i64) -> PyResult<Self> {
         let current = slf.get().current(None)?;

@@ -49,6 +49,7 @@ mod row_input;
 mod rows;
 mod schema;
 mod search_plan;
+mod search_state;
 mod search_task;
 mod shard_update;
 mod system_table;
@@ -122,6 +123,8 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vindex::PyScoredRowIds>()?;
     m.add_class::<vindex::PyVindexVectorGlobalIndexReader>()?;
     m.add_class::<vector_search::PyBatchVectorSearchBuilder>()?;
+    m.add_class::<search_task::PySearchTask>()?;
+    m.add_class::<search_task::PySearchTaskResult>()?;
     m.add_class::<vector_search::PyVectorScan>()?;
     m.add_class::<vector_search::PyVectorScanPlan>()?;
     m.add_class::<search_plan::PyIndexFileMeta>()?;

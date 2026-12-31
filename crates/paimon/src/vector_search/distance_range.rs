@@ -21,6 +21,7 @@ use paimon_vindex_core::range::{Bound, DistanceBand};
 /// Inclusive bounds on squared L2, cosine distance (1 - cosine similarity),
 /// or negative inner product. Bounds apply before conversion to a search score.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "internal-api", derive(serde::Serialize, serde::Deserialize))]
 pub struct VectorDistanceRange {
     min: Option<f64>,
     max: Option<f64>,

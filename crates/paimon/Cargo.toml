@@ -46,7 +46,7 @@ storage-all = [
 ]
 # Unstable bridge used by the repository's language bindings. It is not part
 # of the public table API or the default crate surface.
-internal-api = []
+internal-api = ["roaring/serde"]
 hive = ["dep:hive_metastore"]
 jdbc = ["dep:sqlx"]
 vortex = ["dep:vortex"]

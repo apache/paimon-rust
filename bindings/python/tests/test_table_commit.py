@@ -704,9 +704,7 @@ def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_pa
     entry, = contexts[0].commit_entries
     assert entry.file.key_stats.fields == [key]
     assert (entry.file.min_key, entry.file.max_key) == (file.min_key, file.max_key)
-    (resolved, path), = contexts[0]._commit_entries_with_paths()
-    assert resolved.file.file_name == entry.file.file_name
-    assert path == restored.bucket_path() + "/" + file.file_name
+    assert entry.file.file_path == restored.bucket_path() + "/" + file.file_name
 
 
 def test_imported_partition_cannot_commit_to_an_unpartitioned_table(tmp_path):
@@ -996,7 +994,7 @@ def test_commit_context_and_pinned_mutation_plan(tmp_path):
 
 
 @pytest.mark.parametrize("layout", ["partitioned", "external", "bucketed"])
-def test_commit_callback_keeps_paths_in_overwrite_order(tmp_path, layout):
+def test_commit_callback_resolves_overwrite_paths(tmp_path, layout):
     options = {"bucket": "-1", "data-file.path-directory": "data"}
     if layout == "external":
         options = {"bucket": "-1", "data-file.external-paths": (tmp_path / "external").as_uri(),
@@ -1014,14 +1012,14 @@ def test_commit_callback_keeps_paths_in_overwrite_order(tmp_path, layout):
     commit.commit(_prepare(builder, [3, 4], [10, 20]))
     commit.close()
     context, = contexts
-    resolved = context._commit_entries_with_paths()
-    assert [(e.kind, e.file.file_name) for e, _ in resolved] == [
-        (e.kind, e.file.file_name) for e in context.commit_entries]
+    entries = context.commit_entries
     if layout == "bucketed":
-        assert {e.bucket for e, _ in resolved} == {0, 1}
+        assert {entry.bucket for entry in entries} == {0, 1}
     else:
-        assert sorted(e.kind for e, _ in resolved) == [0, 0, 1, 1]
-    for entry, path in resolved:
+        assert sorted(entry.kind for entry in entries) == [0, 0, 1, 1]
+    for entry in entries:
+        path = entry.file.file_path
+        assert entry.partition_spec == dict(table.partition_spec(entry.partition))
         if layout == "external":
             assert path == entry.file.external_path
         else:
@@ -1074,9 +1072,8 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
         assert context.snapshot.commit_user() == 'callback-user'
     entry = context.commit_entries[0]
     file = entry.file
-    (resolved, path), = context._commit_entries_with_paths()
-    assert resolved.file.file_name == file.file_name
-    assert path == table.bucket_path(entry.partition, entry.bucket) + "/" + file.file_name
+    assert entry.partition_spec == {}
+    assert file.file_path == table.bucket_path(entry.partition, entry.bucket) + "/" + file.file_name
     assert isinstance(entry.partition, bytes)
     assert file.row_count == 2
     assert file.file_size > 0

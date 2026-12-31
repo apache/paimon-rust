@@ -182,14 +182,22 @@ pub struct PyHybridSearchRouteBuilder {
 }
 
 impl PyHybridSearchRouteBuilder {
-    fn new(py: Python<'_>, inner: HybridSearchRouteBuilder) -> PyResult<Self> {
+    fn new(
+        py: Python<'_>,
+        inner: HybridSearchRouteBuilder,
+        origin: Arc<crate::table::Origin>,
+    ) -> PyResult<Self> {
         let search_builder = match inner.route().kind() {
-            HybridSearchRouteKind::Vector => {
-                Py::new(py, PyVectorSearchBuilder::from_hybrid_route(&inner)?)?.into_any()
-            }
-            HybridSearchRouteKind::FullText => {
-                Py::new(py, PyFullTextSearchBuilder::from_hybrid_route(&inner)?)?.into_any()
-            }
+            HybridSearchRouteKind::Vector => Py::new(
+                py,
+                PyVectorSearchBuilder::from_hybrid_route(&inner, origin)?,
+            )?
+            .into_any(),
+            HybridSearchRouteKind::FullText => Py::new(
+                py,
+                PyFullTextSearchBuilder::from_hybrid_route(&inner, origin)?,
+            )?
+            .into_any(),
         };
         Ok(Self {
             inner,
@@ -249,6 +257,7 @@ impl PyHybridSearchRouteResult {
 #[pyclass(name = "HybridSearchBuilder", module = "pypaimon_rust")]
 pub struct PyHybridSearchBuilder {
     table: Arc<Table>,
+    origin: Arc<crate::table::Origin>,
     routes: Vec<HybridSearchRoute>,
     filters: Vec<Predicate>,
     limit: Option<usize>,
@@ -257,9 +266,10 @@ pub struct PyHybridSearchBuilder {
 }
 
 impl PyHybridSearchBuilder {
-    pub(crate) fn new(table: Arc<Table>) -> Self {
+    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
         Self {
             table,
+            origin,
             routes: Vec::new(),
             filters: Vec::new(),
             limit: None,
@@ -388,11 +398,25 @@ impl PyHybridSearchBuilder {
         Ok(slf)
     }
 
-    fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
+    #[pyo3(signature=(executor=None))]
+    fn execute(
+        &self,
+        py: Python<'_>,
+        executor: Option<Py<PyAny>>,
+    ) -> PyResult<PyGlobalIndexResult> {
         let builder = self.builder();
-        py.detach(|| runtime().block_on(builder.execute()))
-            .map(PyGlobalIndexResult::new)
-            .map_err(to_py_err)
+        crate::search_task::run_search(
+            py,
+            executor,
+            || crate::table::PyTable::from_native(self.table.clone(), self.origin.clone()),
+            |executor| match executor {
+                None => runtime().block_on(builder.execute()),
+                Some(executor) => runtime().block_on(
+                    paimon::table::internal::execute_hybrid_with_executor(&builder, executor),
+                ),
+            },
+        )
+        .map(PyGlobalIndexResult::new)
     }
 
     fn route_builders(&self, py: Python<'_>) -> PyResult<Vec<PyHybridSearchRouteBuilder>> {
@@ -402,7 +426,7 @@ impl PyHybridSearchBuilder {
             .map_err(to_py_err)?;
         routes
             .into_iter()
-            .map(|inner| PyHybridSearchRouteBuilder::new(py, inner))
+            .map(|inner| PyHybridSearchRouteBuilder::new(py, inner, self.origin.clone()))
             .collect()
     }
 
@@ -429,24 +453,6 @@ impl PyHybridSearchBuilder {
         py.detach(|| self.builder().rank(&route_results))
             .map(PyGlobalIndexResult::new)
             .map_err(to_py_err)
-    }
-
-    fn _execute_with_executor(
-        &self,
-        py: Python<'_>,
-        executor: Py<PyAny>,
-    ) -> PyResult<PyGlobalIndexResult> {
-        let builder = self.builder();
-        let executor = crate::search_task::PythonSearchTaskExecutor::new(executor);
-        let result = py.detach(|| {
-            runtime().block_on(paimon::table::internal::execute_hybrid_with_executor(
-                &builder, &executor,
-            ))
-        });
-        if let Some(error) = executor.take_error() {
-            return Err(error);
-        }
-        result.map(PyGlobalIndexResult::new).map_err(to_py_err)
     }
 }
 
@@ -631,13 +637,31 @@ else:
             let locals = PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
-                .set_item("builder", PyHybridSearchBuilder::new(table()))
+                .set_item(
+                    "builder",
+                    PyHybridSearchBuilder::new(
+                        table(),
+                        Arc::new(crate::table::Origin::Path(Default::default())),
+                    ),
+                )
                 .unwrap();
             locals
-                .set_item("invalid", PyHybridSearchBuilder::new(table()))
+                .set_item(
+                    "invalid",
+                    PyHybridSearchBuilder::new(
+                        table(),
+                        Arc::new(crate::table::Origin::Path(Default::default())),
+                    ),
+                )
                 .unwrap();
             locals
-                .set_item("incomplete", PyHybridSearchBuilder::new(table()))
+                .set_item(
+                    "incomplete",
+                    PyHybridSearchBuilder::new(
+                        table(),
+                        Arc::new(crate::table::Origin::Path(Default::default())),
+                    ),
+                )
                 .unwrap();
             let snapshot = Snapshot::builder()
                 .version(3)
@@ -748,7 +772,14 @@ else:
             .time_millis(0)
             .build();
         Python::attach(|py| {
-            let builder = Py::new(py, PyHybridSearchBuilder::new(table)).unwrap();
+            let builder = Py::new(
+                py,
+                PyHybridSearchBuilder::new(
+                    table,
+                    Arc::new(crate::table::Origin::Path(Default::default())),
+                ),
+            )
+            .unwrap();
             assert!(builder.borrow(py).pinned_snapshot.is_none());
             let captured = Py::new(py, PySnapshot::new(snapshot.clone())).unwrap();
             let returned = builder

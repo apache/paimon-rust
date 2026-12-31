@@ -2455,6 +2455,7 @@ impl PyCommitMessage {
             .iter()
             .cloned()
             .map(|inner| PyDataFileMeta {
+                path: None,
                 inner,
                 columns: columns.cloned(),
             })

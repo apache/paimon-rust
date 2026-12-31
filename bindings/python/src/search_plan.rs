@@ -23,7 +23,7 @@ use paimon::spec::IndexFileMeta;
 use paimon::table::{RowRange, SearchScanSplit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PySequence, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyString};
 
 use crate::error::to_py_err;
 use crate::read::PySplit;
@@ -601,9 +601,9 @@ split_methods!(
     }
 );
 
-pub(crate) fn split_sequence<'a, 'py>(
-    values: &'a Bound<'py, PyAny>,
-) -> PyResult<&'a Bound<'py, PySequence>> {
+pub(crate) fn split_iter<'py>(
+    values: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
     if values.is_instance_of::<PyString>()
         || values.is_instance_of::<PyBytes>()
         || values.is_instance_of::<PyByteArray>()
@@ -612,16 +612,13 @@ pub(crate) fn split_sequence<'a, 'py>(
             "Search plans require a sequence of typed search source splits",
         ));
     }
-    values.cast::<PySequence>().map_err(|_| {
-        PyTypeError::new_err("Search plans require a sequence of typed search source splits")
-    })
+    values.try_iter()
 }
 
 pub(crate) fn vector_splits_from_python(
     values: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<SearchScanSplit>> {
-    split_sequence(values)?
-        .try_iter()?
+    split_iter(values)?
         .map(|value| {
             let value = value?;
             if let Ok(value) = value.extract::<PyRef<'_, PyIndexVectorSearchSplit>>() {
@@ -643,8 +640,7 @@ pub(crate) fn vector_splits_from_python(
 pub(crate) fn full_text_splits_from_python(
     values: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<SearchScanSplit>> {
-    split_sequence(values)?
-        .try_iter()?
+    split_iter(values)?
         .map(|value| {
             let value = value?;
             if let Ok(value) = value.extract::<PyRef<'_, PyIndexFullTextSearchSplit>>() {

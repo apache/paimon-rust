@@ -2222,7 +2222,12 @@ impl<'a> PaimonTableScan<'a> {
             splits.retain(|split| split.bucket() == bucket);
         }
         let mut plan = Plan::new(splits);
-        if let Some(id) = result.snapshot_id() {
+        // Java uses 0 for an empty primary-key search before the first snapshot.
+        // Caller-supplied splits without ranked positions keep their optional ID.
+        if let Some(id) = result
+            .snapshot_id()
+            .or_else(|| result.positions().ok().map(|_| 0))
+        {
             plan = plan.with_snapshot_id(id);
         }
         Some(plan)

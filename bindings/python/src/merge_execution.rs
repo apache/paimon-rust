@@ -25,17 +25,28 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use paimon::table::{
-    evaluate_merge_actions, MergeActionOutput, MergeAssignment, WhenMatched, WhenNotMatched,
+    evaluate_merge_actions, MergeActionOutput, MergeAssignment, UpdateAssignment, WhenMatched,
+    WhenNotMatched,
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyList;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyList, PyTuple};
 
 use crate::error::to_py_err;
 
 #[pyclass(name = "MergeBatchExecution", module = "pypaimon_rust")]
 pub struct PyMergeBatchExecution {
+    input: Option<SchemaRef>,
+    output_schema: SchemaRef,
+    clauses: Py<PyTuple>,
+    output: MergeActionOutput,
+    on_pairs: Vec<(String, String)>,
+    compiled: PyOnceLock<CompiledMerge>,
+}
+
+struct CompiledMerge {
     input_schema: SchemaRef,
     matched_input: Option<MatchedInput>,
     row_id_index: Option<usize>,
@@ -131,7 +142,7 @@ impl MatchedInput {
     }
 }
 
-impl PyMergeBatchExecution {
+impl CompiledMerge {
     fn compile(
         py: Python<'_>,
         input_schema: SchemaRef,
@@ -139,6 +150,7 @@ impl PyMergeBatchExecution {
         clauses: &Bound<'_, PyAny>,
         output: MergeActionOutput,
         on_pairs: Vec<(String, String)>,
+        projected: bool,
     ) -> PyResult<Self> {
         // Resolve the physical row ID once. Keep the original joined field visible to
         // conditions and callbacks and expose the canonical action ID only to Core.
@@ -172,13 +184,13 @@ impl PyMergeBatchExecution {
             output_schema.metadata().clone(),
         ));
         let callback_error = Arc::new(Mutex::new(None));
-        let (mut matched, not_matched) = if output == MergeActionOutput::Inserts {
+        let (mut matched, mut not_matched) = if output == MergeActionOutput::Inserts {
             (
                 Vec::new(),
                 crate::merge_into::not_matched(
                     py,
                     clauses,
-                    condition_schema,
+                    condition_schema.clone(),
                     target_schema.clone(),
                     callback_error.clone(),
                 )?,
@@ -188,7 +200,7 @@ impl PyMergeBatchExecution {
                 crate::merge_into::matched(
                     py,
                     clauses,
-                    condition_schema,
+                    condition_schema.clone(),
                     target_schema.clone(),
                     callback_error.clone(),
                     output != MergeActionOutput::Deletes,
@@ -196,6 +208,28 @@ impl PyMergeBatchExecution {
                 Vec::new(),
             )
         };
+        // Deferred transforms receive a projected join. An omitted column
+        // supplies a typed NULL, after resolving coalesced join keys.
+        if projected {
+            let actions = matched
+                .iter_mut()
+                .map(|c| &mut c.assignments)
+                .chain(not_matched.iter_mut().map(|c| &mut c.assignments));
+            for (name, assignment) in actions.flatten() {
+                let alias = match assignment {
+                    MergeAssignment::SourceColumn(column) => format!("s.{column}"),
+                    MergeAssignment::TargetColumn(column) => format!("t.{column}"),
+                    MergeAssignment::Value(_) => continue,
+                };
+                if condition_schema.column_with_name(&alias).is_none() {
+                    if let Some((_, field)) = target_schema.column_with_name(name) {
+                        *assignment = MergeAssignment::Value(UpdateAssignment::Scalar(
+                            arrow::array::new_null_array(field.data_type(), 1),
+                        ));
+                    }
+                }
+            }
+        }
         if matches!(output, MergeActionOutput::Updates | MergeActionOutput::All) {
             // The explicit output schema may request fields untouched by every
             // clause. Include them in core's shared update-column projection.
@@ -242,10 +276,55 @@ impl PyMergeBatchExecution {
     }
 }
 
+impl PyMergeBatchExecution {
+    fn prepare(
+        py: Python<'_>,
+        input: &Bound<'_, PyAny>,
+        output_schema: SchemaRef,
+        clauses: &Bound<'_, PyAny>,
+        output: MergeActionOutput,
+        on_pairs: Vec<(String, String)>,
+    ) -> PyResult<Self> {
+        let input = if input.is_none() {
+            None
+        } else {
+            Some(Arc::new(Schema::from_pyarrow_bound(input)?))
+        };
+        let clauses =
+            PyTuple::new(py, clauses.try_iter()?.collect::<PyResult<Vec<_>>>()?)?.unbind();
+        let request = Self {
+            input,
+            output_schema,
+            clauses,
+            output,
+            on_pairs,
+            compiled: PyOnceLock::new(),
+        };
+        if let Some(schema) = &request.input {
+            request.compile(py, schema.clone())?;
+        }
+        Ok(request)
+    }
+
+    fn compile(&self, py: Python<'_>, schema: SchemaRef) -> PyResult<&CompiledMerge> {
+        self.compiled.get_or_try_init(py, || {
+            CompiledMerge::compile(
+                py,
+                schema,
+                self.output_schema.clone(),
+                self.clauses.bind(py),
+                self.output,
+                self.on_pairs.clone(),
+                self.input.is_none(),
+            )
+        })
+    }
+}
+
 #[pymethods]
 impl PyMergeBatchExecution {
     #[staticmethod]
-    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new()))]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, on_pairs=Vec::new()))]
     fn for_matched(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
@@ -253,9 +332,9 @@ impl PyMergeBatchExecution {
         when_matched: &Bound<'_, PyAny>,
         on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
-        Self::compile(
+        Self::prepare(
             py,
-            Arc::new(Schema::from_pyarrow_bound(input_schema)?),
+            input_schema,
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_matched,
             MergeActionOutput::All,
@@ -264,7 +343,7 @@ impl PyMergeBatchExecution {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new()))]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, on_pairs=Vec::new()))]
     fn for_updates(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
@@ -272,9 +351,9 @@ impl PyMergeBatchExecution {
         when_matched: &Bound<'_, PyAny>,
         on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
-        Self::compile(
+        Self::prepare(
             py,
-            Arc::new(Schema::from_pyarrow_bound(input_schema)?),
+            input_schema,
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_matched,
             MergeActionOutput::Updates,
@@ -283,7 +362,7 @@ impl PyMergeBatchExecution {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (input_schema, when_matched, *, output_schema=None, on_pairs=Vec::new()))]
+    #[pyo3(signature = (input_schema, when_matched, output_schema=None, on_pairs=Vec::new()))]
     fn for_deletes(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
@@ -291,7 +370,6 @@ impl PyMergeBatchExecution {
         output_schema: Option<&Bound<'_, PyAny>>,
         on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
-        let input_schema = Arc::new(Schema::from_pyarrow_bound(input_schema)?);
         let output_schema = Arc::new(match output_schema {
             Some(schema) => {
                 let schema = Schema::from_pyarrow_bound(schema)?;
@@ -304,7 +382,7 @@ impl PyMergeBatchExecution {
             }
             None => crate::merge_plan::matched_output_schema(Vec::new()),
         });
-        Self::compile(
+        Self::prepare(
             py,
             input_schema,
             output_schema,
@@ -321,9 +399,9 @@ impl PyMergeBatchExecution {
         output_schema: &Bound<'_, PyAny>,
         when_not_matched: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        Self::compile(
+        Self::prepare(
             py,
-            Arc::new(Schema::from_pyarrow_bound(input_schema)?),
+            input_schema,
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_not_matched,
             MergeActionOutput::Inserts,
@@ -331,8 +409,66 @@ impl PyMergeBatchExecution {
         )
     }
 
+    // A worker receives only immutable action descriptions, never compiled callbacks.
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let py = slf.py();
+        let request = slf.borrow();
+        let input = request
+            .input
+            .as_ref()
+            .map(|s| s.to_pyarrow(py))
+            .transpose()?;
+        let output = request.output_schema.to_pyarrow(py)?;
+        let clauses = request.clauses.bind(py);
+        let pairs = &request.on_pairs;
+        let (factory, args) = match request.output {
+            MergeActionOutput::Inserts => {
+                ("for_inserts", (input, output, clauses).into_pyobject(py)?)
+            }
+            MergeActionOutput::Deletes => (
+                "for_deletes",
+                (input, clauses, output, pairs).into_pyobject(py)?,
+            ),
+            mode => (
+                if mode == MergeActionOutput::All {
+                    "for_matched"
+                } else {
+                    "for_updates"
+                },
+                (input, output, clauses, pairs).into_pyobject(py)?,
+            ),
+        };
+        Ok((slf.get_type().getattr(factory)?.unbind(), args.unbind()))
+    }
+
+    fn __call__(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.execute(py, batch)
+    }
+
     fn execute(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        if self.input.is_none()
+            && self.output != MergeActionOutput::All
+            && batch.getattr("num_rows")?.extract::<usize>()? == 0
+        {
+            return Ok(self
+                .output_schema
+                .to_pyarrow(py)?
+                .call_method0("empty_table")?
+                .unbind());
+        }
         let schema = Schema::from_pyarrow_bound(&batch.getattr("schema")?)?;
+        let execution = self.compile(py, Arc::new(schema.clone()))?;
+        execution.execute(py, batch, schema)
+    }
+}
+
+impl CompiledMerge {
+    fn execute(
+        &self,
+        py: Python<'_>,
+        batch: &Bound<'_, PyAny>,
+        schema: Schema,
+    ) -> PyResult<Py<PyAny>> {
         if &schema != self.input_schema.as_ref() {
             return Err(PyValueError::new_err(
                 "MERGE batch schema differs from the compiled input schema",

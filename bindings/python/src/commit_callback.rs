@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Typed views of core commit notifications. Wire conversion is private to the
-//! PyPaimon adapter; callback users receive domain objects.
+//! Typed views of core commit notifications. Resolve file paths on demand.
 
 use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
@@ -32,7 +31,7 @@ use crate::error::to_py_err;
 use crate::snapshot::PySnapshot;
 
 /// Retain the shared notification and materialize only the requested fields.
-#[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
+#[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen, dict)]
 pub struct PyCommitCallbackContext {
     inner: Arc<CommitCallbackContext>,
     paths: Arc<BucketPaths>,
@@ -46,13 +45,6 @@ impl PyCommitCallbackContext {
         keys: Option<Arc<FileColumns>>,
     ) -> Self {
         Self { inner, paths, keys }
-    }
-
-    fn entry(&self, entry: &ManifestEntry) -> PyManifestEntry {
-        PyManifestEntry {
-            inner: entry.clone(),
-            columns: self.keys.clone(),
-        }
     }
 }
 
@@ -69,19 +61,7 @@ impl PyCommitCallbackContext {
     }
 
     #[getter]
-    fn commit_entries(&self) -> Vec<PyManifestEntry> {
-        self.inner
-            .commit_entries
-            .iter()
-            .map(|entry| self.entry(entry))
-            .collect()
-    }
-
-    /// PyPaimon needs logical paths only when a listener inspects the file delta.
-    fn _commit_entries_with_paths(
-        &self,
-        py: Python<'_>,
-    ) -> PyResult<Vec<(PyManifestEntry, String)>> {
+    fn commit_entries(&self, py: Python<'_>) -> PyResult<Vec<PyManifestEntry>> {
         py.detach(|| {
             let mut parents = HashMap::new();
             let mut result = Vec::with_capacity(self.inner.commit_entries.len());
@@ -99,7 +79,12 @@ impl PyCommitCallbackContext {
                     };
                     file.data_file_path(parent)
                 };
-                result.push((self.entry(entry), path));
+                result.push(PyManifestEntry {
+                    inner: entry.clone(),
+                    paths: Arc::clone(&self.paths),
+                    path,
+                    columns: self.keys.clone(),
+                });
             }
             Ok(result)
         })
@@ -109,20 +94,13 @@ impl PyCommitCallbackContext {
     fn identifier(&self) -> i64 {
         self.inner.identifier
     }
-
-    /// Internal lossless Snapshot conversion for the PyPaimon adapter.
-    fn _snapshot_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.snapshot).map_err(|error| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "Cannot serialize callback snapshot: {error}"
-            ))
-        })
-    }
 }
 
 #[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
     inner: ManifestEntry,
+    paths: Arc<BucketPaths>,
+    path: String,
     columns: Option<Arc<FileColumns>>,
 }
 
@@ -143,6 +121,16 @@ impl PyManifestEntry {
     }
 
     #[getter]
+    fn partition_spec(&self) -> PyResult<HashMap<String, String>> {
+        Ok(self
+            .paths
+            .values(self.inner.partition())
+            .map_err(to_py_err)?
+            .into_iter()
+            .collect())
+    }
+
+    #[getter]
     fn bucket(&self) -> i32 {
         self.inner.bucket()
     }
@@ -156,6 +144,7 @@ impl PyManifestEntry {
     fn file(&self) -> PyDataFileMeta {
         PyDataFileMeta {
             inner: self.inner.file().clone(),
+            path: Some(self.path.clone()),
             columns: self.columns.clone(),
         }
     }
@@ -164,11 +153,30 @@ impl PyManifestEntry {
 #[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyDataFileMeta {
     pub(crate) inner: DataFileMeta,
+    pub(crate) path: Option<String>,
     pub(crate) columns: Option<Arc<FileColumns>>,
 }
 
 #[pymethods]
 impl PyDataFileMeta {
+    #[getter]
+    fn file_path(&self) -> Option<&str> {
+        let path = self.path.as_deref()?;
+        // Escaped partition values are literal directory names. Passing them
+        // through a file URI parser a second time would turn %2F into a slash.
+        if path.contains(['%', '?', '#']) {
+            if let Some(local) = path.strip_prefix("file:") {
+                return Some(
+                    local
+                        .strip_prefix("//localhost")
+                        .or_else(|| local.strip_prefix("//").filter(|p| p.starts_with('/')))
+                        .unwrap_or(local),
+                );
+            }
+        }
+        Some(path)
+    }
+
     #[getter]
     fn file_name(&self) -> String {
         self.inner.file_name.clone()
