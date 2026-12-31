@@ -30,6 +30,10 @@ use crate::api::AuthTableQueryResponse;
 pub(crate) use rules::mask_schema;
 pub(crate) use rules::{filter_batch, mask_batch, mask_inputs, ColumnMask, Rules};
 
+pub(super) fn is_inert_system_mask(column: &str) -> bool {
+    crate::spec::is_reserved_system_field_name(column) && !column.starts_with("_KEY_")
+}
+
 /// The server's answer for one user on one table; `session` ties it to the
 /// handle that asked, as the response names no table or user.
 #[derive(Debug)]

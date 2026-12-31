@@ -686,9 +686,17 @@ impl DataSplit {
             .as_ref()
             .map(|grant| !grant.is_unrestricted())
             .unwrap_or_else(|| {
-                self.query_auth_response
-                    .as_ref()
-                    .is_some_and(|response| !response.is_unrestricted())
+                self.query_auth_response.as_ref().is_some_and(|response| {
+                    response
+                        .filter
+                        .as_ref()
+                        .is_some_and(|filters| !filters.is_empty())
+                        || response
+                            .column_masking
+                            .iter()
+                            .flat_map(|masks| masks.keys())
+                            .any(|name| !super::query_auth::is_inert_system_mask(name))
+                })
             })
     }
 
@@ -2101,7 +2109,8 @@ impl Plan {
     }
 
     pub(super) fn with_global_index_used(mut self, used: bool) -> Self {
-        self.used_global_index = used;
+        // Scalar and primary-key pruning contribute independently to the same plan.
+        self.used_global_index |= used;
         self
     }
 
@@ -3066,6 +3075,33 @@ mod tests {
                     if message.contains("query-auth.enabled")),
                 "{err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn inert_system_mask_stays_inert_after_transport() {
+        let response = crate::api::AuthTableQueryResponse {
+            filter: None,
+            column_masking: Some(std::collections::HashMap::from([(
+                "_ROW_ID".into(),
+                "{}".into(),
+            )])),
+        };
+        let grant = QueryAuthGrant::parse(&response, 1, None, &[]).unwrap();
+        let split = v1_data_split_builder()
+            .build()
+            .unwrap()
+            .planned(Some(Arc::new(grant)));
+        assert!(!split.has_query_auth_rules());
+        let restored =
+            DataSplit::deserialize_split_v1(&split.serialize_split_v1().unwrap()).unwrap();
+        assert!(restored.query_auth_required());
+        assert!(!restored.has_query_auth_rules());
+        #[cfg(feature = "internal-api")]
+        {
+            let restored: DataSplit =
+                serde_json::from_slice(&serde_json::to_vec(&split).unwrap()).unwrap();
+            assert!(!restored.has_query_auth_rules());
         }
     }
 

@@ -4254,7 +4254,7 @@ impl<'a> PaimonTableScan<'a> {
         } else {
             splits
         };
-        let splits = if !pk_sorted_index_definitions.is_empty() {
+        let plan = if !pk_sorted_index_definitions.is_empty() {
             super::pk_sorted_index_scan::refine(
                 &self.table,
                 splits,
@@ -4264,11 +4264,11 @@ impl<'a> PaimonTableScan<'a> {
             )
             .await?
         } else {
-            splits
+            Plan::new(splits)
         };
         scan_stats.record_split_planning(split_candidates_built, limit_early_stopped);
 
-        let mut plan = Plan::new(splits).with_snapshot_id(snapshot_id);
+        let mut plan = plan.with_snapshot_id(snapshot_id);
         if !self.is_streaming() {
             plan.snapshot_bucket_count = bucket_count;
         }
