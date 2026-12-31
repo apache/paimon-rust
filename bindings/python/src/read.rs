@@ -301,6 +301,7 @@ impl PyReadBuilder {
         let traveled = rt
             .block_on(async { table.copy_with_time_travel(opts).await })
             .map_err(to_py_err)?;
+        origin.validate_scan(traveled.schema())?;
         Ok(Self::with_origin(Arc::new(traveled), origin))
     }
 

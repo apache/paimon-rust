@@ -51,6 +51,59 @@ def _read(table, predicate=None):
     return plan.snapshot_id(), pa.Table.from_batches(batches).to_pylist() if batches else []
 
 
+@pytest.mark.parametrize("key", ["scan.primary-branch", "scan.fallback-branch"])
+def test_hive_scan_options_on_read_and_restore(resolved_source, key):
+    root, _ = resolved_source
+    options = {"metastore": "hive", "uri": "thrift://127.0.0.1:1", "warehouse": str(root.parent.parent)}
+    hive = PaimonCatalog(options)
+    source = Table.from_path(str(root))
+    table = source._with_catalog(hive)
+    with pytest.raises(ValueError, match=key):
+        table.new_read_builder({key: "other"})
+    table.new_read_builder({key: ""})
+
+    selected = source.copy_without_time_travel({key: "other"})
+    for view, catalog in [(source, PaimonCatalog({**options, key: "other"})), (selected, hive)]:
+        with pytest.raises(ValueError, match=key):
+            view._with_catalog(catalog)
+        restore, (state, _) = view.__reduce__()
+        with pytest.raises(ValueError, match=key):
+            restore(state, catalog)
+
+    rebound = selected._with_catalog(hive, schema_json=source.schema_json())
+    assert _read(rebound)[0] == 2
+    PaimonCatalog({"warehouse": str(root.parent.parent)}).get_table("db.t").create_branch("dev")
+    switched = selected._with_catalog(hive, branch="dev", schema_json=source.schema_json())
+    assert switched.branch() == "dev" and key not in switched.schema().options
+    with pytest.raises(ValueError, match=key):
+        selected._with_catalog(hive, branch="dev")
+    with pytest.raises(ValueError, match=key):
+        source._with_catalog(hive, schema_json=selected.schema_json())
+
+    cleared = selected.copy_without_time_travel({key: None})._with_catalog(PaimonCatalog({**options, key: ""}))
+    assert _read(pickle.loads(pickle.dumps(cleared)))[0] == 2
+
+
+def test_rest_response_completes_missing_storage_options(resolved_source):
+    root, schema = resolved_source
+    response = dict(id="table-uuid", database="db", name="t", path=str(root),
+                    isExternal=True, schemaId=schema["id"], schema=schema)
+    options = {
+        "uri": "http://127.0.0.1:1", "warehouse": "test", "token.provider": "bear", "token": "test-token",
+        "fs.s3.endpoint": "https://legacy.example", "fs.s3.accessKeyId": "legacy-id",
+        "fs.s3.region": "default", "s3.region": "override",
+        "fs.s3.path.style.access": "true", "s3.path-style-access": "false",
+    }
+    table = Table.from_rest_response(json.dumps(response), database="db", table="t", rest_options=options)
+    for view in (table, pickle.loads(pickle.dumps(table))):
+        _, (_, catalog) = view.__reduce__()
+        effective = catalog.rest_options()
+        assert effective["s3.endpoint"] == "https://legacy.example"
+        assert effective["s3.access-key"] == "legacy-id"
+        assert effective["s3.region"] == "override"
+        assert effective["s3.path-style-access"] == "false"
+
+
 @pytest.mark.parametrize("source", ["catalog", "hive", "path", "schema"])
 def test_pickle_preserves_resolved_view_without_loading_latest(resolved_source, source):
     root, schema = resolved_source

@@ -36,7 +36,7 @@ from pypaimon_rust import CatalogError, PaimonCatalog
 
 
 @pytest.fixture
-def rest_server(monkeypatch):
+def rest_server(monkeypatch, request):
     requests = []
     monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1")
     monkeypatch.setenv("no_proxy", "localhost,127.0.0.1")
@@ -51,7 +51,7 @@ def rest_server(monkeypatch):
             truncated = False
             retry_after = "1"
             if self.path.startswith("/v1/config?"):
-                payload, status = {"defaults": {"prefix": "test"}}, 200
+                payload, status = getattr(request, "param", {"defaults": {"prefix": "test"}}), 200
             elif "missing" in parts:
                 payload, status = {"resourceType": "TABLE", "message": "missing", "code": 404}, 404
             elif "forbidden" in parts:
@@ -121,6 +121,80 @@ def test_resolved_rest_configuration_is_not_fetched_again(rest_server):
     native = PaimonCatalog._from_options(dict(options, prefix="resolved-prefix"))
     assert native.list_branches("db.t") == ["dev", "release"]
     assert requests == [("GET", "/v1/resolved-prefix/databases/db/tables/t/branches", None)]
+
+
+@pytest.mark.parametrize("rest_server", [{
+    "defaults": {"fs.s3.endpoint": "https://default.example"},
+    "overrides": {key: "https://override.example"},
+} for key in ("s3.endpoint", "s3a.endpoint", "fs.s3a.endpoint")], indirect=True)
+def test_worker_preserves_rest_storage_overrides(catalog):
+    native, requests = catalog
+    options = native.options()
+    assert any(options.get(key) == "https://override.example"
+               for key in ("s3.endpoint", "s3a.endpoint", "fs.s3a.endpoint"))
+    for restored in (pickle.loads(pickle.dumps(native)), PaimonCatalog._from_options(options)):
+        assert restored.rest_options() == options
+    assert not requests
+
+
+@pytest.mark.parametrize("value", ["yes", "on", "1", " true "])
+def test_rest_path_style_normalization(rest_server, value):
+    options, requests = rest_server
+    options["s3.path-style-access"] = value
+    restored = PaimonCatalog._from_options(options)
+    assert restored.rest_options()["s3.path-style-access"] == "true"
+    assert not requests
+
+
+def test_rest_storage_aliases_take_precedence(rest_server):
+    options, requests = rest_server
+    options.update({
+        "fs.s3.accessKeyId": "default", "fs.s3a.access.key": "override",
+        "fs.s3.securityToken": "default", "s3a.security.token": "override",
+        "fs.s3.path.style.access": "yes", "s3a.path.style.access": "false",
+    })
+    effective = PaimonCatalog._from_options(options).rest_options()
+    assert "s3.access-key" not in effective
+    assert effective["fs.s3a.access.key"] == "override"
+    assert effective["s3.session-token"] == "override"
+    assert effective["s3.path-style-access"] == "false"
+    assert not requests
+
+
+@pytest.mark.parametrize("backend, package, library, key", [
+    ("jindo", "pyjindo", "libjindosdk_c", "fs.jindo.library.path"),
+    ("cpp", "pypaimon_oss_cpp", "liboss_cpp_bridge", "fs.oss.cpp.library.path"),
+])
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="Requires native OSS library discovery")
+def test_rest_worker_discovers_local_storage_library(rest_server, tmp_path, monkeypatch, backend, package, library, key):
+    options, requests = rest_server
+    monkeypatch.delenv("JINDOSDK_LIBRARY_PATH", raising=False)
+    monkeypatch.delenv("JINDOSDK_HOME", raising=False)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / f"{package}.py").touch()
+    path = tmp_path / (library + (".dylib" if sys.platform == "darwin" else ".so"))
+    path.touch()
+    restored = PaimonCatalog._from_options({**options, "fs.oss.impl": backend})
+    assert restored.rest_options()[key] == str(path)
+    assert not requests
+
+
+def test_fast_forward_fallback_branch_is_filesystem_only(rest_server, tmp_path):
+    options, requests = rest_server
+    fallback = {"scan.fallback-branch": "backup"}
+    rest = PaimonCatalog({**options, **fallback})
+    requests.clear()
+    rest.fast_forward("db.t", "dev")
+    assert requests == [("POST", "/v1/test/databases/db/tables/t/branches/dev/forward", {})]
+
+    fs = PaimonCatalog({"warehouse": str(tmp_path), **fallback})
+    with pytest.raises(ValueError, match="scan.fallback-branch"):
+        fs.fast_forward("db.t", "dev")
+    empty = PaimonCatalog({"warehouse": str(tmp_path), "scan.fallback-branch": ""})
+    for operation in (lambda: empty.get_table("db.t"), lambda: empty.fast_forward("db.t", "dev")):
+        with pytest.raises(CatalogError) as missing:
+            operation()
+        assert (missing.value.code, missing.value.resource_type) == (404, "TABLE")
 
 
 def test_worker_reuses_effective_catalog_options(catalog):

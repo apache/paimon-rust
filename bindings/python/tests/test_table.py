@@ -253,6 +253,325 @@ def test_table_from_path_normalizes_relative_parents(tmp_path, branch_tables, mo
         assert table.latest_snapshot().id == 2
 
 
+@pytest.mark.parametrize("warehouse, database", [
+    ("with space", "d"), ("plain", "d"), ("with space", "d%20#one"), ("single", "d"),
+])
+def test_file_uri_round_trip_preserves_literal_table_names(tmp_path, warehouse, database):
+    root = tmp_path / warehouse
+    uri = f"file:{root}" if warehouse == "single" else root.as_uri()
+    catalog = PaimonCatalog({"warehouse": uri})
+    schema = json.dumps(dict(fields=[dict(id=0, name="v", type="INT")],
+                             primaryKeys=[], partitionKeys=[], options={"bucket": "-1"}))
+    catalog.create_database(database)
+    names = ["t x", "t%20x", "t%2520x", "t#one", "t%25"]
+    for value, name in enumerate(names):
+        catalog.create_table((database, name), schema)
+        builder = catalog.get_table((database, name)).new_batch_write_builder()
+        writer, commit = builder.new_write(), builder.new_commit()
+        try:
+            writer.write_arrow(pa.record_batch({"v": pa.array([value], type=pa.int32())}))
+            commit.commit(writer.prepare_commit())
+        finally:
+            writer.close()
+            commit.close()
+
+    db_uri = (root / f"{database}.db").as_uri().replace(root.as_uri(), uri)
+    assert catalog.get_database_path(database) == db_uri
+    for value, name in enumerate(names):
+        identifier = (database, name)
+        table = catalog.get_table(identifier)
+        location = table.location()
+        split, = table.new_read_builder().new_scan().plan().splits()
+        file, = split.data_files()
+        bucket = table.bucket_path(split.partition_bytes(), split.bucket(), relative=True)
+        path = table.file_io().get_file_status(f"{location}/{bucket}/{file.file_name}").path
+        assert catalog.file_io().exists(path)
+        assert len(table.file_io().read_ranges([(path, 0, 1)])[0]) == 1
+        expected = (root / f"{database}.db" / name).as_uri().replace(root.as_uri(), uri)
+        assert location == catalog.get_table_path(identifier) == expected
+        resolved = catalog.table_from_resolved_schema(identifier, location, table.schema_json())
+        assert resolved.location() == location
+        for reopened in (
+            resolved, Table.from_path(location),
+            Table.from_resolved_schema(location, table.schema_json()),
+            Table.from_resolved_schema(location, table.schema_json(), database=database, table=name),
+        ):
+            assert reopened.identifier_parts() == identifier
+            read = reopened.new_read_builder()
+            batches = read.new_read().read(read.new_scan().plan().splits())
+            assert pa.Table.from_batches(batches).to_pylist() == [{"v": value}]
+
+
+@pytest.mark.parametrize("warehouse", ["plain", "with space", "single"])
+def test_file_io_decodes_only_catalog_uri_components(tmp_path, warehouse):
+    root = tmp_path / warehouse
+    uri = f"file:{root}" if warehouse == "single" else root.as_uri()
+    catalog = PaimonCatalog({"warehouse": uri})
+    catalog.create_database("d")
+    schema = json.dumps(dict(fields=[dict(id=0, name="v", type="INT")],
+                             primaryKeys=[], partitionKeys=[], options={}))
+    for name in ["t x", "t%20x"]:
+        catalog.create_table(("d", name), schema)
+        partition = root / "d.db" / name / "pt=a%2Fb"
+        partition.mkdir()
+        (partition / "data").write_text(name)
+
+    assert catalog.file_io().exists(uri)
+    for name in ["t x", "t%20x"]:
+        table = catalog.get_table(("d", name))
+        path = table.location() + "/pt=a%2Fb"
+        for io in (table.file_io(), catalog.file_io()):
+            entry, = io.list_status(path)
+            with io.new_input_stream(entry.path) as stream:
+                assert stream.read() == name.encode()
+            status = io.get_file_status(path + "/data")
+            assert status.size == len(name)
+            assert bytes(io.read_ranges([(status.path, 0, -1)])[0]) == name.encode()
+            ranges = pa.StructArray.from_arrays(
+                [pa.array([entry.path]).dictionary_encode(), pa.array([0]), pa.array([-1])],
+                names=["file", "offset", "length"],
+            )
+            assert io.read_ranges(ranges).to_pylist() == [name.encode()]
+        io = table.file_io()
+        with io.new_output_stream(path + "/stream") as stream:
+            stream.write(name.encode())
+        assert (root / "d.db" / name / "pt=a%2Fb" / "stream").read_text() == name
+        assert io.try_to_write_atomic(path + "/other", name)
+        assert io.rename(path + "/other", path + "/renamed")
+        io.copy_file(path + "/renamed", path + "/copy")
+        assert (root / "d.db" / name / "pt=a%2Fb" / "copy").read_text() == name
+        assert io.delete(path + "/copy")
+
+
+@pytest.mark.parametrize("suffix", ["#tag", "?tag"])
+def test_file_io_preserves_literal_warehouse_suffix(tmp_path, suffix):
+    root = tmp_path / ("wh" + suffix)
+    other = tmp_path / "wh"
+    schema = json.dumps(dict(fields=[dict(id=0, name="v", type="INT")],
+                             primaryKeys=[], partitionKeys=[], options={}))
+    for directory in (other, root):
+        catalog = PaimonCatalog({"warehouse": f"file://{directory}"})
+        catalog.create_database("d")
+        catalog.create_table("d.t", schema)
+        catalog.create_table(("d", "t x"), schema)
+
+    table = catalog.get_table("d.t")
+    for name, io in (("table", table.file_io()), ("catalog", catalog.file_io())):
+        assert io.try_to_write_atomic(table.location() + "/" + name, "target")
+        assert not (other / "d.db" / "t" / name).exists()
+        assert (root / "d.db" / "t" / name).read_text() == "target"
+    escaped = catalog.get_table(("d", "t x"))
+    assert Path(Table.from_path(escaped.location()).location()) == root / "d.db" / "t x"
+
+
+def test_file_io_resolved_table_uses_its_own_root(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": tmp_path.as_uri()})
+    root = tmp_path / "nested" / "d.db" / "t x"
+    for name in ("t x", "t%20x"):
+        directory = root.with_name(name)
+        shutil.copytree(main.location(), directory)
+        (directory / "payload").write_text(name)
+
+    for table in (catalog.table_from_resolved_schema("d.t", root.as_uri(), main.schema_json()),
+                  Table.from_path(root.as_uri()), Table.from_resolved_schema(root.as_uri(), main.schema_json())):
+        with table.file_io().new_input_stream(root.as_uri() + "/payload") as stream:
+            assert stream.read() == b"t x"
+
+
+@pytest.mark.parametrize("suffix", ["", "/", "//", "///"])
+def test_file_io_equivalent_warehouse_spellings(tmp_path, suffix):
+    root = tmp_path / "warehouse"
+    for name in ("t x", "t%20x"):
+        directory = root / "d.db" / name
+        directory.mkdir(parents=True)
+        (directory / "payload").write_text(name)
+    target = root / "d.db" / "t x"
+    repeated = tmp_path.as_uri() + "//warehouse"
+    for warehouse in (root.as_uri(), f"file:{root}", f"file://localhost{root}", str(root), repeated):
+        catalog = PaimonCatalog({"warehouse": warehouse + suffix})
+        io = catalog.file_io()
+        for uri in (target.as_uri(), repeated + "/d.db//t%20x"):
+            with io.new_input_stream(uri + "/payload") as stream:
+                assert stream.read() == b"t x"
+            assert not io.exists(uri + "/payload/")
+            with io.new_output_stream(uri + "/marker") as stream:
+                stream.write(b"target")
+            assert not (root / "d.db" / "t%20x" / "marker").exists()
+            assert (target / "marker").read_bytes() == b"target"
+            (target / "marker").unlink()
+        with io.new_input_stream(str(root / "d.db" / "t%20x" / "payload")) as stream:
+            assert stream.read() == b"t%20x"
+
+        # Verify the generated paths against disk, not just a round trip through FileIO.
+        for name in ("t x", "t%20x"):
+            table = catalog.get_table_path(("d", name))
+            for size in (None, len(name)):
+                with io.new_input_stream(table + "/payload", file_size=size) as stream:
+                    assert stream.read() == name.encode()
+            with io.new_output_stream(table + "/written") as stream:
+                stream.write(name.encode())
+            written = root / "d.db" / name / "written"
+            assert list((root / "d.db").glob("*/written")) == [written]
+            assert written.read_text() == name
+            written.unlink()
+
+
+@pytest.mark.parametrize("encoded, physical, ambiguous", [
+    ("wh%2Fsub", "wh/sub", False), ("wh%2fsub", "wh/sub", False),
+    ("%2e/warehouse", "warehouse", False), ("outer/%2e%2e/warehouse", "warehouse", False),
+    ("warehouse/outer/%2e%2e", "warehouse", True),
+    # An encoded parent cannot be a table name.
+    ("warehouse/tmp.db/%2e%2e", "warehouse", False),
+    ("warehouse/tmp.db/sub/%2e%2e/%2e%2e", "warehouse", True),
+])
+def test_file_io_encoded_warehouse(tmp_path, encoded, physical, ambiguous):
+    catalog = PaimonCatalog({"warehouse": tmp_path.as_uri() + "/" + encoded})
+    catalog.create_database("d")
+    schema = json.dumps(dict(fields=[dict(id=0, name="v", type="INT")],
+                             primaryKeys=[], partitionKeys=[], options={}))
+    catalog.create_table(("d", "t x"), schema)
+    table = catalog.get_table(("d", "t x"))
+    target = tmp_path / physical / "d.db/t x"
+    other = tmp_path / encoded / "d.db/t%20x"
+    for directory, value in ((target, b"target"), (other, b"other")):
+        partition = directory / "pt=a%2Fb"
+        partition.mkdir(parents=True)
+        (partition / "payload").write_bytes(value)
+
+    # A second catalog may normalize dot segments but keep encoded separators.
+    alias = PaimonCatalog({"warehouse": tmp_path.as_uri() + "/outer/%2e%2e/" + encoded})
+    alternate = alias.get_table(("d", "t x"))
+    reopened = Table.from_path(table.location())
+    restored = Table.from_resolved_schema(alternate.location(), table.schema_json())
+    canonical = PaimonCatalog({"warehouse": (tmp_path / physical).as_uri()})
+    for owner in (catalog, alias, canonical, table, alternate, reopened, restored):
+        io = owner.file_io()
+        for uri in (catalog.get_table_path(("d", "t x")), alternate.location(), target.as_uri()):
+            # A different catalog's alias can also be a literal path under the canonical root.
+            literal = ambiguous and owner is canonical and uri != target.as_uri()
+            path = uri + "/pt=a%2Fb/payload"
+            with io.new_input_stream(path) as stream:
+                assert stream.read() == (b"other" if literal else b"target")
+            with io.new_output_stream(path + ".out") as stream:
+                stream.write(b"written")
+            marker = (other if literal else target) / "pt=a%2Fb/payload.out"
+            assert list(tmp_path.rglob("payload.out")) == [marker]
+            assert marker.read_bytes() == b"written"
+            marker.unlink()
+        with io.new_input_stream(str(other / "pt=a%2Fb/payload")) as stream:
+            assert stream.read() == b"other"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+@pytest.mark.parametrize("filename", ["payload", "index.db"])
+def test_file_io_literal_files_below_warehouse(tmp_path, monkeypatch, relative, filename):
+    monkeypatch.chdir(tmp_path)
+    warehouse = tmp_path / "wh"
+    warehouse.mkdir()
+    root = "file:wh" if relative else warehouse.as_uri()
+    io = PaimonCatalog({"warehouse": root}).file_io()
+    (warehouse / filename).write_bytes(b"keep")
+    for name in ("%2e", "nested/%2e%2e"):
+        directory = warehouse / name
+        directory.mkdir(parents=True)
+        (directory / filename).write_bytes(b"literal")
+        path = f"{root}/{name}/{filename}"
+        with io.new_input_stream(path) as stream:
+            assert stream.read() == b"literal"
+        with io.new_output_stream(path) as stream:
+            stream.write(b"written")
+        assert (directory / filename).read_bytes() == b"written"
+        assert (warehouse / filename).read_bytes() == b"keep"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_file_io_literal_path_is_stable_after_create_table(tmp_path, monkeypatch, relative):
+    monkeypatch.chdir(tmp_path)
+    warehouse = tmp_path / "wh"
+    root = "file:wh" if relative else warehouse.as_uri()
+    catalog = PaimonCatalog({"warehouse": root})
+    catalog.create_database("d")
+    io = catalog.file_io()
+    alias = PaimonCatalog({"warehouse": root + "/.//%2e"})
+    path = alias.get_table_path("d.t") + "/payload"
+    literal = warehouse / "%2e/d.db/t/payload"
+    target = warehouse / "d.db/t/payload"
+
+    with io.new_output_stream(path) as stream:
+        stream.write(b"original")
+    assert literal.read_bytes() == b"original"
+    with io.new_input_stream(path) as stream:
+        assert stream.read() == b"original"
+
+    schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[], partitionKeys=[], options={})
+    catalog.create_table("d.t", json.dumps(schema))
+    # Only the alias includes the encoded dot in its configured warehouse.
+    with alias.file_io().new_output_stream(path) as stream:
+        stream.write(b"keep")
+    assert target.read_bytes() == b"keep"
+    with io.new_input_stream(path) as stream:
+        assert stream.read() == b"original"
+    with io.new_output_stream(path) as stream:
+        stream.write(b"changed")
+    assert literal.read_bytes() == b"changed"
+    assert target.read_bytes() == b"keep"
+    with alias.file_io().new_input_stream(path) as stream:
+        assert stream.read() == b"keep"
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_file_io_keeps_literal_suffix_inside_table(tmp_path, monkeypatch, relative):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "wh"
+    catalog = PaimonCatalog({"warehouse": "file:wh" if relative else root.as_uri()})
+    catalog.create_database("d")
+    schema = dict(fields=[dict(id=0, name="v", type="INT")], primaryKeys=[], partitionKeys=[], options={})
+    for name in ("t", "other"):
+        catalog.create_table(("d", name), json.dumps(schema))
+
+    suffix = "%2e%2e/%2e%2e/d.db/other/payload"
+    literal = root / "d.db/t" / suffix
+    literal.parent.mkdir(parents=True)
+    other = root / "d.db/other/payload"
+    other.write_bytes(b"keep")
+    table = catalog.get_table("d.t")
+    for io, path in ((catalog.file_io(), catalog.get_table_path("d.t")), (table.file_io(), table.location())):
+        literal.write_bytes(b"literal")
+        with io.new_input_stream(f"{path}/{suffix}") as stream:
+            assert stream.read() == b"literal"
+        with io.new_output_stream(f"{path}/{suffix}") as stream:
+            stream.write(b"written")
+        assert literal.read_bytes() == b"written"
+        assert other.read_bytes() == b"keep"
+
+
+def test_file_uri_warehouse_does_not_match_sibling(tmp_path, branch_tables):
+    main, _, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": (tmp_path / "with space").as_uri()})
+    sibling = str(tmp_path / "with space2" / "d.db" / "t")
+    table = catalog.table_from_resolved_schema("d.t", sibling, main.schema_json())
+    assert table.location() == sibling
+
+
+@pytest.mark.parametrize("warehouse", ["file:///", "file:////"])
+def test_file_uri_root_preserves_separator(branch_tables, warehouse):
+    main, _, _ = branch_tables
+    catalog = PaimonCatalog({"warehouse": warehouse})
+    assert catalog.get_table_path("d.t#one") == "file:///d.db/t%23one"
+    assert catalog.file_io().exists(Path(main.location()).as_uri())
+    assert catalog.file_io().exists(Path(main.location()).as_uri().replace("file:///", "file://localhost/"))
+    table = catalog.table_from_resolved_schema("d.t#one", "/d.db/t#one", main.schema_json())
+    assert table.location() == "file:///d.db/t%23one"
+
+
+def test_relative_file_uri_rejects_invalid_utf8():
+    with pytest.raises(ValueError, match="Invalid file URI"):
+        PaimonCatalog({"warehouse": "file:bad%FF"})
+    with pytest.raises(ValueError, match="Invalid file URI"):
+        Table.from_path("file:bad%FF")
+
+
 def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypatch):
     main, _, _ = branch_tables
     root = tmp_path / "with space"
@@ -1832,6 +2151,22 @@ def test_unpartitioned_bucket_paths_distinguish_buckets(tmp_path):
         assert parent.endswith(f"/bucket-{bucket}")
         assert table.bucket_path(partition, bucket, relative=True) == f"bucket-{bucket}"
         assert table.partition_spec(partition) == []
+
+
+@pytest.mark.parametrize("name", ["t", "t%20x"])
+def test_file_io_preserves_external_data_file_paths(tmp_path, name):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    external = (tmp_path / "elsewhere").as_uri()
+    ctx.sql(f"""CREATE TABLE paimon.default."{name}" (id INT) WITH ('bucket'='-1',
+        'data-file.external-paths'='{external}', 'data-file.external-paths.strategy'='round-robin')""")
+    ctx.sql(f'INSERT INTO paimon.default."{name}" VALUES (1)')
+    table = PaimonCatalog({"warehouse": tmp_path.as_uri()}).get_table(("default", name))
+    split, = table.new_read_builder().new_scan().plan().splits()
+    file, = split.data_files()
+    assert file.external_path is not None
+    assert table.file_io().exists(file.external_path)
+    assert len(table.file_io().read_ranges([(file.external_path, 0, 1)])[0]) == 1
 
 
 def test_split_preserves_primary_key_bounds(tmp_path):

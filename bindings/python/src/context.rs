@@ -170,10 +170,16 @@ fn complete_jindo_options_with(
 }
 
 // Match PyArrowFileIO's legacy keys and prefix order when handing a table to Rust.
-fn complete_s3_options(options: &mut HashMap<String, String>) {
+fn complete_s3_options(options: &mut HashMap<String, String>, resolved: bool) {
     const PREFIXES: [&str; 4] = ["s3.", "s3a.", "fs.s3.", "fs.s3a."];
-    fn lookup(options: &HashMap<String, String>, names: &[&str]) -> Option<String> {
-        PREFIXES.iter().find_map(|prefix| {
+    // A merged REST configuration already has core's prefix and alias precedence.
+    const NATIVE: [&str; 3] = ["s3.", "s3a.", "fs.s3a."];
+    fn lookup(
+        options: &HashMap<String, String>,
+        prefixes: &[&str],
+        names: &[&str],
+    ) -> Option<String> {
+        prefixes.iter().find_map(|prefix| {
             names
                 .iter()
                 .find_map(|name| options.get(&format!("{prefix}{name}")).cloned())
@@ -201,12 +207,35 @@ fn complete_s3_options(options: &mut HashMap<String, String>) {
             ],
         ),
     ] {
-        if let Some(value) = options.remove(legacy).or_else(|| lookup(options, names)) {
+        let value = if resolved {
+            // Core understands session-token aliases, but security-token is
+            // specific to PyPaimon and still needs translation.
+            let native = if legacy == "fs.s3.securityToken" {
+                &["session-token", "session.token"][..]
+            } else {
+                names
+            };
+            if lookup(options, &NATIVE, native).is_some() {
+                continue;
+            }
+            lookup(options, &NATIVE, names).or_else(|| options.get(legacy).cloned())
+        } else {
+            options.remove(legacy)
+        };
+        if let Some(value) = value.or_else(|| lookup(options, &PREFIXES, names)) {
             options.insert(format!("s3.{}", names[0]), value);
         }
     }
-    // PyArrow enables path-style access if either spelling is enabled.
-    let flags = ["path-style-access", "path.style.access"].map(|name| lookup(options, &[name]));
+    // PyArrow enables either spelling. For REST, honor the effective native
+    // setting first, including an explicit false over a legacy true.
+    let names = ["path-style-access", "path.style.access"];
+    let native = names
+        .iter()
+        .find_map(|name| lookup(options, &NATIVE, &[name]));
+    let flags = match native {
+        Some(value) if resolved => [Some(value), None],
+        _ => names.map(|name| lookup(options, &PREFIXES, &[name])),
+    };
     if flags.iter().any(Option::is_some) {
         let enabled = flags.iter().flatten().any(|value| {
             matches!(
@@ -219,10 +248,21 @@ fn complete_s3_options(options: &mut HashMap<String, String>) {
 }
 
 pub(crate) fn complete_storage_options(
-    options: HashMap<String, String>,
+    mut options: HashMap<String, String>,
 ) -> HashMap<String, String> {
-    let mut options = crate::oss_cpp::complete_options(options);
-    complete_s3_options(&mut options);
+    complete_s3_options(&mut options, false);
+    complete_storage_libraries(options)
+}
+
+pub(crate) fn complete_rest_storage_options(
+    mut options: HashMap<String, String>,
+) -> HashMap<String, String> {
+    complete_s3_options(&mut options, true);
+    complete_storage_libraries(options)
+}
+
+fn complete_storage_libraries(options: HashMap<String, String>) -> HashMap<String, String> {
+    let options = crate::oss_cpp::complete_options(options);
     let library_path = std::env::var_os(JINDOSDK_LIBRARY_PATH);
     let home = std::env::var_os(JINDOSDK_HOME);
     complete_jindo_options_with(

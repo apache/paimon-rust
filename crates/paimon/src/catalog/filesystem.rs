@@ -652,6 +652,10 @@ impl Catalog for FileSystemCatalog {
             return Ok(());
         }
 
+        if from.database() != to.database() {
+            self.get_database(to.database()).await?;
+        }
+
         if self.table_exists(to).await? {
             return Err(Error::TableAlreadyExist {
                 full_name: to.full_name(),
@@ -3101,6 +3105,34 @@ mod tests {
 
         assert!(matches!(result, Err(Error::IdentifierInvalid { .. })));
         assert!(!escaped_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_rename_table_checks_source_before_target_database() {
+        let (_tmp, catalog) = create_test_catalog();
+        catalog
+            .create_database("db", false, HashMap::new())
+            .await
+            .unwrap();
+        let source = Identifier::new("db", "t");
+        let target = Identifier::new("missing", "t");
+        catalog.rename_table(&source, &target, true).await.unwrap();
+        assert!(matches!(
+            catalog.rename_table(&source, &target, false).await,
+            Err(Error::TableNotExist { .. })
+        ));
+
+        catalog
+            .create_table(&source, testing_schema(), false)
+            .await
+            .unwrap();
+        for ignore in [true, false] {
+            assert!(matches!(
+                catalog.rename_table(&source, &target, ignore).await,
+                Err(Error::DatabaseNotExist { .. })
+            ));
+        }
+        assert!(catalog.get_table(&source).await.is_ok());
     }
 
     #[tokio::test]

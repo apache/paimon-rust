@@ -30,7 +30,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
-use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
+use crate::catalog::{execute, resolved_table_identifier, validate_hive_scan, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -57,6 +57,15 @@ pub(crate) enum Origin {
     Path(Properties),
     Filesystem(Py<PaimonCatalog>),
     Rest(Py<PaimonCatalog>, bool),
+}
+
+impl Origin {
+    pub(crate) fn validate_scan(&self, schema: &TableSchema) -> PyResult<()> {
+        if matches!(self, Self::Filesystem(catalog) if catalog.get().as_hive().is_some()) {
+            validate_hive_scan(schema.options())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -221,7 +230,7 @@ impl PyTable {
                 .map_err(crate::error::to_catalog_py_err)?;
             return Ok(Self::from_catalog(table, catalog));
         }
-        let table = if let Some(hive) = owner.as_hive() {
+        let table = if let Some(hive) = owner.hive_for_scan()? {
             let io =
                 paimon::table::internal::hive_table_file_io(hive, &location).map_err(to_py_err)?;
             paimon::Table::from_resolved_schema(io, id, location, schema, branch)
@@ -268,13 +277,13 @@ impl PyTable {
         })
     }
 
-    fn with_table(&self, table: paimon::table::Table) -> PyResult<Self> {
-        if let Origin::Filesystem(catalog) = self.origin.as_ref() {
-            if catalog.get().as_hive().is_some() {
-                crate::catalog::validate_hive_scan(table.schema().options())?;
-            }
-        }
-        Ok(Self::from_native(Arc::new(table), self.origin.clone()))
+    fn with_table(&self, table: paimon::table::Table) -> Self {
+        Self::from_native(Arc::new(table), self.origin.clone())
+    }
+
+    fn checked(self) -> PyResult<Self> {
+        self.origin.validate_scan(self.source.schema())?;
+        Ok(self)
     }
 
     // Writers and committers share the same storage and resolved snapshot.
@@ -309,6 +318,24 @@ impl PyTable {
         Ok(changes)
     }
 
+    fn copy_view(
+        &self,
+        py: Python<'_>,
+        options: HashMap<String, Option<String>>,
+    ) -> PyResult<Self> {
+        let TableSource::Native(inner) = &self.source else {
+            return self.copy_without_time_travel(py, options);
+        };
+        let table = py
+            .detach(|| {
+                runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
+                    inner, options,
+                ))
+            })
+            .map_err(copy_error)?;
+        Ok(self.with_table(table))
+    }
+
     pub(crate) fn bind_view(
         &self,
         py: Python<'_>,
@@ -318,7 +345,7 @@ impl PyTable {
         // A copied FUSE view must first resolve the target branch's catalog identity.
         let switched = branch
             .filter(|name| *name != self.branch())
-            .map(|name| self.copy(py, HashMap::from([("branch".into(), Some(name.into()))])))
+            .map(|name| self.copy_view(py, HashMap::from([("branch".into(), Some(name.into()))])))
             .transpose()?;
         let base = switched.as_ref().unwrap_or(self);
         let resolved = schema_json
@@ -534,18 +561,44 @@ pub(crate) fn file_uri_path(location: String) -> PyResult<String> {
         return Ok(location);
     };
     if !path.starts_with('/') {
-        return Ok(percent_encoding::percent_decode_str(path)
-            .decode_utf8_lossy()
-            .into_owned());
+        return percent_encoding::percent_decode_str(path)
+            .decode_utf8()
+            .map(|value| value.into_owned())
+            .map_err(|_| PyValueError::new_err(format!("Invalid file URI: {location}")));
     }
     if !path.contains('%') {
         return Ok(location);
     }
-    url::Url::parse(&location)
+    // Core treats raw '#' and '?' in local warehouses as literal characters.
+    url::Url::parse(&location.replace('#', "%23").replace('?', "%3F"))
         .ok()
         .and_then(|url| url.to_file_path().ok())
         .and_then(|path| path.into_os_string().into_string().ok())
         .ok_or_else(|| PyValueError::new_err(format!("Invalid file URI: {location}")))
+}
+
+pub(crate) fn resolve_table_path(location: String) -> PyResult<String> {
+    let mut location = file_uri_path(location)?;
+    // Resolve local roots on the driver, before workers change directories.
+    let path = Path::new(&location);
+    if path.is_relative() && url::Url::parse(&location).is_err() {
+        // Resolve '..' lexically like os.path.abspath, even for missing/../table.
+        let mut root = std::env::current_dir()?;
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    root.pop();
+                }
+                part => root.push(part),
+            }
+        }
+        location = root
+            .into_os_string()
+            .into_string()
+            .map_err(|_| PyValueError::new_err("Table path is not valid UTF-8"))?;
+    }
+    Ok(location)
 }
 
 #[pymethods]
@@ -558,26 +611,7 @@ impl PyTable {
         location: String,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        let mut location = file_uri_path(location)?;
-        // Resolve local roots on the driver, before workers change directories.
-        let path = Path::new(&location);
-        if path.is_relative() && url::Url::parse(&location).is_err() {
-            // Resolve '..' lexically like os.path.abspath, even for missing/../table.
-            let mut root = std::env::current_dir()?;
-            for component in path.components() {
-                match component {
-                    Component::CurDir => {}
-                    Component::ParentDir => {
-                        root.pop();
-                    }
-                    part => root.push(part),
-                }
-            }
-            location = root
-                .into_os_string()
-                .into_string()
-                .map_err(|_| PyValueError::new_err("Table path is not valid UTF-8"))?;
-        }
+        let location = resolve_table_path(location)?;
         let options = options
             .map(crate::read::extract_options)
             .transpose()?
@@ -623,6 +657,7 @@ impl PyTable {
         branch: Option<&str>,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
+        let location = resolve_table_path(location)?;
         let (identifier, branch) = match (database, table) {
             (None, None) => (
                 Identifier::from_path(&location),
@@ -712,22 +747,12 @@ impl PyTable {
                 ))
             })
             .map_err(to_py_err)?;
-        self.with_table(table)
+        self.with_table(table).checked()
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
     fn copy(&self, py: Python<'_>, options: HashMap<String, Option<String>>) -> PyResult<Self> {
-        let TableSource::Native(inner) = &self.source else {
-            return self.copy_without_time_travel(py, options);
-        };
-        let table = py
-            .detach(|| {
-                runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
-                    inner, options,
-                ))
-            })
-            .map_err(copy_error)?;
-        self.with_table(table)
+        self.copy_view(py, options)?.checked()
     }
 
     /// Keep the resolved schema when editing scan options.
@@ -755,7 +780,7 @@ impl PyTable {
                 ))
             })
             .map_err(copy_error)?;
-        self.with_table(table)
+        self.with_table(table).checked()
     }
 
     /// The declared type, defaulting to TableType.TABLE for a file-store table.
@@ -795,8 +820,7 @@ impl PyTable {
 
     /// Share this table's storage, caches and credential provider.
     fn file_io(&self) -> PyResult<crate::file_io::PyFileIO> {
-        let io = paimon::table::internal::data_file_io(self.native()?);
-        Ok(crate::file_io::PyFileIO(io.clone()))
+        Ok(crate::file_io::PyFileIO::for_table(self.native()?))
     }
 
     pub(crate) fn location(&self) -> String {
@@ -854,7 +878,7 @@ impl PyTable {
     ) -> PyResult<Self> {
         let state =
             serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        Self::from_state(py, state, catalog)
+        Self::from_state(py, state, catalog)?.checked()
     }
 
     /// Reuse the captured table unless the worker's catalog or view changed.
@@ -877,8 +901,9 @@ impl PyTable {
         let base = restored.as_ref().unwrap_or(&table);
         let view = base.bind_view(py, branch, schema_json)?;
         drop(table);
+        // A branch switch or replacement schema may clear the source's scan options.
         match view.or(restored) {
-            Some(view) => Py::new(py, view),
+            Some(view) => Py::new(py, view.checked()?),
             None => Ok(slf),
         }
     }
@@ -896,7 +921,7 @@ impl PyTable {
     /// Refresh this branch's schema, retaining the current options and FileIO.
     fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
         let table = execute(py, self.native()?.copy_with_latest_schema())?;
-        self.with_table(table)
+        self.with_table(table).checked()
     }
 
     /// Get a version through the table's schema cache.
