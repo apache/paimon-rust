@@ -1059,22 +1059,40 @@ def test_index_captured_row_id_selections():
         assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
         reader = table.new_read_builder().with_projection(["name", "_ROW_ID"]).new_read()
         ids = pa.array([1, 3, 2, 0, 2]).slice(1)
-        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
+        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index.select(ids, exact=True), ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
-        assert list(reader.read_row_ids(index, ids.slice(0, 0), blob_parallelism=2)) == []
+        assert list(reader.read_row_ids(plan, ids.slice(0, 0), blob_parallelism=2)) == []
         with pytest.raises(ValueError, match="must be greater than zero"):
-            reader.read_row_ids(index, ids, blob_parallelism=0)
+            reader.read_row_ids(index.select(ids, exact=True), ids, blob_parallelism=0)
         with pytest.raises(KeyError, match="outside Dataset: 1"):
-            reader.read_row_ids(index, pa.array([0, 1]))
+            index.select(pa.array([0, 1]), exact=True)
         # The captured index contains row 0 but the reader can still filter it out.
         filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
                     .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
         with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
-            filtered.new_read().read_row_ids(index, pa.array([0, 2, 0]))
+            filtered.new_read().read_row_ids(plan, pa.array([0, 2, 0]))
         with pytest.raises(KeyError, match="outside Dataset: 9"):
-            reader.read_row_ids(index, pa.array([9, 9]))
-        with pytest.raises(ValueError, match="projection"):
-            builder.new_read().read_row_ids(index, ids)
+            index.select(pa.array([9, 9]), exact=True)
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
+            filtered.new_read().read_row_ids(plan, pa.array([9, 0, 1, 2, 9]))
+        for projected in (builder, table.new_read_builder().with_projection(["name"])):
+            read = projected.new_read()
+            expected = pa.RecordBatchReader.from_stream(read.read_arrow(plan)).schema
+            selected = pa.RecordBatchReader.from_stream(read.read_row_ids(index.select(ids, exact=True), ids)).read_all()
+            assert pa.RecordBatchReader.from_stream(read.read_row_ids(plan, ids)).read_all().equals(selected)
+            assert selected.schema.equals(expected, check_metadata=True)
+            assert selected["name"].to_pylist() == ["d", "c", "a", "c"]
+            assert read.read_row_ids(plan, ids.slice(0, 0)).schema.equals(expected)
+        with_kind = table.new_read_builder().with_projection(["id"]).with_include_row_kind(True).new_read()
+        selected = pa.RecordBatchReader.from_stream(with_kind.read_row_ids(index.select(ids, exact=True), ids)).read_all()
+        assert selected.column_names == ["rowkind", "id"]
+        assert selected["id"].to_pylist() == [4, 3, 1, 3]
+        explicit = table.new_read_builder().with_read_type(json.dumps({
+            "type": "ROW", "fields": [{"name": "_ROW_ID", "id": 42, "type": "BIGINT"}],
+        })).new_read()
+        batch = pa.RecordBatchReader.from_stream(explicit.read_row_ids(plan, ids)).read_all()
+        assert batch.column_names == ["_ROW_ID"]
+        assert batch.column(0).to_pylist() == ids.to_pylist()
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
         assert ids.equals(pa.array([3, 2, 0, 2]))
@@ -1135,22 +1153,25 @@ def test_indexed_read_checks_membership_before_opening_data_files(tmp_path):
     for path in files:
         path.rename(path.with_suffix(".hidden"))
     with pytest.raises(KeyError, match="outside Dataset: 9"):
-        builder.new_read().read_row_ids(index, pa.array([0, 9]))
+        index.select(pa.array([0, 9]), exact=True)
 
 
-def test_row_id_take_indices():
-    take = RowIdReadIndex.take_indices
-    found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
-    requested = pa.array([4, 2**63 - 1, 9, 4])
-    assert found.take(take(found, requested)).equals(requested)
-    empty = pa.array([], type=pa.int64())
-    assert take(empty, empty).equals(empty)
-    with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
-        take(pa.array([2]), pa.array([9, 0, 2, 9, 1, 0]))
+def test_row_id_gather_reads_only_the_supplied_plan(tmp_path):
+    table = _make_append_position_table(str(tmp_path), row_tracking=True)
+    builder = table.new_read_builder().with_projection(["id"])
+    plan = builder.new_scan().plan()
+    reader = builder.new_read()
+    ids = pa.array([0, 0])
+    index = RowIdReadIndex(plan)
+    with pytest.raises(TypeError):
+        reader.read_row_ids(index, ids)
+    with pytest.raises(ValueError, match="null"):
+        reader.read_row_ids(plan, pa.array([0, None]))
     with pytest.raises(RuntimeError, match="Duplicate"):
-        take(pa.array([4, 4]), pa.array([4]))
-    with pytest.raises(RuntimeError, match="Null"):
-        take(found, pa.array([4, None]))
+        reader.read_row_ids(Plan(plan.snapshot_id(), plan.splits() * 2), ids)
+    with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
+        reader.read_row_ids(plan[:0], ids)
+    assert pa.RecordBatchReader.from_stream(reader.read_row_ids(index.select(ids), ids)).read_all().num_rows == 2
 
 
 def test_with_row_ranges():
@@ -2166,6 +2187,14 @@ def test_preload_managed_blob_descriptors(tmp_path):
     builder = table.new_read_builder().with_projection(["payload", "caption", "_ROW_ID"])
     splits = builder.new_scan().plan().splits()[::-1]
     assert len(splits) == 2
+    all_columns = table.new_read_builder().new_read()
+    blob = table.new_read_builder().with_projection(["payload"]).new_read()
+    scalars = table.new_read_builder().with_projection(["caption"]).new_read()
+    for split in splits:
+        assert all_columns.raw_files(split) is None
+        assert blob.raw_files(split) is None
+        files = scalars.raw_files(split)
+        assert len(files) == 1 and files[0].file_format == "parquet"
     index = RowIdReadIndex(splits)
     read = builder.new_read()
     data = read.preload_blob_descriptors(index, 4096)
@@ -2192,6 +2221,10 @@ def test_preload_managed_blob_descriptors(tmp_path):
     empty = RowIdReadIndex([])
     assert only.preload_blob_descriptors(empty, 4096).num_rows == 0
     assert read.preload_blob_descriptors(empty, 4096).schema == data.schema
+    selected = table.new_read_builder().with_row_ranges([(0, 0), (2, 2)]).new_scan().plan()
+    for items in (selected, selected.splits()):
+        with pytest.raises(ValueError, match="managed BLOB"):
+            read.preload_blob_descriptors(RowIdReadIndex(items), 4096)
     for invalid in (table.new_read_builder().with_limit(1),
                     table.new_read_builder().with_projection(["id"]),
                     table.copy({"blob-as-descriptor": "true"}).new_read_builder()):
@@ -3675,3 +3708,199 @@ def test_plan_summary_distinguishes_unknown_counts_from_empty_plans(tmp_path):
     assert summary.file_count > 0
     assert summary.estimated_row_count is None
     assert summary.estimated_merged_row_count is None
+
+
+def test_split_raw_files_use_physical_format_and_projection(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.raw_files (id INT) WITH (
+        'row-tracking.enabled' = 'true', 'write-only' = 'true', 'file.format' = 'orc')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.raw_files")
+    for i, fmt in enumerate(("orc", "parquet")):
+        write = table.copy({"file.format": fmt}).new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch([pa.array([i], pa.int32())], names=["id"]))
+        write.new_commit().commit(writer.prepare_commit())
+    plan = table.new_read_builder().new_scan().plan()
+    read = table.new_read_builder().with_projection(["id"]).new_read()
+    files = [f for s in plan.splits() for f in s.convert_to_raw_files()]
+    assert [f.path for f in files] == [f.path for s in plan.splits() for f in read.raw_files(s)]
+    assert sorted(f.file_format for f in files) == ["orc", "parquet"]
+    row_ids = table.new_read_builder().with_projection(["_ROW_ID"]).new_read()
+    assert all(row_ids.raw_files(s) is None for s in plan.splits())
+    limited = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
+    assert limited and all(read.raw_files(s) is None for s in limited.splits())
+
+
+def test_raw_files_check_write_columns_after_projection_pruning(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.partial_files (id INT, name STRING, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true', 'write-only' = 'true')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.partial_files")
+    write = table.new_batch_write_builder()
+    writer = write.new_write().with_write_type(["id", "payload"])
+    writer.write_arrow(pa.record_batch([pa.array([1], pa.int32()), pa.array([b"a"], pa.large_binary())],
+                                       names=["id", "payload"]))
+    write.new_commit().commit(writer.prepare_commit())
+    plan = table.new_read_builder().with_projection(["id"]).new_scan().plan()
+    split, = plan.splits()
+    assert table.new_read_builder().with_projection(["name"]).new_read().raw_files(split) is None
+    assert len(table.new_read_builder().with_projection(["id"]).new_read().raw_files(split)) == 1
+
+
+def test_raw_file_projection_reuses_schema_but_checks_each_split(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    names = [f"col_{i}" for i in range(256)]
+    columns = ", ".join(f"{name} INT" for name in names)
+    ctx.sql(f"""CREATE TABLE paimon.db.wide ({columns}) WITH (
+        'row-tracking.enabled' = 'true', 'write-only' = 'true', 'file.format' = 'parquet')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.wide")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.record_batch([pa.array([1, 2], pa.int32())] * len(names), names=names))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    selected, = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan().splits()
+    reader = table.new_read_builder().with_projection(names[::-1]).new_read()
+    for source in (split, selected, split):
+        files = reader.raw_files(source)
+        if source is selected:
+            assert files is None
+        else:
+            assert [f.path for f in files] == [f.path for f in source.files()]
+
+
+def _raw_reader(table, *names):
+    return table.new_read_builder().with_projection(list(names)).new_read()
+
+
+def test_raw_files_cannot_recover_pruned_updates_from_the_base_file(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, name STRING) WITH (
+        'row-tracking.enabled'='true', 'data-evolution.enabled'='true', 'write-only'='true')""")
+    ctx.sql("INSERT INTO paimon.db.t (id, name) VALUES (1, 'old')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    write = table.new_batch_write_builder()
+    messages = write.new_update().update_by_arrow_with_row_id(pa.table({"_ROW_ID": [0], "name": ["new"]}))
+    write.new_commit().commit(messages)
+    split, = table.new_read_builder().with_projection(["id"]).new_scan().plan().splits()
+    assert len(split.files()) == 1
+    for source in (split, pickle.loads(pickle.dumps(split))):
+        assert _raw_reader(table, "id").raw_files(source)
+        assert _raw_reader(table, "name").raw_files(source) is None
+
+
+def test_raw_files_check_nested_updates_against_row_leaves(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    profile = dict(type="ROW", fields=[dict(id=2, name="age", type="INT"), dict(id=3, name="city", type="STRING")])
+    options = {"row-tracking.enabled": "true", "data-evolution.enabled": "true", "write-only": "true"}
+    schema = dict(fields=[dict(id=0, name="id", type="INT"), dict(id=1, name="profile", type=profile)],
+                  primaryKeys=[], partitionKeys=[], options=options)
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()),
+                                       "profile": pa.array([{"age": 20, "city": "Paris"}],
+                                                           pa.struct([("age", pa.int32()), ("city", pa.string())]))}))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    reader = _raw_reader(table, "profile")
+    assert reader.raw_files(split)
+    restore, (raw,) = split.__reduce__()
+    state = json.loads(raw)
+    # Model an update file aligned with the base but covering a single leaf.
+    state["data_files"].append(dict(state["data_files"][0], _WRITE_COLS=["profile.age"]))
+    updated = restore(json.dumps(state).encode())
+    assert reader.raw_files(updated) is None
+    assert len(_raw_reader(table, "id").raw_files(updated)) == 1
+
+
+def test_raw_files_require_physical_columns_in_partial_append_and_format_tables(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, name STRING, pt STRING) PARTITIONED BY (pt)")
+    table = catalog.get_table("db.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write().with_write_type(["id", "pt"])
+    writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()), "pt": ["a"]}))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    assert _raw_reader(table, "name").raw_files(split) is None
+    assert _raw_reader(table, "id").raw_files(split)
+    restore, (raw,) = split.__reduce__()
+    state = json.loads(raw)
+    state["data_files"][0]["_WRITE_COLS"] = ["id"]
+    assert _raw_reader(table, "pt").raw_files(restore(json.dumps(state).encode())) is None
+    ctx.sql("CREATE TABLE paimon.db.ft (id INT, pt STRING) PARTITIONED BY (pt) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.db.ft VALUES (1, 'a')")
+    table = catalog.get_table("db.ft")
+    split, = table.new_read_builder().new_scan().plan().splits()
+    assert _raw_reader(table, "pt").raw_files(split) is None
+
+
+@pytest.mark.parametrize("engine,dv", [("deduplicate", False), ("deduplicate", True), ("partial-update", False),
+                                       ("aggregation", False), ("sparse-update", False)])
+def test_raw_files_require_materialized_pk_rows(tmp_path, engine, dv):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    options = {"bucket": "1", "merge-engine": engine, "write-only": "true"}
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
+                  primaryKeys=["id"], partitionKeys=[], options=options)
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()), "v": pa.array([2], pa.int32())}))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    # A DV scan skips unmaterialized level-zero files. Exercise the reader
+    # independently with an existing split, as a worker does after transport.
+    reader = _raw_reader(table.copy({"deletion-vectors.enabled": "true"}) if dv else table, "v")
+    restore, (raw,) = split.__reduce__()
+    state = json.loads(raw)
+    state["raw_convertible"] = True
+    file = state["data_files"][0]
+    file["_LEVEL"] = 1
+    file["_DELETE_ROW_COUNT"] = 0
+    assert bool(reader.raw_files(restore(json.dumps(state).encode()))) == (engine == "deduplicate")
+    file["_DELETE_ROW_COUNT"] = None
+    assert reader.raw_files(restore(json.dumps(state).encode())) is None
+    if dv:
+        file["_DELETE_ROW_COUNT"] = 0
+        file["_LEVEL"] = 0
+        assert reader.raw_files(restore(json.dumps(state).encode())) is None
+
+
+@pytest.mark.parametrize("column", ["payload", "attrs"])
+def test_raw_files_reject_special_storage_only_for_selected_fields(tmp_path, column):
+    if column == "payload":
+        table = _make_variant_table_with_data(str(tmp_path))
+    else:
+        catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+        catalog.create_database("db")
+        mapping = dict(type="MAP", key="STRING NOT NULL", value="STRING")
+        options = {"file.format": "parquet", "fields.attrs.map.storage-layout": "shared-shredding"}
+        schema = dict(fields=[dict(id=0, name="id", type="INT"), dict(id=1, name="attrs", type=mapping)],
+                      primaryKeys=[], partitionKeys=[], options=options)
+        catalog.create_table("db.t", json.dumps(schema))
+        table = catalog.get_table("db.t")
+        write = table.new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()),
+                                           "attrs": pa.array([[("k", "v")]], pa.map_(pa.string(), pa.string()))}))
+        write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    assert _raw_reader(table, column).raw_files(split) is None
+    assert _raw_reader(table, "id").raw_files(split)

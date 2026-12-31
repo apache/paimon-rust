@@ -539,14 +539,24 @@ pub(in crate::io) async fn check_writes(backend: &str, options: HashMap<String, 
         state.lock().unwrap().files["/bucket/nested-other/file"],
         "keep"
     );
-    for key in ["table/./data", "table/a/../data"] {
-        assert!(op.write(key, "overwrite").await.is_err());
-        assert!(op.delete(key).await.is_err());
-        assert!(op.copy("table/data", key).await.is_err());
-        assert!(io
-            .copy_file(&format!("oss://bucket/{key}"), "oss://bucket/alias")
-            .await
-            .is_err());
+    // OpenDAL normalizes "." before a service sees the path. Check that
+    // spelling through FileIO and keep testing ".." at the backend too.
+    let parent = "table/a/../data";
+    assert!(op.write(parent, "overwrite").await.is_err());
+    assert!(op.delete(parent).await.is_err());
+    assert!(op.copy("table/data", parent).await.is_err());
+    for key in ["table/./data", parent] {
+        let alias = format!("oss://bucket/{key}");
+        let write = async {
+            io.new_output(&alias)?
+                .write(Bytes::from_static(b"overwrite"))
+                .await
+        }
+        .await;
+        assert!(write.is_err());
+        assert!(io.delete_file(&alias).await.is_err());
+        assert!(io.copy_file(path, &alias).await.is_err());
+        assert!(io.copy_file(&alias, "oss://bucket/alias").await.is_err());
     }
     assert!(!state.lock().unwrap().files.contains_key("/bucket/alias"));
     assert_eq!(state.lock().unwrap().files["/bucket/table/data"], "data");

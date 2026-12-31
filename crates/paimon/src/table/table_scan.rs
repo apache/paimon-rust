@@ -3889,6 +3889,13 @@ impl<'a> PaimonTableScan<'a> {
             return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
         }
 
+        #[cfg(feature = "internal-api")]
+        let file_columns = data_evolution_enabled.then(|| {
+            Arc::new(super::internal::SplitFileColumns::for_scan(
+                data_evolution_read_field_ids,
+            ))
+        });
+
         // Group by (partition, bucket), decomposing entries to avoid cloning partition.
         let (groups, bucket_count) = group_data_files_by_partition_bucket(entries);
         let mut stats_schema_cache = HashMap::new();
@@ -4209,6 +4216,10 @@ impl<'a> PaimonTableScan<'a> {
                     builder = builder.with_row_ranges(row_ranges);
                 }
                 let mut split = builder.build()?;
+                #[cfg(feature = "internal-api")]
+                {
+                    split.file_columns = file_columns.clone();
+                }
                 if positional_ranges.is_some() && self.is_streaming() {
                     let requested =
                         split_row_ranges_for_files(requested_row_ranges, split.data_files())?;

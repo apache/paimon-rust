@@ -263,10 +263,12 @@ fn build_jindo_operator(
         bucket: bucket.to_string(),
         file_only_stat,
     };
-    Operator::new(builder).map_err(|source| Error::IoUnexpected {
-        message: format!("Failed to initialize Jindo for OSS bucket '{bucket}'"),
-        source: Box::new(source),
-    })
+    Operator::new(builder)
+        .map(super::with_executor)
+        .map_err(|source| Error::IoUnexpected {
+            message: format!("Failed to initialize Jindo for OSS bucket '{bucket}'"),
+            source: Box::new(source),
+        })
 }
 
 #[derive(Default)]
@@ -318,11 +320,15 @@ impl Service for JindoService {
         self.info.clone()
     }
 
+    fn hints(&self) -> opendal::Hints {
+        // Jindo lists children only, so a simulated stat misses empty directories.
+        opendal::Hints::new()
+            .with_shared(true)
+            .with_dir_stat(!self.file_only_stat)
+    }
+
     fn capability(&self) -> Capability {
-        Capability {
-            delete_with_recursive: true,
-            ..oss_native::capability()
-        }
+        oss_native::capability().with_delete_with_recursive(true)
     }
 
     async fn create_dir(
@@ -1839,8 +1845,8 @@ mod tests {
             properties: HashMap::new(),
         };
         let operator = jindo_config_build(&config, "bucket").unwrap();
-        assert!(operator.info().capability().list);
-        assert!(operator.info().capability().write_with_if_not_exists);
+        assert!(operator.info().capability().list());
+        assert!(operator.info().capability().write_with_if_not_exists());
         // Never send a write through another service when Jindo is missing.
         assert_eq!(
             operator.write("key", "data").await.unwrap_err().kind(),

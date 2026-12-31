@@ -34,11 +34,27 @@ pub use storage::*;
     feature = "storage-oss",
     feature = "storage-s3"
 ))]
-fn with_http_transport(op: opendal::Operator, user_agent: &str) -> opendal::Operator {
-    use opendal::{HttpTransporter, OperationContext};
+fn with_executor(op: opendal::Operator) -> opendal::Operator {
+    // OpenDAL uses the operation executor for concurrent multipart writes
+    // and retry backoff, including native SDKs without an HTTP transport.
+    let context = op.context().with_executor(opendal::Executor::with(
+        opendal_executor_tokio::TokioExecutor::default(),
+    ));
+    op.with_context(context)
+}
 
-    let transport = HttpTransporter::new(user_agent::UserAgentTransport::new(user_agent));
-    op.with_context(OperationContext::new().with_http_transport(transport))
+#[cfg(any(
+    feature = "storage-azdls",
+    feature = "storage-cos",
+    feature = "storage-gcs",
+    feature = "storage-obs",
+    feature = "storage-oss",
+    feature = "storage-s3"
+))]
+fn with_http_transport(op: opendal::Operator, user_agent: &str) -> opendal::Operator {
+    let transport = opendal::HttpTransporter::new(user_agent::UserAgentTransport::new(user_agent));
+    let context = op.context().with_http_transport(transport);
+    with_executor(op.with_context(context))
 }
 
 #[cfg(any(
