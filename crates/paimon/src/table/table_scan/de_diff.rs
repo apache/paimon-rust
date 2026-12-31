@@ -334,10 +334,7 @@ async fn check_stable_row_ids(
     let manager = table.snapshot_manager();
     let mut current = after.clone();
     while current.id() > before.id() {
-        if current
-            .properties()
-            .is_some_and(|p| p.contains_key("row-id-reassign.plan"))
-        {
+        if has_row_id_reassignment_plan(&current) {
             return Err(unstable());
         }
         let previous = if current.id() == before.id() + 1 {
@@ -374,6 +371,19 @@ async fn check_stable_row_ids(
         current = previous;
     }
     Ok(())
+}
+
+/// Returns `true` only when this snapshot itself committed a row-ID
+/// reassignment plan, ignoring properties inherited by later snapshots such as
+/// manifest compaction. Matches Java `SerializationAssignment.planFile`.
+fn has_row_id_reassignment_plan(snapshot: &Snapshot) -> bool {
+    let Some(properties) = snapshot.properties() else {
+        return false;
+    };
+    properties.contains_key("row-id-reassign.plan")
+        && properties
+            .get("reassign-snapshot-id")
+            .is_some_and(|id| id == &snapshot.id().to_string())
 }
 
 fn restrict_groups(

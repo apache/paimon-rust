@@ -226,6 +226,7 @@ pub struct TableCommit {
     manifest_target_size: i64,
     manifest_merge_min_count: usize,
     manifest_full_compaction_threshold_size: i64,
+    manifest_merge_skip_on_write_only: bool,
     write_only: bool,
     manifest_read_parallelism: usize,
     manifest_sidecar_enabled: bool,
@@ -255,6 +256,7 @@ impl TableCommit {
         let manifest_merge_min_count = core_options.manifest_merge_min_count();
         let manifest_full_compaction_threshold_size =
             core_options.manifest_full_compaction_threshold_size();
+        let manifest_merge_skip_on_write_only = core_options.manifest_merge_skip_on_write_only();
         let write_only = core_options.write_only().unwrap_or(false);
         let manifest_read_parallelism =
             core_options
@@ -285,6 +287,7 @@ impl TableCommit {
             manifest_target_size,
             manifest_merge_min_count,
             manifest_full_compaction_threshold_size,
+            manifest_merge_skip_on_write_only,
             write_only,
             manifest_read_parallelism,
             manifest_sidecar_enabled,
@@ -1083,7 +1086,8 @@ impl TableCommit {
     /// manifests were compacted; returns `Ok(())` without committing when the
     /// table has no snapshot or no compaction is needed.
     ///
-    /// Explicit manifest compaction is not affected by `write-only`.
+    /// Explicit manifest compaction is not affected by `write-only` or
+    /// `manifest.merge.skip-on-write-only`.
     pub async fn compact_manifest(&self) -> Result<()> {
         if self.table.is_format_table() {
             return Err(crate::Error::Unsupported {
@@ -1220,6 +1224,7 @@ impl TableCommit {
                         .next_row_id(latest_snapshot.next_row_id())
                         .index_manifest(latest_snapshot.index_manifest().map(ToString::to_string))
                         .properties(latest_snapshot.properties().cloned())
+                        .refresh_state(latest_snapshot.refresh_state().cloned())
                         .build();
 
                     Ok(Some(snapshot))
@@ -1927,7 +1932,7 @@ impl TableCommit {
             vec![]
         };
 
-        let skip_for_write_only = self.write_only;
+        let skip_for_write_only = self.write_only && self.manifest_merge_skip_on_write_only;
         let reused = if skip_for_write_only {
             None
         } else {
@@ -1938,38 +1943,51 @@ impl TableCommit {
         };
         let skip_manifest_merge =
             skip_for_write_only || (reused.is_none() && retry_state.is_some());
-        let merge_after_manifests = if let Some(reused_manifests) = reused {
-            reused_manifests
-        } else if skip_manifest_merge {
-            merge_before_manifests.clone()
-        } else {
-            manifest_merger::merge(
-                self,
-                merge_before_manifests.clone(),
-                manifest_merger::ManifestMergeOptions {
-                    target_size: self.manifest_target_size,
-                    merge_min_count: self.manifest_merge_min_count,
-                    full_compaction_threshold_size: self.manifest_full_compaction_threshold_size,
-                    read_parallelism: self.manifest_read_parallelism,
-                },
-                created_files,
-            )
-            .await?
-        };
-        let manifest_merge_result =
-            (!skip_manifest_merge).then_some(manifest_merger::ManifestMergeResult {
-                merge_before: merge_before_manifests,
-                merge_after: merge_after_manifests.clone(),
-            });
 
         created_files.push(base_manifest_list_path.clone());
-        let base_manifest_list_size = ManifestList::write_with_size(
-            file_io,
-            &base_manifest_list_path,
-            &merge_after_manifests,
-            &self.manifest_compression,
-        )
-        .await?;
+        let (base_manifest_list_size, manifest_merge_result) = if skip_manifest_merge {
+            // Borrow directly without cloning `merge_before_manifests` on the skip path.
+            let size = ManifestList::write_with_size(
+                file_io,
+                &base_manifest_list_path,
+                &merge_before_manifests,
+                &self.manifest_compression,
+            )
+            .await?;
+            (size, None)
+        } else {
+            let merge_after_manifests = if let Some(reused_manifests) = reused {
+                reused_manifests
+            } else {
+                manifest_merger::merge(
+                    self,
+                    merge_before_manifests.clone(),
+                    manifest_merger::ManifestMergeOptions {
+                        target_size: self.manifest_target_size,
+                        merge_min_count: self.manifest_merge_min_count,
+                        full_compaction_threshold_size: self
+                            .manifest_full_compaction_threshold_size,
+                        read_parallelism: self.manifest_read_parallelism,
+                    },
+                    created_files,
+                )
+                .await?
+            };
+            let size = ManifestList::write_with_size(
+                file_io,
+                &base_manifest_list_path,
+                &merge_after_manifests,
+                &self.manifest_compression,
+            )
+            .await?;
+            (
+                size,
+                Some(manifest_merger::ManifestMergeResult {
+                    merge_before: merge_before_manifests,
+                    merge_after: merge_after_manifests,
+                }),
+            )
+        };
 
         // Calculate delta record count
         let mut delta_record_count: i64 = 0;

@@ -49,10 +49,11 @@ println!("Compacted {} files into {}", metrics.files_removed, metrics.files_adde
 
 Writers also run one synchronous compaction round after a successful data commit.
 `write-only` defaults to `false`; set it to `true` to skip automatic data
-compaction, automatic manifest compaction during commits, and declared global-index
+compaction, automatic manifest compaction during commits (unless
+`manifest.merge.skip-on-write-only=false`), and declared global-index
 maintenance, leaving compaction to a dedicated job (explicit
-`TableCommit::compact_manifest()` is not affected). The legacy `write.compaction-skip`
-alias is accepted, with `write-only` taking precedence. Automatic compaction uses the existing planner's
+`TableCommit::compact_manifest()` is not affected by either option). The legacy
+`write.compaction-skip` alias is accepted, with `write-only` taking precedence. Automatic compaction uses the existing planner's
 thresholds and selects eligible files from the latest snapshot on the same branch,
 restricted to the partitions and buckets changed by this write. It uses the current
 schema even when the writer retains a historical schema, including schemas resolved

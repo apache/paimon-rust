@@ -754,6 +754,7 @@ fn core_options_validate_manifest_compaction_options() {
         core.manifest_full_compaction_threshold_size(),
         16 * 1024 * 1024
     );
+    assert!(core.manifest_merge_skip_on_write_only());
     assert!(!core.write_only().unwrap());
     core.validate_commit_options().unwrap();
 
@@ -763,6 +764,7 @@ fn core_options_validate_manifest_compaction_options() {
             "manifest.full-compaction-threshold-size".into(),
             "4 mb".into(),
         ),
+        ("manifest.merge.skip-on-write-only".into(), "false".into()),
         ("write-only".into(), "true".into()),
         ("scan.manifest.parallelism".into(), "2".into()),
     ]);
@@ -772,6 +774,7 @@ fn core_options_validate_manifest_compaction_options() {
         valid_core.manifest_full_compaction_threshold_size(),
         4 * 1024 * 1024
     );
+    assert!(!valid_core.manifest_merge_skip_on_write_only());
     assert!(valid_core.write_only().unwrap());
     valid_core.validate_commit_options().unwrap();
 
@@ -780,6 +783,7 @@ fn core_options_validate_manifest_compaction_options() {
         ("manifest.merge-min-count", "abc"),
         ("manifest.full-compaction-threshold-size", "0b"),
         ("manifest.full-compaction-threshold-size", "not-a-size"),
+        ("manifest.merge.skip-on-write-only", "maybe"),
         ("write-only", "maybe"),
         ("scan.manifest.parallelism", "0"),
         ("scan.manifest.parallelism", "bad"),
@@ -1264,4 +1268,272 @@ async fn full_compaction_prunes_multi_column_and_null_partitions() {
     let active = read_active_file_names(&file_io, path, &snap4).await;
     assert!(!active.contains("null-del.parquet"));
     assert_eq!(active.len(), 160);
+}
+
+/// Verify the interaction matrix between `write-only` and
+/// `manifest.merge.skip-on-write-only` (default `true` in Rust), plus
+/// independence of explicit `compact_manifest()`.
+#[tokio::test]
+async fn write_only_and_skip_on_write_only_matrix() {
+    let cases = [
+        // (name, write_only, skip_on_write_only, expect_commit_merge)
+        ("write_only_default_skips", "true", None, false),
+        ("write_only_explicit_skip_true", "true", Some("true"), false),
+        (
+            "write_only_explicit_skip_false_merges",
+            "true",
+            Some("false"),
+            true,
+        ),
+        (
+            "non_write_only_explicit_skip_true_still_merges",
+            "false",
+            Some("true"),
+            true,
+        ),
+        ("non_write_only_default_merges", "false", None, true),
+    ];
+
+    for (name, write_only, skip_opt, expect_commit_merge) in cases {
+        let file_io = FileIO::from_url("memory://").unwrap().build().unwrap();
+        let path = format!("memory:/manifest-merge-matrix-{name}");
+        let mut opts = HashMap::from([
+            ("write-only".into(), write_only.into()),
+            ("manifest.merge-min-count".into(), "3".into()),
+            ("manifest.target-file-size".into(), "8 mb".into()),
+            // Keep synthetic DataFileMetas from triggering append data compaction when write-only=false.
+            ("target-file-size".into(), "10 b".into()),
+        ]);
+        if let Some(skip) = skip_opt {
+            opts.insert("manifest.merge.skip-on-write-only".into(), skip.into());
+        }
+        let table = unpartitioned_table(&file_io, &path, opts);
+        setup_table_dirs(&file_io, &path, &table).await;
+        let commit = TableCommit::new(table, "test-user".into());
+
+        // 4 small commits: commit 4 sees 3 existing manifests (>= merge-min-count=3).
+        for i in 0..4 {
+            commit
+                .commit(vec![CommitMessage::new(
+                    EMPTY_SERIALIZED_ROW.to_vec(),
+                    0,
+                    vec![test_data_file(&format!("f{i}.parquet"), 1)],
+                )])
+                .await
+                .unwrap();
+        }
+
+        let sm = SnapshotManager::new(file_io.clone(), path.clone());
+        let snap4 = sm.get_latest_snapshot().await.unwrap().unwrap();
+        let base4 = read_base_manifests(&file_io, &path, &snap4).await;
+        if expect_commit_merge {
+            assert_eq!(base4.len(), 1, "{name}: expected commit-time merge");
+            assert_eq!(base4[0].num_added_files(), 3, "{name}");
+        } else {
+            assert_eq!(base4.len(), 3, "{name}: expected commit-time merge skipped");
+            // Explicit compact_manifest() must still compact regardless of both options.
+            commit.compact_manifest().await.unwrap();
+            let snap5 = sm.get_latest_snapshot().await.unwrap().unwrap();
+            assert_eq!(snap5.commit_kind(), &CommitKind::COMPACT, "{name}");
+            let base5 = read_base_manifests(&file_io, &path, &snap5).await;
+            assert_eq!(
+                base5.len(),
+                1,
+                "{name}: explicit compact_manifest must merge"
+            );
+            assert_eq!(base5[0].num_added_files(), 4, "{name}");
+        }
+    }
+}
+
+/// Regression: `compact_manifest()` must preserve `refresh_state` (e.g.
+/// materialized table source snapshot IDs) on the new COMPACT snapshot.
+#[tokio::test]
+async fn compact_manifest_preserves_refresh_state() {
+    let file_io = FileIO::from_url("memory://").unwrap().build().unwrap();
+    let path = "memory:/compact-manifest-refresh-state";
+    let table = unpartitioned_table(
+        &file_io,
+        path,
+        HashMap::from([("write-only".into(), "true".into())]),
+    );
+    setup_table_dirs(&file_io, path, &table).await;
+    let commit = TableCommit::new(table, "test-user".into());
+
+    for i in 0..2 {
+        commit
+            .commit(vec![CommitMessage::new(
+                EMPTY_SERIALIZED_ROW.to_vec(),
+                0,
+                vec![test_data_file(&format!("f{i}.parquet"), 5)],
+            )])
+            .await
+            .unwrap();
+    }
+
+    let sm = SnapshotManager::new(file_io.clone(), path.to_string());
+    let snap2 = sm.get_latest_snapshot().await.unwrap().unwrap();
+    let expected_refresh_state = crate::spec::RefreshState {
+        source_snapshots: HashMap::from([("db.orders".into(), 42)]),
+    };
+    let snap2_with_refresh = Snapshot::builder()
+        .version(snap2.version())
+        .uuid(snap2.uuid().map(ToString::to_string))
+        .id(snap2.id())
+        .schema_id(snap2.schema_id())
+        .base_manifest_list(snap2.base_manifest_list().to_string())
+        .base_manifest_list_size(snap2.base_manifest_list_size())
+        .delta_manifest_list(snap2.delta_manifest_list().to_string())
+        .delta_manifest_list_size(snap2.delta_manifest_list_size())
+        .commit_user(snap2.commit_user().to_string())
+        .commit_identifier(snap2.commit_identifier())
+        .commit_kind(snap2.commit_kind().clone())
+        .time_millis(snap2.time_millis())
+        .total_record_count(snap2.total_record_count())
+        .delta_record_count(snap2.delta_record_count())
+        .refresh_state(Some(expected_refresh_state.clone()))
+        .build();
+    file_io
+        .new_output(&sm.snapshot_path(snap2.id()))
+        .unwrap()
+        .write(serde_json::to_vec(&snap2_with_refresh).unwrap().into())
+        .await
+        .unwrap();
+
+    commit.compact_manifest().await.unwrap();
+    let snap3 = sm.get_latest_snapshot().await.unwrap().unwrap();
+    assert_eq!(snap3.id(), 3);
+    assert_eq!(snap3.commit_kind(), &CommitKind::COMPACT);
+    assert_eq!(snap3.refresh_state(), Some(&expected_refresh_state));
+}
+
+/// Regression: When `compact_manifest()` inherits snapshot properties
+/// containing `row-id-reassign.plan` from an earlier reassignment snapshot,
+/// Data Evolution `DIFF` must inspect `reassign-snapshot-id` and only treat
+/// the snapshot that committed the plan as a reassignment.
+#[tokio::test]
+async fn de_diff_allows_inherited_row_id_reassignment_plan_after_manifest_compaction() {
+    let file_io = FileIO::from_url("memory://").unwrap().build().unwrap();
+    let path = "memory:/de-diff-inherited-reassign-plan";
+    let table = unpartitioned_table(
+        &file_io,
+        path,
+        HashMap::from([
+            ("write-only".into(), "true".into()),
+            ("row-tracking.enabled".into(), "true".into()),
+            ("data-evolution.enabled".into(), "true".into()),
+        ]),
+    );
+    setup_table_dirs(&file_io, path, &table).await;
+    let commit = TableCommit::new(table.clone(), "test-user".into());
+
+    let row_tracked_file = |name: &str, rows: i64| {
+        let mut f = test_data_file(name, rows);
+        f.file_source = Some(0); // FileSource::Append
+        f
+    };
+
+    // Snapshots 1 & 2: normal appends.
+    for i in 1..=2 {
+        commit
+            .commit(vec![CommitMessage::new(
+                EMPTY_SERIALIZED_ROW.to_vec(),
+                0,
+                vec![row_tracked_file(&format!("f{i}.parquet"), 5)],
+            )])
+            .await
+            .unwrap();
+    }
+
+    // Snapshot 3: simulate a Java row-ID reassignment recording its plan on snapshot 3.
+    let reassign_props = HashMap::from([
+        (
+            "row-id-reassign.plan".to_string(),
+            "snapshot-3-test.reassign-plan".to_string(),
+        ),
+        ("reassign-snapshot-id".to_string(), "3".to_string()),
+    ]);
+    commit
+        .clone()
+        .with_snapshot_properties(reassign_props.clone())
+        .commit(vec![CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.to_vec(),
+            0,
+            vec![row_tracked_file("f3.parquet", 5)],
+        )])
+        .await
+        .unwrap();
+
+    // Snapshot 4: manifest compaction inherits snapshot 3's properties.
+    commit.compact_manifest().await.unwrap();
+    let sm = SnapshotManager::new(file_io.clone(), path.to_string());
+    let snap4 = sm.get_latest_snapshot().await.unwrap().unwrap();
+    assert_eq!(snap4.id(), 4);
+    assert_eq!(snap4.commit_kind(), &CommitKind::COMPACT);
+    assert_eq!(snap4.properties(), Some(&reassign_props));
+
+    // Snapshot 5: truncate table; Snapshot 6: append new rows.
+    commit.truncate_table().await.unwrap();
+    commit
+        .commit(vec![CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.to_vec(),
+            0,
+            vec![row_tracked_file("f6.parquet", 5)],
+        )])
+        .await
+        .unwrap();
+    assert_eq!(sm.get_latest_snapshot().await.unwrap().unwrap().id(), 6);
+
+    // DIFF 3 -> 6 must succeed because snapshot 4 only inherited snapshot 3's plan.
+    table
+        .new_read_builder()
+        .new_incremental_scan(crate::table::IncrementalScanMode::Diff, 3, 6)
+        .plan_combined()
+        .await
+        .unwrap();
+
+    // Conversely, if snapshot 4 itself is marked as the reassignment snapshot,
+    // DIFF 3 -> 6 must reject it.
+    let snap4_own_reassign = Snapshot::builder()
+        .version(snap4.version())
+        .uuid(snap4.uuid().map(ToString::to_string))
+        .id(snap4.id())
+        .schema_id(snap4.schema_id())
+        .base_manifest_list(snap4.base_manifest_list().to_string())
+        .base_manifest_list_size(snap4.base_manifest_list_size())
+        .delta_manifest_list(snap4.delta_manifest_list().to_string())
+        .delta_manifest_list_size(snap4.delta_manifest_list_size())
+        .commit_user(snap4.commit_user().to_string())
+        .commit_identifier(snap4.commit_identifier())
+        .commit_kind(snap4.commit_kind().clone())
+        .time_millis(snap4.time_millis())
+        .total_record_count(snap4.total_record_count())
+        .delta_record_count(snap4.delta_record_count())
+        .next_row_id(snap4.next_row_id())
+        .properties(Some(HashMap::from([
+            (
+                "row-id-reassign.plan".to_string(),
+                "snapshot-4-test.reassign-plan".to_string(),
+            ),
+            ("reassign-snapshot-id".to_string(), "4".to_string()),
+        ])))
+        .build();
+    file_io
+        .new_output(&sm.snapshot_path(snap4.id()))
+        .unwrap()
+        .write(serde_json::to_vec(&snap4_own_reassign).unwrap().into())
+        .await
+        .unwrap();
+
+    let err = table
+        .new_read_builder()
+        .new_incremental_scan(crate::table::IncrementalScanMode::Diff, 3, 6)
+        .plan_combined()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Cannot rule out row ID reassignment"),
+        "expected reassignment rejection, got {err}"
+    );
 }
