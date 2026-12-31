@@ -210,6 +210,7 @@ const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
 const DEFAULT_MANIFEST_TARGET_FILE_SIZE: i64 = 8 * 1024 * 1024;
 const DEFAULT_MANIFEST_MERGE_MIN_COUNT: usize = 30;
 const DEFAULT_MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE: i64 = 16 * 1024 * 1024;
+const DEFAULT_MANIFEST_MERGE_SKIP_ON_WRITE_ONLY: bool = true;
 const DEFAULT_PARTITION_DEFAULT_NAME: &str = "__DEFAULT_PARTITION__";
 const DEFAULT_CHANGELOG_FILE_PREFIX: &str = "changelog-";
 const DEFAULT_TARGET_FILE_SIZE: i64 = 256 * 1024 * 1024;
@@ -1987,11 +1988,14 @@ impl<'a> CoreOptions<'a> {
     /// Whether to skip automatic manifest merging during commit when `write-only` is true.
     ///
     /// Explicit `compact_manifest` is not affected.
-    /// Matches Java Paimon's `manifest.merge.skip-on-write-only` (default: false).
+    /// Defaults to `true` in `paimon-rust` so `write-only = true` clients skip
+    /// automatic manifest compaction by default (callers may still explicitly
+    /// set `manifest.merge.skip-on-write-only = false` to opt in).
     pub fn manifest_merge_skip_on_write_only(&self) -> bool {
         self.options
             .get(MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION)
-            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(DEFAULT_MANIFEST_MERGE_SKIP_ON_WRITE_ONLY)
     }
 
     /// Whether manifest block sidecars are read and written.

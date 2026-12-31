@@ -565,7 +565,7 @@ impl<'a> ManifestRollingWriter<'a> {
         self.buffered_entries.push(entry);
         self.record_count += 1;
 
-        if self.record_count % CHECK_ROLLING_RECORD_COUNT == 0
+        if self.record_count.is_multiple_of(CHECK_ROLLING_RECORD_COUNT)
             && writer.get_ref().len() >= self.target_size
         {
             self.roll().await?;

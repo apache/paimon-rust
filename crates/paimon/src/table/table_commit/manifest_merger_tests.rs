@@ -64,10 +64,14 @@ fn int_partition_bytes(value: i32) -> Vec<u8> {
 }
 
 fn partitioned_table(file_io: &FileIO, path: &str, mut options: HashMap<String, String>) -> Table {
-    // Disable automatic data-file compaction for metadata-only tests that use synthetic DataFileMetas.
+    // Disable automatic data-file compaction for metadata-only tests that use synthetic DataFileMetas,
+    // while explicitly keeping automatic manifest compaction enabled unless overridden.
     options
         .entry("write-only".into())
         .or_insert_with(|| "true".into());
+    options
+        .entry("manifest.merge.skip-on-write-only".into())
+        .or_insert_with(|| "false".into());
     let mut builder = Schema::builder()
         .column("pt", DataType::Int(IntType::new()))
         .column("id", DataType::Int(IntType::new()))
@@ -90,10 +94,14 @@ fn unpartitioned_table(
     path: &str,
     mut options: HashMap<String, String>,
 ) -> Table {
-    // Disable automatic data-file compaction for metadata-only tests that use synthetic DataFileMetas.
+    // Disable automatic data-file compaction for metadata-only tests that use synthetic DataFileMetas,
+    // while explicitly keeping automatic manifest compaction enabled unless overridden.
     options
         .entry("write-only".into())
         .or_insert_with(|| "true".into());
+    options
+        .entry("manifest.merge.skip-on-write-only".into())
+        .or_insert_with(|| "false".into());
     let mut builder = Schema::builder().column("id", DataType::Int(IntType::new()));
     for (k, v) in options {
         builder = builder.option(k, v);
@@ -742,7 +750,7 @@ fn core_options_validate_manifest_compaction_options() {
         core.manifest_full_compaction_threshold_size(),
         16 * 1024 * 1024
     );
-    assert!(!core.manifest_merge_skip_on_write_only());
+    assert!(core.manifest_merge_skip_on_write_only());
     core.validate_commit_options().unwrap();
 
     let valid_opts = HashMap::from([
@@ -751,7 +759,7 @@ fn core_options_validate_manifest_compaction_options() {
             "manifest.full-compaction-threshold-size".into(),
             "4 mb".into(),
         ),
-        ("manifest.merge.skip-on-write-only".into(), "true".into()),
+        ("manifest.merge.skip-on-write-only".into(), "false".into()),
         ("scan.manifest.parallelism".into(), "2".into()),
     ]);
     let valid_core = CoreOptions::new(&valid_opts);
@@ -760,7 +768,7 @@ fn core_options_validate_manifest_compaction_options() {
         valid_core.manifest_full_compaction_threshold_size(),
         4 * 1024 * 1024
     );
-    assert!(valid_core.manifest_merge_skip_on_write_only());
+    assert!(!valid_core.manifest_merge_skip_on_write_only());
     valid_core.validate_commit_options().unwrap();
 
     for (k, v) in [

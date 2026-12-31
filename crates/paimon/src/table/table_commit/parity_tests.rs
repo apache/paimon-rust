@@ -33,7 +33,10 @@ async fn small_manifests_merge_at_java_merge_min_count_threshold() {
     let table = test_table_with_options(
         &io,
         path,
-        HashMap::from([("manifest.target-file-size".into(), "8 mb".into())]),
+        HashMap::from([
+            ("manifest.target-file-size".into(), "8 mb".into()),
+            ("manifest.merge.skip-on-write-only".into(), "false".into()),
+        ]),
     );
     let commit = TableCommit::new(table, "test-user".into());
     let manifest_dir = format!("{path}/manifest");
@@ -113,12 +116,13 @@ async fn write_only_skip_option_defers_commit_merge_but_not_explicit_compact() {
     let io = test_file_io();
     let path = "memory:/write-only-skip-manifest-merge";
     setup_dirs(&io, path).await;
+    // With default `manifest.merge.skip-on-write-only = true`, setting
+    // `write-only = true` alone skips automatic manifest compaction during commit.
     let table = test_table_with_options(
         &io,
         path,
         HashMap::from([
             ("write-only".into(), "true".into()),
-            ("manifest.merge.skip-on-write-only".into(), "true".into()),
             ("manifest.merge-min-count".into(), "3".into()),
             ("manifest.target-file-size".into(), "8 mb".into()),
         ]),
