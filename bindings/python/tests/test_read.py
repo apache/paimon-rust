@@ -171,6 +171,21 @@ def test_merge_execution_resolves_aliased_row_id_once():
         assert deleted.to_pylist() == [{"rid": 7}]
 
 
+@pytest.mark.parametrize("name", ["t.rid", "t._ROW_ID", "_ROW_ID"])
+def test_merge_execution_rejects_duplicate_action_ids(name):
+    from pypaimon_rust import MergeBatchExecution, WhenMatched
+
+    field = pa.field(name, pa.int64())
+    row_id = pa.field(name.removeprefix("t."), pa.int64())
+    clauses = [WhenMatched.delete()]
+    with pytest.raises(ValueError, match="ambiguous"):
+        MergeBatchExecution.for_deletes(pa.schema([field, field]), clauses, output_schema=pa.schema([row_id]))
+    with pytest.raises(ValueError, match="ambiguous"):
+        MergeBatchExecution.for_updates(pa.schema([field]), pa.schema([row_id, row_id]), clauses)
+    with pytest.raises(ValueError, match="_ROW_ID"):
+        MergeBatchExecution.for_updates(pa.schema([field]), pa.schema([("v", pa.int32())]), clauses)
+
+
 def test_merge_plan_validates_references_at_planning_time():
     from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched
 

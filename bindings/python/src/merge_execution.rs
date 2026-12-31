@@ -55,6 +55,21 @@ struct MatchedInput {
     indices: Vec<usize>,
 }
 
+fn unique_row_id(schema: &Schema, name: &str) -> PyResult<Option<usize>> {
+    let mut matches = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name() == name);
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return Err(PyValueError::new_err(format!(
+            "Matched MERGE has ambiguous row ID field {name}"
+        )));
+    }
+    Ok(index)
+}
+
 impl MatchedInput {
     fn new(schema: &Schema, on_pairs: Vec<(String, String)>, row_id: &str) -> PyResult<Self> {
         let mut fields = schema.fields().to_vec();
@@ -74,21 +89,28 @@ impl MatchedInput {
             }
         }
         let qualified = format!("t.{row_id}");
-        if schema.column_with_name("_ROW_ID").is_some() {
-            if row_id != "_ROW_ID" || schema.column_with_name(&qualified).is_some() {
-                return Err(PyValueError::new_err(
-                    "Matched MERGE input has ambiguous _ROW_ID and t._ROW_ID fields",
-                ));
+        let canonical = unique_row_id(schema, "_ROW_ID")?;
+        let target = unique_row_id(schema, &qualified)?;
+        let index = match (canonical, target) {
+            (Some(index), None) if row_id == "_ROW_ID" => index,
+            (None, Some(index)) => index,
+            (None, None) => {
+                return Err(PyValueError::new_err(format!(
+                    "Matched MERGE batch needs {qualified}"
+                )))
             }
-        } else {
-            let index = schema.index_of(&qualified).map_err(|error| {
-                PyValueError::new_err(format!("Matched MERGE batch needs {qualified}: {error}"))
-            })?;
-            if schema.field(index).data_type() != &DataType::Int64 {
-                return Err(PyValueError::new_err(
-                    "Matched MERGE input needs an Int64 row ID",
-                ));
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Matched MERGE input has ambiguous _ROW_ID and {qualified} fields"
+                )))
             }
+        };
+        if schema.field(index).data_type() != &DataType::Int64 {
+            return Err(PyValueError::new_err(
+                "Matched MERGE input needs an Int64 _ROW_ID",
+            ));
+        }
+        if canonical.is_none() {
             fields.push(Arc::new(schema.field(index).clone().with_name("_ROW_ID")));
             indices.push(index);
         }
@@ -120,20 +142,22 @@ impl PyMergeBatchExecution {
     ) -> PyResult<Self> {
         // Resolve the physical row ID once. Keep the original joined field visible to
         // conditions and callbacks and expose the canonical action ID only to Core.
-        let row_id_index = (output != MergeActionOutput::Inserts)
-            .then(|| output_schema.index_of("_ROW_ID").unwrap_or(0));
-        let matched_input = row_id_index
-            .map(|index| {
-                let row_id = output_schema
-                    .fields()
-                    .get(index)
-                    .filter(|field| field.data_type() == &DataType::Int64)
-                    .ok_or_else(|| {
-                        PyValueError::new_err("Matched MERGE output needs an Int64 row ID")
-                    })?;
-                MatchedInput::new(&input_schema, on_pairs, row_id.name())
-            })
-            .transpose()?;
+        let (row_id_index, matched_input) = if output == MergeActionOutput::Inserts {
+            (None, None)
+        } else {
+            let row_id = output_schema
+                .column_with_name("_ROW_ID")
+                .map(|(_, field)| field)
+                .or_else(|| output_schema.fields().first().map(AsRef::as_ref))
+                .filter(|field| field.data_type() == &DataType::Int64)
+                .ok_or_else(|| {
+                    PyValueError::new_err("Matched MERGE output needs an Int64 _ROW_ID or alias")
+                })?;
+            (
+                unique_row_id(&output_schema, row_id.name())?,
+                Some(MatchedInput::new(&input_schema, on_pairs, row_id.name())?),
+            )
+        };
         let condition_schema = matched_input
             .as_ref()
             .map_or_else(|| input_schema.clone(), |input| input.schema.clone());
