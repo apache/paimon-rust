@@ -156,3 +156,12 @@ def variant_get(
     raise TypeError; malformed input and numeric overflow raise ValueError.
     """
     ...
+
+def variant_set(column: pyarrow.StructArray, updates: dict[str, pyarrow.Array]) -> pyarrow.StructArray:
+    """Replace paths or insert final object keys. A length-one array broadcasts."""
+    ...
+
+def variant_replace(column: pyarrow.StructArray, updates: dict[str, pyarrow.Array], *,
+                    strict: bool = False) -> pyarrow.StructArray:
+    """Replace exact existing paths. A length-one array broadcasts."""
+    ...
