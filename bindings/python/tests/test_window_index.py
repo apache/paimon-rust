@@ -100,3 +100,13 @@ def test_check_window_contiguity(orders, error):
     batch = pa.record_batch([[0, 0], orders, [1, 2]], names=["g", "t", "id"])
     with pytest.raises(ValueError, match=error):
         WindowIndex.plan(batch, (0, 0))
+
+
+def test_window_plan_preserves_unsigned_order():
+    first = 2**64 - 2
+    batch = pa.record_batch([["a", "a"], pa.array([first + 1, first], pa.uint64()), [6, 5]],
+                            names=["group", "step", "_ROW_ID"])
+    plan = WindowIndex.plan(batch, (-1, 0), boundary="drop")
+    assert plan.groups["order"].to_pylist() == [first]
+    assert plan.row_ids.to_pylist() == [5, 6]
+    assert plan.anchors["start"].to_pylist() == [1]
