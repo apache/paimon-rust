@@ -37,7 +37,6 @@ mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
 mod index_build;
-mod manifest;
 mod merge_execution;
 mod merge_into;
 mod merge_plan;
@@ -104,7 +103,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<file_io::PyPresignedBlob>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
-    m.add_class::<manifest::PyManifestFile>()?;
     m.add_class::<system_table::PySystemRead>()?;
     m.add_class::<index_build::PyGlobalIndexBuildBuilder>()?;
     m.add_class::<index_build::PyGlobalIndexBuildPlan>()?;

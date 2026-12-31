@@ -1617,29 +1617,15 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
     assert view.new_read_builder().new_scan().plan().snapshot_id() == 2
 
 
-def test_physical_manifest_readers(branch_tables):
+def test_manifest_metadata_and_file_plan_use_selected_snapshot(branch_tables):
     main, _, _ = branch_tables
-    snapshot = main.latest_snapshot()
-    manifest, = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
-    name = manifest.file_name
-    original = main.read_manifest(name)
-    stripped = main.read_manifest(name, drop_stats=True)
-    assert original and len(original) == len(stripped)
-    assert any(entry.file.value_stats.null_counts for entry in original)
-    for entry, projected in zip(original, stripped):
-        before, after = entry.file, projected.file
-        assert after.file_name == before.file_name
-        assert after.key_stats.min_values == before.key_stats.min_values
-        assert after.key_stats.max_values == before.key_stats.max_values
-        assert after.value_stats.null_counts == []
-        assert after.value_stats_cols == []
-        assert after.value_stats.fields == []
-        assert before.physical_columns == after.physical_columns
-        assert before.write_cols == after.write_cols
-    assert main.read_manifest(name)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
-    assert not main.read_manifest_list("")
-    with pytest.raises(ValueError, match="manifest file name"):
-        main.read_manifest("../other")
+    first = main.snapshots_by_id([1])[0]
+    manifests = main.new_system_read("manifests").with_snapshot(first).read()
+    assert manifests.column("num_added_files").to_pylist() == [1]
+    assert manifests.column("num_deleted_files").to_pylist() == [0]
+    entry, = main.new_read_builder().with_snapshot(first).with_full_scan().new_scan().plan_files().files()
+    assert entry.file.value_stats.null_counts
+    assert len(main.new_read_builder().new_scan().plan_files().files()) == 2
 
 
 def test_manifest_data_file_paths(tmp_path):
@@ -1726,23 +1712,17 @@ def test_manifest_data_file_paths_preserve_external_paths(tmp_path):
     assert table.data_file_paths([entry]) == [entry.file.external_path]
 
 
-def test_drop_stats_keeps_primary_key_bounds(tmp_path):
+def test_file_plan_preserves_primary_key_bounds(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("""CREATE TABLE paimon.default.t (id INT, v INT, PRIMARY KEY (id) NOT ENFORCED)
         WITH ('bucket'='1', 'write-only'='true')""")
     ctx.sql("INSERT INTO paimon.default.t VALUES (10, 100), (20, 200)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
-    name, = table.new_system_read("manifests").with_projection(["file_name"]).read().column(0).to_pylist()
-    full = table.read_manifest(name)[0].file
-    stripped = table.read_manifest(name, drop_stats=True)[0].file
-    assert full.min_key != full.max_key
-    assert (stripped.min_key, stripped.max_key) == (full.min_key, full.max_key)
-    assert stripped.key_stats.min_values == full.key_stats.min_values
-    assert stripped.key_stats.max_values == full.key_stats.max_values
-    assert stripped.key_stats.null_counts == full.key_stats.null_counts == [0]
-    assert stripped.value_stats.null_counts == []
-    assert stripped.value_stats_cols == []
+    entry, = table.new_read_builder().new_scan().plan_files().files()
+    assert entry.file.min_key != entry.file.max_key
+    assert entry.file.key_stats.min_values != entry.file.key_stats.max_values
+    assert entry.file.key_stats.null_counts == [0]
 
 
 def test_changelog_manager_uses_branch_and_java_hints(branch_tables):

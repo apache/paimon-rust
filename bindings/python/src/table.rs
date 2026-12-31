@@ -906,36 +906,6 @@ impl PyTable {
         }
     }
 
-    #[pyo3(signature = (name, size=None))]
-    fn read_manifest_list(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        size: Option<i64>,
-    ) -> PyResult<Vec<crate::manifest::PyManifestFile>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_manifest_list(self.native()?, name, size),
-        )?
-        .into_iter()
-        .map(crate::manifest::PyManifestFile)
-        .collect())
-    }
-
-    #[pyo3(signature = (name, *, drop_stats=false))]
-    fn read_manifest(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        drop_stats: bool,
-    ) -> PyResult<Vec<PyManifestEntry>> {
-        let table = self.native()?;
-        execute(py, async {
-            let entries = paimon::table::internal::read_manifest(table, name, drop_stats).await?;
-            crate::commit_callback::manifest_entries(table, entries).await
-        })
-    }
-
     fn data_file_paths(
         &self,
         py: Python<'_>,

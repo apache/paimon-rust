@@ -23,7 +23,7 @@
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
 mod manifest;
-pub use manifest::{read_manifest, read_manifest_list, FileColumns};
+pub use manifest::FileColumns;
 
 mod range_distribution;
 pub use range_distribution::{group_by_range, RangeGroup, RangeInput};
