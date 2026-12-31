@@ -765,6 +765,8 @@ def test_partition_filter_rejects_data_fields(table, batch):
     builder = table.new_batch_vector_search_builder() if batch else table.new_vector_search_builder()
     with pytest.raises(Exception, match='Partition filter'):
         builder.with_partition_filter({'method': 'equal', 'field': 'id', 'literals': [1]})
+    with pytest.raises(Exception, match='non-partition'):
+        builder.with_partition_filter({'method': 'alwaysFalse', 'field': 'id'})
     with pytest.raises(ValueError, match='missing'):
         builder.with_filter({'method': 'equal', 'field': 'missing', 'literals': [1]})
 

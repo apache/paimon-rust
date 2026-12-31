@@ -20,7 +20,7 @@
 use crate::error::to_py_err;
 use crate::full_text_search::PyFullTextSearchBuilder;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
 use crate::snapshot::PySnapshot;
 use crate::vector_search::PyVectorSearchBuilder;
 use paimon::spec::{Predicate, Snapshot};
@@ -390,7 +390,7 @@ impl PyHybridSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let filter = dict_to_partition_predicate(predicate, slf.table.schema())?;
         slf.builder()
             .with_partition_filter(filter.clone())
             .map_err(to_py_err)?;

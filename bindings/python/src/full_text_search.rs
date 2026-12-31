@@ -110,7 +110,7 @@ impl PyFullTextSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let filter = dict_to_partition_predicate(predicate, slf.table.schema())?;
         slf.inner.with_partition_filter(filter).map_err(to_py_err)?;
         Ok(slf)
     }

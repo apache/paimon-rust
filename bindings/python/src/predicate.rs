@@ -565,6 +565,9 @@ fn parse_predicate(
 
     match method.as_str() {
         "alwaysTrue" | "alwaysFalse" => {
+            if let Some(field) = node.get_item("field")? {
+                validate_field(source, &field.extract::<String>()?)?;
+            }
             ensure_no_literals(&method, node.get_item("literals")?)?;
             Ok(if method == "alwaysTrue" {
                 Predicate::AlwaysTrue
@@ -615,7 +618,7 @@ pub(crate) fn dict_to_table_predicate(
 }
 
 /// Validate each original field before IN/NOT IN or a compound expression
-/// can fold away its references. Constants have no fields to validate.
+/// can fold away its references. A folded constant may still name its original field.
 pub(crate) fn dict_to_partition_predicate(
     node: &Bound<'_, PyDict>,
     schema: &TableSchema,
@@ -625,6 +628,19 @@ pub(crate) fn dict_to_partition_predicate(
         schema.fields(),
         PredicateSource::Partition(schema.partition_keys()),
     )
+}
+
+fn validate_field(source: PredicateSource<'_>, field_name: &str) -> PyResult<bool> {
+    let case_sensitive = match source {
+        PredicateSource::Table { case_sensitive } => case_sensitive,
+        PredicateSource::Partition(keys) if !keys.iter().any(|key| key == field_name) => {
+            return Err(PyNotImplementedError::new_err(format!(
+                "Partition filter must reference only partition keys, got non-partition field '{field_name}'"
+            )));
+        }
+        PredicateSource::Partition(_) | PredicateSource::System => true,
+    };
+    Ok(case_sensitive)
 }
 
 /// Convert a single leaf dict (already known not to be `and`/`or`) into a
@@ -639,15 +655,7 @@ fn leaf_to_predicate(
         .get_item("field")?
         .ok_or_else(|| PyValueError::new_err(format!("'{method}' leaf requires 'field'")))?
         .extract()?;
-    let case_sensitive = match source {
-        PredicateSource::Table { case_sensitive } => case_sensitive,
-        PredicateSource::Partition(keys) if !keys.contains(&field_name) => {
-            return Err(PyNotImplementedError::new_err(format!(
-                "Partition filter references non-partition field '{field_name}'"
-            )));
-        }
-        PredicateSource::Partition(_) | PredicateSource::System => true,
-    };
+    let case_sensitive = validate_field(source, &field_name)?;
     let pb = PredicateBuilder::new_with_case_sensitive(fields, case_sensitive);
     let field = if let Some(path) = node.get_item("nested_path")? {
         let path = path.extract::<Vec<String>>()?;

@@ -31,7 +31,7 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -194,7 +194,7 @@ impl PyVectorSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = dict_to_partition_predicate(predicate, slf.table.schema())?;
         slf.inner
             .with_partition_filter(predicate)
             .map_err(to_py_err)?;
@@ -313,7 +313,7 @@ impl PyBatchVectorSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = dict_to_partition_predicate(predicate, slf.table.schema())?;
         slf.config
             .batch(&slf.table)
             .map_err(to_py_err)?
