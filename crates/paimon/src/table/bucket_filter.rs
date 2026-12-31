@@ -17,12 +17,14 @@
 
 //! Bucket and partition predicate extraction and bucket hash pruning.
 
+use crate::btree::key_serde::normalize_key_literal;
 use crate::spec::{
     eval_row, field_idx_to_partition_idx, BinaryRow, BucketFunctionType, CoreOptions, DataField,
     DataType, Datum, Predicate, PredicateOperator,
 };
 use crate::table::bucket_function::bucket_for_datums;
 use crate::table::Table;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -369,11 +371,16 @@ pub(super) fn compute_target_buckets(
     let mut buckets = HashSet::new();
     let mut combo: Vec<usize> = vec![0; num_keys];
     loop {
-        let datums: Vec<(Option<&Datum>, &DataType)> = (0..num_keys)
+        let values = (0..num_keys)
             .map(|i| {
                 let vals = field_candidates[i].as_ref().unwrap();
-                (Some(vals[combo[i]]), bucket_key_fields[i].data_type())
+                bucket_key_value(vals[combo[i]], bucket_key_fields[i].data_type())
             })
+            .collect::<Option<Vec<_>>>()?;
+        let datums: Vec<(Option<&Datum>, &DataType)> = values
+            .iter()
+            .zip(bucket_key_fields)
+            .map(|(value, field)| (Some(value.as_ref()), field.data_type()))
             .collect();
 
         let bucket = bucket_for_datums(&datums, bucket_function_type, total_buckets).ok()?;
@@ -401,6 +408,17 @@ pub(super) fn compute_target_buckets(
     } else {
         Some(buckets)
     }
+}
+
+/// Writers hash a decimal key in the column's precision and scale, so a literal
+/// must be converted to them first. A literal the column cannot hold exactly has
+/// no bucket: return `None` to keep every bucket and let the row filter reject it.
+fn bucket_key_value<'a>(value: &'a Datum, data_type: &DataType) -> Option<Cow<'a, Datum>> {
+    if !matches!(data_type, DataType::Decimal(_)) {
+        return Some(Cow::Borrowed(value));
+    }
+    let mut value = value.clone();
+    normalize_key_literal(&mut value, data_type).then_some(Cow::Owned(value))
 }
 
 fn collect_and_candidates<'a>(
@@ -482,7 +500,7 @@ mod tests {
     use crate::catalog::Identifier;
     use crate::io::FileIOBuilder;
     use crate::spec::{
-        BinaryRowBuilder, IntType, PredicateBuilder, Schema, TableSchema, VarCharType,
+        BinaryRowBuilder, DecimalType, IntType, PredicateBuilder, Schema, TableSchema, VarCharType,
     };
 
     fn fields() -> Vec<DataField> {
@@ -596,6 +614,67 @@ mod tests {
             buckets(&Predicate::and(vec![right, left]), &fields[..1]),
             expected
         );
+    }
+
+    #[test]
+    fn decimal_literals_are_hashed_in_the_column_type() {
+        let decimal = |unscaled: i64, precision, scale| {
+            Datum::decimal(
+                unscaled.into(),
+                &DecimalType::new(precision, scale).unwrap(),
+            )
+            .unwrap()
+        };
+        // Compact, variable-length and 256-bit layouts.
+        for precision in [10, 20, 40] {
+            for function in [BucketFunctionType::Default, BucketFunctionType::Hive] {
+                if precision == 40 && function == BucketFunctionType::Hive {
+                    continue;
+                }
+                let decimal_type = DataType::Decimal(DecimalType::new(precision, 2).unwrap());
+                let fields = [
+                    DataField::new(0, "k".into(), decimal_type),
+                    DataField::new(1, "b".into(), DataType::Int(IntType::new())),
+                ];
+                let pb = PredicateBuilder::new(&fields);
+                let targets = |values: Vec<Datum>| {
+                    let predicate = Predicate::and(vec![
+                        pb.is_in("k", values).unwrap(),
+                        pb.equal("b", Datum::Int(7)).unwrap(),
+                    ]);
+                    compute_target_buckets(&predicate, &fields, function, 1024)
+                };
+                for (stored, literals) in [
+                    (150, [(15, 10, 1), (1500, 10, 3), (150, 25, 2), (15, 40, 1)]),
+                    (
+                        -150,
+                        [(-15, 10, 1), (-1500, 10, 3), (-150, 25, 2), (-15, 40, 1)],
+                    ),
+                    (400, [(4, 1, 0), (4000, 10, 3), (400, 25, 2), (4, 40, 0)]),
+                    (0, [(0, 1, 0), (0, 10, 5), (0, 25, 2), (0, 40, 0)]),
+                ] {
+                    let expected = targets(vec![decimal(stored, precision, 2)]);
+                    assert_eq!(expected.as_ref().map(HashSet::len), Some(1));
+                    for (unscaled, literal_precision, scale) in literals {
+                        let literal = decimal(unscaled, literal_precision, scale);
+                        assert_eq!(targets(vec![literal.clone()]), expected, "{literal:?}");
+                    }
+                }
+                // 1.505 must not be rounded into the bucket of 1.51 or 1.50.
+                assert!(targets(vec![decimal(1505, 10, 3)]).is_none());
+                assert!(targets(vec![decimal(150, 10, 2), decimal(1505, 10, 3)]).is_none());
+            }
+        }
+        // 10^8 needs eleven digits in DECIMAL(10, 2).
+        let fields = [DataField::new(
+            0,
+            "k".into(),
+            DataType::Decimal(DecimalType::new(10, 2).unwrap()),
+        )];
+        let predicate = PredicateBuilder::new(&fields)
+            .equal("k", decimal(100_000_000, 10, 0))
+            .unwrap();
+        assert!(buckets(&predicate, &fields).is_none());
     }
 
     #[test]

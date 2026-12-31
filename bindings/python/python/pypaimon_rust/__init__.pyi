@@ -464,7 +464,9 @@ class MergeBatchExecution(Generic[_ActionResult]):
     a table; callers retain responsibility for joins and authorization.
     Matched input carries ``t._ROW_ID`` or ``_ROW_ID``, never both. Update
     output contains ``_ROW_ID`` and the requested target columns; delete output
-    contains only ``_ROW_ID``. Insert output uses the target schema.
+    contains only ``_ROW_ID``. For an aliased ID, put the Int64 alias first in
+    the output schema and supply ``t.<alias>`` in the input. Insert output uses
+    the target schema.
     """
     @staticmethod
     def for_matched(
@@ -483,7 +485,8 @@ class MergeBatchExecution(Generic[_ActionResult]):
     ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(
-        input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
+        input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched], *,
+        output_schema: Optional[pyarrow.Schema] = None, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]":
         """Keep all matched conditions; skip UPDATE assignment conversion and evaluation."""
         ...
@@ -830,7 +833,9 @@ class ReadBuilder:
     def with_row_ranges(
         self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array
     ) -> "ReadBuilder":
-        """Set inclusive ranges or flat Data Evolution row IDs. Empty selects no rows.
+        """Set inclusive ranges or flat row IDs for a row-tracked append table.
+
+        Ordinary and Data Evolution scans both accept Arrow IDs. Empty selects no rows.
 
         Flat IDs are sorted and merged, ignoring duplicates. Format tables are unsupported.
         """

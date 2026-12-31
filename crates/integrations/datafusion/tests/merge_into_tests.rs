@@ -1111,31 +1111,327 @@ async fn test_when_matched_delete_with_deletion_vectors() {
 }
 
 #[tokio::test]
-async fn test_rejects_multiple_when_matched() {
+async fn test_multiple_matched_disjoint_updates() {
+    let (_tmp, ctx) = setup_conditional_merge(false).await;
+    let rows = "SELECT id, name, value FROM paimon.test_db.target ORDER BY id";
+    let merge = "MERGE INTO paimon.test_db.target t USING paimon.test_db.src_conditional s
+                 ON t.id = s.id
+                 WHEN MATCHED AND s.version > t.value THEN UPDATE SET name = s.name
+                 WHEN MATCHED THEN UPDATE SET value = t.value + 1";
+    assert_eq!(common::dml_count(&ctx, merge).await, 3);
+    assert_eq!(
+        collect_rows_3col(&ctx, rows).await,
+        [
+            (1, "ALICE".into(), 10),
+            (2, "bob".into(), 21),
+            (3, "charlie".into(), 31),
+            (5, "eve".into(), 50)
+        ]
+    );
+
+    // Only the fallback fires. The first update's column must stay untouched.
+    let fallback = "MERGE INTO paimon.test_db.target t USING (SELECT 1 AS id) s ON t.id = s.id
+                    WHEN MATCHED AND s.id = 2 THEN UPDATE SET name = 'unused'
+                    WHEN MATCHED THEN UPDATE SET value = 99";
+    assert_eq!(common::dml_count(&ctx, fallback).await, 1);
+    assert_eq!(
+        collect_rows_3col(&ctx, rows).await[0],
+        (1, "ALICE".into(), 99)
+    );
+}
+
+#[tokio::test]
+async fn test_multiple_matched_global_index_checks_only_columns_updated_in_its_partition() {
+    for action in ["THROW_ERROR", "DROP_PARTITION_INDEX"] {
+        let (_tmp, ctx) = common::setup_sql_context().await;
+        common::exec(
+            &ctx,
+            &format!(
+                "CREATE TABLE paimon.test_db.target (id INT, name STRING, value INT, pt STRING)
+                 PARTITIONED BY (pt) WITH ('data-evolution.enabled' = 'true',
+                 'row-tracking.enabled' = 'true', 'global-index.enabled' = 'true',
+                 'global-index.column-update-action' = '{action}')"
+            ),
+        )
+        .await;
+        common::exec(
+            &ctx,
+            "INSERT INTO paimon.test_db.target (id, name, value, pt)
+             VALUES (1, 'alice', 10, 'a'), (2, 'bob', 20, 'b')",
+        )
+        .await;
+        common::exec(
+            &ctx,
+            "CALL sys.create_global_index(table => 'test_db.target', index_column => 'name',
+             index_type => 'btree', partitions => 'pt=b')",
+        )
+        .await;
+        let index = "SELECT file_name FROM paimon.test_db.`target$table_indexes`
+                     WHERE partition = '{b}' AND index_type = 'btree' AND index_field_name = 'name'";
+        assert_eq!(common::row_count(&ctx, index).await, 1);
+
+        let merge = "MERGE INTO paimon.test_db.target t USING (VALUES (1), (2)) s(id)
+                     ON t.id = s.id
+                     WHEN MATCHED AND t.pt = 'a' THEN UPDATE SET name = 'ALICE'
+                     WHEN MATCHED THEN UPDATE SET value = 22";
+        assert_eq!(common::dml_count(&ctx, merge).await, 2);
+        assert_eq!(common::row_count(&ctx, index).await, 1, "{action}");
+        let rows = "SELECT id, name, value FROM paimon.test_db.target ORDER BY id";
+        assert_eq!(
+            collect_rows_3col(&ctx, rows).await,
+            [(1, "ALICE".into(), 10), (2, "bob".into(), 22)]
+        );
+
+        let indexed_update = "MERGE INTO paimon.test_db.target t USING (SELECT 2 AS id) s
+                              ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'BOB'";
+        if action == "THROW_ERROR" {
+            assert_merge_error(&ctx, indexed_update, "globally indexed columns").await;
+            assert_eq!(common::row_count(&ctx, index).await, 1);
+        } else {
+            assert_eq!(common::dml_count(&ctx, indexed_update).await, 1);
+            assert_eq!(common::row_count(&ctx, index).await, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_multiple_matched_overlapping_updates_survive_compaction() {
     let (_tmp, catalog) = create_test_env();
-    let sql_context = create_sql_context(catalog.clone()).await;
-    setup_data_evolution_table(&sql_context, false).await;
-
-    sql_context
-        .sql("INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'alice', 10)")
-        .await
-        .unwrap()
-        .collect()
-        .await
-        .unwrap();
-
-    register_source(
-        &sql_context,
-        "CREATE TEMPORARY TABLE paimon.test_db.src_multi AS SELECT * FROM (VALUES (1, 'ALICE')) AS t(id, name)",
+    let ctx = create_sql_context(catalog.clone()).await;
+    common::exec(&ctx, "CREATE SCHEMA paimon.test_db").await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.target (id INT, name STRING, value INT)
+         WITH ('data-evolution.enabled' = 'true', 'row-tracking.enabled' = 'true',
+               'write-only' = 'true', 'compaction.min.file-num' = '2')",
     )
     .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.target (id, name, value)
+         VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30), (4, 'd', 40)",
+    )
+    .await;
+    let files = "SELECT * FROM paimon.test_db.`target$files`";
+    let rows = r#"SELECT id, name, value FROM paimon.test_db.target ORDER BY "_ROW_ID""#;
+    assert_eq!(common::row_count(&ctx, files).await, 1);
+    common::exec(&ctx, "SET datafusion.execution.batch_size = 1").await;
+    let merge = "MERGE INTO paimon.test_db.target t USING (VALUES (4), (1), (2), (3)) s(id)
+                 ON t.id = s.id
+                 WHEN MATCHED AND s.id % 2 = 1 THEN UPDATE SET name = upper(t.name), value = t.value + 1
+                 WHEN MATCHED THEN UPDATE SET value = t.value + 2, id = s.id + 10";
+    assert_eq!(common::dml_count(&ctx, merge).await, 4);
+    // One base file and one partial file each for name, value and id.
+    assert_eq!(common::row_count(&ctx, files).await, 4);
+    let table = catalog
+        .get_table(&Identifier::new("test_db", "target"))
+        .await
+        .unwrap();
+    let plan = table.new_read_builder().new_scan().plan().await.unwrap();
+    let mut data_files = plan
+        .splits()
+        .iter()
+        .flat_map(|s| s.data_files())
+        .collect::<Vec<_>>();
+    data_files.sort_by_key(|file| file.max_sequence_number);
+    let (base, partials) = data_files.split_first().unwrap();
+    assert!(base.write_cols.is_none());
+    assert!(base.first_row_id.is_some());
+    let sequence = partials[0].max_sequence_number;
+    assert!(sequence > base.max_sequence_number);
+    let mut columns = Vec::new();
+    for file in partials {
+        assert_eq!(file.first_row_id, base.first_row_id);
+        assert_eq!(file.max_sequence_number, sequence);
+        let written = file.write_cols.as_ref().unwrap();
+        assert_eq!(written.len(), 1);
+        columns.push(written[0].as_str());
+    }
+    columns.sort_unstable();
+    assert_eq!(columns, ["id", "name", "value"]);
+    assert_eq!(
+        collect_rows_3col(&ctx, rows).await,
+        [
+            (1, "A".into(), 11),
+            (12, "b".into(), 22),
+            (3, "C".into(), 31),
+            (14, "d".into(), 42)
+        ]
+    );
 
-    assert_merge_error(
-        &sql_context,
-        "MERGE INTO paimon.test_db.target t USING paimon.test_db.src_multi s ON t.id = s.id \
-         WHEN MATCHED AND t.id = 1 THEN UPDATE SET name = s.name \
-         WHEN MATCHED THEN UPDATE SET name = 'default'",
-        "Multiple WHEN MATCHED clauses are not yet supported",
+    let second = "MERGE INTO paimon.test_db.target t USING (VALUES (1), (14)) s(id)
+                  ON t.id = s.id
+                  WHEN MATCHED AND s.id = 1 THEN UPDATE SET name = lower(t.name), value = t.value + 5
+                  WHEN MATCHED THEN UPDATE SET value = t.value - 5, name = upper(t.name)";
+    assert_eq!(common::dml_count(&ctx, second).await, 2);
+    assert_eq!(common::row_count(&ctx, files).await, 5);
+    let expected = [
+        (1, "a".into(), 16),
+        (12, "b".into(), 22),
+        (3, "C".into(), 31),
+        (14, "D".into(), 37),
+    ];
+    assert_eq!(collect_rows_3col(&ctx, rows).await, expected);
+    common::exec(&ctx, "CALL sys.compact(table => 'test_db.target')").await;
+    assert_eq!(common::row_count(&ctx, files).await, 1);
+    assert_eq!(collect_rows_3col(&ctx, rows).await, expected);
+}
+
+#[tokio::test]
+async fn test_multiple_matched_cdc_commits_once() {
+    let (_tmp, catalog) = create_test_env();
+    let ctx = create_sql_context(catalog.clone()).await;
+    setup_data_evolution_table(&ctx, true).await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.target (id, name, value) VALUES (1, 'a', 10), (2, 'b', 20)",
+    )
+    .await;
+    let table = catalog
+        .get_table(&Identifier::new("test_db", "target"))
+        .await
+        .unwrap();
+    let snapshots = table.snapshot_manager();
+    let before = snapshots.get_latest_snapshot().await.unwrap().unwrap();
+    let ids = r#"SELECT "_ROW_ID", id FROM paimon.test_db.target ORDER BY id"#;
+    let original = collect_row_ids(&ctx, ids).await;
+    let merge = "MERGE INTO paimon.test_db.target t
+                 USING (VALUES (1, 'DELETE'), (2, 'UPDATE'), (3, 'INSERT')) s(id, op)
+                 ON t.id = s.id
+                 WHEN MATCHED AND s.op = 'DELETE' THEN DELETE
+                 WHEN MATCHED AND s.op = 'UPDATE' THEN UPDATE SET value = 22
+                 WHEN NOT MATCHED THEN INSERT (id, name, value) VALUES (s.id, 'c', 30)";
+    assert_eq!(common::dml_count(&ctx, merge).await, 3);
+    assert_eq!(
+        snapshots.get_latest_snapshot_id().await.unwrap(),
+        Some(before.id() + 1)
+    );
+    assert_eq!(
+        collect_row_ids(&ctx, ids).await,
+        [original[1], (before.next_row_id().unwrap(), 3)]
+    );
+    assert_eq!(
+        collect_rows_3col(
+            &ctx,
+            "SELECT id, name, value FROM paimon.test_db.target ORDER BY id"
+        )
+        .await,
+        [(2, "b".into(), 22), (3, "c".into(), 30)]
+    );
+}
+
+#[tokio::test]
+async fn test_multiple_matched_first_true_or_no_action() {
+    let (_tmp, ctx) = setup_conditional_merge(false).await;
+    let merge = "MERGE INTO paimon.test_db.target t USING paimon.test_db.src_conditional s
+                 ON t.id = s.id
+                 WHEN MATCHED AND s.version > t.value THEN UPDATE SET name = 'first'
+                 WHEN MATCHED AND s.version IS NOT NULL THEN UPDATE SET name = 'second'
+                 WHEN NOT MATCHED THEN INSERT (id, name, value) VALUES (s.id, s.name, 40)";
+    assert_eq!(common::dml_count(&ctx, merge).await, 3);
+    assert_eq!(
+        collect_rows_3col(
+            &ctx,
+            "SELECT id, name, value FROM paimon.test_db.target ORDER BY id"
+        )
+        .await,
+        [
+            (1, "first".into(), 10),
+            (2, "second".into(), 20),
+            (3, "charlie".into(), 30),
+            (4, "dave".into(), 40),
+            (5, "eve".into(), 50)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_multiple_matched_duplicates_count_only_selected_actions() {
+    let (_tmp, ctx) = setup_conditional_merge(true).await;
+    let source = "MERGE INTO paimon.test_db.target t
+                  USING (VALUES (1, 1), (1, 2), (4, 3)) s(id, flag) ON t.id = s.id";
+    let rows = "SELECT id, name, value FROM paimon.test_db.target ORDER BY id";
+    let before = collect_rows_3col(&ctx, rows).await;
+    for (first, second) in [
+        ("UPDATE SET name = 'new'", "UPDATE SET value = 99"),
+        ("UPDATE SET name = 'new'", "DELETE"),
+        ("DELETE", "DELETE"),
+    ] {
+        let sql = format!(
+            "{source} WHEN MATCHED AND s.flag = 1 THEN {first}
+             WHEN MATCHED THEN {second}
+             WHEN NOT MATCHED THEN INSERT (id, name, value) VALUES (s.id, 'new', 40)"
+        );
+        assert_merge_error(&ctx, &sql, "duplicate UPDATE/DELETE").await;
+        assert_eq!(collect_rows_3col(&ctx, rows).await, before);
+    }
+    let sql = format!(
+        "{source} WHEN MATCHED AND s.flag = 1 THEN UPDATE SET value = 99
+         WHEN MATCHED AND s.flag = 3 THEN DELETE"
+    );
+    assert_eq!(common::dml_count(&ctx, &sql).await, 1);
+    assert_eq!(
+        collect_rows_3col(&ctx, rows).await[0],
+        (1, "alice".into(), 99)
+    );
+}
+
+#[tokio::test]
+async fn test_multiple_matched_failure_does_not_publish_or_leave_staged_files() {
+    let (tmp, ctx) = common::setup_sql_context().await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.target (id INT, name STRING, value INT, pt STRING)
+         PARTITIONED BY (pt) WITH ('data-evolution.enabled' = 'true',
+         'row-tracking.enabled' = 'true', 'deletion-vectors.enabled' = 'true')",
+    )
+    .await;
+    common::exec(
+        &ctx,
+        "INSERT INTO paimon.test_db.target (id, name, value, pt)
+         VALUES (1, 'a', 10, 'a'), (2, 'b', 20, 'a'), (3, 'c', 30, 'a')",
+    )
+    .await;
+    // Block only the INSERT destination, after both updates and the delete are staged.
+    std::fs::write(
+        tmp.path().join("test_db.db/target/pt=b"),
+        b"blocked directory",
+    )
+    .unwrap();
+    let files = common::files_under(tmp.path());
+    let rows = "SELECT id, name, value FROM paimon.test_db.target ORDER BY id";
+    let before = collect_rows_3col(&ctx, rows).await;
+    for (value, error) in [("bad", "Cannot cast"), ("22", "Failed to create directory")] {
+        let sql = format!(
+            "MERGE INTO paimon.test_db.target t
+             USING (VALUES (1, 'new'), (2, '{value}'), (3, 'delete'), (4, 'insert')) s(id, v)
+             ON t.id = s.id
+             WHEN MATCHED AND s.id = 1 THEN UPDATE SET name = s.v
+             WHEN MATCHED AND s.id = 3 THEN DELETE
+             WHEN MATCHED THEN UPDATE SET value = CAST(s.v AS INT)
+             WHEN NOT MATCHED THEN INSERT (id, name, value, pt) VALUES (s.id, s.v, 40, 'b')"
+        );
+        assert_merge_error(&ctx, &sql, error).await;
+        assert_eq!(collect_rows_3col(&ctx, rows).await, before);
+        assert_eq!(common::files_under(tmp.path()), files);
+    }
+}
+
+async fn assert_merge_plan_error(ctx: &SQLContext, sql: &str, expected: &str) {
+    let df = ctx.sql(sql).await.unwrap();
+    let error = df.create_physical_plan().await.unwrap_err().to_string();
+    assert!(error.contains(expected), "{error}");
+}
+
+#[tokio::test]
+async fn test_multiple_matched_delete_requires_deletion_vectors() {
+    let (_tmp, ctx) = setup_conditional_merge(false).await;
+    assert_merge_plan_error(
+        &ctx,
+        "MERGE INTO paimon.test_db.target t USING paimon.test_db.src_conditional s ON t.id = s.id
+         WHEN MATCHED AND s.id = 1 THEN UPDATE SET name = s.name
+         WHEN MATCHED AND FALSE THEN DELETE",
+        "deletion-vectors.enabled",
     )
     .await;
 }
@@ -1175,9 +1471,10 @@ async fn test_rejects_partition_column_in_set() {
     )
     .await;
 
-    assert_merge_error(
+    assert_merge_plan_error(
         &sql_context,
         "MERGE INTO paimon.test_db.part_target t USING paimon.test_db.src_pt s ON t.id = s.id \
+         WHEN MATCHED AND s.id = 1 THEN UPDATE SET name = 'new' \
          WHEN MATCHED THEN UPDATE SET pt = s.pt",
         "Cannot update partition column",
     )

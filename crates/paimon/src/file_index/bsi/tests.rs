@@ -587,3 +587,221 @@ fn test_bsi_bigint_extremes_and_min_literal() {
         FileIndexResult::Remain,
     );
 }
+
+#[test]
+fn test_bsi_finer_timestamp_literals_fail_open() {
+    let cases = [
+        (
+            DataType::Timestamp(TimestampType::new(3).unwrap()),
+            [(-1_000, 0), (1_000, 0)],
+            Datum::Timestamp {
+                millis: -1_000,
+                nanos: 0,
+            },
+            Datum::Timestamp {
+                millis: -1_000,
+                nanos: 500_000,
+            },
+        ),
+        (
+            DataType::Timestamp(TimestampType::new(6).unwrap()),
+            [(-1, 999_000), (1_000, 123_000)],
+            Datum::Timestamp {
+                millis: -1,
+                nanos: 999_000,
+            },
+            Datum::Timestamp {
+                millis: -1,
+                nanos: 999_500,
+            },
+        ),
+        (
+            DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(3).unwrap()),
+            [(-1_000, 0), (1_000, 0)],
+            Datum::LocalZonedTimestamp {
+                millis: 1_000,
+                nanos: 0,
+            },
+            Datum::LocalZonedTimestamp {
+                millis: 1_000,
+                nanos: 1,
+            },
+        ),
+        (
+            DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(6).unwrap()),
+            [(-1, 999_000), (1_000, 123_000)],
+            Datum::LocalZonedTimestamp {
+                millis: 1_000,
+                nanos: 123_000,
+            },
+            Datum::LocalZonedTimestamp {
+                millis: 1_000,
+                nanos: 123_001,
+            },
+        ),
+    ];
+
+    for (data_type, rows, exact, finer) in cases {
+        let mut writer = BsiFileIndexWriter::try_new(data_type.clone(), &Options::new()).unwrap();
+        for (millis, nanos) in rows {
+            let datum = match &data_type {
+                DataType::Timestamp(_) => Datum::Timestamp { millis, nanos },
+                DataType::LocalZonedTimestamp(_) => Datum::LocalZonedTimestamp { millis, nanos },
+                _ => unreachable!(),
+            };
+            writer.write(Some(&datum)).unwrap();
+        }
+        writer.write(None).unwrap();
+        let reader =
+            BsiFileIndexReader::try_new(data_type.clone(), writer.serialized_bytes().unwrap())
+                .unwrap();
+
+        // Exact literals continue to prune accurately.
+        let expected_row = if matches!(
+            exact,
+            Datum::Timestamp { millis: m, .. } | Datum::LocalZonedTimestamp { millis: m, .. }
+                if m < 0
+        ) {
+            0
+        } else {
+            1
+        };
+        assert_eq!(
+            reader.evaluate(
+                "ts",
+                0,
+                &data_type,
+                PredicateOperator::Eq,
+                std::slice::from_ref(&exact),
+            ),
+            selection([expected_row])
+        );
+
+        // Finer literals must fail open for every value operator.
+        for operator in [
+            PredicateOperator::Eq,
+            PredicateOperator::NotEq,
+            PredicateOperator::Lt,
+            PredicateOperator::LtEq,
+            PredicateOperator::Gt,
+            PredicateOperator::GtEq,
+            PredicateOperator::In,
+            PredicateOperator::NotIn,
+        ] {
+            assert_eq!(
+                reader.evaluate("ts", 0, &data_type, operator, std::slice::from_ref(&finer)),
+                FileIndexResult::Remain,
+                "{data_type:?} {operator:?}"
+            );
+        }
+        for (operator, literals) in [
+            (PredicateOperator::In, [exact.clone(), finer.clone()]),
+            (PredicateOperator::NotIn, [exact.clone(), finer.clone()]),
+            (PredicateOperator::Between, [exact.clone(), finer.clone()]),
+            (PredicateOperator::Between, [finer, exact]),
+        ] {
+            assert_eq!(
+                reader.evaluate("ts", 0, &data_type, operator, &literals),
+                FileIndexResult::Remain
+            );
+        }
+    }
+
+    // TIMESTAMP(0) still prunes on exact millisecond literals (1.5s) and fails open on sub-ms nanos.
+    let ts0 = DataType::Timestamp(TimestampType::new(0).unwrap());
+    let mut ts0_writer = BsiFileIndexWriter::try_new(ts0.clone(), &Options::new()).unwrap();
+    for millis in [1_000, 2_000] {
+        ts0_writer
+            .write(Some(&Datum::Timestamp { millis, nanos: 0 }))
+            .unwrap();
+    }
+    let ts0_reader =
+        BsiFileIndexReader::try_new(ts0.clone(), ts0_writer.serialized_bytes().unwrap()).unwrap();
+    assert_eq!(
+        ts0_reader.evaluate(
+            "ts",
+            0,
+            &ts0,
+            PredicateOperator::Lt,
+            &[Datum::Timestamp {
+                millis: 1_500,
+                nanos: 0
+            }]
+        ),
+        selection([0])
+    );
+    assert_eq!(
+        ts0_reader.evaluate(
+            "ts",
+            0,
+            &ts0,
+            PredicateOperator::Lt,
+            &[Datum::Timestamp {
+                millis: 1_500,
+                nanos: 1
+            }]
+        ),
+        FileIndexResult::Remain
+    );
+
+    // LocalZonedTimestamp(9) fails open on value predicates while keeping null & empty-set checks exact.
+    let ltz9 = DataType::LocalZonedTimestamp(LocalZonedTimestampType::new(9).unwrap());
+    let mut ltz9_writer = BsiFileIndexWriter::try_new(ltz9.clone(), &Options::new()).unwrap();
+    ltz9_writer
+        .write(Some(&Datum::LocalZonedTimestamp {
+            millis: 1_000,
+            nanos: 123_456,
+        }))
+        .unwrap();
+    ltz9_writer.write(None).unwrap();
+    let ltz9_reader =
+        BsiFileIndexReader::try_new(ltz9.clone(), ltz9_writer.serialized_bytes().unwrap()).unwrap();
+    let ltz9_literal = Datum::LocalZonedTimestamp {
+        millis: 1_000,
+        nanos: 123_000,
+    };
+    for operator in [
+        PredicateOperator::Eq,
+        PredicateOperator::NotEq,
+        PredicateOperator::Lt,
+        PredicateOperator::In,
+        PredicateOperator::NotIn,
+    ] {
+        assert_eq!(
+            ltz9_reader.evaluate(
+                "ts",
+                0,
+                &ltz9,
+                operator,
+                std::slice::from_ref(&ltz9_literal)
+            ),
+            FileIndexResult::Remain
+        );
+    }
+    assert_eq!(
+        ltz9_reader.evaluate(
+            "ts",
+            0,
+            &ltz9,
+            PredicateOperator::Between,
+            &[ltz9_literal.clone(), ltz9_literal]
+        ),
+        FileIndexResult::Remain
+    );
+    assert_eq!(
+        ltz9_reader.evaluate("ts", 0, &ltz9, PredicateOperator::IsNull, &[]),
+        selection([1])
+    );
+    assert_eq!(
+        ltz9_reader.evaluate("ts", 0, &ltz9, PredicateOperator::IsNotNull, &[]),
+        selection([0])
+    );
+    assert_eq!(
+        ltz9_reader.evaluate("ts", 0, &ltz9, PredicateOperator::In, &[]),
+        selection([])
+    );
+    assert_eq!(
+        ltz9_reader.evaluate("ts", 0, &ltz9, PredicateOperator::NotIn, &[]),
+        selection([0])
+    );
+}

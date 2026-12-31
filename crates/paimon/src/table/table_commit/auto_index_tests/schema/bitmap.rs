@@ -264,11 +264,20 @@ async fn explicit_build_restores_legacy_bitmap_coverage() {
         Err(crate::Error::DataInvalid { message, .. }) if message.contains("coverage is incomplete")
     ));
     assert_eq!(build(&table, "bitmap", &["value"]).await, 1);
-    table
+    let lookup = table
         .new_read_builder()
         .new_indexed_lookup("value")
         .await
         .unwrap();
+    let plan = lookup.plan(vec![Datum::Int(10)]).await.unwrap();
+    assert_eq!(plan.splits().len(), 1);
+    assert_eq!(
+        plan.splits()[0].row_ranges(),
+        Some(&[crate::table::RowRange::new(0, 0)][..])
+    );
+    // The memory store cannot supply a schema modification time for a portable UUID.
+    #[cfg(feature = "internal-api")]
+    assert!(lookup.serialize().unwrap_err().to_string().contains("UUID"));
     let current = indexes(&table).await;
     assert_eq!(current.len(), 2);
     assert!(current.contains(&verified));

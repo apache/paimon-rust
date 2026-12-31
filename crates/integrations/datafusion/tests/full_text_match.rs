@@ -307,6 +307,51 @@ async fn setup_de_docs() -> (tempfile::TempDir, SQLContext) {
 }
 
 #[tokio::test]
+async fn sql_hybrid_search_preserves_match_analyzer() {
+    let (_tmp, ctx) = setup_de_docs().await;
+    // Keep all three hits so ranking cannot hide a mismatch on label.
+    let search = r#"hybrid_search(
+        'test_db.docs', array(),
+        array(named_struct('column', 'content', 'query', '{"match":{"query":"paimon"}}',
+                           'limit', 3, 'weight', 1.0)),
+        3, 'rrf')"#;
+    let sql = format!(
+        "SELECT id, MATCH_ANY(label, 'active') AS any_hit,
+                    MATCH_ALL(label, 'active') AS all_hit,
+                    MATCH_ANY(lower(label), 'active') AS derived_hit
+         FROM {search} ORDER BY id"
+    );
+    let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    datafusion::assert_batches_eq!(
+        [
+            "+----+---------+---------+-------------+",
+            "| id | any_hit | all_hit | derived_hit |",
+            "+----+---------+---------+-------------+",
+            "| 1  | false   | false   | true        |",
+            "| 2  | true    | true    | true        |",
+            "| 3  | true    | true    | true        |",
+            "+----+---------+---------+-------------+",
+        ],
+        &batches
+    );
+    assert_ids(
+        &ctx,
+        &format!("SELECT id FROM {search} WHERE MATCH_ANY(label, 'active')"),
+        &[2, 3],
+    )
+    .await;
+    assert_ids(
+        &ctx,
+        &format!(
+            "SELECT id FROM (SELECT id, label AS tag FROM {search}) hits
+             WHERE MATCH_ALL(tag, 'active')"
+        ),
+        &[2, 3],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn sql_full_text_search_applies_scalar_filters_before_ranking() {
     let (_tmp, ctx) = setup_de_docs().await;
     exec(

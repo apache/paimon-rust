@@ -22,7 +22,7 @@
 //! - **Append-only tables** (no PK, no deletion vectors): copy-on-write file rewriting
 //!   via [`paimon::table::CopyOnWriteMergeWriter`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -184,24 +184,12 @@ pub(crate) fn plan_merge(
     }
     let mut update_columns = Vec::new();
     let views = table.schema().core_options().blob_view_fields();
-    let mut matched_count = 0;
     for clause in &mut clauses {
-        match clause.kind {
-            MergeIntoClauseKind::NotMatchedBySource => {
-                return Err(DataFusionError::NotImplemented(format!(
-                    "WHEN NOT MATCHED BY SOURCE is not yet supported for {} MERGE INTO",
-                    if de { "data evolution" } else { "CoW" }
-                )));
-            }
-            MergeIntoClauseKind::Matched => {
-                if de && matched_count > 0 {
-                    return Err(DataFusionError::NotImplemented(
-                        "Multiple WHEN MATCHED clauses are not yet supported".into(),
-                    ));
-                }
-                matched_count += 1;
-            }
-            _ => {}
+        if clause.kind == MergeIntoClauseKind::NotMatchedBySource {
+            return Err(DataFusionError::NotImplemented(format!(
+                "WHEN NOT MATCHED BY SOURCE is not yet supported for {} MERGE INTO",
+                if de { "data evolution" } else { "CoW" }
+            )));
         }
         if let Some(predicate) = clause.predicate.take() {
             clause.predicate = Some(bind_expr(
@@ -279,6 +267,34 @@ pub(crate) fn plan_merge(
         execution_props: state.execution_props().clone(),
     };
     Ok(Arc::new(DataSinkExec::new(source, Arc::new(sink), None)))
+}
+
+/// Group DE update columns by the exact set of UPDATE clauses that assign them.
+/// Each writer receives only rows that assign all its columns, so omitted
+/// columns need no target-scan backfill and retain their physical BLOB references.
+fn de_update_groups(clauses: &[MergeIntoClause]) -> Vec<(Vec<usize>, Vec<String>)> {
+    let mut columns: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (index, clause) in clauses.iter().enumerate() {
+        if let MergeIntoAction::Update(assignments) = &clause.action {
+            for (name, _) in assignments {
+                if let Some((_, indices)) = columns.iter_mut().find(|(col, _)| *col == name) {
+                    indices.push(index);
+                } else {
+                    columns.push((name, vec![index]));
+                }
+            }
+        }
+    }
+
+    let mut groups: Vec<(Vec<usize>, Vec<String>)> = Vec::new();
+    for (name, indices) in columns {
+        if let Some((_, names)) = groups.iter_mut().find(|(key, _)| *key == indices) {
+            names.push(name.to_owned());
+        } else {
+            groups.push((indices, vec![name.to_owned()]));
+        }
+    }
+    groups
 }
 
 #[derive(Debug)]
@@ -505,32 +521,55 @@ impl PaimonMergeSink {
         // Evaluate and validate every action before staging files or publishing.
         let table_schema = paimon::arrow::build_target_arrow_schema(self.table.schema().fields())
             .map_err(to_datafusion_error)?;
+        let de_groups = if self.de {
+            de_update_groups(&self.clauses)
+        } else {
+            Vec::new()
+        };
+        let mut de_updates = vec![Vec::new(); de_groups.len()];
         let mut updates = Vec::new();
         let mut deletes = Vec::new();
         let mut inserts = Vec::new();
         let mut count = 0;
-        for (clause, batches) in self.clauses.iter().zip(selected) {
+        for (clause_idx, (clause, batches)) in self.clauses.iter().zip(selected).enumerate() {
             for batch in batches {
                 count += batch.num_rows() as u64;
                 match &clause.action {
-                    MergeIntoAction::Update(assignments) => {
-                        if self.de && assignments.is_empty() {
+                    MergeIntoAction::Update(assignments) if self.de => {
+                        if assignments.is_empty() {
                             continue;
                         }
+                        let row_id = batch
+                            .column_by_name(&column_name(self.target_len - 1, self.target_len))
+                            .unwrap();
+                        let mut evaluated = HashMap::with_capacity(assignments.len());
+                        for (name, expr) in assignments {
+                            let field = table_schema.field_with_name(name)?;
+                            let value =
+                                evaluate(&state, &schema, &batch, expr.clone(), field.data_type())?;
+                            evaluated.insert(name, (field, value));
+                        }
+                        for (group_idx, (indices, names)) in de_groups.iter().enumerate() {
+                            if !indices.contains(&clause_idx) {
+                                continue;
+                            }
+                            let mut fields =
+                                vec![Field::new("_ROW_ID", ArrowDataType::Int64, false)];
+                            let mut columns = vec![row_id.clone()];
+                            for name in names {
+                                let (field, value) = evaluated[name].clone();
+                                fields.push(field.clone());
+                                columns.push(value);
+                            }
+                            de_updates[group_idx].push(RecordBatch::try_new(
+                                Arc::new(Schema::new(fields)),
+                                columns,
+                            )?);
+                        }
+                    }
+                    MergeIntoAction::Update(assignments) => {
                         let mut fields = Vec::new();
                         let mut columns = Vec::new();
-                        if self.de {
-                            fields.push(Field::new("_ROW_ID", ArrowDataType::Int64, false));
-                            columns.push(
-                                batch
-                                    .column_by_name(&column_name(
-                                        self.target_len - 1,
-                                        self.target_len,
-                                    ))
-                                    .unwrap()
-                                    .clone(),
-                            );
-                        }
                         for name in &self.update_columns {
                             let target_index = table_schema.index_of(name)?;
                             let value = assignments
@@ -602,15 +641,18 @@ impl PaimonMergeSink {
                 writer.set_update_batches(updates.into_iter().map(|(_, values)| values).collect());
                 messages.extend(writer.prepare_commit().await.map_err(to_datafusion_error)?);
             } else {
-                if !updates.is_empty() {
+                for ((_, group_columns), batches) in de_groups.into_iter().zip(de_updates) {
+                    if batches.is_empty() {
+                        continue;
+                    }
                     let mut writer = wb
-                        .new_data_evolution_writer(self.update_columns.clone())
+                        .new_data_evolution_writer(group_columns)
                         .map_err(to_datafusion_error)?;
                     if let Some(snapshot) = read_snapshot.as_ref().and_then(|head| head.snapshot())
                     {
                         writer.pin_read_snapshot(snapshot.id());
                     }
-                    for (_, values) in updates {
+                    for values in batches {
                         writer
                             .add_matched_batch(values)
                             .map_err(to_datafusion_error)?;

@@ -48,7 +48,8 @@ pub struct IndexedLookup {
 /// Validated index manifest selection for one table snapshot. Contains no readers or grants.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct LookupState {
-    uuid: String,
+    #[cfg(feature = "internal-api")]
+    uuid: Option<String>,
     location: String,
     branch: String,
     snapshot: crate::spec::Snapshot,
@@ -153,7 +154,10 @@ impl LookupState {
             return Err(invalid("Lookup key index is stale"));
         }
         Ok(Self {
-            uuid: table.uuid().await?,
+            // Pin the identity at capture time for workers. Local lookups also
+            // work on stores that do not expose schema modification times.
+            #[cfg(feature = "internal-api")]
+            uuid: table.uuid().await.ok(),
             location: table.location().to_owned(),
             branch: table.branch().to_owned(),
             snapshot,
@@ -224,6 +228,9 @@ impl IndexedLookup {
     /// Capture metadata only. The receiving process supplies the serialized table handle.
     #[cfg(feature = "internal-api")]
     pub fn serialize(&self) -> Result<Vec<u8>> {
+        if self.state.uuid.is_none() {
+            return Err(invalid("Serializing a lookup requires a table UUID"));
+        }
         serde_json::to_vec(&self.state).map_err(|e| invalid(&e.to_string()))
     }
 
@@ -239,7 +246,7 @@ impl IndexedLookup {
             || state.branch != table.branch()
             || !schema.fields().contains(&state.field)
             || !core.global_index_enabled()
-            || state.uuid != table.uuid().await?
+            || state.uuid != Some(table.uuid().await?)
         {
             return Err(invalid("Lookup requires the original table and key"));
         }
