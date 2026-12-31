@@ -383,6 +383,28 @@ mod tests {
     use super::*;
     use base64::Engine;
 
+    #[test]
+    fn new_files_row_count_excludes_dedicated_column_files() {
+        use crate::table::table_read::tests::file;
+
+        let data_file = |name, row_count| DataFileMeta {
+            row_count,
+            ..file(name, 0, None)
+        };
+        let message = CommitMessage::new(
+            vec![],
+            0,
+            vec![
+                data_file("data-0.parquet", 4),
+                data_file("payload.blob", 10),
+                data_file("clip.video", 10),
+                data_file("embedding.vector.parquet", 10),
+                data_file("data-1.parquet", 6),
+            ],
+        );
+        assert_eq!(message.new_files_row_count(), 10);
+    }
+
     // Produced by Java CommitMessageSerializer v14 with BinaryRow.EMPTY_ROW,
     // bucket 3, checkFromSnapshot 7. The second message also has totalBuckets
     // 5 and one data-increment IndexFileMeta("I", "index", 9, 2).

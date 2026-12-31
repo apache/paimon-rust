@@ -466,6 +466,26 @@ def test_upsert_direct_inputs_and_last_row_across_chunks(tmp_path):
         {'id': 1, 'v': 4096}, {'id': 2, 'v': 4}]
 
 
+def test_blob_upsert_validates_keys_beyond_first_chunk_before_converting_payloads(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+
+    def rows():
+        # Converting the first 4096 rows early would fail on this non-binary value.
+        yield {'id': 0, 'payload': object()}
+        for i in range(1, 4096):
+            yield {'id': i, 'payload': b'ok'}
+        yield {'id': 4096.5, 'payload': b'ok'}
+
+    update = table.new_batch_write_builder().new_update()
+    with pytest.raises(NotImplementedError, match="upsert key 'id'"):
+        update.upsert_by_key(rows(), ['id'])
+
+
 def test_upsert_snapshots_reused_dicts_before_advancing_iterator(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
