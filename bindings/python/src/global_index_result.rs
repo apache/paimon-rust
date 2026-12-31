@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::bitmap::PyBitmap;
 use crate::error::to_py_err;
 use crate::read::{extract_splits, PySplit};
 use arrow::array::{Array, ArrayData, Float64Array, Int64Array, UInt64Array};
@@ -23,11 +24,14 @@ use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use futures::TryStreamExt;
 use paimon::table::GlobalIndexResult;
 use paimon::table::RowRange;
+use paimon::vector_search::ScoredRowIds;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 pub(crate) fn decode_bitmap(mut bytes: &[u8]) -> PyResult<roaring::RoaringTreemap> {
     let bitmap = roaring::RoaringTreemap::deserialize_from(&mut bytes)
@@ -40,13 +44,19 @@ pub(crate) fn decode_bitmap(mut bytes: &[u8]) -> PyResult<roaring::RoaringTreema
 
 type ResultPickle = (
     Py<PyAny>,
-    (Py<PyBytes>, Option<Py<PyGlobalIndexResult>>, i64),
+    (
+        Py<PyBytes>,
+        Option<Py<PyGlobalIndexResult>>,
+        i64,
+        Option<Py<PyBitmap>>,
+    ),
 );
 
 #[pyclass(name = "GlobalIndexResult", module = "pypaimon_rust", frozen)]
 pub struct PyGlobalIndexResult {
-    pub(crate) inner: GlobalIndexResult,
-    scores: std::sync::OnceLock<HashMap<u64, f32>>,
+    inner: GlobalIndexResult,
+    rows: OnceLock<Py<PyBitmap>>,
+    scores: OnceLock<HashMap<u64, f32>>,
     // Keep one original score getter, even across chained selections. Like Java,
     // offset shifts the current bitmap and looks scores up in source coordinates.
     source: Option<Py<Self>>,
@@ -57,7 +67,8 @@ impl PyGlobalIndexResult {
     pub(crate) fn new(inner: GlobalIndexResult) -> Self {
         Self {
             inner,
-            scores: Default::default(),
+            rows: OnceLock::new(),
+            scores: OnceLock::new(),
             source: None,
             offset: 0,
         }
@@ -74,6 +85,31 @@ impl PyGlobalIndexResult {
                 .collect()
         });
         Ok(move |id: u64| scores.get(&id.wrapping_sub_signed(self.offset)).copied())
+    }
+
+    // Keep the ranked vectors until the caller edits the shared bitmap.
+    pub(crate) fn current(
+        &self,
+        default_score: Option<f32>,
+    ) -> PyResult<Cow<'_, GlobalIndexResult>> {
+        let Some(rows) = self.rows.get() else {
+            return Ok(Cow::Borrowed(&self.inner));
+        };
+        rows.get()
+            .edited(|ids| {
+                let score = self.score_getter()?;
+                let size = ids.len() as usize;
+                let mut hits =
+                    ScoredRowIds::new(Vec::with_capacity(size), Vec::with_capacity(size));
+                for id in ids {
+                    hits.row_ids.push(id);
+                    hits.scores.push(score(id).or(default_score).ok_or_else(|| {
+                        PyValueError::new_err("Missing score for a selected search row.")
+                    })?);
+                }
+                Ok(Cow::Owned(self.inner.with_scored_row_ids(hits)))
+            })
+            .unwrap_or(Ok(Cow::Borrowed(&self.inner)))
     }
 
     fn derived(slf: &Bound<'_, Self>, inner: GlobalIndexResult, shift: i64) -> Self {
@@ -128,16 +164,22 @@ impl PyGlobalIndexResult {
     #[staticmethod]
     pub(crate) fn from_scored_row_ids(scores: HashMap<u64, f32>) -> Self {
         Self::new(GlobalIndexResult::from_scored_row_ids(
-            paimon::vector_search::ScoredRowIds::from_scored_map(scores),
+            ScoredRowIds::from_scored_map(scores),
         ))
     }
 
     #[staticmethod]
-    #[pyo3(signature = (state, source, offset))]
-    fn _restore(state: &[u8], source: Option<Py<Self>>, offset: i64) -> PyResult<Self> {
+    #[pyo3(signature = (state, source, offset, rows=None))]
+    fn _restore(
+        state: &[u8],
+        source: Option<Py<Self>>,
+        offset: i64,
+        rows: Option<Py<PyBitmap>>,
+    ) -> PyResult<Self> {
         let inner =
             serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self {
+            rows: rows.map(OnceLock::from).unwrap_or_default(),
             source,
             offset,
             ..Self::new(inner)
@@ -158,6 +200,7 @@ impl PyGlobalIndexResult {
                 PyBytes::new(slf.py(), &bytes).unbind(),
                 source,
                 current.offset,
+                current.rows.get().map(|r| r.clone_ref(slf.py())),
             ),
         ))
     }
@@ -165,14 +208,18 @@ impl PyGlobalIndexResult {
     /// Shared scan selection for a batch of scored queries.
     #[staticmethod]
     fn union_row_ids(results: Vec<PyRef<'_, Self>>) -> PyResult<Self> {
-        GlobalIndexResult::union_row_ids(results.iter().map(|r| &r.inner))
+        let selections = results
+            .iter()
+            .map(|r| r.current(None))
+            .collect::<PyResult<Vec<_>>>()?;
+        GlobalIndexResult::union_row_ids(selections.iter().map(|r| r.as_ref()))
             .map(Self::new)
             .map_err(to_py_err)
     }
 
     fn or_(&self, other: &Self) -> PyResult<Self> {
-        self.inner
-            .or(&other.inner)
+        self.current(None)?
+            .or(other.current(None)?.as_ref())
             .map(Self::new)
             .map_err(to_py_err)
     }
@@ -181,34 +228,17 @@ impl PyGlobalIndexResult {
         Ok(self.score_getter()?(row_id as u64))
     }
 
-    fn bitmap<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+    /// Mutable row IDs shared by all consumers of this result.
+    fn results(&self, py: Python<'_>) -> PyResult<Py<PyBitmap>> {
+        if let Some(rows) = self.rows.get() {
+            return Ok(rows.clone_ref(py));
+        }
         let hits = self.inner.row_ids().map_err(to_py_err)?;
-        let bitmap: roaring::RoaringTreemap = hits.row_ids.iter().copied().collect();
-        let mut bytes = Vec::with_capacity(bitmap.serialized_size());
-        bitmap.serialize_into(&mut bytes)?;
-        Ok(PyBytes::new(py, &bytes))
-    }
-
-    #[pyo3(signature=(bitmap, *, default_score=None))]
-    fn select_row_ids(
-        slf: &Bound<'_, Self>,
-        bitmap: &[u8],
-        default_score: Option<f32>,
-    ) -> PyResult<Self> {
-        let current = slf.get();
-        let ids = decode_bitmap(bitmap)?;
-        let score = current.score_getter()?;
-        let selected = current
-            .inner
-            .select_row_ids(&ids, |id| score(id).or(default_score))
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        // An explicit default can introduce hits with scores absent from the source.
-        // Make the completed selection the score source for subsequent operations.
-        Ok(if default_score.is_some() {
-            Self::new(selected)
-        } else {
-            Self::derived(slf, selected, 0)
-        })
+        let rows = Py::new(
+            py,
+            PyBitmap::from_ids(hits.row_ids.iter().copied().collect()),
+        )?;
+        Ok(self.rows.get_or_init(|| rows).clone_ref(py))
     }
 
     /// Align each result with a shared physical read. Limit precedes optional score ordering.
@@ -234,7 +264,8 @@ impl PyGlobalIndexResult {
         results
             .iter()
             .map(|result| {
-                let hits = result.inner.row_ids().map_err(to_py_err)?;
+                let current = result.current(None)?;
+                let hits = current.row_ids().map_err(to_py_err)?;
                 let mut selected: Vec<_> = hits
                     .row_ids
                     .iter()
@@ -262,7 +293,8 @@ impl PyGlobalIndexResult {
     /// Return metadata-only hits without passing through a Python bitmap.
     #[pyo3(signature = (*, sort_by_score=false))]
     fn scored_rows(&self, py: Python<'_>, sort_by_score: bool) -> PyResult<Selection> {
-        let hits = self.inner.row_ids().map_err(to_py_err)?;
+        let current = self.current(None)?;
+        let hits = current.row_ids().map_err(to_py_err)?;
         let mut rows = hits
             .row_ids
             .iter()
@@ -301,33 +333,33 @@ impl PyGlobalIndexResult {
     fn snapshot_id(&self) -> Option<i64> {
         self.inner.snapshot_id()
     }
-    fn new_read_builder(&self) -> PyGlobalIndexResultReadBuilder {
-        PyGlobalIndexResultReadBuilder {
-            result: self.inner.clone(),
+    fn new_read_builder(&self) -> PyResult<PyGlobalIndexResultReadBuilder> {
+        Ok(PyGlobalIndexResultReadBuilder {
+            result: self.current(None)?.into_owned(),
             projection: None,
-        }
+        })
     }
     fn __len__(&self) -> usize {
-        self.inner.len()
+        self.rows
+            .get()
+            .map_or_else(|| self.inner.len(), |r| r.get().len())
     }
     fn top_k(slf: &Bound<'_, Self>, k: usize) -> PyResult<Self> {
-        let current = slf.get();
-        let inner = slf
-            .py()
-            .detach(|| current.inner.top_k(k))
-            .map_err(to_py_err)?;
+        let current = slf.get().current(None)?;
+        let inner = slf.py().detach(|| current.top_k(k)).map_err(to_py_err)?;
         Ok(Self::derived(slf, inner, 0))
     }
     fn offset(slf: &Bound<'_, Self>, offset: i64) -> PyResult<Self> {
-        let current = slf.get();
+        let current = slf.get().current(None)?;
         let inner = slf
             .py()
-            .detach(|| current.inner.offset(offset))
+            .detach(|| current.offset(offset))
             .map_err(to_py_err)?;
         Ok(Self::derived(slf, inner, offset))
     }
     fn row_ids(&self) -> PyResult<HashMap<u64, f32>> {
-        let hits = self.inner.row_ids().map_err(to_py_err)?;
+        let current = self.current(None)?;
+        let hits = current.row_ids().map_err(to_py_err)?;
         Ok(hits
             .row_ids
             .iter()

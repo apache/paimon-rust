@@ -279,9 +279,10 @@ impl GlobalIndexResult {
         }
     }
 
-    fn with_selection(&self, selection: GlobalIndexSelection) -> Self {
+    /// Construct a scored selection at this result's snapshot, retaining its read context.
+    pub fn with_scored_row_ids(&self, hits: ScoredRowIds) -> Self {
         Self {
-            selection,
+            selection: GlobalIndexSelection::ScoredRowIds(hits),
             snapshot_id: self.snapshot_id,
             read_context: self.read_context.clone(),
         }
@@ -289,38 +290,12 @@ impl GlobalIndexResult {
 
     /// Shift scored IDs and retain the snapshot and read context for subsequent ranking.
     pub fn offset(&self, offset: i64) -> crate::Result<Self> {
-        Ok(self.with_selection(GlobalIndexSelection::ScoredRowIds(
-            self.row_ids()?.checked_offset(offset)?,
-        )))
+        Ok(self.with_scored_row_ids(self.row_ids()?.checked_offset(offset)?))
     }
 
     /// Keep the highest scoring global row IDs and their original read snapshot.
     pub fn top_k(&self, k: usize) -> crate::Result<Self> {
-        Ok(self.with_selection(GlobalIndexSelection::ScoredRowIds(self.row_ids()?.top_k(k))))
-    }
-
-    /// Replace the selected IDs while retaining their original scores and read snapshot.
-    pub fn select_row_ids(
-        &self,
-        ids: &roaring::RoaringTreemap,
-        score: impl Fn(u64) -> Option<f32>,
-    ) -> crate::Result<Self> {
-        self.row_ids()?;
-        let row_ids: Vec<_> = ids.iter().collect();
-        let scores = row_ids
-            .iter()
-            .map(|id| {
-                score(*id).ok_or_else(|| crate::Error::DataInvalid {
-                    message: "Missing score for a selected search row.".into(),
-                    source: None,
-                })
-            })
-            .collect::<crate::Result<_>>()?;
-        Ok(
-            self.with_selection(GlobalIndexSelection::ScoredRowIds(ScoredRowIds::new(
-                row_ids, scores,
-            ))),
-        )
+        Ok(self.with_scored_row_ids(self.row_ids()?.top_k(k)))
     }
 
     /// As in Java ScoredGlobalIndexResult.or, the left score wins for shared IDs.
@@ -336,7 +311,7 @@ impl GlobalIndexResult {
         }
         let hits = ScoredRowIds::from_scored_map(scores);
         Ok(if self.snapshot_id == other.snapshot_id {
-            self.with_selection(GlobalIndexSelection::ScoredRowIds(hits))
+            self.with_scored_row_ids(hits)
         } else {
             Self::from_scored_row_ids(hits)
         })

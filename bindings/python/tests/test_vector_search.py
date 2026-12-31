@@ -1094,16 +1094,21 @@ def test_top_k_retains_ranked_read_context(table):
     assert combined.row_ids() == found.row_ids()
     assert combined.score(-1) is None
     assert GlobalIndexResult.union_row_ids([found, best]).snapshot_id() == found.snapshot_id()
-    restored = combined.select_row_ids(best.bitmap())
-    assert restored.row_ids() == best.row_ids()
-    assert restored.snapshot_id() == found.snapshot_id()
+    selected = combined.results()
+    assert combined.results() is selected
+    selected.clear()
+    selected |= best.results()
+    assert combined.row_ids() == best.row_ids()
+    assert combined.snapshot_id() == found.snapshot_id()
+    assert pa.Table.from_batches(combined.new_read_builder().with_projection(["id"]).read()).num_rows == 1
     left = GlobalIndexResult.from_scored_row_ids({5: 0.25})
     right = GlobalIndexResult.from_scored_row_ids({5: 0.75, 6: 1.0})
     assert left.or_(right).score(5) == 0.25
     assert left.or_(right).score(6) == 1.0
     assert GlobalIndexResult.union_row_ids([left, found, found]).snapshot_id() is None
     with pytest.raises(ValueError, match="Missing score"):
-        left.select_row_ids(right.bitmap())
+        left.results().add(6)
+        left.row_ids()
     expected = _single(table).with_limit(1).execute()
     first = min(row_id for row_id, score in found.row_ids().items() if score == 1.0)
     assert best.row_ids() == expected.row_ids() == {first: 1.0}
@@ -1324,15 +1329,43 @@ def test_selection_uses_only_current_ids_for_offsets():
     import pickle
     hits = GlobalIndexResult.from_scored_row_ids({1: 1.0, 3: 0.75, (1 << 63) - 1: 0.25})
     best = hits.top_k(1).offset(3)
-    assert best.select_row_ids(best.bitmap()).row_ids() == {4: 1.0}
+    assert list(best.results()) == [4]
     restored = pickle.loads(pickle.dumps(best.offset(-2)))
-    selected = GlobalIndexResult.from_scored_row_ids({2: 0.0, 4: 0.0})
-    assert restored.select_row_ids(selected.bitmap()).row_ids() == {2: 1.0, 4: 0.75}
+    restored.results().add(4)
+    assert restored.row_ids() == {2: 1.0, 4: 0.75}
     assert restored.score(4) == 0.75
-    extra = GlobalIndexResult.from_scored_row_ids({2: 0.0, 7: 0.0})
-    filled = restored.select_row_ids(extra.bitmap(), default_score=0.0)
+    from pypaimon_rust import HybridSearchWeightedResult
+    restored.results().clear()
+    restored.results().add(2)
+    restored.results().add(7)
+    filled = HybridSearchWeightedResult(restored).result()
     assert filled.row_ids() == {2: 1.0, 7: 0.0}
     assert pickle.loads(pickle.dumps(filled.offset(-1))).score(6) == 0.0
+
+
+def test_shared_bitmap_edits_reach_all_scored_consumers():
+    import pickle
+    from pypaimon_rust import RoaringBitmap64
+
+    hits = GlobalIndexResult.from_scored_row_ids({2: 1.0, 3: 0.5, 4: 0.75})
+    rows = hits.results()
+    rows -= RoaringBitmap64([2])
+    assert hits.top_k(1).row_ids() == {4: 0.75}
+    assert len(GlobalIndexResult.union_row_ids([hits])) == 2
+    assert hits.or_(GlobalIndexResult.from_scored_row_ids({2: 0.25})).score(2) == 0.25
+    (positions, scores), = GlobalIndexResult.select_rows([hits], pa.array([2, 4, 3]))
+    assert positions.to_pylist() == [1, 2] and scores.to_pylist() == [0.75, 0.5]
+    restored, alias = pickle.loads(pickle.dumps((hits, rows)))
+    assert restored.results() is alias
+    assert restored.row_ids() == {3: 0.5, 4: 0.75}
+    alias.clear()
+    alias.add_range(2, 4)
+    assert alias.max() == 3 and alias.rank(2) == 1
+    assert restored.scored_rows()[0].to_pylist() == [2, 3]
+    assert restored.score(4) == 0.75
+    assert list(rows) == [3, 4]
+    rows -= rows
+    assert len(hits) == 0
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():
