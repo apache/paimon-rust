@@ -125,6 +125,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<vindex::PyScoredRowIds>()?;
     m.add_class::<vindex::PyVindexVectorGlobalIndexReader>()?;
     m.add_class::<vector_search::PyBatchVectorSearchBuilder>()?;
+    m.add_class::<search_task::PySearchTask>()?;
     m.add_class::<vector_search::PyVectorScan>()?;
     m.add_class::<vector_search::PyVectorScanPlan>()?;
     m.add_class::<search_plan::PyIndexFileMeta>()?;

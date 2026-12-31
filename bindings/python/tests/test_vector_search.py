@@ -102,28 +102,116 @@ def test_transport_captures_search_and_empty_snapshot(table, batch):
             assert result.score_getter()(row_id) == score
 
 
-def test_scheduler_binds_one_table_and_closes_after_worker_failure(table):
-    failure = RuntimeError('worker failed')
+def test_scheduler_receives_pickleable_sdk_tasks(table):
+    import pickle
+    from pypaimon_rust import SearchTask
+
+    calls = []
+
+    class Scheduler:
+        def map(self, tasks, *, ordered):
+            assert ordered and tasks
+            assert all(type(task) is SearchTask and not task.dependencies for task in tasks)
+            assert all(task.context is tasks[0].context for task in tasks)
+            copies = pickle.loads(pickle.dumps(tasks))
+            assert all(task.context is copies[0].context for task in copies)
+            calls.append(len(tasks))
+            for index, task in enumerate(copies):
+                operation = pickle.loads(pickle.dumps(task.operation))
+                value = operation(task.context, task.item)
+                assert value == task.execute()
+                yield index, value
+
+    search = _single(table)
+    plan = search.new_vector_search_scan().scan()
+    hits = search.new_vector_search_read().read_plan(plan, executor=Scheduler())
+    assert calls and hits.row_ids() == search.execute().row_ids()
+
+
+@pytest.mark.parametrize('mode', ['missing', 'ordinal', 'duplicate', 'decode', 'cleanup', 'cancel'])
+def test_scheduler_failure_closes_iterator_and_preserves_cause(table, mode):
+    from concurrent.futures import CancelledError
+
+    primary = CancelledError('cancelled by worker')
+    cleanup = RuntimeError('worker cleanup failed')
     closed = []
 
     class Scheduler:
-        def bind_search(self, source):
-            assert isinstance(source, Table)
-            return self.callback
+        def map(self, tasks, ordered):
+            self.tasks = tasks
+            return self
 
-    def run(context, tasks):
-        assert context and tasks
-        raise failure
+        def __iter__(self):
+            if mode == 'cancel':
+                raise primary
+            if mode == 'missing':
+                return
+            for i, task in enumerate(self.tasks):
+                value = b'invalid result' if mode == 'decode' else task.execute()
+                yield (i + 1 if mode == 'ordinal' else i), value
+            if mode == 'duplicate':
+                yield 0, value
 
-    scheduler = Scheduler()
-    scheduler.callback = run
-    run.close = lambda: closed.append(True)
+        def close(self):
+            closed.append(True)
+            if mode in ('cancel', 'decode', 'cleanup'):
+                raise cleanup
+
     search = _single(table)
     plan = search.new_vector_search_scan().scan()
-    with pytest.raises(RuntimeError) as caught:
-        search.new_vector_search_read().read_plan(plan, executor=scheduler)
-    assert caught.value is failure
+    with pytest.raises((ValueError, RuntimeError, CancelledError)) as caught:
+        search.new_vector_search_read().read_plan(plan, executor=Scheduler())
     assert closed == [True]
+    if mode == 'cancel':
+        assert caught.value is primary
+    elif mode == 'cleanup':
+        assert caught.value is cleanup
+    else:
+        assert caught.value is not cleanup
+        reasons = {'missing': 'count', 'ordinal': 'order', 'duplicate': 'order', 'decode': 'Invalid search task'}
+        assert reasons[mode] in str(caught.value)
+
+
+def test_hybrid_scheduler_keeps_first_worker_error_during_sibling_cancellation(table):
+    from concurrent.futures import CancelledError
+    from contextlib import contextmanager
+    from threading import Barrier, Event, Lock
+
+    failure = LookupError('worker could not read the index')
+    started = Barrier(2, timeout=10)
+    sibling_cancelled = Event()
+    lock = Lock()
+    events = []
+
+    class Scheduler:
+        @contextmanager
+        def cancellation_scope(self, event):
+            with lock:
+                events.append(event)
+            yield
+
+        def map(self, tasks, ordered):
+            if started.wait() == 0:
+                return FailedResults()
+            assert events[0].wait(10)
+            sibling_cancelled.set()
+            raise CancelledError('sibling cancelled')
+
+    class FailedResults:
+        def __iter__(self):
+            raise failure
+
+        def close(self):
+            assert sibling_cancelled.wait(10)
+            raise RuntimeError('late cleanup error')
+
+    builder = table.new_hybrid_search_builder().with_limit(2)
+    builder.add_vector_route('embedding', [1, 0], 2).add_vector_route('embedding', [0, 1], 2)
+    with pytest.raises(LookupError) as caught:
+        builder.execute(executor=Scheduler())
+    assert caught.value is failure
+    assert sibling_cancelled.wait(10)
+    assert all(event is events[0] for event in events)
 
 
 def _read_with_executor(table, search, plan, batch):

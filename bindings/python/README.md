@@ -125,11 +125,20 @@ splits and the original snapshot. For an unplanned list of splits, use
 `read(splits)` or `read_batch(splits)` on the reader.
 
 `read_plan`, `read_batch_plan` and hybrid `execute` accept an optional
-`executor`. A callback receives the shared context bytes and an ordered list
-of task payloads. It returns the results of `table.execute_search_task(task,
-context)` in input order. A reusable scheduler can implement
-`bind_search(table)` to create a dedicated callback per query. The SDK calls
-`close()` on this callback when the query finishes, including on failure.
+`executor`. A scheduler implements `map(tasks, ordered=True)`, runs each
+`SearchTask.execute()` on a worker and yields `(ordinal, result)` pairs in
+input order. Tasks are pickleable. A scheduler can store `task.context` once
+per batch and call `task.operation(context, task.item)` on each worker.
+
+The SDK shares one cancellation event across all routes of a query. A
+scheduler can observe this event in `cancellation_scope(event)` and return
+a query-specific view from `with_concurrency(self.concurrency)` to share
+capacity across concurrent searches. The SDK closes the result iterator and
+reports the first worker error.
+
+For lower-level integrations a callable executor receives shared context bytes
+and an ordered list of task payloads. It returns the results of
+`table.execute_search_task(task, context)` in input order.
 
 Data Evolution results expose scored global row IDs through `row_ids()`. PK
 results expose physical positions and Java-compatible scored split bytes;

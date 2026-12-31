@@ -1034,7 +1034,7 @@ impl PyTable {
         })
     }
 
-    fn execute_search_task<'py>(
+    pub(crate) fn execute_search_task<'py>(
         &self,
         py: Python<'py>,
         task: &[u8],
