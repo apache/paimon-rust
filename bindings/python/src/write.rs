@@ -66,13 +66,8 @@ impl WriteContext {
     }
 
     fn commit_user(&self) -> &str {
-        self.commit_user.get_or_init(|| {
-            let user = self.table.new_write_builder().commit_user().to_owned();
-            match self.table.schema().options().get("commit.user-prefix") {
-                Some(prefix) => format!("{prefix}_{user}"),
-                None => user,
-            }
-        })
+        self.commit_user
+            .get_or_init(|| paimon::table::internal::new_commit_user(&self.table))
     }
 
     fn set_commit_user(&mut self, user: String) -> PyResult<()> {

@@ -204,7 +204,6 @@ impl TableCommit {
     pub(super) async fn commit_with_maintenance(
         &self,
         plan: CommitEntriesPlan,
-        expected_snapshot_id: Option<i64>,
         commit_identifier: i64,
         filter_committed: bool,
     ) -> Result<()> {
@@ -219,12 +218,7 @@ impl TableCommit {
         let buckets = enabled.then(|| self.written_buckets(entries));
         let kind = plan.commit_kind_hint();
         let outcome = self
-            .try_commit(
-                plan,
-                expected_snapshot_id,
-                commit_identifier,
-                filter_committed,
-            )
+            .try_commit(plan, commit_identifier, filter_committed)
             .await?;
         match outcome {
             CommitOutcome::Published(written) => {
@@ -448,7 +442,7 @@ impl TableCommit {
                 return Ok(());
             };
             compact
-                .try_commit(plan, None, written.id(), true)
+                .try_commit(plan, written.id(), true)
                 .await
                 .map(|_| ())
         }

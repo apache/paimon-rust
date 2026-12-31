@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::global_index_build_common::IndexColumns;
+use super::global_index_build_common::{commit_index_changes, ensure_index_head, IndexColumns};
 use super::global_index_types::{
     normalize_global_index_type, BTREE_GLOBAL_INDEX_TYPE, SUPPORTED_GLOBAL_INDEX_TYPES_FOR_DROP,
 };
@@ -23,7 +23,7 @@ use crate::spec::{
     eval_row, field_idx_to_partition_idx, BinaryRow, FileKind, IndexFileMeta, IndexManifest,
     Predicate,
 };
-use crate::table::{CommitMessage, Table, TableCommit};
+use crate::table::{CommitMessage, Table};
 use crate::{Error, Result};
 use std::collections::HashMap;
 
@@ -88,33 +88,7 @@ impl<'a> GlobalIndexDropBuilder<'a> {
     /// Prepare metadata deletions without publishing a snapshot or removing files.
     /// The caller decides whether to commit the returned messages.
     pub async fn build(&self) -> Result<Vec<CommitMessage>> {
-        Ok(self.prepare().await?.1)
-    }
-
-    pub async fn execute(&self) -> Result<usize> {
-        let (snapshot_id, messages) = self.prepare().await?;
-        let dropped = messages
-            .iter()
-            .map(|message| message.deleted_index_files.len())
-            .sum();
-        if self.dry_run || dropped == 0 {
-            return Ok(dropped);
-        }
-        TableCommit::new(
-            self.table.clone(),
-            format!(
-                "global-index-{}-drop-{}",
-                self.index_type,
-                uuid::Uuid::new_v4()
-            ),
-        )
-        .commit_if_latest_snapshot(messages, snapshot_id.expect("nonempty drop has a snapshot"))
-        .await?;
-        // A failed commit may have been published. Never remove index files here.
-        Ok(dropped)
-    }
-
-    async fn prepare(&self) -> Result<(Option<i64>, Vec<CommitMessage>)> {
+        ensure_index_head(self.table)?;
         super::write_builder::ensure_paimon_table(self.table)?;
         // Index manifests describe whole files. As for partition deletes, authorize
         // the entire table before inspecting metadata, even for a dry run.
@@ -171,10 +145,10 @@ impl<'a> GlobalIndexDropBuilder<'a> {
         // through the catalog, like reads and commit validation do.
         let snapshot_manager = self.table.snapshot_manager();
         let Some(snapshot) = snapshot_manager.get_latest_snapshot().await? else {
-            return Ok((None, vec![]));
+            return Ok(vec![]);
         };
         let Some(index_manifest_name) = snapshot.index_manifest() else {
-            return Ok((Some(snapshot.id()), vec![]));
+            return Ok(vec![]);
         };
 
         let index_entries = IndexManifest::read(
@@ -240,7 +214,20 @@ impl<'a> GlobalIndexDropBuilder<'a> {
             })
             .collect::<Vec<_>>();
 
-        Ok((Some(snapshot.id()), messages))
+        Ok(messages)
+    }
+
+    /// Drop only the matched files. A dry run never opens a committer.
+    pub async fn execute(&self) -> Result<usize> {
+        let messages = self.build().await?;
+        let dropped = messages
+            .iter()
+            .map(|message| message.deleted_index_files.len())
+            .sum();
+        if !self.dry_run {
+            commit_index_changes(self.table, messages).await?;
+        }
+        Ok(dropped)
     }
 }
 

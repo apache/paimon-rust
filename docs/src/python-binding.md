@@ -927,6 +927,19 @@ Build or drop global indexes with dedicated builders. Defaults use index type
 `build_shard()` return commit messages for the caller to publish.
 `plan()` exposes shards for distributed builds.
 
+When migrating, use a full view of the target branch for planning, building,
+dropping (including dry runs) and centroid changes. Historical and incremental
+views are rejected. A concurrent append can advance the snapshot while
+`execute()` is publishing. Each retry checks that the indexed row IDs still
+exist, that indexed columns in Data Evolution tables have not changed and
+that files selected for deletion still match. It reuses the prepared files.
+A drop affects only the files selected by the original plan.
+
+Set `commit.user-prefix` to identify these commits as `<prefix>_<uuid>`.
+Without a prefix, each operation uses a new UUID. Code that parsed action
+names from the commit user should use the index manifest to inspect changes.
+Public signatures and the on-disk index format are unchanged.
+
 ```python
 # One-shot build and commit
 built = (

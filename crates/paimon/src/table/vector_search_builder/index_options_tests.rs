@@ -630,7 +630,10 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
     use paimon_vindex_core::index::VectorIndexReader;
     use std::io::Cursor;
 
-    let table = raw_table().await;
+    use crate::table::vector_search_test_utils::{append_de_vectors, empty_de_vector_table};
+
+    let table = empty_de_vector_table(None, 2, 2).await;
+    append_de_vectors(&table, vec![1, 2, 3], &[[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]).await;
     let mut options = table.schema().options().clone();
     options.extend(declaration("ivf-flat", "embedding"));
     options.extend(HashMap::from([
@@ -697,21 +700,7 @@ async fn raw_build_map_preserves_json_precedence_and_serialized_shards() {
         .unwrap_err()
         .to_string()
         .contains("dimension"));
-    let empty = Table::new(
-        table.file_io().clone(),
-        table.identifier().clone(),
-        format!("{}-empty", table.location()),
-        table.schema().copy_with_replaced_options(
-            table
-                .schema()
-                .options()
-                .iter()
-                .filter(|(k, _)| k.as_str() != "scan.snapshot-id")
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        ),
-        None,
-    );
+    let empty = empty_de_vector_table(None, 2, 2).await;
     let plan = empty
         .new_global_index_build_builder()
         .with_index_column("embedding")
