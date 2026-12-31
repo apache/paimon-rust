@@ -215,13 +215,14 @@ pub fn blob_read_layout(
         return BlobReadLayout::Unknown;
     };
     // Treat implicit writes as potential BLOB payloads.
-    let budget = BlobOutputBudget::new(
+    let mut budget = BlobOutputBudget::new(
         max_bytes,
         fields,
         schema,
         table.schema_manager().clone(),
         true,
     );
+    budget.register_cached_schemas(splits);
     let mut layout = BlobReadLayout::Descriptors;
     for file in splits.iter().flat_map(super::DataSplit::data_files) {
         if file.file_name.ends_with(".blob") {
