@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use arrow::array::{Array, BooleanBuilder, FixedSizeListBuilder, Int64Array, Int64Builder};
 use arrow::array::{ArrayRef, AsArray};
-use arrow::datatypes::{Decimal128Type, Int64Type};
+use arrow::datatypes::{Int64Type, UInt64Type};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use pyo3::exceptions::{PyIndexError, PyValueError};
@@ -33,6 +33,10 @@ use crate::arrow_input::array_from_pyarrow;
 pub(crate) struct WindowIndex {
     row_ids: Int64Array,
     group_starts: Int64Array,
+    #[pyo3(get)]
+    groups: Option<Py<PyAny>>,
+    #[pyo3(get)]
+    anchors: Option<Py<PyAny>>,
 }
 
 #[pyclass(module = "pypaimon_rust.data", frozen, get_all)]
@@ -49,15 +53,6 @@ fn int64_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
         .filter(|a| a.null_count() == 0)
         .cloned()
         .ok_or_else(|| PyValueError::new_err("Expected a non-null int64 array"))
-}
-
-/// Compact layout for distributed workers. Each group stores its key and first
-/// order once. Anchors address a group and a zero-based offset inside it.
-#[pyclass(module = "pypaimon_rust.data", frozen, get_all)]
-pub(crate) struct WindowPlan {
-    row_ids: Py<PyAny>,
-    groups: Py<PyAny>,
-    anchors: Py<PyAny>,
 }
 
 fn invalid(error: impl ToString) -> PyErr {
@@ -124,9 +119,17 @@ fn plan_windows(
             )));
         }
     }
-    // Differences must fit even for unsigned 64-bit order values.
-    let wide = cast(&orders, &DataType::Decimal128(20, 0)).map_err(invalid)?;
-    let order = wide.as_primitive::<Decimal128Type>().values();
+    // The checkpoint identity includes the physical width of the first order.
+    // Preserve UInt64 and normalize all other integer types to Int64.
+    let orders = if orders.data_type() == &DataType::UInt64 {
+        orders
+    } else {
+        cast(&orders, &DataType::Int64).map_err(invalid)?
+    };
+    let order = |i| match orders.data_type() {
+        DataType::UInt64 => i128::from(orders.as_primitive::<UInt64Type>().value(i)),
+        _ => i128::from(orders.as_primitive::<Int64Type>().value(i)),
+    };
     let partitions = partition(std::slice::from_ref(&keys)).map_err(invalid)?;
     let mut starts = Vec::new();
     let mut lengths = Vec::new();
@@ -134,7 +137,8 @@ fn plan_windows(
     let mut anchors = Vec::new();
     for (group, range) in partitions.ranges().into_iter().enumerate() {
         let key = || array_value_to_string(&keys, range.start).map_err(invalid);
-        for pair in order[range.clone()].windows(2) {
+        for i in range.start + 1..range.end {
+            let pair = [order(i - 1), order(i)];
             if pair[0] == pair[1] {
                 return Err(invalid(format!(
                     "Group {} has duplicate order value {} in {}",
@@ -172,7 +176,7 @@ fn plan_windows(
                         return Err(invalid(format!(
                             "Group {} has an incomplete window at {}: offset bounds=[{}, {}].",
                             key()?,
-                            order[i],
+                            order(i),
                             bounds.0,
                             bounds.1
                         )));
@@ -211,15 +215,16 @@ impl WindowIndex {
         stride: usize,
         boundary: &str,
         anchor_row_ids: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<WindowPlan> {
+    ) -> PyResult<Self> {
         let batch = RecordBatch::from_pyarrow_bound(index)?;
         let selected = anchor_row_ids.map(int64_array).transpose()?;
         let (ids, groups, anchors) =
             py.detach(|| plan_windows(batch, bounds, stride, boundary, selected))?;
-        Ok(WindowPlan {
-            row_ids: ids.to_data().to_pyarrow(py)?.unbind(),
-            groups: groups.to_pyarrow(py)?.unbind(),
-            anchors: anchors.to_pyarrow(py)?.unbind(),
+        Ok(Self {
+            row_ids: ids.as_primitive::<Int64Type>().clone(),
+            group_starts: groups.column(2).as_primitive::<Int64Type>().clone(),
+            groups: Some(groups.to_pyarrow(py)?.unbind()),
+            anchors: Some(anchors.to_pyarrow(py)?.unbind()),
         })
     }
 
@@ -242,7 +247,41 @@ impl WindowIndex {
         Ok(Self {
             row_ids,
             group_starts,
+            groups: None,
+            anchors: None,
         })
+    }
+
+    #[getter]
+    fn row_ids(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.row_ids.to_data().to_pyarrow(py).map(Bound::unbind)
+    }
+
+    #[staticmethod]
+    fn _restore(
+        row_ids: &Bound<'_, PyAny>,
+        groups: &Bound<'_, PyAny>,
+        anchors: Py<PyAny>,
+    ) -> PyResult<Self> {
+        let mut index = Self::new(row_ids, &groups.get_item("start")?)?;
+        index.groups = Some(groups.clone().unbind());
+        index.anchors = Some(anchors);
+        Ok(index)
+    }
+
+    fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let index = slf.borrow();
+        let ids = index.row_ids(py)?;
+        let cls = slf.get_type();
+        if let (Some(groups), Some(anchors)) = (&index.groups, &index.anchors) {
+            Ok((cls.getattr("_restore")?, (ids, groups, anchors))
+                .into_pyobject(py)?
+                .into_any())
+        } else {
+            let starts = index.group_starts.to_data().to_pyarrow(py)?;
+            Ok((cls, (ids, starts)).into_pyobject(py)?.into_any())
+        }
     }
 
     /// Anchors are absolute positions in row_ids, not row IDs or group-relative offsets.

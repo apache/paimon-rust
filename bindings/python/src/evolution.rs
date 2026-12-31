@@ -78,7 +78,6 @@ fn normalize_array_for_write(
 pub(crate) fn register_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let data = m.getattr("data")?.cast_into::<PyModule>()?;
     data.add_class::<crate::window_index::WindowIndex>()?;
-    data.add_class::<crate::window_index::WindowPlan>()?;
     data.add_class::<crate::window_index::WindowSelection>()?;
     data.add_function(wrap_pyfunction!(crate::batch_shuffle::rebatch, &data)?)?;
     data.add_function(wrap_pyfunction!(

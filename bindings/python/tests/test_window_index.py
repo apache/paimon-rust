@@ -15,6 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import pickle
+
 import pyarrow as pa
 import pytest
 
@@ -110,3 +112,18 @@ def test_window_plan_preserves_unsigned_order():
     assert plan.groups["order"].to_pylist() == [first]
     assert plan.row_ids.to_pylist() == [5, 6]
     assert plan.anchors["start"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.int16(), pa.int32(), pa.uint32(), pa.int64()])
+def test_window_index_restores_executable_schedule(dtype):
+    batch = pa.record_batch([["a", "a", "b"], pa.array([2, 1, 0], dtype), [3, 1, 0]],
+                            names=["group", "step", "_ROW_ID"])
+    index = WindowIndex.plan(batch, (-1, 1))
+    assert isinstance(index, WindowIndex)
+    assert index.groups["order"].type == pa.int64()
+    restored = pickle.loads(pickle.dumps(index))
+    assert restored.groups.equals(index.groups)
+    assert restored.anchors.equals(index.anchors)
+    assert restored.select([1, 2], [-1, 0]).row_ids.to_pylist() == [1, 3, 0]
+    bare = WindowIndex(index.row_ids, index.groups["start"])
+    assert pickle.loads(pickle.dumps(bare)).select([2], [-1]).row_ids.to_pylist() == [0]
