@@ -93,3 +93,18 @@ def test_plan_streams_partial_statistics_before_inferring_buckets(tmp_path):
     table = pa.Table.from_batches(partials)
     for source in [table, table.to_reader()]:
         assert PostponeBucketPlanner(schema).plan(source).equals(expected)
+
+
+def test_lazy_statistics_can_pickle_worker_planner_during_plan(tmp_path):
+    planner = PostponeBucketPlanner(_table(tmp_path, -2).schema())
+    batch, _ = _input()
+    expected = planner.input_statistics(batch)
+
+    def partials():
+        worker = pickle.loads(pickle.dumps(planner))
+        yield worker.input_statistics(batch)
+
+    stats = pa.RecordBatchReader.from_batches(expected.schema, partials())
+    resolved = planner.plan(stats)
+    assert resolved.num_rows == 1
+    assert planner.current_plan().equals(resolved)

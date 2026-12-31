@@ -326,19 +326,30 @@ impl PyPostponeBucketPlanner {
             .map(Bound::unbind)
     }
 
-    fn plan(&mut self, py: Python<'_>, statistics: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn plan(slf: &Bound<'_, Self>, statistics: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
         let plan = if statistics.hasattr("__arrow_c_stream__")?
             && !statistics.hasattr("__arrow_c_array__")?
         {
             let batches =
                 arrow::ffi_stream::ArrowArrayStreamReader::from_pyarrow_bound(statistics)?;
-            py.detach(|| self.inner.plan_batches(batches))
+            // A lazy Ray stream pickles its worker planner on the first poll.
+            // Keep the original readable until the complete stream succeeds.
+            let current = slf.try_borrow()?;
+            let mut staged = current.inner.clone();
+            let plan = py
+                .detach(|| staged.plan_batches(batches))
+                .map_err(to_py_err)?;
+            drop(current);
+            slf.try_borrow_mut()?.inner = staged;
+            plan
         } else {
             let statistics = RecordBatch::from_pyarrow_bound(statistics)?;
-            py.detach(|| self.inner.plan(&statistics))
+            let mut current = slf.try_borrow_mut()?;
+            let planner = &mut current.inner;
+            py.detach(|| planner.plan(&statistics)).map_err(to_py_err)?
         };
-        plan.map_err(to_py_err)?
-            .to_arrow(&self.schema)
+        plan.to_arrow(&slf.try_borrow()?.schema)
             .map_err(to_py_err)?
             .to_pyarrow(py)
             .map(Bound::unbind)
