@@ -21,23 +21,28 @@ import asyncio
 import time
 
 
-def _acknowledge(scan):
-    if scan._pending is not None:
-        _, checkpoint = scan._pending
+def _acknowledge(scan, owner):
+    if scan._pending is None:
+        return
+    pending_owner, checkpoint = scan._pending
+    if pending_owner is None or pending_owner is owner:
+        # Once the caller resumes, any iterator can retry a failed write.
+        scan._pending = None, checkpoint
         scan.notify_checkpoint_complete(checkpoint)
-        scan._pending = None
+    scan._pending = None
 
 
 def _poll(scan, owner):
-    _acknowledge(scan)
+    _acknowledge(scan, owner)
     before = scan.checkpoint()
     plan = scan.plan()
     after = scan.checkpoint()
-    if after is not None and (plan is not None or after != before):
+    if plan is not None:
         scan._pending = owner, after
-        if plan is None:
-            # Filtered snapshots advance the cursor without yielding any rows.
-            _acknowledge(scan)
+    elif after is not None and after != before:
+        # No plan was yielded, so this checkpoint is already safe to persist.
+        scan._pending = None, after
+        _acknowledge(scan, owner)
     return plan
 
 

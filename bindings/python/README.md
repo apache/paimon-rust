@@ -222,8 +222,9 @@ print(batches_tt[0])
 ### Continuous table scans
 
 Use `stream_sync()` or `async for plan in scan.stream()` to poll for updates.
-Each iterator saves the consumer checkpoint when it resumes after yielding a
-plan. Closing the iterator early leaves the last plan unacknowledged.
+Only the iterator that yielded a plan acknowledges it on resume. Switching
+iterators leaves that plan unacknowledged and keeps the scan at its current
+position. A new iterator can retry a failed checkpoint write.
 
 ```python
 from contextlib import closing

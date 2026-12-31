@@ -1059,11 +1059,12 @@ impl PyStreamTableScan {
                 "stream scan was restored during planning",
             ));
         }
-        state.scan = scan;
         if let Some(error) = error {
             return Err(PyErr::from_value(error.into_bound(py).into_any()));
         }
-        plan.map_err(to_py_err)
+        let plan = plan.map_err(to_py_err)?;
+        state.scan = scan;
+        Ok(plan)
     }
 }
 
