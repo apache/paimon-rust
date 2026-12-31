@@ -202,7 +202,13 @@ impl PyGlobalIndexResult {
             .inner
             .select_row_ids(&ids, |id| score(id).or(default_score))
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        Ok(Self::derived(slf, selected, 0))
+        // An explicit default can introduce hits with scores absent from the source.
+        // Make the completed selection the score source for subsequent operations.
+        Ok(if default_score.is_some() {
+            Self::new(selected)
+        } else {
+            Self::derived(slf, selected, 0)
+        })
     }
 
     /// Align each result with a shared physical read. Limit precedes optional score ordering.

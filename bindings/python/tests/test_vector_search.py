@@ -1329,6 +1329,10 @@ def test_selection_uses_only_current_ids_for_offsets():
     selected = GlobalIndexResult.from_scored_row_ids({2: 0.0, 4: 0.0})
     assert restored.select_row_ids(selected.bitmap()).row_ids() == {2: 1.0, 4: 0.75}
     assert restored.score(4) == 0.75
+    extra = GlobalIndexResult.from_scored_row_ids({2: 0.0, 7: 0.0})
+    filled = restored.select_row_ids(extra.bitmap(), default_score=0.0)
+    assert filled.row_ids() == {2: 1.0, 7: 0.0}
+    assert pickle.loads(pickle.dumps(filled.offset(-1))).score(6) == 0.0
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():
