@@ -288,6 +288,16 @@ pub struct PyPostponeBucketPlanner {
     inner: PostponeBucketPlanner,
 }
 
+impl PyPostponeBucketPlanner {
+    pub(crate) fn from_plan(schema: &TableSchema, known: PostponeBucketPlan) -> PyResult<Self> {
+        let inner = PostponeBucketPlanner::new(schema, known).map_err(to_py_err)?;
+        Ok(Self {
+            schema: schema.clone(),
+            inner,
+        })
+    }
+}
+
 #[pymethods]
 impl PyPostponeBucketPlanner {
     #[new]
@@ -300,11 +310,7 @@ impl PyPostponeBucketPlanner {
             }
             None => PostponeBucketPlan::default(),
         };
-        let inner = PostponeBucketPlanner::new(&schema.inner, known).map_err(to_py_err)?;
-        Ok(Self {
-            schema: schema.inner.clone(),
-            inner,
-        })
+        Self::from_plan(&schema.inner, known)
     }
 
     fn __getnewargs__(&self, py: Python<'_>) -> PyResult<(PyTableSchema, Py<PyAny>)> {
@@ -319,6 +325,16 @@ impl PyPostponeBucketPlanner {
             .current_plan()
             .to_arrow(&self.schema)
             .map_err(to_py_err)?
+            .to_pyarrow(py)
+            .map(Bound::unbind)
+    }
+
+    /// Canonical positional schema for a stream of worker statistics.
+    fn statistics_schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.inner
+            .statistics_schema()
+            .map_err(to_py_err)?
+            .as_ref()
             .to_pyarrow(py)
             .map(Bound::unbind)
     }
@@ -528,6 +544,7 @@ planner = sdk.PostponeBucketPlanner(postpone)
 assert planner.current_plan().schema.names == ['pt', 'total_buckets']
 assert planner.current_plan().num_rows == 0
 statistics = planner.input_statistics(batch)
+assert statistics.schema == planner.statistics_schema()
 assert statistics.schema.names == ['pt', 'row_count', 'data_size']
 rows = dict(zip(statistics.column(0).to_pylist(), statistics.column(1).to_pylist()))
 assert rows == {'a': 3, 'b': 1}

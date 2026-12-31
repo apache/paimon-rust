@@ -60,12 +60,35 @@ pub(crate) fn array_from_pyarrow(value: &Bound<'_, PyAny>) -> PyResult<ArrayRef>
     Ok(make_array(data))
 }
 
+pub(crate) enum RowIdInput {
+    Arrow,
+    Integers,
+}
+
+fn integer_row_ids(ids: &Bound<'_, PyAny>) -> PyResult<Vec<Int64Array>> {
+    let values = ids
+        .try_iter()?
+        .map(|item| {
+            let item = item?;
+            if item.is_none() {
+                return Err(PyValueError::new_err("_ROW_ID value must not be null."));
+            }
+            if item.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(PyTypeError::new_err("_ROW_ID must be an integer, not bool"));
+            }
+            item.extract::<i64>()
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(vec![Int64Array::from(values)])
+}
+
 /// Import integer Arrow chunks independently for routing and deletion.
 /// Only deletion accepts plain sequences when PyArrow is unavailable.
 pub(crate) fn row_id_chunks(
     row_ids: &Bound<'_, PyAny>,
-    allow_sequence: bool,
+    input: RowIdInput,
 ) -> PyResult<Vec<Int64Array>> {
+    let allow_sequence = !matches!(input, RowIdInput::Arrow);
     let py = row_ids.py();
     let pa = match py.import("pyarrow") {
         Ok(pa) => pa,
@@ -81,14 +104,14 @@ pub(crate) fn row_id_chunks(
                     .as_deref()
                     == Some("pyarrow") =>
         {
-            return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
+            return integer_row_ids(row_ids);
         }
         Err(error) => return Err(error),
     };
     let is_array = row_ids.is_instance(&pa.getattr("Array")?)?;
     let is_chunked = row_ids.is_instance(&pa.getattr("ChunkedArray")?)?;
     if allow_sequence && !is_array && !is_chunked {
-        return Ok(vec![Int64Array::from(row_ids.extract::<Vec<i64>>()?)]);
+        return integer_row_ids(row_ids);
     }
     // Check the declared type even when a ChunkedArray contains no chunks.
     if (!is_array && !is_chunked)

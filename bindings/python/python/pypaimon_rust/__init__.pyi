@@ -396,14 +396,33 @@ class MergeProjection:
     @property
     def output_schema(self) -> pyarrow.Schema: ...
 
+class MergeActions:
+    """Resolved target actions. Only the clauses are sent to distributed workers."""
+    @property
+    def target_keys(self) -> List[str]: ...
+    @property
+    def source_keys(self) -> List[str]: ...
+    @property
+    def source_to_target(self) -> List[Tuple[str, str]]: ...
+    @property
+    def matched(self) -> List[WhenMatched]: ...
+    @property
+    def inserts(self) -> List[WhenNotMatched]: ...
+    @property
+    def self_merge(self) -> bool: ...
+    def plan(self, source_columns: Optional[Sequence[str]] = None) -> "MergePlan": ...
+
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
     @staticmethod
-    def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
+    def resolve(
+        table: "Table", on: Union[Mapping[str, str], Iterable[str]], *,
+        when_matched: Sequence[Tuple[Optional[str], Any]] = (),
+        when_not_matched: Sequence[Tuple[Optional[str], Any]] = (),
+        source_read: Optional["ReadBuilder"] = None, read_columns: Sequence[str] = (),
+    ) -> MergeActions: ...
     @staticmethod
-    def validate_source_columns(
-        names: Sequence[str], keys: Sequence[str], required: set[str], *, table_source: bool = False,
-    ) -> None: ...
+    def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
     @staticmethod
     def prepare_clauses(
         target_columns: Sequence[str], on: Mapping[str, str],
@@ -431,6 +450,12 @@ class MergePlan:
     @property
     def updates(self) -> Optional[MergeProjection]: ...
     @property
+    def self_merge_execution(self) -> Optional[
+        MergeBatchExecution[Union[pyarrow.Table, Tuple[pyarrow.Table, pyarrow.Int64Array]]]
+    ]:
+        """Apply ordered actions to a raw scan. Delete-only plans return a row ID table."""
+        ...
+    @property
     def deletes(self) -> Optional[MergeProjection]: ...
     @property
     def inserts(self) -> Optional[MergeProjection]: ...
@@ -444,7 +469,10 @@ class MergePlan:
 _ActionResult = TypeVar("_ActionResult")
 
 class MergeBatchExecution(Generic[_ActionResult]):
-    """Evaluate ordered MERGE actions over already joined Arrow batches.
+    """Evaluate ordered MERGE actions on Arrow batches.
+
+    MergePlan.self_merge_execution takes an unqualified scan batch. The factories
+    below accept joined or source batches with qualified fields.
 
     Pass None for input_schema to compile on the first batch in each worker.
     Calling the execution is equivalent to execute(batch).
@@ -1485,6 +1513,10 @@ class BatchTableUpdate:
     def with_blob_uri_reader_factory(
         self, factory: Optional[UriReaderFactory]
     ) -> "BatchTableUpdate": ...
+    def merge_from(
+        self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
+        when_not_matched: Sequence[Tuple[Optional[str], Any]],
+    ) -> List[CommitMessage]: ...
     def merge_into(
         self, source: Optional[Union[pyarrow.Table, Table, ReadBuilder]], *, on: Sequence[Tuple[str, str]],
         when_matched: Sequence[WhenMatched], when_not_matched: Sequence[WhenNotMatched]
@@ -1526,7 +1558,7 @@ class BatchTableUpdate:
     def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "BatchTableUpdate": ...
     def delete_by_row_id(
-        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray]
+        self, row_ids: Union[Iterable[int], pyarrow.Array, pyarrow.ChunkedArray],
     ) -> List[CommitMessage]:
         """Prepare row deletes from integer IDs; Arrow inputs retain chunks and slices.
 
@@ -1591,6 +1623,10 @@ class StreamTableUpdate:
     def with_blob_uri_reader_factory(
         self, factory: Optional[UriReaderFactory]
     ) -> "StreamTableUpdate": ...
+    def merge_from(
+        self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
+        when_not_matched: Sequence[Tuple[Optional[str], Any]],
+    ) -> List[CommitMessage]: ...
     def merge_into(
         self, source: Optional[Union[pyarrow.Table, Table, ReadBuilder]], *, on: Sequence[Tuple[str, str]],
         when_matched: Sequence[WhenMatched], when_not_matched: Sequence[WhenNotMatched],
@@ -1632,7 +1668,7 @@ class StreamTableUpdate:
     def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "StreamTableUpdate": ...
     def delete_by_row_id(
-        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int
+        self, row_ids: Union[Iterable[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int,
     ) -> List[CommitMessage]: ...
     def delete_by_predicate(
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
@@ -1919,6 +1955,7 @@ class PostponeBucketPlanner:
     def __init__(self, schema: TableSchema,
                  known_plan: Optional[pyarrow.RecordBatch] = None) -> None: ...
     def current_plan(self) -> pyarrow.RecordBatch: ...
+    def statistics_schema(self) -> pyarrow.Schema: ...
     def input_statistics(self, batch: Union[pyarrow.RecordBatch, pyarrow.Table]) -> pyarrow.RecordBatch: ...
     def plan(self, statistics: Union[pyarrow.RecordBatch, pyarrow.Table,
                                      pyarrow.RecordBatchReader]) -> pyarrow.RecordBatch: ...
@@ -1938,6 +1975,7 @@ class PostponeFixedBucketWriteBuilder:
     """
     def commit_user(self) -> str: ...
     def with_commit_user(self, commit_user: str) -> "PostponeFixedBucketWriteBuilder": ...
+    def new_bucket_planner(self) -> PostponeBucketPlanner: ...
     def resolve_bucket_plan(self) -> pyarrow.RecordBatch:
         """Known partition layouts from the latest writer snapshot, without SELECT.
 
@@ -1955,7 +1993,9 @@ class PostponeFixedBucketWriteBuilder:
         """
         ...
     def with_overwrite(self, static_partition: Optional[Dict[str, Any]] = {}) -> "PostponeFixedBucketWriteBuilder": ...
-    def new_write(self) -> BatchTableWrite: ...
+    def new_write(self, *, bucket_plan: Optional[pyarrow.RecordBatch] = None) -> BatchTableWrite:
+        """Override the builder's bucket plan for this writer only."""
+        ...
     def new_commit(self) -> BatchTableCommit: ...
 
 class StreamWriteBuilder:

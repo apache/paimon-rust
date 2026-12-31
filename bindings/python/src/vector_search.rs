@@ -820,6 +820,7 @@ for cls, raw_cls, indexed in (
     plan.splits().clear()
     assert len(plan.splits()) == 2
     assert len(cls(tuple(plan.splits()), snapshot).splits()) == 2
+    assert len(cls(iter(plan.splits()), snapshot).splits()) == 2
     restored = pickle.loads(pickle.dumps(plan))
     assert restored.snapshot()._to_json() == snapshot._to_json()
     assert restored.splits()[0].row_range_start() == 0
@@ -842,6 +843,8 @@ for cls, raw_cls, indexed in (
                 .unwrap();
             py.run(
                 cr#"
+from collections import UserDict
+
 def rejects(error, fn, *args):
     try:
         fn(*args)
@@ -855,6 +858,7 @@ for cls, raw_cls, wrong_cls in (
     rejects(TypeError, cls, '[]', snapshot)
     rejects(TypeError, cls, '', snapshot)
     rejects(TypeError, cls, {}, snapshot)
+    rejects(TypeError, cls, UserDict(), snapshot)
     rejects(TypeError, cls, b'', snapshot)
     rejects(TypeError, cls, bytearray(), snapshot)
     rejects(TypeError, cls, [{'kind': 'raw'}], snapshot)
