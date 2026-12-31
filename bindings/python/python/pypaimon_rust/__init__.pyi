@@ -691,46 +691,24 @@ class GlobalIndexResult:
         ...
 
 class TableScan:
-    def with_file_filters(
-        self, skip_level0: Optional[bool] = None, only_read_real_buckets: Optional[bool] = None
-    ) -> TableScan:
-        """Use batch scan policies for plan() and plan_files(), optionally
-        overriding either filter. plan_all() always includes level zero."""
-        ...
     def with_global_index_result(self, result: GlobalIndexResult) -> "TableScan":
         """Reuse an index selection. Authorized scans ignore supplied index selections."""
         ...
     def with_row_position_slice(self, start: int, end: int) -> "TableScan": ...
-    def with_row_position_shard(self, index: int, count: int) -> "TableScan": ...
     def with_chunk_shuffle(self, seed: str, chunk_size: int) -> "TableScan":
         """Deterministically shuffle fixed-live-row chunks. ``seed`` is a decimal
         integer string so arbitrarily large seeds keep Python ``random.Random``
         semantics."""
         ...
     def with_shard(self, index: int, count: int, *, balanced: bool = False) -> "TableScan":
-        """Select a Java file-name or bucket shard; chunk shuffle uses balanced
-        ranges of shuffled chunks. With balanced=True, append tables use row positions."""
+        """Select a Java file-name or bucket shard. With balanced=True, append tables
+        use contiguous row positions. Shuffled scans always distribute whole chunks."""
         ...
-    def plan(self) -> Plan: ...
-    def plan_all(self) -> Plan:
-        """Split Plan including L0 and all matching data-evolution column files.
-        Retains scan filters and limits. Requires unrestricted query authorization."""
+    def plan(self, *, all_files: bool = False) -> Plan:
+        """Plan the selected splits. With all_files=True, include level-zero files,
+        pending buckets and all matching Data Evolution column files. Filters and limits still apply.
+        This mode requires unrestricted access and does not apply to new_incremental_scan()."""
         ...
-    def file_group_ranges(self) -> List[Tuple[int, int]]:
-        """Inclusive ranges of overlapping files before projection, row selection and LIMIT."""
-        ...
-    def list_partition_entries(self) -> List["PartitionEntry"]:
-        """Physical statistics for each selected partition before projection and LIMIT."""
-        ...
-    def plan_files(self) -> FileScanPlan:
-        """Filtered file entries before projection, LIMIT, row selection and index refinement.
-        Without explicit file filters, includes level zero and pending buckets.
-        Requires unrestricted whole-table query authorization."""
-        ...
-
-class FileScanPlan:
-    def snapshot_id(self) -> Optional[int]: ...
-    def files(self) -> List[ManifestEntry]: ...
 
 class StreamTableScan:
     """Stateful continuous scan; checkpoint is the next snapshot to consume."""
@@ -874,24 +852,26 @@ class ReadBuilder:
         """Set the maximum number of concurrent BLOB range reads. Must be positive."""
         ...
     def with_filter(self, predicate: Dict[str, Any]) -> "ReadBuilder": ...
-    def with_partition_spec(self, spec: Dict[str, Any]) -> "ReadBuilder":
-        """Select partitions by column values. None and the default name select NULL."""
-        ...
-    def with_partition_filter(self, predicate: Optional[Dict[str, Any]]) -> "ReadBuilder":
-        """Replace scan-only partition selection; None restores derived pruning.
+    def with_partition_filter(
+        self, predicate: Optional[Dict[str, Any]] = None, *, spec: Optional[Dict[str, Any]] = None
+    ) -> "ReadBuilder":
+        """Replace the scan-only partition selector with a predicate or a partition spec.
 
-        Only partition fields are allowed. Ordinary filters still apply to read
-        rows. Query authorization rejects selectors on masked partition fields.
+        Use spec={"pt": "10"} to match typed partition values. None and the
+        configured default name in a spec match NULL. Passing None or spec={}
+        clears the selector and restores derived pruning. Only partition fields
+        are allowed. Row filters still apply. Query authorization rejects
+        selectors on masked partition fields.
         """
         ...
     def with_row_ranges(
-        self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array
+        self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array | pyarrow.ChunkedArray
     ) -> "ReadBuilder":
-        """Set inclusive ranges or flat row IDs for a row-tracked append table.
+        """Set inclusive ranges or int64 row IDs for a row-tracked append table.
 
         Ordinary and Data Evolution scans both accept Arrow IDs. Empty selects no rows.
 
-        Flat IDs are sorted and merged, ignoring duplicates. Format tables are unsupported.
+        Row IDs are sorted and merged across chunks, ignoring duplicates. Format tables are unsupported.
         """
         ...
     def for_update(self) -> "ReadBuilder":
@@ -945,26 +925,6 @@ class Tag:
     def name(self) -> str: ...
     def snapshot_id(self) -> int: ...
 
-class PartitionEntry:
-    @property
-    def partition(self) -> bytes:
-        """Serialized BinaryRow for the partition."""
-        ...
-    @property
-    def spec(self) -> Dict[str, str]:
-        """Named partition values in schema order."""
-        ...
-    @property
-    def record_count(self) -> int: ...
-    @property
-    def file_size_in_bytes(self) -> int: ...
-    @property
-    def file_count(self) -> int: ...
-    @property
-    def last_file_creation_time(self) -> int: ...
-    @property
-    def total_buckets(self) -> int: ...
-
 class PartitionStat:
     def partition(self) -> Dict[str, str]: ...
     def record_count(self) -> int: ...
@@ -1007,36 +967,6 @@ class TableType(Enum):
     OBJECT_TABLE = "object-table"
     LANCE_TABLE = "lance-table"
     ICEBERG_TABLE = "iceberg-table"
-
-class ManifestFile:
-    @property
-    def partition_stats(self) -> Tuple[bytes, bytes, List[Optional[int]]]: ...
-    @property
-    def file_name(self) -> str: ...
-    @property
-    def file_size(self) -> int: ...
-    @property
-    def num_added_files(self) -> int: ...
-    @property
-    def num_deleted_files(self) -> int: ...
-    @property
-    def schema_id(self) -> int: ...
-    @property
-    def min_row_id(self) -> Optional[int]: ...
-    @property
-    def max_row_id(self) -> Optional[int]: ...
-    @property
-    def min_bucket(self) -> Optional[int]: ...
-    @property
-    def max_bucket(self) -> Optional[int]: ...
-    @property
-    def min_level(self) -> Optional[int]: ...
-    @property
-    def max_level(self) -> Optional[int]: ...
-    @property
-    def total_buckets(self) -> Optional[int]: ...
-    @property
-    def extra_files(self) -> Optional[List[str]]: ...
 
 class FileStatus:
     @property
@@ -1183,13 +1113,6 @@ class Table:
     def schema_json(self) -> str: ...
     def uuid(self) -> str: ...
     def is_external(self) -> bool: ...
-    def read_manifest_list(self, name: str, size: Optional[int] = None) -> List[ManifestFile]: ...
-    def read_manifest(self, name: str, *, drop_stats: bool = False) -> List["ManifestEntry"]:
-        """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
-        ...
-    def data_file_paths(self, entries: Sequence["ManifestEntry"]) -> List[str]:
-        """Resolve physical data paths in entry order, preserving external paths and duplicates."""
-        ...
     def select_split(self, split: Split, *, row_ranges: Optional[Sequence[Tuple[int, int]]] = None,
                      file_slices: Dict[str, Tuple[int, int]] = ...) -> Split:
         """Return a new Split intersected with its files and existing selection, preserving aligned scores.
@@ -1205,10 +1128,6 @@ class Table:
     def partition_spec(self, partition: bytes) -> List[Tuple[str, str]]:
         """Return unescaped names and formatted values in partition key order."""
         ...
-    def read_snapshot_entries(self, snapshot: Snapshot, *, drop_stats: bool = False) -> List["ManifestEntry"]:
-        """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
-        ...
-    def read_index_manifest(self, name: str) -> List[Tuple[int, bytes, int, "IndexFileMeta"]]: ...
     def new_system_read(self, name: str) -> SystemRead: ...
     def new_read_builder(self, options: Optional[Dict[str, str]] = None) -> ReadBuilder:
         """Create a read builder on a copy of this table with ``options``.
@@ -1505,7 +1424,7 @@ class BatchTableWrite:
 class BatchTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "BatchTableUpdate": ...
     def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "BatchTableUpdate":
-        """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
+        """Reuse file groups from plan(all_files=True) for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
         Data manifests are not replanned. Deletes still read the captured index
@@ -1615,7 +1534,7 @@ class TableUpdateByRowId:
 class StreamTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "StreamTableUpdate": ...
     def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "StreamTableUpdate":
-        """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
+        """Reuse file groups from plan(all_files=True) for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
         Data manifests are not replanned. Deletes still read the captured index
@@ -1789,7 +1708,7 @@ class ManifestEntry:
         """Core serialized BinaryRow bytes for the partition."""
         ...
     @property
-    def partition_spec(self) -> Optional[Dict[str, str]]:
+    def partition_spec(self) -> Dict[str, str]:
         """Partition names and values resolved in a commit callback."""
         ...
     @property
@@ -1798,9 +1717,6 @@ class ManifestEntry:
     def total_buckets(self) -> int: ...
     @property
     def file(self) -> DataFileMeta: ...
-    def _to_commit_message(self) -> CommitMessage:
-        """Internal PyPaimon file metadata bridge; excludes the entry kind."""
-        ...
 
 class CommitCallbackContext:
     """Read-only core notification, retainable after the callback returns."""

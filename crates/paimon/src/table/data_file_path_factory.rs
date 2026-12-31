@@ -20,11 +20,10 @@
 use super::external_path::ExternalPathProvider;
 use super::Table;
 use crate::spec::{
-    bucket_path_under, data_file_path, relative_bucket_path, BinaryRow, CoreOptions, ManifestEntry,
+    bucket_path_under, data_file_path, relative_bucket_path, BinaryRow, CoreOptions,
     PartitionComputer, TableSchema,
 };
 use crate::Result;
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -39,34 +38,6 @@ pub(super) fn java_file_path(path: &str) -> String {
 }
 
 impl Table {
-    /// Resolve a batch in input order. Like Java DataFilePathFactories, reuse
-    /// the parent directory for all files in the same partition and bucket.
-    pub fn data_file_paths<'a>(
-        &self,
-        entries: impl IntoIterator<Item = &'a ManifestEntry>,
-    ) -> Result<Vec<String>> {
-        let paths = BucketPaths::for_schema(self.location(), self.schema())?;
-        let mut parents = HashMap::new();
-        entries
-            .into_iter()
-            .map(|entry| {
-                let file = entry.file();
-                if let Some(path) = &file.external_path {
-                    return Ok(path.clone());
-                }
-                let partition = entry.partition();
-                let bucket = entry.bucket();
-                let parent = match parents.entry((partition, bucket)) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => {
-                        e.insert(java_file_path(&paths.resolve(partition, bucket)?))
-                    }
-                };
-                Ok(file.data_file_path(parent))
-            })
-            .collect()
-    }
-
     pub(super) fn data_file_bucket_path(&self, partition: &[u8], bucket: i32) -> Result<String> {
         BucketPaths::new(self.data_file_location(), self.schema())?.resolve(partition, bucket)
     }
@@ -115,6 +86,7 @@ fn validate_empty_partition(partition: &[u8]) -> Result<()> {
 }
 
 impl BucketPaths {
+    #[cfg(feature = "internal-api")]
     pub fn for_schema(location: &str, schema: &TableSchema) -> Result<Self> {
         let root = data_file_path(location, schema.core_options().data_file_path_directory());
         Self::new(java_file_path(&root), schema)
@@ -141,7 +113,7 @@ impl BucketPaths {
     }
 
     #[cfg(feature = "internal-api")]
-    pub(super) fn values(&self, partition: &[u8]) -> Result<Vec<(String, String)>> {
+    pub fn values(&self, partition: &[u8]) -> Result<Vec<(String, String)>> {
         match self.partition(partition)? {
             Some((computer, row)) => computer.generate_part_values(&row),
             None => Ok(Vec::new()),

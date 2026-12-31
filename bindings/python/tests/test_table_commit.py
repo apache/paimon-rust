@@ -104,26 +104,33 @@ def test_dynamic_sequence_fields(tmp_path, options, message):
             builder.new_write()
 
 
-def test_batch_file_filters_apply_independently(tmp_path):
-    # Keep the first write at level zero instead of compacting it on commit.
+def test_all_files_includes_level_zero_for_one_plan_and_respects_limit(tmp_path):
     table = _table(tmp_path, primary_key=True, options={
         "bucket": "1", "merge-engine": "first-row", "write-only": "true",
     })
     _append(table, [1], [2])
-    scan = table.new_read_builder().new_scan()
-    assert [entry.file.level for entry in scan.plan_files().files()] == [0]
-    assert not scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
-    assert len(scan.with_file_filters(skip_level0=False).plan_files().files()) == 1
+    _append(table, [1], [3])
+    builder = table.new_read_builder()
+    scan = builder.new_scan()
+    assert not scan.plan().splits()
+    files = [file for split in scan.plan(all_files=True).splits() for file in split.data_files()]
+    assert [file.level for file in files] == [0, 0]
+    assert not scan.plan().splits()
+    assert not builder.new_scan().plan().splits()
+    assert not builder.with_limit(0).new_scan().plan(all_files=True).splits()
 
     delta = table.copy({"scan.mode": "latest-delta"})
-    assert len(delta.new_read_builder().new_scan().with_file_filters().plan_files().files()) == 1
+    assert len(delta.new_read_builder().new_scan().plan().splits()) == 1
 
-    postpone = _table(tmp_path / "postpone", primary_key=True, options={"bucket": "-2"})
-    _append(postpone, [1], [2])
-    scan = postpone.new_read_builder().new_scan()
-    assert not scan.with_file_filters(skip_level0=False).plan_files().files()
-    files = scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
-    assert [entry.bucket for entry in files] == [-2]
+
+def test_all_files_includes_pending_buckets_for_one_plan(tmp_path):
+    table = _table(tmp_path, primary_key=True, options={"bucket": "-2"})
+    _append(table, [1], [2])
+    scan = table.new_read_builder().new_scan()
+    assert not scan.plan().splits()
+    split, = scan.plan(all_files=True).splits()
+    assert split.bucket() == -2
+    assert not scan.plan().splits()
 
 
 def test_plan_pickle_and_direct_read(tmp_path):
@@ -701,7 +708,7 @@ def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_pa
     entry, = contexts[0].commit_entries
     assert entry.file.key_stats.fields == [key]
     assert (entry.file.min_key, entry.file.max_key) == (file.min_key, file.max_key)
-    assert table.data_file_paths([entry]) == [restored.bucket_path() + "/" + file.file_name]
+    assert entry.file.file_path == restored.bucket_path() + "/" + file.file_name
 
 
 def test_imported_partition_cannot_commit_to_an_unpartitioned_table(tmp_path):
@@ -980,14 +987,50 @@ def test_commit_context_and_pinned_mutation_plan(tmp_path):
     commit.commit(_prepare(builder, [1, 2], [10, 20]))
     commit.close()
     assert ids == [1]
-    plan = empty.new_scan().plan_all()
+    plan = empty.new_scan().plan(all_files=True)
     assert plan.snapshot() is None and plan.snapshot_id() is None and len(plan) == 0
     captured = table.new_read_builder().with_snapshot(table.latest_snapshot())
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(_prepare(builder, [3], [30]))
-    plan = captured.new_scan().plan_all()
+    plan = captured.new_scan().plan(all_files=True)
     assert plan.snapshot().id() == plan.snapshot_id() == 1
     assert len(plan) == 1
+
+
+@pytest.mark.parametrize("layout", ["partitioned", "external", "bucketed"])
+def test_commit_callback_resolves_overwrite_paths(tmp_path, layout):
+    options = {"bucket": "-1", "data-file.path-directory": "data"}
+    if layout == "external":
+        options = {"bucket": "-1", "data-file.external-paths": (tmp_path / "external").as_uri(),
+                   "data-file.external-paths.strategy": "round-robin"}
+    elif layout == "bucketed":
+        options["bucket"] = "2"
+        options["write-only"] = "true"
+    table = _table(tmp_path.as_uri(), partitioned=layout != "bucketed",
+                   primary_key=layout == "bucketed", options=options)
+    _append(table, [1, 2], [10, 20])
+    builder = table.new_batch_write_builder().with_overwrite()
+    contexts = []
+    commit = builder.new_commit()
+    commit.add_commit_callback(contexts.append)
+    commit.commit(_prepare(builder, [3, 4], [10, 20]))
+    commit.close()
+    context, = contexts
+    entries = context.commit_entries
+    if layout == "bucketed":
+        assert {entry.bucket for entry in entries} == {0, 1}
+    else:
+        assert sorted(entry.kind for entry in entries) == [0, 0, 1, 1]
+    for entry in entries:
+        path = entry.file.file_path
+        assert entry.partition_spec == dict(table.partition_spec(entry.partition))
+        if layout == "external":
+            assert path == entry.file.external_path
+        else:
+            assert path.startswith("file:/") and not path.startswith("file:///")
+            parent = table.bucket_path(entry.partition, entry.bucket)
+            assert "/data/" in parent
+            assert path == parent + "/" + entry.file.file_name
 
 
 def test_commit_callback_rejects_non_callable_before_publication(tmp_path):
@@ -1034,7 +1077,7 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
     entry = context.commit_entries[0]
     file = entry.file
     assert entry.partition_spec == {}
-    assert file.file_path.endswith('/' + file.file_name)
+    assert file.file_path == table.bucket_path(entry.partition, entry.bucket) + "/" + file.file_name
     assert isinstance(entry.partition, bytes)
     assert file.row_count == 2
     assert file.file_size > 0

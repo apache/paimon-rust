@@ -37,7 +37,6 @@ mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
 mod index_build;
-mod manifest;
 mod merge_execution;
 mod merge_into;
 mod merge_plan;
@@ -104,7 +103,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<file_io::PyPresignedBlob>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
-    m.add_class::<manifest::PyManifestFile>()?;
     m.add_class::<system_table::PySystemRead>()?;
     m.add_class::<index_build::PyGlobalIndexBuildBuilder>()?;
     m.add_class::<index_build::PyGlobalIndexBuildPlan>()?;
@@ -150,7 +148,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::plan_summary::PyPlanSummary>()?;
     m.add_class::<read::PyRowIdPlan>()?;
     m.add_class::<read::PyRowIdReadIndex>()?;
-    m.add_class::<read::PyFileScanPlan>()?;
     m.add_class::<read::PyScanStats>()?;
     m.add_class::<read::PyTableRead>()?;
     m.add_class::<read::PyRecordBatchReader>()?;
@@ -198,7 +195,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<commit_callback::PyBinaryTableStats>()?;
     m.add_class::<snapshot::PySnapshot>()?;
     m.add_class::<tag::PyTag>()?;
-    m.add_class::<partition::PyPartitionEntry>()?;
     m.add_class::<partition::PyPartitionStat>()?;
     Ok(())
 }

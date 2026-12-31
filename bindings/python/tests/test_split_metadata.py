@@ -299,7 +299,7 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
 
     for other in (
         pickle.loads(pickle.dumps(plan)),
-        builder.new_scan().plan_all(),
+        builder.new_scan().plan(all_files=True),
         builder.new_stream_scan().plan(),
         builder.new_incremental_scan(0, 2).plan(),
     ):
@@ -351,9 +351,7 @@ def test_plan_captures_each_files_schema_before_worker_handoff(tmp_path):
     ctx.sql("ALTER TABLE paimon.db.t ADD COLUMN v INT")
     ctx.sql("INSERT INTO paimon.db.t VALUES (2, 20)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
-    scan = table.new_read_builder().new_scan()
-    plan = scan.plan()
-    file_plan = scan.plan_files()
+    plan = table.new_read_builder().new_scan().plan()
     # A worker inspecting the plan has no access to the table's schema directory.
     (Path(table.location()) / "schema").rename(tmp_path / "saved-schema")
     restored = pickle.loads(pickle.dumps(plan))
@@ -366,7 +364,7 @@ def test_plan_captures_each_files_schema_before_worker_handoff(tmp_path):
             (f.write_cols, f.value_stats_cols) for f in split.data_files()
         ]
     for files in (
-        [entry.file for entry in file_plan.files()],
+        [file for split in plan.splits() for file in split.data_files()],
         [file for split in restored.splits() for file in split.data_files()],
         [file for split in splits for file in split.data_files()],
     ):

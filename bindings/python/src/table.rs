@@ -32,7 +32,6 @@ use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
-use crate::commit_callback::PyManifestEntry;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::{read_row_ranges, PyReadBuilder, PySplit};
@@ -40,13 +39,6 @@ use crate::schema::PyTableSchema;
 use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
-
-type IndexEntry = (
-    i32,
-    Py<pyo3::types::PyBytes>,
-    i32,
-    crate::search_plan::PyIndexFileMeta,
-);
 
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
@@ -873,6 +865,12 @@ impl PyTable {
         self.with_table(table)
     }
 
+    /// Resolve historical fields for an explicit snapshot read, leaving pinning to the builder.
+    fn _with_snapshot_schema(&self, py: Python<'_>, snapshot: &PySnapshot) -> PyResult<Self> {
+        let view = paimon::table::internal::with_snapshot_schema(self.native()?, &snapshot.inner);
+        self.with_table(execute(py, view)?)
+    }
+
     /// Get a version through the table's schema cache.
     fn schema_manager(&self) -> PyResult<PySchemaManager> {
         let table = self.native()?.clone();
@@ -907,47 +905,6 @@ impl PyTable {
         }
     }
 
-    #[pyo3(signature = (name, size=None))]
-    fn read_manifest_list(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        size: Option<i64>,
-    ) -> PyResult<Vec<crate::manifest::PyManifestFile>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_manifest_list(self.native()?, name, size),
-        )?
-        .into_iter()
-        .map(crate::manifest::PyManifestFile)
-        .collect())
-    }
-
-    #[pyo3(signature = (name, *, drop_stats=false))]
-    fn read_manifest(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        drop_stats: bool,
-    ) -> PyResult<Vec<PyManifestEntry>> {
-        let table = self.native()?;
-        execute(py, async {
-            let entries =
-                paimon::table::internal::read_manifest(table, name, None, drop_stats).await?;
-            crate::commit_callback::manifest_entries(table, entries).await
-        })
-    }
-
-    fn data_file_paths(
-        &self,
-        py: Python<'_>,
-        entries: Vec<Py<PyManifestEntry>>,
-    ) -> PyResult<Vec<String>> {
-        let table = self.native()?;
-        py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
-            .map_err(to_py_err)
-    }
-
     /// Intersect the split with inclusive row ranges and half-open file slices.
     /// The result is an ordinary Split, ready to read, count or serialize.
     #[pyo3(signature = (split, *, row_ranges=None, file_slices=HashMap::new()))]
@@ -975,41 +932,6 @@ impl PyTable {
 
     fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
         paimon::table::internal::partition_spec(self.native()?, partition).map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (snapshot, *, drop_stats=false))]
-    fn read_snapshot_entries(
-        &self,
-        py: Python<'_>,
-        snapshot: &PySnapshot,
-        drop_stats: bool,
-    ) -> PyResult<Vec<PyManifestEntry>> {
-        let table = self.native()?;
-        execute(py, async {
-            let entries =
-                paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
-                    .await?;
-            crate::commit_callback::manifest_entries(table, entries).await
-        })
-    }
-
-    fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_index_manifest(self.native()?, name),
-        )?
-        .into_iter()
-        .map(|e| {
-            (
-                i32::from(e.kind == paimon::spec::FileKind::Delete),
-                pyo3::types::PyBytes::new(py, &e.partition).unbind(),
-                e.bucket,
-                crate::search_plan::PyIndexFileMeta {
-                    inner: e.index_file,
-                },
-            )
-        })
-        .collect())
     }
 
     /// Read metadata through the core system reader.

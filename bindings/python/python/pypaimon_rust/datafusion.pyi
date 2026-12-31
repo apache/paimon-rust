@@ -43,7 +43,6 @@ from . import (
     DeletionVectorMeta as DeletionVectorMeta,
     DynamicBucketAssigner as DynamicBucketAssigner,
     DynamicBucketAssignerRouter as DynamicBucketAssignerRouter,
-    FileScanPlan as FileScanPlan,
     FullTextRead as FullTextRead,
     FullTextScan as FullTextScan,
     FullTextScanPlan as FullTextScanPlan,
