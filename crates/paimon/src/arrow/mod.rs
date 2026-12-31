@@ -67,8 +67,19 @@ use std::sync::Arc;
 const PARQUET_FIELD_ID_META_KEY: &str = "PARQUET:field_id";
 const PAIMON_GENERATION_EXPRESSION_META_KEY: &str = "paimon:generationExpression";
 
+#[derive(Clone, Copy)]
+enum FieldMetadata {
+    Storage,
+    Declared,
+}
+
 /// Converts a Paimon [`DataType`](PaimonDataType) to an Arrow [`DataType`](ArrowDataType).
 pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType> {
+    arrow_type(dt, FieldMetadata::Storage)
+}
+
+fn arrow_type(dt: &PaimonDataType, metadata: FieldMetadata) -> crate::Result<ArrowDataType> {
+    let field = |name, ty| arrow_field(name, ty, metadata);
     Ok(match dt {
         PaimonDataType::Boolean(_) => ArrowDataType::Boolean,
         PaimonDataType::TinyInt(_) => ArrowDataType::Int8,
@@ -105,17 +116,16 @@ pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType>
                 ArrowDataType::Decimal128(p, s)
             }
         }
-        PaimonDataType::Array(a) => ArrowDataType::List(Arc::new(paimon_type_to_arrow_field(
-            "element",
-            a.element_type(),
-        )?)),
+        PaimonDataType::Array(a) => {
+            ArrowDataType::List(Arc::new(field("element", a.element_type())?))
+        }
         PaimonDataType::Map(m) => ArrowDataType::Map(
             Arc::new(ArrowField::new(
                 "entries",
                 ArrowDataType::Struct(
                     vec![
-                        paimon_type_to_arrow_field("key", m.key_type())?.with_nullable(false),
-                        paimon_type_to_arrow_field("value", m.value_type())?,
+                        field("key", m.key_type())?.with_nullable(false),
+                        field("value", m.value_type())?,
                     ]
                     .into(),
                 ),
@@ -128,7 +138,7 @@ pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType>
                 "entries",
                 ArrowDataType::Struct(
                     vec![
-                        paimon_type_to_arrow_field("key", m.element_type())?.with_nullable(false),
+                        field("key", m.element_type())?.with_nullable(false),
                         ArrowField::new("value", ArrowDataType::Int32, false),
                     ]
                     .into(),
@@ -141,17 +151,12 @@ pub fn paimon_type_to_arrow(dt: &PaimonDataType) -> crate::Result<ArrowDataType>
             let fields: Vec<ArrowField> = r
                 .fields()
                 .iter()
-                .map(|f| {
-                    Ok(with_generation_expression(
-                        paimon_type_to_arrow_field(f.name(), f.data_type())?,
-                        f,
-                    ))
-                })
+                .map(|f| data_field_to_arrow(f, metadata))
                 .collect::<crate::Result<Vec<_>>>()?;
             ArrowDataType::Struct(fields.into())
         }
         PaimonDataType::Vector(v) => {
-            let element_type = paimon_type_to_arrow(v.element_type())?;
+            let element_type = arrow_type(v.element_type(), metadata)?;
             // VectorType::MAX_LENGTH is i32::MAX as u32 (validated at construction),
             // so the length always fits in the i32 Arrow FixedSizeList size.
             let length = v.length() as i32;
@@ -391,16 +396,41 @@ fn convert_arrow_fields(fields: &[impl Borrow<ArrowField>]) -> crate::Result<Vec
         .collect()
 }
 
+fn data_field_to_arrow(f: &DataField, metadata: FieldMetadata) -> crate::Result<ArrowField> {
+    let mut field = arrow_field(f.name(), f.data_type(), metadata)?;
+    match metadata {
+        FieldMetadata::Storage => Ok(with_generation_expression(field, f)),
+        FieldMetadata::Declared => {
+            if let Some(description) = f.description().filter(|d| !d.is_empty()) {
+                field
+                    .metadata_mut()
+                    .insert("description".into(), description.into());
+            }
+            Ok(field)
+        }
+    }
+}
+
+/// Build a public Arrow schema with comments on every named field, including
+/// nested rows. Storage field IDs and generation expressions stay internal.
+pub fn build_declared_arrow_schema(fields: &[DataField]) -> crate::Result<ArrowSchema> {
+    let fields = fields
+        .iter()
+        .map(|f| data_field_to_arrow(f, FieldMetadata::Declared))
+        .collect::<crate::Result<Vec<_>>>()?;
+    Ok(ArrowSchema::new(fields))
+}
+
 /// Build an Arrow [`Schema`](ArrowSchema) from Paimon [`DataField`]s.
 pub fn build_target_arrow_schema(fields: &[DataField]) -> crate::Result<Arc<ArrowSchema>> {
     let fields = fields
         .iter()
         .map(|f| {
-            let mut field = paimon_type_to_arrow_field(f.name(), f.data_type())?;
+            let mut field = data_field_to_arrow(f, FieldMetadata::Storage)?;
             field
                 .metadata_mut()
                 .insert(PARQUET_FIELD_ID_META_KEY.into(), f.id().to_string());
-            Ok(with_generation_expression(field, f))
+            Ok(field)
         })
         .collect::<crate::Result<Vec<_>>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
@@ -426,8 +456,16 @@ fn geoarrow_metadata_error(error: serde_json::Error) -> crate::Error {
 
 /// Build an Arrow field, including extension metadata for logical types such as WKB.
 pub fn paimon_type_to_arrow_field(name: &str, ty: &PaimonDataType) -> crate::Result<ArrowField> {
+    arrow_field(name, ty, FieldMetadata::Storage)
+}
+
+fn arrow_field(
+    name: &str,
+    ty: &PaimonDataType,
+    metadata: FieldMetadata,
+) -> crate::Result<ArrowField> {
     use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
-    let mut field = ArrowField::new(name, paimon_type_to_arrow(ty)?, ty.is_nullable());
+    let mut field = ArrowField::new(name, arrow_type(ty, metadata)?, ty.is_nullable());
     let (crs, edges) = match ty {
         PaimonDataType::Geometry(g) => (g.crs(), None),
         PaimonDataType::Geography(g) => (g.crs(), Some(g.algorithm().to_string())),
