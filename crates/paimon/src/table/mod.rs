@@ -272,7 +272,7 @@ pub use hybrid_search_builder::{
 pub use incremental_scan::{
     IncrementalPlan, IncrementalScan, IncrementalScanMode, IncrementalSplit,
 };
-pub use indexed_lookup::IndexedLookup;
+pub use indexed_lookup::{IndexedLookup, IndexedLookupPlan};
 pub use instant::Instant;
 pub use object_table::{ObjectEntry, ObjectTable};
 pub use partition_row_count::PartitionRowCount;

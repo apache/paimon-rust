@@ -591,9 +591,13 @@ impl<'a> ReadBuilder<'a> {
 
     /// Validate lookup index coverage at this read's head before dispatching
     /// a join. Key selection and payload projection are separate stages.
+    pub async fn plan_indexed_lookup(&self, key: &str) -> Result<super::IndexedLookupPlan> {
+        super::IndexedLookupPlan::capture(self.source(), key, self.snapshot.as_ref()).await
+    }
+
+    /// Open the same snapshot-bound plan locally without transporting it.
     pub async fn new_indexed_lookup(&self, key: &str) -> Result<super::IndexedLookup> {
-        let table = self.source();
-        super::IndexedLookup::new(table, key, self.snapshot.as_ref()).await
+        self.plan_indexed_lookup(key).await?.open(self.source())
     }
 
     /// Create a table read for consuming splits (e.g. from a scan plan).

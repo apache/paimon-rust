@@ -135,7 +135,7 @@ pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSpli
 
 #[pyclass(name = "IndexedLookupPlan", module = "pypaimon_rust")]
 pub struct PyIndexedLookupPlan {
-    inner: paimon::table::internal::IndexedLookupPlan,
+    inner: paimon::table::IndexedLookupPlan,
 }
 
 #[pymethods]
@@ -253,6 +253,15 @@ impl PyReadBuilder {
             blob_parallelism: None,
             include_row_kind: false,
         }
+    }
+
+    fn lookup_builder(&self) -> PyResult<paimon::table::ReadBuilder<'_>> {
+        self.ensure_snapshot_only()?;
+        let mut builder = self.table.new_read_builder();
+        if let Some(head) = &self.snapshot {
+            builder.with_snapshot(head.clone());
+        }
+        Ok(builder)
     }
 
     fn ensure_snapshot_only(&self) -> PyResult<()> {
@@ -383,26 +392,15 @@ impl PyReadBuilder {
 
     /// Validate coverage and freshness once before distributing lookup work.
     fn plan_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookupPlan> {
-        self.ensure_snapshot_only()?;
-        let future = paimon::table::internal::IndexedLookupPlan::capture(
-            &self.table,
-            key,
-            self.snapshot.as_ref(),
-        );
         Ok(PyIndexedLookupPlan {
-            inner: crate::catalog::execute(py, future)?,
+            inner: crate::catalog::execute(py, self.lookup_builder()?.plan_indexed_lookup(key))?,
         })
     }
 
-    /// Validate and plan exact scalar lookups against the same captured head.
+    /// Open the same lookup locally.
     fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
-        self.ensure_snapshot_only()?;
-        let mut builder = self.table.new_read_builder();
-        if let Some(head) = &self.snapshot {
-            builder.with_snapshot(head.clone());
-        }
         Ok(PyIndexedLookup {
-            inner: crate::catalog::execute(py, builder.new_indexed_lookup(key))?,
+            inner: crate::catalog::execute(py, self.lookup_builder()?.new_indexed_lookup(key))?,
             table: self.table.clone(),
         })
     }

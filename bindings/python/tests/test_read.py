@@ -3044,6 +3044,9 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     worker_lookup = pickle.loads(payload).open(table)
     assert worker_lookup.snapshot().id() == pinned
     assert worker_lookup.plan([needle]).file_paths() == lookup.plan([needle]).file_paths()
+    pinned_plan = table.new_read_builder().with_snapshot(lookup.snapshot()).plan_indexed_lookup(key)
+    assert pinned_plan.snapshot().id() == pinned
+    assert pinned_plan.open(table).plan([needle]).file_paths() == lookup.plan([needle]).file_paths()
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
     assert restored.plan([needle]).snapshot_id() == pinned
     dtype = pa.int32() if key == "id" else pa.string()

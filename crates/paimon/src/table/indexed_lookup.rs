@@ -59,7 +59,7 @@ pub struct IndexedLookupPlan {
 }
 
 impl IndexedLookupPlan {
-    pub async fn capture(
+    pub(super) async fn capture(
         table: &Table,
         key: &str,
         head: Option<&super::ReadSnapshot>,
@@ -191,7 +191,6 @@ impl IndexedLookupPlan {
         })
     }
 
-    #[cfg(feature = "internal-api")]
     pub fn snapshot(&self) -> &crate::spec::Snapshot {
         &self.snapshot
     }
@@ -234,16 +233,6 @@ impl IndexedLookupPlan {
 }
 
 impl IndexedLookup {
-    pub(super) async fn new(
-        table: &Table,
-        key: &str,
-        head: Option<&super::ReadSnapshot>,
-    ) -> Result<Self> {
-        IndexedLookupPlan::capture(table, key, head)
-            .await?
-            .open(table)
-    }
-
     pub fn snapshot(&self) -> &crate::spec::Snapshot {
         &self.snapshot
     }

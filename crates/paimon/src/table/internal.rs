@@ -36,7 +36,6 @@ pub use super::branch_manager::create_branch;
 pub use super::chunk_shuffle::PythonRandom;
 pub use super::data_file_path_factory::BucketPaths;
 pub use super::global_index_build_plan::index_build_source;
-pub use super::indexed_lookup::IndexedLookupPlan;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
