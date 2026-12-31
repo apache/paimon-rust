@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, Int64Array};
 use arrow::datatypes::SchemaRef;
-use arrow::pyarrow::ToPyArrow;
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
@@ -527,32 +527,29 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// Set inclusive ranges, accepting flat Arrow row IDs as a compact input.
+    /// Set inclusive ranges or Arrow row IDs without combining Arrow chunks.
     fn with_row_ranges<'py>(
         mut slf: PyRefMut<'py, Self>,
         py: Python<'py>,
         ranges: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ranges = if ranges.hasattr("__arrow_c_array__")? {
+        let ranges = if ranges.hasattr("num_chunks")? {
+            // Routing also accepts narrower integers. Scans require int64,
+            // including for a ChunkedArray with no chunks.
+            use arrow::datatypes::DataType as ArrowType;
+            if ArrowType::from_pyarrow_bound(&ranges.getattr("type")?)? != ArrowType::Int64 {
+                return Err(PyTypeError::new_err(
+                    "Row-ID routing requires an Int64Array",
+                ));
+            }
+            let chunks = crate::arrow_input::row_id_chunks(ranges, false)?;
+            py.detach(|| row_id_ranges(&chunks))
+        } else if ranges.hasattr("__arrow_c_array__")? {
             let ids = row_id_array(ranges)?;
             if ids.null_count() != 0 {
                 return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
             }
-            // Java Range.toRanges sorts IDs and folds duplicates and adjacent runs.
-            // Avoid allocating a singleton RowRange per ID for dense selections.
-            py.detach(|| {
-                let mut sorted;
-                let mut values: &[i64] = ids.values();
-                if !values.is_sorted() {
-                    sorted = values.to_vec();
-                    sorted.sort_unstable();
-                    values = &sorted;
-                }
-                values
-                    .chunk_by(|a, b| *b <= a.saturating_add(1))
-                    .map(|run| RowRange::new(run[0], run[run.len() - 1]))
-                    .collect()
-            })
+            py.detach(|| row_id_ranges(&[ids]))
         } else {
             read_row_ranges(ranges.extract()?)?
         };
@@ -1057,6 +1054,20 @@ impl PyTableScan {
             .map_err(to_py_err)?;
         slf.chunk_shuffle = Some(PyChunkShuffle { seed, chunk_size });
         Ok(slf)
+    }
+
+    /// Distribute append rows by position, shuffled chunks by chunk, and
+    /// primary-key scans by their normal file or bucket routing.
+    fn with_balanced_shard(
+        slf: PyRefMut<'_, Self>,
+        index: usize,
+        count: usize,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        if slf.chunk_shuffle.is_some() || !slf.table.schema().primary_keys().is_empty() {
+            Self::with_shard(slf, index, count)
+        } else {
+            Self::with_row_position_shard(slf, index as u64, count as u64)
+        }
     }
 
     /// Select a Java file-name or bucket shard, or balanced shuffled chunks.
@@ -2097,6 +2108,27 @@ pub(crate) fn read_row_ranges(ranges: Vec<(i64, i64)>) -> PyResult<Vec<RowRange>
             Ok(RowRange::new(from, to))
         })
         .collect()
+}
+
+// Compact dense IDs one chunk at a time. Core merges overlapping and adjacent
+// ranges across chunks together with the explicit range input.
+fn row_id_ranges(chunks: &[Int64Array]) -> Vec<RowRange> {
+    let mut ranges = Vec::new();
+    for ids in chunks {
+        let mut sorted;
+        let mut values: &[i64] = ids.values();
+        if !values.is_sorted() {
+            sorted = values.to_vec();
+            sorted.sort_unstable();
+            values = &sorted;
+        }
+        ranges.extend(
+            values
+                .chunk_by(|a, b| *b <= a.saturating_add(1))
+                .map(|run| RowRange::new(run[0], run[run.len() - 1])),
+        );
+    }
+    ranges
 }
 
 fn row_id_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {

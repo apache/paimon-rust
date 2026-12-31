@@ -810,6 +810,11 @@ def test_branch_snapshots_are_isolated(branch_tables):
     assert main.latest_snapshot().id() == 2
     assert blue.latest_snapshot().id() == 1
     assert blue.latest_snapshot(branch="main").id() == 2
+    assert blue.latest_snapshot_id(branch="main") == 2
+    assert blue.latest_snapshot_id() == 1
+    assert empty.latest_snapshot_id() is None
+    assert blue.snapshot(2) is None
+    assert blue.snapshot(2, branch="main").id() == 2
     assert blue.list_snapshot_ids(branch="blue") == [1]
     assert empty.latest_snapshot() is None
     assert [s.id() for s in main.list_snapshots()] == [2, 1]
@@ -983,6 +988,8 @@ def test_history_excludes_snapshots_before_fast_forward_boundary(branch_tables):
 
 @pytest.mark.parametrize("method,args", [
     ("latest_snapshot", ()),
+    ("latest_snapshot_id", ()),
+    ("snapshot", (1,)),
     ("earliest_snapshot", ()),
     ("earlier_or_equal_time_millis", (1,)),
     ("earlier_than_time_millis", (1,)),
@@ -1513,6 +1520,14 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
     historical = table.copy({"scan.snapshot-id": "1"})
     (Path(table.location()) / "snapshot" / "snapshot-1").unlink()
 
+    window = table.copy({"incremental-between": "1,2", "read.batch-size": "7"})
+    captured = window.copy_as_of(snapshot)
+    assert captured.schema().fields()[0].name() == "id"
+    assert captured.schema().options()["read.batch-size"] == "7"
+    assert "incremental-between" not in captured.schema().options()
+    assert captured.new_read_builder().new_scan().plan().snapshot_id() == 1
+    assert window.schema().options()["incremental-between"] == "1,2"
+
     for source, column in [(table, "renamed"), (historical, "id")]:
         read = source.new_read_builder().with_snapshot(snapshot)
         plan = read.new_scan().plan()
@@ -1566,7 +1581,13 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
 def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
-    metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
+    metadata = json.loads(snapshot._to_json())
+    base = main.read_manifest_list(metadata["baseManifestList"])
+    metas = main.read_manifest_list(metadata["deltaManifestList"])
+    assert base and metas
+    assert [m.file_name for m in main.read_snapshot_manifests(snapshot)] == [
+        m.file_name for m in base + metas
+    ]
     for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
         original = read(arg)
         stripped = read(arg, drop_stats=True)

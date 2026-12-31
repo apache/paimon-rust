@@ -24,7 +24,8 @@
 
 mod manifest;
 pub use manifest::{
-    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
+    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries,
+    read_snapshot_manifests, FileColumns,
 };
 
 mod range_distribution;
@@ -930,6 +931,24 @@ pub async fn copy_with_resolved_schema(
         return resolved.copy_with_resolved_schema(schema, branch);
     }
     table.copy_with_resolved_schema(schema, branch)
+}
+
+/// Select the complete state and historical fields of an already captured snapshot.
+/// Keep a caller-supplied snapshot subject to the usual read-time verification.
+pub async fn copy_as_of(table: &Table, snapshot: &crate::spec::Snapshot) -> crate::Result<Table> {
+    let mut changes: std::collections::HashMap<_, _> = crate::spec::scan_selectors()
+        .filter(|key| table.schema().options().contains_key(*key))
+        .map(|key| (key.to_owned(), None))
+        .collect();
+    changes.insert("scan.mode".into(), Some("from-snapshot".into()));
+    changes.insert("scan.snapshot-id".into(), Some(snapshot.id().to_string()));
+    let mut view = copy_without_time_travel(table, changes).await?;
+    if snapshot.schema_id() != view.schema().id() {
+        view.use_snapshot_schema(snapshot.schema_id()).await?;
+        view.time_traveled = true;
+    }
+    view.travel_snapshot = Some(super::ReadSnapshot::new(Some(snapshot)));
+    Ok(view)
 }
 
 /// Apply Java's dynamic options, including removals, and resolve the selected schema.

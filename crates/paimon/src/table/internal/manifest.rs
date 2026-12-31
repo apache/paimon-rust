@@ -145,11 +145,11 @@ pub async fn read_manifest(
     Ok(entries)
 }
 
-pub async fn read_snapshot_entries(
+/// Read both lists concurrently, retaining base-before-delta manifest order.
+pub async fn read_snapshot_manifests(
     table: &Table,
     snapshot: &Snapshot,
-    drop_stats: bool,
-) -> crate::Result<Vec<ManifestEntry>> {
+) -> crate::Result<Vec<ManifestFileMeta>> {
     let (mut base, delta) = futures::try_join!(
         read_manifest_list(
             table,
@@ -163,7 +163,16 @@ pub async fn read_snapshot_entries(
         )
     )?;
     base.extend(delta);
-    let entries: Vec<Vec<_>> = stream::iter(base)
+    Ok(base)
+}
+
+pub async fn read_snapshot_entries(
+    table: &Table,
+    snapshot: &Snapshot,
+    drop_stats: bool,
+) -> crate::Result<Vec<ManifestEntry>> {
+    let manifests = read_snapshot_manifests(table, snapshot).await?;
+    let entries: Vec<Vec<_>> = stream::iter(manifests)
         .map(|meta| async move {
             read_manifest(table, meta.file_name(), Some(meta.file_size()), drop_stats).await
         })

@@ -646,6 +646,10 @@ class TableScan:
         ...
     def with_row_position_slice(self, start: int, end: int) -> "TableScan": ...
     def with_row_position_shard(self, index: int, count: int) -> "TableScan": ...
+    def with_balanced_shard(self, index: int, count: int) -> "TableScan":
+        """Balance append rows by position or by shuffled chunk. Configure shuffle first.
+        Primary-key tables retain file or bucket routing."""
+        ...
     def with_chunk_shuffle(self, seed: str, chunk_size: int) -> "TableScan":
         """Deterministically shuffle fixed-live-row chunks. ``seed`` is a decimal
         integer string so arbitrarily large seeds keep Python ``random.Random``
@@ -812,11 +816,11 @@ class ReadBuilder:
         """
         ...
     def with_row_ranges(
-        self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array
+        self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array | pyarrow.ChunkedArray
     ) -> "ReadBuilder":
-        """Set inclusive ranges or flat Data Evolution row IDs. Empty selects no rows.
+        """Set inclusive ranges or int64 Data Evolution row IDs. Empty selects no rows.
 
-        Flat IDs are sorted and merged, ignoring duplicates. Format tables are unsupported.
+        Row IDs are sorted and merged across chunks, ignoring duplicates. Format tables are unsupported.
         """
         ...
     def for_update(self) -> "ReadBuilder":
@@ -1091,6 +1095,9 @@ class Table:
         """Apply dynamic options, removing keys set to None, and resolve the selected schema.
         Missing branches fail immediately. Unresolved snapshot selectors fail at scan planning."""
         ...
+    def copy_as_of(self, snapshot: Snapshot) -> "Table":
+        """Use the captured snapshot and its schema in place of any startup window."""
+        ...
     def copy_without_time_travel(self, options: Dict[str, Optional[str]]) -> "Table":
         """Apply dynamic options and removals without selecting a historical schema."""
         ...
@@ -1109,6 +1116,9 @@ class Table:
     def uuid(self) -> str: ...
     def is_external(self) -> bool: ...
     def read_manifest_list(self, name: str, size: Optional[int] = None) -> List[ManifestFile]: ...
+    def read_snapshot_manifests(self, snapshot: Snapshot) -> List[ManifestFile]:
+        """Read both manifest lists in base-before-delta order."""
+        ...
     def read_manifest(self, name: str, *, drop_stats: bool = False) -> List["ManifestEntry"]:
         """Set drop_stats to omit value statistics while retaining key bounds and key statistics."""
         ...
@@ -1163,6 +1173,10 @@ class Table:
         Use table.copy(options).resolve_snapshot() to select a different view.
         """
         ...
+    def snapshot(self, snapshot_id: int, *, branch: Optional[str] = None) -> Optional[Snapshot]:
+        """Return the requested snapshot, or None if the file is absent."""
+        ...
+    def latest_snapshot_id(self, *, branch: Optional[str] = None) -> Optional[int]: ...
     def latest_snapshot(self, *, branch: Optional[str] = None) -> Optional[Snapshot]:
         """
         Warning: This method blocks on a DataFusion runtime.
