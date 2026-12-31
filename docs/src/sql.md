@@ -3766,7 +3766,8 @@ FROM hybrid_search(
 );
 ```
 
-A full-text route accepts `column`, `query`, optional `limit`, and optional `weight`:
+A full-text route accepts `column`, a full-text JSON query in `query`, and
+optional `limit` and `weight` fields.
 
 ```sql
 SELECT *
@@ -3783,7 +3784,7 @@ FROM hybrid_search(
     array(
         named_struct(
             'column', 'content',
-            'query', 'paimon search',
+            'query', '{"match":{"query":"paimon search"}}',
             'limit', 20,
             'weight', 0.8
         )
@@ -3813,6 +3814,48 @@ ORDER BY __paimon_search_score DESC;
 ```
 
 The metadata column is part of the DataFusion table function schema, so `SELECT *` includes it. Use an explicit `ORDER BY __paimon_search_score DESC` when result ranking order matters; scan output order is not an ordering guarantee.
+
+### Primary-key hybrid search
+
+On a primary-key table with Data Evolution disabled, configure the vector and
+full-text columns and run compaction to build both indexes. This example uses
+deletion vectors, so compaction requires `local-cache.enabled=true` on the catalog.
+
+```sql
+CREATE TABLE paimon.my_db.pk_items (
+    id INT NOT NULL, content STRING, embedding VECTOR<FLOAT, 2>, PRIMARY KEY (id)
+) WITH (
+    'bucket' = '1',
+    'deletion-vectors.enabled' = 'true',
+    'pk-vector.index.columns' = 'embedding',
+    'fields.embedding.pk-vector.index.type' = 'ivf-flat',
+    'fields.embedding.pk-vector.distance.metric' = 'l2',
+    'fields.embedding.pk-vector.index.options' = '{"nlist":1}',
+    'pk-full-text.index.columns' = 'content'
+);
+INSERT INTO paimon.my_db.pk_items VALUES
+    (1, 'first', CAST([1, 0] AS VECTOR<FLOAT, 2>)),
+    (2, 'second', CAST([2, 0] AS VECTOR<FLOAT, 2>)),
+    (3, 'paimon', CAST([3, 0] AS VECTOR<FLOAT, 2>));
+CALL sys.compact(table => 'my_db.pk_items');
+
+SELECT id, __paimon_search_score
+FROM hybrid_search(
+    'paimon.my_db.pk_items',
+    array(named_struct('field', 'embedding', 'query_vector', array(1.0, 0.0), 'limit', 3)),
+    array(named_struct('column', 'content', 'query', '{"match":{"query":"paimon"}}')),
+    2, 'rrf'
+)
+ORDER BY __paimon_search_score DESC;
+```
+
+Row 3 ranks third by vector distance and first in the text search. Its combined
+score puts it ahead of row 1. Each route selects its own candidates before
+fusion. An outer `WHERE`, `LIMIT`, or `OFFSET` applies to the fused top-k rows.
+
+All routes use physical row positions from the same snapshot. Mixing these
+positions with global row IDs in one search raises an error. The primary-key
+full-text route supports only `fast` mode and searches compacted index entries.
 
 ## Full-Text Search
 

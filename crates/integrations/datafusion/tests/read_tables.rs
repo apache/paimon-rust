@@ -3782,8 +3782,13 @@ mod vector_search_tests {
 mod hybrid_search_tests {
     use std::sync::Arc;
 
+    use super::common::{
+        assert_sql_error, collect_id_name_from_batches_in_order, collect_id_name_in_batch_order,
+        exec, row_count, setup_cached_sql_context,
+    };
     use datafusion::arrow::array::{Array, Int64Array, StringViewArray};
     use datafusion::arrow::array::{Float32Array, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
     use paimon::catalog::Identifier;
     use paimon::table::BranchManager;
     use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
@@ -3867,6 +3872,169 @@ mod hybrid_search_tests {
             scores.extend((0..batch.num_rows()).map(|row| score_array.value(row)));
         }
         scores
+    }
+
+    const PK_SEARCH: &str = r#"hybrid_search(
+        'test_db.docs',
+        array(named_struct('field', 'embedding', 'query_vector', array(1.0, 0.0), 'limit', 3)),
+        array(named_struct('column', 'name', 'query', '{"match":{"query":"paimon"}}')),
+        2, 'rrf')"#;
+
+    async fn create_empty_pk_hybrid_table() -> (tempfile::TempDir, SQLContext) {
+        let (tmp, ctx) = setup_cached_sql_context().await;
+        ctx.set_current_database("test_db").await.unwrap();
+        exec(
+            &ctx,
+            r#"CREATE TABLE docs (
+                id INT NOT NULL, name STRING, embedding VECTOR<FLOAT, 2>, PRIMARY KEY (id)
+            ) WITH (
+                'bucket'='1', 'write-only'='true', 'deletion-vectors.enabled'='true',
+                'target-file-row-num'='2',
+                'pk-full-text.index.columns'='name', 'pk-vector.index.columns'='embedding',
+                'fields.embedding.pk-vector.index.type'='ivf-flat',
+                'fields.embedding.pk-vector.distance.metric'='l2',
+                'fields.embedding.pk-vector.index.options'='{"nlist":1}'
+            )"#,
+        )
+        .await;
+        (tmp, ctx)
+    }
+
+    async fn create_pk_hybrid_search_context() -> (tempfile::TempDir, SQLContext) {
+        let (tmp, ctx) = create_empty_pk_hybrid_table().await;
+        exec(
+            &ctx,
+            "INSERT INTO docs VALUES
+                (1, 'first', CAST([1, 0] AS VECTOR<FLOAT, 2>)),
+                (2, 'second', CAST([2, 0] AS VECTOR<FLOAT, 2>)),
+                (3, 'paimon', CAST([3, 0] AS VECTOR<FLOAT, 2>))",
+        )
+        .await;
+        exec(&ctx, "CALL sys.compact(table => 'test_db.docs')").await;
+        (tmp, ctx)
+    }
+
+    async fn query(ctx: &SQLContext, sql: &str) -> Vec<RecordBatch> {
+        ctx.sql(sql).await.unwrap().collect().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_pk_hybrid_search_projects_fused_scores_in_rank_order() {
+        let (_tmp, ctx) = create_pk_hybrid_search_context().await;
+        // Rows 1 and 3 both have position 0 in different compacted files.
+        assert_eq!(row_count(&ctx, "SELECT file_path FROM docs$files").await, 2);
+        // Vector ranks 1, 2, 3. Only row 3 matches the text, so it wins fusion
+        // even though it falls outside the final K in the vector route.
+        let rows = query(
+            &ctx,
+            &format!("SELECT __paimon_search_score, name, id FROM {PK_SEARCH}"),
+        )
+        .await;
+        assert_eq!(
+            collect_id_name_from_batches_in_order(&rows),
+            [(3, "paimon".into()), (1, "first".into())]
+        );
+        let scores = extract_scored_ids(&rows);
+        assert!((scores[0].1 - (1.0 / 63.0 + 1.0 / 61.0)).abs() < 1e-6);
+        assert!((scores[1].1 - 1.0 / 61.0).abs() < 1e-6);
+        let only_scores = query(
+            &ctx,
+            &format!("SELECT __paimon_search_score FROM {PK_SEARCH}"),
+        )
+        .await;
+        assert_eq!(extract_scores(&only_scores), [scores[0].1, scores[1].1]);
+        let count = query(&ctx, &format!("SELECT COUNT(*) FROM {PK_SEARCH}")).await;
+        assert_eq!(
+            count[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+            2
+        );
+
+        let all = query(&ctx, &format!("SELECT * FROM {PK_SEARCH}")).await;
+        let schema = all[0].schema();
+        assert_eq!(schema.fields().len(), 4);
+        assert_eq!(schema.field(3).name(), "__paimon_search_score");
+        assert!(schema.field(3).is_nullable());
+        assert_eq!(extract_scored_ids(&all), scores);
+    }
+
+    #[tokio::test]
+    async fn test_pk_hybrid_search_applies_sql_filters_and_limits_after_fusion() {
+        let (_tmp, ctx) = create_pk_hybrid_search_context().await;
+        let sql = format!("SELECT id FROM {PK_SEARCH}");
+        for (suffix, expected) in [
+            ("LIMIT 1", vec![3]),
+            ("LIMIT 1 OFFSET 1", vec![1]),
+            ("WHERE id = 2", vec![]),
+            ("WHERE id <> 3 LIMIT 1", vec![1]),
+            ("WHERE __paimon_search_score > 0.02", vec![3]),
+        ] {
+            let rows = query(&ctx, &format!("{sql} {suffix}")).await;
+            assert_eq!(extract_ids(&rows), expected, "{suffix}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pk_hybrid_search_validates_routes_on_an_empty_table() {
+        let (_tmp, ctx) = create_empty_pk_hybrid_table().await;
+        let rows = query(&ctx, &format!("SELECT id FROM {PK_SEARCH}")).await;
+        assert!(rows.iter().all(|batch| batch.num_rows() == 0));
+        let invalid = PK_SEARCH.replace(r#"{"match":{"query":"paimon"}}"#, "");
+        assert_sql_error(
+            &ctx,
+            &format!("SELECT id FROM {invalid}"),
+            "Query text cannot be empty",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_pk_hybrid_search_empty_hits_and_mixed_routes() {
+        let (_tmp, ctx) = create_pk_hybrid_search_context().await;
+        let rows = query(
+            &ctx,
+            r#"SELECT __paimon_search_score FROM hybrid_search('test_db.docs', array(),
+                array(named_struct('column', 'name', 'query', '{"match":{"query":"absent"}}')), 2)"#,
+        )
+        .await;
+        assert!(rows.iter().all(|batch| batch.num_rows() == 0));
+        let mixed = PK_SEARCH.replace("'name'", "'unindexed'");
+        assert_sql_error(&ctx, &format!("SELECT id FROM {mixed}"), "address spaces").await;
+    }
+
+    #[tokio::test]
+    async fn test_pk_hybrid_search_keeps_planned_snapshot_across_compaction() {
+        let (_tmp, ctx) = create_pk_hybrid_search_context().await;
+        let sql = format!("SELECT id, name FROM {PK_SEARCH}");
+        let plan = ctx
+            .sql(&sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        exec(&ctx, "DELETE FROM docs WHERE id = 3").await;
+        exec(
+            &ctx,
+            "INSERT INTO docs VALUES (1, 'updated', CAST([1, 0] AS VECTOR<FLOAT, 2>))",
+        )
+        .await;
+        exec(&ctx, "CALL sys.compact(table => 'test_db.docs')").await;
+        let prior = datafusion::physical_plan::collect(plan, ctx.ctx().task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(
+            collect_id_name_from_batches_in_order(&prior),
+            [(3, "paimon".into()), (1, "first".into())]
+        );
+        assert_eq!(
+            collect_id_name_in_batch_order(&ctx, &sql).await,
+            [(1, "updated".into()), (2, "second".into())]
+        );
     }
 
     #[tokio::test]

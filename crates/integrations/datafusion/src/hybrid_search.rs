@@ -60,10 +60,10 @@ use crate::table_function_args::{
     extract_int_literal, extract_string_literal, list_scalar_values, parse_table_identifier,
 };
 use crate::table_loader::load_search_table;
+use crate::vector_search::{position_hits_exec, SEARCH_SCORE_COLUMN};
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "hybrid_search";
-const SEARCH_SCORE_COLUMN: &str = "__paimon_search_score";
 
 pub fn register_hybrid_search(
     ctx: &SessionContext,
@@ -285,13 +285,16 @@ impl HybridSearchTableProvider {
         projection: Option<&Vec<usize>>,
         result: GlobalIndexResult,
     ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let output_schema = project_schema(&self.schema, projection)?;
+        if result.is_empty() {
+            return Ok(Arc::new(EmptyExec::new(output_schema)));
+        }
+        if result.positions().is_ok() {
+            return position_hits_exec(result, output_schema, SEARCH_SCORE_COLUMN, None);
+        }
+
         let search_result = result.row_ids().map_err(to_datafusion_error)?;
         let row_ranges = search_result.to_row_ranges().map_err(to_datafusion_error)?;
-
-        if row_ranges.is_empty() {
-            let schema = project_schema(&self.schema, projection)?;
-            return Ok(Arc::new(EmptyExec::new(schema)));
-        }
 
         // The ranked row IDs only identify rows in the snapshot used by the search.
         let table = result.table().ok_or_else(|| {
@@ -345,7 +348,6 @@ impl HybridSearchTableProvider {
                 }
             })
             .collect();
-        let output_schema = project_schema(&self.schema, projection)?;
         let input = PaimonScanBuilder {
             table,
             schema: &input_schema,

@@ -1991,8 +1991,29 @@ mod pk_hybrid_tests {
         builder.with_limit(2);
 
         let direct = builder.execute().await.unwrap();
+        assert!(direct.row_ids().is_err());
         assert_eq!(direct.snapshot_id(), Some(1));
-        assert_eq!(direct.positions().unwrap().len(), 2);
+        let splits = direct.splits().unwrap();
+        assert!(!splits.is_empty());
+        assert!(splits.iter().all(|split| split.snapshot_id() == 1));
+        let hits = direct.positions().unwrap();
+        assert_eq!(hits.len(), 2);
+        let batches: Vec<RecordBatch> = direct
+            .new_read_builder()
+            .with_projection(&["id"])
+            .read()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches[0].num_columns(), 2);
+        assert_eq!(column_i32(&batches, "id"), [100, 101]);
+        assert_eq!(
+            column_f32(&batches, SEARCH_SCORE_COLUMN),
+            [hits[0].score, hits[1].score]
+        );
+
         let mut results = Vec::new();
         for route in builder.route_builders().await.unwrap() {
             let result = route.execute().await.unwrap();
@@ -2073,6 +2094,11 @@ mod pk_hybrid_tests {
             .unwrap_err()
             .to_string()
             .contains("address spaces"));
+
+        let empty = builder.with_snapshot(None).execute().await.unwrap();
+        assert!(empty.positions().unwrap().is_empty());
+        assert!(empty.row_ids().is_err());
+        assert!(empty.snapshot_id().is_none());
     }
 
     /// A primary-key hybrid table whose user schema carries an extra column named
