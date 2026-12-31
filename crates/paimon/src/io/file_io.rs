@@ -49,6 +49,8 @@ use super::Storage;
 #[cfg(all(test, feature = "storage-memory"))]
 mod provider_tests;
 
+mod range_reader;
+
 #[cfg(feature = "storage-fs")]
 mod fuse;
 
@@ -87,7 +89,9 @@ pub trait FileIOProvider: std::fmt::Debug + Send + Sync + std::any::Any {
     /// Empty paths and `/` denote the operator root. For directory listings, the
     /// relative path must be an unchanged suffix of the original path starting
     /// at a component boundary; this permits reconstruction of reusable full URIs.
-    /// Object paths that OpenDAL would trim or collapse are rejected by FileIO.
+    /// FileIO rejects relative object paths that OpenDAL would trim or collapse.
+    /// Providers must validate the original root before building the operator:
+    /// OpenDAL removes standalone `.` segments before FileIO can inspect it.
     /// Rename requires both paths to resolve to the same shared service instance.
     async fn create(&self, path: &str) -> crate::Result<(Operator, String)>;
 
@@ -499,7 +503,7 @@ impl FileIO {
                 message: "Cannot presign an object path with dot segments".into(),
             });
         }
-        if !info.capability().presign_read {
+        if !info.capability().presign_read() {
             return Err(Error::IoUnsupported {
                 message: "Storage backend does not support presigned reads".into(),
             });
@@ -1103,7 +1107,7 @@ impl FileIO {
         }
         let info = op.info();
         let capability = info.capability();
-        if info.scheme() == "fs" || capability.rename_with_if_not_exists {
+        if info.scheme() == "fs" || capability.rename_with_if_not_exists() {
             return self.copy_via_staging(src, dst, true).await;
         }
         let (input, size) = self.copy_input(src).await?;
@@ -1114,7 +1118,7 @@ impl FileIO {
                 .try_to_write_atomic(dst, input.read_with_size(size).await?)
                 .await;
         }
-        if !capability.write_with_if_not_exists || !supports_conditional_upload(info.scheme()) {
+        if !capability.write_with_if_not_exists() || !supports_conditional_upload(info.scheme()) {
             return Err(Error::IoUnsupported {
                 message: format!(
                     "Storage '{}' cannot conditionally copy to '{dst}'",
@@ -1205,7 +1209,7 @@ impl FileIO {
 
         let info = op.info();
         let capability = info.capability();
-        let result = if capability.rename_with_if_not_exists {
+        let result = if capability.rename_with_if_not_exists() {
             let staging_path = format!("{relative_path}.tmp-{}", uuid::Uuid::new_v4());
             op.write(&staging_path, bytes).await?;
             let result = op
@@ -1221,7 +1225,7 @@ impl FileIO {
                 let _ = op.delete(&staging_path).await;
             }
             result
-        } else if capability.write_with_if_not_exists
+        } else if capability.write_with_if_not_exists()
             // Only known whole-object publishers are safe here: position
             // writers can expose incomplete files, and COS ignores conditional
             // puts on buckets that have ever enabled versioning. OSS requires
@@ -1409,7 +1413,7 @@ impl FileIO {
         let local = op_src.info().scheme() == "fs";
         #[cfg(not(feature = "storage-fs"))]
         let local = false;
-        if no_replace && !local && !op_src.info().capability().rename_with_if_not_exists {
+        if no_replace && !local && !op_src.info().capability().rename_with_if_not_exists() {
             return Err(Error::IoUnsupported {
                 message: format!(
                     "Storage '{}' cannot rename without replacing '{dst}'",
@@ -1564,7 +1568,21 @@ async fn resolve_provider_with_cache_namespace(
     Ok((op, relative_path, cache_namespace))
 }
 
+pub(super) fn reject_dot_segments(relative_path: &str) -> Result<()> {
+    // OpenDAL 0.60 removes standalone dot segments even for object keys.
+    // Check before resolving the key so writes and deletes cannot alias it.
+    if relative_path.split('/').any(|part| part == ".") {
+        return Err(Error::ConfigInvalid {
+            message: "Object path contains a standalone dot segment".into(),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
+    if !path.starts_with("file:/") {
+        reject_dot_segments(relative_path)?;
+    }
     // Providers may represent a bucket root (s3://bucket) as "/".
     if relative_path == "/" && !path.ends_with("//") {
         return Ok(());
@@ -2334,7 +2352,7 @@ impl InputFile {
             cache.put_file_size(&cache_path, size, &read_token).await;
             size
         };
-        let delegate = Arc::new(op.reader(&relative_path).await?);
+        let delegate = Arc::new(range_reader::open(&op, &relative_path).await?);
         CachedFileReader::new_with_token(delegate, &cache_path, size, cache.clone(), read_token)
             .read_full()
             .await
@@ -2486,7 +2504,7 @@ impl InputFile {
             // separate from the storage keys used by the local block cache.
             None => size.map(|_| format!("path:{}", self.path)),
         };
-        let reader = op.reader(&relative_path).await?;
+        let reader = range_reader::open(&op, &relative_path).await?;
         let (Some(cache), Some(cache_path)) = (&self.cache, cache_path.as_ref()) else {
             return Ok(InputFileReader::Direct {
                 reader,
@@ -2659,6 +2677,42 @@ mod file_action_test {
     };
     use opendal::{Capability, MetadataBuilder, OperationContext};
 
+    #[cfg(feature = "storage-memory")]
+    #[tokio::test]
+    async fn dot_segments_cannot_overwrite_or_delete_an_object() -> Result<()> {
+        let io = FileIO::from_path("memory:/")?.build()?;
+        let key = "memory:/db/ckpt/READY";
+        io.new_output(key)?
+            .write(Bytes::from_static(b"old"))
+            .await?;
+        for alias in [
+            "memory:/db/ckpt/./READY",
+            "memory:/./db/ckpt/READY",
+            "memory:///db/ckpt/./READY",
+            "/db/ckpt/./READY",
+        ] {
+            let write = async {
+                io.new_output(alias)?
+                    .write(Bytes::from_static(b"new"))
+                    .await
+            }
+            .await;
+            assert!(matches!(write, Err(Error::ConfigInvalid { .. })));
+            assert!(matches!(
+                io.delete_file(alias).await,
+                Err(Error::ConfigInvalid { .. })
+            ));
+            assert_eq!(io.new_input(key)?.read().await?, "old");
+        }
+        let hidden = "memory:///db/.hidden/file.parquet";
+        io.new_output(hidden)?
+            .write(Bytes::from_static(b"ok"))
+            .await?;
+        assert_eq!(io.new_input(hidden)?.read().await?, "ok");
+        io.delete_file(hidden).await?;
+        Ok(())
+    }
+
     #[derive(Debug)]
     struct CountingListProvider {
         pulls: Arc<AtomicUsize>,
@@ -2719,14 +2773,16 @@ mod file_action_test {
             ServiceInfo::with_scheme("counting")
         }
 
+        fn hints(&self) -> opendal::Hints {
+            opendal::Hints::new()
+        }
+
         fn capability(&self) -> Capability {
-            Capability {
-                read: true,
-                stat: true,
-                list: true,
-                list_with_recursive: true,
-                ..Default::default()
-            }
+            Capability::new()
+                .with_read(true)
+                .with_stat(true)
+                .with_list(true)
+                .with_list_with_recursive(true)
         }
 
         async fn create_dir(

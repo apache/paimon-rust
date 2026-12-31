@@ -89,7 +89,7 @@ async fn selection_is_explicit_and_missing_library_fails() {
     let config = oss_cpp_config_parse(props()).unwrap();
     let op = oss_cpp_config_build(&config, "bucket").unwrap();
     assert_eq!(op.info().scheme(), "oss-cpp");
-    assert!(op.info().capability().write_with_if_not_exists);
+    assert!(op.info().capability().write_with_if_not_exists());
     op.create_dir("/").await.unwrap();
     op.delete("/").await.unwrap();
     assert_eq!(
