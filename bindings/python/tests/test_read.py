@@ -151,6 +151,38 @@ def test_merge_empty_update_still_precedes_delete():
     assert MergeBatchExecution.for_deletes(batch.schema, matched).execute(batch).to_pylist() == [{"_ROW_ID": 11}]
 
 
+def test_self_merge_preserves_callback_schema_and_source_row_id():
+    from pypaimon_rust import MergeAssignment, MergePlan, WhenMatched
+
+    def increment(rows):
+        assert rows.column_names == ["v", "_ROW_ID"]
+        assert rows.schema.metadata == {b"unit": b"kWh"}
+        return rows["_ROW_ID"]
+
+    clauses = [WhenMatched.update({"v": MergeAssignment.function(increment)}, "s._ROW_ID > 0")]
+    plan = MergePlan.for_self_merge(pa.schema([("v", pa.int64())]), clauses, ["v"])
+    for value in (7, 8):
+        batch = pa.table({"_ROW_ID": [0, value], "v": [2, 3]}, metadata={"unit": "kWh"})
+        updates, _ = plan.self_merge_execution(batch)
+        assert updates.to_pylist() == [{"_ROW_ID": value, "v": value}]
+
+
+@pytest.mark.parametrize("row_id", ["_ROW_ID", "t._ROW_ID"])
+def test_merge_callback_with_only_row_id(row_id):
+    from pypaimon_rust import MergeAssignment, MergeBatchExecution, WhenMatched
+
+    def copy_id(rows):
+        assert rows.column_names == ["t._ROW_ID"]
+        assert rows.schema.metadata == {b"table": b"events"}
+        return rows["t._ROW_ID"]
+
+    clauses = [WhenMatched.update({"v": MergeAssignment.function(copy_id)})]
+    output = pa.schema([("_ROW_ID", pa.int64()), ("v", pa.int64())])
+    batch = pa.table({row_id: [7]}, metadata={"table": "events"})
+    execution = MergeBatchExecution.for_updates(batch.schema, output, clauses)
+    assert execution(batch).to_pylist() == [{"_ROW_ID": 7, "v": 7}]
+
+
 def test_merge_execution_resolves_aliased_row_id_once():
     from pypaimon_rust import MergeAssignment, MergeBatchExecution, WhenMatched
 

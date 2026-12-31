@@ -2107,6 +2107,16 @@ impl PyPlan {
         }
     }
 
+    /// One typed partition row per split in plan order.
+    fn partition_values(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        let batch = py
+            .detach(|| paimon::table::internal::plan_partition_values(&self.inner))
+            .map_err(to_py_err)?;
+        batch
+            .map(|batch| batch.to_pyarrow(py).map(Bound::unbind))
+            .transpose()
+    }
+
     fn splits(&self) -> Vec<PySplit> {
         self.inner
             .splits()

@@ -760,11 +760,20 @@ def test_indexed_partition_filter_uses_table_field_positions(table, mode, batch)
         assert rows.column('id').to_pylist() == [3]
 
 
+def test_constant_filters_without_a_field(table):
+    search = _single(table).with_filter({'method': 'alwaysTrue', 'field': None})
+    assert len(search.execute()) == 3
+    search.with_partition_filter({'method': 'alwaysFalse', 'field': None})
+    assert len(search.execute()) == 0
+
+
 @pytest.mark.parametrize('batch', [False, True])
 def test_partition_filter_rejects_data_fields(table, batch):
     builder = table.new_batch_vector_search_builder() if batch else table.new_vector_search_builder()
     with pytest.raises(Exception, match='Partition filter'):
         builder.with_partition_filter({'method': 'equal', 'field': 'id', 'literals': [1]})
+    with pytest.raises(Exception, match='non-partition'):
+        builder.with_partition_filter({'method': 'alwaysFalse', 'field': 'id'})
     with pytest.raises(ValueError, match='missing'):
         builder.with_filter({'method': 'equal', 'field': 'missing', 'literals': [1]})
 
@@ -1269,6 +1278,19 @@ def test_hybrid_options_are_captured_with_the_route_builder(table):
     assert sorted(captured.execute().row_ids().values()) == pytest.approx([1 / 3, 1, 1])
     updated = hybrid.route_builders()[1].search_builder()
     assert sorted(updated.execute().row_ids().values()) == pytest.approx([0, 1, 1])
+
+
+def test_captured_vector_route_removes_option_overrides(table):
+    key = "vector-index.search-mode"
+    hybrid = table.new_hybrid_search_builder().with_limit(3)
+    hybrid.add_vector_route("embedding", [1, 0], 3, options={key: "fast"})
+    route, = hybrid.route_builders()
+    builder = route.search_builder()
+    assert not route.execute().row_ids()
+    builder.with_option(key, None)
+    assert len(route.execute().row_ids()) == 3
+    builder.with_option(key, "fast").with_options({key: None})
+    assert len(route.execute().row_ids()) == 3
 
 
 def test_builders_have_no_separate_type_setter(table):

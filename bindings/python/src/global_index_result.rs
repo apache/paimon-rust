@@ -243,7 +243,7 @@ impl PyGlobalIndexResult {
     }
 
     fn is_scored(&self) -> bool {
-        self.inner.row_ids().is_ok()
+        self.inner.row_ids().is_ok() || self.inner.positions().is_ok()
     }
 
     fn score(&self, row_id: i64) -> PyResult<Option<f32>> {
@@ -371,7 +371,7 @@ impl PyGlobalIndexResult {
     }
     fn top_k(slf: &Bound<'_, Self>, k: i64) -> PyResult<Py<Self>> {
         let k = usize::try_from(k).map_err(|_| PyValueError::new_err("k must be non-negative"))?;
-        if slf.get().is_scored() && slf.get().__len__() <= k {
+        if slf.get().inner.row_ids().is_ok() && slf.get().__len__() <= k {
             return Ok(slf.clone().unbind());
         }
         let current = slf.get().current(None)?;
