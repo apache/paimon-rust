@@ -23,26 +23,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
+#[cfg(test)]
 use arrow_array::RecordBatch;
 use futures::{stream, StreamExt, TryStreamExt};
 
 #[cfg(test)]
 use crate::spec::SCAN_SNAPSHOT_ID_OPTION;
 use crate::spec::{CoreOptions, Predicate, Snapshot};
-use crate::table::data_file_reader::DataFileReader;
-use crate::table::pk_full_text_read::build_full_text_indexed_splits;
 use crate::table::pk_search_position::PrimaryKeySearchPosition;
 use crate::table::pk_search_ranker::{self, Ranking};
-use crate::table::pk_vector_indexed_split_read::{PkVectorIndexedSplit, PkVectorIndexedSplitRead};
-use crate::table::pk_vector_orchestrator::build_indexed_splits;
+use crate::table::pk_vector_indexed_split_read::PkVectorIndexedSplit;
 use crate::table::source::DataSplit;
-use crate::table::vector_search_common::{
-    collect_ranked_rows, ensure_no_reserved_read_columns, reorder_and_strip_position,
-    take_only_result, RankedRow,
-};
+use crate::table::vector_search_common::ensure_no_reserved_read_columns;
 use crate::table::{ArrowRecordBatchStream, GlobalIndexResult, RowRange, Table};
 use crate::vector_search::ScoredRowIds;
-use crate::vindex::pkvector::metric::VectorSearchMetric;
 
 const RRF_K: f32 = 60.0;
 const MAX_ROUTE_WORKERS: usize = 4;
@@ -84,7 +78,7 @@ impl HybridSearchRanker {
         }
     }
 
-    /// Fuse scored global results without resolving a table or executing queries.
+    /// Fuse scored results from one address space without resolving a table or executing queries.
     /// A shared captured table remains attached when every nonempty input uses
     /// the same read view. External or conflicting views retain only scores.
     pub fn rank(
@@ -96,6 +90,12 @@ impl HybridSearchRanker {
             return Err(crate::Error::ConfigInvalid {
                 message: "Limit must be positive".into(),
             });
+        }
+        if results.iter().any(|r| r.result.is_split_result()) {
+            if results.iter().any(|r| !r.result.is_split_result()) {
+                return Err(mixed_routes());
+            }
+            return self.rank_physical(results, limit);
         }
         let weighted = results
             .iter()
@@ -343,12 +343,12 @@ impl HybridSearchWeightedResult {
                 message: format!("Weight must be finite and positive, got: {weight}"),
             });
         }
-        if result.is_split_result() {
+        if result.is_split_result() && result.positions().is_err() {
             return Err(crate::Error::Unsupported {
-                message: "Hybrid route ranking requires global row-ID results; primary-key physical results are unsupported".into(),
+                message: "Hybrid route ranking requires scored primary-key physical results".into(),
             });
         }
-        let result = if result.row_ids().is_ok() {
+        let result = if result.is_split_result() || result.row_ids().is_ok() {
             result
         } else if result.is_empty() {
             GlobalIndexResult::from_scored_row_ids(ScoredRowIds::empty())
@@ -492,11 +492,11 @@ impl<'a> HybridSearchBuilder<'a> {
         self
     }
 
-    /// Configure every global route against one captured snapshot, including an
+    /// Configure every route against one captured snapshot, including an
     /// explicitly empty view. Queries may be completed on the returned builders;
     /// routes remain usable after this builder is dropped.
     pub async fn route_builders(&self) -> crate::Result<Vec<HybridSearchRouteBuilder>> {
-        self.validate_global_configuration()?;
+        self.validate_configuration()?;
         let table = self
             .route_read()
             .await?
@@ -512,7 +512,7 @@ impl<'a> HybridSearchBuilder<'a> {
         HybridSearchRouteResult::new(route.route.clone(), result)
     }
 
-    /// Fuse already evaluated global routes without reading table metadata or
+    /// Fuse already evaluated routes without reading table metadata or
     /// re-running a search. Preserve the shared captured read context, if any.
     pub fn rank(
         &self,
@@ -526,7 +526,7 @@ impl<'a> HybridSearchBuilder<'a> {
         self.ranker.rank(&weighted, limit)
     }
 
-    /// Execute and fuse global routes, retaining scores and the captured read view.
+    /// Execute and fuse routes, retaining scores and the captured read view.
     pub async fn execute(&self) -> crate::Result<super::GlobalIndexResult> {
         self.execute_internal(None).await
     }
@@ -552,23 +552,18 @@ impl<'a> HybridSearchBuilder<'a> {
                 message: "Scheduled hybrid search requires a data-evolution table".into(),
             });
         }
-        self.validate_global_search()?;
-        // Resolve once even for an empty table or a retained tag. Re-resolving
-        // selectors independently in the routes can observe different versions.
-        let (table, hits) = match self.route_read().await? {
-            Some(table) => {
-                let hits = self.execute_global_routes(&table, executor).await?;
-                (table, hits)
-            }
-            None => (
-                super::SnapshotRead::new(self.table.clone()).with_snapshot(None),
-                ScoredRowIds::empty(),
-            ),
-        };
-        Ok(super::GlobalIndexResult::from_global_search(
-            Arc::new(table),
-            hits,
-        ))
+        let routes = self.route_builders().await?;
+        self.validate_routes()?;
+        // Bound concurrent route work while retaining input order for fusion.
+        let results = stream::iter(routes)
+            .map(|route| async move {
+                let result = route.execute_internal(executor).await?;
+                self.to_route_result(&route, result)
+            })
+            .buffered(MAX_ROUTE_WORKERS)
+            .try_collect::<Vec<_>>()
+            .await?;
+        self.rank(&results)
     }
 
     fn validate_search(&self) -> crate::Result<usize> {
@@ -584,18 +579,11 @@ impl<'a> HybridSearchBuilder<'a> {
             })
     }
 
-    fn validate_global_configuration(&self) -> crate::Result<()> {
+    fn validate_configuration(&self) -> crate::Result<()> {
         let core = CoreOptions::new(self.table.schema().options());
         core.ensure_read_authorized()?;
         self.validate_search()?;
-        if self.classify_routes(&core)? == HybridAddressSpace::PrimaryKey {
-            return Err(crate::Error::DataInvalid {
-                message: "primary-key hybrid search does not produce global row ids; use the \
-                          materialized read (execute_read) instead"
-                    .to_string(),
-                source: None,
-            });
-        }
+        self.classify_routes(&core)?;
         for route in &self.routes {
             if route.kind == HybridSearchRouteKind::Vector
                 && !self
@@ -610,12 +598,6 @@ impl<'a> HybridSearchBuilder<'a> {
                 });
             }
         }
-        Ok(())
-    }
-
-    fn validate_global_search(&self) -> crate::Result<()> {
-        self.validate_global_configuration()?;
-        self.validate_routes()?;
         Ok(())
     }
 
@@ -689,24 +671,6 @@ impl<'a> HybridSearchBuilder<'a> {
         Ok(())
     }
 
-    async fn execute_global_routes(
-        &self,
-        table: &super::SnapshotRead,
-        executor: Option<&dyn super::SearchTaskExecutor>,
-    ) -> crate::Result<ScoredRowIds> {
-        // Bound concurrent route work while retaining input order for float
-        // accumulation and keeping each route's weight and limit attached to it.
-        let route_results = stream::iter(self.owned_route_builders(table))
-            .map(|route| async move {
-                let result = route.execute_internal(executor).await?;
-                self.to_route_result(&route, result)
-            })
-            .buffered(MAX_ROUTE_WORKERS)
-            .try_collect::<Vec<_>>()
-            .await?;
-        self.rank(&route_results)?.into_row_ids()
-    }
-
     /// Materialize the fused hybrid search hits into Arrow rows, best-fused-score
     /// first, with a `__paimon_search_score` column appended. Only the primary-key
     /// hybrid path can materialize rows: every route must resolve to a physical
@@ -718,10 +682,13 @@ impl<'a> HybridSearchBuilder<'a> {
     pub async fn execute_read(&self) -> crate::Result<ArrowRecordBatchStream> {
         let core = CoreOptions::new(self.table.schema().options());
         core.ensure_read_authorized()?;
-        let limit = self.validate_search()?;
+        self.validate_search()?;
 
         match self.classify_routes(&core)? {
-            HybridAddressSpace::PrimaryKey => self.execute_primary_key_hybrid_read(limit).await,
+            HybridAddressSpace::PrimaryKey => {
+                ensure_no_reserved_read_columns(self.table.schema().fields())?;
+                self.execute().await?.new_read_builder().read().await
+            }
             HybridAddressSpace::Global => Err(crate::Error::Unsupported {
                 message: "materialized hybrid read (execute_read) is only supported on the \
                           primary-key hybrid path; use execute for the \
@@ -744,141 +711,13 @@ impl<'a> HybridSearchBuilder<'a> {
             }
         }
         if any_pk && any_global {
-            return Err(crate::Error::Unsupported {
-                message: "Hybrid search cannot combine physical primary-key positions and global \
-                          row-id address spaces."
-                    .to_string(),
-            });
+            return Err(mixed_routes());
         }
         Ok(if any_pk {
             HybridAddressSpace::PrimaryKey
         } else {
             HybridAddressSpace::Global
         })
-    }
-
-    /// The all-primary-key hybrid read: run each route's candidate producer against
-    /// the ONE pinned snapshot, convert its candidates to shared physical positions,
-    /// fuse them via the configured ranker (each route uses its own limit, the
-    /// fusion uses the builder limit), select the physical source files the fused
-    /// positions reference, build indexed splits carrying the FUSED raw scores,
-    /// materialize, and reorder best-fused-first while stripping the internal
-    /// position column.
-    async fn execute_primary_key_hybrid_read(
-        &self,
-        limit: usize,
-    ) -> crate::Result<ArrowRecordBatchStream> {
-        // The materialized read projects every user column and then appends the
-        // internal `_PKEY_VECTOR_POSITION` and `__paimon_search_score` columns; a
-        // user column whose name collides with either (or with `_ROW_ID`) would be
-        // shadowed by a positional lookup, corrupting the reorder/strip and the
-        // fused score. Reject it up front — before any route runs and even when the
-        // fused result is empty — reusing the primary-key vector read's guard.
-        ensure_no_reserved_read_columns(self.table.schema().fields())?;
-        self.validate_routes()?;
-
-        // Snapshot pinning: resolve ONE snapshot for the whole primary-key hybrid
-        // read and plan every route against it, mirroring Java
-        // `HybridSearchBuilderImpl.routeBuilders()` (which resolves the snapshot
-        // once and injects it into every route builder). Only the "read latest"
-        // case is racy: a concurrent commit landing between the two route plans
-        // would otherwise pick different snapshots. Preserve the resolved snapshot
-        // itself so retained tags also work after the original snapshot expires.
-        let Some(route_table) = self.route_read().await? else {
-            return Ok(Box::pin(stream::empty()));
-        };
-
-        // Per-route search: positions (converted from candidates) + single-file
-        // source splits + the snapshot each route's plan pinned.
-        let mut routes: Vec<PkRoute> = Vec::with_capacity(self.routes.len());
-        for route in &self.routes {
-            let pk_route = match route.kind {
-                HybridSearchRouteKind::Vector => self.pk_vector_route(&route_table, route).await?,
-                HybridSearchRouteKind::FullText => {
-                    self.pk_full_text_route(&route_table, route).await?
-                }
-            };
-            routes.push(pk_route);
-        }
-
-        // Snapshot pinning: every route's plan must resolve the same snapshot, so
-        // never fuse across versions (mirrors Java `rankPhysical`'s mismatch guard).
-        // With a pinned snapshot above this is a defensive guard, not the primary
-        // mechanism.
-        check_single_snapshot(routes.iter().map(|r| r.snapshot_id))?;
-
-        // Fuse the per-route rankings into a single best-first position list bounded
-        // by the builder limit.
-        let fused = self.fuse_positions(&routes, limit)?;
-        if fused.is_empty() {
-            return Ok(Box::pin(stream::empty()));
-        }
-
-        // Physical sources: collect the single-file source splits across routes,
-        // validating cross-route metadata/DV consistency, then select only the files
-        // the fused positions reference (mirrors Java `physicalSources`).
-        let available = collect_physical_sources(&routes)?;
-
-        // Rank each fused position by its best-first ordinal via its FULL physical
-        // key so the file/position materialization order can be reduced back to
-        // best-first.
-        let mut rank_of: HashMap<(Vec<u8>, i32, String, i64), usize> = HashMap::new();
-        for (rank, position) in fused.iter().enumerate() {
-            rank_of.insert(
-                (
-                    position.partition().to_serialized_bytes(),
-                    position.bucket(),
-                    position.data_file_name().to_string(),
-                    position.row_position(),
-                ),
-                rank,
-            );
-        }
-
-        // Build the materialization splits DIRECTLY from the fused positions,
-        // carrying the FUSED raw scores (no distance conversion): those are the
-        // final relevance scores the output must expose.
-        let indexed_splits = build_hybrid_indexed_splits(&fused, &available)?;
-
-        // A predicate-free materialization reader projecting every user column; the
-        // indexed-split read appends the score column itself.
-        let materialize_reader = DataFileReader::new(
-            self.table.file_io().clone(),
-            self.table.schema_manager().clone(),
-            self.table.schema().id(),
-            self.table.schema().fields().to_vec(),
-            self.table.data_fields_extractor(),
-            self.table.schema().fields().to_vec(),
-            Vec::new(),
-        )
-        .with_partition_fields(self.table.schema().partition_fields())
-        .with_table_options(self.table.schema().options().clone());
-
-        let mut batches: Vec<RecordBatch> = Vec::new();
-        let mut ranked: Vec<RankedRow> = Vec::new();
-        for indexed in indexed_splits {
-            let partition_bytes = indexed.split.partition().to_serialized_bytes();
-            let bucket = indexed.split.bucket();
-            let file_name = indexed.split.data_files()[0].file_name.clone();
-            let mut read_stream =
-                PkVectorIndexedSplitRead::new(materialize_reader.clone()).read(&indexed)?;
-            while let Some(batch) = read_stream.try_next().await? {
-                let batch_index = batches.len();
-                collect_ranked_rows(
-                    &batch,
-                    batch_index,
-                    &partition_bytes,
-                    bucket,
-                    &file_name,
-                    &rank_of,
-                    &mut ranked,
-                )?;
-                batches.push(batch);
-            }
-        }
-
-        let output = reorder_and_strip_position(&batches, ranked)?;
-        Ok(Box::pin(stream::iter(output.into_iter().map(Ok))))
     }
 
     /// Resolve the ONE snapshot every route must plan against, as an
@@ -898,110 +737,61 @@ impl<'a> HybridSearchBuilder<'a> {
             .as_ref()
             .map(|s| super::SnapshotRead::new(self.table.clone()).with_snapshot(Some(s))))
     }
+}
 
-    /// Consume the raw vector candidates, retaining their source files
-    /// and pinned snapshot for fusion before materialization.
-    async fn pk_vector_route(
-        &self,
-        table: &super::SnapshotRead,
-        route: &HybridSearchRoute,
-    ) -> crate::Result<PkRoute> {
-        let mut builder = self.vector_route_builder(table, route);
-        builder.with_snapshot(table.snapshot());
-        let (scan, read) = builder.new_scan_and_read()?;
-        let result = read.search_primary_key(scan.plan().await?).await?;
-        let candidates = take_only_result(result.candidates, "vector search")?;
-        let cosine_distance_scores = result.metric == VectorSearchMetric::Cosine;
-        let positions = candidates
-            .iter()
-            .map(|candidate| {
-                // Negation preserves distance order and ties for RRF and MRR.
-                // Min-max normalization also works on -distance because it
-                // cancels the constant in the public cosine score 1 - distance.
-                let score = if cosine_distance_scores {
-                    -candidate.distance
-                } else {
-                    result.metric.distance_to_score(candidate.distance)
-                };
-                PrimaryKeySearchPosition::from_vector_candidate(candidate, score)
-            })
-            .collect::<crate::Result<Vec<_>>>()?;
-        let source_splits = build_indexed_splits(candidates, &result.source_splits, result.metric)?
-            .into_iter()
-            .map(|split| split.split)
-            .collect();
-        Ok(PkRoute {
-            positions,
-            source_splits,
-            snapshot_id: result.snapshot_id,
-            weight: route.weight as f64,
-            cosine_distance_scores,
-        })
-    }
-
-    /// Use the same scan and pre-filtered candidates as standalone full-text
-    /// search, retaining raw relevance scores until fusion.
-    async fn pk_full_text_route(
-        &self,
-        table: &super::SnapshotRead,
-        route: &HybridSearchRoute,
-    ) -> crate::Result<PkRoute> {
-        let mut builder = full_text_route_builder(table, route, self.filter.as_ref());
-        builder.with_snapshot(table.snapshot());
-        let (scan, read) = builder.new_scan_and_read()?;
-        let result = read.search_primary_key(scan.scan().await?).await?;
-        let positions = result
-            .candidates
-            .iter()
-            .map(PrimaryKeySearchPosition::from_full_text_candidate)
-            .collect::<crate::Result<Vec<_>>>()?;
-        let source_splits = build_full_text_indexed_splits(result.candidates, &result.splits)?
-            .into_iter()
-            .map(|split| split.split)
-            .collect();
-        Ok(PkRoute {
-            positions,
-            source_splits,
-            snapshot_id: result.snapshot_id,
-            weight: route.weight as f64,
-            cosine_distance_scores: false,
-        })
-    }
-
-    /// Fuse the per-route physical rankings via the configured ranker. Each route
-    /// contributes a weighted ranking only when it has positions (mirrors Java
-    /// `rankPhysical`), and the fusion is bounded to the builder limit.
-    fn fuse_positions(
-        &self,
-        routes: &[PkRoute],
-        limit: usize,
-    ) -> crate::Result<Vec<PrimaryKeySearchPosition>> {
-        let mut rankings = Vec::with_capacity(routes.len());
-        for route in routes {
-            if !route.positions.is_empty() {
-                rankings.push(
-                    Ranking::new(route.positions.clone(), route.weight)?
-                        .with_cosine_distance_scores(route.cosine_distance_scores),
-                );
-            }
-        }
-        match self.ranker {
-            HybridSearchRanker::Rrf => pk_search_ranker::weighted_rrf(&rankings, limit),
-            HybridSearchRanker::WeightedScore => pk_search_ranker::weighted_score(&rankings, limit),
-            HybridSearchRanker::Mrr => pk_search_ranker::weighted_mrr(&rankings, limit),
-        }
+fn mixed_routes() -> crate::Error {
+    crate::Error::Unsupported {
+        message: "Hybrid search cannot combine physical primary-key positions and global row-id address spaces.".into(),
     }
 }
 
-/// One primary-key route's fusion input: its converted physical positions, the
-/// single-file source splits its hits reference (for physical-sources
-/// materialization), the snapshot its plan pinned, and its fusion weight.
-struct PkRoute {
-    positions: Vec<PrimaryKeySearchPosition>,
-    source_splits: Vec<DataSplit>,
-    snapshot_id: i64,
-    weight: f64,
-    cosine_distance_scores: bool,
+impl HybridSearchRanker {
+    fn rank_physical(
+        &self,
+        routes: &[HybridSearchWeightedResult],
+        limit: usize,
+    ) -> crate::Result<GlobalIndexResult> {
+        let snapshot_id =
+            check_single_snapshot(routes.iter().map(|r| r.result.snapshot_id().unwrap_or(0)))?
+                .unwrap_or(0);
+        let mut rankings = Vec::with_capacity(routes.len());
+        for route in routes {
+            let mut positions = route.result.positions()?.to_vec();
+            if positions.is_empty() {
+                continue;
+            }
+            let distances = route.result.cosine_distances();
+            if let Some(distances) = distances {
+                // Negation preserves order for RRF/MRR and the relative scale for weighted scores.
+                for (position, distance) in positions.iter_mut().zip(distances) {
+                    position.score = -distance;
+                }
+            }
+            rankings.push(
+                Ranking::new(positions, route.weight as f64)?
+                    .with_cosine_distance_scores(distances.is_some()),
+            );
+        }
+        let fused = match self {
+            Self::Rrf => pk_search_ranker::weighted_rrf(&rankings, limit),
+            Self::WeightedScore => pk_search_ranker::weighted_score(&rankings, limit),
+            Self::Mrr => pk_search_ranker::weighted_mrr(&rankings, limit),
+        }?;
+        let sources = collect_physical_sources(routes)?;
+        let splits = build_hybrid_indexed_splits(&fused, &sources)?;
+        let table = routes
+            .first()
+            .filter(|first| {
+                routes
+                    .iter()
+                    .skip(1)
+                    .all(|r| first.result.shares_read_context(&r.result))
+            })
+            .and_then(|r| r.result.source_read())
+            .cloned()
+            .map(Arc::new);
+        GlobalIndexResult::from_indexed_splits(table, snapshot_id, fused, splits, None)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1074,11 +864,11 @@ type PhysicalFileKey = (Vec<u8>, i32, String);
 /// carries consistent metadata and deletion-file state. Mirrors Java
 /// `physicalSources`'s duplicate-consistency guard.
 fn collect_physical_sources(
-    routes: &[PkRoute],
+    routes: &[HybridSearchWeightedResult],
 ) -> crate::Result<HashMap<PhysicalFileKey, DataSplit>> {
     let mut available: HashMap<PhysicalFileKey, DataSplit> = HashMap::new();
     for route in routes {
-        for split in &route.source_splits {
+        for split in route.result.splits()? {
             if split.data_files().len() != 1 {
                 return Err(crate::Error::DataInvalid {
                     message: "primary-key scored source split must contain exactly one data file"
@@ -2177,10 +1967,8 @@ mod pk_hybrid_tests {
         );
     }
 
-    // (d) The PK hybrid path produces physical positions, not global row ids:
-    // execute must fail loud and point at execute_read.
     #[tokio::test]
-    async fn pk_hybrid_execute_fails_loud() {
+    async fn pk_hybrid_phases_match_execution_and_reject_mixed_results() {
         let table = build_hybrid_table(
             "memory:/pk_hybrid_guard",
             &[100, 101],
@@ -2210,11 +1998,34 @@ mod pk_hybrid_tests {
             .unwrap();
         builder.with_limit(2);
 
-        let execute_err = builder.execute().await.unwrap_err();
-        assert!(
-            format!("{execute_err:?}").contains("execute_read"),
-            "PK hybrid execute must point at execute_read, got: {execute_err:?}"
+        let direct = builder.execute().await.unwrap();
+        assert_eq!(direct.snapshot_id(), Some(1));
+        assert_eq!(direct.positions().unwrap().len(), 2);
+        let mut results = Vec::new();
+        for route in builder.route_builders().await.unwrap() {
+            let result = route.execute().await.unwrap();
+            results.push(builder.to_route_result(&route, result).unwrap());
+        }
+        let fused = builder.rank(&results).unwrap();
+        assert!(fused.table().is_some());
+        assert_eq!(direct.positions().unwrap(), fused.positions().unwrap());
+        let mut transported = results.clone();
+        let encoded = serde_json::to_vec(transported[1].result()).unwrap();
+        transported[1].weighted.result = serde_json::from_slice(&encoded).unwrap();
+        let detached = builder.rank(&transported).unwrap();
+        assert!(detached.table().is_none());
+        assert_eq!(detached.positions().unwrap(), fused.positions().unwrap());
+        assert_eq!(
+            direct.serialize_primary_key_splits().unwrap(),
+            fused.serialize_primary_key_splits().unwrap()
         );
+        let global = GlobalIndexResult::from_scored_row_ids(ScoredRowIds::empty());
+        results.push(HybridSearchRouteResult::new(builder.routes[0].clone(), global).unwrap());
+        assert!(builder
+            .rank(&results)
+            .unwrap_err()
+            .to_string()
+            .contains("address spaces"));
     }
 
     /// A primary-key hybrid table whose user schema carries an extra column named
@@ -2441,13 +2252,13 @@ mod pk_hybrid_tests {
             .schema()
             .options()
             .contains_key(SCAN_SNAPSHOT_ID_OPTION));
-        let route = builder
-            .pk_vector_route(&pinned, &builder.routes[0])
+        let route = builder.route_builders().await.unwrap()[0]
+            .execute()
             .await
             .unwrap();
-        assert_eq!(route.snapshot_id, 1);
-        assert_eq!(route.positions.len(), 2);
-        assert_eq!(route.source_splits.len(), 1);
-        assert_eq!(route.source_splits[0].snapshot_id(), route.snapshot_id);
+        assert_eq!(route.snapshot_id(), Some(1));
+        assert_eq!(route.positions().unwrap().len(), 2);
+        assert_eq!(route.splits().unwrap().len(), 1);
+        assert_eq!(route.splits().unwrap()[0].snapshot_id(), 1);
     }
 }

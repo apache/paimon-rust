@@ -17,8 +17,8 @@
 
 //! Global-index selections shared by searches and table scans.
 
+pub use super::pk_search_position::PrimaryKeySearchPosition;
 use super::{merge_row_ranges, DataSplit, Plan, RowRange, Table};
-use crate::spec::BinaryRow;
 use crate::table::pk_vector_indexed_split_read::PkVectorIndexedSplit;
 use crate::table::pk_vector_orchestrator::{
     build_indexed_splits, PkVectorCandidate, PkVectorSearchSplit,
@@ -31,16 +31,6 @@ use std::sync::Arc;
 mod read;
 pub use read::GlobalIndexResultReadBuilder;
 
-/// One scored physical row in a primary-key table, in relevance order.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PrimaryKeySearchPosition {
-    pub partition: BinaryRow,
-    pub bucket: i32,
-    pub data_file_name: String,
-    pub row_position: i64,
-    pub score: f32,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum GlobalIndexSelection {
     RowRanges(Vec<RowRange>),
@@ -48,6 +38,10 @@ enum GlobalIndexSelection {
     Splits {
         splits: Vec<DataSplit>,
         positions: Option<Vec<PrimaryKeySearchPosition>>,
+        // Public cosine scores can round distinct distances to the same value.
+        // Keep raw distances for a subsequent physical route ranking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cosine_distances: Option<Vec<f32>>,
     },
 }
 
@@ -108,6 +102,7 @@ impl GlobalIndexResult {
             selection: GlobalIndexSelection::Splits {
                 splits,
                 positions: None,
+                cosine_distances: None,
             },
             snapshot_id,
             read_context: None,
@@ -150,17 +145,11 @@ impl GlobalIndexResult {
     ) -> crate::Result<Self> {
         let positions = candidates
             .iter()
-            .map(|c| PrimaryKeySearchPosition {
-                partition: c.partition.clone(),
-                bucket: c.bucket,
-                data_file_name: c.data_file_name.clone(),
-                row_position: c.row_position,
-                score: c.score,
-            })
-            .collect();
+            .map(PrimaryKeySearchPosition::from_full_text_candidate)
+            .collect::<crate::Result<_>>()?;
         let splits =
             super::pk_full_text_read::build_full_text_indexed_splits(candidates, source_splits)?;
-        Self::from_indexed_splits(table, snapshot_id, positions, splits)
+        Self::from_indexed_splits(Some(table), snapshot_id, positions, splits, None)
     }
 
     pub(super) fn from_primary_key(
@@ -172,28 +161,40 @@ impl GlobalIndexResult {
     ) -> crate::Result<Self> {
         let positions = candidates
             .iter()
-            .map(|c| PrimaryKeySearchPosition {
-                partition: c.partition.clone(),
-                bucket: c.bucket,
-                data_file_name: c.data_file_name.clone(),
-                row_position: c.row_position,
-                score: metric.distance_to_score(c.distance),
+            .map(|c| {
+                PrimaryKeySearchPosition::from_vector_candidate(
+                    c,
+                    metric.distance_to_score(c.distance),
+                )
             })
-            .collect();
+            .collect::<crate::Result<_>>()?;
+        let distances = (metric == VectorSearchMetric::Cosine)
+            .then(|| candidates.iter().map(|c| c.distance).collect());
         let splits = build_indexed_splits(candidates, source_splits, metric)?;
         Self::from_indexed_splits(
-            Arc::new(super::SnapshotRead::new(table)),
+            Some(Arc::new(super::SnapshotRead::new(table))),
             snapshot_id,
             positions,
             splits,
+            distances,
         )
     }
 
-    fn from_indexed_splits(
-        table: Arc<super::SnapshotRead>,
+    pub(super) fn cosine_distances(&self) -> Option<&[f32]> {
+        match &self.selection {
+            GlobalIndexSelection::Splits {
+                cosine_distances, ..
+            } => cosine_distances.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn from_indexed_splits(
+        table: Option<Arc<super::SnapshotRead>>,
         snapshot_id: i64,
         positions: Vec<PrimaryKeySearchPosition>,
         splits: Vec<PkVectorIndexedSplit>,
+        cosine_distances: Option<Vec<f32>>,
     ) -> crate::Result<Self> {
         let splits = splits
             .into_iter()
@@ -208,16 +209,19 @@ impl GlobalIndexResult {
         #[cfg(feature = "internal-api")]
         let splits = {
             let mut splits = splits;
-            super::internal::capture_split_schema(table.schema(), &mut splits)?;
+            if let Some(table) = &table {
+                super::internal::capture_split_schema(table.schema(), &mut splits)?;
+            }
             splits
         };
         Ok(Self {
             selection: GlobalIndexSelection::Splits {
                 splits,
                 positions: Some(positions),
+                cosine_distances,
             },
             snapshot_id: (snapshot_id != 0).then_some(snapshot_id),
-            read_context: Some(IndexReadContext {
+            read_context: table.map(|table| IndexReadContext {
                 table,
                 vector_column: None,
             }),
@@ -245,15 +249,18 @@ impl GlobalIndexResult {
         let (Some(left), Some(right)) = (self.source_read(), other.source_read()) else {
             return false;
         };
-        left.selection.is_some()
-            && right.selection.is_some()
+        // A primary-key hit already carries its physical file and snapshot ID.
+        // Global IDs must also refer to the same captured snapshot selection.
+        ((self.is_split_result() && other.is_split_result())
+            || (left.selection.is_some()
+                && right.selection.is_some()
+                && left.snapshot() == right.snapshot()))
             && self.snapshot_id == other.snapshot_id
             && left.identifier() == right.identifier()
             && left.location() == right.location()
             && left.file_io().shares_backend(right.file_io())
             && left.branch() == right.branch()
             && left.schema() == right.schema()
-            && left.snapshot() == right.snapshot()
     }
 
     /// Source table retained by a search. External selections have no read context.
