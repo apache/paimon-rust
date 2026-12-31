@@ -16,7 +16,7 @@
 // under the License.
 
 use arrow::array::{Array, BinaryArray, LargeBinaryArray, StructArray};
-use paimon::variant::{VariantKind, VariantRef};
+use paimon::variant::{VariantKind, VariantProjection, VariantRef};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -104,20 +104,21 @@ pub(super) fn variant_to_pylist(
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let input = StructArray::from(input);
     let result = PyList::empty(py);
+    let mut projection = VariantProjection::new(&fields);
     for row in 0..input.len() {
         if input.is_null(row) {
             result.append(py.None())?;
             continue;
         }
-        let selected = VariantRef::project_fields(
-            bytes(input.column(0).as_ref(), row)?,
-            bytes(input.column(1).as_ref(), row)?,
-            &fields,
-        )
-        .map_err(invalid)?
-        .ok_or_else(|| PyTypeError::new_err("VARIANT root must be an object"))?;
+        let selected = projection
+            .project(
+                bytes(input.column(0).as_ref(), row)?,
+                bytes(input.column(1).as_ref(), row)?,
+            )
+            .map_err(invalid)?
+            .ok_or_else(|| PyTypeError::new_err("VARIANT root must be an object"))?;
         let item = PyDict::new(py);
-        for (key, field) in fields.iter().zip(selected) {
+        for (key, field) in fields.iter().zip(selected.iter().copied()) {
             if let Some(child) = field {
                 item.set_item(key, to_python(py, child)?)?;
             }

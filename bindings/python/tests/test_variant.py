@@ -391,6 +391,21 @@ def test_project_literal_fields():
     assert variant_to_pylist(array, ["a.b", "absent"]) == [{"a.b": 7}, None]
 
 
+def test_project_fields_reuses_layout_only_for_matching_dictionaries():
+    from pypaimon_rust.data import variant_to_pylist
+
+    # Reuse the layout with different values, omit a key, then remap key ID 0.
+    first = b"\x01\x02\x00\x01\x02ab"
+    second = b"\x01\x02\x00\x01\x02ba"
+    values = [b"\x02\x01\x00\x00\x02\x0c\x07", b"\x02\x01\x00\x00\x02\x0c\x08",
+              b"\x02\x01\x01\x00\x02\x0c\x09"]
+    column = pa.StructArray.from_arrays([
+        pa.array(values + [values[0], values[1]]), pa.array([first] * 3 + [second, first])
+    ], names=["value", "metadata"])
+    assert variant_to_pylist(column, ["a", "b"]) == [
+        {"a": 7}, {"a": 8}, {"b": 9}, {"b": 7}, {"a": 8}]
+
+
 def test_extract_paths_in_one_pass():
     array = pa.StructArray.from_arrays([
         pa.array([b"\x0c\x07", None], type=pa.binary()),

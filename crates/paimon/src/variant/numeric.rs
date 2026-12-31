@@ -17,7 +17,7 @@
 
 use super::*;
 
-pub(crate) struct VariantFloat32Projection {
+pub(crate) struct VariantObjectProjection {
     fields: HashMap<usize, ProjectedField>,
     output_width: usize,
     last_layout: Option<ObjectLayoutProjection>,
@@ -44,7 +44,7 @@ enum Float32ProjectionMode<'a> {
     Cast { fail_on_error: &'a [bool] },
 }
 
-impl VariantFloat32Projection {
+impl VariantObjectProjection {
     pub(crate) fn new(metadata: &[u8], fields: &[String]) -> Result<Self> {
         validate_metadata(metadata)?;
         let mut requested = HashMap::<&str, Vec<usize>>::new();
@@ -304,28 +304,56 @@ impl VariantFloat32Projection {
     }
 }
 
-impl<'a> VariantRef<'a> {
+/// Reuse one dictionary projection, object layout and scratch space per input chunk.
+/// Returned fields borrow the chunk. Missing fields remain distinct from Variant nulls.
+#[cfg(feature = "internal-api")]
+pub struct VariantProjection<'a> {
+    fields: &'a [String],
+    last: Option<(&'a [u8], VariantObjectProjection)>,
+    offsets: Vec<usize>,
+    output: Vec<Option<VariantRef<'a>>>,
+}
+
+#[cfg(feature = "internal-api")]
+impl<'a> VariantProjection<'a> {
+    pub fn new(fields: &'a [String]) -> Self {
+        Self {
+            fields,
+            last: None,
+            offsets: Vec::new(),
+            output: vec![None; fields.len()],
+        }
+    }
+
     /// Project literal top-level keys without decoding unselected siblings.
-    /// Non-object roots have no projection. Missing fields and Variant nulls
-    /// remain distinct in the returned slots.
-    pub fn project_fields(
+    pub fn project(
+        &mut self,
         value: &'a [u8],
         metadata: &'a [u8],
-        fields: &[String],
-    ) -> Result<Option<Vec<Option<Self>>>> {
+    ) -> Result<Option<&[Option<VariantRef<'a>>]>> {
         if value_kind(value, 0)? != VariantKind::Object {
             validate_payload(value, metadata)?;
             return Ok(None);
         }
-        let mut selection = VariantFloat32Projection::new(metadata, fields)?;
-        let mut output = vec![None; fields.len()];
-        selection.visit(value, metadata, &mut Vec::new(), |projected, child| {
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != metadata)
+        {
+            self.last = Some((
+                metadata,
+                VariantObjectProjection::new(metadata, self.fields)?,
+            ));
+        }
+        let (_, selection) = self.last.as_mut().unwrap();
+        self.output.fill(None);
+        selection.visit(value, metadata, &mut self.offsets, |projected, child| {
             for &index in &projected.outputs {
-                output[index] = Some(child);
+                self.output[index] = Some(child);
             }
             Ok(())
         })?;
-        Ok(Some(output))
+        Ok(Some(&self.output))
     }
 }
 
@@ -379,7 +407,7 @@ mod tests {
                 validate_payload(&value, variant.metadata()).unwrap();
                 let fields = vec!["a".to_string(), "b".to_string(), "missing".to_string()];
                 let mut projection =
-                    VariantFloat32Projection::new(variant.metadata(), &fields).unwrap();
+                    VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
                 let mut offsets = Vec::new();
                 let mut output = vec![None; fields.len()];
                 let expected = if layout.size == 0 {
@@ -480,7 +508,7 @@ mod tests {
         validate_payload(&value, variant.metadata()).unwrap();
 
         let fields = vec!["a".to_string(), "b".to_string(), "a".to_string()];
-        let mut projection = VariantFloat32Projection::new(variant.metadata(), &fields).unwrap();
+        let mut projection = VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
         let mut offsets = Vec::new();
         let mut output = vec![None; fields.len()];
         projection
@@ -509,7 +537,7 @@ mod tests {
             layout.offset_size,
         );
         let fields = vec!["a".to_string(), "b".to_string()];
-        let mut projection = VariantFloat32Projection::new(variant.metadata(), &fields).unwrap();
+        let mut projection = VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
         let mut offsets = Vec::new();
         let mut output = vec![None; fields.len()];
         for _ in 0..2 {

@@ -30,7 +30,9 @@ use crate::{Error, Result};
 use base64::{engine::general_purpose, Engine as _};
 
 mod numeric;
-pub(crate) use numeric::VariantFloat32Projection;
+pub(crate) use numeric::VariantObjectProjection;
+#[cfg(feature = "internal-api")]
+pub use numeric::VariantProjection;
 mod inference;
 pub(crate) use inference::VariantShreddingInferenceSession;
 
