@@ -1310,7 +1310,7 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.tracked")
         plan = table.new_read_builder().new_scan().plan(all_files=True)
         assert [(lo, hi) for lo, hi, _ in RowIdPlan(plan).groups()] == [(0, 2), (3, 5)]
-        selected = table.new_read_builder().with_partition_spec({"pt": "b"}).new_scan()
+        selected = table.new_read_builder().with_partition_filter(spec={"pt": "b"}).new_scan()
         assert [(lo, hi) for lo, hi, _ in RowIdPlan(selected.plan(all_files=True)).groups()] == [(3, 5)]
         builder = table.new_read_builder().with_row_ranges([(3, 4)])
 
@@ -1576,11 +1576,17 @@ def test_partition_spec_uses_typed_values_and_the_default_name(tmp_path):
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("pdb.spec")
     builder = table.new_read_builder().with_projection(["id"])
     for value, ids in [("__DEFAULT_PARTITION__", [2]), (None, [2]), ("false", [1]), (False, [1])]:
-        builder.with_partition_spec({"pt": value})
+        builder.with_partition_filter(spec={"pt": value})
         assert _read_partition_ids(builder, builder.new_scan().plan()) == ids
     with pytest.raises(ValueError, match="not a partition column"):
-        builder.with_partition_spec({"id": 2})
-    builder.with_partition_spec({})
+        builder.with_partition_filter(spec={"id": 2})
+    predicate = {"method": "isNull", "field": "pt"}
+    with pytest.raises(ValueError, match="either predicate or spec"):
+        builder.with_partition_filter(predicate, spec={"pt": False})
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [1]
+    assert builder.with_partition_filter(predicate) is builder
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [2]
+    builder.with_partition_filter(spec={})
     assert _read_partition_ids(builder, builder.new_scan().plan()) == [1, 2]
 
 

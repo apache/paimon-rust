@@ -220,15 +220,6 @@ pub struct PyReadBuilder {
 }
 
 impl PyReadBuilder {
-    fn set_partition_filter(&mut self, filter: Option<Predicate>) -> PyResult<()> {
-        self.table
-            .new_read_builder()
-            .with_partition_filter(filter.clone())
-            .map_err(to_py_err)?;
-        self.partition_filter = filter;
-        Ok(())
-    }
-
     #[cfg(test)]
     fn new(table: Arc<Table>) -> Self {
         Self::with_origin(table, Arc::new(Origin::Path(HashMap::new())))
@@ -489,38 +480,39 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// Set a scan-only partition selector using table fields. None clears it.
-    #[pyo3(signature = (predicate))]
+    /// Set a scan-only partition predicate or a map of partition values.
+    /// None clears the selector. In a spec, None and the default name match NULL.
+    #[pyo3(signature = (predicate=None, *, spec=None))]
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
         predicate: Option<&Bound<'_, PyDict>>,
+        spec: Option<crate::write::PythonPartitionSpec>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = predicate
-            .map(|predicate| {
-                dict_to_table_predicate(predicate, slf.table.schema(), slf.case_sensitive)
-            })
-            .transpose()?;
-        slf.set_partition_filter(filter)?;
-        Ok(slf)
-    }
-
-    /// Java ReadBuilder.withPartitionFilter(Map). A default partition name
-    /// designates NULL before any conversion to the partition column's type.
-    fn with_partition_spec<'py>(
-        mut slf: PyRefMut<'py, Self>,
-        spec: crate::write::PythonPartitionSpec,
-    ) -> PyResult<PyRefMut<'py, Self>> {
-        let values = crate::write::partition_spec(slf.py(), &slf.table, spec)?;
-        let pb = paimon::spec::PredicateBuilder::new(slf.table.schema().fields());
-        let predicates = values
-            .into_iter()
-            .map(|(key, value)| match value {
-                Some(value) => pb.equal(&key, value),
-                None => pb.is_null(&key),
-            })
-            .collect::<paimon::Result<Vec<_>>>()
+        let filter = match (predicate, spec) {
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err("Specify either predicate or spec"));
+            }
+            (Some(predicate), None) => Some(dict_to_table_predicate(
+                predicate,
+                slf.table.schema(),
+                slf.case_sensitive,
+            )?),
+            (None, Some(spec)) if !spec.is_empty() => {
+                let values = crate::write::partition_spec(slf.py(), &slf.table, spec)?;
+                let fields = values
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.clone()))
+                    .collect::<Vec<_>>();
+                let pb = paimon::spec::PredicateBuilder::new(slf.table.schema().fields());
+                Some(pb.partition_predicate(&fields).map_err(to_py_err)?)
+            }
+            (None, _) => None,
+        };
+        slf.table
+            .new_read_builder()
+            .with_partition_filter(filter.clone())
             .map_err(to_py_err)?;
-        slf.set_partition_filter((!predicates.is_empty()).then(|| Predicate::and(predicates)))?;
+        slf.partition_filter = filter;
         Ok(slf)
     }
 

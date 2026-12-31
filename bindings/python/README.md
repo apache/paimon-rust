@@ -177,6 +177,12 @@ unrestricted access and applies only to that call.
 Both modes respect the scan limit. Explicit incremental scans created with
 `new_incremental_scan()` accept only `plan()` with the default file selection.
 
+Use `builder.with_partition_filter(spec={"pt": "10"})` to select partitions by
+value. Rust converts each value to the partition column's type. `None` and
+the configured default partition name match NULL. Pass a predicate dictionary
+as the first argument for other comparisons. `with_partition_filter(None)`
+or `with_partition_filter(spec={})` clears the selector.
+
 Use `scan.with_shard(index, count, balanced=True)` to divide an append scan
 into contiguous row ranges. Configure `with_chunk_shuffle()` first to distribute
 whole shuffled chunks. Primary-key tables keep the default file or bucket
