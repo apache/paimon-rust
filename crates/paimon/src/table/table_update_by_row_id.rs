@@ -328,7 +328,7 @@ pub struct TableUpdateByRowId {
     index: RowIdFileIndex,
     updated: HashMap<i32, HashSet<i64>>,
     messages: Vec<CommitMessage>,
-    pub(super) blob_uri_reader_factory: Option<std::sync::Arc<dyn crate::io::UriReaderFactory>>,
+    blob_uri_reader_factory: Option<std::sync::Arc<dyn crate::io::UriReaderFactory>>,
 }
 
 impl TableUpdateByRowId {

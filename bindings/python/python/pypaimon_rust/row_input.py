@@ -15,14 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Row inputs for incremental updates by row ID."""
+"""Row inputs for writing and incremental updates by row ID."""
 
-from collections.abc import Callable
 from typing import Any, Protocol, TypeAlias
 
-from .uri_reader import UriReaderFactory
-
-__all__ = ["PositionalRow", "UpdateRow", "BlobRowEncoder"]
+__all__ = ["PositionalRow", "UpdateRow"]
 
 
 class PositionalRow(Protocol):
@@ -37,4 +34,3 @@ class PositionalRow(Protocol):
 
 
 UpdateRow: TypeAlias = dict[str, Any] | PositionalRow
-BlobRowEncoder: TypeAlias = Callable[[list[dict[str, Any]]], UriReaderFactory | None]

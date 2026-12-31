@@ -352,7 +352,7 @@ imported directly; nulls and values outside Int64 are rejected before writing.
 
 ### Incremental row-ID updates
 
-Import `UpdateRow`, `PositionalRow` and `BlobRowEncoder` from `pypaimon_rust`.
+Import `UpdateRow` and `PositionalRow` from `pypaimon_rust`.
 `update_row_columns` and `update_rows_columns` accept dictionaries or objects
 that implement `PositionalRow.get_field(position)`. Projected rows supply
 `row.fields` in input order. Rows without field metadata must have the same
@@ -360,9 +360,9 @@ length and order as the table schema. A selected field name must appear only
 once in the row metadata. Grouped updates read the selected values before
 advancing the iterator, so a cursor can reuse its row object.
 
-The optional `blob_row_encoder` on `new_update_by_row_id` receives copies
-of the selected values for rows with targets. It can replace live BLOBs
-with descriptors and return a `UriReaderFactory` for that call.
+Pass live BLOBs directly in the selected fields. The binding calls
+`new_input_stream()` only for rows with targets and releases the sources
+after each update. URI descriptors use the configured `UriReaderFactory`.
 
 ### Shard column updates
 
@@ -416,9 +416,16 @@ discards superseded rows. Memory still grows with the number of distinct keys.
 Omit the update projection to update all columns. An explicit empty projection
 and invalid key names are rejected before opening the input iterator.
 Use `builder.new_update(update_cols=["v"])` to derive a projected updater
-without changing subsequent operations. The optional `row_adapter` converts
-custom Python rows into dictionaries. Arrow batches bypass this callback.
-For BLOB tables, the binding validates every key before reading live payloads.
+without changing subsequent operations. Both `write_row` and `upsert_by_key`
+accept dictionaries and positional rows with `get_field(index)`. A projected
+row supplies `fields` with column names. A full-width row can supply its length
+and use table order.
+
+A live BLOB supplies `new_input_stream()`. The binding validates keys and lets
+core select the winning rows before opening streams. Optional `blob_source`
+metadata can expose literal bytes or a portable URI descriptor with `uri`,
+`offset` and `length`. Inline descriptor and view columns retain their references.
+Arrow batches continue to use their existing input path.
 
 ### Prepared MERGE operations
 
