@@ -174,6 +174,12 @@ impl<'a> VectorSearchBuilder<'a> {
         self
     }
 
+    /// Remove a query override, restoring the table's setting on this live builder.
+    pub fn without_option(&mut self, key: &str) -> &mut Self {
+        self.config.write().unwrap().options.remove(key);
+        self
+    }
+
     /// Attach a scalar predicate applied before vector Top-K. Range searches
     /// restrict the eligible rows before evaluating the distance interval.
     ///

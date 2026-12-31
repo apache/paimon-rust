@@ -31,7 +31,7 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -171,15 +171,27 @@ impl PyVectorSearchBuilder {
         slf
     }
 
-    fn with_option(mut slf: PyRefMut<'_, Self>, key: String, value: String) -> PyRefMut<'_, Self> {
-        slf.inner.with_options(HashMap::from([(key, value)]));
-        slf
+    #[pyo3(signature = (key, value))]
+    fn with_option(
+        slf: PyRefMut<'_, Self>,
+        key: String,
+        value: Option<String>,
+    ) -> PyRefMut<'_, Self> {
+        Self::with_options(slf, HashMap::from([(key, value)]))
     }
     fn with_options(
         mut slf: PyRefMut<'_, Self>,
-        options: HashMap<String, String>,
+        options: HashMap<String, Option<String>>,
     ) -> PyRefMut<'_, Self> {
-        slf.inner.with_options(options);
+        let mut values = HashMap::new();
+        for (key, value) in options {
+            if let Some(value) = value {
+                values.insert(key, value);
+            } else {
+                slf.inner.without_option(&key);
+            }
+        }
+        slf.inner.with_options(values);
         slf
     }
     fn with_filter<'py>(
@@ -194,7 +206,7 @@ impl PyVectorSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = dict_to_partition_predicate(predicate, slf.table.schema())?;
         slf.inner
             .with_partition_filter(predicate)
             .map_err(to_py_err)?;
@@ -313,7 +325,7 @@ impl PyBatchVectorSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = dict_to_partition_predicate(predicate, slf.table.schema())?;
         slf.config
             .batch(&slf.table)
             .map_err(to_py_err)?

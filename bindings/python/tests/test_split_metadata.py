@@ -412,6 +412,12 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
     ):
         with pytest.raises(NotImplementedError, match="non-partition"):
             text().with_filter(predicate)
+        hybrid = table.new_hybrid_search_builder().with_limit(2)
+        with pytest.raises(NotImplementedError, match="non-partition"):
+            hybrid.with_filter(predicate).add_full_text_route("body", "text", 2)
+        hybrid = table.new_hybrid_search_builder().add_full_text_route("body", "text", 2)
+        with pytest.raises(NotImplementedError, match="non-partition"):
+            hybrid.with_filter(predicate)
 
     true, false = {"method": "alwaysTrue"}, {"method": "alwaysFalse"}
     for predicate, expected in (
