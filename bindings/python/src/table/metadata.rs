@@ -15,30 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Branch-scoped managers. Optional factories convert only metadata values,
-//! leaving all discovery, caching, and publication in the table implementation.
+//! Branch-scoped managers for the native table.
 
-use super::{execute, to_py_err, PySnapshot, PyTable};
+use super::{execute, to_py_err, PySnapshot, PyTable, PyTag};
 use paimon::table::{SnapshotManager, Table};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::sync::Arc;
-
-pub(crate) type Factory = Option<Arc<Py<PyAny>>>;
-
-pub(crate) fn convert<'py>(
-    py: Python<'py>,
-    factory: &Factory,
-    value: impl IntoPyObject<'py>,
-) -> PyResult<Py<PyAny>> {
-    use pyo3::IntoPyObjectExt;
-    let value = value.into_py_any(py)?;
-    match factory {
-        Some(f) if !value.is_none(py) => f.call1(py, (value,)),
-        _ => Ok(value),
-    }
-}
 
 pub(crate) fn branch_name(name: Option<&str>) -> &str {
     name.filter(|name| !name.trim().is_empty())
@@ -87,8 +71,6 @@ impl PyBranchManager {
 #[pyclass(name = "SnapshotCommit", module = "pypaimon_rust")]
 pub(crate) struct PySnapshotCommit {
     pub table: Py<PyTable>,
-    pub snapshot_encoder: Factory,
-    pub statistics_encoder: Factory,
 }
 
 #[pymethods]
@@ -98,18 +80,12 @@ impl PySnapshotCommit {
         &self,
         py: Python<'_>,
         base_snapshot_uuid: Option<&str>,
-        snapshot: &Bound<'_, PyAny>,
+        snapshot: &PySnapshot,
         statistics: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let snapshot = convert(py, &self.snapshot_encoder, snapshot)?;
-        let stats =
-            convert(py, &self.statistics_encoder, statistics)?.extract::<Option<String>>(py)?;
-        self.table.borrow(py).commit_snapshot(
-            py,
-            base_snapshot_uuid,
-            &snapshot.bind(py).cast::<PySnapshot>()?.borrow(),
-            stats.as_deref().unwrap_or("[]"),
-        )
+        self.table
+            .borrow(py)
+            .commit_snapshot(py, base_snapshot_uuid, snapshot, statistics)
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -134,17 +110,6 @@ pub(crate) struct PySnapshotManager {
     pub inner: SnapshotManager,
     #[pyo3(get)]
     pub branch: String,
-    pub factory: Factory,
-}
-
-impl PySnapshotManager {
-    fn value(
-        &self,
-        py: Python<'_>,
-        snapshot: Option<paimon::spec::Snapshot>,
-    ) -> PyResult<Py<PyAny>> {
-        convert(py, &self.factory, snapshot.map(PySnapshot::new))
-    }
 }
 
 #[pymethods]
@@ -158,7 +123,6 @@ impl PySnapshotManager {
             table: self.table.clone(),
             inner,
             branch: branch.to_owned(),
-            factory: self.factory.clone(),
         })
     }
 
@@ -176,8 +140,8 @@ impl PySnapshotManager {
         self.inner.snapshot_path(snapshot_id)
     }
 
-    fn get_latest_snapshot(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.value(py, execute(py, self.inner.get_latest_snapshot())?)
+    fn get_latest_snapshot(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
+        Ok(execute(py, self.inner.get_latest_snapshot())?.map(PySnapshot::new))
     }
 
     #[pyo3(signature = (max_retries=5))]
@@ -198,37 +162,36 @@ impl PySnapshotManager {
         &self,
         py: Python<'_>,
         stop_snapshot_id: Option<i64>,
-    ) -> PyResult<Py<PyAny>> {
-        self.value(
-            py,
-            execute(py, self.inner.earliest_snapshot(stop_snapshot_id))?,
-        )
+    ) -> PyResult<Option<PySnapshot>> {
+        Ok(execute(py, self.inner.earliest_snapshot(stop_snapshot_id))?.map(PySnapshot::new))
     }
 
-    fn earlier_or_equal_time_mills(&self, py: Python<'_>, timestamp: i64) -> PyResult<Py<PyAny>> {
-        self.value(
-            py,
-            execute(py, self.inner.earlier_or_equal_time_millis(timestamp))?,
-        )
+    fn earlier_or_equal_time_mills(
+        &self,
+        py: Python<'_>,
+        timestamp: i64,
+    ) -> PyResult<Option<PySnapshot>> {
+        Ok(execute(py, self.inner.earlier_or_equal_time_millis(timestamp))?.map(PySnapshot::new))
     }
 
     fn earlier_than_time_mills(&self, py: Python<'_>, timestamp: i64) -> PyResult<Option<i64>> {
         execute(py, self.inner.earlier_than_time_millis(timestamp))
     }
 
-    fn later_or_equal_watermark(&self, py: Python<'_>, watermark: i64) -> PyResult<Py<PyAny>> {
-        self.value(
-            py,
-            execute(py, self.inner.later_or_equal_watermark(watermark))?,
-        )
+    fn later_or_equal_watermark(
+        &self,
+        py: Python<'_>,
+        watermark: i64,
+    ) -> PyResult<Option<PySnapshot>> {
+        Ok(execute(py, self.inner.later_or_equal_watermark(watermark))?.map(PySnapshot::new))
     }
 
     fn list_snapshot_ids(&self, py: Python<'_>) -> PyResult<Vec<i64>> {
         execute(py, self.inner.list_all_ids())
     }
 
-    fn get_snapshot_by_id(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<Py<PyAny>> {
-        self.value(py, execute(py, self.inner.try_get_snapshot(snapshot_id))?)
+    fn get_snapshot_by_id(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<Option<PySnapshot>> {
+        Ok(execute(py, self.inner.try_get_snapshot(snapshot_id))?.map(PySnapshot::new))
     }
 
     #[pyo3(signature = (snapshot_ids, max_workers=4))]
@@ -248,31 +211,25 @@ impl PySnapshotManager {
         )?;
         let result = PyDict::new(py);
         for (key, value) in snapshot_ids.into_iter().zip(values) {
-            result.set_item(key, self.value(py, value)?)?;
+            result.set_item(key, value.map(PySnapshot::new))?;
         }
         Ok(result.unbind())
     }
 
     #[pyo3(signature = (limit=None))]
-    fn list_snapshots(&self, py: Python<'_>, limit: Option<isize>) -> PyResult<Vec<Py<PyAny>>> {
+    fn list_snapshots(&self, py: Python<'_>, limit: Option<isize>) -> PyResult<Vec<PySnapshot>> {
         let limit = limit.map(|n| n.max(0) as usize);
         let values = execute(
             py,
             paimon::table::internal::list_snapshots(&self.inner, true, limit),
         )?;
-        values
-            .into_iter()
-            .map(|s| self.value(py, Some(s)))
-            .collect()
+        Ok(values.into_iter().map(PySnapshot::new).collect())
     }
 }
 
 #[pyclass(name = "TagManager", module = "pypaimon_rust")]
 pub(crate) struct PyTagManager {
     pub table: Py<PyTable>,
-    pub factory: Factory,
-    pub snapshot_encoder: Factory,
-    pub retention_validator: Factory,
 }
 
 #[pymethods]
@@ -300,19 +257,13 @@ impl PyTagManager {
             .tag_path(tag_name))
     }
 
-    fn get(&self, py: Python<'_>, tag_name: &str) -> PyResult<Py<PyAny>> {
-        let tag = self.table.borrow(py).get_tag_json(py, tag_name)?;
-        convert(py, &self.factory, tag)
+    fn get(&self, py: Python<'_>, tag_name: &str) -> PyResult<Option<Py<PyTag>>> {
+        self.table.borrow(py).get_tag(py, tag_name)
     }
 
-    fn get_or_throw(&self, py: Python<'_>, tag_name: &str) -> PyResult<Py<PyAny>> {
-        let value = self.get(py, tag_name)?;
-        if value.is_none(py) {
-            return Err(PyValueError::new_err(format!(
-                "Tag '{tag_name}' doesn't exist."
-            )));
-        }
-        Ok(value)
+    fn get_or_throw(&self, py: Python<'_>, tag_name: &str) -> PyResult<Py<PyTag>> {
+        self.get(py, tag_name)?
+            .ok_or_else(|| PyValueError::new_err(format!("Tag '{tag_name}' doesn't exist.")))
     }
 
     fn tag_exists(&self, py: Python<'_>, tag_name: &str) -> PyResult<bool> {
@@ -327,23 +278,18 @@ impl PyTagManager {
     fn create_tag(
         &self,
         py: Python<'_>,
-        snapshot: &Bound<'_, PyAny>,
+        snapshot: Option<&PySnapshot>,
         tag_name: &str,
         ignore_if_exists: bool,
         time_retained: Option<&str>,
     ) -> PyResult<()> {
-        convert(py, &self.retention_validator, time_retained)?;
-        let snapshot = convert(py, &self.snapshot_encoder, snapshot)?;
-        let snapshot = snapshot
-            .bind(py)
-            .extract::<Option<PyRef<'_, PySnapshot>>>()?;
         self.table.borrow(py).create_tag(
             py,
             tag_name,
             None,
             ignore_if_exists,
             time_retained,
-            snapshot.as_deref(),
+            snapshot,
         )
     }
 
@@ -351,18 +297,13 @@ impl PyTagManager {
     fn replace_tag(
         &self,
         py: Python<'_>,
-        snapshot: &Bound<'_, PyAny>,
+        snapshot: Option<&PySnapshot>,
         tag_name: &str,
         time_retained: Option<&str>,
     ) -> PyResult<()> {
-        convert(py, &self.retention_validator, time_retained)?;
-        let snapshot = convert(py, &self.snapshot_encoder, snapshot)?;
-        let snapshot = snapshot
-            .bind(py)
-            .extract::<Option<PyRef<'_, PySnapshot>>>()?;
         self.table
             .borrow(py)
-            .replace_tag(py, tag_name, None, time_retained, snapshot.as_deref())
+            .replace_tag(py, tag_name, None, time_retained, snapshot)
     }
 
     fn rename_tag(&self, py: Python<'_>, old_name: &str, new_name: &str) -> PyResult<()> {

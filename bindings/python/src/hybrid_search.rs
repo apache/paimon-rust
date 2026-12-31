@@ -809,10 +809,10 @@ assert sdk.HybridSearchRanker.RRF.rank(weighted, 2).new_read_builder().read() ==
 builder.with_snapshot(snapshot)
 captured = builder.route_builders()
 assert all(isinstance(route.snapshot(), sdk.Snapshot) for route in captured)
-assert all(route.snapshot().id() == 7 for route in captured)
+assert all(route.snapshot().id == 7 for route in captured)
 # Reconfiguring the hybrid builder cannot change handles already returned.
 builder.with_snapshot(None)
-assert all(route.snapshot().id() == 7 for route in captured)
+assert all(route.snapshot().id == 7 for route in captured)
 assert all(route.snapshot() is None for route in routes)
 incomplete.add_vector_route('embedding', [], 3).add_full_text_route('text', '', 3)
 incomplete.with_limit(2).with_snapshot(None)

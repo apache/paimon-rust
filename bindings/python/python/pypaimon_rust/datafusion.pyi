@@ -35,6 +35,7 @@ from . import (
     CommitMessage as CommitMessage,
     CompactIncrement as CompactIncrement,
     ChangelogManager as ChangelogManager,
+    Consumer as Consumer,
     ConsumerManager as ConsumerManager,
     CompactBuilder as CompactBuilder,
     DataField as DataField,

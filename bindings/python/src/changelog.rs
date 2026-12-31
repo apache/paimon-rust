@@ -19,12 +19,9 @@ use pyo3::prelude::*;
 
 use crate::catalog::execute;
 use crate::snapshot::PySnapshot;
-use crate::table::metadata::{convert, Factory};
 
 #[pyclass(name = "ChangelogManager", module = "pypaimon_rust")]
 pub(crate) struct PyChangelogManager {
-    pub(crate) factory: Factory,
-    pub(crate) snapshot_encoder: Factory,
     #[pyo3(get)]
     pub(crate) branch: String,
     pub(crate) inner: paimon::table::ChangelogManager,
@@ -37,7 +34,7 @@ impl PyChangelogManager {
     }
 
     fn commit(&self, py: Python<'_>, id: i64, snapshot: &PySnapshot) -> PyResult<()> {
-        execute(py, self.inner.commit(id, &snapshot.inner))
+        execute(py, self.inner.commit(id, &snapshot.prepared(py)?))
     }
 
     fn exists(&self, py: Python<'_>, id: i64) -> PyResult<bool> {
@@ -93,50 +90,40 @@ impl PyChangelogManager {
         self.exists(py, snapshot_id)
     }
 
-    fn try_get_changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<Py<PyAny>> {
-        let value = self.get(py, snapshot_id)?.ok_or_else(|| {
+    fn try_get_changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<PySnapshot> {
+        self.get(py, snapshot_id)?.ok_or_else(|| {
             pyo3::exceptions::PyFileNotFoundError::new_err(self.inner.path(snapshot_id))
-        })?;
-        convert(py, &self.factory, value)
+        })
     }
 
-    fn changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<Py<PyAny>> {
-        let value = self.get(py, snapshot_id)?.ok_or_else(|| {
+    fn changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<PySnapshot> {
+        self.get(py, snapshot_id)?.ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "Failed to read changelog from path {}",
                 self.inner.path(snapshot_id)
             ))
-        })?;
-        convert(py, &self.factory, value)
+        })
     }
 
-    fn long_lived_changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<Py<PyAny>> {
+    fn long_lived_changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<PySnapshot> {
         self.changelog(py, snapshot_id)
     }
 
     fn commit_changelog(
         &self,
         py: Python<'_>,
-        changelog: &Bound<'_, PyAny>,
+        changelog: &PySnapshot,
         changelog_id: i64,
     ) -> PyResult<()> {
-        let snapshot = convert(py, &self.snapshot_encoder, changelog)?;
-        self.commit(
-            py,
-            changelog_id,
-            &snapshot.bind(py).cast::<PySnapshot>()?.borrow(),
-        )
+        self.commit(py, changelog_id, changelog)
     }
 
     fn list_changelog_ids(&self, py: Python<'_>) -> PyResult<Vec<i64>> {
         self.list_ids(py)
     }
 
-    fn safely_get_all_changelogs(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        self.list_all(py)?
-            .into_iter()
-            .map(|s| convert(py, &self.factory, s))
-            .collect()
+    fn safely_get_all_changelogs(&self, py: Python<'_>) -> PyResult<Vec<PySnapshot>> {
+        self.list_all(py)
     }
 
     fn changelogs(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {

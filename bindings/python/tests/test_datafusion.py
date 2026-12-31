@@ -74,7 +74,7 @@ def test_golden_warehouse_with_legacy_tarfile(monkeypatch, tmp_path_factory):
 
     warehouse = golden_warehouse.__wrapped__(tmp_path_factory)
     catalog = PaimonCatalog({"warehouse": warehouse})
-    assert catalog.get_table("default.simple_log_table").latest_snapshot().id() == 1
+    assert catalog.get_table("default.simple_log_table").latest_snapshot().id == 1
 
 
 @pytest.mark.parametrize(
@@ -1070,11 +1070,11 @@ def test_list_databases_and_tables(golden_warehouse):
     assert table.location().endswith("/default.db/simple_log_table") or table.location()
 
     schema = table.schema()
-    field_names = [f.name() for f in schema.fields()]
+    field_names = [f.name for f in schema.fields]
     assert "id" in field_names
     assert "name" in field_names
     # simple_log_table is non-partitioned, so partition keys are empty.
-    assert schema.partition_keys() == []
+    assert schema.partition_keys == []
 
 # ---------------- #285: observability ----------------
 def test_snapshots_for_simple_table(golden_warehouse):
@@ -1083,14 +1083,14 @@ def test_snapshots_for_simple_table(golden_warehouse):
 
     snap = table.latest_snapshot()
     assert snap is not None
-    assert snap.id() >= 1
+    assert snap.id >= 1
     assert snap.commit_time_ms() > 0
-    assert snap.commit_kind() in {"APPEND", "COMPACT", "OVERWRITE", "ANALYZE"}
+    assert snap.commit_kind in {"APPEND", "COMPACT", "OVERWRITE", "ANALYZE"}
 
     snaps = table.list_snapshots()
     assert len(snaps) >= 1
     # Newest first.
-    assert snaps[0].id() == snap.id()
+    assert snaps[0].id == snap.id
 
 
 def test_partitions_and_tags_smoke(golden_warehouse):

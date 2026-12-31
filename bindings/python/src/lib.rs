@@ -167,6 +167,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
     m.add_class::<changelog::PyChangelogManager>()?;
+    m.add_class::<consumer::PyConsumer>()?;
     m.add_class::<consumer::PyConsumerManager>()?;
     m.add_class::<compact::PyCompactBuilder>()?;
     m.add_class::<write::PyPostponeFixedBucketWriteBuilder>()?;

@@ -40,6 +40,13 @@ const TAG_PREFIX: &str = "tag-";
 // Bound concurrent reads when a table has many tags.
 const TAG_READ_CONCURRENCY: usize = 32;
 
+/// A tag's full snapshot, local creation timestamp and exact retention in seconds.
+pub type TagMetadata = (
+    Snapshot,
+    Option<chrono::NaiveDateTime>,
+    Option<serde_json::Number>,
+);
+
 /// Manager for tag metadata in table files.
 ///
 /// Tags are named snapshots stored as JSON at `{table_path}/tag/tag-{name}`.
@@ -200,16 +207,11 @@ impl TagManager {
         ))
     }
 
-    pub(crate) async fn get_with_raw_metadata(
+    /// Read the local creation time and the exact decimal retention alongside the snapshot.
+    pub async fn get_with_raw_metadata(
         &self,
         tag_name: &str,
-    ) -> crate::Result<
-        Option<(
-            Snapshot,
-            Option<chrono::NaiveDateTime>,
-            Option<serde_json::Number>,
-        )>,
-    > {
+    ) -> crate::Result<Option<TagMetadata>> {
         let Some(bytes) = self.read_tag_file(tag_name).await? else {
             return Ok(None);
         };
@@ -232,17 +234,33 @@ impl TagManager {
     pub async fn list_all_with_metadata(
         &self,
     ) -> crate::Result<Vec<(String, Snapshot, Option<i64>, Option<f64>)>> {
+        Ok(self
+            .list_all_with_raw_metadata()
+            .await?
+            .into_iter()
+            .map(|(name, (snapshot, create_time, retained))| {
+                (
+                    name,
+                    snapshot,
+                    create_time.map(|value| value.and_utc().timestamp_millis()),
+                    retained.and_then(|value| value.as_f64()),
+                )
+            })
+            .collect())
+    }
+
+    /// Load full tags without losing the sub-millisecond part of their creation time.
+    pub async fn list_all_with_raw_metadata(&self) -> crate::Result<Vec<(String, TagMetadata)>> {
         let names = self.list_all_names().await?;
         stream::iter(names)
             .map(|name| async move {
-                let (snapshot, create_time, retained) = self
-                    .get_with_metadata(&name)
-                    .await?
-                    .ok_or_else(|| crate::Error::DataInvalid {
+                let metadata = self.get_with_raw_metadata(&name).await?.ok_or_else(|| {
+                    crate::Error::DataInvalid {
                         message: format!("tag '{name}' disappeared during listing"),
                         source: None,
-                    })?;
-                Ok::<_, crate::Error>((name, snapshot, create_time, retained))
+                    }
+                })?;
+                Ok::<_, crate::Error>((name, metadata))
             })
             .buffered(TAG_READ_CONCURRENCY)
             .try_collect()
@@ -430,7 +448,7 @@ struct RetainedTag<'a> {
 }
 
 /// Match Java's unsigned integer syntax and signed 64-bit value/seconds limits.
-fn parse_tag_time_retained(value: &str) -> Option<Duration> {
+pub fn parse_tag_time_retained(value: &str) -> Option<Duration> {
     let value = value.trim();
     let pos = value
         .find(|c: char| !c.is_ascii_digit())

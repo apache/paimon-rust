@@ -70,7 +70,7 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     # Simulate an earlier attempt which moved LATEST but failed to delete a snapshot.
     (root / "snapshot" / "LATEST").write_text("1")
     main.rollback_to(Instant.tag("restore") if by_name else Instant.snapshot(1))
-    assert main.latest_snapshot().id() == 1
+    assert main.latest_snapshot().id == 1
     assert main.list_snapshot_ids() == [1]
     assert main.list_tag_names() == ["restore"]
     assert (root / "snapshot" / "EARLIEST").read_text() == "1"
@@ -79,7 +79,7 @@ def test_rollback_restores_expired_snapshot_and_removes_newer_metadata(branch_ta
     assert (root / "changelog" / "LATEST").read_text() == "-1"
     assert not (root / "changelog" / "changelog-2").exists()
     assert blue.list_tag_names() == ["blue"]
-    assert blue.latest_snapshot().id() == 1
+    assert blue.latest_snapshot().id == 1
 
 
 def test_system_filter_arrow_literals(branch_tables):
@@ -157,7 +157,7 @@ def test_branch_rollback_only_cleans_selected_branch(branch_tables):
         assert blue.list_snapshot_ids() == [1, 2]
     blue.rollback_to(Instant.snapshot(1))
     assert blue.list_snapshot_ids() == [1]
-    assert main.latest_snapshot().id() == 2
+    assert main.latest_snapshot().id == 2
     assert main.list_tag_names() == ["main"]
 
 
@@ -169,12 +169,12 @@ def test_table_from_path_loads_latest_persisted_schema(tmp_path, branch_tables):
     (root / "schema" / "schema-3").write_text(json.dumps(schema))
     for path in (str(root), root.as_uri()):
         table = Table.from_path(path, options={})
-        assert table.schema().comment() == "latest"
+        assert table.schema().comment == "latest"
         assert table.identifier() == main.identifier()
         assert table.uuid() == main.uuid()
-        assert table.latest_snapshot().id() == 2
+        assert table.latest_snapshot().id == 2
         assert table.schema_manager().schema(0) is not None
-        assert table.latest_snapshot(branch="blue").id() == 1
+        assert table.latest_snapshot(branch="blue").id == 1
     with pytest.raises(ValueError, match="No schema found"):
         Table.from_path(str(tmp_path / "missing"))
     (root / "schema" / "schema-4").write_text("{")
@@ -197,10 +197,10 @@ def test_table_from_path_keeps_literal_names_on_restore(tmp_path, branch_tables,
         assert view.identifier_parts() == (database, name)
         assert view.branch() == "main"
         assert view.uuid() == f"{full_name}.1700000000000"
-        assert view.latest_snapshot().id() == 2
+        assert view.latest_snapshot().id == 2
     blue = Table.from_resolved_schema(str(root), table.schema_json(), branch="blue")
     assert blue.uuid().startswith(f"{full_name}$branch_blue.")
-    assert blue.latest_snapshot().id() == 1
+    assert blue.latest_snapshot().id == 1
 
 
 def test_historical_branch_head_cannot_be_updated(branch_tables):
@@ -236,7 +236,7 @@ def test_catalog_tag_operations_and_branch_source(tmp_path, branch_tables):
     assert main.get_tag_json("main") is None
     assert json.loads(main.get_tag_json("moved"))["id"] == 1
     catalog.create_branch("bdb.t$branch_blue", "copy", from_tag="blue")
-    assert catalog.get_table("bdb.t$branch_copy").latest_snapshot().id() == blue.latest_snapshot().id()
+    assert catalog.get_table("bdb.t$branch_copy").latest_snapshot().id == blue.latest_snapshot().id
     rows, token = catalog.list_partitions_paged("bdb.t", -1, "ignored")
     assert len(rows) == 2 and token is None
 
@@ -249,7 +249,7 @@ def test_table_from_path_normalizes_relative_parents(tmp_path, branch_tables, mo
     for location in ("../bdb.db/t", "file:../bdb.db/t", "missing/../../bdb.db/t"):
         table = Table.from_path(location)
         assert table.location() == main.location()
-        assert table.latest_snapshot().id() == 2
+        assert table.latest_snapshot().id == 2
 
 
 def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypatch):
@@ -263,8 +263,8 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypa
     monkeypatch.chdir(tmp_path)
     relative = Table.from_path("file:with%20space")
     monkeypatch.chdir(tmp_path.parent)
-    assert relative.latest_snapshot().id() == 2
-    assert Table.from_path(root.as_uri()).latest_snapshot().id() == 2
+    assert relative.latest_snapshot().id == 2
+    assert Table.from_path(root.as_uri()).latest_snapshot().id == 2
     assert Table.from_path(str(literal)).latest_snapshot() is None
     assert Table.from_path(literal.as_uri()).latest_snapshot() is None
 
@@ -276,7 +276,7 @@ def test_table_from_path_decodes_file_uri_once(tmp_path, branch_tables, monkeypa
 def test_copy_defers_selector_errors_to_scan(branch_tables, options, error):
     main, _, _ = branch_tables
     view = main.copy(options)
-    assert options.items() <= view.schema().options().items()
+    assert options.items() <= view.schema().options.items()
     with pytest.raises(ValueError, match=error):
         view.new_read_builder().new_scan().plan()
 
@@ -732,8 +732,8 @@ def test_table_from_path_reads_typed_options_from_python(branch_tables):
     path.write_text(json.dumps(schema))
     table = Table.from_path(main.location())
     for stored in (table.schema(), table.schema_manager().schema(0)):
-        assert stored.options()["bucket"] == "-1"
-        assert stored.options()["snapshot.ignore-empty-commit"] == "false"
+        assert stored.options["bucket"] == "-1"
+        assert stored.options["snapshot.ignore-empty-commit"] == "false"
 
 
 def test_branch_identity_and_read(branch_tables):
@@ -754,7 +754,7 @@ def test_schema_changes_use_branch_head_and_support_path_tables(branch_tables):
     main, blue, _ = branch_tables
     changes = json.dumps([dict(action="setOption", key="custom.key", value="v")])
     manager = Table.from_path(main.location()).schema_manager()
-    assert manager.commit_changes(changes).options()["custom.key"] == "v"
+    assert manager.commit_changes(changes).options["custom.key"] == "v"
     assert manager.list_all_ids() == [0, 1]
     assert blue.schema_manager().list_all_ids() == [0]
     manager.copy_with_branch("blue").commit_changes(changes)
@@ -775,12 +775,12 @@ def test_schema_history_uses_the_loaded_branch_cache(branch_tables):
     assert main.schema_manager().list_all_ids() == [0]
     assert main.schema_manager().schema(3) is None
     assert main.schema_manager().copy_with_branch("blue").list_all_ids() == [0, 3]
-    assert main.schema_manager().copy_with_branch("blue").latest().comment() == "blue schema"
+    assert main.schema_manager().copy_with_branch("blue").latest().comment == "blue schema"
     assert blue.schema_manager().copy_with_branch("main").schema(3) is None
     assert [json.loads(s.to_json())["id"] for s in blue.schema_manager().list_all()] == [0, 3]
-    assert blue.schema_manager().schema(3).comment() == "blue schema"
+    assert blue.schema_manager().schema(3).comment == "blue schema"
     version.unlink()
-    assert blue.schema_manager().schema(3).comment() == "blue schema"
+    assert blue.schema_manager().schema(3).comment == "blue schema"
     assert blue.schema_manager().list_all_ids() == [0]
     version.with_name("schema-4").write_text("{")
     assert main.schema_manager().copy_with_branch("blue").earliest_creation_time() == blue.schema_manager().earliest_creation_time()
@@ -807,17 +807,17 @@ def test_filesystem_uuid_uses_earliest_schema_file_mtime(branch_tables):
 
 def test_branch_snapshots_are_isolated(branch_tables):
     main, blue, empty = branch_tables
-    assert main.latest_snapshot().id() == 2
-    assert blue.latest_snapshot().id() == 1
-    assert blue.latest_snapshot(branch="main").id() == 2
+    assert main.latest_snapshot().id == 2
+    assert blue.latest_snapshot().id == 1
+    assert blue.latest_snapshot(branch="main").id == 2
     assert blue.list_snapshot_ids(branch="blue") == [1]
     assert empty.latest_snapshot() is None
-    assert [s.id() for s in main.list_snapshots()] == [2, 1]
-    assert [s.id() for s in main.list_snapshots(limit=1)] == [2]
-    assert [s.id() for s in main.list_snapshots(ascending=True, limit=1)] == [1]
-    assert [s.id() for s in main.list_snapshots(ascending=True)] == [1, 2]
+    assert [s.id for s in main.list_snapshots()] == [2, 1]
+    assert [s.id for s in main.list_snapshots(limit=1)] == [2]
+    assert [s.id for s in main.list_snapshots(ascending=True, limit=1)] == [1]
+    assert [s.id for s in main.list_snapshots(ascending=True)] == [1, 2]
     assert main.list_snapshots(limit=0) == []
-    assert [s.id() for s in blue.list_snapshots()] == [1]
+    assert [s.id for s in blue.list_snapshots()] == [1]
     assert empty.list_snapshots() == []
 
 
@@ -825,7 +825,7 @@ def test_snapshot_limit_applies_before_loading_files(branch_tables):
     main, _, _ = branch_tables
     # A file outside the requested range must never be deserialized.
     (Path(main.location()) / "snapshot" / "snapshot-4").write_text("invalid")
-    assert [s.id() for s in main.list_snapshots(ascending=True, limit=2)] == [1, 2]
+    assert [s.id for s in main.list_snapshots(ascending=True, limit=2)] == [1, 2]
     with pytest.raises(ValueError):
         main.list_snapshots(limit=1)
 
@@ -840,24 +840,24 @@ def test_resolve_snapshot_reuses_the_selected_view(tmp_path):
     selectors = {"scan.timestamp-millis": str(table.latest_snapshot().commit_time_ms() + 60000)}
     view = table.copy(selectors)
     ctx.sql("INSERT INTO paimon.history.t VALUES (2)")
-    assert view.latest_snapshot().id() == table.resolve_snapshot().id() == 2
-    assert table.copy(selectors).resolve_snapshot().id() == 2
-    assert view.resolve_snapshot().id() == view.new_read_builder().new_scan().plan().snapshot_id() == 1
+    assert view.latest_snapshot().id == table.resolve_snapshot().id == 2
+    assert table.copy(selectors).resolve_snapshot().id == 2
+    assert view.resolve_snapshot().id == view.new_read_builder().new_scan().plan().snapshot_id() == 1
 
 
 def test_resolve_snapshot_uses_table_options(branch_tables):
     main, blue, empty = branch_tables
-    assert main.resolve_snapshot().id() == 2
-    assert blue.resolve_snapshot().id() == 1
+    assert main.resolve_snapshot().id == 2
+    assert blue.resolve_snapshot().id == 1
     assert empty.resolve_snapshot() is None
     main.create_tag("2", 1)
-    assert main.copy({"scan.version": "2"}).resolve_snapshot().id() == 1
-    assert main.copy({"scan.snapshot-id": "2"}).resolve_snapshot().id() == 2
-    assert blue.copy({"scan.tag-name": "blue"}).resolve_snapshot().id() == 1
+    assert main.copy({"scan.version": "2"}).resolve_snapshot().id == 1
+    assert main.copy({"scan.snapshot-id": "2"}).resolve_snapshot().id == 2
+    assert blue.copy({"scan.tag-name": "blue"}).resolve_snapshot().id == 1
     first = str(main.earliest_snapshot().commit_time_ms())
     for key, expected in (("scan.creation-time-millis", 1), ("scan.file-creation-time-millis", 2)):
         view = main.copy({key: first})
-        assert view.resolve_snapshot().id() == view.new_read_builder().new_scan().plan().snapshot_id() == expected
+        assert view.resolve_snapshot().id == view.new_read_builder().new_scan().plan().snapshot_id() == expected
     assert empty.copy({"scan.creation-time-millis": first}).resolve_snapshot() is None
     with pytest.raises(ValueError):
         main.copy({"scan.version": "2", "scan.snapshot-id": "1"}).resolve_snapshot()
@@ -866,7 +866,7 @@ def test_resolve_snapshot_uses_table_options(branch_tables):
     for conflict in ({"scan.mode": "latest"}, {"incremental-between": "1,2"}):
         with pytest.raises(ValueError, match="cannot be used with"):
             main.copy({"scan.snapshot-id": "1", **conflict}).resolve_snapshot()
-    assert main.copy({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).resolve_snapshot().id() == 1
+    assert main.copy({"scan.mode": "from-snapshot", "scan.snapshot-id": "1"}).resolve_snapshot().id == 1
 
 
 def test_read_builder_validates_snapshot_options(branch_tables):
@@ -944,17 +944,17 @@ def test_metadata_reads_capture_their_own_snapshot(branch_tables):
 def test_branch_history_boundaries(branch_tables):
     main, blue, empty = branch_tables
     first = main.earliest_snapshot()
-    assert first.id() == 1
+    assert first.id == 1
     # Java always tries the first ID. The stop ID only bounds retries.
-    assert main.earliest_snapshot(stop_id=0).id() == 1
-    assert blue.earliest_snapshot(branch="main").id() == 1
+    assert main.earliest_snapshot(stop_id=0).id == 1
+    assert blue.earliest_snapshot(branch="main").id == 1
     ts = first.commit_time_ms()
     assert main.earlier_or_equal_time_millis(ts - 1) is None
     assert main.earlier_than_time_millis(ts - 1) is None
     assert main.earlier_than_time_millis(ts) == 0
     after = main.latest_snapshot().commit_time_ms() + 1
-    assert main.earlier_or_equal_time_millis(after).id() == 2
-    assert main.earlier_or_equal_time_millis(after, branch="blue").id() == 1
+    assert main.earlier_or_equal_time_millis(after).id == 2
+    assert main.earlier_or_equal_time_millis(after, branch="blue").id == 1
     assert blue.earlier_than_time_millis(after) == 1
     assert main.later_or_equal_watermark(1) is None
     assert empty.earliest_snapshot() is None
@@ -974,11 +974,11 @@ def test_history_excludes_snapshots_before_fast_forward_boundary(branch_tables):
         path.write_text(json.dumps(snapshot))
     (snapshots / "EARLIEST").write_text("2")
 
-    assert main.earliest_snapshot().id() == 2
+    assert main.earliest_snapshot().id == 2
     assert main.earlier_or_equal_time_millis(1500) is None
     assert main.earlier_than_time_millis(1500) is None
     assert main.earlier_than_time_millis(2000) == 1
-    assert main.later_or_equal_watermark(10).id() == 2
+    assert main.later_or_equal_watermark(10).id == 2
 
 
 @pytest.mark.parametrize("method,args", [
@@ -1027,7 +1027,7 @@ def test_branch_write_commit_keeps_main_history(tmp_path, branch_tables, branch,
     writer.close()
     committer.close()
 
-    assert table.latest_snapshot().id() == (2 if branch == "blue" else 1)
+    assert table.latest_snapshot().id == (2 if branch == "blue" else 1)
     for target, expected in ((table, [1, 3] if branch == "blue" else [3]), (main, [1, 2])):
         reader = target.new_read_builder()
         batches = reader.new_read().read(reader.new_scan().plan().splits())
@@ -1038,14 +1038,14 @@ def test_branch_write_commit_keeps_main_history(tmp_path, branch_tables, branch,
     if branch == "blue":
         assert empty.latest_snapshot() is None
     else:
-        assert blue.latest_snapshot().id() == 1
+        assert blue.latest_snapshot().id == 1
 
 
 def test_fast_forward_replaces_cached_metadata_and_preserves_source(tmp_path, branch_tables):
     _, blue, _ = branch_tables
     catalog = PaimonCatalog({"warehouse": str(tmp_path), "local-cache.enabled": "true"})
     main = catalog.get_table("bdb.t")
-    assert main.latest_snapshot().id() == 2
+    assert main.latest_snapshot().id == 2
     builder = blue.new_batch_write_builder()
     writer, committer = builder.new_write(), builder.new_commit()
     try:
@@ -1062,7 +1062,7 @@ def test_fast_forward_replaces_cached_metadata_and_preserves_source(tmp_path, br
     # The source and destination now have different commits at snapshot 2.
     (branch / "snapshot" / "LATEST").write_text("1")
     catalog.fast_forward("bdb.t", "blue")
-    assert main.latest_snapshot().uuid() == blue.latest_snapshot().uuid()
+    assert main.latest_snapshot().uuid == blue.latest_snapshot().uuid
     assert main.list_tag_names() == ["blue", "release"]
     assert (root / "tag" / "tag-release").read_bytes() == (branch / "tag" / "tag-release").read_bytes()
     assert (root / "snapshot" / "LATEST").read_text() == "2"
@@ -1085,7 +1085,7 @@ def test_fast_forward_rejects_gaps_before_changing_current_branch(tmp_path, bran
     (snapshots / "snapshot-3").write_text(json.dumps(dict(third, id=3)))
     with pytest.raises(CatalogError, match="Missing snapshot"):
         catalog.fast_forward("bdb.t", "blue")
-    assert main.latest_snapshot().id() == 2
+    assert main.latest_snapshot().id == 2
     assert main.list_tag_names() == ["main"]
 
 
@@ -1101,7 +1101,7 @@ def test_resolved_branch_must_agree_with_identifier(tmp_path, branch_tables):
         for kwargs in ({}, {"branch": "blue"}):
             table = restore(**kwargs)
             assert (table.identifier(), table.branch()) == ("b.db.t.with.dots", "blue")
-            assert table.latest_snapshot().id() == 1
+            assert table.latest_snapshot().id == 1
         for branch in ("main", "other"):
             with pytest.raises(ValueError, match="conflicts"):
                 restore(branch=branch)
@@ -1160,7 +1160,7 @@ def test_auto_tag_is_unique_per_snapshot_on_each_branch(branch_tables, mode):
     assert main.get_tag_json("2024-02-29") == before
     main.delete_tag("2024-02-28")
     main.replace_tag("2024-02-29", snapshot=first)
-    assert json.loads(main.get_tag_json("2024-02-29"))["id"] == first.id()
+    assert json.loads(main.get_tag_json("2024-02-29"))["id"] == first.id
 
 
 def test_table_tags_use_retained_snapshots_on_the_same_branch(branch_tables):
@@ -1200,7 +1200,7 @@ def test_create_branch_validates_new_names_on_the_selected_branch(tmp_path, bran
         assert error.value.code == 400
     assert catalog.list_branches("bdb.t") == ["blue", "empty"]
     blue.create_branch("dev１２３", from_tag="blue")
-    assert catalog.get_table("bdb.t$branch_dev１２３").latest_snapshot().id() == 1
+    assert catalog.get_table("bdb.t$branch_dev１２３").latest_snapshot().id == 1
 
 
 def test_legacy_numeric_branches_remain_usable(tmp_path, branch_tables):
@@ -1211,7 +1211,7 @@ def test_legacy_numeric_branches_remain_usable(tmp_path, branch_tables):
     for name in ("１２３", "١٢٣"):
         shutil.copytree(branches / "branch-blue", branches / ("branch-" + name))
     catalog.fast_forward("bdb.t$branch_empty", "１２３")
-    assert empty.latest_snapshot().id() == 1
+    assert empty.latest_snapshot().id == 1
     with pytest.raises(CatalogError, match="pure numeric"):
         main.rename_branch("１２３", "４５６")
     main.rename_branch("１２３", "renamed")
@@ -1354,7 +1354,7 @@ def test_filesystem_table_branch_operations_use_the_loaded_root(branch_tables):
     assert not main.branch_exists("sibling")
     assert main.branch_exists("renamed")
     blue.fast_forward("renamed")
-    assert blue.latest_snapshot().id() == 1
+    assert blue.latest_snapshot().id == 1
     with pytest.raises(ValueError, match="scan.primary-branch"):
         main.copy({"scan.primary-branch": "renamed"}).drop_branch("renamed")
     with pytest.raises(ValueError):
@@ -1446,7 +1446,7 @@ def test_dynamic_options_across_branch_copies(branch_tables):
     main, _, _ = branch_tables
     assert main.copy({"type": "TABLE"}).schema_json() == main.schema_json()
     schema = TableSchema.copy_with_options(main.schema_json(), {"read.batch-size": "42"})
-    assert schema.options()["read.batch-size"] == "42"
+    assert schema.options["read.batch-size"] == "42"
     view = main.copy({"read.batch-size": "7", "read.parallelism": "2"})
     updated = view.copy({"read.parallelism": None}).copy({"branch": "blue"})
     options = json.loads(updated.schema_json())["options"]
@@ -1480,22 +1480,22 @@ def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_p
     table = catalog.get_table("default.t")
     options = {"scan.snapshot-id": "1"}
     schema = TableSchema.copy_with_options(table.schema_json(), options)
-    assert schema.options()["scan.snapshot-id"] == "1"
-    assert schema.options()["sequence.field"] == "rev"
-    assert schema.fields()[1].name() == "rev"
-    assert schema.options()["bucket"] == "2"
+    assert schema.options["scan.snapshot-id"] == "1"
+    assert schema.options["sequence.field"] == "rev"
+    assert schema.fields[1].name == "rev"
+    assert schema.options["bucket"] == "2"
 
     selected = table.copy(options)
     historical = selected.schema()
-    assert historical.fields()[1].name() == "seq"
-    assert historical.options()["sequence.field"] == "seq"
-    assert historical.options()["bucket"] == "2"
+    assert historical.fields[1].name == "seq"
+    assert historical.options["sequence.field"] == "seq"
+    assert historical.options["bucket"] == "2"
 
     override = table.copy({"sequence.field": "id"})
-    assert override.copy(options).schema().options()["sequence.field"] == "id"
+    assert override.copy(options).schema().options["sequence.field"] == "id"
     refreshed = selected.copy_with_latest_schema().schema()
-    assert refreshed.fields()[1].name() == "rev"
-    assert refreshed.options()["sequence.field"] == "seq"
+    assert refreshed.fields[1].name == "rev"
+    assert refreshed.options["sequence.field"] == "seq"
 
 
 def test_captured_snapshot_uses_input_table_schema(tmp_path):
@@ -1517,7 +1517,7 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
         read = source.new_read_builder().with_snapshot(snapshot)
         plan = read.new_scan().plan()
         assert plan.snapshot_id() == 1
-        assert source.schema().fields()[0].name() == column
+        assert source.schema().fields[0].name == column
         batches = read.new_read().read_arrow(plan.splits())
         assert [row for batch in batches for row in batch.to_pylist()] == [{column: 1}]
     assert table.new_read_builder().new_scan().plan().snapshot_id() == 2
@@ -1535,19 +1535,19 @@ def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
     (root / "schema" / "schema-1").write_text(json.dumps(schema))
     current = main.copy({"read.batch-size": "7", "read.parallelism": None})
     refreshed = current.copy_with_latest_schema()
-    assert refreshed.schema().comment() == "new schema"
-    assert current.schema().comment() != "new schema"
-    assert refreshed.schema().options()["read.batch-size"] == "7"
-    assert "read.parallelism" not in current.schema().options()
-    assert refreshed.schema().options()["read.parallelism"] == "4"
-    assert refreshed.schema().options()["sequence.field.sort-order"] == "descending"
+    assert refreshed.schema().comment == "new schema"
+    assert current.schema().comment != "new schema"
+    assert refreshed.schema().options["read.batch-size"] == "7"
+    assert "read.parallelism" not in current.schema().options
+    assert refreshed.schema().options["read.parallelism"] == "4"
+    assert refreshed.schema().options["sequence.field.sort-order"] == "descending"
     assert blue.copy_with_latest_schema().branch() == "blue"
     assert json.loads(blue.copy_with_latest_schema().schema_json())["id"] == 0
     restored = Table.from_resolved_schema(str(root), current.schema_json())
-    assert restored.copy_with_latest_schema().schema().options() == refreshed.schema().options()
+    assert restored.copy_with_latest_schema().schema().options == refreshed.schema().options
 
     selected = refreshed.copy({"scan.snapshot-id": "1"}).copy_with_latest_schema()
-    assert selected.schema().comment() == "new schema"
+    assert selected.schema().comment == "new schema"
     assert selected.new_read_builder().new_scan().plan().snapshot_id() == 1
 
 
@@ -1557,16 +1557,16 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
     view = main.copy({"partition.default-name": "override", "incremental-between": "1,2"})
     read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
     assert read.new_scan().plan().snapshot_id() == 1
-    assert view.schema().options()["partition.default-name"] == "override"
-    assert view.schema().options()["incremental-between"] == "1,2"
-    assert "scan.snapshot-id" not in view.schema().options()
+    assert view.schema().options["partition.default-name"] == "override"
+    assert view.schema().options["incremental-between"] == "1,2"
+    assert "scan.snapshot-id" not in view.schema().options
     assert view.new_read_builder().new_scan().plan().snapshot_id() == 2
 
 
 def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
-    metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
+    metas = main.read_manifest_list(snapshot.delta_manifest_list)
     for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
         original = read(arg)
         stripped = read(arg, drop_stats=True)
@@ -1708,8 +1708,8 @@ def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     assert logs.latest_id() == 2
     assert logs.earliest_id() == 1
     assert logs.list_ids() == [1, 2]
-    assert [log.id() for log in logs.list_all()] == [1, 2]
-    assert logs.get(2).id() == second.id()
+    assert [log.id for log in logs.list_all()] == [1, 2]
+    assert logs.get(2).id == second.id
     assert branch.list_ids() == []
     branch.commit(1, first)
     directory = Path(main.location()) / "changelog"
@@ -1719,7 +1719,7 @@ def test_changelog_manager_uses_branch_and_java_hints(branch_tables):
     (directory / "LATEST").write_text("invalid")
     assert logs.latest_id() == logs.earliest_id() == 2
     assert logs.get(1) is None
-    assert branch.get(1).id() == 1
+    assert branch.get(1).id == 1
     logs.set_earliest_hint(None)
     logs.set_latest_hint(None)
     assert not (directory / "LATEST").exists()

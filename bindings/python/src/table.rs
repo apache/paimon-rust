@@ -56,7 +56,6 @@ pub struct PyTable {
 }
 
 pub(crate) mod metadata;
-use metadata::{convert, Factory};
 
 type Properties = HashMap<String, String>;
 type TablePickle = (Py<PyAny>, (Py<PyBytes>, Option<Py<PaimonCatalog>>));
@@ -91,8 +90,6 @@ pub struct PySchemaManager {
     origin: Arc<Origin>,
     #[pyo3(get)]
     branch: String,
-    factory: Factory,
-    changes_encoder: Factory,
     read_only: bool,
 }
 
@@ -112,8 +109,6 @@ impl PySchemaManager {
             inner: paimon::table::internal::schema_manager_for_branch(&self.table, Some(branch))
                 .map_err(to_py_err)?,
             branch: branch.to_owned(),
-            factory: self.factory.clone(),
-            changes_encoder: self.changes_encoder.clone(),
             read_only: self.read_only,
             table: self.table.clone(),
             origin: self.origin.clone(),
@@ -125,14 +120,12 @@ impl PySchemaManager {
             .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
     }
 
-    fn get_schema(&self, py: Python<'_>, schema_id: i64) -> PyResult<Py<PyAny>> {
-        convert(py, &self.factory, self.schema(py, schema_id)?)
+    fn get_schema(&self, py: Python<'_>, schema_id: i64) -> PyResult<Option<PyTableSchema>> {
+        self.schema(py, schema_id)
     }
 
-    fn latest(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let schema =
-            execute(py, self.inner.latest())?.map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s)));
-        convert(py, &self.factory, schema)
+    fn latest(&self, py: Python<'_>) -> PyResult<Option<PyTableSchema>> {
+        Ok(execute(py, self.inner.latest())?.map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
     }
 
     fn list_all_ids(&self, py: Python<'_>) -> PyResult<Vec<i64>> {
@@ -144,28 +137,19 @@ impl PySchemaManager {
     }
 
     #[pyo3(signature = (limit=None))]
-    fn list_all(&self, py: Python<'_>, limit: Option<isize>) -> PyResult<Vec<Py<PyAny>>> {
-        let limit = limit.map(|n| n.max(0) as usize);
-        execute(
-            py,
-            self.inner.list_all_with_limit(limit.unwrap_or(usize::MAX)),
-        )?
-        .into_iter()
-        .map(|s| {
-            convert(
-                py,
-                &self.factory,
-                PyTableSchema::new(Arc::unwrap_or_clone(s)),
-            )
-        })
-        .collect()
+    fn list_all(&self, py: Python<'_>, limit: Option<isize>) -> PyResult<Vec<PyTableSchema>> {
+        let limit = limit.map(|n| n.max(0) as usize).unwrap_or(usize::MAX);
+        Ok(execute(py, self.inner.list_all_with_limit(limit))?
+            .into_iter()
+            .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s)))
+            .collect())
     }
 
     fn commit_changes(
         &self,
         py: Python<'_>,
-        changes_json: &Bound<'_, PyAny>,
-    ) -> PyResult<Py<PyAny>> {
+        changes: &Bound<'_, PyAny>,
+    ) -> PyResult<PyTableSchema> {
         if self.read_only
             || self.table.is_time_traveled()
             || self
@@ -178,8 +162,7 @@ impl PySchemaManager {
                 "Cannot change schema through a historical table",
             ));
         }
-        let json = convert(py, &self.changes_encoder, changes_json)?;
-        let changes = crate::catalog::decode(&json.extract::<String>(py)?)?;
+        let changes = crate::catalog::records(changes)?;
         let owner = match self.origin.as_ref() {
             Origin::Rest(catalog, _) => Some(catalog),
             #[cfg(feature = "jdbc")]
@@ -194,18 +177,12 @@ impl PySchemaManager {
                 .with_branch(&self.branch)
                 .map_err(to_py_err)?;
             execute(py, catalog.alter_table(&id, changes, false))?;
-            return convert(
-                py,
-                &self.factory,
-                PyTableSchema::new(execute(py, catalog.get_table(&id))?.schema().clone()),
-            );
+            return Ok(PyTableSchema::new(
+                execute(py, catalog.get_table(&id))?.schema().clone(),
+            ));
         }
         let schema = execute(py, self.inner.commit_changes(changes))?;
-        convert(
-            py,
-            &self.factory,
-            PyTableSchema::new(Arc::unwrap_or_clone(schema)),
-        )
+        Ok(PyTableSchema::new(Arc::unwrap_or_clone(schema)))
     }
 }
 
@@ -515,14 +492,14 @@ impl PyTable {
     async fn tag_snapshot(
         table: &paimon::table::Table,
         snapshot_id: Option<i64>,
-        snapshot: Option<&PySnapshot>,
+        snapshot: Option<paimon::spec::Snapshot>,
     ) -> paimon::Result<paimon::spec::Snapshot> {
         match (snapshot_id, snapshot) {
             (Some(_), Some(_)) => Err(paimon::Error::DataInvalid {
                 message: "Specify only one of snapshot and snapshot_id".into(),
                 source: None,
             }),
-            (_, Some(snapshot)) => Ok(snapshot.inner.clone()),
+            (_, Some(snapshot)) => Ok(snapshot),
             (_, None) => paimon::table::internal::resolve_tag_snapshot(table, snapshot_id).await,
         }
     }
@@ -911,18 +888,11 @@ impl PyTable {
     }
 
     /// Get a version through the table's schema cache.
-    #[pyo3(signature = (*, factory=None, changes_encoder=None, read_only=false))]
-    fn schema_manager(
-        &self,
-        factory: Option<Py<PyAny>>,
-        changes_encoder: Option<Py<PyAny>>,
-        read_only: bool,
-    ) -> PyResult<PySchemaManager> {
+    #[pyo3(signature = (*, read_only=false))]
+    fn schema_manager(&self, read_only: bool) -> PyResult<PySchemaManager> {
         let table = self.native()?.clone();
         Ok(PySchemaManager {
             inner: table.schema_manager().clone(),
-            factory: factory.map(Arc::new),
-            changes_encoder: changes_encoder.map(Arc::new),
             read_only,
             branch: table.branch().to_owned(),
             table,
@@ -1144,74 +1114,41 @@ impl PyTable {
         metadata::PyBranchManager(slf.clone().unbind())
     }
 
-    #[pyo3(name="snapshot_manager", signature = (*, factory=None))]
-    fn py_snapshot_manager(
-        &self,
-        factory: Option<Py<PyAny>>,
-    ) -> PyResult<metadata::PySnapshotManager> {
+    #[pyo3(name = "snapshot_manager")]
+    fn py_snapshot_manager(&self) -> PyResult<metadata::PySnapshotManager> {
         let table = self.native()?;
         Ok(metadata::PySnapshotManager {
             branch: table.branch().to_owned(),
             inner: table.snapshot_manager(),
             table: table.clone(),
-            factory: factory.map(Arc::new),
         })
     }
 
-    #[pyo3(signature = (*, snapshot_encoder=None, statistics_encoder=None))]
-    fn new_snapshot_commit(
-        slf: &Bound<'_, Self>,
-        snapshot_encoder: Option<Py<PyAny>>,
-        statistics_encoder: Option<Py<PyAny>>,
-    ) -> metadata::PySnapshotCommit {
-        metadata::PySnapshotCommit {
-            table: slf.clone().unbind(),
-            snapshot_encoder: snapshot_encoder.map(Arc::new),
-            statistics_encoder: statistics_encoder.map(Arc::new),
-        }
+    fn new_snapshot_commit(slf: Py<Self>) -> metadata::PySnapshotCommit {
+        metadata::PySnapshotCommit { table: slf }
     }
 
-    #[pyo3(signature = (*, factory=None, snapshot_encoder=None, retention_validator=None))]
-    fn tag_manager(
-        slf: &Bound<'_, Self>,
-        factory: Option<Py<PyAny>>,
-        snapshot_encoder: Option<Py<PyAny>>,
-        retention_validator: Option<Py<PyAny>>,
-    ) -> metadata::PyTagManager {
-        metadata::PyTagManager {
-            table: slf.clone().unbind(),
-            factory: factory.map(Arc::new),
-            snapshot_encoder: snapshot_encoder.map(Arc::new),
-            retention_validator: retention_validator.map(Arc::new),
-        }
+    fn tag_manager(slf: Py<Self>) -> metadata::PyTagManager {
+        metadata::PyTagManager { table: slf }
     }
 
-    #[pyo3(signature = (*, factory=None, snapshot_encoder=None))]
-    fn changelog_manager(
-        &self,
-        factory: Option<Py<PyAny>>,
-        snapshot_encoder: Option<Py<PyAny>>,
-    ) -> PyResult<crate::changelog::PyChangelogManager> {
+    fn changelog_manager(&self) -> PyResult<crate::changelog::PyChangelogManager> {
         Ok(crate::changelog::PyChangelogManager {
             inner: self.native()?.changelog_manager(),
             branch: self.branch().to_owned(),
-            factory: factory.map(Arc::new),
-            snapshot_encoder: snapshot_encoder.map(Arc::new),
         })
     }
 
-    #[pyo3(signature = (*, branch=None, factory=None))]
+    #[pyo3(signature = (*, branch=None))]
     fn consumer_manager(
         &self,
         branch: Option<&str>,
-        factory: Option<Py<PyAny>>,
     ) -> PyResult<crate::consumer::PyConsumerManager> {
         let inner = paimon::table::internal::consumer_manager_for_branch(self.native()?, branch)
             .map_err(to_py_err)?;
         Ok(crate::consumer::PyConsumerManager {
             table: self.native()?.clone(),
             inner,
-            factory: factory.map(Arc::new),
         })
     }
 
@@ -1347,20 +1284,23 @@ impl PyTable {
     }
 
     /// Publish an already prepared snapshot on the table's own branch.
-    #[pyo3(signature = (base_snapshot_uuid, snapshot, statistics_json="[]"))]
+    #[pyo3(signature = (base_snapshot_uuid, snapshot, statistics=None))]
     fn commit_snapshot(
         &self,
         py: Python<'_>,
         base_snapshot_uuid: Option<&str>,
         snapshot: &PySnapshot,
-        statistics_json: &str,
+        statistics: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
-        let statistics: Vec<paimon::spec::PartitionStatistics> =
-            crate::catalog::decode(statistics_json)?;
+        let statistics = statistics
+            .map(crate::catalog::records)
+            .transpose()?
+            .unwrap_or_default();
+        let snapshot = snapshot.prepared(py)?;
         execute(
             py,
             self.native()?
-                .commit_snapshot(base_snapshot_uuid, &snapshot.inner, &statistics),
+                .commit_snapshot(base_snapshot_uuid, &snapshot, &statistics),
         )
     }
 
@@ -1374,6 +1314,12 @@ impl PyTable {
 
     fn tag_exists(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
         execute(py, self.native()?.tag_manager().tag_exists(name))
+    }
+
+    fn get_tag(&self, py: Python<'_>, name: &str) -> PyResult<Option<Py<PyTag>>> {
+        execute(py, self.native()?.tag_manager().get_with_raw_metadata(name))?
+            .map(|metadata| PyTag::new(py, name.to_owned(), metadata))
+            .transpose()
     }
 
     /// Return all tag fields, including the local timestamp and fractional retention.
@@ -1402,6 +1348,8 @@ impl PyTable {
         time_retained: Option<&str>,
         snapshot: Option<&PySnapshot>,
     ) -> PyResult<()> {
+        crate::tag::validate_retention(time_retained)?;
+        let snapshot = snapshot.map(|s| s.prepared(py)).transpose()?;
         let table = self.native()?;
         let manager = table.tag_manager();
         execute(py, async {
@@ -1430,6 +1378,8 @@ impl PyTable {
         time_retained: Option<&str>,
         snapshot: Option<&PySnapshot>,
     ) -> PyResult<()> {
+        crate::tag::validate_retention(time_retained)?;
+        let snapshot = snapshot.map(|s| s.prepared(py)).transpose()?;
         let table = self.native()?;
         let manager = table.tag_manager();
         execute(py, async {
@@ -1563,13 +1513,12 @@ impl PyTable {
         execute(py, self.native()?.fast_forward_from_filesystem(name))
     }
 
-    fn list_tags(&self) -> PyResult<Vec<PyTag>> {
+    fn list_tags(&self, py: Python<'_>) -> PyResult<Vec<Py<PyTag>>> {
         let tm = self.native()?.tag_manager();
-        let tags = runtime().block_on(tm.list_all()).map_err(to_py_err)?;
-        Ok(tags
-            .into_iter()
-            .map(|(name, snap)| PyTag::new(name, snap.id()))
-            .collect())
+        let tags = execute(py, tm.list_all_with_raw_metadata())?;
+        tags.into_iter()
+            .map(|(name, metadata)| PyTag::new(py, name, metadata))
+            .collect()
     }
 
     fn list_partitions(&self) -> PyResult<Vec<HashMap<String, String>>> {

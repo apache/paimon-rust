@@ -67,7 +67,7 @@ def test_batch_auto_compaction_visibility_and_changelog(tmp_path, mode, write_on
 
     enabled = write_only != "true"
     compacted = enabled and mode != "deduplicate"
-    snapshot_id = table.latest_snapshot().id()
+    snapshot_id = table.latest_snapshot().id
     snapshot = json.loads((Path(table.location()) / "snapshot" / f"snapshot-{snapshot_id}").read_text())
     assert snapshot["commitKind"] == ("COMPACT" if compacted else "APPEND")
     expected_id = 2

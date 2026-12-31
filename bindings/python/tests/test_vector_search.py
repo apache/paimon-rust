@@ -85,7 +85,7 @@ def test_transport_captures_search_and_empty_snapshot(table, batch):
     scan, reader, empty_scan = pickle.loads(pickle.dumps((scan, reader, empty_scan)))
     assert empty_scan.scan().snapshot() is None
     plan = scan.scan()
-    assert plan.snapshot().id() == 1
+    assert plan.snapshot().id == 1
     if batch:
         planned = reader.read_batch_plan(plan)
         split_hits = reader.read_batch(iter(plan.splits()))
@@ -425,7 +425,7 @@ def test_primary_key_full_text_splits_keep_their_snapshot(tmp_path):
     plan = scan.scan()
     ctx.sql("INSERT INTO paimon.db.t VALUES (2, 'needle')")
     result = reader.read(iter(plan.splits()))
-    assert result.snapshot_id() == plan.snapshot().id()
+    assert result.snapshot_id() == plan.snapshot().id
     assert result.positions() == reader.read_plan(plan).positions()
     with pytest.raises(ValueError, match="share a captured snapshot"):
         reader.read(plan.splits() + scan.scan().splits())
@@ -553,7 +553,7 @@ def test_vector_build_echoed_schema_retains_source_semantics(table, kind):
         f'{kind}.dimension': '2', f'{kind}.metric': 'cosine',
         'nlist': 'ignored table property', 'vindex.build.granule.enabled': 'true',
     })
-    options = configured.schema().options()
+    options = configured.schema().options
     builder = (configured.new_global_index_build_builder().with_index_column('embedding')
                .with_index_type(kind))
     assert builder.plan().shards()
@@ -714,7 +714,7 @@ def test_full_text_json_encoded_lists_keep_raw_and_indexed_semantics(tmp_path, s
     before = hits('data')
     assert len(before) == 1
     builder = (table.new_global_index_build_builder().with_index_column('body')
-               .with_index_type('full-text').with_options(table.schema().options()))
+               .with_index_type('full-text').with_options(table.schema().options))
     assert builder.execute() == 1
     assert len(hits('paimon')) == 0
     assert hits('data') == before
@@ -784,7 +784,7 @@ def test_scan_read_keeps_snapshot_and_is_reusable(table):
     assert sorted(ids[:2]) == [1, 3]
     assert ids[2] == 2
     assert rows.column('__paimon_search_score').to_pylist() == pytest.approx([1, 1, 1 / 3])
-    assert result.snapshot_id() == plan.snapshot().id() == 1
+    assert result.snapshot_id() == plan.snapshot().id == 1
     assert reader.read_plan(plan).row_ids() == result.row_ids()
     assert len(builder.execute()) == 4
     filtered = _single(table).with_filter({'method': 'equal', 'field': 'id', 'literals': [1]})
@@ -1685,7 +1685,7 @@ def test_pickle_hybrid_route_preserves_live_builder(table):
     route.search_builder().with_limit(1)
     restored, search = pickle.loads(pickle.dumps((route, route.search_builder())))
     assert restored.search_builder() is search
-    assert restored.snapshot().id() == route.snapshot().id()
+    assert restored.snapshot().id == route.snapshot().id
     assert restored.execute().row_ids() == route.execute().row_ids()
     search.with_limit(2)
     result = restored.execute()

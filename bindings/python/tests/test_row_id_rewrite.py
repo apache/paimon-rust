@@ -464,14 +464,14 @@ def test_rewrite_text_neighbors(catalog, fmt, options, neighbor, lossless):
     writer = table.copy({'file.format': fmt, 'file.compression': 'none'})
     commit, messages = stage(writer, (0, {'v': pa.array(['new'])}))
     compact(table)
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     if lossless:
         commit.commit(messages)
         assert [row['v'] for row in rows(table)] == ['new', neighbor, 'xyz']
     else:
         with pytest.raises(ValueError, match=fmt.upper()):
             commit.commit(messages)
-        assert table.latest_snapshot().id() == before
+        assert table.latest_snapshot().id == before
         assert [row['v'] for row in rows(table)] == ['old', neighbor, 'xyz']
 
 
@@ -491,7 +491,7 @@ def test_rewrite_validates_fully_staged_rows_after_format_change(catalog, fmt, k
     updater = worker.new_update().new_update_by_row_id()
     messages = updater.update_columns(pa.table({'_ROW_ID': [0, 1], 'v': values}), ['v'])
     compact(table)
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     # Every row was staged in Parquet. Recovery must re-encode both in the committer's format.
     writer = table.copy({'file.format': fmt})
     commit = writer.new_batch_write_builder().with_commit_user('worker').new_commit()
@@ -501,7 +501,7 @@ def test_rewrite_validates_fully_staged_rows_after_format_change(catalog, fmt, k
     else:
         with pytest.raises(ValueError, match='TEXT|TIMESTAMP'):
             commit.commit(messages)
-        assert table.latest_snapshot().id() == before
+        assert table.latest_snapshot().id == before
         assert [row['v'] for row in rows(table)] == [None, None]
 
 
@@ -586,11 +586,11 @@ def test_distributed_rewrite_plans_without_publishing(catalog):
     [group] = plan.groups
     assert isinstance(group, RowIdRewriteGroup)
     assert group.columns == ['v']
-    assert group.staged.snapshot_id() == group.current.snapshot_id() == snapshot.id()
+    assert group.staged.snapshot_id() == group.current.snapshot_id() == snapshot.id
     assert [(start, end) for start, end, _ in RowIdPlan(group.current).groups()] == [(0, 1)]
     read = table.new_read_builder().with_projection(['v', '_ROW_ID']).new_read()
     assert read.read(group.staged.splits())[0].to_pylist() == [{'v': 99, '_ROW_ID': 0}]
-    assert table.latest_snapshot().id() == head.id()
+    assert table.latest_snapshot().id == head.id
     commit.abort(messages)
 
 
@@ -619,20 +619,20 @@ def test_rewrite_checks_history_on_the_original_ranges(catalog, other_id):
     other, changes = stage(table, (other_id, {'v': ints(88)}))
     other.commit(changes)
     compact(table)
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     if other_id == 0:
         with pytest.raises((ValueError, RuntimeError), match='MERGE INTO'):
             commit.plan_row_id_rewrite(messages, table.latest_snapshot())
         with pytest.raises((ValueError, RuntimeError), match='MERGE INTO') as exc:
             commit.commit(messages)
         assert not isinstance(exc.value, RowIdExistenceConflict)
-        assert table.latest_snapshot().id() == before
+        assert table.latest_snapshot().id == before
         assert rows(table) == [{'id': 1, 'v': 88}, {'id': 2, 'v': 20}]
     else:
         # Compaction adds the second row to the new file. Its value comes
         # from the compacted snapshot and must survive the first row's update.
         commit.commit(messages)
-        assert table.latest_snapshot().id() == before + 1
+        assert table.latest_snapshot().id == before + 1
         assert rows(table) == [{'id': 1, 'v': 99}, {'id': 2, 'v': 88}]
 
 
@@ -642,10 +642,10 @@ def test_overwrite_removing_rows_keeps_existence_conflict(catalog):
     commit, messages = stage(table, (0, {'v': ints(99)}))
     table.new_batch_write_builder().with_overwrite().new_commit().commit([])
     append(table, id=ints(3), v=ints(30))
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     with pytest.raises(RowIdExistenceConflict, match='firstRowId=0, rowCount=2'):
         commit.commit(messages)
-    assert table.latest_snapshot().id() == before
+    assert table.latest_snapshot().id == before
     assert rows(table) == [{'id': 3, 'v': 30}]
 
 
@@ -656,18 +656,18 @@ def test_rewrite_respects_commit_retry_limit(catalog, tmp_path, retries):
     append(table, id=ints(2), v=ints(20))
     commit, messages = stage(table, (0, {'v': ints(99)}))
     compact(table)
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     if retries == 0:
         files = set(tmp_path.rglob('*.parquet'))
         assert files
         with pytest.raises(ValueError, match='with 0 retries'):
             commit.commit(messages)
         assert set(tmp_path.rglob('*.parquet')) == files
-        assert table.latest_snapshot().id() == before
+        assert table.latest_snapshot().id == before
         assert rows(table) == [{'id': 1, 'v': 10}, {'id': 2, 'v': 20}]
     else:
         commit.commit(messages)
-        assert table.latest_snapshot().id() == before + 1
+        assert table.latest_snapshot().id == before + 1
         assert rows(table) == [{'id': 1, 'v': 99}, {'id': 2, 'v': 20}]
 
 
@@ -679,10 +679,10 @@ def test_rewrite_respects_commit_timeout(catalog):
         append(table, id=values, v=values)
     commit, messages = stage(table, (0, {'v': ints(99)}))
     compact(table)
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     with pytest.raises(ValueError, match='with 0 retries'):
         commit.commit(messages)
-    assert table.latest_snapshot().id() == before
+    assert table.latest_snapshot().id == before
 
 
 def test_rewrite_preserves_blob_view_pointing_to_null(catalog):
@@ -827,10 +827,10 @@ def test_rewrite_rejects_duplicate_updates_to_the_same_row(catalog):
     first = update(x=ints(90))
     second = update(x=ints(70), y=ints(100))
     compact(table)
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     with pytest.raises(ValueError, match='duplicate UPDATE'):
         builder.new_commit().commit(first + second)
-    assert table.latest_snapshot().id() == before
+    assert table.latest_snapshot().id == before
 
 
 @pytest.mark.parametrize('sidecars', ['both', 'before', 'after'])

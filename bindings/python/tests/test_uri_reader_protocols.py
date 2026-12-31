@@ -34,7 +34,10 @@ import types
 engine = types.ModuleType('pypaimon_rust.pypaimon_rust')
 engine._TABLE_TYPES = ['table']
 engine.datafusion = types.ModuleType('pypaimon_rust.datafusion')
-engine.__all__ = ['datafusion']
+# The package also builds its public search type aliases from the extension.
+for name in ('IndexVectorSearchSplit', 'PrimaryKeyVectorSearchSplit', 'RawVectorSearchSplit',
+             'SearchTask', 'SearchTaskResult'):
+    setattr(engine, name, type(name, (), {}))
 sys.modules[engine.__name__] = engine
 sys.modules[engine.datafusion.__name__] = engine.datafusion
 sys.path.insert(0, sys.argv[1])

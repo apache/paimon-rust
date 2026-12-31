@@ -95,7 +95,7 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
         assert resolved.write_cols is None
         assert [field["name"] for field in resolved.key_stats.fields] == ["id"]
     assert file.value_stats_cols == entry.file.value_stats_cols
-    assert [field.name() for field in table.schema().fields()] == ["id", "v"]
+    assert [field.name for field in table.schema().fields] == ["id", "v"]
 
 
 def test_builder_identity_and_commit_file_summary(tmp_path):
@@ -790,7 +790,7 @@ def test_ltz_schema_alias_write_roundtrip(tmp_path, precision, unit, micros, fra
     schema["fields"][1]["type"] = "TIMESTAMP_LTZ({})".format(precision)
     schema_path.write_text(json.dumps(schema))
     table = _get_table(str(tmp_path))
-    assert table.schema().fields()[1].field_type() == (
+    assert table.schema().fields[1].field_type() == (
         f"TIMESTAMP({precision}) WITH LOCAL TIME ZONE"
     )
     value = datetime(2026, 9, 15, 20, 0, 0, micros, tzinfo=timezone.utc)

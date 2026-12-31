@@ -36,8 +36,8 @@ def _bucket_files(table_dir, partition=None):
 
 def _assert_compact_snapshot(table, previous):
     snapshot = table.latest_snapshot()
-    assert snapshot.id() == previous + 1
-    assert snapshot.commit_kind() == 'COMPACT'
+    assert snapshot.id == previous + 1
+    assert snapshot.commit_kind == 'COMPACT'
 
 
 def _write_primary_key_table(tmp_path, options=None):
@@ -77,7 +77,7 @@ def test_compact_merges_append_files_and_preserves_rows(tmp_path):
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('db.t')
     table_dir = tmp_path / 'db.db' / 't'
     assert len(_bucket_files(table_dir)) >= 3
-    snapshot = table.latest_snapshot().id()
+    snapshot = table.latest_snapshot().id
 
     metrics = table.new_compact_builder().execute()
 
@@ -103,14 +103,14 @@ def test_compact_without_tasks_makes_no_commit(tmp_path):
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('db.t')
     first = table.new_compact_builder().execute()
     assert first['tasks'] >= 1
-    snapshot = table.latest_snapshot().id()
+    snapshot = table.latest_snapshot().id
 
     second = table.new_compact_builder().execute()
 
     assert second['tasks'] == 0
     assert second['files_removed'] == 0
     assert second['files_added'] == 0
-    assert table.latest_snapshot().id() == snapshot
+    assert table.latest_snapshot().id == snapshot
 
 
 def test_compact_partition_filter_leaves_other_partitions_alone(tmp_path):
@@ -126,7 +126,7 @@ def test_compact_partition_filter_leaves_other_partitions_alone(tmp_path):
     table_dir = tmp_path / 'db.db' / 't'
     files_before_a = _bucket_files(table_dir, 'p=a')
     files_before_b = _bucket_files(table_dir, 'p=b')
-    snapshot = table.latest_snapshot().id()
+    snapshot = table.latest_snapshot().id
 
     metrics = (
         table.new_compact_builder()
@@ -161,7 +161,7 @@ def test_compact_with_commit_user_records_identity(tmp_path):
     )
 
     assert metrics['tasks'] >= 1
-    assert table.latest_snapshot().commit_user().startswith('python-compactor-compact-')
+    assert table.latest_snapshot().commit_user.startswith('python-compactor-compact-')
     result = pa.Table.from_batches(context.sql('SELECT id FROM paimon.db.t ORDER BY id'))
     assert result['id'].to_pylist() == [1, 2, 3]
 
@@ -181,7 +181,7 @@ def test_compact_builder_validates_arguments_when_set(tmp_path):
 def test_compact_merges_primary_key_sorted_runs(tmp_path):
     _write_primary_key_table(tmp_path)
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('db.t')
-    snapshot = table.latest_snapshot().id()
+    snapshot = table.latest_snapshot().id
 
     metrics = table.new_compact_builder().execute()
 
@@ -195,11 +195,11 @@ def test_compact_merges_primary_key_sorted_runs(tmp_path):
 def test_compact_deletion_vector_table_requires_local_cache(tmp_path):
     _write_primary_key_table(tmp_path, {'deletion-vectors.enabled': 'true'})
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('db.t')
-    snapshot = table.latest_snapshot().id()
+    snapshot = table.latest_snapshot().id
 
     with pytest.raises(ValueError, match='local-cache.enabled'):
         table.new_compact_builder().execute()
-    assert table.latest_snapshot().id() == snapshot
+    assert table.latest_snapshot().id == snapshot
 
     cached = PaimonCatalog({'warehouse': str(tmp_path), 'local-cache.enabled': 'true'})
     table = cached.get_table('db.t')

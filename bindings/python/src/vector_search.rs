@@ -794,7 +794,7 @@ assert pk.data_split().serialize() == split_bytes
 rebuilt = pk_cls(pk.data_split(), pk.payloads(), pk.uncovered_data_files(), pk.row_ranges_by_file())
 plan = cls([rebuilt], snapshot)
 restored = pickle.loads(pickle.dumps(plan))
-assert restored.snapshot().id() == 7
+assert restored.snapshot().id == 7
 assert restored.splits()[0].data_split().serialize() == split_bytes
 assert restored.splits()[0].payloads()[0]._serialize() == index_bytes
 assert restored.splits()[0].row_ranges_by_file() == {'data-1.parquet': [(1, 2)]}
@@ -835,7 +835,7 @@ for cls, raw_cls, indexed in (
     plan = cls(sources, snapshot)
     sources.clear()
     ranges.clear()
-    assert plan.snapshot().id() == 7
+    assert plan.snapshot().id == 7
     assert len(plan.splits()) == 2
     assert plan.splits()[1].row_ranges() == [(2, 4)]
     plan.splits().clear()

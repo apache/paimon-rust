@@ -20,12 +20,30 @@ use std::collections::BTreeMap;
 use pyo3::prelude::*;
 
 use crate::catalog::execute;
-use crate::table::metadata::{branch_name, convert, Factory};
+use crate::table::metadata::branch_name;
+
+#[pyclass(name = "Consumer", module = "pypaimon_rust", eq, frozen)]
+#[derive(PartialEq)]
+pub(crate) struct PyConsumer {
+    #[pyo3(get)]
+    next_snapshot: i64,
+}
+
+#[pymethods]
+impl PyConsumer {
+    #[new]
+    fn new(next_snapshot: i64) -> Self {
+        Self { next_snapshot }
+    }
+
+    fn __getnewargs__(&self) -> (i64,) {
+        (self.next_snapshot,)
+    }
+}
 
 #[pyclass(name = "ConsumerManager", module = "pypaimon_rust")]
 pub(crate) struct PyConsumerManager {
     pub(crate) table: std::sync::Arc<paimon::table::Table>,
-    pub(crate) factory: Factory,
     pub(crate) inner: paimon::table::ConsumerManager,
 }
 
@@ -80,12 +98,11 @@ impl PyConsumerManager {
         Ok(Self {
             inner,
             table: self.table.clone(),
-            factory: self.factory.clone(),
         })
     }
 
-    fn consumer(&self, py: Python<'_>, consumer_id: &str) -> PyResult<Py<PyAny>> {
-        convert(py, &self.factory, self.get(py, consumer_id)?)
+    fn consumer(&self, py: Python<'_>, consumer_id: &str) -> PyResult<Option<PyConsumer>> {
+        Ok(self.get(py, consumer_id)?.map(PyConsumer::new))
     }
 
     fn reset_consumer(
@@ -94,11 +111,7 @@ impl PyConsumerManager {
         consumer_id: &str,
         consumer: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let next = if self.factory.is_some() {
-            consumer.getattr("next_snapshot")?.extract()?
-        } else {
-            consumer.extract()?
-        };
+        let next = consumer.getattr("next_snapshot")?.extract()?;
         self.reset(py, consumer_id, next)
     }
 
