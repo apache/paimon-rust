@@ -111,7 +111,6 @@ const MANIFEST_TARGET_SIZE_OPTION: &str = "manifest.target-size";
 const MANIFEST_MERGE_MIN_COUNT_OPTION: &str = "manifest.merge-min-count";
 const MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE_OPTION: &str =
     "manifest.full-compaction-threshold-size";
-const MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION: &str = "manifest.merge.skip-on-write-only";
 const MANIFEST_SIDECAR_ENABLED_OPTION: &str = "manifest.sidecar.enabled";
 const MANIFEST_SORT_ENABLED_OPTION: &str = "manifest-sort.enabled";
 const SCAN_MANIFEST_PARALLELISM_OPTION: &str = "scan.manifest.parallelism";
@@ -210,7 +209,6 @@ const DEFAULT_MANIFEST_COMPRESSION: &str = "zstd";
 const DEFAULT_MANIFEST_TARGET_FILE_SIZE: i64 = 8 * 1024 * 1024;
 const DEFAULT_MANIFEST_MERGE_MIN_COUNT: usize = 30;
 const DEFAULT_MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE: i64 = 16 * 1024 * 1024;
-const DEFAULT_MANIFEST_MERGE_SKIP_ON_WRITE_ONLY: bool = true;
 const DEFAULT_PARTITION_DEFAULT_NAME: &str = "__DEFAULT_PARTITION__";
 const DEFAULT_CHANGELOG_FILE_PREFIX: &str = "changelog-";
 const DEFAULT_TARGET_FILE_SIZE: i64 = 256 * 1024 * 1024;
@@ -1812,14 +1810,13 @@ impl<'a> CoreOptions<'a> {
             COMMIT_MIN_RETRY_WAIT_OPTION,
             COMMIT_MAX_RETRY_WAIT_OPTION,
             DATA_EVOLUTION_ENABLED_OPTION,
-            MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION,
         ] {
             let Some(value) = self.options.get(key) else {
                 continue;
             };
             let valid = match key {
                 COMMIT_MAX_RETRIES_OPTION => value.parse::<u32>().is_ok(),
-                DATA_EVOLUTION_ENABLED_OPTION | MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION => {
+                DATA_EVOLUTION_ENABLED_OPTION => {
                     value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")
                 }
                 _ => parse_duration_millis(value).is_some(),
@@ -1985,19 +1982,6 @@ impl<'a> CoreOptions<'a> {
             .unwrap_or(DEFAULT_MANIFEST_FULL_COMPACTION_THRESHOLD_SIZE)
     }
 
-    /// Whether to skip automatic manifest merging during commit when `write-only` is true.
-    ///
-    /// Explicit `compact_manifest` is not affected.
-    /// Defaults to `true` in `paimon-rust` so `write-only = true` clients skip
-    /// automatic manifest compaction by default (callers may still explicitly
-    /// set `manifest.merge.skip-on-write-only = false` to opt in).
-    pub fn manifest_merge_skip_on_write_only(&self) -> bool {
-        self.options
-            .get(MANIFEST_MERGE_SKIP_ON_WRITE_ONLY_OPTION)
-            .map(|v| v.eq_ignore_ascii_case("true"))
-            .unwrap_or(DEFAULT_MANIFEST_MERGE_SKIP_ON_WRITE_ONLY)
-    }
-
     /// Whether manifest block sidecars are read and written.
     ///
     /// An explicit `manifest.sidecar.enabled` value wins. When it is absent,
@@ -2060,8 +2044,9 @@ impl<'a> CoreOptions<'a> {
             .unwrap_or(DEFAULT_TARGET_FILE_SIZE)
     }
 
-    /// Skip automatic compaction and declared global-index maintenance after
-    /// a data commit. Defaults to false.
+    /// Skip automatic data compaction, automatic manifest compaction during
+    /// commits, and declared global-index maintenance. Defaults to false.
+    /// Explicit `TableCommit::compact_manifest()` is not affected.
     /// `write.compaction-skip` is the legacy alias; `write-only` takes precedence.
     pub fn write_only(&self) -> crate::Result<bool> {
         match self

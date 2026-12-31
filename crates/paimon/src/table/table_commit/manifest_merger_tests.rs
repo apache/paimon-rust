@@ -64,14 +64,12 @@ fn int_partition_bytes(value: i32) -> Vec<u8> {
 }
 
 fn partitioned_table(file_io: &FileIO, path: &str, mut options: HashMap<String, String>) -> Table {
-    // Disable automatic data-file compaction for metadata-only tests that use synthetic DataFileMetas,
-    // while explicitly keeping automatic manifest compaction enabled unless overridden.
+    // Keep `write-only = false` so automatic manifest compaction runs during commits,
+    // while keeping `target-file-size` below synthetic `DataFileMeta.file_size` (100B)
+    // so append data-file compaction finds no small files to rewrite.
     options
-        .entry("write-only".into())
-        .or_insert_with(|| "true".into());
-    options
-        .entry("manifest.merge.skip-on-write-only".into())
-        .or_insert_with(|| "false".into());
+        .entry("target-file-size".into())
+        .or_insert_with(|| "10 b".into());
     let mut builder = Schema::builder()
         .column("pt", DataType::Int(IntType::new()))
         .column("id", DataType::Int(IntType::new()))
@@ -94,14 +92,12 @@ fn unpartitioned_table(
     path: &str,
     mut options: HashMap<String, String>,
 ) -> Table {
-    // Disable automatic data-file compaction for metadata-only tests that use synthetic DataFileMetas,
-    // while explicitly keeping automatic manifest compaction enabled unless overridden.
+    // Keep `write-only = false` so automatic manifest compaction runs during commits,
+    // while keeping `target-file-size` below synthetic `DataFileMeta.file_size` (100B)
+    // so append data-file compaction finds no small files to rewrite.
     options
-        .entry("write-only".into())
-        .or_insert_with(|| "true".into());
-    options
-        .entry("manifest.merge.skip-on-write-only".into())
-        .or_insert_with(|| "false".into());
+        .entry("target-file-size".into())
+        .or_insert_with(|| "10 b".into());
     let mut builder = Schema::builder().column("id", DataType::Int(IntType::new()));
     for (k, v) in options {
         builder = builder.option(k, v);
@@ -323,19 +319,23 @@ async fn minor_compaction_preserves_delete_outside_retained_manifest_when_merged
         (0..128).map(|_| test_data_file(&format!("filler-{}.parquet", uuid::Uuid::new_v4()), 1)),
     );
     commit
-        .commit(vec![CommitMessage::new(vec![], 0, initial)])
+        .commit(vec![CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.to_vec(),
+            0,
+            initial,
+        )])
         .await
         .unwrap();
 
     // Commit 2: delete old.parquet.
-    let mut del_msg = CommitMessage::new(vec![], 0, vec![]);
+    let mut del_msg = CommitMessage::new(EMPTY_SERIALIZED_ROW.to_vec(), 0, vec![]);
     del_msg.deleted_files.push(old_file);
     commit.commit(vec![del_msg]).await.unwrap();
 
     // Commit 3: add replacement.parquet (small delta).
     commit
         .commit(vec![CommitMessage::new(
-            vec![],
+            EMPTY_SERIALIZED_ROW.to_vec(),
             0,
             vec![test_data_file("replacement.parquet", 5)],
         )])
@@ -367,7 +367,7 @@ async fn minor_compaction_preserves_delete_outside_retained_manifest_when_merged
     // Commit 4: triggers minor compaction of [deletion, delta3[0]] while keeping `retained`.
     commit
         .commit(vec![CommitMessage::new(
-            vec![],
+            EMPTY_SERIALIZED_ROW.to_vec(),
             0,
             vec![test_data_file("unrelated.parquet", 1)],
         )])
@@ -600,14 +600,18 @@ async fn full_compaction_rolls_output_across_multiple_manifest_files() {
             .collect();
         to_delete.push(files[0].clone());
         commit
-            .commit(vec![CommitMessage::new(vec![], 0, files)])
+            .commit(vec![CommitMessage::new(
+                EMPTY_SERIALIZED_ROW.to_vec(),
+                0,
+                files,
+            )])
             .await
             .unwrap();
     }
 
     // Delete 1 file from each batch so full compaction must rewrite both manifests
     // into a single rolling stream.
-    let mut del_msg = CommitMessage::new(vec![], 0, vec![]);
+    let mut del_msg = CommitMessage::new(EMPTY_SERIALIZED_ROW.to_vec(), 0, vec![]);
     del_msg.deleted_files = to_delete;
     commit.commit(vec![del_msg]).await.unwrap();
 
@@ -656,7 +660,7 @@ impl SnapshotCommit for ConflictOnceSnapshotCommit {
                     // Simulate a concurrent writer appending a delta manifest while our first attempt ran.
                     self.concurrent_commit
                         .commit(vec![CommitMessage::new(
-                            vec![],
+                            EMPTY_SERIALIZED_ROW.to_vec(),
                             0,
                             vec![test_data_file("concurrent.parquet", 1)],
                         )])
@@ -695,7 +699,7 @@ async fn commit_retry_reuses_manifest_merge_result_on_concurrent_append() {
     for i in 0..3 {
         base_commit
             .commit(vec![CommitMessage::new(
-                vec![],
+                EMPTY_SERIALIZED_ROW.to_vec(),
                 0,
                 vec![test_data_file(&format!("init-{i}.parquet"), 1)],
             )])
@@ -717,7 +721,7 @@ async fn commit_retry_reuses_manifest_merge_result_on_concurrent_append() {
 
     retrying_commit
         .commit(vec![CommitMessage::new(
-            vec![],
+            EMPTY_SERIALIZED_ROW.to_vec(),
             0,
             vec![test_data_file("retried.parquet", 1)],
         )])
@@ -750,7 +754,7 @@ fn core_options_validate_manifest_compaction_options() {
         core.manifest_full_compaction_threshold_size(),
         16 * 1024 * 1024
     );
-    assert!(core.manifest_merge_skip_on_write_only());
+    assert!(!core.write_only().unwrap());
     core.validate_commit_options().unwrap();
 
     let valid_opts = HashMap::from([
@@ -759,7 +763,7 @@ fn core_options_validate_manifest_compaction_options() {
             "manifest.full-compaction-threshold-size".into(),
             "4 mb".into(),
         ),
-        ("manifest.merge.skip-on-write-only".into(), "false".into()),
+        ("write-only".into(), "true".into()),
         ("scan.manifest.parallelism".into(), "2".into()),
     ]);
     let valid_core = CoreOptions::new(&valid_opts);
@@ -768,7 +772,7 @@ fn core_options_validate_manifest_compaction_options() {
         valid_core.manifest_full_compaction_threshold_size(),
         4 * 1024 * 1024
     );
-    assert!(!valid_core.manifest_merge_skip_on_write_only());
+    assert!(valid_core.write_only().unwrap());
     valid_core.validate_commit_options().unwrap();
 
     for (k, v) in [
@@ -776,7 +780,7 @@ fn core_options_validate_manifest_compaction_options() {
         ("manifest.merge-min-count", "abc"),
         ("manifest.full-compaction-threshold-size", "0b"),
         ("manifest.full-compaction-threshold-size", "not-a-size"),
-        ("manifest.merge.skip-on-write-only", "maybe"),
+        ("write-only", "maybe"),
         ("scan.manifest.parallelism", "0"),
         ("scan.manifest.parallelism", "bad"),
     ] {
@@ -869,14 +873,18 @@ async fn full_compaction_preserves_adds_in_reordered_avro_schema_manifest() {
     // Commit 1: ADD a.parquet (normal Avro schema).
     let file_a = test_data_file("a.parquet", 10);
     commit
-        .commit(vec![CommitMessage::new(vec![], 0, vec![file_a.clone()])])
+        .commit(vec![CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.to_vec(),
+            0,
+            vec![file_a.clone()],
+        )])
         .await
         .unwrap();
 
     // Commit 2: DELETE a.parquet + ADD b.parquet, then rewrite delta manifest with
     // `_FILE` placed BEFORE `_TOTAL_BUCKETS` so early filter cannot fire.
     let file_b = test_data_file("b.parquet", 20);
-    let mut msg2 = CommitMessage::new(vec![], 0, vec![file_b.clone()]);
+    let mut msg2 = CommitMessage::new(EMPTY_SERIALIZED_ROW.to_vec(), 0, vec![file_b.clone()]);
     msg2.deleted_files.push(file_a.clone());
     commit.commit(vec![msg2]).await.unwrap();
 
@@ -965,7 +973,7 @@ async fn compact_manifest_does_not_block_subsequent_checkpoint_recovery() {
     commit
         .commit_with_identifier(
             vec![CommitMessage::new(
-                vec![],
+                EMPTY_SERIALIZED_ROW.to_vec(),
                 0,
                 vec![test_data_file("cp-7.parquet", 10)],
             )],
@@ -976,7 +984,7 @@ async fn compact_manifest_does_not_block_subsequent_checkpoint_recovery() {
     commit
         .commit_with_identifier(
             vec![CommitMessage::new(
-                vec![],
+                EMPTY_SERIALIZED_ROW.to_vec(),
                 0,
                 vec![test_data_file("cp-8.parquet", 10)],
             )],
@@ -999,7 +1007,7 @@ async fn compact_manifest_does_not_block_subsequent_checkpoint_recovery() {
     commit
         .filter_and_commit_with_identifier(
             vec![CommitMessage::new(
-                vec![],
+                EMPTY_SERIALIZED_ROW.to_vec(),
                 0,
                 vec![test_data_file("cp-9.parquet", 10)],
             )],
@@ -1031,7 +1039,7 @@ async fn compact_manifest_rejects_historical_table_view() {
     let commit = TableCommit::new(table.clone(), "test-user".into());
     commit
         .commit(vec![CommitMessage::new(
-            vec![],
+            EMPTY_SERIALIZED_ROW.to_vec(),
             0,
             vec![test_data_file("f1.parquet", 1)],
         )])
@@ -1085,7 +1093,7 @@ async fn compact_manifest_does_not_blindly_retry_on_uncertain_publication_error(
     for i in 0..2 {
         commit
             .commit(vec![CommitMessage::new(
-                vec![],
+                EMPTY_SERIALIZED_ROW.to_vec(),
                 0,
                 vec![test_data_file(&format!("f{i}.parquet"), 1)],
             )])
@@ -1118,7 +1126,7 @@ async fn compact_manifest_uses_entry_schema_id_after_schema_evolution() {
     for i in 0..2 {
         commit_v0
             .commit(vec![CommitMessage::new(
-                vec![],
+                EMPTY_SERIALIZED_ROW.to_vec(),
                 0,
                 vec![test_data_file(&format!("old-s0-{i}.parquet"), 5)],
             )])

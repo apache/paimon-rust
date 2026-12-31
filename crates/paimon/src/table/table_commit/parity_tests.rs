@@ -34,8 +34,9 @@ async fn small_manifests_merge_at_java_merge_min_count_threshold() {
         &io,
         path,
         HashMap::from([
+            ("write-only".into(), "false".into()),
+            ("target-file-size".into(), "10 b".into()),
             ("manifest.target-file-size".into(), "8 mb".into()),
-            ("manifest.merge.skip-on-write-only".into(), "false".into()),
         ]),
     );
     let commit = TableCommit::new(table, "test-user".into());
@@ -47,7 +48,11 @@ async fn small_manifests_merge_at_java_merge_min_count_threshold() {
     // manifests remain untouched in base_manifest_list.
     for id in 0..30 {
         commit
-            .commit(vec![append_message(&format!("data-{id}.parquet"))])
+            .commit(vec![CommitMessage::new(
+                EMPTY_SERIALIZED_ROW.to_vec(),
+                0,
+                vec![test_data_file(&format!("data-{id}.parquet"), 10)],
+            )])
             .await
             .unwrap();
         let snapshot = latest_snapshot(&io, path).await.unwrap();
@@ -86,7 +91,11 @@ async fn small_manifests_merge_at_java_merge_min_count_threshold() {
     // Commit 30 sees 30 existing small manifests (>= merge-min-count), so minor
     // compaction merges them into a single base manifest.
     commit
-        .commit(vec![append_message("data-30.parquet")])
+        .commit(vec![CommitMessage::new(
+            EMPTY_SERIALIZED_ROW.to_vec(),
+            0,
+            vec![test_data_file("data-30.parquet", 10)],
+        )])
         .await
         .unwrap();
     let snapshot = latest_snapshot(&io, path).await.unwrap();
@@ -112,12 +121,11 @@ async fn small_manifests_merge_at_java_merge_min_count_threshold() {
 }
 
 #[tokio::test]
-async fn write_only_skip_option_defers_commit_merge_but_not_explicit_compact() {
+async fn write_only_skips_commit_manifest_merge_but_not_explicit_compact() {
     let io = test_file_io();
     let path = "memory:/write-only-skip-manifest-merge";
     setup_dirs(&io, path).await;
-    // With default `manifest.merge.skip-on-write-only = true`, setting
-    // `write-only = true` alone skips automatic manifest compaction during commit.
+    // Setting `write-only = true` skips automatic manifest compaction during commit.
     let table = test_table_with_options(
         &io,
         path,

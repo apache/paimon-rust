@@ -226,7 +226,6 @@ pub struct TableCommit {
     manifest_target_size: i64,
     manifest_merge_min_count: usize,
     manifest_full_compaction_threshold_size: i64,
-    manifest_merge_skip_on_write_only: bool,
     write_only: bool,
     manifest_read_parallelism: usize,
     manifest_sidecar_enabled: bool,
@@ -256,7 +255,6 @@ impl TableCommit {
         let manifest_merge_min_count = core_options.manifest_merge_min_count();
         let manifest_full_compaction_threshold_size =
             core_options.manifest_full_compaction_threshold_size();
-        let manifest_merge_skip_on_write_only = core_options.manifest_merge_skip_on_write_only();
         let write_only = core_options.write_only().unwrap_or(false);
         let manifest_read_parallelism =
             core_options
@@ -287,7 +285,6 @@ impl TableCommit {
             manifest_target_size,
             manifest_merge_min_count,
             manifest_full_compaction_threshold_size,
-            manifest_merge_skip_on_write_only,
             write_only,
             manifest_read_parallelism,
             manifest_sidecar_enabled,
@@ -1086,8 +1083,7 @@ impl TableCommit {
     /// manifests were compacted; returns `Ok(())` without committing when the
     /// table has no snapshot or no compaction is needed.
     ///
-    /// Explicit manifest compaction is not affected by `write-only` or
-    /// `manifest.merge.skip-on-write-only`.
+    /// Explicit manifest compaction is not affected by `write-only`.
     pub async fn compact_manifest(&self) -> Result<()> {
         if self.table.is_format_table() {
             return Err(crate::Error::Unsupported {
@@ -1931,7 +1927,7 @@ impl TableCommit {
             vec![]
         };
 
-        let skip_for_write_only = self.write_only && self.manifest_merge_skip_on_write_only;
+        let skip_for_write_only = self.write_only;
         let reused = if skip_for_write_only {
             None
         } else {
