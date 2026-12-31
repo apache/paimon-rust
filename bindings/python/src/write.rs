@@ -504,6 +504,40 @@ impl PyPostponeFixedBucketWriteBuilder {
             plan: None,
         })
     }
+
+    fn resolved_plan(&self, py: Python<'_>) -> PyResult<PostponeBucketPlan> {
+        let builder = self.builder(None)?;
+        py.detach(|| runtime().block_on(builder.resolve_bucket_plan()))
+            .map_err(to_py_err)
+    }
+
+    fn bucket_plan(&self, plan: &Bound<'_, PyAny>) -> PyResult<PostponeBucketPlan> {
+        let batch = RecordBatch::from_pyarrow_bound(plan)?;
+        PostponeBucketPlan::from_arrow(self.batch.context.table.schema(), &batch).map_err(to_py_err)
+    }
+
+    fn builder(
+        &self,
+        plan: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<paimon::table::PostponeFixedBucketWriteBuilder<'_>> {
+        let mut builder = self
+            .batch
+            .context
+            .table
+            .new_postpone_fixed_bucket_write_builder()
+            .map_err(to_py_err)?;
+        let plan = match plan {
+            Some(batch) => Some(self.bucket_plan(batch)?),
+            None => self.plan.clone(),
+        };
+        if let Some(plan) = plan {
+            builder = builder.with_bucket_plan(plan);
+        }
+        if self.batch.static_partition.is_some() {
+            builder = builder.with_overwrite();
+        }
+        Ok(builder)
+    }
 }
 
 #[pymethods]
@@ -546,22 +580,22 @@ impl PyPostponeFixedBucketWriteBuilder {
         self.batch.commit_user()
     }
 
+    /// Transfer the resolved metadata directly into a distributed planner.
+    fn new_bucket_planner(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<crate::write_routing::PyPostponeBucketPlanner> {
+        crate::write_routing::PyPostponeBucketPlanner::from_plan(
+            self.batch.context.table.schema(),
+            self.resolved_plan(py)?,
+        )
+    }
+
     /// Existing partitions and their bucket counts, using writer metadata access.
     fn resolve_bucket_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let table = &self.batch.context.table;
-        let mut builder = table
-            .new_postpone_fixed_bucket_write_builder()
-            .map_err(to_py_err)?;
-        if let Some(plan) = &self.plan {
-            builder = builder.with_bucket_plan(plan.clone());
-        }
-        if self.batch.static_partition.is_some() {
-            builder = builder.with_overwrite();
-        }
-        let plan = py
-            .detach(|| runtime().block_on(builder.resolve_bucket_plan()))
-            .map_err(to_py_err)?;
-        plan.to_arrow(table.schema())
+        self.resolved_plan(py)?
+            .to_arrow(table.schema())
             .map_err(to_py_err)?
             .to_pyarrow(py)
             .map(Bound::unbind)
@@ -580,11 +614,7 @@ impl PyPostponeFixedBucketWriteBuilder {
         mut slf: PyRefMut<'py, Self>,
         plan: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let plan = RecordBatch::from_pyarrow_bound(plan)?;
-        slf.plan = Some(
-            PostponeBucketPlan::from_arrow(slf.batch.context.table.schema(), &plan)
-                .map_err(to_py_err)?,
-        );
+        slf.plan = Some(slf.bucket_plan(plan)?);
         Ok(slf)
     }
 
@@ -600,20 +630,14 @@ impl PyPostponeFixedBucketWriteBuilder {
         Ok(slf)
     }
 
-    fn new_write(&self) -> PyResult<PyBatchTableWrite> {
+    /// A worker's Arrow plan applies only to this writer.
+    #[pyo3(signature = (*, bucket_plan=None))]
+    fn new_write(&self, bucket_plan: Option<&Bound<'_, PyAny>>) -> PyResult<PyBatchTableWrite> {
         let context = &self.batch.context;
-        let mut builder = context
-            .table
-            .new_postpone_fixed_bucket_write_builder()
-            .map_err(to_py_err)?
+        let builder = self
+            .builder(bucket_plan)?
             .with_commit_user(context.commit_user().to_owned())
             .map_err(to_py_err)?;
-        if let Some(plan) = &self.plan {
-            builder = builder.with_bucket_plan(plan.clone());
-        }
-        if self.batch.static_partition.is_some() {
-            builder = builder.with_overwrite();
-        }
         Ok(PyBatchTableWrite {
             state: WriteState::new(
                 WriteTarget::PostponeFixed(Box::new(builder.new_write().map_err(to_py_err)?)),
@@ -759,14 +783,14 @@ fn add_upsert_input<'py>(
     if input.hasattr("__arrow_c_array__")? {
         return add(crate::arrow_input::write_batch_from_pyarrow(input)?);
     }
-    let mut add_rows = |rows: &[Bound<'_, PyDict>]| {
-        crate::row_input::upsert_batches(schema, rows, keys, objects)?
-            .into_iter()
-            .try_for_each(&mut add)
-    };
     let convert = |row| crate::row_input::selected_row(row, schema, None);
+    let encoder = crate::row_input::UpsertRows::new(schema, keys)?;
     if input.is_instance_of::<PyDict>() || input.hasattr("get_field")? {
-        return add_rows(&[convert(input.clone())?]);
+        let rows = [convert(input.clone())?];
+        return encoder
+            .batches(&rows, encoder.key_columns(&rows)?, objects)?
+            .into_iter()
+            .try_for_each(add);
     }
     let mut items = input.try_iter()?.peekable();
     match items.peek() {
@@ -776,20 +800,67 @@ fn add_upsert_input<'py>(
         }
         _ => {}
     }
-    let has_blobs = has_blob_fields(schema);
-    let mut pending = Vec::new();
-    for row in items {
-        // Take a snapshot before advancing a cursor that may reuse its row.
-        pending.push(convert(row?)?);
-        if !has_blobs && pending.len() == 4096 {
-            add_rows(&pending)?;
+    // A BLOB cell can itself be a one-shot iterator. Keep it opaque until
+    // every match and partition key has validated, even across chunks.
+    let defer_payloads = has_blob_fields(schema);
+    let mut deferred = Vec::new();
+    let mut pending = Vec::with_capacity(4096);
+    loop {
+        for row in items.by_ref().take(4096) {
+            let row = convert(row?)?;
+            if defer_payloads {
+                encoder.snapshot_payloads(&row)?;
+            }
+            pending.push(row);
+        }
+        if pending.is_empty() {
+            break;
+        }
+        let columns = encoder.key_columns(&pending)?;
+        if !defer_payloads {
+            for batch in encoder.batches(&pending, columns, objects)? {
+                input
+                    .py()
+                    .detach(|| writer.add_batch(batch))
+                    .map_err(to_py_err)?;
+            }
+            pending.clear();
+            continue;
+        }
+        deferred.append(&mut pending);
+        let kept = input
+            .py()
+            .detach(|| paimon::table::internal::add_upsert_batch(writer, columns))
+            .map_err(to_py_err)?;
+        retain_upsert_rows(&mut deferred, kept);
+    }
+    if defer_payloads {
+        let (batches, kept) = input
+            .py()
+            .detach(|| paimon::table::internal::select_upsert_keys(writer))
+            .map_err(to_py_err)?;
+        retain_upsert_rows(&mut deferred, kept);
+        let mut rows = deferred.into_iter();
+        let mut payloads = Vec::with_capacity(batches.len());
+        for keys in batches {
+            pending.extend(rows.by_ref().take(keys.num_rows()));
+            payloads.extend(encoder.batches(&pending, keys.clone(), objects)?);
             pending.clear();
         }
-    }
-    if !pending.is_empty() {
-        add_rows(&pending)?;
+        paimon::table::internal::attach_upsert_payloads(writer, payloads).map_err(to_py_err)?;
     }
     Ok(())
+}
+
+// Core returns sorted positions in the retained input, including the latest
+// chunk. Drop superseded Python objects before requesting another chunk.
+fn retain_upsert_rows(rows: &mut Vec<Bound<'_, PyDict>>, kept: Option<Vec<usize>>) {
+    if let Some(kept) = kept {
+        for (to, &from) in kept.iter().enumerate() {
+            rows.swap(to, from);
+        }
+        rows.truncate(kept.len());
+    }
 }
 
 fn add_arrow_batches<'py>(
@@ -958,28 +1029,116 @@ impl UpdateContext {
             .map_err(to_py_err)
     }
 
+    fn merge_from(
+        &self,
+        source: &Bound<'_, PyAny>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        use paimon::table::MergeSource;
+
+        self.ensure_unplanned()?;
+        let py = source.py();
+        let table_source = Self::table_source(source)?;
+        let actions = crate::merge_plan::PyMergeActions::resolve(
+            &self.table,
+            on,
+            when_matched,
+            when_not_matched,
+            table_source
+                .as_ref()
+                .filter(|_| !self.inner.is_snapshot_pinned()),
+            Vec::new(),
+        )?;
+        let mut source = match table_source {
+            Some(source) => source,
+            None => MergeSource::Batches(arrow_table_batches(source)?),
+        };
+        if let MergeSource::Table { table, .. } = &source {
+            let schema = table.schema();
+            actions.validate_source(
+                py,
+                schema.fields().iter().map(|f| f.name()).collect(),
+                true,
+            )?;
+            if actions.self_merge {
+                source = MergeSource::SelfTable;
+            } else if !schema.primary_keys().is_empty() && schema.trimmed_primary_keys().is_empty()
+            {
+                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                    "MERGE source",
+                ));
+            }
+        }
+        self.execute_merge(
+            py,
+            source,
+            actions.on,
+            actions.matched.iter().map(|c| c.borrow(py)),
+            actions.inserts.iter().map(|c| c.borrow(py)),
+            true,
+        )
+    }
+
+    fn table_source(source: &Bound<'_, PyAny>) -> PyResult<Option<paimon::table::MergeSource>> {
+        if let Ok(reader) = source.cast::<crate::read::PyReadBuilder>() {
+            return reader.try_borrow()?.merge_source().map(Some);
+        }
+        if let Ok(table) = source.cast::<crate::table::PyTable>() {
+            return Ok(Some(paimon::table::MergeSource::table(
+                table.try_borrow()?.native()?.clone(),
+            )));
+        }
+        Ok(None)
+    }
+
+    fn merge_source(source: Option<&Bound<'_, PyAny>>) -> PyResult<paimon::table::MergeSource> {
+        use paimon::table::MergeSource;
+        let Some(source) = source else {
+            return Ok(MergeSource::SelfTable);
+        };
+        match Self::table_source(source)? {
+            Some(table) => Ok(table),
+            None => Ok(MergeSource::Batches(arrow_table_batches(source)?)),
+        }
+    }
+
     fn merge_into(
         &self,
         py: Python<'_>,
         source: Option<&Bound<'_, PyAny>>,
         on: Vec<(String, String)>,
-        when_matched: &Bound<'_, PyAny>,
-        when_not_matched: &Bound<'_, PyAny>,
+        when_matched: Vec<PyRef<'_, crate::merge_types::PyWhenMatched>>,
+        when_not_matched: Vec<PyRef<'_, crate::merge_types::PyWhenNotMatched>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let source = match source {
-            Some(source) => match source.extract::<PyRef<crate::table::PyTable>>() {
-                Ok(table) => paimon::table::MergeSource::table(table.native()?.clone()),
-                Err(_) if source.is_instance_of::<crate::read::PyReadBuilder>() => source
-                    .extract::<PyRef<crate::read::PyReadBuilder>>()?
-                    .merge_source()?,
-                Err(_) => paimon::table::MergeSource::Batches(arrow_table_batches(source)?),
-            },
-            None => paimon::table::MergeSource::SelfTable,
-        };
+        self.execute_merge(
+            py,
+            Self::merge_source(source)?,
+            on,
+            when_matched,
+            when_not_matched,
+            false,
+        )
+    }
+
+    fn execute_merge(
+        &self,
+        py: Python<'_>,
+        source: paimon::table::MergeSource,
+        on: Vec<(String, String)>,
+        when_matched: impl IntoIterator<
+            Item = impl std::ops::Deref<Target = crate::merge_types::PyWhenMatched>,
+        >,
+        when_not_matched: impl IntoIterator<
+            Item = impl std::ops::Deref<Target = crate::merge_types::PyWhenNotMatched>,
+        >,
+        coalesce_keys: bool,
+    ) -> PyResult<Vec<PyCommitMessage>> {
         let source_schema = self.merge_source_schema(&source)?;
         let errors = Arc::new(Mutex::new(None));
-        let (matched, not_matched) = crate::merge_into::from_python(
+        let (mut matched, mut not_matched) = crate::merge_into::compile(
             py,
             &self.builder.table,
             source_schema,
@@ -987,6 +1146,9 @@ impl UpdateContext {
             when_not_matched,
             errors.clone(),
         )?;
+        if coalesce_keys {
+            crate::merge_execution::project_callbacks(&mut matched, &mut not_matched, &on, &[]);
+        }
         let result = py
             .detach(|| runtime().block_on(self.inner.merge_into(source, on, matched, not_matched)));
         if let Some(error) = errors.lock().unwrap().take() {
@@ -1176,7 +1338,8 @@ impl UpdateContext {
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let arrays = crate::arrow_input::row_id_chunks(row_ids, true)?;
+        use crate::arrow_input::RowIdInput;
+        let arrays = crate::arrow_input::row_id_chunks(row_ids, RowIdInput::Integers)?;
         let messages = py
             .detach(|| {
                 runtime().block_on(
@@ -1670,6 +1833,19 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
+    /// Prepare and execute a local MERGE using the actual table schemas.
+    #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
+    fn merge_from(
+        &self,
+        source: &Bound<'_, PyAny>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.context
+            .merge_from(source, on, when_matched, when_not_matched)
+    }
+
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched, commit_identifier))]
     fn merge_into(
         &self,
@@ -1682,8 +1858,13 @@ impl PyStreamTableUpdate {
     ) -> PyResult<Vec<PyCommitMessage>> {
         // The stream committer applies the identifier to the returned messages.
         let _ = commit_identifier;
-        self.context
-            .merge_into(py, source, on, when_matched, when_not_matched)
+        self.context.merge_into(
+            py,
+            source,
+            on,
+            crate::merge_into::clauses(when_matched)?,
+            crate::merge_into::clauses(when_not_matched)?,
+        )
     }
 
     #[pyo3(signature = (predicate, assignments, commit_identifier, read_columns=None))]
@@ -1764,6 +1945,7 @@ impl PyStreamTableUpdate {
         self.context.upsert_by_key(py, data, upsert_keys)
     }
 
+    #[pyo3(signature = (row_ids, commit_identifier))]
     fn delete_by_row_id(
         &self,
         py: Python<'_>,
@@ -1841,6 +2023,19 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
+    /// Prepare and execute a local MERGE using the actual table schemas.
+    #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
+    fn merge_from(
+        &self,
+        source: &Bound<'_, PyAny>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.context
+            .merge_from(source, on, when_matched, when_not_matched)
+    }
+
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
     fn merge_into(
         &self,
@@ -1850,8 +2045,13 @@ impl PyBatchTableUpdate {
         when_matched: &Bound<'_, PyAny>,
         when_not_matched: &Bound<'_, PyAny>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context
-            .merge_into(py, source, on, when_matched, when_not_matched)
+        self.context.merge_into(
+            py,
+            source,
+            on,
+            crate::merge_into::clauses(when_matched)?,
+            crate::merge_into::clauses(when_not_matched)?,
+        )
     }
 
     #[pyo3(signature = (predicate, assignments, read_columns=None))]
@@ -1931,6 +2131,7 @@ impl PyBatchTableUpdate {
         self.context.upsert_by_key(py, data, upsert_keys)
     }
 
+    #[pyo3(signature = (row_ids))]
     fn delete_by_row_id(
         &self,
         py: Python<'_>,
@@ -2733,7 +2934,9 @@ invalid = [
     (pa.array([], type=pa.string()), 'type'),
     (pa.chunked_array([], type=pa.float64()), 'type'),
     ([1.5], 'type'),
-    ([None], 'type'),
+    ([None], 'value'),
+    ([True], 'type'),
+    (iter([0, '3']), 'type'),
     ([2 ** 63], 'overflow'),
 ]
 "#
@@ -2750,8 +2953,11 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let arrays =
-                    crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true).unwrap();
+                let arrays = crate::arrow_input::row_id_chunks(
+                    &case.get_item(0).unwrap(),
+                    crate::arrow_input::RowIdInput::Integers,
+                )
+                .unwrap();
                 let values: Vec<i64> = arrays
                     .iter()
                     .flat_map(|array| array.values().iter().copied())
@@ -2774,8 +2980,11 @@ invalid = [
                 .unwrap()
             {
                 let case = case.unwrap();
-                let error = crate::arrow_input::row_id_chunks(&case.get_item(0).unwrap(), true)
-                    .unwrap_err();
+                let error = crate::arrow_input::row_id_chunks(
+                    &case.get_item(0).unwrap(),
+                    crate::arrow_input::RowIdInput::Integers,
+                )
+                .unwrap_err();
                 let kind: String = case.get_item(1).unwrap().extract().unwrap();
                 assert!(
                     match kind.as_str() {
@@ -3101,7 +3310,19 @@ assert empty.num_rows == 0
 assert empty.schema.field('total_buckets') == pa.field('total_buckets', pa.int32(), nullable=False)
 plan = pa.RecordBatch.from_arrays([pa.array(['b', 'a']), pa.array([3, 2], type=pa.int32())],
                                  names=['pt', 'total_buckets'])
+worker = builder.new_write(bucket_plan=plan)
+worker.close()
+assert builder.resolve_bucket_plan().num_rows == 0
 builder.with_bucket_plan(plan)
+assert builder.new_bucket_planner().current_plan().equals(builder.resolve_bucket_plan())
+worker = builder.new_write(bucket_plan=plan.slice(0, 1))
+worker.close()
+try:
+    builder.new_write(bucket_plan=plan.select(['pt']))
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected invalid worker plan to fail")
 assert sorted(zip(*builder.resolve_bucket_plan().to_pydict().values())) == [('a', 2), ('b', 3)]
 builder.with_overwrite()
 assert builder.resolve_bucket_plan().num_rows == 2
@@ -3571,8 +3792,12 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                         py,
                         Some(source.bind(py).as_any()),
                         vec![("id".into(), metadata.into())],
-                        &locals.get_item("matched").unwrap().unwrap(),
-                        &locals.get_item("not_matched").unwrap().unwrap(),
+                        crate::merge_into::clauses(&locals.get_item("matched").unwrap().unwrap())
+                            .unwrap(),
+                        crate::merge_into::clauses(
+                            &locals.get_item("not_matched").unwrap().unwrap(),
+                        )
+                        .unwrap(),
                     )
                     .unwrap();
                 // Conditions must compile even when both snapshots are empty;
@@ -3698,8 +3923,12 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                         py,
                         Some(source.bind(py).as_any()),
                         vec![("id".into(), metadata.into())],
-                        &locals.get_item("matched").unwrap().unwrap(),
-                        &locals.get_item("not_matched").unwrap().unwrap(),
+                        crate::merge_into::clauses(&locals.get_item("matched").unwrap().unwrap())
+                            .unwrap(),
+                        crate::merge_into::clauses(
+                            &locals.get_item("not_matched").unwrap().unwrap(),
+                        )
+                        .unwrap(),
                     )
                     .unwrap();
                 assert!(messages
@@ -3954,8 +4183,8 @@ not_matched = []
                         py,
                         Some(&source),
                         vec![("id".into(), "id".into())],
-                        &matched,
-                        &not_matched,
+                        crate::merge_into::clauses(&matched).unwrap(),
+                        crate::merge_into::clauses(&not_matched).unwrap(),
                     )
                     .unwrap();
                 assert_eq!(messages.len(), 1);

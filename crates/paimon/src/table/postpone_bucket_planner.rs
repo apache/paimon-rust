@@ -210,7 +210,8 @@ impl PostponeBucketPlanner {
         Ok(())
     }
 
-    fn statistics_schema(&self) -> Result<Arc<Schema>> {
+    /// Layout shared by worker statistics and the coordinator input stream.
+    pub fn statistics_schema(&self) -> Result<Arc<Schema>> {
         let mut fields = crate::arrow::build_target_arrow_schema(&self.partition_fields)?
             .fields()
             .to_vec();

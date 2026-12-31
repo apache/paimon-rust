@@ -22,8 +22,10 @@ use arrow::record_batch::RecordBatch;
 use paimon::spec::{BlobDescriptor, DataType as PaimonType, TableSchema, ROW_ID_FIELD_NAME};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
-use std::collections::{HashMap, HashSet};
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDict, PyFrozenSet, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::to_py_err;
@@ -431,77 +433,166 @@ pub(crate) fn update_batch(
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
-/// Encode successive rows of the same shape together. Missing columns must
-/// remain absent until core resolves duplicate keys and picks the winners.
-pub(crate) fn upsert_batches(
-    schema: &TableSchema,
-    rows: &[Bound<'_, PyDict>],
-    keys: &[String],
-    objects: &mut BlobObjects,
-) -> PyResult<Vec<RecordBatch>> {
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| {
-            paimon::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())
-                .map_err(to_py_err)
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    // Validate every match/partition key before consuming any live BLOB.
-    let mut encoded = HashMap::new();
-    for name in keys.iter().chain(schema.partition_keys()) {
-        if !encoded.contains_key(name) {
-            let field = fields
+/// Reuse the target fields and validate key columns separately from payloads.
+pub(crate) struct UpsertRows<'a> {
+    schema: &'a TableSchema,
+    keys: &'a [String],
+    fields: Vec<Field>,
+    key_schema: Arc<Schema>,
+}
+
+impl<'a> UpsertRows<'a> {
+    pub(crate) fn new(schema: &'a TableSchema, keys: &'a [String]) -> PyResult<Self> {
+        let fields = schema
+            .fields()
+            .iter()
+            .map(|field| {
+                paimon::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())
+                    .map_err(to_py_err)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let key_schema = Schema::new(
+            fields
                 .iter()
-                .find(|f| f.name() == name)
-                .ok_or_else(|| PyValueError::new_err(format!("Unknown upsert key '{name}'")))?;
-            encoded.insert(name, column(rows, name, field.data_type(), true)?);
-        }
-    }
-    encode_blobs(schema, rows, keys, objects)?;
-    let mut batches = Vec::new();
-    let mut start = 0;
-    while start < rows.len() {
-        let shape = rows[start].keys();
-        let mut end = start + 1;
-        while end < rows.len() && rows[end].len() == shape.len() {
-            if !rows[end]
-                .call_method0("keys")?
-                .eq(rows[start].call_method0("keys")?)?
-            {
-                break;
-            }
-            end += 1;
-        }
-        let mut selected = Vec::with_capacity(shape.len());
-        let mut columns = Vec::with_capacity(shape.len());
-        for field in &fields {
-            let name = field.name();
-            if !rows[start].contains(name)? {
-                continue;
-            }
-            let array = match encoded.get(name) {
-                Some(key) => key.slice(start, end - start),
-                None => column(&rows[start..end], name, field.data_type(), false)?,
-            };
-            selected.push(
-                field
-                    .clone()
-                    .with_data_type(array.data_type().clone())
-                    .with_nullable(true),
-            );
-            columns.push(array);
-        }
-        if selected.len() != shape.len() {
-            return Err(PyValueError::new_err(
-                "upsert row fields must be in the table schema",
-            ));
-        }
-        batches.push(
-            RecordBatch::try_new(Arc::new(Schema::new(selected)), columns)
-                .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                .filter(|field| {
+                    keys.contains(field.name()) || schema.partition_keys().contains(field.name())
+                })
+                .cloned()
+                .collect::<Vec<_>>(),
         );
-        start = end;
+        Ok(Self {
+            schema,
+            keys,
+            fields,
+            key_schema: Arc::new(key_schema),
+        })
     }
-    Ok(batches)
+
+    pub(crate) fn key_columns(&self, rows: &[Bound<'_, PyDict>]) -> PyResult<RecordBatch> {
+        // Validate names even on rows that key compaction will discard.
+        let names = PyFrozenSet::new(rows[0].py(), self.fields.iter().map(|f| f.name().as_str()))?;
+        for row in rows {
+            if !row.call_method0("keys")?.le(&names)? {
+                return Err(PyValueError::new_err(
+                    "upsert row fields must be in the table schema",
+                ));
+            }
+        }
+        let columns = self
+            .key_schema
+            .fields()
+            .iter()
+            .map(|field| column(rows, field.name(), field.data_type(), true))
+            .collect::<PyResult<Vec<_>>>()?;
+        RecordBatch::try_new(self.key_schema.clone(), columns)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
+    /// Freeze built-in BLOB containers before advancing a reusable cursor.
+    /// MAP may be a sequence of pairs, so at most two container levels are
+    /// needed. Never advance an iterator or open a stream until selection.
+    pub(crate) fn snapshot_payloads(&self, row: &Bound<'_, PyDict>) -> PyResult<()> {
+        fn snapshot(value: Bound<'_, PyAny>, depth: usize) -> PyResult<Bound<'_, PyAny>> {
+            let py = value.py();
+            if let Ok(bytes) = value.cast::<PyByteArray>() {
+                return Ok(PyBytes::new(py, &bytes.to_vec()).into_any());
+            }
+            if value.is_instance_of::<PyMemoryView>() {
+                return value.call_method0("tobytes");
+            }
+            if depth > 0 {
+                if let Ok(map) = value.cast::<PyDict>() {
+                    let copy = PyDict::new(py);
+                    for (key, item) in map.iter() {
+                        copy.set_item(key, snapshot(item, depth - 1)?)?;
+                    }
+                    return Ok(copy.into_any());
+                }
+                if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
+                    let items = value
+                        .try_iter()?
+                        .map(|item| snapshot(item?, depth - 1))
+                        .collect::<PyResult<Vec<_>>>()?;
+                    return if value.is_instance_of::<PyTuple>() {
+                        Ok(PyTuple::new(py, items)?.into_any())
+                    } else {
+                        Ok(PyList::new(py, items)?.into_any())
+                    };
+                }
+            }
+            Ok(value)
+        }
+
+        for field in self.schema.fields() {
+            let name = field.name();
+            let Some(value) = row.get_item(name)? else {
+                continue;
+            };
+            // Only BLOB buffers are raw bytes. Other Arrow fields can use a
+            // typed memoryview as a sequence, e.g. ARRAY<INT>.
+            if field.data_type().is_blob_file_field() {
+                let frozen = snapshot(value.clone(), 2)?;
+                if !frozen.is(&value) {
+                    row.set_item(name, frozen)?;
+                }
+            } else if let Ok(map) = value.cast_exact::<PyDict>() {
+                row.set_item(name, map.copy()?)?;
+            } else if let Ok(list) = value.cast_exact::<PyList>() {
+                row.set_item(name, list.get_slice(0, list.len()))?;
+            } else if let Ok(bytes) = value.cast_exact::<PyByteArray>() {
+                row.set_item(name, PyBytes::new(row.py(), &bytes.to_vec()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep missing fields absent until last-write-wins selects a row.
+    pub(crate) fn batches(
+        &self,
+        rows: &[Bound<'_, PyDict>],
+        encoded: RecordBatch,
+        objects: &mut BlobObjects,
+    ) -> PyResult<Vec<RecordBatch>> {
+        encode_blobs(self.schema, rows, self.keys, objects)?;
+        let mut batches = Vec::new();
+        let mut start = 0;
+        while start < rows.len() {
+            let shape = rows[start].keys();
+            let mut end = start + 1;
+            while end < rows.len() && rows[end].len() == shape.len() {
+                if !rows[end]
+                    .call_method0("keys")?
+                    .eq(rows[start].call_method0("keys")?)?
+                {
+                    break;
+                }
+                end += 1;
+            }
+            let mut selected = Vec::with_capacity(shape.len());
+            let mut columns = Vec::with_capacity(shape.len());
+            for field in &self.fields {
+                let name = field.name();
+                if !rows[start].contains(name)? {
+                    continue;
+                }
+                let array = match encoded.column_by_name(name) {
+                    Some(key) => key.slice(start, end - start),
+                    None => column(&rows[start..end], name, field.data_type(), false)?,
+                };
+                selected.push(
+                    field
+                        .clone()
+                        .with_data_type(array.data_type().clone())
+                        .with_nullable(true),
+                );
+                columns.push(array);
+            }
+            batches.push(
+                RecordBatch::try_new(Arc::new(Schema::new(selected)), columns)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+            );
+            start = end;
+        }
+        Ok(batches)
+    }
 }

@@ -2571,7 +2571,8 @@ impl PyRowIdPlan {
 
     /// Return the owning file group's first row ID in input order.
     fn route(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
+        let row_ids =
+            crate::arrow_input::row_id_chunks(row_ids, crate::arrow_input::RowIdInput::Arrow)?;
         let groups = py
             .detach(|| self.inner.route_chunks(&row_ids))
             .map_err(to_py_err)?;
@@ -2580,7 +2581,8 @@ impl PyRowIdPlan {
 
     /// Return one routing ID per captured partition/bucket, preserving order.
     fn route_by_bucket(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
+        let row_ids =
+            crate::arrow_input::row_id_chunks(row_ids, crate::arrow_input::RowIdInput::Arrow)?;
         let groups = py
             .detach(|| self.inner.route_by_bucket_chunks(&row_ids))
             .map_err(to_py_err)?;
@@ -2589,7 +2591,8 @@ impl PyRowIdPlan {
 
     /// Select rows for reading while retaining complete groups and their grants.
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>) -> PyResult<PyPlan> {
-        let row_ids = crate::arrow_input::row_id_chunks(row_ids, false)?;
+        let row_ids =
+            crate::arrow_input::row_id_chunks(row_ids, crate::arrow_input::RowIdInput::Arrow)?;
         py.detach(|| self.inner.select_chunks(&row_ids))
             .map(Into::into)
             .map_err(to_py_err)
