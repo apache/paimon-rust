@@ -15,37 +15,36 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Typed views of core commit notifications. Wire conversion is private to the
-//! PyPaimon adapter; callback users receive domain objects.
+//! Typed views of core commit notifications. Resolve file paths on demand.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use paimon::spec::{BinaryTableStats, DataFileMeta, FileKind, ManifestEntry};
-use paimon::table::{internal::FileColumns, Table};
-use paimon::table::{CommitCallbackContext, CommitMessage};
+use paimon::table::internal::{BucketPaths, FileColumns};
+use paimon::table::CommitCallbackContext;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList};
+use pyo3::types::PyBytes;
 
+use crate::error::to_py_err;
 use crate::snapshot::PySnapshot;
-use crate::write::PyCommitMessage;
 
 /// Retain the shared notification and materialize only the requested fields.
 #[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen, dict)]
 pub struct PyCommitCallbackContext {
     inner: Arc<CommitCallbackContext>,
+    paths: Arc<BucketPaths>,
     keys: Option<Arc<FileColumns>>,
-    table: Arc<Table>,
 }
 
 impl PyCommitCallbackContext {
     pub(crate) fn new(
         inner: Arc<CommitCallbackContext>,
+        paths: Arc<BucketPaths>,
         keys: Option<Arc<FileColumns>>,
-        table: Arc<Table>,
     ) -> Self {
-        Self { inner, keys, table }
+        Self { inner, paths, keys }
     }
 }
 
@@ -62,23 +61,33 @@ impl PyCommitCallbackContext {
     }
 
     #[getter]
-    fn commit_entries(&self) -> PyResult<Vec<PyManifestEntry>> {
-        let entries = &self.inner.commit_entries;
-        let paths = self
-            .table
-            .data_file_paths(entries.iter())
-            .map_err(crate::error::to_py_err)?;
-        Ok(entries
-            .iter()
-            .cloned()
-            .zip(paths)
-            .map(|(inner, path)| PyManifestEntry {
-                inner,
-                columns: self.keys.clone(),
-                table: self.table.clone(),
-                path,
-            })
-            .collect())
+    fn commit_entries(&self, py: Python<'_>) -> PyResult<Vec<PyManifestEntry>> {
+        py.detach(|| {
+            let mut parents = HashMap::new();
+            let mut result = Vec::with_capacity(self.inner.commit_entries.len());
+            for entry in &self.inner.commit_entries {
+                let file = entry.file();
+                let path = if let Some(path) = &file.external_path {
+                    path.clone()
+                } else {
+                    let key = (entry.partition(), entry.bucket());
+                    let parent = match parents.entry(key) {
+                        Entry::Occupied(e) => e.into_mut(),
+                        Entry::Vacant(e) => {
+                            e.insert(self.paths.resolve(key.0, key.1).map_err(to_py_err)?)
+                        }
+                    };
+                    file.data_file_path(parent)
+                };
+                result.push(PyManifestEntry {
+                    inner: entry.clone(),
+                    paths: Arc::clone(&self.paths),
+                    path,
+                    columns: self.keys.clone(),
+                });
+            }
+            Ok(result)
+        })
     }
 
     #[getter]
@@ -87,37 +96,12 @@ impl PyCommitCallbackContext {
     }
 }
 
-#[pyclass(
-    name = "ManifestEntry",
-    module = "pypaimon_rust",
-    frozen,
-    skip_from_py_object
-)]
-#[derive(Clone)]
+#[pyclass(name = "ManifestEntry", module = "pypaimon_rust", frozen)]
 pub struct PyManifestEntry {
-    pub(crate) inner: ManifestEntry,
-    table: Arc<Table>,
+    inner: ManifestEntry,
+    paths: Arc<BucketPaths>,
     path: String,
     columns: Option<Arc<FileColumns>>,
-}
-
-pub(crate) async fn manifest_entries(
-    table: &Arc<Table>,
-    entries: Vec<ManifestEntry>,
-) -> paimon::Result<Vec<PyManifestEntry>> {
-    let mut schemas = HashMap::new();
-    let mut result = Vec::with_capacity(entries.len());
-    let paths = table.data_file_paths(entries.iter())?;
-    for (inner, path) in entries.into_iter().zip(paths) {
-        let columns = FileColumns::resolve(table, inner.file().schema_id, &mut schemas).await?;
-        result.push(PyManifestEntry {
-            inner,
-            columns,
-            table: table.clone(),
-            path,
-        });
-    }
-    Ok(result)
 }
 
 #[pymethods]
@@ -137,19 +121,13 @@ impl PyManifestEntry {
     }
 
     #[getter]
-    fn partition_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        crate::manifest::partition_values(
-            py,
-            self.inner.partition(),
-            &self.table.schema().partition_fields(),
-        )
-    }
-
-    #[getter]
     fn partition_spec(&self) -> PyResult<HashMap<String, String>> {
-        paimon::table::internal::partition_spec(&self.table, self.inner.partition())
-            .map(|pairs| pairs.into_iter().collect())
-            .map_err(crate::error::to_py_err)
+        Ok(self
+            .paths
+            .values(self.inner.partition())
+            .map_err(to_py_err)?
+            .into_iter()
+            .collect())
     }
 
     #[getter]
@@ -170,15 +148,6 @@ impl PyManifestEntry {
             columns: self.columns.clone(),
         }
     }
-
-    /// Internal v14 bridge preserves the complete file metadata for PyPaimon.
-    fn _to_commit_message(&self) -> PyCommitMessage {
-        PyCommitMessage::new(CommitMessage::new(
-            self.inner.partition().to_vec(),
-            self.inner.bucket(),
-            vec![self.inner.file().clone()],
-        ))
-    }
 }
 
 #[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
@@ -190,11 +159,6 @@ pub struct PyDataFileMeta {
 
 #[pymethods]
 impl PyDataFileMeta {
-    #[getter]
-    fn logical_path(&self) -> Option<&str> {
-        self.path.as_deref()
-    }
-
     #[getter]
     fn file_path(&self) -> Option<&str> {
         self.path.as_deref().map(crate::paths::file_io_path)
@@ -342,8 +306,8 @@ impl PyDataFileMeta {
 
 #[pyclass(name = "BinaryTableStats", module = "pypaimon_rust", frozen)]
 pub struct PyBinaryTableStats {
-    pub(crate) inner: BinaryTableStats,
-    pub(crate) fields: Option<Vec<paimon::spec::DataField>>,
+    inner: BinaryTableStats,
+    fields: Option<Vec<paimon::spec::DataField>>,
 }
 
 #[pymethods]

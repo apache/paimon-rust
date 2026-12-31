@@ -76,7 +76,7 @@ def stage(table, *updates):
 
 def compact(table):
     table.new_compact_builder().execute()
-    assert len(RowIdPlan(table.new_read_builder().new_scan().plan_all()).groups()) == 1
+    assert len(RowIdPlan(table.new_read_builder().new_scan().plan(all_files=True)).groups()) == 1
 
 
 def rows(table):

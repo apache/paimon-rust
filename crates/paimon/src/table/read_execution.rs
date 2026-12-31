@@ -90,6 +90,21 @@ impl BlobOutputBudget {
         })
     }
 
+    // Layout classification runs before scheduling and must never open a schema file.
+    // Uncached versions retain the conservative estimate in writes_blob_columns.
+    #[cfg(feature = "internal-api")]
+    pub(super) fn register_cached_schemas(&mut self, splits: &[DataSplit]) {
+        for id in self.unresolved_file_schemas(splits) {
+            if let Some(schema) = self
+                .file_schema_manager
+                .as_ref()
+                .and_then(|m| m.cached_schema(id))
+            {
+                self.register_file_schema(schema);
+            }
+        }
+    }
+
     fn register_file_schema(&mut self, schema: Arc<TableSchema>) {
         let implicit = self.implicit_blob_columns_for(&schema);
         self.historical_schemas

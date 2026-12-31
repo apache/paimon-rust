@@ -170,25 +170,41 @@ Use `paths.index_file_path(file)` for global indexes and
 `paths.bucket_index_path(partition, bucket, file)` for bucket-local indexes.
 Both honor the external path recorded in the index metadata.
 
-`table.read_manifest_list(name)` returns `ManifestFile` objects. Their
-`partition_stats` are `BinaryTableStats` with the partition fields in key order.
-`table.read_manifest(name)` preserves ADD and DELETE entries in file order.
-`table.read_snapshot_entries(snapshot)` merges them into live files. Passing
-`None` selects an empty view. Both reads accept `drop_stats=True` to omit
-value statistics while keeping primary key bounds.
-
-Manifest entries from these reads and `scan.plan_files().files()` carry the
-original `partition` bytes, typed `partition_values`, and a file with its
-`logical_path` and FileIO `file_path`. `table.read_index_manifest(name)` returns
-`IndexManifestEntry` objects with the same partition accessors. Index file
-metadata uses properties such as `entry.index_file.index_type`,
-`entry.index_file.dv_ranges` and `entry.index_file.global_index_meta`.
-
 Use `table.new_system_read("physical_files_size").read()` to count manifest,
 data and index files and their bytes on storage, including files outside the
 current snapshot. This reads the storage inventory for the table.
 
 ### Native Read / Write
+
+Use `table.new_system_read("files").read()` for live file metadata. To inspect
+files selected by a scan, call `split.data_files()` on each split returned by
+`scan.plan().splits()`. Use `scan.plan(all_files=True)` to include level-zero files,
+pending buckets and all matching Data Evolution column files. This requires
+unrestricted access and applies only to that call.
+Both modes respect the scan limit. Explicit incremental scans created with
+`new_incremental_scan()` accept only `plan()` with the default file selection.
+
+Use `builder.with_partition_filter(spec={"pt": "10"})` to select partitions by
+value. Rust converts each value to the partition column's type. `None` and
+the configured default partition name match NULL. Pass a predicate dictionary
+as the first argument for other comparisons. `with_partition_filter(None)`
+or `with_partition_filter(spec={})` clears the selector.
+
+Use `scan.with_shard(index, count, balanced=True)` to divide an append scan
+into contiguous row ranges. Configure `with_chunk_shuffle()` first to distribute
+whole shuffled chunks. Primary-key tables keep the default file or bucket
+sharding rules.
+
+For physical file groups on a row-tracked table, start with an unlimited
+`plan(all_files=True)`. Each file covers `first_row_id` through
+`first_row_id + row_count - 1`, inclusive. Merge overlapping ranges across
+splits and keep adjacent ranges separate. A dedicated column file can span
+multiple anchor groups returned by `RowIdPlan.groups()`.
+
+Use `table.new_system_read("manifests").read()`
+for manifest file metadata and `table.new_system_read("table_indexes").read()`
+for index files. Both read builders and system reads accept
+`with_snapshot(snapshot)` to select a captured snapshot.
 
 `table.new_system_read("audit_log")` exposes current-state rows with their
 `rowkind`. The batch `binlog` view wraps each data column in a singleton array
@@ -286,8 +302,9 @@ with that snapshot ID. Restoring or closing a scan discards pending progress.
 
 ### Split parallelism
 
-By default, `read()` and `read_arrow()` use one worker except for eligible
-filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+By default, `read()`, `read_arrow()` and `read_row_ids()` use one worker.
+Eligible Data Evolution BLOB batch reads without `LIMIT` can run in parallel
+when a filter is set or every split has a row selection. These use up to
 64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
 Set `parallelism` to override the worker count and `ordered=True` to preserve
 split order.
@@ -395,7 +412,7 @@ ranges and can be serialized like ordinary indexed splits.
 ```python
 from pypaimon_rust import RowIdPlan
 
-routing = RowIdPlan(table.new_read_builder().new_scan().plan_all())
+routing = RowIdPlan(table.new_read_builder().new_scan().plan(all_files=True))
 first_row_ids = routing.route(row_ids)  # row_ids is an Arrow Int64Array
 delete_groups = routing.route_by_bucket(row_ids)
 selected = routing.select(row_ids)
@@ -848,6 +865,12 @@ Use `catalog.list_partitions_paged(identifier)` for partition metadata, includin
 the bucket count and last file creation time. A filesystem catalog returns one
 page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
 the catalog manages the table's partitions.
+
+Use `table.new_system_read("partitions").with_snapshot(snapshot).read()` for
+partition statistics at a specific snapshot. This system table includes
+level-zero files and renders partition names for display. Use the catalog
+for structured partition specs, or `split.partition()` on `scan.plan().splits()`
+for the partitions selected by a read.
 
 A REST catalog returns a table from a single lookup by name or ID. The
 resolved schema includes the registration path, audit fields and any branch

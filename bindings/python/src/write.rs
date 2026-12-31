@@ -2360,7 +2360,7 @@ impl PyStreamTableWrite {
 
 /// Transport only: publication and retry notification belong to Rust core.
 struct PythonCommitCallback {
-    table: Arc<Table>,
+    paths: Arc<BucketPaths>,
     keys: Option<Arc<FileColumns>>,
     // One Python reference shared by the core hook and the GC-visible wrapper.
     callback: Mutex<Option<Py<PyAny>>>,
@@ -2388,8 +2388,8 @@ impl CommitCallback for PythonCommitCallback {
                 };
                 callback.bind(py).call1((PyCommitCallbackContext::new(
                     Arc::clone(context),
+                    Arc::clone(&self.paths),
                     self.keys.clone(),
-                    self.table.clone(),
                 ),))?;
                 Ok(())
             })
@@ -2400,7 +2400,7 @@ impl CommitCallback for PythonCommitCallback {
 
 struct CommitContext {
     inner: TableCommit,
-    paths: BucketPaths,
+    paths: Arc<BucketPaths>,
     callbacks: Vec<Arc<PythonCommitCallback>>,
     table: Arc<Table>,
     commit_user: String,
@@ -2420,7 +2420,9 @@ impl CommitContext {
         Ok(Self {
             inner,
             callbacks: Vec::new(),
-            paths: BucketPaths::for_schema(table.location(), table.schema()).map_err(to_py_err)?,
+            paths: Arc::new(
+                BucketPaths::for_schema(table.location(), table.schema()).map_err(to_py_err)?,
+            ),
             table: Arc::clone(table),
             commit_user: commit_user.to_string(),
         })
@@ -2460,7 +2462,7 @@ impl CommitContext {
                 }
                 if let Some(paths) = &origin.paths {
                     // Different rules can still resolve to the same directory for this partition.
-                    if paths != &self.paths
+                    if paths != self.paths.as_ref()
                         && msg.bucket_path()?
                             != self
                                 .paths
@@ -2513,7 +2515,7 @@ impl CommitContext {
             return Err(PyTypeError::new_err("Commit callback must be callable"));
         }
         let callback = Arc::new(PythonCommitCallback {
-            table: self.table.clone(),
+            paths: Arc::clone(&self.paths),
             keys: FileColumns::keys_only(self.table.schema()),
             callback: Mutex::new(Some(callback)),
         });

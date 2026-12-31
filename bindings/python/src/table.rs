@@ -32,7 +32,6 @@ use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
-use crate::commit_callback::PyManifestEntry;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::{read_row_ranges, PyReadBuilder, PySplit};
@@ -882,6 +881,12 @@ impl PyTable {
         self.with_table(table)
     }
 
+    /// Resolve historical fields for an explicit snapshot read, leaving pinning to the builder.
+    fn _with_snapshot_schema(&self, py: Python<'_>, snapshot: &PySnapshot) -> PyResult<Self> {
+        let view = paimon::table::internal::with_snapshot_schema(self.native()?, &snapshot.inner);
+        self.with_table(execute(py, view)?)
+    }
+
     /// Get a version through the table's schema cache.
     #[pyo3(signature = (*, read_only=false))]
     fn schema_manager(&self, read_only: bool) -> PyResult<PySchemaManager> {
@@ -916,49 +921,6 @@ impl PyTable {
                 self.origin.clone(),
             )),
         }
-    }
-
-    #[pyo3(signature = (name, size=None))]
-    fn read_manifest_list(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        size: Option<i64>,
-    ) -> PyResult<Vec<crate::manifest::PyManifestFile>> {
-        let table = self.native()?;
-        let fields = Arc::from(table.schema().partition_fields());
-        Ok(execute(
-            py,
-            paimon::table::internal::read_manifest_list(table, name, size),
-        )?
-        .into_iter()
-        .map(|meta| crate::manifest::PyManifestFile(meta, Arc::clone(&fields)))
-        .collect())
-    }
-
-    #[pyo3(signature = (name, *, drop_stats=false))]
-    fn read_manifest(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        drop_stats: bool,
-    ) -> PyResult<Vec<PyManifestEntry>> {
-        let table = self.native()?;
-        execute(py, async {
-            let entries =
-                paimon::table::internal::read_manifest(table, name, None, drop_stats).await?;
-            crate::commit_callback::manifest_entries(table, entries).await
-        })
-    }
-
-    fn data_file_paths(
-        &self,
-        py: Python<'_>,
-        entries: Vec<Py<PyManifestEntry>>,
-    ) -> PyResult<Vec<String>> {
-        let table = self.native()?;
-        py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
-            .map_err(to_py_err)
     }
 
     /// Intersect the split with inclusive row ranges and half-open file slices.
@@ -1001,44 +963,6 @@ impl PyTable {
 
     fn partition_spec(&self, partition: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
         self.path_factory()?.values(partition)
-    }
-
-    #[pyo3(signature = (snapshot, *, drop_stats=false))]
-    fn read_snapshot_entries(
-        &self,
-        py: Python<'_>,
-        snapshot: Option<&PySnapshot>,
-        drop_stats: bool,
-    ) -> PyResult<Vec<PyManifestEntry>> {
-        let table = self.native()?;
-        let Some(snapshot) = snapshot else {
-            return Ok(Vec::new());
-        };
-        execute(py, async {
-            let entries =
-                paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
-                    .await?;
-            crate::commit_callback::manifest_entries(table, entries).await
-        })
-    }
-
-    fn read_index_manifest(
-        &self,
-        py: Python<'_>,
-        name: &str,
-    ) -> PyResult<Vec<crate::manifest::PyIndexManifestEntry>> {
-        let table = self.native()?;
-        let fields = Arc::from(table.schema().partition_fields());
-        Ok(execute(
-            py,
-            paimon::table::internal::read_index_manifest(table, name),
-        )?
-        .into_iter()
-        .map(|inner| crate::manifest::PyIndexManifestEntry {
-            inner,
-            fields: Arc::clone(&fields),
-        })
-        .collect())
     }
 
     /// Read metadata through the core system reader.

@@ -394,6 +394,36 @@ mod tests {
     }
 
     #[test]
+    fn cached_schema_distinguishes_old_scalar_files_from_inline_blobs() {
+        use crate::table::internal::{blob_read_layout, BlobReadLayout};
+
+        let old = table(DataType::Int(IntType::new()));
+        let schema = old
+            .schema()
+            .apply_changes(vec![SchemaChange::rename_column(
+                "id".into(),
+                "sample_id".into(),
+            )])
+            .unwrap();
+        let current = old.copy_with_resolved_schema(schema, "main").unwrap();
+        let read = current.new_read_builder().new_read().unwrap();
+        let layout = |column: &str| {
+            let mut parquet = file("data.parquet", 0, None);
+            parquet.write_cols = Some(vec![column.into()]);
+            let mut payload = file("image.blob", 0, None);
+            payload.write_cols = Some(vec!["image".into()]);
+            blob_read_layout(&read, &[split(vec![parquet, payload], false)])
+        };
+        assert!(matches!(layout("id"), BlobReadLayout::Unknown));
+        current
+            .schema_manager()
+            .cache_resolved_schema(old.schema().clone());
+        assert!(matches!(layout("id"), BlobReadLayout::Budgeted));
+        assert!(matches!(layout("image"), BlobReadLayout::Unknown));
+        assert!(matches!(layout("missing"), BlobReadLayout::Unknown));
+    }
+
+    #[test]
     fn historical_numeric_arrays_cast_to_strings_need_separate_accounting() {
         let old = table(DataType::Array(ArrayType::new(DataType::Int(
             IntType::new(),
