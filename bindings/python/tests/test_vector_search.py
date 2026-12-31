@@ -1089,6 +1089,26 @@ def test_top_k_retains_ranked_read_context(table):
     found = _single(table).execute()
     best = found.top_k(1)
     assert best.snapshot_id() == found.snapshot_id()
+    from pypaimon_rust import GlobalIndexResult
+    combined = best.or_(found)
+    assert combined.row_ids() == found.row_ids()
+    assert combined.score(-1) is None
+    assert GlobalIndexResult.union_row_ids([found, best]).snapshot_id() == found.snapshot_id()
+    selected = combined.results()
+    assert combined.results() is selected
+    selected.clear()
+    selected |= best.results()
+    assert combined.row_ids() == best.row_ids()
+    assert combined.snapshot_id() == found.snapshot_id()
+    assert pa.Table.from_batches(combined.new_read_builder().with_projection(["id"]).read()).num_rows == 1
+    left = GlobalIndexResult.from_scored_row_ids({5: 0.25})
+    right = GlobalIndexResult.from_scored_row_ids({5: 0.75, 6: 1.0})
+    assert left.or_(right).score(5) == 0.25
+    assert left.or_(right).score(6) == 1.0
+    assert GlobalIndexResult.union_row_ids([left, found, found]).snapshot_id() is None
+    with pytest.raises(ValueError, match="Missing score"):
+        left.results().add(6)
+        left.row_ids()
     expected = _single(table).with_limit(1).execute()
     first = min(row_id for row_id, score in found.row_ids().items() if score == 1.0)
     assert best.row_ids() == expected.row_ids() == {first: 1.0}
@@ -1104,6 +1124,34 @@ def test_top_k_retains_ranked_read_context(table):
     for result in (GlobalIndexResult.from_row_ranges([]), GlobalIndexResult.from_splits(1, [])):
         with pytest.raises(NotImplementedError, match="Scored global row IDs"):
             result.top_k(1)
+
+
+def test_edited_and_merged_results_keep_relevance_order(tmp_path):
+    table = _create_de_table(tmp_path, "'vector-index.search-mode'='full'")
+    _write(table, [1, 2, 3], [[0, 1], [1, 0], [1, 0]], [0, 0, 0])
+    hits = _single(table).execute()
+    top = hits.top_k(1)
+    _assert_ranked_hits(top.or_(hits), [2, 3, 1], [1., 1., 1 / 3])
+    rows = hits.results()
+    rows -= top.results()
+    _assert_ranked_hits(hits, [3, 1], [1., 1 / 3])
+    rows |= top.results()
+    _assert_ranked_hits(hits, [2, 3, 1], [1., 1., 1 / 3])
+
+
+def test_matching_snapshot_ids_do_not_prove_a_shared_read_context(table, tmp_path):
+    import pickle
+
+    other = _create_de_table(tmp_path / "other", "'vector-index.search-mode'='full'")
+    _write(other, [9], [[1, 0]], [0])
+    left = _single(table).execute()
+    for right in (_single(other).execute(), pickle.loads(pickle.dumps(left))):
+        assert left.snapshot_id() == right.snapshot_id() is not None
+        merged = left.or_(right)
+        assert merged.snapshot_id() is None
+        assert GlobalIndexResult.union_row_ids([left, right]).snapshot_id() is None
+        with pytest.raises(Exception, match="require a result returned by a table search"):
+            merged.new_read_builder().with_projection(["id"]).read()
 
 
 def test_pickle_search_selections(table):
@@ -1296,12 +1344,69 @@ def test_offset_keeps_scored_ids_and_rejects_invalid_domains():
     assert hits.offset(100).top_k(1).row_ids() == {103: 0.75}
     assert hits.row_ids() == {1: 0.5, 3: 0.75}
     assert hits.offset((1 << 63) - 4).row_ids()[(1 << 63) - 1] == 0.75
-    for offset in [-1, (1 << 63) - 3]:
+    assert hits.offset(-1).row_ids() == {0: 0.5, 2: 0.75}
+    for offset in [-2, -(1 << 63), (1 << 63) - 3]:
         with pytest.raises(ValueError, match="int64"):
             hits.offset(offset)
     for result in (GlobalIndexResult.from_row_ranges([(0, 1)]), GlobalIndexResult.from_splits(1, [])):
         with pytest.raises(NotImplementedError, match="Scored global row IDs"):
             result.offset(1)
+
+
+def test_negative_score_ids_and_signed_bitmap_bounds():
+    hits = GlobalIndexResult.from_scored_row_ids({0: 0.25, 1: 1.0})
+    restore, (state, *_) = hits.__reduce__()
+    assert restore(state).row_ids() == hits.row_ids()
+    shifted = hits.top_k(1).offset(-1)
+    assert shifted.score(0) == 1.0
+    assert shifted.score(-1) is None
+    shifted.results().add(1 << 63)
+    with pytest.raises(ValueError, match="exceeds i64"):
+        shifted.row_ids()
+
+
+def test_selection_uses_only_current_ids_for_offsets():
+    import pickle
+    hits = GlobalIndexResult.from_scored_row_ids({1: 1.0, 3: 0.75, (1 << 63) - 1: 0.25})
+    best = hits.top_k(1).offset(3)
+    assert list(best.results()) == [4]
+    restored = pickle.loads(pickle.dumps(best.offset(-2)))
+    restored.results().add(4)
+    assert restored.row_ids() == {2: 1.0, 4: 0.75}
+    assert restored.score(4) == 0.75
+    from pypaimon_rust import HybridSearchWeightedResult
+    restored.results().clear()
+    restored.results().add(2)
+    restored.results().add(7)
+    filled = HybridSearchWeightedResult(restored).result()
+    assert filled.row_ids() == {2: 1.0, 7: 0.0}
+    assert pickle.loads(pickle.dumps(filled.offset(-1))).score(6) == 0.0
+
+
+def test_shared_bitmap_edits_reach_all_scored_consumers():
+    import pickle
+    from pypaimon_rust import RoaringBitmap64
+
+    hits = GlobalIndexResult.from_scored_row_ids({2: 1.0, 3: 0.5, 4: 0.75})
+    rows = hits.results()
+    assert 2 in rows and -1 not in rows and "2" not in rows and (1 << 64) not in rows
+    rows -= RoaringBitmap64([2])
+    assert hits.top_k(1).row_ids() == {4: 0.75}
+    assert len(GlobalIndexResult.union_row_ids([hits])) == 2
+    assert hits.or_(GlobalIndexResult.from_scored_row_ids({2: 0.25})).score(2) == 0.25
+    (positions, scores), = GlobalIndexResult.select_rows([hits], pa.array([2, 4, 3]))
+    assert positions.to_pylist() == [1, 2] and scores.to_pylist() == [0.75, 0.5]
+    restored, alias = pickle.loads(pickle.dumps((hits, rows)))
+    assert restored.results() is alias
+    assert restored.row_ids() == {3: 0.5, 4: 0.75}
+    alias.clear()
+    alias.add_range(2, 4)
+    assert alias.max() == 3 and alias.rank(2) == 1
+    assert restored.scored_rows()[0].to_pylist() == [2, 3]
+    assert restored.score(4) == 0.75
+    assert list(rows) == [3, 4]
+    rows -= rows
+    assert len(hits) == 0
 
 
 def test_shared_result_selection_and_explicit_prefilter_ranges():

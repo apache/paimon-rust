@@ -206,12 +206,42 @@ async fn run(
     refine(table, splits, entries, &defs, &[predicate])
         .await
         .unwrap()
+        .into_splits()
 }
 
 fn equal(table: &Table, column: &str, value: i32) -> Predicate {
     PredicateBuilder::new(table.schema().fields())
         .equal(column, Datum::Int(value))
         .unwrap()
+}
+
+#[tokio::test]
+async fn tracks_applied_pk_positions_including_empty_matches() {
+    let table = table(&[]);
+    let entry = payload(
+        &table,
+        "a",
+        &[("active", 3)],
+        &[Some(1), Some(9), Some(1)],
+        "a.idx",
+        "memory:/table/index/a.idx",
+    )
+    .await;
+    let defs = definitions(table.schema().fields(), table.schema().options()).unwrap();
+    for (raw, key, empty) in [(true, 9, false), (true, 5, true), (false, 9, false)] {
+        let plan = refine(
+            &table,
+            vec![split(vec![file("active", 3)], raw)],
+            std::slice::from_ref(&entry),
+            &defs,
+            &[equal(&table, "a", key)],
+        )
+        .await
+        .unwrap()
+        .with_global_index_used(false);
+        assert_eq!(plan.used_global_index(), raw);
+        assert_eq!(plan.splits().is_empty(), empty);
+    }
 }
 
 #[tokio::test]

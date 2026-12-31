@@ -53,6 +53,7 @@ fn join_ids(mut parts: Vec<Int32Array>) -> Int32Array {
 pub struct PyBucketRouter {
     schema: TableSchema,
     inner: BucketRouter,
+    plan: Option<PostponeBucketPlan>,
 }
 
 #[pymethods]
@@ -63,7 +64,28 @@ impl PyBucketRouter {
         Ok(Self {
             schema: schema.inner.clone(),
             inner,
+            plan: None,
         })
+    }
+
+    fn __getnewargs__(&self) -> (PyTableSchema,) {
+        (PyTableSchema::new(self.schema.clone()),)
+    }
+
+    fn __getstate__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.plan
+            .as_ref()
+            .map(|plan| {
+                plan.to_arrow(&self.schema)
+                    .map_err(to_py_err)?
+                    .to_pyarrow(py)
+                    .map(Bound::unbind)
+            })
+            .transpose()
+    }
+
+    fn __setstate__(slf: PyRefMut<'_, Self>, plan: &Bound<'_, PyAny>) -> PyResult<()> {
+        Self::with_bucket_plan(slf, plan).map(drop)
     }
 
     fn with_bucket_plan<'py>(
@@ -75,8 +97,9 @@ impl PyBucketRouter {
         slf.inner = slf
             .inner
             .clone()
-            .with_bucket_plan(plan)
+            .with_bucket_plan(plan.clone())
             .map_err(to_py_err)?;
+        slf.plan = Some(plan);
         Ok(slf)
     }
 
@@ -97,17 +120,39 @@ impl PyBucketRouter {
 
 #[pyclass(name = "DynamicBucketAssignerRouter", module = "pypaimon_rust")]
 pub struct PyDynamicBucketAssignerRouter {
+    schema: Py<PyTableSchema>,
+    num_channels: i32,
+    num_assigners: i32,
     inner: DynamicBucketAssignerRouter,
 }
 
 #[pymethods]
 impl PyDynamicBucketAssignerRouter {
     #[new]
-    fn new(schema: &PyTableSchema, num_channels: i32, num_assigners: i32) -> PyResult<Self> {
+    fn new(
+        schema: &Bound<'_, PyTableSchema>,
+        num_channels: i32,
+        num_assigners: i32,
+    ) -> PyResult<Self> {
         Ok(Self {
-            inner: DynamicBucketAssignerRouter::new(&schema.inner, num_channels, num_assigners)
-                .map_err(to_py_err)?,
+            schema: schema.clone().unbind(),
+            num_channels,
+            num_assigners,
+            inner: DynamicBucketAssignerRouter::new(
+                &schema.borrow().inner,
+                num_channels,
+                num_assigners,
+            )
+            .map_err(to_py_err)?,
         })
+    }
+
+    fn __getnewargs__(&self, py: Python<'_>) -> (Py<PyTableSchema>, i32, i32) {
+        (
+            self.schema.clone_ref(py),
+            self.num_channels,
+            self.num_assigners,
+        )
     }
 
     fn route(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -262,6 +307,13 @@ impl PyPostponeBucketPlanner {
         })
     }
 
+    fn __getnewargs__(&self, py: Python<'_>) -> PyResult<(PyTableSchema, Py<PyAny>)> {
+        Ok((
+            PyTableSchema::new(self.schema.clone()),
+            self.current_plan(py)?,
+        ))
+    }
+
     fn current_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         self.inner
             .current_plan()
@@ -279,19 +331,30 @@ impl PyPostponeBucketPlanner {
             .map(Bound::unbind)
     }
 
-    fn plan(&mut self, py: Python<'_>, statistics: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    fn plan(slf: &Bound<'_, Self>, statistics: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
         let plan = if statistics.hasattr("__arrow_c_stream__")?
             && !statistics.hasattr("__arrow_c_array__")?
         {
             let batches =
                 arrow::ffi_stream::ArrowArrayStreamReader::from_pyarrow_bound(statistics)?;
-            py.detach(|| self.inner.plan_batches(batches))
+            // A lazy Ray stream pickles its worker planner on the first poll.
+            // Keep the original readable until the complete stream succeeds.
+            let current = slf.try_borrow()?;
+            let mut staged = current.inner.clone();
+            let plan = py
+                .detach(|| staged.plan_batches(batches))
+                .map_err(to_py_err)?;
+            drop(current);
+            slf.try_borrow_mut()?.inner = staged;
+            plan
         } else {
             let statistics = RecordBatch::from_pyarrow_bound(statistics)?;
-            py.detach(|| self.inner.plan(&statistics))
+            let mut current = slf.try_borrow_mut()?;
+            let planner = &mut current.inner;
+            py.detach(|| planner.plan(&statistics)).map_err(to_py_err)?
         };
-        plan.map_err(to_py_err)?
-            .to_arrow(&self.schema)
+        plan.to_arrow(&slf.try_borrow()?.schema)
             .map_err(to_py_err)?
             .to_pyarrow(py)
             .map(Bound::unbind)

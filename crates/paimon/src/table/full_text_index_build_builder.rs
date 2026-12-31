@@ -234,11 +234,10 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
         self.build_shard_message(shard, &config).await
     }
 
-    pub(super) async fn prepare(&self) -> Result<(Option<i64>, Vec<CommitMessage>)> {
+    pub(super) async fn prepare(&self) -> Result<Vec<CommitMessage>> {
         let config = self.resolve_config()?;
         let mut plan = self.plan_with_config(&config).await?;
         let shards = plan.take_shards();
-        let snapshot_id = plan.snapshot_id();
         let config = &config;
         let prepared = super::global_index_build_common::preparation::prepare_shards(
             self.table,
@@ -254,8 +253,7 @@ impl<'a> FullTextIndexBuildBuilder<'a> {
             },
         )
         .await?;
-        let messages = prepared.into_iter().map(|(message, _)| message).collect();
-        Ok((snapshot_id, messages))
+        Ok(prepared.into_iter().map(|(message, _)| message).collect())
     }
 
     async fn build_shard_message(

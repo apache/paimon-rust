@@ -21,7 +21,7 @@
 
 use super::global_index_scanner::{intersect_sorted_ranges, GlobalIndexScanner};
 use super::index_file_path::IndexFileLocation;
-use super::{merge_row_ranges, DataSplit, RowRange, Table};
+use super::{merge_row_ranges, DataSplit, Plan, RowRange, Table};
 use crate::io::index_cache::IndexReadContext;
 use crate::spec::{
     should_read_pk_index_source, CoreOptions, DataField, DataFileMeta, FileKind,
@@ -422,7 +422,7 @@ pub(super) async fn refine(
     entries: &[IndexManifestEntry],
     definitions: &[Definition],
     predicates: &[Predicate],
-) -> Result<Vec<DataSplit>> {
+) -> Result<Plan> {
     // Source frames contain file names and counts, but no key type. A declaration
     // may have been removed before an allowed type change and then re-added.
     // Equal-width encodings (for example INT/FLOAT) cannot be distinguished by
@@ -475,9 +475,10 @@ pub(super) async fn refine(
     }
     let mut evaluation = plan_groups(table, &splits, &compatible, definitions);
     if evaluation.groups.is_empty() {
-        return Ok(splits);
+        return Ok(Plan::new(splits));
     }
     let predicate = Predicate::and(predicates.to_vec());
+    let mut used = false;
     let mut result = Vec::new();
     for split in splits {
         if !split.raw_convertible() || split.is_streaming() || split.row_ranges().is_some() {
@@ -487,6 +488,7 @@ pub(super) async fn refine(
         for (file_index, file) in split.data_files().iter().enumerate() {
             let ranges = evaluation.evaluate(&split, file, &predicate).await?;
             if ranges.as_ref().is_some_and(Vec::is_empty) {
+                used = true;
                 continue;
             }
             let mut selected = split.for_pk_index_file(file_index);
@@ -498,12 +500,13 @@ pub(super) async fn refine(
                             && range.to() <= i64::from(i32::MAX)
                     })
             }) {
+                used = true;
                 selected = selected.with_selected_row_ranges(ranges);
             }
             result.push(selected);
         }
     }
-    Ok(result)
+    Ok(Plan::new(result).with_global_index_used(used))
 }
 
 #[cfg(test)]

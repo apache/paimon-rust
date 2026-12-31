@@ -27,6 +27,9 @@ pub use manifest::{
     read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
 };
 
+mod range_distribution;
+pub use range_distribution::{group_by_range, RangeGroup, RangeInput};
+
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
@@ -42,6 +45,7 @@ pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
+pub use super::write_builder::new_commit_user;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
     TableWrite, VectorRead, VectorScanPlan,

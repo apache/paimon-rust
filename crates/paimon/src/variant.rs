@@ -29,8 +29,12 @@ use crate::spec::{
 use crate::{Error, Result};
 use base64::{engine::general_purpose, Engine as _};
 
+mod edit;
+pub use edit::{variant_replace, variant_set};
 mod numeric;
-pub(crate) use numeric::VariantFloat32Projection;
+pub(crate) use numeric::VariantObjectProjection;
+#[cfg(feature = "internal-api")]
+pub use numeric::VariantProjection;
 mod inference;
 pub(crate) use inference::VariantShreddingInferenceSession;
 
@@ -342,6 +346,10 @@ impl<'a> VariantRef<'a> {
 
     pub fn get_string(&self) -> Result<String> {
         get_string(self.value, self.pos)
+    }
+
+    pub fn get_uuid(&self) -> Result<uuid::Uuid> {
+        get_uuid(self.value, self.pos)
     }
 
     pub fn get_decimal(&self) -> Result<VariantDecimal> {
@@ -4271,6 +4279,15 @@ impl<'a> VariantRef<'a> {
         Ok(fields)
     }
 
+    /// Borrow the child values of an object in field order.
+    pub fn fields(&self) -> Result<Vec<(&'a str, VariantRef<'a>)>> {
+        Ok(self
+            .object_fields_borrowed()?
+            .into_iter()
+            .map(|f| (f.key, f.value))
+            .collect())
+    }
+
     pub(crate) fn object_fields(&self) -> Result<Vec<ObjectFieldRef<'a>>> {
         Ok(self
             .object_fields_borrowed()?
@@ -4283,7 +4300,7 @@ impl<'a> VariantRef<'a> {
             .collect())
     }
 
-    pub(crate) fn array_elements(&self) -> Result<Vec<VariantRef<'a>>> {
+    pub fn array_elements(&self) -> Result<Vec<VariantRef<'a>>> {
         let layout = array_layout(self.value, self.pos)?;
         let mut elements = Vec::with_capacity(layout.size);
         for i in 0..layout.size {

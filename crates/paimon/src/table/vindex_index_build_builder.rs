@@ -354,11 +354,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
 
     pub(super) async fn prepare(
         &self,
-    ) -> Result<(
-        Option<i64>,
-        Vec<CommitMessage>,
-        Vec<timing::VectorIndexBuildTiming>,
-    )> {
+    ) -> Result<(Vec<CommitMessage>, Vec<timing::VectorIndexBuildTiming>)> {
         let plan = self.plan().await?;
         let column = self
             .index_column
@@ -384,7 +380,7 @@ impl<'a> VindexIndexBuildBuilder<'a> {
             }
         }
         messages.extend(plan.replacement_messages());
-        Ok((plan.snapshot_id(), messages, timings))
+        Ok((messages, timings))
     }
 }
 
