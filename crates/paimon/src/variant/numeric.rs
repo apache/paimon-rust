@@ -17,7 +17,7 @@
 
 use super::*;
 
-pub(crate) struct VariantFloat32Projection {
+pub(crate) struct VariantObjectProjection {
     fields: HashMap<usize, ProjectedField>,
     output_width: usize,
     last_layout: Option<ObjectLayoutProjection>,
@@ -44,7 +44,7 @@ enum Float32ProjectionMode<'a> {
     Cast { fail_on_error: &'a [bool] },
 }
 
-impl VariantFloat32Projection {
+impl VariantObjectProjection {
     pub(crate) fn new(metadata: &[u8], fields: &[String]) -> Result<Self> {
         validate_metadata(metadata)?;
         let mut requested = HashMap::<&str, Vec<usize>>::new();
@@ -124,11 +124,51 @@ impl VariantFloat32Projection {
         mode: Float32ProjectionMode<'_>,
     ) -> Result<()> {
         output.fill(None);
+        if value.len() > SIZE_LIMIT || metadata.len() > SIZE_LIMIT {
+            return data_invalid("Variant value or metadata exceeds constructor size limit");
+        }
         if value_kind(value, 0)? != VariantKind::Object {
             validate_payload(value, metadata)?;
             return Ok(());
         }
 
+        self.visit(value, metadata, offsets, |projected, child| {
+            let numeric = match mode {
+                Float32ProjectionMode::Numeric => numeric_to_float32(child, &projected.name)?,
+                Float32ProjectionMode::Cast { fail_on_error } => {
+                    if child.is_null()? {
+                        return Ok(());
+                    }
+                    let numeric = cast_variant_to_f32(child);
+                    if numeric.is_none()
+                        && projected
+                            .outputs
+                            .iter()
+                            .any(|output_index| fail_on_error[*output_index])
+                    {
+                        return data_invalid(format!(
+                            "Cannot cast Variant value to {:?}",
+                            DataType::Float(FloatType::new())
+                        ));
+                    }
+                    numeric
+                }
+            };
+            for output_index in &projected.outputs {
+                output[*output_index] = numeric;
+            }
+
+            Ok(())
+        })
+    }
+
+    fn visit<'a>(
+        &mut self,
+        value: &'a [u8],
+        metadata: &'a [u8],
+        offsets: &mut Vec<usize>,
+        mut visit: impl FnMut(&ProjectedField, VariantRef<'a>) -> Result<()>,
+    ) -> Result<()> {
         let layout = object_layout(value, 0)?;
         offsets.clear();
         offsets.reserve(layout.size + 1);
@@ -171,6 +211,8 @@ impl VariantFloat32Projection {
             self.order.extend(0..offsets.len());
             self.order.sort_unstable_by_key(|index| offsets[*index]);
             if !self.order_fits(offsets, data_size) {
+                // A rejected order cannot be reused with the preceding row's ranks.
+                self.order.clear();
                 return data_invalid("Malformed Variant object offsets");
             }
             self.rank.clear();
@@ -207,30 +249,7 @@ impl VariantFloat32Projection {
                 return data_invalid("Malformed Variant child size");
             }
             let child = VariantRef::new_at(value, metadata, child_pos)?;
-            let numeric = match mode {
-                Float32ProjectionMode::Numeric => numeric_to_float32(child, &projected.name)?,
-                Float32ProjectionMode::Cast { fail_on_error } => {
-                    if child.is_null()? {
-                        continue;
-                    }
-                    let numeric = cast_variant_to_f32(child);
-                    if numeric.is_none()
-                        && projected
-                            .outputs
-                            .iter()
-                            .any(|output_index| fail_on_error[*output_index])
-                    {
-                        return data_invalid(format!(
-                            "Cannot cast Variant value to {:?}",
-                            DataType::Float(FloatType::new())
-                        ));
-                    }
-                    numeric
-                }
-            };
-            for output_index in &projected.outputs {
-                output[*output_index] = numeric;
-            }
+            visit(projected, child)?;
         }
         Ok(())
     }
@@ -290,6 +309,62 @@ impl VariantFloat32Projection {
     }
 }
 
+/// Reuse one dictionary projection, object layout and scratch space per input chunk.
+/// Returned fields borrow the chunk. Missing fields remain distinct from Variant nulls.
+#[cfg(feature = "internal-api")]
+pub struct VariantProjection<'a> {
+    fields: &'a [String],
+    last: Option<(&'a [u8], VariantObjectProjection)>,
+    offsets: Vec<usize>,
+    output: Vec<Option<VariantRef<'a>>>,
+}
+
+#[cfg(feature = "internal-api")]
+impl<'a> VariantProjection<'a> {
+    pub fn new(fields: &'a [String]) -> Self {
+        Self {
+            fields,
+            last: None,
+            offsets: Vec::new(),
+            output: vec![None; fields.len()],
+        }
+    }
+
+    /// Project literal top-level keys without decoding unselected siblings.
+    pub fn project(
+        &mut self,
+        value: &'a [u8],
+        metadata: &'a [u8],
+    ) -> Result<Option<&[Option<VariantRef<'a>>]>> {
+        if value.len() > SIZE_LIMIT || metadata.len() > SIZE_LIMIT {
+            return data_invalid("Variant value or metadata exceeds constructor size limit");
+        }
+        if value_kind(value, 0)? != VariantKind::Object {
+            validate_payload(value, metadata)?;
+            return Ok(None);
+        }
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != metadata)
+        {
+            self.last = Some((
+                metadata,
+                VariantObjectProjection::new(metadata, self.fields)?,
+            ));
+        }
+        let (_, selection) = self.last.as_mut().unwrap();
+        self.output.fill(None);
+        selection.visit(value, metadata, &mut self.offsets, |projected, child| {
+            for &index in &projected.outputs {
+                self.output[index] = Some(child);
+            }
+            Ok(())
+        })?;
+        Ok(Some(&self.output))
+    }
+}
+
 fn numeric_to_float32(value: VariantRef<'_>, field: &str) -> Result<Option<f32>> {
     Ok(match value.kind()? {
         VariantKind::Null => None,
@@ -340,7 +415,7 @@ mod tests {
                 validate_payload(&value, variant.metadata()).unwrap();
                 let fields = vec!["a".to_string(), "b".to_string(), "missing".to_string()];
                 let mut projection =
-                    VariantFloat32Projection::new(variant.metadata(), &fields).unwrap();
+                    VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
                 let mut offsets = Vec::new();
                 let mut output = vec![None; fields.len()];
                 let expected = if layout.size == 0 {
@@ -419,6 +494,24 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "internal-api")]
+    #[test]
+    fn projection_checks_size_before_decoding_an_object() {
+        let mut large = vec![0; SIZE_LIMIT + 1];
+        large[0] = 2;
+        let variant = GenericVariant::parse_json("{}").unwrap();
+        for (value, metadata) in [
+            (large.as_slice(), variant.metadata()),
+            (variant.value(), large.as_slice()),
+        ] {
+            let mut projection = VariantProjection::new(&[]);
+            assert!(
+                matches!(projection.project(value, metadata), Err(Error::DataInvalid { message, .. })
+                if message.contains("size limit"))
+            );
+        }
+    }
+
     #[test]
     fn handles_non_monotonic_object_offsets() {
         let variant = GenericVariant::parse_json(r#"{"a":1,"b":2}"#).unwrap();
@@ -441,9 +534,20 @@ mod tests {
         validate_payload(&value, variant.metadata()).unwrap();
 
         let fields = vec!["a".to_string(), "b".to_string(), "a".to_string()];
-        let mut projection = VariantFloat32Projection::new(variant.metadata(), &fields).unwrap();
+        let mut projection = VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
         let mut offsets = Vec::new();
         let mut output = vec![None; fields.len()];
+        // The invalid and valid rows sort their offsets in exactly the same order.
+        let mut malformed = value.clone();
+        write_le_at(
+            &mut malformed,
+            layout.offset_start + layout.offset_size,
+            1,
+            layout.offset_size,
+        );
+        assert!(projection
+            .extract_float32(&malformed, variant.metadata(), &mut offsets, &mut output)
+            .is_err());
         projection
             .extract_float32(&value, variant.metadata(), &mut offsets, &mut output)
             .unwrap();
@@ -470,7 +574,7 @@ mod tests {
             layout.offset_size,
         );
         let fields = vec!["a".to_string(), "b".to_string()];
-        let mut projection = VariantFloat32Projection::new(variant.metadata(), &fields).unwrap();
+        let mut projection = VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
         let mut offsets = Vec::new();
         let mut output = vec![None; fields.len()];
         for _ in 0..2 {

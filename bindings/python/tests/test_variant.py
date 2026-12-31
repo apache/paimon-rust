@@ -379,3 +379,56 @@ def test_variant_get_numeric_fields_returns_ordered_fixed_size_lists():
         variant_get_numeric_fields(column, ["city"])
     with pytest.raises(ValueError, match="must not be empty"):
         variant_get_numeric_fields(column, [])
+
+
+def test_project_literal_fields():
+    from pypaimon_rust.data import variant_to_pylist
+
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x02\x01\x00\x00\x02\x0c\x07", None]),
+        pa.array([b"\x01\x01\x00\x03a.b", None]),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    assert variant_to_pylist(array, ["a.b", "absent"]) == [{"a.b": 7}, None]
+
+
+def test_project_fields_reuses_layout_only_for_matching_dictionaries():
+    from pypaimon_rust.data import variant_to_pylist
+
+    # Reuse the layout with different values, omit a key, then remap key ID 0.
+    first = b"\x01\x02\x00\x01\x02ab"
+    second = b"\x01\x02\x00\x01\x02ba"
+    values = [b"\x02\x01\x00\x00\x02\x0c\x07", b"\x02\x01\x00\x00\x02\x0c\x08",
+              b"\x02\x01\x01\x00\x02\x0c\x09"]
+    column = pa.StructArray.from_arrays([
+        pa.array(values + [values[0], values[1]]), pa.array([first] * 3 + [second, first])
+    ], names=["value", "metadata"])
+    assert variant_to_pylist(column, ["a", "b"]) == [
+        {"a": 7}, {"a": 8}, {"b": 9}, {"b": 7}, {"a": 8}]
+
+
+def test_projection_preserves_decimal_scale_and_accepts_mappings():
+    from collections import UserDict
+    from types import MappingProxyType
+    from pypaimon_rust.data import variant_to_pylist
+
+    values = [b"\x02\x01\x00\x00\x06\x20\x02" + struct.pack("<i", n) for n in (1230, -50, 0)]
+    column = _column(values, b"\x01\x01\x00\x01a")
+    expected = [Decimal("12.30"), Decimal("-0.50"), Decimal("0.00")]
+    assert [item["a"].as_tuple() for item in variant_to_pylist(column, ["a"])] == [
+        v.as_tuple() for v in expected]
+    for mapping in (UserDict, MappingProxyType):
+        result = variant_get(column, mapping({"$.a": pa.decimal128(4, 2)}))
+        assert result["$.a"].to_pylist() == expected
+
+
+def test_extract_paths_in_one_pass():
+    array = pa.StructArray.from_arrays([
+        pa.array([b"\x0c\x07", None], type=pa.binary()),
+        pa.array([b"\x01\x00\x00", None], type=pa.binary()),
+    ], names=["value", "metadata"], mask=pa.array([False, True]))
+    result = variant_get(array, {"$": pa.int64(), "$.absent": pa.string()})
+    assert list(result) == ["$", "$.absent"]
+    assert result["$"].to_pylist() == [7, None]
+    assert result["$.absent"].to_pylist() == [None, None]
+    with pytest.raises(TypeError, match="omitted"):
+        variant_get(array, {"$": pa.int64()}, pa.int64())

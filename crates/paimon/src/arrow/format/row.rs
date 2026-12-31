@@ -1230,7 +1230,7 @@ struct FloatProjectionState {
     root_ids: crate::variant::RootIdOrder,
     keys: Vec<String>,
     strict: Vec<bool>,
-    last: Option<(Vec<u8>, crate::variant::VariantFloat32Projection)>,
+    last: Option<(Vec<u8>, crate::variant::VariantObjectProjection)>,
     offsets: Vec<usize>,
     values: Vec<Option<f32>>,
 }
@@ -1256,7 +1256,7 @@ impl FloatProjectionState {
         if self.last.as_ref().is_none_or(|(m, _)| m != metadata) {
             self.last = Some((
                 metadata.to_vec(),
-                crate::variant::VariantFloat32Projection::new(metadata, &self.keys)?,
+                crate::variant::VariantObjectProjection::new(metadata, &self.keys)?,
             ));
         }
         self.last.as_mut().unwrap().1.extract_float32_cast(
