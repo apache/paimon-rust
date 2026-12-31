@@ -389,6 +389,45 @@ def test_split_min_max_keeps_unknown_splits_in_plan_order(tmp_path):
     partitions = [read.read([split])[0].column("p")[0].as_py() for split in plan.splits()]
     expected = {1: (7, 9), 2: None, 3: (4, 4)}
     assert plan.split_min_max("v") == [expected[p] for p in partitions]
+    groups = plan.group_by_range(plan, "v", "v", 2)
+    assert len(groups) == 2
+    assert groups[0].lower is None and groups[-1].upper is None
+    assert groups[0].upper == groups[1].lower
+    for group in groups:
+        lo, hi = group.lower, group.upper
+        for side in (group.left, group.right):
+            assert side.snapshot_id() == plan.snapshot_id()
+            assert side.split_min_max("v") == [
+                pair for pair in plan.split_min_max("v")
+                if pair is None or ((lo is None or pair[1] >= lo) and (hi is None or pair[0] < hi))]
+    with pytest.raises(ValueError, match="positive"):
+        plan.group_by_range(plan, "v", "v", 0)
+    single, = plan.group_by_range(plan, "v", "v", 1)
+    assert single.lower is single.upper is None
+    assert single.left.file_paths() == single.right.file_paths() == plan.file_paths()
+
+
+def test_range_groups_preserve_both_inputs_and_skip_minimum_cut(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    plans = []
+    for name, key in [("a", "k"), ("b", "fk")]:
+        ctx.sql(f"CREATE TABLE paimon.rdb.{name} (p INT, {key} INT, missing STRING) "
+                "PARTITIONED BY (p) WITH ('metadata.stats-mode'='full')")
+        ctx.sql(f"INSERT INTO paimon.rdb.{name} VALUES (1, 1, NULL), (2, 2, NULL)")
+        plans.append(catalog.get_table(f"rdb.{name}").new_read_builder().new_scan().plan())
+    left, right = plans
+    groups = left.group_by_range(right, left_key="k", right_key="fk", count=2)
+    assert [(g.lower, g.upper) for g in groups] == [(None, 2), (2, None)]
+    for value, group in enumerate(groups, 1):
+        assert group.left.split_min_max("k") == group.right.split_min_max("fk") == [(value, value)]
+        assert set(group.left.file_paths()).issubset(left.file_paths())
+        assert set(group.right.file_paths()).issubset(right.file_paths())
+    assert right.split_min_max("missing") == [None, None]
+    with pytest.raises(ValueError, match="same type"):
+        left.group_by_range(right, "k", "missing", 2)
 
 
 def test_split_min_max_preserves_types_and_unknown_ranges(tmp_path):

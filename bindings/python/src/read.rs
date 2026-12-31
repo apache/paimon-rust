@@ -50,6 +50,8 @@ use crate::snapshot::PySnapshot;
 pub(crate) mod blob_descriptors;
 mod plan_distribution;
 pub(crate) mod plan_summary;
+mod range_distribution;
+pub(crate) use range_distribution::PyRangeGroup;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -1900,6 +1902,18 @@ impl PyPlan {
             plan_distribution::split_by_size(&self.inner, count)
                 .map(|plans| plans.into_iter().map(|part| self.derived(part)).collect())
         })
+    }
+
+    /// Split two live plans into matching half-open ranges on their join keys.
+    fn group_by_range(
+        &self,
+        py: Python<'_>,
+        right: &Self,
+        left_key: &str,
+        right_key: &str,
+        count: usize,
+    ) -> PyResult<Vec<PyRangeGroup>> {
+        range_distribution::group(py, self, right, left_key, right_key, count)
     }
 
     /// Return the inclusive (min, max) for each split in plan order, or None if unknown.
