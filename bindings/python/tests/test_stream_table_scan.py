@@ -17,9 +17,11 @@
 
 """Stateful core streaming through the Python wrapper."""
 
+import asyncio
 import copy
 import gc
 import weakref
+from pathlib import Path
 
 import pyarrow as pa
 import pytest
@@ -159,8 +161,8 @@ def test_bucket_callback_owner_is_released_on_replacement(table, clear):
     assert scan.plan().snapshot_id() == 2
 
 
-@pytest.mark.parametrize('follow_up', [False, True])
-def test_callback_exception_preserves_identity_and_checkpoint(table, follow_up):
+@pytest.mark.parametrize("start", ["initial", "restore", "from-snapshot"])
+def test_callback_exception_preserves_identity_and_checkpoint(table, start):
     calls = []
     failure = LookupError('bucket callback failed')
 
@@ -170,14 +172,42 @@ def test_callback_exception_preserves_identity_and_checkpoint(table, follow_up):
             raise failure
         return True
 
-    scan = table.new_stream_scan().with_bucket_filter(select)
-    scan.restore(1 if follow_up else None)
+    options = {"scan.mode": "from-snapshot", "scan.snapshot-id": "1"} if start == "from-snapshot" else {}
+    scan = table.new_read_builder(options).new_stream_scan().with_bucket_filter(select)
+    if start == "restore":
+        scan.restore(1)
     with pytest.raises(LookupError) as caught:
         scan.plan()
     assert caught.value is failure
     assert len(calls) == 2
-    assert scan.checkpoint() == (1 if follow_up else None)
-    assert scan.plan().snapshot_id() == (1 if follow_up else 2)
+    assert scan.checkpoint() == (1 if start == "restore" else None)
+    assert scan.plan().snapshot_id() == (2 if start == "initial" else 1)
+
+
+def test_failed_plan_capture_keeps_snapshot_retryable(tmp_path):
+    options = {"warehouse": str(tmp_path)}
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", options)
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT) WITH ('write-only'='true')")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1)")
+    ctx.sql("ALTER TABLE paimon.db.t ADD COLUMN v INT")
+    table = PaimonCatalog(options).get_table("db.t")
+    scan = table.new_stream_scan()
+    scan.restore(1)
+
+    # The core plan can select snapshot 1, but capturing its file columns needs schema 0.
+    schema = Path(table.location()) / "schema" / "schema-0"
+    original = schema.read_bytes()
+    try:
+        schema.write_bytes(b"{")
+        with pytest.raises(ValueError, match="Failed to parse schema file"):
+            scan.plan()
+        assert scan.checkpoint() == 1
+    finally:
+        schema.write_bytes(original)
+    assert scan.plan().snapshot_id() == 1
+    assert scan.checkpoint() == 2
 
 
 @pytest.mark.parametrize('follow_up', [False, True])
@@ -205,6 +235,149 @@ def test_consumer_is_only_persisted_by_explicit_acknowledgement(table):
     assert plan.snapshot_id() == 2
     assert all(split.is_streaming() for split in plan.splits())
     assert resumed.checkpoint() == 3
+
+
+def test_stream_sync_acknowledges_on_resume_and_discards_on_restore_or_close(table):
+    scan = table.new_stream_scan().with_consumer_id("sync")
+    consumer = table.consumer_manager()
+    scan.next_snapshot_id = 1
+    assert scan.poll_interval == 1.0
+    scan.poll_interval = 0.01
+    plans = scan.stream_sync()
+    try:
+        assert next(plans).snapshot_id() == 1
+        assert scan.next_snapshot_id == scan.checkpoint() == 2
+        assert consumer.get("sync") is None
+        scan.restore(1)
+        assert next(plans).snapshot_id() == 1
+        assert consumer.get("sync") is None
+        assert next(plans).snapshot_id() == 2
+        assert consumer.get("sync") == 2
+        assert copy.copy(scan).poll_interval == 0.01
+        scan.close()
+        scan.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            next(plans)
+        assert consumer.get("sync") == 2
+        with pytest.raises(RuntimeError, match="closed"):
+            scan.next_snapshot_id = 1
+        with pytest.raises(RuntimeError, match="closed"):
+            scan.notify_checkpoint_complete(3)
+    finally:
+        plans.close()
+        scan.close()
+
+
+@pytest.mark.parametrize("close_first", [False, True])
+def test_new_iterator_does_not_acknowledge_another_iterators_plan(table, close_first):
+    scan = table.new_stream_scan().with_consumer_id("async")
+    scan.restore(1)
+
+    async def consume():
+        first = scan.stream()
+        async for plan in first:
+            assert plan.snapshot_id() == 1
+            break
+        if close_first:
+            await first.aclose()
+        second = scan.stream()
+        try:
+            assert (await second.__anext__()).snapshot_id() == 2
+            assert table.consumer_manager().get("async") is None
+        finally:
+            await first.aclose()
+            await second.aclose()
+
+    asyncio.run(consume())
+    scan.close()
+
+
+def test_sync_iterator_switch_does_not_acknowledge_an_abandoned_plan(table):
+    scan = table.new_stream_scan().with_consumer_id("sync")
+    scan.restore(1)
+    first = scan.stream_sync()
+    second = scan.stream_sync()
+    try:
+        assert next(first).snapshot_id() == 1
+        assert next(second).snapshot_id() == 2
+        assert table.consumer_manager().get("sync") is None
+    finally:
+        first.close()
+        second.close()
+        scan.close()
+
+
+def test_new_iterator_retries_a_failed_acknowledgement_after_resume(table, monkeypatch):
+    scan = table.new_stream_scan().with_consumer_id("retry")
+    scan.restore(1)
+    plans = scan.stream_sync()
+    assert next(plans).snapshot_id() == 1
+
+    def unavailable(self, checkpoint):
+        raise OSError("consumer unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StreamTableScan, "notify_checkpoint_complete", unavailable)
+        with pytest.raises(OSError, match="consumer unavailable"):
+            next(plans)
+    assert table.consumer_manager().get("retry") is None
+    retry = scan.stream_sync()
+    try:
+        assert next(retry).snapshot_id() == 2
+        assert table.consumer_manager().get("retry") == 2
+    finally:
+        retry.close()
+        scan.close()
+
+
+@pytest.mark.parametrize("action", ["restore", "close"])
+def test_bucket_callback_invalidates_in_flight_plan(table, action):
+    scan = table.new_stream_scan()
+
+    def select(bucket):
+        if action == "restore":
+            scan.restore(1)
+        else:
+            scan.close()
+        return True
+
+    scan.with_bucket_filter(select)
+    with pytest.raises(RuntimeError, match="restored during planning" if action == "restore" else "closed"):
+        scan.plan()
+    if action == "restore":
+        assert scan.next_snapshot_id == 1
+        assert scan.with_bucket_filter().plan().snapshot_id() == 1
+    else:
+        assert scan.checkpoint() is None
+    scan.close()
+
+
+def test_empty_poll_retries_failed_consumer_write(table, monkeypatch):
+    scan = table.new_stream_scan().with_consumer_id("filtered").with_bucket_filter(lambda _: False)
+    scan.restore(1)
+    scan.poll_interval = 0.01
+
+    def unavailable(self, checkpoint):
+        raise OSError("consumer unavailable")
+
+    async def stop(delay):
+        assert delay == 0.01
+        raise asyncio.CancelledError
+
+    async def consume():
+        with monkeypatch.context() as patch:
+            patch.setattr(StreamTableScan, "notify_checkpoint_complete", unavailable)
+            with pytest.raises(OSError, match="consumer unavailable"):
+                await scan.stream().__anext__()
+        assert scan.checkpoint() == 3
+        assert table.consumer_manager().get("filtered") is None
+        monkeypatch.setattr(asyncio, "sleep", stop)
+        with pytest.raises(asyncio.CancelledError):
+            await scan.stream().__anext__()
+        assert table.consumer_manager().get("filtered") == 3
+
+    asyncio.run(consume())
+    scan.close()
 
 
 def test_missing_checkpoint_waits_then_rejects_out_of_range(table):

@@ -18,7 +18,8 @@
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
-    Any, BinaryIO, Callable, ClassVar, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple,
+    Any, AsyncGenerator, BinaryIO, Callable, ClassVar, Dict, Generator, Iterable, Iterator, List, Literal,
+    Mapping, Optional, Sequence, Tuple,
     Generic, TypeAlias, TypeVar, Union, overload,
 )
 
@@ -657,9 +658,9 @@ class TableScan:
         integer string so arbitrarily large seeds keep Python ``random.Random``
         semantics."""
         ...
-    def with_shard(self, index: int, count: int) -> "TableScan":
+    def with_shard(self, index: int, count: int, *, balanced: bool = False) -> "TableScan":
         """Select a Java file-name or bucket shard; chunk shuffle uses balanced
-        ranges of shuffled chunks. Row-position sharding is a separate API."""
+        ranges of shuffled chunks. With balanced=True, append tables use row positions."""
         ...
     def plan(self) -> Plan: ...
     def plan_all(self) -> Plan:
@@ -685,6 +686,11 @@ class FileScanPlan:
 class StreamTableScan:
     """Stateful continuous scan; checkpoint is the next snapshot to consume."""
 
+    poll_interval: float
+    next_snapshot_id: Optional[int]
+    def stream(self) -> AsyncGenerator[Plan, None]: ...
+    def stream_sync(self) -> Generator[Plan, None, None]: ...
+    def close(self) -> None: ...
     def __copy__(self) -> StreamTableScan:
         """Copy scan configuration and progress without persisting a consumer."""
         ...
@@ -718,13 +724,16 @@ class RecordBatchReader:
         ...
     def project(
         self,
-        columns: List[str] | Dict[str, str | Tuple[str, ...]],
+        columns: List[str] | List[Tuple[str, Sequence[str]]] | Dict[str, str | Tuple[str, ...]] | None,
+        *, row_kind_name: Optional[str] = None,
     ) -> "RecordBatchReader":
         """Project the remaining batches in place and return this reader.
 
         A list of column names preserves order and duplicates. A dict maps
         output names to column names or tuples of nested ROW fields and
-        string MAP keys.
+        string MAP keys. Ordered (alias, path) pairs allow repeated names.
+        Pass row_kind_name to keep and rename the leading row kind, including
+        when columns is None.
         """
         ...
     def __iter__(self) -> "RecordBatchReader": ...
@@ -736,7 +745,7 @@ class RecordBatchReader:
 
 class TableRead:
     def read_row_ids(self, index: Union[RowIdReadIndex, Plan], row_ids: pyarrow.Int64Array, *,
-                     parallelism: Optional[int] = None) -> RecordBatchReader:
+                     parallelism: Optional[int] = None, blob_parallelism: Optional[int] = None) -> RecordBatchReader:
         """Materialize rows in request order, including duplicates.
         The physical _ROW_ID is only returned when explicitly projected.
         An index rejects out-of-domain IDs before reading. A plan reports all missing IDs together.
@@ -755,11 +764,13 @@ class TableRead:
         """
         ...
     def read_arrow(self, splits: Union[Plan, Sequence[Split]], *, parallelism: int | None = None,
-                   ordered: bool = False) -> RecordBatchReader:
+                   ordered: bool = False, blob_parallelism: int | None = None,
+                   include_row_kind: bool | None = None) -> RecordBatchReader:
         """Stream PyArrow RecordBatches with a shared row limit.
 
         By default, only filtered Data Evolution BLOB batch reads without a
         limit can run in parallel. Set parallelism to a positive worker count to override.
+        blob_parallelism and include_row_kind override the builder for this stream only.
         Ready groups return first. Set ordered=True to preserve split order
         and disable background Parquet prefetch. close() cancels pending reads.
         """
@@ -2513,7 +2524,7 @@ class FullTextRead:
 
 class ShardTableUpdator:
     def with_pyarrow_reader(
-        self, projection: Optional[List[str] | Dict[str, str | Tuple[str, ...]]] = None,
+        self, projection: Optional[List[str] | List[Tuple[str, Sequence[str]]] | Dict[str, str | Tuple[str, ...]]] = None,
     ) -> ShardTableUpdator:
         """Return a PyArrow reader from arrow_reader(), optionally applying a final output projection."""
         ...
