@@ -1614,6 +1614,73 @@ def test_manifest_data_file_paths(tmp_path):
         assert table.partition_spec(entry.partition) == [("pt", "a/b" if "%2F" in relative else "plain")]
 
 
+def test_file_store_paths_use_partition_values_and_serialized_rows(tmp_path):
+    from types import SimpleNamespace
+
+    from pypaimon_rust import FileStorePathFactory
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, pt STRING) PARTITIONED BY (pt)
+        WITH ('data-file.path-directory'='data', 'partition.default-name'='empty',
+              'index-file-in-data-file-dir'='true')""")
+    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    [entry] = table.read_snapshot_entries(table.latest_snapshot())
+    paths = table.path_factory()
+    assert type(paths) is FileStorePathFactory
+    assert paths.index_file_in_data_file_dir
+    assert paths.data_file_path_directory == "data"
+    root = table.location()
+    assert paths.root() == root
+    assert paths.index_path() == root + "/index"
+    assert paths.manifest_path() == root + "/manifest"
+    assert paths.statistics_path() == root + "/statistics"
+    assert paths.data_file_path() == root + "/data"
+    parent = root + "/data/pt=a%2Fb/bucket-0"
+    for partition in (("a/b",), ["a/b"], entry.partition):
+        assert table.partition_spec(partition) == [("pt", "a/b")]
+        assert paths.partition_spec(partition) == {"pt": "a/b"}
+        assert paths.relative_bucket_path(partition, 0) == "data/pt=a%2Fb/bucket-0"
+        assert paths.bucket_path(partition, 0) == table.bucket_path(partition, 0) == parent
+        assert paths.bucket_index_directory(partition, 0) == parent
+    assert paths.partition_spec([None]) == {"pt": "empty"}
+    for invalid in ((), ("a", "b")):
+        with pytest.raises(ValueError, match="partition arity"):
+            paths.bucket_path(invalid, 0)
+    with pytest.raises(ValueError, match="str"):
+        paths.partition_spec([1])
+
+    index = SimpleNamespace(file_name="dv.index", external_path=None)
+    assert paths.bucket_index_path(["a/b"], 0, index) == parent + "/dv.index"
+    assert paths.index_file_path(index) == root + "/index/dv.index"
+    index.external_path = "file:/elsewhere/a%2Fb/dv.index"
+    assert paths.bucket_index_path(["a/b"], 0, index) == "/elsewhere/a%2Fb/dv.index"
+    assert paths.index_file_path(index) == index.external_path
+
+
+def test_file_store_paths_use_table_partition_order_and_types(tmp_path):
+    from datetime import date
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("""CREATE TABLE paimon.default.t (id INT, amount DECIMAL(10, 2), dt DATE)
+        PARTITIONED BY (dt, amount) WITH ('partition.legacy-name'='false')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
+    paths = table.path_factory()
+    values = (date(2024, 1, 2), Decimal("2.30"))
+    assert list(paths.partition_spec(values).items()) == [("dt", "2024-01-02"), ("amount", "2.30")]
+    assert paths.relative_bucket_path(values, 3) == "dt=2024-01-02/amount=2.30/bucket-3"
+    index = SimpleNamespace(file_name="dv.index", external_path=None)
+    assert not paths.index_file_in_data_file_dir
+    assert paths.data_file_path_directory is None
+    assert paths.bucket_index_directory(values, 3) == paths.index_path()
+    assert paths.bucket_index_path(values, 3, index) == paths.index_file_path(index)
+    assert paths.relative_bucket_path((None, None), 0).endswith("/bucket-0")
+
+
 def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

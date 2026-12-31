@@ -163,6 +163,13 @@ limit, option and filter changes affect later `route.execute()` calls. All
 returned routes keep the snapshot captured by `route_builders()`, including
 a captured empty table, even if later writes publish a newer snapshot.
 
+Use `paths = table.path_factory()` to resolve paths with the selected table
+schema. Pass partition values in partition-key order or a serialized partition
+row to `paths.partition_spec(partition)` and `paths.bucket_path(partition, bucket)`.
+Use `paths.index_file_path(file)` for global indexes and
+`paths.bucket_index_path(partition, bucket, file)` for bucket-local indexes.
+Both honor the external path recorded in the index metadata.
+
 Use `table.new_system_read("physical_files_size").read()` to count manifest,
 data and index files and their bytes on storage, including files outside the
 current snapshot. This reads the storage inventory for the table.

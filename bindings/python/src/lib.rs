@@ -66,6 +66,7 @@ mod write;
 mod write_routing;
 // ---- #285: observability ----
 mod partition;
+mod paths;
 mod snapshot;
 mod tag;
 mod temporal;
@@ -100,6 +101,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
     )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<paths::PyFileStorePathFactory>()?;
     m.add_class::<file_io::PyFileIO>()?;
     m.add_class::<file_io::PyFileStatus>()?;
     m.add_class::<file_io::PyPresignedBlob>()?;

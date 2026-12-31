@@ -141,7 +141,12 @@ impl BucketPaths {
     }
 
     #[cfg(feature = "internal-api")]
-    pub(super) fn values(&self, partition: &[u8]) -> Result<Vec<(String, String)>> {
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
+    #[cfg(feature = "internal-api")]
+    pub fn values(&self, partition: &[u8]) -> Result<Vec<(String, String)>> {
         match self.partition(partition)? {
             Some((computer, row)) => computer.generate_part_values(&row),
             None => Ok(Vec::new()),
@@ -156,7 +161,7 @@ impl BucketPaths {
     }
 
     #[cfg(feature = "internal-api")]
-    pub(super) fn relative(
+    pub fn relative(
         &self,
         partition: &[u8],
         bucket: i32,

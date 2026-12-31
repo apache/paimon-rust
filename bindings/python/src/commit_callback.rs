@@ -184,20 +184,7 @@ pub struct PyDataFileMeta {
 impl PyDataFileMeta {
     #[getter]
     fn file_path(&self) -> Option<&str> {
-        let path = self.path.as_deref()?;
-        // Escaped partition values are literal directory names. Passing them
-        // through a file URI parser a second time would turn %2F into a slash.
-        if path.contains(['%', '?', '#']) {
-            if let Some(local) = path.strip_prefix("file:") {
-                return Some(
-                    local
-                        .strip_prefix("//localhost")
-                        .or_else(|| local.strip_prefix("//").filter(|p| p.starts_with('/')))
-                        .unwrap_or(local),
-                );
-            }
-        }
-        Some(path)
+        self.path.as_deref().map(crate::paths::file_io_path)
     }
 
     #[getter]

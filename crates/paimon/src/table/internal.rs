@@ -48,6 +48,7 @@ pub use super::chunk_shuffle::PythonRandom;
 pub use super::data_file_path_factory::BucketPaths;
 pub use super::full_text_search_builder::FullTextSearchState;
 pub use super::global_index_build_plan::index_build_source;
+pub use super::index_file_path::IndexFileLocation;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
@@ -807,28 +808,6 @@ pub use super::data_file_path_factory::validate_unpartitioned_input;
 pub fn partition_spec(table: &Table, partition: &[u8]) -> crate::Result<Vec<(String, String)>> {
     super::data_file_path_factory::BucketPaths::for_schema(table.location(), table.schema())?
         .values(partition)
-}
-
-/// Resolve a serialized partition using the same path factory as manifest entries.
-pub fn bucket_path(
-    table: &Table,
-    partition: &[u8],
-    bucket: i32,
-    relative: bool,
-) -> crate::Result<String> {
-    use super::data_file_path_factory::{java_file_path, BucketPaths};
-    let paths = BucketPaths::for_schema(table.location(), table.schema())?;
-    if relative {
-        paths.relative(
-            partition,
-            bucket,
-            table.schema().core_options().data_file_path_directory(),
-        )
-    } else {
-        paths
-            .resolve(partition, bucket)
-            .map(|path| java_file_path(&path))
-    }
 }
 
 /// Java split frames carry the binary row without partition field names or types.

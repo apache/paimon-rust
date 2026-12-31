@@ -983,14 +983,27 @@ impl PyTable {
         Ok(PySplit { inner })
     }
 
-    #[pyo3(signature = (partition, bucket, *, relative=false))]
-    fn bucket_path(&self, partition: &[u8], bucket: i32, relative: bool) -> PyResult<String> {
-        paimon::table::internal::bucket_path(self.native()?, partition, bucket, relative)
-            .map_err(to_py_err)
+    fn path_factory(&self) -> PyResult<crate::paths::PyFileStorePathFactory> {
+        crate::paths::PyFileStorePathFactory::new(self.native()?)
     }
 
-    fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
-        paimon::table::internal::partition_spec(self.native()?, partition).map_err(to_py_err)
+    #[pyo3(signature = (partition, bucket, *, relative=false))]
+    fn bucket_path(
+        &self,
+        partition: &Bound<'_, PyAny>,
+        bucket: i32,
+        relative: bool,
+    ) -> PyResult<String> {
+        let paths = self.path_factory()?;
+        if relative {
+            paths.relative_bucket_path(partition, bucket)
+        } else {
+            paths.logical_bucket_path(partition, bucket)
+        }
+    }
+
+    fn partition_spec(&self, partition: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
+        self.path_factory()?.values(partition)
     }
 
     #[pyo3(signature = (snapshot, *, drop_stats=false))]
