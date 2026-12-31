@@ -257,6 +257,10 @@ class Plan:
     def snapshot_id(self) -> Optional[int]:
         """Selected snapshot, preserved for empty plans; None if no snapshot was selected."""
         ...
+    def partition_values(self) -> Optional[pyarrow.RecordBatch]:
+        """Typed partition columns in split order, or None for an empty or unpartitioned plan."""
+        ...
+
     def splits(self) -> List[Split]:
         """Return a fresh list. Editing it leaves the plan unchanged."""
         ...

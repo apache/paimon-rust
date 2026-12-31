@@ -67,6 +67,23 @@ def test_format_plan_has_no_physical_row_bound(tmp_path):
     plan = _format_table(tmp_path).new_read_builder().new_scan().plan()
     assert len(plan) == 1
     assert plan.row_count_upper_bound() is None
+    assert plan.partition_values() is None
+
+
+def test_partition_batch_preserves_typed_values_and_plan_order(tmp_path):
+    table = _format_table(tmp_path, [("day", "DATE"), ("pt", "STRING")])
+    assert table.new_read_builder().new_scan().plan().partition_values() is None
+    for day, pt in [("2024-01-01", "a%2Fb"), ("2024-01-02", "__DEFAULT_PARTITION__")]:
+        path = tmp_path / f"day={day}" / f"pt={pt}" / "data.parquet"
+        path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"id": pa.array([1], pa.int32())}), path)
+    splits = sorted(table.new_read_builder().new_scan().plan().splits(), key=lambda s: s.partition()["day"])
+    plan = pickle.loads(pickle.dumps(Plan(None, [splits[1], splits[1], splits[0]])))
+    batch = plan.partition_values()
+    assert batch.column_names == ["day", "pt"]
+    assert batch.column(0).type == pa.date32()
+    assert batch.column(0).cast(pa.int32()).to_pylist() == [19724, 19724, 19723]
+    assert batch.column(1).to_pylist() == [None, None, "a/b"]
 
 
 def test_format_split_keeps_the_planned_partition_and_file(tmp_path):

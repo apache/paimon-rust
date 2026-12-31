@@ -855,6 +855,62 @@ pub fn split_partition_fields(split: &super::DataSplit) -> Option<&[crate::spec:
     }
 }
 
+/// Decode the typed partition columns in split order, including repeated buckets.
+/// Adjacent splits in the same partition share one decode per column.
+pub fn plan_partition_values(
+    plan: &super::Plan,
+) -> crate::Result<Option<arrow_array::RecordBatch>> {
+    let splits = plan.splits();
+    let Some(first) = splits.first() else {
+        return Ok(None);
+    };
+    let fields = split_partition_fields(first).ok_or_else(|| crate::Error::ConfigInvalid {
+        message: "Partition values require the source schema".into(),
+    })?;
+    if splits
+        .iter()
+        .any(|split| split_partition_fields(split) != Some(fields))
+    {
+        return Err(crate::Error::ConfigInvalid {
+            message: "Inconsistent partition fields across splits".into(),
+        });
+    }
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    let schema = crate::arrow::build_target_arrow_schema(fields)?;
+    let mut columns = Vec::with_capacity(fields.len());
+    for (index, field) in fields.iter().enumerate() {
+        let mut chunks = Vec::new();
+        for group in splits.chunk_by(|a, b| a.partition() == b.partition()) {
+            chunks.push(crate::arrow::partition::partition_array(
+                group[0].partition(),
+                index,
+                field.data_type(),
+                group.len(),
+            )?);
+        }
+        let column = if chunks.len() == 1 {
+            chunks.remove(0)
+        } else {
+            arrow_select::concat::concat(&chunks.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+                .map_err(|err| crate::Error::DataInvalid {
+                    message: err.to_string(),
+                    source: None,
+                })?
+        };
+        columns.push(column);
+    }
+    Ok(Some(
+        arrow_array::RecordBatch::try_new(schema, columns).map_err(|err| {
+            crate::Error::DataInvalid {
+                message: err.to_string(),
+                source: None,
+            }
+        })?,
+    ))
+}
+
 /// Preserve an absent bucket count (the reader uses a default of one).
 pub fn split_bucket_count(split: &super::DataSplit) -> Option<i32> {
     split.declared_total_buckets()
