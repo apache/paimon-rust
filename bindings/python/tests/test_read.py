@@ -402,6 +402,11 @@ def test_split_min_max_keeps_unknown_splits_in_plan_order(tmp_path):
                 if pair is None or ((lo is None or pair[1] >= lo) and (hi is None or pair[0] < hi))]
     with pytest.raises(ValueError, match="positive"):
         type(plan).group_by_range([(plan, "v")], 0)
+    with pytest.raises(ValueError, match="positive"):
+        type(plan).group_by_range([], 2)
+    single, = type(plan).group_by_range([(plan, "v")], 1)
+    assert single[:2] == (None, None)
+    assert single[2][0].file_paths() == plan.file_paths()
 
 
 def test_split_min_max_preserves_types_and_unknown_ranges(tmp_path):

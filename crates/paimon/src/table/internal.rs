@@ -27,6 +27,9 @@ pub use manifest::{
     read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
 };
 
+mod range_distribution;
+pub use range_distribution::{group_by_range, RangeDistribution};
+
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};
 
