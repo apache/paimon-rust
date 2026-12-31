@@ -317,6 +317,25 @@ def test_read_arrow_schema_preserves_declared_nullability():
     assert not schema.field("items").type.value_field.nullable
 
 
+def test_declared_schema_separates_recursive_comments_from_storage_metadata():
+    row = {"type": "ROW", "fields": [{"id": 7, "name": "x", "type": "INT NOT NULL", "description": "child"}]}
+    fields = json.dumps([
+        {"id": 1, "name": "r", "type": row, "description": "parent"},
+        {"id": 2, "name": "a", "type": {"type": "ARRAY", "element": row}},
+        {"id": 3, "name": "m", "type": {"type": "MAP", "key": "INT", "value": row}},
+    ])
+    storage = read_arrow_schema(fields)
+    declared = read_arrow_schema(fields, declared=True)
+    assert declared == storage
+    assert storage[0].metadata == {b"PARQUET:field_id": b"1"}
+    assert storage[0].type[0].metadata is None
+    assert declared[0].metadata == {b"description": b"parent"}
+    assert declared[1].metadata is None
+    for nested in (declared[0].type, declared[1].type.value_type, declared[2].type.item_type):
+        assert nested[0].metadata == {b"description": b"child"}
+        assert not nested[0].nullable
+
+
 def _make_table_with_data(warehouse):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": warehouse})

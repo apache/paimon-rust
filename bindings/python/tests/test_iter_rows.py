@@ -24,6 +24,7 @@ def test_iter_rows():
     array = pa.array([None, [[("k", 2)]], None], pa.list_(pa.map_(pa.string(), pa.int64())))
     batch = pa.record_batch([array, pa.array([None, b"abc", b""]), pa.array([0, 1, None])], names=["x", "x", "v"])
     assert list(iter_rows(batch.slice(1))) == [([[{"key": "k", "value": 2}]], b"abc", 1), (None, b"", None)]
+    assert list(iter_rows(batch.slice(1), preserve_map=True)) == [([[("k", 2)]], b"abc", 1), (None, b"", None)]
     assert list(iter_rows(batch.select([]))) == [(), (), ()]
 
 

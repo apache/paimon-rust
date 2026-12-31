@@ -50,9 +50,14 @@ fn cast_array_for_schema_evolution(
 
 /// Use the same declared Arrow fields as the Rust reader and writer.
 #[pyfunction]
-fn read_arrow_schema(py: Python<'_>, fields: &str) -> PyResult<Py<PyAny>> {
+#[pyo3(signature = (fields, *, declared=false))]
+fn read_arrow_schema(py: Python<'_>, fields: &str, declared: bool) -> PyResult<Py<PyAny>> {
     let fields: Vec<DataField> = serde_json::from_str(fields)
         .map_err(|error| PyValueError::new_err(format!("Invalid Paimon fields: {error}")))?;
+    if declared {
+        let schema = paimon::arrow::build_declared_arrow_schema(&fields).map_err(to_py_err)?;
+        return Ok(schema.to_pyarrow(py)?.unbind());
+    }
     let schema = paimon::arrow::build_target_arrow_schema(&fields).map_err(to_py_err)?;
     Ok(schema.as_ref().to_pyarrow(py)?.unbind())
 }
