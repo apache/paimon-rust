@@ -957,7 +957,7 @@ impl PyTableScan {
         mut slf: PyRefMut<'py, Self>,
         result: PyRef<'py, PyGlobalIndexResult>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let result = result.inner.clone();
+        let result = result.current(None)?.into_owned();
         if let Some(incremental) = slf.incremental_scan {
             slf.core_incremental_scan(
                 incremental.start_snapshot_id,
