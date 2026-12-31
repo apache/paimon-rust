@@ -2161,7 +2161,7 @@ def test_preload_managed_blob_descriptors(tmp_path):
     assert len(splits) == 2
     all_columns = table.new_read_builder().new_read()
     blob = table.new_read_builder().with_projection(["payload"]).new_read()
-    scalars = table.new_read_builder().with_projection(["id", "caption"]).new_read()
+    scalars = table.new_read_builder().with_projection(["caption"]).new_read()
     for split in splits:
         assert all_columns.raw_files(split) is None
         assert blob.raw_files(split) is None
@@ -3741,3 +3741,134 @@ def test_raw_file_projection_reuses_schema_but_checks_each_split(tmp_path):
             assert files is None
         else:
             assert [f.path for f in files] == [f.path for f in source.files()]
+
+
+def _raw_reader(table, *names):
+    return table.new_read_builder().with_projection(list(names)).new_read()
+
+
+def test_raw_files_cannot_recover_pruned_updates_from_the_base_file(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, name STRING) WITH (
+        'row-tracking.enabled'='true', 'data-evolution.enabled'='true', 'write-only'='true')""")
+    ctx.sql("INSERT INTO paimon.db.t (id, name) VALUES (1, 'old')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    write = table.new_batch_write_builder()
+    messages = write.new_update().update_by_arrow_with_row_id(pa.table({"_ROW_ID": [0], "name": ["new"]}))
+    write.new_commit().commit(messages)
+    split, = table.new_read_builder().with_projection(["id"]).new_scan().plan().splits()
+    assert len(split.files()) == 1
+    for source in (split, pickle.loads(pickle.dumps(split))):
+        assert _raw_reader(table, "id").raw_files(source)
+        assert _raw_reader(table, "name").raw_files(source) is None
+
+
+def test_raw_files_check_nested_updates_against_row_leaves(tmp_path):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    profile = dict(type="ROW", fields=[dict(id=2, name="age", type="INT"), dict(id=3, name="city", type="STRING")])
+    options = {"row-tracking.enabled": "true", "data-evolution.enabled": "true", "write-only": "true"}
+    schema = dict(fields=[dict(id=0, name="id", type="INT"), dict(id=1, name="profile", type=profile)],
+                  primaryKeys=[], partitionKeys=[], options=options)
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()),
+                                       "profile": pa.array([{"age": 20, "city": "Paris"}],
+                                                           pa.struct([("age", pa.int32()), ("city", pa.string())]))}))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    reader = _raw_reader(table, "profile")
+    assert reader.raw_files(split)
+    restore, (raw,) = split.__reduce__()
+    state = json.loads(raw)
+    # Model an update file aligned with the base but covering a single leaf.
+    state["data_files"].append(dict(state["data_files"][0], _WRITE_COLS=["profile.age"]))
+    updated = restore(json.dumps(state).encode())
+    assert reader.raw_files(updated) is None
+    assert len(_raw_reader(table, "id").raw_files(updated)) == 1
+
+
+def test_raw_files_require_physical_columns_in_partial_append_and_format_tables(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, name STRING, pt STRING) PARTITIONED BY (pt)")
+    table = catalog.get_table("db.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write().with_write_type(["id", "pt"])
+    writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()), "pt": ["a"]}))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    assert _raw_reader(table, "name").raw_files(split) is None
+    assert _raw_reader(table, "id").raw_files(split)
+    restore, (raw,) = split.__reduce__()
+    state = json.loads(raw)
+    state["data_files"][0]["_WRITE_COLS"] = ["id"]
+    assert _raw_reader(table, "pt").raw_files(restore(json.dumps(state).encode())) is None
+    ctx.sql("CREATE TABLE paimon.db.ft (id INT, pt STRING) PARTITIONED BY (pt) "
+            "WITH ('type'='format-table', 'file.format'='parquet')")
+    ctx.sql("INSERT INTO paimon.db.ft VALUES (1, 'a')")
+    table = catalog.get_table("db.ft")
+    split, = table.new_read_builder().new_scan().plan().splits()
+    assert _raw_reader(table, "pt").raw_files(split) is None
+
+
+@pytest.mark.parametrize("engine,dv", [("deduplicate", False), ("deduplicate", True), ("partial-update", False),
+                                       ("aggregation", False), ("sparse-update", False)])
+def test_raw_files_require_materialized_pk_rows(tmp_path, engine, dv):
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    options = {"bucket": "1", "merge-engine": engine, "write-only": "true"}
+    schema = dict(fields=[dict(id=0, name="id", type="INT NOT NULL"), dict(id=1, name="v", type="INT")],
+                  primaryKeys=["id"], partitionKeys=[], options=options)
+    catalog.create_table("db.t", json.dumps(schema))
+    table = catalog.get_table("db.t")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()), "v": pa.array([2], pa.int32())}))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    # A DV scan skips unmaterialized level-zero files. Exercise the reader
+    # independently with an existing split, as a worker does after transport.
+    reader = _raw_reader(table.copy({"deletion-vectors.enabled": "true"}) if dv else table, "v")
+    restore, (raw,) = split.__reduce__()
+    state = json.loads(raw)
+    state["raw_convertible"] = True
+    file = state["data_files"][0]
+    file["_LEVEL"] = 1
+    file["_DELETE_ROW_COUNT"] = 0
+    assert bool(reader.raw_files(restore(json.dumps(state).encode()))) == (engine == "deduplicate")
+    file["_DELETE_ROW_COUNT"] = None
+    assert reader.raw_files(restore(json.dumps(state).encode())) is None
+    if dv:
+        file["_DELETE_ROW_COUNT"] = 0
+        file["_LEVEL"] = 0
+        assert reader.raw_files(restore(json.dumps(state).encode())) is None
+
+
+@pytest.mark.parametrize("column", ["payload", "attrs"])
+def test_raw_files_reject_special_storage_only_for_selected_fields(tmp_path, column):
+    if column == "payload":
+        table = _make_variant_table_with_data(str(tmp_path))
+    else:
+        catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+        catalog.create_database("db")
+        mapping = dict(type="MAP", key="STRING NOT NULL", value="STRING")
+        options = {"file.format": "parquet", "fields.attrs.map.storage-layout": "shared-shredding"}
+        schema = dict(fields=[dict(id=0, name="id", type="INT"), dict(id=1, name="attrs", type=mapping)],
+                      primaryKeys=[], partitionKeys=[], options=options)
+        catalog.create_table("db.t", json.dumps(schema))
+        table = catalog.get_table("db.t")
+        write = table.new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch({"id": pa.array([1], pa.int32()),
+                                           "attrs": pa.array([[("k", "v")]], pa.map_(pa.string(), pa.string()))}))
+        write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    assert _raw_reader(table, column).raw_files(split) is None
+    assert _raw_reader(table, "id").raw_files(split)

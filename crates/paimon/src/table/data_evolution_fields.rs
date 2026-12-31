@@ -216,7 +216,7 @@ pub(super) fn write_leaf_ids(
     Ok(ids)
 }
 
-fn collect_leaf_ids(fields: &[DataField], ids: &mut HashSet<i32>) {
+pub(super) fn collect_leaf_ids(fields: &[DataField], ids: &mut HashSet<i32>) {
     for field in fields {
         if let DataType::Row(row) = field.data_type() {
             collect_leaf_ids(row.fields(), ids);
