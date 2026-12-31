@@ -661,15 +661,14 @@ class TableScan:
         """Reuse an index selection. Authorized scans ignore supplied index selections."""
         ...
     def with_row_position_slice(self, start: int, end: int) -> "TableScan": ...
-    def with_row_position_shard(self, index: int, count: int) -> "TableScan": ...
     def with_chunk_shuffle(self, seed: str, chunk_size: int) -> "TableScan":
         """Deterministically shuffle fixed-live-row chunks. ``seed`` is a decimal
         integer string so arbitrarily large seeds keep Python ``random.Random``
         semantics."""
         ...
     def with_shard(self, index: int, count: int, *, balanced: bool = False) -> "TableScan":
-        """Select a Java file-name or bucket shard; chunk shuffle uses balanced
-        ranges of shuffled chunks. With balanced=True, append tables use row positions."""
+        """Select a Java file-name or bucket shard. With balanced=True, append tables
+        use contiguous row positions. Shuffled scans always distribute whole chunks."""
         ...
     def plan(self, *, all_files: bool = False) -> Plan:
         """Plan the selected splits. With all_files=True, include level-zero files,

@@ -880,7 +880,7 @@ def test_chunk_shuffle_takes_seed_and_chunk_size_before_optional_shard():
             shard = (
                 builder.new_scan()
                 .with_chunk_shuffle(str(2 ** 70), 2)
-                .with_shard(index, 2)
+                .with_shard(index, 2, balanced=True)
                 .plan()
             )
             sharded.extend(
@@ -2963,11 +2963,11 @@ def test_row_position_slice_roundtrip_and_shards_read_exact_rows():
         assert pa.Table.from_batches(builder.new_read().read(restored)).column("id").to_pylist() == [2, 3, 4]
         assert plan.snapshot_id() == 2
         for index, expected in enumerate(([0, 1], [2, 3], [4], [5])):
-            shard = builder.new_scan().with_row_position_shard(index, 4).plan()
+            shard = builder.new_scan().with_shard(index, 4, balanced=True).plan()
             actual = pa.Table.from_batches(builder.new_read().read(shard.splits()))
             assert actual.column("id").to_pylist() == expected
         assert builder.new_scan().with_row_position_slice(8, 9).plan().splits() == []
-        assert builder.new_scan().with_row_position_shard(8, 9).plan().splits() == []
+        assert builder.new_scan().with_shard(8, 9, balanced=True).plan().splits() == []
         # Explicit row IDs intersect the position selection; they do not renumber it.
         builder.with_row_ranges([(1, 3)])
         intersection = builder.new_scan().with_row_position_slice(2, 5).plan()
@@ -2983,13 +2983,11 @@ def test_row_position_selection_validates_parameters_and_combinations():
                 builder.new_scan().with_row_position_slice(start, end)
         for index, count in ((0, 0), (2, 2)):
             with pytest.raises(ValueError, match="shard"):
-                builder.new_scan().with_row_position_shard(index, count)
-        for scan, method, args in (
-            (builder.new_scan().with_row_position_slice(0, 1), "with_row_position_shard", (0, 2)),
-            (builder.new_scan().with_row_position_shard(0, 2), "with_row_position_slice", (0, 1)),
-        ):
-            with pytest.raises(ValueError, match="cannot be used simultaneously"):
-                getattr(scan, method)(*args)
+                builder.new_scan().with_shard(index, count, balanced=True)
+        with pytest.raises(ValueError, match="cannot be used simultaneously"):
+            builder.new_scan().with_row_position_slice(0, 1).with_shard(0, 2, balanced=True)
+        with pytest.raises(ValueError, match="cannot be used simultaneously"):
+            builder.new_scan().with_shard(0, 2, balanced=True).with_row_position_slice(0, 1)
 
 
 def _make_append_position_table(warehouse, row_tracking=False):
@@ -3035,7 +3033,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
 
         shards = []
         for index, expected in enumerate(([0, 1, 2], [3, 4], [5, 6], [7, 8])):
-            plan = builder.new_scan().with_row_position_shard(index, 4).plan()
+            plan = builder.new_scan().with_shard(index, 4, balanced=True).plan()
             actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
             values = actual.column("id").to_pylist()
             assert values == expected
@@ -3088,16 +3086,21 @@ def test_append_incremental_row_positions_use_combined_delta_order():
             assert actual.column("id").to_pylist() == expected
 
 
-def test_primary_key_row_position_selection_remains_unsupported():
-    with tempfile.TemporaryDirectory() as warehouse:
-        ctx = SQLContext()
-        ctx.register_catalog("paimon", {"warehouse": warehouse})
-        ctx.sql("CREATE SCHEMA paimon.pkpos")
-        ctx.sql("CREATE TABLE paimon.pkpos.t (id INT, value STRING, PRIMARY KEY (id) NOT ENFORCED)")
-        table = PaimonCatalog({"warehouse": warehouse}).get_table("pkpos.t")
-        for method in ("with_row_position_slice", "with_row_position_shard"):
-            with pytest.raises(NotImplementedError, match="append tables"):
-                getattr(table.new_read_builder().new_scan(), method)(0, 1)
+def test_balanced_primary_key_shards_keep_buckets_intact(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.pkpos")
+    ctx.sql("CREATE TABLE paimon.pkpos.t (id INT PRIMARY KEY, v STRING) WITH ('bucket'='2')")
+    ctx.sql("INSERT INTO paimon.pkpos.t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("pkpos.t").new_read_builder()
+    with pytest.raises(NotImplementedError, match="append tables"):
+        builder.new_scan().with_row_position_slice(0, 1)
+
+    buckets = builder.new_scan().plan().group_by_bucket()
+    for index in range(2):
+        plan = builder.new_scan().with_shard(index, 2, balanced=True).plan()
+        assert plan.file_paths() == buckets[index].file_paths()
 
 
 def test_incremental_row_positions_use_combined_delta_batch():
@@ -3107,7 +3110,7 @@ def test_incremental_row_positions_use_combined_delta_batch():
         for scan, expected in (
             (builder.new_incremental_scan(0, 2).with_row_position_slice(2, 5), [2, 3, 4]),
             (builder.new_incremental_scan(1, 2).with_row_position_slice(1, 3), [4, 5]),
-            (builder.new_incremental_scan(0, 2).with_row_position_shard(1, 4), [2, 3]),
+            (builder.new_incremental_scan(0, 2).with_shard(1, 4, balanced=True), [2, 3]),
         ):
             plan = scan.plan()
             assert plan.snapshot_id() == 2

@@ -350,7 +350,6 @@ impl PyReadBuilder {
             incremental_scan: None,
             global_index_result: None,
             row_position_slice: None,
-            row_position_shard: None,
             chunk_shuffle: None,
             shard: None,
         }
@@ -658,9 +657,14 @@ pub struct PyTableScan {
     incremental_scan: Option<PyIncrementalScan>,
     global_index_result: Option<GlobalIndexResult>,
     row_position_slice: Option<(u64, u64)>,
-    row_position_shard: Option<(u64, u64)>,
     chunk_shuffle: Option<PyChunkShuffle>,
-    shard: Option<(usize, usize)>,
+    shard: Option<PyShard>,
+}
+
+#[derive(Clone, Copy)]
+enum PyShard {
+    Standard(usize, usize),
+    RowPosition(u64, u64),
 }
 
 #[derive(Clone)]
@@ -704,20 +708,17 @@ impl PyTableScan {
                 .with_row_position_slice(start, end)
                 .map_err(to_py_err)?;
         }
-        if let Some((index, count)) = self.row_position_shard {
-            scan = scan
-                .with_row_position_shard(index, count)
-                .map_err(to_py_err)?;
-        }
         if let Some(chunk_shuffle) = &self.chunk_shuffle {
             scan = scan
                 .with_chunk_shuffle(&chunk_shuffle.seed, chunk_shuffle.chunk_size)
                 .map_err(to_py_err)?;
         }
-        if let Some((index, count)) = self.shard {
-            scan = scan.with_shard(index, count).map_err(to_py_err)?;
+        match self.shard {
+            Some(PyShard::Standard(index, count)) => scan.with_shard(index, count),
+            Some(PyShard::RowPosition(index, count)) => scan.with_row_position_shard(index, count),
+            None => Ok(scan),
         }
-        Ok(scan)
+        .map_err(to_py_err)
     }
 
     fn core_incremental_scan(
@@ -737,20 +738,17 @@ impl PyTableScan {
                 .with_row_position_slice(start, end)
                 .map_err(to_py_err)?;
         }
-        if let Some((index, count)) = self.row_position_shard {
-            scan = scan
-                .with_row_position_shard(index, count)
-                .map_err(to_py_err)?;
-        }
         if let Some(chunk_shuffle) = &self.chunk_shuffle {
             scan = scan
                 .with_chunk_shuffle(&chunk_shuffle.seed, chunk_shuffle.chunk_size)
                 .map_err(to_py_err)?;
         }
-        if let Some((index, count)) = self.shard {
-            scan = scan.with_shard(index, count).map_err(to_py_err)?;
+        match self.shard {
+            Some(PyShard::Standard(index, count)) => scan.with_shard(index, count),
+            Some(PyShard::RowPosition(index, count)) => scan.with_row_position_shard(index, count),
+            None => Ok(scan),
         }
-        Ok(scan)
+        .map_err(to_py_err)
     }
 
     fn read_builder(&self) -> PyResult<paimon::table::ReadBuilder<'_>> {
@@ -1082,19 +1080,6 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Select one balanced append-table row-position shard.
-    fn with_row_position_shard(
-        mut slf: PyRefMut<'_, Self>,
-        index: u64,
-        count: u64,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        slf.core_scan()?
-            .with_row_position_shard(index, count)
-            .map_err(to_py_err)?;
-        slf.row_position_shard = Some((index, count));
-        Ok(slf)
-    }
-
     /// Deterministically shuffle fixed-live-row chunks. `seed` is a decimal
     /// Python integer string so arbitrarily large seeds retain Python's
     /// `random.Random` semantics.
@@ -1111,8 +1096,8 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Use balanced row positions for append tables when requested. Primary-key
-    /// tables keep bucket boundaries and shuffled scans distribute whole chunks.
+    /// Select a file or bucket shard. With balanced=True, append tables use
+    /// contiguous row positions. Shuffled scans always distribute whole chunks.
     #[pyo3(signature = (index, count, *, balanced=false))]
     fn with_shard(
         mut slf: PyRefMut<'_, Self>,
@@ -1120,13 +1105,20 @@ impl PyTableScan {
         count: usize,
         balanced: bool,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        if balanced && slf.chunk_shuffle.is_none() && slf.table.schema().primary_keys().is_empty() {
-            return Self::with_row_position_shard(slf, index as u64, count as u64);
-        }
-        slf.core_scan()?
-            .with_shard(index, count)
-            .map_err(to_py_err)?;
-        slf.shard = Some((index, count));
+        let scan = slf.core_scan()?;
+        let shard = if balanced
+            && slf.chunk_shuffle.is_none()
+            && slf.table.schema().primary_keys().is_empty()
+        {
+            let (index, count) = (index as u64, count as u64);
+            scan.with_row_position_shard(index, count)
+                .map_err(to_py_err)?;
+            PyShard::RowPosition(index, count)
+        } else {
+            scan.with_shard(index, count).map_err(to_py_err)?;
+            PyShard::Standard(index, count)
+        };
+        slf.shard = Some(shard);
         Ok(slf)
     }
 
