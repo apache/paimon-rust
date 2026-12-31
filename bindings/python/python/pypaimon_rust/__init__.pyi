@@ -25,7 +25,7 @@ from typing import (
 import pyarrow
 
 from . import data as data, datafusion as datafusion
-from .row_input import BlobRowEncoder as BlobRowEncoder, PositionalRow as PositionalRow, UpdateRow as UpdateRow
+from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
 def temporal_interpolate(
@@ -1429,9 +1429,12 @@ class BatchTableWrite:
         Returning true requests a flush after the complete record."""
         ...
     def close(self) -> None: ...
-    def write_row(self, values: Dict[str, Any], kind: int = 0) -> None: ...
-    def write_internal_row(
-        self, row: Any, *, blob_encoder: Optional[Callable[[Dict[str, Any]], None]] = None
+    def abort(self) -> None: ...
+    def write_row(
+        self, values: Union[Dict[str, Any], PositionalRow], kind: Optional[int] = None,
+    ) -> None: ...
+    def write_arrow_batch(
+        self, batch: pyarrow.RecordBatch, bucket: Optional[int] = None
     ) -> None: ...
     def write_arrow(
         self, batch: pyarrow.RecordBatch | pyarrow.Table, bucket: Optional[int] = None
@@ -1480,11 +1483,7 @@ class BatchTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(
-        self, *, blob_row_encoder: Optional[BlobRowEncoder] = None
-    ) -> TableUpdateByRowId:
-        """The encoder can replace live BLOBs in projected row copies and return a reader for this call."""
-        ...
+    def new_update_by_row_id(self) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(self, table: pyarrow.Table) -> List[CommitMessage]: ...
     def update_by_arrow_batches_with_row_id(
         self, tables: Iterable[pyarrow.Table]
@@ -1523,13 +1522,9 @@ class BatchTableUpdate:
     def upsert_by_key(
         self, data: Union[pyarrow.Table, pyarrow.RecordBatch, UpdateRow,
                           Iterable[pyarrow.RecordBatch], Iterable[UpdateRow]],
-        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
-        blob_row_encoder: Optional[BlobRowEncoder] = None,
+        upsert_keys: List[str],
     ) -> List[CommitMessage]:
-        """Match dictionaries, get_field(i) rows or Arrow batches by key.
-
-        A BLOB encoder receives the copied rows together and may return a reader for this upsert.
-        """
+        """Match positional rows, named rows or Arrow batches by key. Commit the returned messages once."""
         ...
 
 class TableUpdateByRowId:
@@ -1600,9 +1595,7 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         commit_identifier: int, read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(
-        self, commit_identifier: int, *, blob_row_encoder: Optional[BlobRowEncoder] = None
-    ) -> TableUpdateByRowId: ...
+    def new_update_by_row_id(self, commit_identifier: int) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...
@@ -1632,13 +1625,9 @@ class StreamTableUpdate:
     def upsert_by_key(
         self, data: Union[pyarrow.Table, pyarrow.RecordBatch, UpdateRow,
                           Iterable[pyarrow.RecordBatch], Iterable[UpdateRow]],
-        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
-        blob_row_encoder: Optional[BlobRowEncoder] = None,
+        upsert_keys: List[str],
     ) -> List[CommitMessage]:
-        """Match dictionaries, get_field(i) rows or Arrow batches by key.
-
-        A BLOB encoder receives the copied rows together and may return a reader for this upsert.
-        """
+        """Match positional rows, named rows or Arrow batches by key. Commit the returned messages once."""
         ...
 
 class StreamTableWrite:
@@ -1651,13 +1640,19 @@ class StreamTableWrite:
         self, callback: Optional[Callable[[str, Optional[bytes]], bool]]
     ) -> "StreamTableWrite": ...
     def close(self) -> None: ...
-    def write_row(self, values: Dict[str, Any], kind: int = 0) -> None: ...
-    def write_internal_row(
-        self, row: Any, *, blob_encoder: Optional[Callable[[Dict[str, Any]], None]] = None
+    def abort(self) -> None: ...
+    def write_row(
+        self, values: Union[Dict[str, Any], PositionalRow], kind: Optional[int] = None,
+    ) -> None: ...
+    def write_arrow_batch(
+        self, batch: pyarrow.RecordBatch, bucket: Optional[int] = None
     ) -> None: ...
     def write_arrow(
         self, batch: pyarrow.RecordBatch | pyarrow.Table, bucket: Optional[int] = None
     ) -> None: ...
+    @overload
+    def prepare_commit(self, commit_identifier: int) -> List[CommitMessage]: ...
+    @overload
     def prepare_commit(self, wait_compaction: bool, commit_identifier: int) -> List[CommitMessage]:
         """Flush a checkpoint; submit its messages with the same identifier.
 
