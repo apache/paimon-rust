@@ -1045,7 +1045,7 @@ async fn rolling_manifest_failure_cleans_previous_chunks_and_sidecars() {
 }
 
 #[tokio::test]
-async fn uncertain_guarded_commit_does_not_abort_published_index_files() {
+async fn uncertain_commit_does_not_abort_published_index_files() {
     let io = test_file_io();
     let path = "memory:/uncertain-index";
     setup_dirs(&io, path).await;
@@ -1068,7 +1068,7 @@ async fn uncertain_guarded_commit_does_not_abort_published_index_files() {
         .new_index_files
         .push(test_global_index_file("global", 0, 0, 9));
     let error = commit
-        .commit_if_latest_snapshot_with_identifier(vec![index.clone()], 1, 42)
+        .commit_with_identifier(vec![index.clone()], 42)
         .await
         .unwrap_err();
     assert!(
@@ -1185,7 +1185,7 @@ async fn rest_commit_uses_catalog_snapshot_schema_and_retry_identity() {
     commit.commit_max_retry_wait_ms = 0;
     let messages = vec![append_message("new")];
     commit
-        .commit_if_latest_snapshot_with_identifier(messages.clone(), 7, 42)
+        .commit_with_identifier(messages.clone(), 42)
         .await
         .unwrap();
     commit

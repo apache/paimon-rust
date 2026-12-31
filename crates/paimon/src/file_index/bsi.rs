@@ -51,8 +51,9 @@ fn write_error(message: impl Into<String>) -> Error {
 }
 
 /// The BSI value mapper must agree with Java's `getValueMapper` and must never
-/// silently narrow an integer or decimal. A bad literal disables index pruning.
-fn mapped_value(data_type: &DataType, datum: &Datum) -> Option<i64> {
+/// silently narrow an integer, decimal, or query timestamp. A bad literal
+/// disables index pruning.
+fn mapped_value(data_type: &DataType, datum: &Datum, exact_timestamp: bool) -> Option<i64> {
     match (data_type, datum) {
         (DataType::TinyInt(_), Datum::TinyInt(value)) => Some(i64::from(*value)),
         (DataType::SmallInt(_), Datum::SmallInt(value)) => Some(i64::from(*value)),
@@ -72,23 +73,37 @@ fn mapped_value(data_type: &DataType, datum: &Datum) -> Option<i64> {
             i64::try_from(datum.decimal_parts()?.0.to_i128()?).ok()
         }
         (DataType::Timestamp(data_type), Datum::Timestamp { millis, nanos }) => {
-            timestamp_value(data_type.precision(), *millis, *nanos)
+            timestamp_value(data_type.precision(), *millis, *nanos, exact_timestamp)
         }
         (
             DataType::LocalZonedTimestamp(data_type),
             Datum::LocalZonedTimestamp { millis, nanos },
-        ) => timestamp_value(data_type.precision(), *millis, *nanos),
+        ) => timestamp_value(data_type.precision(), *millis, *nanos, exact_timestamp),
         _ => None,
     }
 }
 
-fn timestamp_value(precision: u32, millis: i64, nanos: i32) -> Option<i64> {
+fn mapped_write_value(data_type: &DataType, datum: &Datum) -> Option<i64> {
+    mapped_value(data_type, datum, false)
+}
+
+fn mapped_query_value(data_type: &DataType, datum: &Datum) -> Option<i64> {
+    mapped_value(data_type, datum, true)
+}
+
+fn timestamp_value(precision: u32, millis: i64, nanos: i32, exact: bool) -> Option<i64> {
     if !(0..1_000_000).contains(&nanos) {
         return None;
     }
     if precision <= 3 {
+        if exact && nanos != 0 {
+            return None;
+        }
         Some(millis)
     } else {
+        if exact && (precision > 6 || nanos % 1_000 != 0) {
+            return None;
+        }
         millis
             .checked_mul(1_000)?
             .checked_add(i64::from(nanos / 1_000))
@@ -134,7 +149,7 @@ impl FileIndexWriter for BsiFileIndexWriter {
         }
         let value = datum
             .map(|datum| {
-                mapped_value(&self.data_type, datum).ok_or_else(|| {
+                mapped_write_value(&self.data_type, datum).ok_or_else(|| {
                     write_error(format!(
                         "Datum {datum:?} does not match BSI type {:?}",
                         self.data_type
@@ -469,22 +484,16 @@ impl FileIndexReader for BsiFileIndexReader {
             Eq | NotEq | Lt | LtEq | Gt | GtEq => {
                 let Some(value) = literals
                     .first()
-                    .and_then(|datum| mapped_value(&self.data_type, datum))
+                    .and_then(|datum| mapped_query_value(&self.data_type, datum))
                 else {
                     return FileIndexResult::Remain;
                 };
-                if self.truncated_timestamp() {
-                    return FileIndexResult::Remain;
-                }
                 self.compare(operator, value)
             }
             In | NotIn => {
-                if self.truncated_timestamp() {
-                    return FileIndexResult::Remain;
-                }
                 let mut equal = RoaringBitmap::new();
                 for literal in literals {
-                    let Some(value) = mapped_value(&self.data_type, literal) else {
+                    let Some(value) = mapped_query_value(&self.data_type, literal) else {
                         return FileIndexResult::Remain;
                     };
                     equal |= self.compare(Eq, value);
@@ -496,12 +505,9 @@ impl FileIndexReader for BsiFileIndexReader {
                 }
             }
             Between if literals.len() == 2 => {
-                if self.truncated_timestamp() {
-                    return FileIndexResult::Remain;
-                }
                 let (Some(lower), Some(upper)) = (
-                    mapped_value(&self.data_type, &literals[0]),
-                    mapped_value(&self.data_type, &literals[1]),
+                    mapped_query_value(&self.data_type, &literals[0]),
+                    mapped_query_value(&self.data_type, &literals[1]),
                 ) else {
                     return FileIndexResult::Remain;
                 };
@@ -510,16 +516,6 @@ impl FileIndexReader for BsiFileIndexReader {
             _ => return FileIndexResult::Remain,
         };
         FileIndexResult::Selection(rows)
-    }
-}
-
-impl BsiFileIndexReader {
-    fn truncated_timestamp(&self) -> bool {
-        match &self.data_type {
-            DataType::Timestamp(data_type) => data_type.precision() > 6,
-            DataType::LocalZonedTimestamp(data_type) => data_type.precision() > 6,
-            _ => false,
-        }
     }
 }
 

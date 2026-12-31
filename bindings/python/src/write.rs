@@ -33,12 +33,12 @@ use paimon::table::{
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyString, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyString, PyType};
 use pyo3::{PyTraverseError, PyVisit};
 
 use crate::blob_uri_reader::{
-    callback_error, optional_uri_reader_factory, to_callback_error, PythonUriReaderFactory,
-    PythonUriReferences,
+    callback_error, to_callback_error, update_uri_reader_factory, BlobSources,
+    PythonUriReaderFactory, PythonUriReferences,
 };
 use crate::commit_callback::{PyCommitCallbackContext, PyDataFileMeta};
 use crate::error::to_py_err;
@@ -67,7 +67,7 @@ impl WriteContext {
 
     fn commit_user(&self) -> &str {
         self.commit_user
-            .get_or_init(|| self.table.new_write_builder().commit_user().to_owned())
+            .get_or_init(|| paimon::table::internal::new_commit_user(&self.table))
     }
 
     fn set_commit_user(&mut self, user: String) -> PyResult<()> {
@@ -88,12 +88,15 @@ impl WriteContext {
         Ok(())
     }
 
-    fn new_write(&self, overwrite: bool) -> PyResult<WriteState> {
-        let builder = self
-            .table
+    fn builder(&self) -> PyResult<paimon::table::WriteBuilder<'_>> {
+        self.table
             .new_write_builder()
-            .with_commit_user(self.commit_user().to_owned())
-            .map_err(to_py_err)?;
+            .with_commit_user(self.commit_user())
+            .map_err(to_py_err)
+    }
+
+    fn new_write(&self, overwrite: bool) -> PyResult<WriteState> {
+        let builder = self.builder()?;
         let builder = if overwrite {
             builder.with_overwrite()
         } else {
@@ -103,22 +106,19 @@ impl WriteContext {
             Some(id) => builder.with_restore_snapshot(id).map_err(to_py_err)?,
             None => builder,
         };
-        Ok(WriteState {
-            inner: Mutex::new(Some(WriteTarget::Table(Box::new(
-                builder.new_write().map_err(to_py_err)?,
-            )))),
-            table: Arc::clone(&self.table),
-            origin: if CoreOptions::new(self.table.schema().options()).is_format_table() {
-                MessageOrigin::format(
-                    self.table.location().to_owned(),
-                    self.commit_user().to_owned(),
-                )
-            } else {
-                MessageOrigin::for_table(&self.table)?
-            },
-            blob_consumers: Vec::new(),
-            uri_references: None,
-        })
+        let origin = if CoreOptions::new(self.table.schema().options()).is_format_table() {
+            MessageOrigin::format(
+                self.table.location().to_owned(),
+                self.commit_user().to_owned(),
+            )
+        } else {
+            MessageOrigin::for_table(&self.table)?
+        };
+        WriteState::new(
+            WriteTarget::Table(Box::new(builder.new_write().map_err(to_py_err)?)),
+            self.table.clone(),
+            origin,
+        )
     }
 }
 
@@ -183,6 +183,10 @@ impl PyBatchWriteBuilder {
 
 #[pymethods]
 impl PyBatchWriteBuilder {
+    fn commit_user(&self) -> &str {
+        self.context.commit_user()
+    }
+
     /// Set the commit identity shared by this builder's writers and committers.
     fn with_commit_user(
         mut slf: PyRefMut<'_, Self>,
@@ -220,14 +224,15 @@ impl PyBatchWriteBuilder {
         })
     }
 
-    fn new_update(&self) -> PyResult<PyBatchTableUpdate> {
+    #[pyo3(signature = (*, update_cols=None))]
+    fn new_update(&self, update_cols: Option<Vec<String>>) -> PyResult<PyBatchTableUpdate> {
         if self.static_partition.is_some() {
             return Err(PyValueError::new_err(
                 "BatchTableUpdate does not support overwrite",
             ));
         }
         Ok(PyBatchTableUpdate {
-            context: UpdateContext::new(&self.context)?,
+            context: UpdateContext::new(&self.context, update_cols)?,
         })
     }
 
@@ -240,7 +245,7 @@ impl PyBatchWriteBuilder {
             && boolean_option(table, "dynamic-partition-overwrite", true)?
             && !table.schema().partition_keys().is_empty();
         Ok(PyBatchTableCommit {
-            context: CommitContext::new(table, self.context.commit_user(), ignore_empty)?,
+            context: CommitContext::new(&self.context, ignore_empty)?,
             overwrite: self.static_partition.is_some(),
             static_partition: if dynamic {
                 None
@@ -294,15 +299,16 @@ impl PyStreamWriteBuilder {
         })
     }
 
-    fn new_update(&self) -> PyResult<PyStreamTableUpdate> {
+    #[pyo3(signature = (*, update_cols=None))]
+    fn new_update(&self, update_cols: Option<Vec<String>>) -> PyResult<PyStreamTableUpdate> {
         Ok(PyStreamTableUpdate {
-            context: UpdateContext::new(&self.context)?,
+            context: UpdateContext::new(&self.context, update_cols)?,
         })
     }
 
     fn new_commit(&self) -> PyResult<PyStreamTableCommit> {
         Ok(PyStreamTableCommit {
-            context: CommitContext::new(&self.context.table, self.context.commit_user(), false)?,
+            context: CommitContext::new(&self.context, false)?,
         })
     }
 }
@@ -417,6 +423,10 @@ impl PyPostponeFixedBucketWriteBuilder {
 
 #[pymethods]
 impl PyPostponeFixedBucketWriteBuilder {
+    fn commit_user(&self) -> &str {
+        self.batch.commit_user()
+    }
+
     /// Existing partitions and their bucket counts, using writer metadata access.
     fn resolve_bucket_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let table = &self.batch.context.table;
@@ -486,15 +496,11 @@ impl PyPostponeFixedBucketWriteBuilder {
             builder = builder.with_overwrite();
         }
         Ok(PyBatchTableWrite {
-            state: WriteState {
-                inner: Mutex::new(Some(WriteTarget::PostponeFixed(Box::new(
-                    builder.new_write().map_err(to_py_err)?,
-                )))),
-                table: Arc::clone(&context.table),
-                origin: MessageOrigin::for_table(&context.table)?,
-                blob_consumers: Vec::new(),
-                uri_references: None,
-            },
+            state: WriteState::new(
+                WriteTarget::PostponeFixed(Box::new(builder.new_write().map_err(to_py_err)?)),
+                context.table.clone(),
+                MessageOrigin::for_table(&context.table)?,
+            )?,
             prepared: false,
         })
     }
@@ -513,7 +519,8 @@ struct WriteState {
     // Core keeps prior consumers in captured partition/bucket settings. Expose
     // every owned Python reference to GC, including replaced consumers.
     blob_consumers: Vec<Arc<PythonBlobConsumer>>,
-    uri_references: Option<Arc<PythonUriReferences>>,
+    uri_references: Arc<PythonUriReferences>,
+    blobs: Option<Arc<BlobSources>>,
 }
 
 /// Descriptor serialization and exception transport only; record boundaries,
@@ -599,42 +606,102 @@ pub(crate) fn routing_batches(input: &Bound<'_, PyAny>) -> PyResult<Vec<RecordBa
     }
 }
 
-/// Preserve each batch's supplied fields; core owns matching, deduplication
-/// and the distinction between missing columns and explicit NULL values.
-fn upsert_batches(
-    schema: &paimon::spec::TableSchema,
-    input: &Bound<'_, PyAny>,
-    keys: &[String],
-) -> PyResult<Vec<RecordBatch>> {
-    if input.hasattr("to_batches")? {
-        return arrow_table_batches(input);
-    }
-    let mut items = input.try_iter()?;
-    let first = items
-        .next()
-        .transpose()?
-        .ok_or_else(|| PyValueError::new_err("rows must not be empty."))?;
-    let rows = std::iter::once(Ok(first.clone())).chain(items);
-    if first.is_instance_of::<PyDict>() {
-        let rows = rows
-            .map(|row| row?.cast_into::<PyDict>().map_err(Into::into))
-            .collect::<PyResult<Vec<_>>>()?;
-        crate::row_input::upsert_batches(schema, &rows, keys)
-    } else {
-        arrow_upsert_batches(rows)
-    }
+fn has_blob_fields(schema: &TableSchema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| field.data_type().is_blob_file_field())
 }
 
-fn arrow_upsert_batches<'py>(
+/// Preserve each batch's supplied fields; core owns matching, deduplication
+/// and the distinction between missing columns and explicit NULL values.
+fn add_upsert_input<'py>(
+    schema: &paimon::spec::TableSchema,
+    input: &Bound<'py, PyAny>,
+    keys: &[String],
+    writer: &mut paimon::table::TableUpsert,
+    objects: &mut crate::row_input::BlobObjects,
+) -> PyResult<()> {
+    let mut add = |batch| {
+        input
+            .py()
+            .detach(|| writer.add_batch(batch))
+            .map_err(to_py_err)
+    };
+    if input.hasattr("to_batches")? {
+        let batches = input.call_method0("to_batches")?;
+        if batches.len()? == 0 {
+            return add(RecordBatch::new_empty(Arc::new(
+                ArrowSchema::from_pyarrow_bound(&input.getattr("schema")?)?,
+            )));
+        }
+        return add_arrow_batches(batches.try_iter()?, add);
+    }
+    if input.hasattr("__arrow_c_array__")? {
+        return add(crate::arrow_input::write_batch_from_pyarrow(input)?);
+    }
+    let mut add_rows = |rows: &[Bound<'_, PyDict>]| {
+        crate::row_input::upsert_batches(schema, rows, keys, objects)?
+            .into_iter()
+            .try_for_each(&mut add)
+    };
+    let convert = |row| crate::row_input::selected_row(row, schema, None);
+    if input.is_instance_of::<PyDict>() || input.hasattr("get_field")? {
+        return add_rows(&[convert(input.clone())?]);
+    }
+    let mut items = input.try_iter()?.peekable();
+    match items.peek() {
+        None => return Err(PyValueError::new_err("rows must not be empty.")),
+        Some(Ok(first)) if first.hasattr("__arrow_c_array__")? => {
+            return add_arrow_batches(items, add)
+        }
+        _ => {}
+    }
+    let has_blobs = has_blob_fields(schema);
+    let mut pending = Vec::new();
+    for row in items {
+        // Take a snapshot before advancing a cursor that may reuse its row.
+        pending.push(convert(row?)?);
+        if !has_blobs && pending.len() == 4096 {
+            add_rows(&pending)?;
+            pending.clear();
+        }
+    }
+    if !pending.is_empty() {
+        add_rows(&pending)?;
+    }
+    Ok(())
+}
+
+fn add_arrow_batches<'py>(
     batches: impl Iterator<Item = PyResult<Bound<'py, PyAny>>>,
-) -> PyResult<Vec<RecordBatch>> {
-    batches
-        .map(|batch| crate::arrow_input::write_batch_from_pyarrow(&batch?))
-        .collect()
+    mut add: impl FnMut(RecordBatch) -> PyResult<()>,
+) -> PyResult<()> {
+    for batch in batches {
+        add(crate::arrow_input::write_batch_from_pyarrow(&batch?)?)?;
+    }
+    Ok(())
+}
+
+// The same source can be selected for multiple row IDs. Retain it for the
+// duration of the update and release only this call's sources on either outcome.
+fn with_update_blobs<T>(
+    sources: Option<&BlobSources>,
+    objects: crate::row_input::BlobObjects,
+    update: impl FnOnce() -> T,
+) -> T {
+    let Some(sources) = sources else {
+        return update();
+    };
+    let keys = sources.register(objects);
+    let result = update();
+    sources.discard(keys);
+    result
 }
 
 #[derive(Clone)]
 struct UpdateContext {
+    blobs: Option<Arc<BlobSources>>,
     inner: TableUpdate,
     planned: bool,
     table: Arc<Table>,
@@ -670,21 +737,25 @@ impl UpdateContext {
         factory: Option<Py<PyAny>>,
         py: Python<'_>,
     ) -> PyResult<()> {
-        self.inner
-            .with_blob_uri_reader_factory(optional_uri_reader_factory(factory, py)?);
+        let factory = update_uri_reader_factory(self.blobs.as_ref(), factory, py)?;
+        self.inner.with_blob_uri_reader_factory(factory);
         Ok(())
     }
 
-    fn new(context: &WriteContext) -> PyResult<Self> {
+    fn new(context: &WriteContext, update_cols: Option<Vec<String>>) -> PyResult<Self> {
+        let mut inner = context.builder()?.new_update().map_err(to_py_err)?;
+        if let Some(columns) = update_cols {
+            inner.with_update_type(columns).map_err(to_py_err)?;
+        }
+        let blobs =
+            has_blob_fields(context.table.schema()).then(|| Arc::new(BlobSources::default()));
+        if let Some(sources) = &blobs {
+            inner.with_blob_uri_reader_factory(Some(sources.factory(None)));
+        }
         Ok(Self {
+            blobs,
             planned: false,
-            inner: context
-                .table
-                .new_write_builder()
-                .with_commit_user(context.commit_user().to_owned())
-                .map_err(to_py_err)?
-                .new_update()
-                .map_err(to_py_err)?,
+            inner,
             table: context.table.clone(),
             origin: MessageOrigin::for_table(&context.table)?,
         })
@@ -874,6 +945,7 @@ impl UpdateContext {
             .map_err(to_py_err)?;
         Ok(PyTableUpdateByRowId {
             inner,
+            blobs: self.blobs.clone(),
             origin: self.origin.clone(),
             table: self.table.clone(),
         })
@@ -886,10 +958,13 @@ impl UpdateContext {
         keys: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
-        let batches = upsert_batches(self.table.schema(), data, &keys)?;
-        let messages = py
-            .detach(|| runtime().block_on(self.inner.upsert_by_arrow_with_key(batches, keys)))
-            .map_err(to_callback_error)?;
+        let mut writer = self.inner.new_upsert(keys.clone()).map_err(to_py_err)?;
+        let mut objects = Vec::new();
+        add_upsert_input(self.table.schema(), data, &keys, &mut writer, &mut objects)?;
+        let messages = with_update_blobs(self.blobs.as_deref(), objects, || {
+            py.detach(|| runtime().block_on(writer.prepare_commit()))
+        })
+        .map_err(to_callback_error)?;
         Ok(self.origin.wrap(messages))
     }
 
@@ -930,6 +1005,33 @@ impl UpdateContext {
 }
 
 impl WriteState {
+    fn new(
+        mut writer: WriteTarget,
+        table: Arc<Table>,
+        origin: Arc<MessageOrigin>,
+    ) -> PyResult<Self> {
+        let uri_references = Arc::new(PythonUriReferences::default());
+        let blobs = if !table.schema().core_options().is_format_table()
+            && has_blob_fields(table.schema())
+        {
+            let sources = Arc::new(BlobSources::tracked(uri_references.clone()));
+            writer
+                .with_blob_uri_reader_factory(Some(sources.factory(None)))
+                .map_err(to_py_err)?;
+            Some(sources)
+        } else {
+            None
+        };
+        Ok(Self {
+            inner: Mutex::new(Some(writer)),
+            table,
+            origin,
+            blob_consumers: Vec::new(),
+            uri_references,
+            blobs,
+        })
+    }
+
     fn writer_mut(&mut self) -> PyResult<&mut WriteTarget> {
         self.inner
             .get_mut()
@@ -945,14 +1047,14 @@ impl WriteState {
     ) -> PyResult<()> {
         let factory = factory
             .map(|factory| {
-                let references = self
-                    .uri_references
-                    .get_or_insert_with(Default::default)
-                    .clone();
-                PythonUriReaderFactory::tracked(factory, py, references)
+                PythonUriReaderFactory::tracked(factory, py, self.uri_references.clone())
                     .map(|factory| Arc::new(factory) as Arc<dyn paimon::io::UriReaderFactory>)
             })
             .transpose()?;
+        let factory = match &self.blobs {
+            Some(blobs) => Some(blobs.factory(factory)),
+            None => factory,
+        };
         let result = self.writer_mut().and_then(|writer| {
             writer
                 .with_blob_uri_reader_factory(factory)
@@ -995,9 +1097,7 @@ impl WriteState {
             .into_iter()
             .partition(|consumer| Arc::strong_count(consumer) > 1);
         self.blob_consumers = retained;
-        if let Some(references) = &self.uri_references {
-            references.prune();
-        }
+        self.uri_references.prune();
         // Python destructors can re-enter Native. No callback mutex is held,
         // and the retained references are restored before any destructor runs.
         drop(retired);
@@ -1007,10 +1107,7 @@ impl WriteState {
         for consumer in &self.blob_consumers {
             visit.call(&*consumer.callback.lock().unwrap())?;
         }
-        if let Some(references) = &self.uri_references {
-            references.traverse(visit)?;
-        }
-        Ok(())
+        self.uri_references.traverse(visit)
     }
 
     fn clear_callbacks(&self) {
@@ -1019,9 +1116,10 @@ impl WriteState {
             .iter()
             .map(|consumer| consumer.callback.lock().unwrap().take())
             .collect::<Vec<_>>();
-        if let Some(references) = &self.uri_references {
-            references.clear();
+        if let Some(blobs) = &self.blobs {
+            blobs.clear();
         }
+        self.uri_references.clear();
         // Destructors may re-enter Native. Drop Python references outside locks.
         drop(references);
     }
@@ -1030,13 +1128,12 @@ impl WriteState {
         result.map_err(to_callback_error)
     }
 
-    fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let schema = match self.writer_mut()? {
+    fn input_schema(&mut self) -> PyResult<ArrowSchema> {
+        match self.writer_mut()? {
             WriteTarget::Table(writer) => writer.input_schema(),
             WriteTarget::PostponeFixed(writer) => writer.input_schema(),
         }
-        .map_err(to_py_err)?;
-        Ok(schema.to_pyarrow(py)?.unbind())
+        .map_err(to_py_err)
     }
 
     fn with_write_type(&mut self, columns: Vec<String>) -> PyResult<()> {
@@ -1059,8 +1156,33 @@ impl WriteState {
         self.write_batches(py, &[batch], bucket)
     }
 
-    fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
-        let schema = self.table.schema();
+    fn write_row(
+        &mut self,
+        py: Python<'_>,
+        row: &Bound<'_, PyAny>,
+        kind: Option<i8>,
+    ) -> PyResult<()> {
+        let kind = match kind {
+            Some(kind) => kind,
+            None => match row.getattr_opt("get_row_kind")? {
+                Some(get_kind) => get_kind.call0()?.getattr("value")?.extract()?,
+                None => 0,
+            },
+        };
+        // Match the writer's current projection, including routing and event
+        // fields. A positional row may expose expensive unselected values.
+        let values = match row.cast::<PyDict>() {
+            Ok(dict) if self.blobs.is_none() => dict.clone(),
+            _ => {
+                // Only encode selected values in a private dictionary.
+                let input = self.input_schema()?;
+                let names = input.fields().iter().map(|f| f.name().as_str()).collect();
+                crate::row_input::selected_row(row.clone(), self.table.schema(), Some(&names))?
+            }
+        };
+        let table = self.table.clone();
+        let schema = table.schema();
+        let has_blobs = self.blobs.is_some();
         let event = schema
             .core_options()
             .rowkind_field()
@@ -1093,29 +1215,51 @@ impl WriteState {
             return Ok(());
         };
 
-        // Resolve the complete input before consuming any live values.
-        let input = fields
-            .iter()
-            .map(|field| {
-                let name = field.name();
-                values.get_item(name)?.ok_or_else(|| {
-                    PyValueError::new_err(format!("write_row requires row field(s) ['{name}']"))
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        // Ignored events and incomplete rows must never register live BLOBs.
+        for field in &fields {
+            let name = field.name();
+            if !values.contains(name)? {
+                return Err(PyValueError::new_err(format!(
+                    "write_row requires row field(s) ['{name}']"
+                )));
+            }
+        }
+        let mut objects = Vec::new();
+        if has_blobs {
+            crate::row_input::encode_blobs(
+                schema,
+                std::slice::from_ref(&values),
+                &[],
+                &mut objects,
+            )?;
+        }
         let array = py.import("pyarrow")?.getattr("array")?;
         let mut schema = Vec::with_capacity(fields.len());
         let mut columns = Vec::with_capacity(fields.len());
-        for (field, value) in fields.into_iter().zip(input) {
+        for field in fields {
+            let value = values.get_item(field.name())?.ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "write_row requires row field(s) ['{}']",
+                    field.name()
+                ))
+            })?;
+            let is_blob = field.data_type().is_blob_file_field();
             let field = paimon::arrow::paimon_type_to_arrow_field(field.name(), field.data_type())
                 .map_err(to_py_err)?;
-            // A live BLOB can supply its one-element transport array lazily.
             let column = if value.hasattr("__arrow_array__")? {
-                array.call1((value,))?
+                crate::arrow_input::array_from_pyarrow(&array.call1((value,))?)?
+            } else if is_blob && matches!(field.data_type(), ArrowDataType::Map(..)) {
+                // Use the same lossless BLOB map transport as row-ID updates.
+                crate::row_input::column(
+                    std::slice::from_ref(&values),
+                    field.name(),
+                    field.data_type(),
+                    false,
+                )?
             } else {
-                array.call1((vec![value], field.data_type().to_pyarrow(py)?))?
+                let column = array.call1((vec![value], field.data_type().to_pyarrow(py)?))?;
+                crate::arrow_input::array_from_pyarrow(&column)?
             };
-            let column = crate::arrow_input::array_from_pyarrow(&column)?;
             if column.len() != 1 {
                 return Err(PyValueError::new_err("Expected exactly one row"));
             }
@@ -1138,7 +1282,16 @@ impl WriteState {
         }
         let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(schema)), columns)
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        self.write_batches(py, &[batch], None)
+        let Some(sources) = self.blobs.clone().filter(|_| !objects.is_empty()) else {
+            return self.write_batches(py, &[batch], None);
+        };
+        let keys = sources.register(objects);
+        let result = self.write_batches(py, &[batch], None);
+        if result.is_err() {
+            sources.discard(keys);
+            self.prune_callbacks();
+        }
+        result
     }
 
     fn write_batches(
@@ -1160,6 +1313,9 @@ impl WriteState {
     ) -> PyResult<Vec<Py<PyCommitMessage>>> {
         let inner = self.writer_mut()?;
         let result = py.detach(|| runtime().block_on(inner.prepare_commit(commit_identifier)));
+        if let Some(blobs) = &self.blobs {
+            blobs.clear();
+        }
         self.prune_callbacks();
         let messages = result.map_err(to_callback_error)?;
         self.origin
@@ -1192,6 +1348,7 @@ pub struct PyBatchTableUpdate {
 #[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust")]
 pub struct PyTableUpdateByRowId {
     inner: TableUpdateByRowId,
+    blobs: Option<Arc<BlobSources>>,
     origin: Arc<MessageOrigin>,
     table: Arc<Table>,
 }
@@ -1201,11 +1358,13 @@ impl PyTableUpdateByRowId {
         &mut self,
         py: Python<'_>,
         batches: Vec<RecordBatch>,
+        objects: crate::row_input::BlobObjects,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let messages = py
-            .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
-            .map_err(to_callback_error)?;
+        let messages = with_update_blobs(self.blobs.as_deref(), objects, || {
+            py.detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
+        })
+        .map_err(to_callback_error)?;
         Ok(self.origin.wrap(messages))
     }
 }
@@ -1217,7 +1376,7 @@ impl PyTableUpdateByRowId {
         mut slf: PyRefMut<'_, Self>,
         factory: Option<Py<PyAny>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        let factory = optional_uri_reader_factory(factory, slf.py())?;
+        let factory = update_uri_reader_factory(slf.blobs.as_ref(), factory, slf.py())?;
         slf.inner.with_blob_uri_reader_factory(factory);
         Ok(slf)
     }
@@ -1228,26 +1387,39 @@ impl PyTableUpdateByRowId {
         data: &Bound<'_, PyAny>,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.stage(py, arrow_table_batches(data)?, column_names)
+        self.stage(py, arrow_table_batches(data)?, Vec::new(), column_names)
+    }
+
+    fn update_row_columns(
+        &mut self,
+        py: Python<'_>,
+        row: Bound<'_, PyAny>,
+        row_ids: Vec<i64>,
+        column_names: Vec<String>,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        let rows = pyo3::types::PyTuple::new(py, [row])?;
+        self.update_rows_columns(py, rows.as_any(), vec![row_ids], column_names)
     }
 
     fn update_rows_columns(
         &mut self,
         py: Python<'_>,
-        rows: Vec<Bound<'_, PyDict>>,
+        rows: &Bound<'_, PyAny>,
         row_ids_by_row: Vec<Vec<i64>>,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let batch = crate::row_input::update_batch(
+        let mut objects = Vec::new();
+        let Some(batch) = crate::row_input::update_batch(
             self.table.schema(),
             rows,
             row_ids_by_row,
             &column_names,
-        )?;
-        match batch {
-            Some(batch) => self.stage(py, vec![batch], column_names),
-            None => Ok(Vec::new()),
-        }
+            &mut objects,
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        self.stage(py, vec![batch], objects, column_names)
     }
 
     #[getter]
@@ -1595,7 +1767,7 @@ impl PyBatchTableWrite {
 
     /// Arrow schema required by the current projection, including routing fields.
     fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.state.input_schema(py)
+        Ok(self.state.input_schema()?.to_pyarrow(py)?.unbind())
     }
 
     fn with_write_type(
@@ -1613,10 +1785,31 @@ impl PyBatchTableWrite {
         self.state.clear_callbacks();
     }
 
-    /// Encode exactly one row after applying the table's row kind and null checks.
-    #[pyo3(signature = (values, kind=0))]
-    fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
+    /// Read a dictionary or positional row. Explicit kind overrides get_row_kind().
+    /// Live BLOB streams are opened only when core writes the selected payload.
+    #[pyo3(signature = (values, kind=None))]
+    fn write_row(
+        &mut self,
+        py: Python<'_>,
+        values: &Bound<'_, PyAny>,
+        kind: Option<i8>,
+    ) -> PyResult<()> {
         self.state.write_row(py, values, kind)
+    }
+
+    /// Release unprepared output. Prepared messages belong to the committer.
+    fn abort(&mut self, py: Python<'_>) {
+        self.close(py);
+    }
+
+    #[pyo3(signature = (batch, bucket=None))]
+    fn write_arrow_batch(
+        &mut self,
+        py: Python<'_>,
+        batch: &Bound<'_, PyAny>,
+        bucket: Option<i32>,
+    ) -> PyResult<()> {
+        self.write_arrow(py, batch, bucket)
     }
 
     #[pyo3(signature = (batch, bucket=None))]
@@ -1677,7 +1870,7 @@ impl PyStreamTableWrite {
 
     /// Arrow schema required by the current projection, including routing fields.
     fn input_schema(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        self.state.input_schema(py)
+        Ok(self.state.input_schema()?.to_pyarrow(py)?.unbind())
     }
 
     fn with_write_type(
@@ -1695,10 +1888,31 @@ impl PyStreamTableWrite {
         self.state.clear_callbacks();
     }
 
-    /// Encode exactly one row after applying the table's row kind and null checks.
-    #[pyo3(signature = (values, kind=0))]
-    fn write_row(&mut self, py: Python<'_>, values: &Bound<'_, PyDict>, kind: i8) -> PyResult<()> {
+    /// Read a dictionary or positional row. Explicit kind overrides get_row_kind().
+    /// Live BLOB streams are opened only when core writes the selected payload.
+    #[pyo3(signature = (values, kind=None))]
+    fn write_row(
+        &mut self,
+        py: Python<'_>,
+        values: &Bound<'_, PyAny>,
+        kind: Option<i8>,
+    ) -> PyResult<()> {
         self.state.write_row(py, values, kind)
+    }
+
+    /// Release unprepared output. Prepared messages belong to the committer.
+    fn abort(&mut self, py: Python<'_>) {
+        self.close(py);
+    }
+
+    #[pyo3(signature = (batch, bucket=None))]
+    fn write_arrow_batch(
+        &mut self,
+        py: Python<'_>,
+        batch: &Bound<'_, PyAny>,
+        bucket: Option<i32>,
+    ) -> PyResult<()> {
+        self.write_arrow(py, batch, bucket)
     }
 
     #[pyo3(signature = (batch, bucket=None))]
@@ -1713,13 +1927,27 @@ impl PyStreamTableWrite {
 
     /// Rust currently flushes synchronously and has no background compaction.
     /// The identifier also bounds retirement of captured bucket configuration.
+    #[pyo3(signature = (wait_compaction=None, commit_identifier=None))]
     fn prepare_commit(
         &mut self,
         py: Python<'_>,
-        wait_compaction: bool,
-        commit_identifier: i64,
+        wait_compaction: Option<&Bound<'_, PyAny>>,
+        commit_identifier: Option<i64>,
     ) -> PyResult<Vec<Py<PyCommitMessage>>> {
-        let _ = wait_compaction;
+        // Also accept prepare_commit(identifier) for synchronous writers.
+        let commit_identifier = match commit_identifier {
+            Some(identifier) => {
+                if let Some(wait) = wait_compaction {
+                    wait.extract::<bool>()?;
+                }
+                identifier
+            }
+            // A lone legacy wait flag must not flush checkpoint 0 or 1.
+            None => wait_compaction
+                .filter(|arg| !arg.is_instance_of::<PyBool>())
+                .ok_or_else(|| PyTypeError::new_err("missing commit_identifier"))?
+                .extract::<i64>()?,
+        };
         self.state.prepare_commit(py, commit_identifier)
     }
 }
@@ -1771,11 +1999,11 @@ struct CommitContext {
 }
 
 impl CommitContext {
-    fn new(table: &Arc<Table>, commit_user: &str, ignore_empty: bool) -> PyResult<Self> {
-        let inner = table
-            .new_write_builder()
-            .with_commit_user(commit_user)
-            .map_err(to_py_err)?
+    fn new(context: &WriteContext, ignore_empty: bool) -> PyResult<Self> {
+        let table = &context.table;
+        let commit_user = context.commit_user();
+        let inner = context
+            .builder()?
             .try_new_commit()
             .map_err(to_py_err)?
             .with_row_id_conflict_rewrite()
@@ -3113,7 +3341,7 @@ assert literal_calls == []
                     None,
                 ));
                 let source = Py::new(py, crate::table::PyTable::new(source)).unwrap();
-                let context = UpdateContext::new(&WriteContext::new(table)).unwrap();
+                let context = UpdateContext::new(&WriteContext::new(table), None).unwrap();
                 let locals = merge_locals(py);
                 locals.set_item("metadata", metadata).unwrap();
                 py.run(
@@ -3237,7 +3465,7 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                     })
                 });
                 let source = Py::new(py, crate::table::PyTable::new(source)).unwrap();
-                let context = UpdateContext::new(&WriteContext::new(target.clone())).unwrap();
+                let context = UpdateContext::new(&WriteContext::new(target.clone()), None).unwrap();
                 let locals = merge_locals(py);
                 locals.set_item("metadata", metadata).unwrap();
                 locals.set_item("first", first).unwrap();
@@ -3347,10 +3575,13 @@ batches = source.to_batches()
             .unwrap();
             let table = locals.get_item("source").unwrap().unwrap();
             let batches = locals.get_item("batches").unwrap().unwrap();
-            for imported in [
-                arrow_table_batches(&table).unwrap(),
-                arrow_upsert_batches(batches.try_iter().unwrap()).unwrap(),
-            ] {
+            let mut imported_batches = Vec::new();
+            add_arrow_batches(batches.try_iter().unwrap(), |batch| {
+                imported_batches.push(batch);
+                Ok(())
+            })
+            .unwrap();
+            for imported in [arrow_table_batches(&table).unwrap(), imported_batches] {
                 assert_eq!(imported.len(), 1);
                 let batch = &imported[0];
                 assert_eq!(batch.num_rows(), 2);
@@ -3395,7 +3626,7 @@ batches = source.to_batches()
                 TableSchema::new(0, &schema),
                 None,
             ));
-            let context = UpdateContext::new(&WriteContext::new(table)).unwrap();
+            let context = UpdateContext::new(&WriteContext::new(table), None).unwrap();
             let locals = PyDict::new(py);
             py.run(
                 c_str!(
@@ -3474,7 +3705,7 @@ invalid = source.slice(0, 1)
                         writer.close().await;
                     })
                 });
-                let context = UpdateContext::new(&WriteContext::new(table)).unwrap();
+                let context = UpdateContext::new(&WriteContext::new(table), None).unwrap();
                 let locals = merge_locals(py);
                 locals.set_item("reverse", reverse).unwrap();
                 py.run(
@@ -3839,6 +4070,10 @@ impl PyCommitMessage {
             .collect()
     }
 
+    fn new_files_row_count(&self) -> i128 {
+        self.inner.new_files_row_count()
+    }
+
     fn added_index_count(&self) -> usize {
         self.inner.new_index_files.len()
     }
@@ -3859,6 +4094,22 @@ impl PyCommitMessage {
         paimon::table::internal::format_target_path(&self.inner).is_none()
             && PyDataIncrement::empty(&self.inner)
             && PyCompactIncrement::empty(&self.inner)
+    }
+
+    /// Keep the original wrappers and their origins. Mixed inputs require the
+    /// caller's Python message conversion before they can use this path.
+    #[staticmethod]
+    fn non_empty(messages: &Bound<'_, PyAny>) -> PyResult<Option<Vec<Py<Self>>>> {
+        let mut retained = Vec::new();
+        for item in messages.try_iter()? {
+            let Ok(message) = item?.cast_into::<Self>() else {
+                return Ok(None);
+            };
+            if !message.borrow().is_empty() {
+                retained.push(message.unbind());
+            }
+        }
+        Ok(Some(retained))
     }
 
     /// Filter opaque worker messages in one call, retaining the original

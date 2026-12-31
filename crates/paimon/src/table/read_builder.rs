@@ -589,11 +589,9 @@ impl<'a> ReadBuilder<'a> {
             .await
     }
 
-    /// Validate lookup index coverage at this read's head before dispatching
-    /// a join. Key selection and payload projection are separate stages.
+    /// Validate coverage and pin one reusable exact index lookup to this read's snapshot.
     pub async fn new_indexed_lookup(&self, key: &str) -> Result<super::IndexedLookup> {
-        let table = self.source();
-        super::IndexedLookup::new(table, key, self.snapshot.as_ref()).await
+        super::IndexedLookup::new(self.source(), key, self.snapshot.as_ref()).await
     }
 
     /// Create a table read for consuming splits (e.g. from a scan plan).

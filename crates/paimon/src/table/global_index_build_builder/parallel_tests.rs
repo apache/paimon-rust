@@ -22,6 +22,7 @@ use crate::catalog::Identifier;
 use crate::io::FileIOBuilder;
 use crate::spec::{ArrayType, DataType, FloatType, IntType, Schema, TableSchema, VarCharType};
 use crate::table::TableWrite;
+use crate::TableCommit;
 use arrow_array::builder::{Float32Builder, ListBuilder};
 use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};

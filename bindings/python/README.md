@@ -350,6 +350,20 @@ Batch and stream updates accept integer Arrow arrays and chunked arrays through
 `delete_by_row_id`, as well as integer sequences. Arrow chunks and slices are
 imported directly; nulls and values outside Int64 are rejected before writing.
 
+### Incremental row-ID updates
+
+Import `UpdateRow` and `PositionalRow` from `pypaimon_rust`.
+`update_row_columns` and `update_rows_columns` accept dictionaries or objects
+that implement `PositionalRow.get_field(position)`. Projected rows supply
+`row.fields` in input order. Rows without field metadata must have the same
+length and order as the table schema. A selected field name must appear only
+once in the row metadata. Grouped updates read the selected values before
+advancing the iterator, so a cursor can reuse its row object.
+
+Pass live BLOBs directly in the selected fields. The binding calls
+`new_input_stream()` only for rows with targets and releases the sources
+after each update. URI descriptors use the configured `UriReaderFactory`.
+
 ### Shard column updates
 
 The batch and stream update objects expose
@@ -391,7 +405,45 @@ writer and returns messages with the captured snapshot's conflict check. Repeate
 preparation reuses those messages. `close()` preserves prepared files; commit the
 messages with the matching builder's committer.
 
+### Keyed upserts
+
+`builder.new_update().upsert_by_key(data, keys)` accepts an Arrow table, one
+record batch, one dictionary or an iterable of batches or dictionaries. The
+last input row for a key wins across batches. For tables without BLOB fields,
+the binding converts dictionary iterators in groups of 4096 rows and releases
+the Python rows as it goes. Core receives batches incrementally and periodically
+discards superseded rows. Memory still grows with the number of distinct keys.
+Omit the update projection to update all columns. An explicit empty projection
+and invalid key names are rejected before opening the input iterator.
+Use `builder.new_update(update_cols=["v"])` to derive a projected updater
+without changing subsequent operations. Both `write_row` and `upsert_by_key`
+accept dictionaries and positional rows with `get_field(index)`. A projected
+row supplies `fields` with column names. A full-width row can supply its length
+and use table order.
+
+A live BLOB supplies `new_input_stream()`. The binding validates keys and lets
+core select the winning rows before opening streams. Optional `blob_source`
+metadata can expose literal bytes or a portable URI descriptor with `uri`,
+`offset` and `length`. Inline descriptor and view columns retain their references.
+Arrow batches continue to use their existing input path.
+
 ### Prepared MERGE operations
+
+`MergePlan.normalize_on` preserves the order of key names and mappings.
+Pass `on_pairs=[("source_id", "id")]` to the matched batch executor when
+the join coalesces a source key with its target. The executor resolves aliases
+once and reuses the target Arrow arrays when evaluating each batch.
+
+Assignment maps accept source references such as `"s.price"`, target references
+such as `"t.price"`, and literals alongside typed `MergeAssignment` objects.
+Use `MergeAssignment.literal("s.price")` to store the string itself. INSERT
+assignments can only reference source columns.
+
+`MergePlan.prepare_clauses` accepts ordered pairs of a condition and a SET
+mapping or `"*"`. A missing matched spec denotes DELETE. It expands wildcards,
+skips identity assignments without dropping their conditions, fills missing
+INSERT keys from the join mapping and returns the typed actions and required
+source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core
@@ -492,6 +544,8 @@ The Python binding follows Java's batch/stream builder structure. Use
 `table.new_batch_write_builder()` for batch writes and
 `table.new_stream_write_builder().with_commit_user("ingest-job")` for streaming.
 Both create writers and committers with the same commit identity.
+`builder.commit_user()` returns that identity. The `commit.user-prefix` option
+applies to generated identities. Explicit identities are used as supplied.
 
 ```python
 from pypaimon_rust import CommitMessage
@@ -631,7 +685,9 @@ null. Batch writers permit one `prepare_commit()` call; reusable stream writers
 use `prepare_commit(wait_compaction, commit_identifier)`.
 
 `CommitMessage.written_files()` returns the file name, row count and size of
-each new data file. `added_index_count()` and `deleted_index_count()` count
+each new data file. `new_files_row_count()` totals the rows in ordinary data
+files, excluding separate BLOB, video and vector files for the same rows.
+`added_index_count()` and `deleted_index_count()` count
 the index changes in the data increment. These operations avoid copying full
 file metadata for connector summaries.
 

@@ -35,7 +35,7 @@ use arrow_array::{
     Int64Array, Int8Array, LargeBinaryArray, MapArray, RecordBatch, RecordBatchOptions,
     StringArray, StructArray, Time32MillisecondArray,
 };
-use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, NullBuffer, NullBufferBuilder, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType as ArrowDataType;
 use async_stream::try_stream;
 use async_trait::async_trait;
@@ -148,6 +148,72 @@ impl IndexedBlobReader {
             )
             .await
         }
+    }
+
+    async fn read_scalar_batch(
+        &self,
+        positions: &[usize],
+        schema: &Arc<arrow_schema::Schema>,
+    ) -> crate::Result<RecordBatch> {
+        if self.descriptor_mode
+            || positions.len() < 2
+            || positions[positions.len() - 1].saturating_sub(positions[0]) < positions.len()
+            || !positions.is_sorted_by(|a, b| a < b)
+        {
+            return build_blob_batch(schema, self.read_positions(positions).await?);
+        }
+
+        // For ordered selections with gaps, compute the final Arrow offsets up front.
+        // Each span can fill its own slots as soon as it arrives, so a slow read
+        // cannot hold up the others or keep their unselected bytes alive.
+        let mut entries = Vec::with_capacity(positions.len());
+        let mut offsets = Vec::with_capacity(positions.len() + 1);
+        let mut validity = NullBufferBuilder::new(positions.len());
+        let mut len = 0u64;
+        offsets.push(0);
+        let planned = plan_blob_reads(&self.index, positions)?;
+        for (result_index, read) in planned.into_iter().enumerate() {
+            if let PlannedBlobRead::Entry(range) = read {
+                // Validated, disjoint entries cannot exceed the file length.
+                len += range.end - range.start - BLOB_ENTRY_OVERHEAD;
+                // Don't allocate a large buffer from unverified entry lengths.
+                // Larger batches still use the existing decode-before-build path.
+                const MAX_PREALLOCATED_BYTES: u64 = 256 * 1024 * 1024;
+                if len > MAX_PREALLOCATED_BYTES {
+                    return build_blob_batch(schema, self.read_positions(positions).await?);
+                }
+                entries.push(BlobEntryRead {
+                    result_index,
+                    range,
+                });
+                validity.append_non_null();
+            } else {
+                // A placeholder is null only on the single-version Arrow path.
+                validity.append_null();
+            }
+            offsets.push(len as i64);
+        }
+
+        let mut values = vec![0u8; len as usize];
+        let mut spans = std::pin::pin!(blob_entry_spans(
+            self.reader.as_ref(),
+            entries,
+            self.blob_parallelism,
+            false,
+        ));
+        while let Some(span) = spans.try_next().await? {
+            for resolved in span {
+                let i = resolved.result_index;
+                let bytes = decode_blob_entry(resolved.entry, resolved.range, self.verify_crc)?;
+                values[offsets[i] as usize..offsets[i + 1] as usize].copy_from_slice(&bytes);
+            }
+        }
+        let column = LargeBinaryArray::new(
+            OffsetBuffer::new(offsets.into()),
+            values.into(),
+            validity.finish(),
+        );
+        scalar_blob_batch(schema, column)
     }
 
     pub(crate) async fn read_array_positions(
@@ -265,8 +331,7 @@ impl FormatFileReader for BlobFormatReader {
             while let Some(positions) = selection.next_batch(batch_size) {
                 let batch = match &field_kind {
                     Some(BlobFieldKind::Scalar) => {
-                        let values = blob_reader.read_positions(&positions).await?;
-                        build_blob_batch(&target_schema, values)?
+                        blob_reader.read_scalar_batch(&positions, &target_schema).await?
                     }
                     Some(BlobFieldKind::Array) => {
                         let values = blob_reader.read_array_positions(&positions).await?;
@@ -390,7 +455,14 @@ pub(crate) fn build_blob_batch(
         }
     }
 
-    let columns: Vec<ArrayRef> = vec![Arc::new(builder.finish())];
+    scalar_blob_batch(target_schema, builder.finish())
+}
+
+fn scalar_blob_batch(
+    target_schema: &Arc<arrow_schema::Schema>,
+    array: LargeBinaryArray,
+) -> crate::Result<RecordBatch> {
+    let columns: Vec<ArrayRef> = vec![Arc::new(array)];
     RecordBatch::try_new(target_schema.clone(), columns).map_err(|e| Error::UnexpectedError {
         message: format!("Failed to build blob RecordBatch: {e}"),
         source: Some(Box::new(e)),
@@ -803,11 +875,24 @@ async fn read_merged_blob_entries(
     entry_reads: Vec<BlobEntryRead>,
     blob_parallelism: usize,
 ) -> crate::Result<Vec<ResolvedBlobEntryRead>> {
-    let merged_reads = merge_blob_entry_reads(entry_reads);
     let resolved: Vec<Vec<ResolvedBlobEntryRead>> =
-        futures::stream::iter(merged_reads.into_iter().map(|merged_read| async move {
+        blob_entry_spans(reader, entry_reads, blob_parallelism, true)
+            .try_collect()
+            .await?;
+    Ok(resolved.into_iter().flatten().collect())
+}
+
+fn blob_entry_spans(
+    reader: &dyn FileRead,
+    entry_reads: Vec<BlobEntryRead>,
+    blob_parallelism: usize,
+    retain_entries: bool,
+) -> impl futures::Stream<Item = crate::Result<Vec<ResolvedBlobEntryRead>>> + '_ {
+    let merged_reads = merge_blob_entry_reads(entry_reads);
+    futures::stream::iter(merged_reads)
+        .map(move |merged_read| async move {
             let expected_length = merged_read.range.end - merged_read.range.start;
-            let copy_entries = expected_length > merged_read.selected_bytes;
+            let copy_entries = retain_entries && expected_length > merged_read.selected_bytes;
             let data = reader.read(merged_read.range.clone()).await?;
             if data.len() as u64 != expected_length {
                 return Err(Error::DataInvalid {
@@ -834,8 +919,8 @@ async fn read_merged_blob_entries(
                             message: "Blob entry offset exceeds usize".to_string(),
                             source: Some(Box::new(e)),
                         })?;
-                    // Bytes::slice keeps the complete merged response alive. Copy entries from a
-                    // gapped span so unselected bytes can be released as soon as this read resolves.
+                    // Only retain compact copies when the consumer holds entries across spans.
+                    // The Arrow writer consumes each span before polling the next response.
                     let entry = if copy_entries {
                         Bytes::copy_from_slice(&data[start..end])
                     } else {
@@ -848,11 +933,8 @@ async fn read_merged_blob_entries(
                     })
                 })
                 .collect::<crate::Result<Vec<_>>>()
-        }))
+        })
         .buffer_unordered(blob_parallelism)
-        .try_collect()
-        .await?;
-    Ok(resolved.into_iter().flatten().collect())
 }
 
 fn collect_blob_read_values(
@@ -4017,6 +4099,245 @@ mod tests {
                 .map(|read| read.range.end - read.range.start)
                 .sum::<u64>(),
             128 * entry_length
+        );
+    }
+
+    #[tokio::test]
+    async fn scalar_batch_releases_each_span_before_fetching_the_next() {
+        use blob_test_utils::BlobFixtureValue::{Null, Placeholder, Value};
+
+        struct ReusableBuffer(Bytes);
+
+        #[async_trait]
+        impl FileRead for ReusableBuffer {
+            async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+                assert!(self.0.is_unique(), "previous BLOB span still retained");
+                Ok(self.0.slice(range.start as usize..range.end as usize))
+            }
+        }
+
+        // The first gap exceeds the amplification limit. The second one fits.
+        let bytes = blob_test_utils::build_blob_file_bytes_with_values(&[
+            Value(b"a"),
+            Null,
+            Placeholder,
+            Value(&[1; 512]),
+            Value(b"b"),
+            Value(b"skip"),
+            Value(b""),
+            Null,
+        ]);
+        let size = bytes.len() as u64;
+        let rows = vec![
+            RowRange::new(0, 2),
+            RowRange::new(4, 4),
+            RowRange::new(6, 7),
+        ];
+        let fields = [DataField::new(
+            0,
+            "image".to_string(),
+            DataType::Blob(BlobType::new()),
+        )];
+        let batches = BlobFormatReader::new(String::new(), false)
+            .with_blob_parallelism(1)
+            .read_batch_stream(
+                Box::new(ReusableBuffer(Bytes::from(bytes))),
+                size,
+                &fields,
+                None,
+                None,
+                Some(rows),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            collect_binary_values(&batches[0]),
+            vec![
+                Some(vec![b'a']),
+                None,
+                None,
+                Some(vec![b'b']),
+                Some(vec![]),
+                None
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn sparse_scalar_batch_falls_back_before_allocating_large_unverified_payloads() {
+        #[derive(Debug)]
+        struct ShortRead;
+
+        #[async_trait]
+        impl FileRead for ShortRead {
+            async fn read(&self, _range: Range<u64>) -> crate::Result<Bytes> {
+                Ok(Bytes::new())
+            }
+        }
+
+        let end = isize::MAX as u64 + 8;
+        let reader = IndexedBlobReader {
+            reader: Box::new(ShortRead),
+            index: Arc::new(BlobFileIndex {
+                entries: vec![
+                    BlobEntry::Value(4..end),
+                    BlobEntry::Null,
+                    BlobEntry::Value(end + 16..end + 17),
+                ],
+            }),
+            descriptor_mode: false,
+            file_path: String::new(),
+            blob_parallelism: 1,
+            verify_crc: true,
+        };
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "image".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        assert_data_invalid(
+            reader
+                .read_scalar_batch(&[0, 2], &schema)
+                .await
+                .unwrap_err(),
+            "Short read for merged Blob range",
+        );
+    }
+
+    #[tokio::test]
+    async fn sparse_scalar_batch_preserves_offsets_when_last_span_finishes_first() {
+        #[derive(Debug)]
+        struct Reversed {
+            data: Bytes,
+            done: tokio::sync::Notify,
+            fail: bool,
+        }
+
+        #[async_trait]
+        impl FileRead for Reversed {
+            async fn read(&self, range: Range<u64>) -> crate::Result<Bytes> {
+                if range.start == 0 {
+                    self.done.notified().await;
+                } else {
+                    self.done.notify_one();
+                    if self.fail {
+                        return Ok(Bytes::new());
+                    }
+                }
+                Ok(self.data.slice(range.start as usize..range.end as usize))
+            }
+        }
+
+        let bytes = Bytes::from(blob_test_utils::build_blob_file_bytes(&[
+            Some(b"one"),
+            Some(&[0; 512]),
+            Some(b"second"),
+        ]));
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "image".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        let mut reader = IndexedBlobReader::open_with_parallelism(
+            Box::new(BytesFileRead(bytes.clone())),
+            bytes.len() as u64,
+            String::new(),
+            false,
+            2,
+        )
+        .await
+        .unwrap();
+        for fail in [false, true] {
+            reader.reader = Box::new(Reversed {
+                data: bytes.clone(),
+                done: tokio::sync::Notify::new(),
+                fail,
+            });
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                reader.read_scalar_batch(&[0, 2], &schema),
+            )
+            .await
+            .expect("spans must be polled concurrently");
+            if fail {
+                assert_data_invalid(result.unwrap_err(), "Short read for merged Blob range");
+            } else {
+                assert_eq!(
+                    collect_binary_values(&result.unwrap()),
+                    vec![Some(b"one".to_vec()), Some(b"second".to_vec())]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sparse_scalar_batch_checks_entries_and_keeps_repeated_positions() {
+        let schema = build_target_arrow_schema(&[DataField::new(
+            0,
+            "image".to_string(),
+            DataType::Blob(BlobType::new()),
+        )])
+        .unwrap();
+        let mut bytes =
+            blob_test_utils::build_blob_file_bytes(&[Some(b"a"), Some(b"b"), Some(b"c")]);
+        let mut reader = IndexedBlobReader::open(
+            Box::new(BytesFileRead(Bytes::copy_from_slice(&bytes))),
+            bytes.len() as u64,
+            String::new(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let batch = reader.read_scalar_batch(&[2, 0, 2], &schema).await.unwrap();
+        assert_eq!(
+            collect_binary_values(&batch),
+            vec![Some(vec![b'c']), Some(vec![b'a']), Some(vec![b'c'])]
+        );
+        assert_data_invalid(
+            reader
+                .read_scalar_batch(&[0, 3], &schema)
+                .await
+                .unwrap_err(),
+            "out-of-range",
+        );
+
+        let positions = [0, 2];
+        bytes[BLOB_INLINE_HEADER_SIZE as usize] ^= 1;
+        reader.reader = Box::new(BytesFileRead(Bytes::copy_from_slice(&bytes)));
+        assert_data_invalid(
+            reader
+                .read_scalar_batch(&positions, &schema)
+                .await
+                .unwrap_err(),
+            "CRC32 mismatch",
+        );
+        reader.verify_crc = false;
+        reader.read_scalar_batch(&positions, &schema).await.unwrap();
+        bytes[BLOB_INLINE_HEADER_SIZE as usize + 1] ^= 1;
+        reader.reader = Box::new(BytesFileRead(bytes.into()));
+        assert_data_invalid(
+            reader
+                .read_scalar_batch(&positions, &schema)
+                .await
+                .unwrap_err(),
+            "length mismatch",
+        );
+
+        let end = 3 * (BLOB_ENTRY_OVERHEAD + 1);
+        reader.reader = Box::new(SparseFileRead::new(vec![(0..end, Bytes::new())]));
+        assert_data_invalid(
+            reader
+                .read_scalar_batch(&positions, &schema)
+                .await
+                .unwrap_err(),
+            "Short read for merged Blob range",
         );
     }
 

@@ -45,7 +45,7 @@ impl PyHybridSearchWeightedResult {
     #[new]
     #[pyo3(signature = (result, weight=1.0))]
     fn new(result: &PyGlobalIndexResult, weight: f32) -> PyResult<Self> {
-        HybridSearchWeightedResult::new(result.inner.clone(), weight)
+        HybridSearchWeightedResult::new(result.current(Some(0.0))?.into_owned(), weight)
             .map(|inner| Self { inner })
             .map_err(to_py_err)
     }
@@ -230,7 +230,7 @@ pub struct PyHybridSearchRouteResult {
 impl PyHybridSearchRouteResult {
     #[new]
     fn new(route: &PyHybridSearchRoute, result: &PyGlobalIndexResult) -> PyResult<Self> {
-        HybridSearchRouteResult::new(route.inner.clone(), result.inner.clone())
+        HybridSearchRouteResult::new(route.inner.clone(), result.current(None)?.into_owned())
             .map(|inner| Self { inner })
             .map_err(to_py_err)
     }
@@ -412,7 +412,7 @@ impl PyHybridSearchBuilder {
         result: &PyGlobalIndexResult,
     ) -> PyResult<PyHybridSearchRouteResult> {
         self.builder()
-            .to_route_result(&route_builder.inner, result.inner.clone())
+            .to_route_result(&route_builder.inner, result.current(None)?.into_owned())
             .map(|inner| PyHybridSearchRouteResult { inner })
             .map_err(to_py_err)
     }

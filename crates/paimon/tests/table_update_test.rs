@@ -1345,26 +1345,19 @@ async fn row_id_update_rejects_invalid_casts_without_writing_nulls() {
 }
 
 #[tokio::test]
-async fn empty_update_type_means_all_columns_for_upsert_only() {
+async fn empty_update_type_rejects_upsert_and_row_id_updates() {
     let table = evolution_table().await;
     seed(&table).await;
     let mut update = table.new_write_builder().new_update().unwrap();
     update.with_update_type(vec![]).unwrap();
-    let messages = update
-        .upsert_by_arrow_with_key(
-            vec![batch(&[
-                ("id", vec![1]),
-                ("value", vec![11]),
-                ("score", vec![101]),
-            ])],
-            vec!["id".into()],
-        )
+    let error = update
+        .upsert_by_arrow_with_key(vec![batch(&[("id", vec![1])])], vec!["id".into()])
         .await
-        .unwrap();
-    commit(&table, messages).await;
+        .unwrap_err();
+    assert!(error.to_string().contains("column_names cannot be empty"));
     assert_eq!(
         read_rows(&table).await,
-        vec![vec![1, 11, 101], vec![2, 20, 200], vec![3, 30, 300]]
+        vec![vec![1, 10, 100], vec![2, 20, 200], vec![3, 30, 300]]
     );
     assert!(update
         .update_by_arrow_with_row_id(vec![matched(vec![0], &[("value", vec![12])])])

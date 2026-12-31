@@ -37,6 +37,8 @@ use crate::error::to_py_err;
 #[pyclass(name = "MergeBatchExecution", module = "pypaimon_rust")]
 pub struct PyMergeBatchExecution {
     input_schema: SchemaRef,
+    matched_input: Option<MatchedInput>,
+    row_id_index: Option<usize>,
     output_schema: SchemaRef,
     target_schema: SchemaRef,
     matched: Vec<WhenMatched>,
@@ -46,37 +48,87 @@ pub struct PyMergeBatchExecution {
     execution: Mutex<()>,
 }
 
-fn matched_schema(schema: SchemaRef) -> PyResult<SchemaRef> {
-    if schema.column_with_name("_ROW_ID").is_some() {
-        if schema.column_with_name("t._ROW_ID").is_some() {
-            return Err(PyValueError::new_err(
-                "Matched MERGE input has ambiguous _ROW_ID and t._ROW_ID fields",
-            ));
-        }
-        return Ok(schema);
-    }
-    let index = schema.index_of("t._ROW_ID").map_err(|error| {
-        PyValueError::new_err(format!("Matched MERGE batch needs t._ROW_ID: {error}"))
-    })?;
-    let mut fields = schema.fields().to_vec();
-    fields.push(Arc::new(
-        fields[index].as_ref().clone().with_name("_ROW_ID"),
-    ));
-    Ok(Arc::new(Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    )))
+/// Arrow joins may coalesce ON keys. Resolve source aliases and the action
+/// row ID once at compilation, then reuse the input arrays across batches.
+struct MatchedInput {
+    schema: SchemaRef,
+    indices: Vec<usize>,
 }
 
-fn row_ids(batch: RecordBatch) -> PyResult<RecordBatch> {
-    let schema = matched_schema(batch.schema())?;
-    if schema.fields().len() == batch.num_columns() {
-        return Ok(batch);
+fn unique_row_id(schema: &Schema, name: &str) -> PyResult<Option<usize>> {
+    let mut matches = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| field.name() == name);
+    let index = matches.next().map(|(index, _)| index);
+    if matches.next().is_some() {
+        return Err(PyValueError::new_err(format!(
+            "Matched MERGE has ambiguous row ID field {name}"
+        )));
     }
-    let index = batch.schema().index_of("t._ROW_ID").unwrap();
-    let mut columns = batch.columns().to_vec();
-    columns.push(batch.column(index).clone());
-    RecordBatch::try_new(schema, columns).map_err(|error| PyValueError::new_err(error.to_string()))
+    Ok(index)
+}
+
+impl MatchedInput {
+    fn new(schema: &Schema, on_pairs: Vec<(String, String)>, row_id: &str) -> PyResult<Self> {
+        let mut fields = schema.fields().to_vec();
+        let mut indices: Vec<_> = (0..fields.len()).collect();
+        for (source, target) in on_pairs {
+            let Ok(index) = schema.index_of(&format!("t.{target}")) else {
+                continue;
+            };
+            let alias = format!("s.{source}");
+            let field = Arc::new(schema.field(index).clone().with_name(&alias));
+            if let Some(existing) = fields.iter().position(|f| f.name() == &alias) {
+                fields[existing] = field;
+                indices[existing] = index;
+            } else {
+                fields.push(field);
+                indices.push(index);
+            }
+        }
+        let qualified = format!("t.{row_id}");
+        let canonical = unique_row_id(schema, "_ROW_ID")?;
+        let target = unique_row_id(schema, &qualified)?;
+        let index = match (canonical, target) {
+            (Some(index), None) if row_id == "_ROW_ID" => index,
+            (None, Some(index)) => index,
+            (None, None) => {
+                return Err(PyValueError::new_err(format!(
+                    "Matched MERGE batch needs {qualified}"
+                )))
+            }
+            _ => {
+                return Err(PyValueError::new_err(format!(
+                    "Matched MERGE input has ambiguous _ROW_ID and {qualified} fields"
+                )))
+            }
+        };
+        if schema.field(index).data_type() != &DataType::Int64 {
+            return Err(PyValueError::new_err(
+                "Matched MERGE input needs an Int64 _ROW_ID",
+            ));
+        }
+        if canonical.is_none() {
+            fields.push(Arc::new(schema.field(index).clone().with_name("_ROW_ID")));
+            indices.push(index);
+        }
+        Ok(Self {
+            schema: Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            indices,
+        })
+    }
+
+    fn project(&self, batch: RecordBatch) -> PyResult<RecordBatch> {
+        let columns = self
+            .indices
+            .iter()
+            .map(|i| batch.column(*i).clone())
+            .collect();
+        RecordBatch::try_new(self.schema.clone(), columns)
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
 }
 
 impl PyMergeBatchExecution {
@@ -86,28 +138,36 @@ impl PyMergeBatchExecution {
         output_schema: SchemaRef,
         clauses: &Bound<'_, PyAny>,
         output: MergeActionOutput,
+        on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
-        if output != MergeActionOutput::Inserts {
-            let row_id = output_schema.field_with_name("_ROW_ID").map_err(|_| {
-                PyValueError::new_err("Matched MERGE output needs an Int64 _ROW_ID field")
-            })?;
-            if row_id.data_type() != &DataType::Int64 {
-                return Err(PyValueError::new_err(
-                    "Matched MERGE output needs an Int64 _ROW_ID field",
-                ));
-            }
-        }
-        let condition_schema = if output == MergeActionOutput::Inserts {
-            input_schema.clone()
+        // Resolve the physical row ID once. Keep the original joined field visible to
+        // conditions and callbacks and expose the canonical action ID only to Core.
+        let (row_id_index, matched_input) = if output == MergeActionOutput::Inserts {
+            (None, None)
         } else {
-            matched_schema(input_schema.clone())?
+            let row_id = output_schema
+                .column_with_name("_ROW_ID")
+                .map(|(_, field)| field)
+                .or_else(|| output_schema.fields().first().map(AsRef::as_ref))
+                .filter(|field| field.data_type() == &DataType::Int64)
+                .ok_or_else(|| {
+                    PyValueError::new_err("Matched MERGE output needs an Int64 _ROW_ID or alias")
+                })?;
+            (
+                unique_row_id(&output_schema, row_id.name())?,
+                Some(MatchedInput::new(&input_schema, on_pairs, row_id.name())?),
+            )
         };
+        let condition_schema = matched_input
+            .as_ref()
+            .map_or_else(|| input_schema.clone(), |input| input.schema.clone());
         let target_schema = Arc::new(Schema::new_with_metadata(
             output_schema
                 .fields()
                 .iter()
-                .filter(|field| output == MergeActionOutput::Inserts || field.name() != "_ROW_ID")
-                .cloned()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != row_id_index)
+                .map(|(_, field)| field.clone())
                 .collect::<Vec<_>>(),
             output_schema.metadata().clone(),
         ));
@@ -169,6 +229,8 @@ impl PyMergeBatchExecution {
         .map_err(to_py_err)?;
         Ok(Self {
             input_schema,
+            matched_input,
+            row_id_index,
             output_schema,
             target_schema,
             matched,
@@ -183,11 +245,13 @@ impl PyMergeBatchExecution {
 #[pymethods]
 impl PyMergeBatchExecution {
     #[staticmethod]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new()))]
     fn for_matched(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
+        on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
         Self::compile(
             py,
@@ -195,15 +259,18 @@ impl PyMergeBatchExecution {
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_matched,
             MergeActionOutput::All,
+            on_pairs,
         )
     }
 
     #[staticmethod]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new()))]
     fn for_updates(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
+        on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
         Self::compile(
             py,
@@ -211,23 +278,39 @@ impl PyMergeBatchExecution {
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_matched,
             MergeActionOutput::Updates,
+            on_pairs,
         )
     }
 
     #[staticmethod]
+    #[pyo3(signature = (input_schema, when_matched, *, output_schema=None, on_pairs=Vec::new()))]
     fn for_deletes(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
+        output_schema: Option<&Bound<'_, PyAny>>,
+        on_pairs: Vec<(String, String)>,
     ) -> PyResult<Self> {
         let input_schema = Arc::new(Schema::from_pyarrow_bound(input_schema)?);
-        let output_schema = Arc::new(crate::merge_plan::matched_output_schema(Vec::new()));
+        let output_schema = Arc::new(match output_schema {
+            Some(schema) => {
+                let schema = Schema::from_pyarrow_bound(schema)?;
+                if schema.fields().len() != 1 {
+                    return Err(PyValueError::new_err(
+                        "MERGE deletes return only the row ID",
+                    ));
+                }
+                schema
+            }
+            None => crate::merge_plan::matched_output_schema(Vec::new()),
+        });
         Self::compile(
             py,
             input_schema,
             output_schema,
             when_matched,
             MergeActionOutput::Deletes,
+            on_pairs,
         )
     }
 
@@ -244,6 +327,7 @@ impl PyMergeBatchExecution {
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_not_matched,
             MergeActionOutput::Inserts,
+            Vec::new(),
         )
     }
 
@@ -267,13 +351,15 @@ impl PyMergeBatchExecution {
         if batches.is_empty() {
             batches.push(RecordBatch::new_empty(self.input_schema.clone()));
         }
-        let (matched, unmatched) = if self.output == MergeActionOutput::Inserts {
-            (Vec::new(), batches)
-        } else {
-            (
-                batches.into_iter().map(row_ids).collect::<PyResult<_>>()?,
+        let (matched, unmatched) = match &self.matched_input {
+            Some(input) => (
+                batches
+                    .into_iter()
+                    .map(|batch| input.project(batch))
+                    .collect::<PyResult<_>>()?,
                 Vec::new(),
-            )
+            ),
+            None => (Vec::new(), batches),
         };
         let (result, callback_error) = py.detach(|| {
             // Cached operators may be called by multiple Python threads. Take
@@ -319,8 +405,16 @@ impl PyMergeBatchExecution {
                     .output_schema
                     .fields()
                     .iter()
-                    .map(|field| {
-                        batch.column_by_name(field.name()).cloned().ok_or_else(|| {
+                    .enumerate()
+                    .map(|(index, field)| {
+                        let name = if self.output != MergeActionOutput::Deletes
+                            && self.row_id_index == Some(index)
+                        {
+                            "_ROW_ID"
+                        } else {
+                            field.name()
+                        };
+                        batch.column_by_name(name).cloned().ok_or_else(|| {
                             PyValueError::new_err(format!(
                                 "Missing MERGE output column {}",
                                 field.name()

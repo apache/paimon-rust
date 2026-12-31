@@ -15,13 +15,40 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, TypeVar, Union
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TypeVar, Union, overload
 
 import pyarrow
 
 from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
+
+class WindowIndex:
+    """Row IDs in group order, with the absolute position of each group's first row."""
+    def __init__(self, row_ids: pyarrow.Int64Array, group_starts: pyarrow.Int64Array) -> None: ...
+    def select(
+        self, anchors: Sequence[int], offsets: Sequence[int], *, padding: str = "edge"
+    ) -> "WindowSelection":
+        """Apply offsets to absolute anchor positions without crossing group boundaries.
+
+        Out-of-bounds offsets repeat the endpoint for "edge" or yield null indices for "constant".
+        """
+        ...
+
+class WindowSelection:
+    """One fixed-size list per anchor, preserving offset order and duplicates."""
+    @property
+    def row_ids(self) -> pyarrow.Int64Array:
+        """Distinct IDs to read in first-seen order."""
+        ...
+    @property
+    def indices(self) -> pyarrow.FixedSizeListArray:
+        """Positions in row_ids, with nulls for constant padding."""
+        ...
+    @property
+    def is_pad(self) -> pyarrow.FixedSizeListArray:
+        """True for each out-of-bounds offset, including repeated endpoints."""
+        ...
 
 def rebatch(batches: Iterable[pyarrow.RecordBatch], batch_size: int) -> Iterator[pyarrow.RecordBatch]:
     """Preserve row order and emit up to batch_size rows, respecting Arrow offset limits."""
@@ -114,7 +141,7 @@ class VideoFormatWriter:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
 
-def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple]: ...
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
     """Build an Arrow schema with the nullability declared in Paimon field JSON."""
@@ -130,12 +157,19 @@ def cast_array_for_schema_evolution(
     """Cast historical Paimon types (JSON) using the core table-reader rules."""
     ...
 
+def variant_to_pylist(column: pyarrow.Array, fields: Sequence[str]) -> List[Optional[Dict[str, Any]]]:
+    """Project literal top-level field names, preserving absent fields and SQL nulls."""
+    ...
+
 def variant_get_numeric_fields(
     column: pyarrow.Array, fields: Sequence[str]
 ) -> pyarrow.FixedSizeListArray:
     """Extract literal top-level numeric fields as float32 in the requested order."""
     ...
 
+@overload
+def variant_get(column: pyarrow.Array, path: Mapping[str, pyarrow.DataType]) -> Dict[str, pyarrow.Array]: ...
+@overload
 def variant_get(
     column: pyarrow.Array, path: str, data_type: pyarrow.DataType
 ) -> pyarrow.Array:
@@ -148,4 +182,13 @@ def variant_get(
     Missing paths, VARIANT nulls and SQL nulls return nulls. Type mismatches
     raise TypeError; malformed input and numeric overflow raise ValueError.
     """
+    ...
+
+def variant_set(column: pyarrow.StructArray, updates: dict[str, pyarrow.Array]) -> pyarrow.StructArray:
+    """Replace paths or insert final object keys. A length-one array broadcasts."""
+    ...
+
+def variant_replace(column: pyarrow.StructArray, updates: dict[str, pyarrow.Array], *,
+                    strict: bool = False) -> pyarrow.StructArray:
+    """Replace exact existing paths. A length-one array broadcasts."""
     ...

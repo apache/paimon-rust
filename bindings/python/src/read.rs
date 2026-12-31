@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::global_index_result::PyGlobalIndexResult;
+use crate::table::{Origin, PyTable};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +51,8 @@ use crate::snapshot::PySnapshot;
 pub(crate) mod blob_descriptors;
 mod plan_distribution;
 pub(crate) mod plan_summary;
+mod range_distribution;
+pub(crate) use range_distribution::PyRangeGroup;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -133,14 +136,38 @@ pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSpli
     Ok(out)
 }
 
+type LookupPickle = (Py<PyAny>, (Py<PyTable>, Py<PyBytes>));
+
 #[pyclass(name = "IndexedLookup", module = "pypaimon_rust")]
 pub struct PyIndexedLookup {
     inner: paimon::table::IndexedLookup,
-    table: Arc<Table>,
+    table: Py<PyTable>,
 }
 
 #[pymethods]
 impl PyIndexedLookup {
+    #[staticmethod]
+    fn _restore(py: Python<'_>, table: Py<PyTable>, state: &[u8]) -> PyResult<Self> {
+        let source = table.borrow(py).native()?.clone();
+        let inner = crate::catalog::execute(
+            py,
+            paimon::table::IndexedLookup::deserialize(&source, state),
+        )?;
+        Ok(Self { inner, table })
+    }
+
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<LookupPickle> {
+        let lookup = slf.borrow();
+        let bytes = lookup.inner.serialize().map_err(to_py_err)?;
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (
+                lookup.table.clone_ref(slf.py()),
+                PyBytes::new(slf.py(), &bytes).unbind(),
+            ),
+        ))
+    }
+
     fn snapshot(&self) -> PySnapshot {
         PySnapshot::new(self.inner.snapshot().clone())
     }
@@ -167,15 +194,17 @@ impl PyIndexedLookup {
                 .map(|key| crate::predicate::py_to_datum(&key?, data_type))
                 .collect::<PyResult<Vec<_>>>()?
         };
+        let table = self.table.borrow(py).native()?.clone();
         crate::catalog::execute(py, async {
             let plan = self.inner.plan(values).await?;
-            PyPlan::capture(&self.table, plan).await
+            PyPlan::capture(&table, plan).await
         })
     }
 }
 
 #[pyclass(name = "ReadBuilder", module = "pypaimon_rust")]
 pub struct PyReadBuilder {
+    origin: Arc<Origin>,
     update_read: bool,
     full_scan: bool,
     snapshot: Option<ReadSnapshot>,
@@ -201,9 +230,15 @@ impl PyReadBuilder {
         Ok(())
     }
 
-    pub fn new(table: Arc<Table>) -> Self {
+    #[cfg(test)]
+    fn new(table: Arc<Table>) -> Self {
+        Self::with_origin(table, Arc::new(Origin::Path(HashMap::new())))
+    }
+
+    pub(crate) fn with_origin(table: Arc<Table>, origin: Arc<Origin>) -> Self {
         Self {
             table,
+            origin,
             snapshot: None,
             full_scan: false,
             update_read: false,
@@ -250,7 +285,11 @@ impl PyReadBuilder {
     /// (may do IO) so `with_filter` later validates against the travelled
     /// schema. A selector that resolves to no snapshot raises from batch scans
     /// only; stream scans resolve their start from `scan.mode`.
-    pub fn from_options(table: Arc<Table>, opts: HashMap<String, String>) -> PyResult<Self> {
+    pub(crate) fn from_options(
+        table: Arc<Table>,
+        origin: Arc<Origin>,
+        opts: HashMap<String, String>,
+    ) -> PyResult<Self> {
         // Reject conflicting time-travel selectors here. The core swallows the
         // conflict error via its Java-parity silent fallback, so the batch scan
         // check would otherwise misattribute the failure to a single selector.
@@ -272,7 +311,7 @@ impl PyReadBuilder {
         let traveled = rt
             .block_on(async { table.copy_with_time_travel(opts).await })
             .map_err(to_py_err)?;
-        Ok(Self::new(Arc::new(traveled)))
+        Ok(Self::with_origin(Arc::new(traveled), origin))
     }
 
     /// Raise if the table's time-travel selector resolves to no snapshot. A
@@ -345,7 +384,7 @@ impl PyReadBuilder {
         Ok(slf)
     }
 
-    /// Validate and plan exact scalar lookups against the same captured head.
+    /// Validate coverage once and capture the index for local or distributed reads.
     fn new_indexed_lookup(&self, py: Python<'_>, key: &str) -> PyResult<PyIndexedLookup> {
         self.ensure_snapshot_only()?;
         let mut builder = self.table.new_read_builder();
@@ -354,7 +393,10 @@ impl PyReadBuilder {
         }
         Ok(PyIndexedLookup {
             inner: crate::catalog::execute(py, builder.new_indexed_lookup(key))?,
-            table: self.table.clone(),
+            table: Py::new(
+                py,
+                PyTable::from_native(self.table.clone(), self.origin.clone()),
+            )?,
         })
     }
 
@@ -957,7 +999,7 @@ impl PyTableScan {
         mut slf: PyRefMut<'py, Self>,
         result: PyRef<'py, PyGlobalIndexResult>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let result = result.inner.clone();
+        let result = result.current(None)?.into_owned();
         if let Some(incremental) = slf.incremental_scan {
             slf.core_incremental_scan(
                 incremental.start_snapshot_id,
@@ -1564,6 +1606,14 @@ impl PyRecordBatchReader {
         }
     }
 
+    pub(crate) fn project_columns(&mut self, columns: Vec<(String, Vec<String>)>) -> PyResult<()> {
+        let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
+        let schema = project_schema(&self.schema, &columns).map_err(error)?;
+        self.map_batches(schema, move |batch, output| {
+            project_batch(&batch, &columns, output).map_err(error)
+        })
+    }
+
     fn map_batches(
         &mut self,
         schema: SchemaRef,
@@ -1674,12 +1724,7 @@ impl PyRecordBatchReader {
         mut slf: PyRefMut<'py, Self>,
         columns: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let columns = projection_columns(columns)?;
-        let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
-        let schema = project_schema(&slf.schema, &columns).map_err(error)?;
-        slf.map_batches(schema, move |batch, output| {
-            project_batch(&batch, &columns, output).map_err(error)
-        })?;
+        slf.project_columns(projection_columns(columns)?)?;
         Ok(slf)
     }
 
@@ -1899,6 +1944,18 @@ impl PyPlan {
         })
     }
 
+    /// Split two live plans into matching half-open ranges on their join keys.
+    fn group_by_range(
+        &self,
+        py: Python<'_>,
+        right: &Self,
+        left_key: &str,
+        right_key: &str,
+        count: usize,
+    ) -> PyResult<Vec<PyRangeGroup>> {
+        range_distribution::group(py, self, right, left_key, right_key, count)
+    }
+
     /// Return the inclusive (min, max) for each split in plan order, or None if unknown.
     fn split_min_max<'py>(&self, py: Python<'py>, column: &str) -> PyResult<PySplitMinMax<'py>> {
         let table = self
@@ -1923,6 +1980,19 @@ impl PyPlan {
                 Ok(plan_summary::bound_value(py, lo)?.zip(plan_summary::bound_value(py, hi)?))
             })
             .collect()
+    }
+
+    /// True if planning actually used a scalar global index.
+    fn used_global_index(&self) -> bool {
+        self.inner.used_global_index()
+    }
+
+    /// Whether any split carries row filters or column masks.
+    fn has_query_auth_rules(&self) -> bool {
+        self.inner
+            .splits()
+            .iter()
+            .any(|split| split.has_query_auth_rules())
     }
 
     /// Summarize the current slice without exporting individual splits or files.

@@ -20,7 +20,8 @@ use std::time::Instant;
 
 use super::full_text_index_build_builder::FullTextIndexBuildBuilder;
 use super::global_index_build_common::{
-    resolve_index_fields, GlobalIndexBuildView, IndexBuildRead, IndexColumns,
+    commit_index_changes, ensure_index_head, resolve_index_fields, GlobalIndexBuildView,
+    IndexBuildRead, IndexColumns,
 };
 use super::global_index_build_plan::{GlobalIndexBuildPlan, GlobalIndexBuildShard};
 use super::global_index_types::{
@@ -32,7 +33,7 @@ use super::vindex_index_build_builder::timing::{
     vector_index_build_timing_enabled, VectorIndexBuildTiming,
 };
 use super::vindex_index_build_builder::VindexIndexBuildBuilder;
-use super::{CommitMessage, Table, TableCommit};
+use super::{CommitMessage, Table};
 use crate::spec::{CoreOptions, Predicate};
 use crate::{Error, Result};
 
@@ -51,15 +52,13 @@ pub struct GlobalIndexBuildBuilder<'a> {
 }
 
 struct PreparedBuild {
-    snapshot_id: Option<i64>,
     messages: Vec<CommitMessage>,
     vector_timings: Vec<VectorIndexBuildTiming>,
 }
 
-impl From<(Option<i64>, Vec<CommitMessage>)> for PreparedBuild {
-    fn from((snapshot_id, messages): (Option<i64>, Vec<CommitMessage>)) -> Self {
+impl From<Vec<CommitMessage>> for PreparedBuild {
+    fn from(messages: Vec<CommitMessage>) -> Self {
         Self {
-            snapshot_id,
             messages,
             vector_timings: vec![],
         }
@@ -191,6 +190,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     /// The plan owns its snapshot, schema and build options. Workers execute a
     /// shard rather than replanning the table or publishing its commit messages.
     pub async fn plan(&self) -> Result<GlobalIndexBuildPlan> {
+        ensure_index_head(self.table)?;
         let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
         let index_type = normalize_global_index_type(self.index_type.trim()).ok_or_else(|| {
@@ -240,7 +240,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             .collect())
     }
 
-    /// Prepare and commit, rejecting changes to the snapshot used for the build.
+    /// Prepare once and commit against the latest compatible sources.
     pub async fn execute(&self) -> Result<usize> {
         let prepared = self.prepare().await?;
         if prepared.messages.is_empty() {
@@ -252,17 +252,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             .map(|message| message.new_index_files.len())
             .sum();
         let commit_start = vector_index_build_timing_enabled().then(Instant::now);
-        TableCommit::new(
-            self.table.clone(),
-            format!("global-index-create-{}", uuid::Uuid::new_v4()),
-        )
-        .commit_if_latest_snapshot(
-            prepared.messages,
-            prepared
-                .snapshot_id
-                .expect("nonempty index build has a snapshot"),
-        )
-        .await?;
+        commit_index_changes(self.table, prepared.messages).await?;
         if let Some(start) = commit_start {
             let elapsed = start.elapsed();
             for timing in prepared.vector_timings {
@@ -277,6 +267,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     async fn centroid_builder(
         &self,
     ) -> Result<(VindexIndexBuildBuilder<'a>, &'a crate::spec::DataField)> {
+        ensure_index_head(self.table)?;
         let read = IndexBuildRead::authorize(self.table).await?;
         self.table.ensure_not_branch_reference_for_write()?;
         super::write_builder::ensure_table_write_authorized(self.table)?;
@@ -305,7 +296,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
         let (builder, field) = self.centroid_builder().await?;
         let snapshot = self.table.snapshot_manager().get_latest_snapshot().await?;
         let (messages, count) = builder.prepare_centroid_append(field, snapshot).await?;
-        self.commit_centroid_change("add-shards", messages).await?;
+        commit_index_changes(self.table, messages).await?;
         Ok(count)
     }
 
@@ -314,7 +305,7 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     pub async fn add_fields(&self) -> Result<usize> {
         let (builder, field) = self.centroid_builder().await?;
         let (messages, count) = builder.prepare_centroid_fields(field, true).await?;
-        self.commit_centroid_change("add-fields", messages).await?;
+        commit_index_changes(self.table, messages).await?;
         Ok(count)
     }
 
@@ -323,27 +314,12 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
     pub async fn drop_fields(&self) -> Result<usize> {
         let (builder, field) = self.centroid_builder().await?;
         let (messages, count) = builder.prepare_centroid_fields(field, false).await?;
-        self.commit_centroid_change("drop-fields", messages).await?;
+        commit_index_changes(self.table, messages).await?;
         Ok(count)
     }
 
-    async fn commit_centroid_change(
-        &self,
-        action: &str,
-        messages: Vec<CommitMessage>,
-    ) -> Result<()> {
-        if !messages.is_empty() {
-            TableCommit::new(
-                self.table.clone(),
-                format!("global-index-{action}-{}", uuid::Uuid::new_v4()),
-            )
-            .commit(messages)
-            .await?;
-        }
-        Ok(())
-    }
-
     async fn prepare(&self) -> Result<PreparedBuild> {
+        ensure_index_head(self.table)?;
         self.prepare_with_view(None).await
     }
 
@@ -406,9 +382,8 @@ impl<'a> GlobalIndexBuildBuilder<'a> {
             .with_options(self.options.clone());
         builder.partition_filter = self.partition_filter.clone();
         builder.read = read;
-        let (snapshot_id, messages, vector_timings) = builder.prepare().await?;
+        let (messages, vector_timings) = builder.prepare().await?;
         Ok(PreparedBuild {
-            snapshot_id,
             messages,
             vector_timings,
         })
@@ -444,6 +419,32 @@ mod tests {
             TableSchema::new(0, &schema),
             None,
         )
+    }
+
+    #[tokio::test]
+    async fn index_changes_reject_historical_and_partial_views_before_planning() {
+        for (key, value) in [
+            ("scan.snapshot-id", "1"),
+            ("scan.tag-name", "original"),
+            ("incremental-between", "1,2"),
+            ("scan.mode", "latest-delta"),
+        ] {
+            let table =
+                empty_table().copy_with_options(HashMap::from([(key.into(), value.into())]));
+            let mut build = table.new_global_index_build_builder();
+            build.with_index_column("id");
+            let mut drop = table.new_global_index_drop_builder();
+            drop.with_index_column("id").with_dry_run(true);
+            for error in [
+                build.build().await.unwrap_err(),
+                build.plan().await.unwrap_err(),
+                build.execute().await.unwrap_err(),
+                drop.build().await.unwrap_err(),
+                drop.execute().await.unwrap_err(),
+            ] {
+                assert!(error.to_string().contains("branch head"), "{key}: {error}");
+            }
+        }
     }
 
     #[tokio::test]

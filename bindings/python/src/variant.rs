@@ -23,26 +23,52 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyMapping};
 
 use crate::error::to_py_err;
 
-/// Extract a path with PyPaimon's exact Arrow type semantics, without casts.
+mod projection;
+
+/// Extract one exact path or a mapping of paths to requested Arrow types.
 #[pyfunction]
+#[pyo3(signature=(column,path,data_type=None))]
 fn variant_get(
     py: Python<'_>,
     column: &Bound<'_, PyAny>,
-    path: &str,
-    data_type: &Bound<'_, PyAny>,
+    path: &Bound<'_, PyAny>,
+    data_type: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<PyAny>> {
     let pa = py.import("pyarrow")?;
-    if !data_type.is_instance(&pa.getattr("DataType")?)? {
-        return Err(PyTypeError::new_err(
-            "VARIANT data_type must be a PyArrow data type",
-        ));
-    }
     let types = pa.getattr("types")?;
-    let target = representable_target(&pa, &types, data_type)?;
+    let mapping = path.cast::<PyMapping>().ok();
+    let requests = if let Some(dict) = mapping {
+        if data_type.is_some() {
+            return Err(PyTypeError::new_err(
+                "VARIANT data_type must be omitted for path mappings",
+            ));
+        }
+        dict.items()?.extract::<Vec<(String, Bound<'_, PyAny>)>>()?
+    } else {
+        vec![(
+            path.extract::<String>()?,
+            data_type
+                .ok_or_else(|| {
+                    PyTypeError::new_err("VARIANT data_type must be a PyArrow data type")
+                })?
+                .clone(),
+        )]
+    };
+    let targets = requests
+        .iter()
+        .map(|(name, dtype)| {
+            if !dtype.is_instance(&pa.getattr("DataType")?)? {
+                return Err(PyTypeError::new_err(
+                    "VARIANT data_type must be a PyArrow data type",
+                ));
+            }
+            Ok((name.clone(), representable_target(&pa, &types, dtype)?))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
     let data = import_variant_array(&pa, &types, column)?;
     data.validate_full()
         .map_err(|error| PyValueError::new_err(format!("Invalid Arrow Variant input: {error}")))?;
@@ -56,7 +82,11 @@ fn variant_get(
                     message: "Expected a PyArrow Variant StructArray".to_string(),
                     source: None,
                 })?;
-            paimon::arrow::variant_get(column, path, &target)
+            let paths = targets
+                .iter()
+                .map(|(path, target)| (path.as_str(), target))
+                .collect::<Vec<_>>();
+            paimon::arrow::variant_get_many(column, &paths)
         })
         .map_err(|error| match error {
             paimon::Error::Unsupported { .. } | paimon::Error::DataTypeInvalid { .. } => {
@@ -64,6 +94,23 @@ fn variant_get(
             }
             _ => to_py_err(error),
         })?;
+    let fields = PyDict::new(py);
+    for ((name, dtype), array) in requests.iter().zip(output) {
+        let item = export_array(&pa, &types, &array, dtype)?;
+        if mapping.is_none() {
+            return Ok(item);
+        }
+        fields.set_item(name, item)?;
+    }
+    Ok(fields.into_any().unbind())
+}
+
+fn export_array(
+    pa: &Bound<'_, PyModule>,
+    types: &Bound<'_, PyAny>,
+    output: &arrow::array::ArrayRef,
+    data_type: &Bound<'_, PyAny>,
+) -> PyResult<Py<PyAny>> {
     // Field names containing NUL cannot cross C strings. Export a schema with
     // safe names, then restore all original annotations using the same buffers.
     let array = FFI_ArrowArray::new(&output.to_data());
@@ -73,7 +120,7 @@ fn variant_get(
         "_import_from_c",
         (&raw const array as usize, &raw const schema as usize),
     )?;
-    Ok(restore_target(&pa, &types, &output, data_type)?.unbind())
+    Ok(restore_target(pa, types, &output, data_type)?.unbind())
 }
 
 /// Check logical field identities before C strings can truncate names, and keep
@@ -333,10 +380,93 @@ fn variant_get_numeric_fields(
     Ok(output.to_data().to_pyarrow(py)?.unbind())
 }
 
+/// Update a batch with scalar (one item) or row-aligned Arrow replacements.
+#[pyfunction]
+fn variant_set(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    updates: &Bound<'_, PyDict>,
+) -> PyResult<Py<PyAny>> {
+    edit(py, column, updates, None)
+}
+
+#[pyfunction]
+#[pyo3(signature=(column,updates,*,strict=false))]
+fn variant_replace(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    updates: &Bound<'_, PyDict>,
+    strict: bool,
+) -> PyResult<Py<PyAny>> {
+    edit(py, column, updates, Some(strict))
+}
+
+fn edit(
+    py: Python<'_>,
+    column: &Bound<'_, PyAny>,
+    updates: &Bound<'_, PyDict>,
+    strict: Option<bool>,
+) -> PyResult<Py<PyAny>> {
+    let pa = py.import("pyarrow")?;
+    let types = pa.getattr("types")?;
+    let input = import_variant_array(&pa, &types, column)?;
+    input
+        .validate_full()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let input = StructArray::from(input);
+    let extension = pa.getattr("BaseExtensionType")?;
+    let updates = updates
+        .iter()
+        .map(|(name, array)| {
+            let ty = array.getattr("type")?;
+            if ty.is_instance(&extension)? {
+                return Err(PyTypeError::new_err(format!(
+                    "Unsupported VARIANT update type: {ty}"
+                )));
+            }
+            let array = crate::arrow_input::array_from_pyarrow(&array)?;
+            Ok((name.extract::<String>()?, array))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let output = py
+        .detach(|| match strict {
+            Some(strict) => paimon::variant::variant_replace(&input, &updates, strict),
+            None => paimon::variant::variant_set(&input, &updates),
+        })
+        .map_err(|err| match err {
+            paimon::Error::DataTypeInvalid { .. } => PyTypeError::new_err(err.to_string()),
+            _ => to_py_err(err),
+        })?;
+    if output.is_empty()
+        || output
+            .columns()
+            .iter()
+            .zip(input.columns())
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    {
+        return Ok(column.clone().unbind());
+    }
+    let children = output
+        .columns()
+        .iter()
+        .map(|child| child.to_data().to_pyarrow(py))
+        .collect::<PyResult<Vec<_>>>()?;
+    let kwargs = PyDict::new(py);
+    kwargs.set_item("fields", column.getattr("type")?)?;
+    kwargs.set_item("mask", column.call_method0("is_null")?)?;
+    Ok(pa
+        .getattr("StructArray")?
+        .call_method("from_arrays", (PyList::new(py, children)?,), Some(&kwargs))?
+        .unbind())
+}
+
 pub fn register_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let this = PyModule::new(py, "data")?;
     this.add_function(wrap_pyfunction!(variant_get, &this)?)?;
+    this.add_function(wrap_pyfunction!(projection::variant_to_pylist, &this)?)?;
     this.add_function(wrap_pyfunction!(variant_get_numeric_fields, &this)?)?;
+    this.add_function(wrap_pyfunction!(variant_set, &this)?)?;
+    this.add_function(wrap_pyfunction!(variant_replace, &this)?)?;
     m.add_submodule(&this)?;
     py.import("sys")?
         .getattr("modules")?

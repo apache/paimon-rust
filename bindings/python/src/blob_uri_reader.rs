@@ -214,16 +214,21 @@ pub(crate) struct PythonUriReaderFactory {
     readers: Mutex<HashMap<usize, Weak<PythonUriReader>>>,
 }
 
-pub(crate) fn optional_uri_reader_factory(
+pub(crate) fn update_uri_reader_factory(
+    sources: Option<&Arc<BlobSources>>,
     factory: Option<Py<PyAny>>,
     py: Python<'_>,
 ) -> PyResult<Option<Arc<dyn UriReaderFactory>>> {
-    factory
+    let factory = factory
         .map(|factory| {
             PythonUriReaderFactory::new(factory, py)
                 .map(|factory| Arc::new(factory) as Arc<dyn UriReaderFactory>)
         })
-        .transpose()
+        .transpose()?;
+    Ok(match sources {
+        Some(sources) => Some(sources.factory(factory)),
+        None => factory,
+    })
 }
 
 impl PythonUriReaderFactory {
@@ -290,6 +295,7 @@ impl UriReaderFactory for PythonUriReaderFactory {
                 }
                 cached.retain(|_, reader| reader.strong_count() != 0);
                 let reader = Arc::new(PythonUriReader {
+                    blob: false,
                     reader: PythonUriReference::new(reader, false, None),
                     references: self.references.clone(),
                 });
@@ -307,7 +313,100 @@ impl UriReaderFactory for PythonUriReaderFactory {
     }
 }
 
+/// A row's live objects are referenced by temporary descriptors. The regular
+/// copy path decides when to open them, including after upsert deduplication.
+#[derive(Default)]
+pub(crate) struct BlobSources {
+    readers: Mutex<HashMap<String, Arc<PythonUriReader>>>,
+    references: Option<Arc<PythonUriReferences>>,
+}
+
+impl BlobSources {
+    pub(crate) fn tracked(references: Arc<PythonUriReferences>) -> Self {
+        Self {
+            references: Some(references),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn register(&self, objects: Vec<(String, Py<PyAny>)>) -> Vec<String> {
+        let mut keys = Vec::with_capacity(objects.len());
+        for (uri, value) in objects {
+            let reader = Arc::new(PythonUriReader {
+                blob: true,
+                reader: PythonUriReference::new(value, false, self.references.as_ref()),
+                references: self.references.clone(),
+            });
+            self.readers.lock().unwrap().insert(uri.clone(), reader);
+            keys.push(uri);
+        }
+        keys
+    }
+
+    pub(crate) fn discard(&self, keys: Vec<String>) {
+        for uri in keys {
+            let reader = self.readers.lock().unwrap().remove(&uri);
+            drop(reader);
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let readers = std::mem::take(&mut *self.readers.lock().unwrap());
+        drop(readers);
+    }
+
+    pub(crate) fn factory(
+        self: &Arc<Self>,
+        fallback: Option<Arc<dyn UriReaderFactory>>,
+    ) -> Arc<dyn UriReaderFactory> {
+        Arc::new(RowReaderFactory {
+            sources: self.clone(),
+            fallback,
+        })
+    }
+}
+
+struct RowReaderFactory {
+    sources: Arc<BlobSources>,
+    fallback: Option<Arc<dyn UriReaderFactory>>,
+}
+
+impl UriReaderFactory for RowReaderFactory {
+    fn supports_uri(&self, uri: &str) -> paimon::Result<bool> {
+        if self.sources.readers.lock().unwrap().contains_key(uri) {
+            return Ok(true);
+        }
+        self.fallback
+            .as_ref()
+            .map_or(Ok(false), |factory| factory.supports_uri(uri))
+    }
+
+    fn create(&self, uri: &str) -> paimon::Result<Arc<dyn UriReader>> {
+        let reader = {
+            let mut readers = self.sources.readers.lock().unwrap();
+            // Each writer descriptor is unique. Row-ID updates can select the
+            // same source more than once and retain it for the whole call.
+            if self.sources.references.is_some() {
+                readers.remove(uri)
+            } else {
+                readers.get(uri).cloned()
+            }
+        };
+        if let Some(reader) = reader {
+            return Ok(reader);
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| paimon::Error::DataInvalid {
+                message: "Unknown row BLOB source".into(),
+                source: None,
+            })?
+            .create(uri)
+    }
+}
+
 struct PythonUriReader {
+    blob: bool,
     reader: Arc<PythonUriReference>,
     references: Option<Arc<PythonUriReferences>>,
 }
@@ -318,10 +417,12 @@ impl UriReader for PythonUriReader {
         tokio::task::block_in_place(|| {
             Python::attach(|py| {
                 let reader = self.reader.clone_ref(py)?;
-                let stream = reader
-                    .bind(py)
-                    .call_method1("new_input_stream", (uri,))?
-                    .unbind();
+                let stream = if self.blob {
+                    reader.bind(py).call_method0("new_input_stream")?
+                } else {
+                    reader.bind(py).call_method1("new_input_stream", (uri,))?
+                }
+                .unbind();
                 Ok(Box::new(PythonUriInputStream {
                     stream: PythonUriReference::new(stream, true, self.references.as_ref()),
                 }) as Box<dyn UriInputStream>)
@@ -385,6 +486,29 @@ mod tests {
     #[pyfunction]
     fn reenter_native(py: Python<'_>) -> usize {
         py.detach(|| paimon_datafusion::runtime::runtime().block_on(async { 1 }))
+    }
+
+    #[test]
+    fn writer_releases_consumed_and_rejected_sources_but_keeps_deferred_rows() {
+        Python::attach(|py| {
+            let references = Arc::new(PythonUriReferences::default());
+            let sources = Arc::new(BlobSources::tracked(references.clone()));
+            let factory = sources.factory(None);
+            let add = |key: &str| sources.register(vec![(key.to_owned(), py.None())]);
+            add("deferred");
+            add("consumed");
+            let rejected = add("rejected");
+            drop(factory.create("consumed").unwrap());
+            sources.discard(rejected);
+            references.prune();
+            assert_eq!(references.references.lock().unwrap().len(), 1);
+            assert!(factory.supports_uri("deferred").unwrap());
+            assert!(!factory.supports_uri("consumed").unwrap());
+            assert!(!factory.supports_uri("rejected").unwrap());
+            sources.clear();
+            references.prune();
+            assert!(references.references.lock().unwrap().is_empty());
+        });
     }
 
     #[test]

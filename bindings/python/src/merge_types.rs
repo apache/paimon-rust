@@ -17,9 +17,11 @@
 
 //! Immutable Python descriptions of core MERGE clauses and assignments.
 
-use pyo3::exceptions::PyTypeError;
+use std::collections::{BTreeSet, HashMap};
+
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyMapping;
+use pyo3::types::{PyDict, PyMapping, PyTuple};
 use pyo3::{PyTraverseError, PyVisit};
 
 pub(crate) enum AssignmentValue {
@@ -33,6 +35,23 @@ pub(crate) enum AssignmentValue {
 #[pyclass(name = "MergeAssignment", module = "pypaimon_rust", frozen)]
 pub struct PyMergeAssignment {
     pub(crate) value: AssignmentValue,
+}
+
+impl PyMergeAssignment {
+    /// Resolve a SET value without wrapping each column reference in Python.
+    /// Use literal() for a literal string starting with "s." or "t.".
+    fn from_value(value: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(text) = value.cast::<pyo3::types::PyString>() {
+            let text = text.to_cow()?;
+            if let Some(name) = text.strip_prefix("s.") {
+                return Ok(Self::source_column(name.to_owned()));
+            }
+            if let Some(name) = text.strip_prefix("t.") {
+                return Ok(Self::target_column(name.to_owned()));
+            }
+        }
+        Ok(Self::literal(value.clone().unbind()))
+    }
 }
 
 #[pymethods]
@@ -70,6 +89,18 @@ impl PyMergeAssignment {
         })
     }
 
+    // Ray transports the already resolved description. Reconstruct through
+    // typed factories so escaped literals cannot turn back into references.
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let (name, args) = match &self.value {
+            AssignmentValue::Literal(v) => ("literal", (v,).into_pyobject(py)?),
+            AssignmentValue::Function(v) => ("function", (v,).into_pyobject(py)?),
+            AssignmentValue::SourceColumn(v) => ("source_column", (v,).into_pyobject(py)?),
+            AssignmentValue::TargetColumn(v) => ("target_column", (v,).into_pyobject(py)?),
+        };
+        Ok((py.get_type::<Self>().getattr(name)?.unbind(), args.unbind()))
+    }
+
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         match &self.value {
             AssignmentValue::Literal(value) | AssignmentValue::Function(value) => visit.call(value),
@@ -81,7 +112,150 @@ impl PyMergeAssignment {
 pub(crate) type Assignments = Vec<(String, Py<PyMergeAssignment>)>;
 
 fn assignments(values: &Bound<'_, PyMapping>) -> PyResult<Assignments> {
-    values.items()?.extract()
+    let entries: Vec<(String, Bound<'_, PyAny>)> = values.items()?.extract()?;
+    entries
+        .into_iter()
+        .map(|(name, value)| {
+            let assignment = if let Ok(typed) = value.cast::<PyMergeAssignment>() {
+                typed.clone().unbind()
+            } else {
+                Py::new(values.py(), PyMergeAssignment::from_value(&value)?)?
+            };
+            Ok((name, assignment))
+        })
+        .collect()
+}
+
+fn assignment_dict<'py>(py: Python<'py>, values: &Assignments) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (name, value) in values {
+        dict.set_item(name, value)?;
+    }
+    Ok(dict)
+}
+
+pub(crate) type ClauseInput<'py> = (Option<String>, Bound<'py, PyAny>);
+pub(crate) type PreparedClauses = (Vec<PyWhenMatched>, Vec<PyWhenNotMatched>, BTreeSet<String>);
+
+/// Resolve the public SET syntax once for both local and distributed plans.
+/// DELETE is represented by a missing matched spec. An identity UPDATE must
+/// remain in the ordered list even when it writes no columns.
+pub(crate) fn prepare_clauses(
+    target: Vec<String>,
+    on: HashMap<String, String>,
+    matched: Vec<ClauseInput<'_>>,
+    inserts: Vec<ClauseInput<'_>>,
+    partitions: Vec<String>,
+    self_merge: bool,
+) -> PyResult<PreparedClauses> {
+    if matched.is_empty() && inserts.is_empty() {
+        return Err(PyValueError::new_err(
+            "At least one of when_matched or when_not_matched must be non-empty.",
+        ));
+    }
+    for (label, clauses) in [("when_matched", &matched), ("when_not_matched", &inserts)] {
+        if let Some(index) = clauses
+            .iter()
+            .take(clauses.len().saturating_sub(1))
+            .position(|(c, _)| c.is_none())
+        {
+            return Err(PyValueError::new_err(format!("Only the last {label} clause may omit its condition. Clause at index {index} has no condition, making subsequent clauses unreachable.")));
+        }
+    }
+    if self_merge && !inserts.is_empty() {
+        return Err(PyValueError::new_err("Self-merge (source == target with ON _ROW_ID) does not support WHEN NOT MATCHED clauses."));
+    }
+    let mut required = BTreeSet::new();
+    let names = target.iter().collect::<BTreeSet<_>>();
+    let mut resolve = |spec: Bound<'_, PyAny>, insert: bool| -> PyResult<Assignments> {
+        let py = spec.py();
+        let mut values = if spec.cast::<pyo3::types::PyString>().is_ok() && spec.eq("*")? {
+            target
+                .iter()
+                .map(|name| {
+                    let src = on.get(name).unwrap_or(name);
+                    Ok((
+                        name.clone(),
+                        Py::new(py, PyMergeAssignment::source_column(src.clone()))?,
+                    ))
+                })
+                .collect::<PyResult<Assignments>>()?
+        } else {
+            let mapping = spec
+                .cast::<PyMapping>()
+                .map_err(|_| PyTypeError::new_err("SET spec must be '*' or a mapping"))?;
+            let values = assignments(mapping)?;
+            if values.is_empty() {
+                return Err(PyValueError::new_err("SET spec must not be empty"));
+            }
+            values
+        };
+        if insert {
+            for name in &target {
+                if let Some(source) = on.get(name) {
+                    if !values.iter().any(|(key, _)| key == name) {
+                        values.push((
+                            name.clone(),
+                            Py::new(py, PyMergeAssignment::source_column(source.clone()))?,
+                        ));
+                    }
+                }
+            }
+        }
+        let mut result = Vec::with_capacity(values.len());
+        for (name, value) in values {
+            let check = |key: &String| {
+                if names.contains(key) {
+                    Ok(())
+                } else {
+                    Err(PyValueError::new_err(format!(
+                        "SET spec references unknown target column '{key}'"
+                    )))
+                }
+            };
+            check(&name)?;
+            match &value.borrow(py).value {
+                AssignmentValue::SourceColumn(column) => {
+                    required.insert(column.clone());
+                }
+                AssignmentValue::TargetColumn(column) => {
+                    if insert {
+                        return Err(PyValueError::new_err(format!("INSERT spec must not reference target columns (t.*), but found: 't.{column}'")));
+                    }
+                    check(column)?;
+                    if *column == name {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            if !insert && partitions.contains(&name) {
+                return Err(PyValueError::new_err(format!("merge_into does not support updating partition columns ['{name}']; cross-partition row movement is not implemented.")));
+            }
+            result.push((name, value));
+        }
+        Ok(result)
+    };
+    let mut updates = Vec::with_capacity(matched.len());
+    for (condition, spec) in matched {
+        updates.push(if spec.is_none() {
+            PyWhenMatched::delete(condition)
+        } else {
+            PyWhenMatched {
+                condition,
+                delete: false,
+                assignments: resolve(spec, false)?,
+            }
+        });
+    }
+    let mut appends = Vec::with_capacity(inserts.len());
+    for (condition, spec) in inserts {
+        appends.push(PyWhenNotMatched {
+            condition,
+            assignments: resolve(spec, true)?,
+        });
+    }
+    Ok((updates, appends, required))
 }
 
 /// An ordered WHEN MATCHED UPDATE or DELETE branch.
@@ -94,6 +268,18 @@ pub struct PyWhenMatched {
 
 #[pymethods]
 impl PyWhenMatched {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let (name, args) = if self.delete {
+            ("delete", (&self.condition,).into_pyobject(py)?)
+        } else {
+            (
+                "update",
+                (assignment_dict(py, &self.assignments)?, &self.condition).into_pyobject(py)?,
+            )
+        };
+        Ok((py.get_type::<Self>().getattr(name)?.unbind(), args.unbind()))
+    }
+
     #[staticmethod]
     #[pyo3(signature = (assignments, condition=None))]
     fn update(assignments: &Bound<'_, PyMapping>, condition: Option<String>) -> PyResult<Self> {
@@ -131,6 +317,11 @@ pub struct PyWhenNotMatched {
 
 #[pymethods]
 impl PyWhenNotMatched {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let args = (assignment_dict(py, &self.assignments)?, &self.condition).into_pyobject(py)?;
+        Ok((py.get_type::<Self>().into_any().unbind(), args.unbind()))
+    }
+
     #[new]
     #[pyo3(signature = (assignments, condition=None))]
     fn new(assignments: &Bound<'_, PyMapping>, condition: Option<String>) -> PyResult<Self> {
@@ -175,17 +366,17 @@ mapping = {'value': value}
 matched = WhenMatched.update(MappingProxyType(mapping), condition='"s.value" > 0')
 unmatched = WhenNotMatched(mapping)
 mapping.clear()
+literal_update = WhenMatched.update({'value': 1})
+literal_insert = WhenNotMatched({'value': 1})
 for make in [
     lambda: MergeAssignment(),
     lambda: MergeAssignment.source_column(1),
     lambda: MergeAssignment.target_column(None),
     lambda: MergeAssignment.function(1),
     lambda: WhenMatched(),
-    lambda: WhenMatched.update({'value': 1}),
     lambda: WhenMatched.update({1: value}),
     lambda: WhenMatched.update({'value': value}, condition={'sql': 'true'}),
     lambda: WhenMatched.delete(condition={'sql': 'true'}),
-    lambda: WhenNotMatched({'value': 1}),
     lambda: WhenNotMatched({'value': value}, condition={'sql': 'true'}),
 ]:
     try:
@@ -219,6 +410,24 @@ for description in [value, matched, unmatched]:
                 .unwrap()
                 .extract::<PyRef<PyWhenNotMatched>>()
                 .unwrap();
+            for name in ["literal_update", "literal_insert"] {
+                let clause = locals.get_item(name).unwrap().unwrap();
+                let assignments = if let Ok(update) = clause.extract::<PyRef<PyWhenMatched>>() {
+                    update.assignments[0].1.clone_ref(py)
+                } else {
+                    clause
+                        .extract::<PyRef<PyWhenNotMatched>>()
+                        .unwrap()
+                        .assignments[0]
+                        .1
+                        .clone_ref(py)
+                };
+                let assignment = assignments.borrow(py);
+                let AssignmentValue::Literal(value) = &assignment.value else {
+                    panic!("expected a literal assignment")
+                };
+                assert_eq!(value.extract::<i32>(py).unwrap(), 1);
+            }
             assert_eq!(matched.assignments.len(), 1);
             assert_eq!(unmatched.assignments.len(), 1);
             assert_eq!(matched.assignments[0].0, "value");
