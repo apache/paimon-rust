@@ -814,7 +814,9 @@ class ReadBuilder:
     def with_row_ranges(
         self, ranges: Sequence[tuple[int, int]] | pyarrow.Int64Array
     ) -> "ReadBuilder":
-        """Set inclusive ranges or flat Data Evolution row IDs. Empty selects no rows.
+        """Set inclusive ranges or flat row IDs for a row-tracked append table.
+
+        Ordinary and Data Evolution scans both accept Arrow IDs. Empty selects no rows.
 
         Flat IDs are sorted and merged, ignoring duplicates. Format tables are unsupported.
         """

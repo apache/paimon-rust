@@ -1190,6 +1190,14 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
 
         assert rows.column("id").to_pylist() == [4, 5]
 
+        ids = pa.array([1, 5, 3, 3, 0, 8], type=pa.int64()).slice(1)
+        selected = table.new_read_builder().with_projection(["id", "_ROW_ID"]).with_row_ranges(ids)
+        selected.with_filter({"method": "greaterThan", "field": "id", "literals": [1]})
+        plan = pickle.loads(pickle.dumps(selected.new_scan().plan()))
+        rows = pa.Table.from_batches(selected.new_read().read(plan))
+        assert rows.to_pydict() == {"id": [4, 6], "_ROW_ID": [3, 5]}
+        assert not selected.with_row_ranges(pa.array([], type=pa.int64())).new_scan().plan()
+
         chunk_builder = table.new_read_builder().with_projection(["id"])
         chunks = (
             chunk_builder.new_scan()
