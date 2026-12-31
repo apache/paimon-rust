@@ -1566,25 +1566,24 @@ impl PyTableRead {
         blob_descriptors::preload(py, self, &index.inner, max_bytes)
     }
 
-    /// Gather selected rows in request order. Repeated IDs share the physical read.
-    #[pyo3(signature = (index, row_ids, *, parallelism=None, blob_parallelism=None))]
+    /// Gather a preselected plan in request order. Repeated IDs share the physical read.
+    #[pyo3(signature = (plan, row_ids, *, parallelism=None, blob_parallelism=None))]
     fn read_row_ids(
         &self,
         py: Python<'_>,
-        index: &Bound<'_, PyAny>,
+        plan: &PyPlan,
         row_ids: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         blob_parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
-        // A dataset has a strict domain. A one-shot plan may already have
-        // pruned absent IDs, so report them together with filtered-out rows.
-        let splits = if index.is_instance_of::<PyPlan>() {
-            PyRowIdReadIndex::new(py, index)?.selection(py, &requested, false)?
+        if requested.null_count() != 0 {
+            return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
+        }
+        let splits = if requested.is_empty() {
+            &[][..]
         } else {
-            index
-                .extract::<PyRef<'_, PyRowIdReadIndex>>()?
-                .selection(py, &requested, true)?
+            plan.inner.splits()
         };
         use paimon::spec::{BigIntType, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME};
 
@@ -1608,7 +1607,7 @@ impl PyTableRead {
         let (mut schema, stream) = self.read_splits(
             py,
             read.with_ordered(true),
-            &splits,
+            splits,
             parallelism,
             blob_parallelism,
             None,
@@ -2342,7 +2341,7 @@ impl PyRowIdReadIndex {
         self.inner.position_count()
     }
 
-    /// Return IDs in the Arrow representation used by select and take_indices.
+    /// Return IDs in the Arrow representation used by select.
     fn row_ids_at(&self, py: Python<'_>, positions: Vec<u64>) -> PyResult<Py<PyAny>> {
         let ids = py.detach(|| {
             positions
@@ -2359,52 +2358,25 @@ impl PyRowIdReadIndex {
         ids.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
-    /// Map a request into a returned batch, independent of split and read order.
-    /// A row may be requested repeatedly but must identify a single physical result.
-    #[staticmethod]
-    fn take_indices(
-        py: Python<'_>,
-        found: &Bound<'_, PyAny>,
-        requested: &Bound<'_, PyAny>,
-    ) -> PyResult<Py<PyAny>> {
-        let found = row_id_array(found)?;
-        let requested = row_id_array(requested)?;
-        if found.null_count() != 0 || requested.null_count() != 0 {
-            return Err(PyRuntimeError::new_err("Null row id in row selection"));
-        }
-        let indices = py.detach(|| -> PyResult<Int64Array> {
-            row_id_positions(
-                &requested,
-                found.iter().enumerate().map(|(i, id)| (id, i as i64)),
-            )
-            .map(Int64Array::from)
-        })?;
-        indices.to_data().to_pyarrow(py).map(Bound::unbind)
-    }
-
     /// Intersect with the captured ranges, or reject the first missing ID for an exact lookup.
     #[pyo3(signature = (row_ids, *, exact=false))]
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>, exact: bool) -> PyResult<PyPlan> {
-        let splits = self.selection(py, &row_id_array(row_ids)?, exact)?;
-        Ok(paimon::table::Plan::new(splits).into())
-    }
-}
-
-impl PyRowIdReadIndex {
-    fn selection(&self, py: Python<'_>, ids: &Int64Array, exact: bool) -> PyResult<Vec<DataSplit>> {
+        let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        py.detach(|| {
-            if exact {
-                self.inner.select_exact(ids.values())
-            } else {
-                Ok(self.inner.select(ids.values()))
-            }
-        })
-        .map_err(|id| {
-            pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
-        })
+        let splits = py
+            .detach(|| {
+                if exact {
+                    self.inner.select_exact(ids.values())
+                } else {
+                    Ok(self.inner.select(ids.values()))
+                }
+            })
+            .map_err(|id| {
+                pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
+            })?;
+        Ok(paimon::table::Plan::new(splits).into())
     }
 }
 
