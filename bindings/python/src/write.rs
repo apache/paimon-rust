@@ -422,6 +422,34 @@ impl PyPostponeFixedBucketWriteBuilder {
             plan: None,
         })
     }
+
+    fn bucket_plan(&self, plan: &Bound<'_, PyAny>) -> PyResult<PostponeBucketPlan> {
+        let batch = RecordBatch::from_pyarrow_bound(plan)?;
+        PostponeBucketPlan::from_arrow(self.batch.context.table.schema(), &batch).map_err(to_py_err)
+    }
+
+    fn builder(
+        &self,
+        plan: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<paimon::table::PostponeFixedBucketWriteBuilder<'_>> {
+        let mut builder = self
+            .batch
+            .context
+            .table
+            .new_postpone_fixed_bucket_write_builder()
+            .map_err(to_py_err)?;
+        let plan = match plan {
+            Some(batch) => Some(self.bucket_plan(batch)?),
+            None => self.plan.clone(),
+        };
+        if let Some(plan) = plan {
+            builder = builder.with_bucket_plan(plan);
+        }
+        if self.batch.static_partition.is_some() {
+            builder = builder.with_overwrite();
+        }
+        Ok(builder)
+    }
 }
 
 #[pymethods]
@@ -433,15 +461,7 @@ impl PyPostponeFixedBucketWriteBuilder {
     /// Existing partitions and their bucket counts, using writer metadata access.
     fn resolve_bucket_plan(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let table = &self.batch.context.table;
-        let mut builder = table
-            .new_postpone_fixed_bucket_write_builder()
-            .map_err(to_py_err)?;
-        if let Some(plan) = &self.plan {
-            builder = builder.with_bucket_plan(plan.clone());
-        }
-        if self.batch.static_partition.is_some() {
-            builder = builder.with_overwrite();
-        }
+        let builder = self.builder(None)?;
         let plan = py
             .detach(|| runtime().block_on(builder.resolve_bucket_plan()))
             .map_err(to_py_err)?;
@@ -464,11 +484,7 @@ impl PyPostponeFixedBucketWriteBuilder {
         mut slf: PyRefMut<'py, Self>,
         plan: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let plan = RecordBatch::from_pyarrow_bound(plan)?;
-        slf.plan = Some(
-            PostponeBucketPlan::from_arrow(slf.batch.context.table.schema(), &plan)
-                .map_err(to_py_err)?,
-        );
+        slf.plan = Some(slf.bucket_plan(plan)?);
         Ok(slf)
     }
 
@@ -484,20 +500,14 @@ impl PyPostponeFixedBucketWriteBuilder {
         Ok(slf)
     }
 
-    fn new_write(&self) -> PyResult<PyBatchTableWrite> {
+    /// A worker's Arrow plan applies only to this writer.
+    #[pyo3(signature = (*, bucket_plan=None))]
+    fn new_write(&self, bucket_plan: Option<&Bound<'_, PyAny>>) -> PyResult<PyBatchTableWrite> {
         let context = &self.batch.context;
-        let mut builder = context
-            .table
-            .new_postpone_fixed_bucket_write_builder()
-            .map_err(to_py_err)?
+        let builder = self
+            .builder(bucket_plan)?
             .with_commit_user(context.commit_user().to_owned())
             .map_err(to_py_err)?;
-        if let Some(plan) = &self.plan {
-            builder = builder.with_bucket_plan(plan.clone());
-        }
-        if self.batch.static_partition.is_some() {
-            builder = builder.with_overwrite();
-        }
         Ok(PyBatchTableWrite {
             state: WriteState {
                 inner: Mutex::new(Some(WriteTarget::PostponeFixed(Box::new(
@@ -2819,7 +2829,18 @@ assert empty.num_rows == 0
 assert empty.schema.field('total_buckets') == pa.field('total_buckets', pa.int32(), nullable=False)
 plan = pa.RecordBatch.from_arrays([pa.array(['b', 'a']), pa.array([3, 2], type=pa.int32())],
                                  names=['pt', 'total_buckets'])
+worker = builder.new_write(bucket_plan=plan)
+worker.close()
+assert builder.resolve_bucket_plan().num_rows == 0
 builder.with_bucket_plan(plan)
+worker = builder.new_write(bucket_plan=plan.slice(0, 1))
+worker.close()
+try:
+    builder.new_write(bucket_plan=plan.select(['pt']))
+except ValueError:
+    pass
+else:
+    raise AssertionError("expected invalid worker plan to fail")
 assert sorted(zip(*builder.resolve_bucket_plan().to_pydict().values())) == [('a', 2), ('b', 3)]
 builder.with_overwrite()
 assert builder.resolve_bucket_plan().num_rows == 2

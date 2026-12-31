@@ -596,6 +596,8 @@ finally:
 builder.new_commit().commit(messages)
 ```
 
+Use `builder.new_write(bucket_plan=plan)` to override the plan for one worker.
+Other writers and metadata requests on the same builder keep its original plan.
 The plan contains partition columns in table order and an `int32` count.
 Every input partition must be present. Workers may share a plan, but all rows
 for a partition and bucket must have a single writer owner. Both duplicate
