@@ -31,7 +31,7 @@ use std::sync::Arc;
 pub struct FileColumns {
     pub keys: Vec<crate::spec::DataField>,
     pub values: Option<Vec<String>>,
-    fields: HashMap<String, crate::spec::DataField>,
+    pub(super) fields: HashMap<String, crate::spec::DataField>,
 }
 
 impl FileColumns {

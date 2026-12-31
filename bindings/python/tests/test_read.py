@@ -2120,6 +2120,11 @@ def test_preload_managed_blob_descriptors(tmp_path):
     builder = table.new_read_builder().with_projection(["payload", "caption", "_ROW_ID"])
     splits = builder.new_scan().plan().splits()[::-1]
     assert len(splits) == 2
+    for split in splits:
+        assert split.convert_to_raw_files(table.schema()) is None
+        assert split.convert_to_raw_files(table.schema(), ["payload"]) is None
+        files = split.convert_to_raw_files(table.schema(), ["id", "caption"])
+        assert len(files) == 1 and files[0].file_format == "parquet"
     index = RowIdReadIndex(splits)
     read = builder.new_read()
     data = read.preload_blob_descriptors(index, 4096)
@@ -3629,3 +3634,42 @@ def test_plan_summary_distinguishes_unknown_counts_from_empty_plans(tmp_path):
     assert summary.file_count > 0
     assert summary.estimated_row_count is None
     assert summary.estimated_merged_row_count is None
+
+
+def test_split_raw_files_use_physical_format_and_projection(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.raw_files (id INT) WITH (
+        'row-tracking.enabled' = 'true', 'write-only' = 'true', 'file.format' = 'orc')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.raw_files")
+    for i, fmt in enumerate(("orc", "parquet")):
+        write = table.copy({"file.format": fmt}).new_batch_write_builder()
+        writer = write.new_write()
+        writer.write_arrow(pa.record_batch([pa.array([i], pa.int32())], names=["id"]))
+        write.new_commit().commit(writer.prepare_commit())
+    schema = table.schema()
+    plan = table.new_read_builder().new_scan().plan()
+    files = [f for s in plan.splits() for f in s.convert_to_raw_files(schema, ["id"])]
+    assert sorted(f.file_format for f in files) == ["orc", "parquet"]
+    assert all(s.convert_to_raw_files(schema, ["_ROW_ID"]) is None for s in plan.splits())
+    limited = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
+    assert limited and all(s.convert_to_raw_files(schema) is None for s in limited.splits())
+
+
+def test_raw_files_check_write_columns_after_projection_pruning(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.partial_files (id INT, name STRING, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true', 'write-only' = 'true')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.partial_files")
+    write = table.new_batch_write_builder()
+    writer = write.new_write().with_write_type(["id", "payload"])
+    writer.write_arrow(pa.record_batch([pa.array([1], pa.int32()), pa.array([b"a"], pa.large_binary())],
+                                       names=["id", "payload"]))
+    write.new_commit().commit(writer.prepare_commit())
+    plan = table.new_read_builder().with_projection(["id"]).new_scan().plan()
+    split, = plan.splits()
+    assert split.convert_to_raw_files(table.schema(), ["name"]) is None
+    assert len(split.convert_to_raw_files(table.schema(), ["id"])) == 1

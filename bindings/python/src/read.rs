@@ -2398,6 +2398,7 @@ impl PyRowIdPlan {
 /// A physical data file referenced by a split.
 #[pyclass(name = "SplitFile", module = "pypaimon_rust", frozen, get_all)]
 pub struct PySplitFile {
+    file_format: Option<String>,
     path: String,
     file_size: i64,
     row_count: i64,
@@ -2440,6 +2441,18 @@ impl From<paimon::api::AuthTableQueryResponse> for PyTableQueryAuthResult {
         Self {
             filter: response.filter,
             column_masking: response.column_masking,
+        }
+    }
+}
+
+impl PySplit {
+    fn split_file(&self, file: &paimon::spec::DataFileMeta) -> PySplitFile {
+        PySplitFile {
+            file_format: paimon::table::internal::raw_file_format(file).map(str::to_owned),
+            path: self.inner.data_file_path(file),
+            file_size: file.file_size,
+            row_count: file.row_count,
+            schema_id: file.schema_id,
         }
     }
 }
@@ -2512,13 +2525,28 @@ impl PySplit {
         self.inner
             .data_files()
             .iter()
-            .map(|file| PySplitFile {
-                path: self.inner.data_file_path(file),
-                file_size: file.file_size,
-                row_count: file.row_count,
-                schema_id: file.schema_id,
-            })
+            .map(|file| self.split_file(file))
             .collect()
+    }
+
+    /// Only return files that independently cover the requested projection.
+    #[pyo3(signature=(schema,columns=None))]
+    fn convert_to_raw_files(
+        &self,
+        schema: &crate::schema::PyTableSchema,
+        columns: Option<Vec<String>>,
+    ) -> Option<Vec<PySplitFile>> {
+        paimon::table::internal::convert_to_raw_files(
+            &self.inner,
+            &schema.inner,
+            columns.as_deref(),
+        )
+        .map(|files| {
+            files
+                .into_iter()
+                .map(|file| self.split_file(file))
+                .collect()
+        })
     }
 
     /// Sum of known data file sizes in bytes, including whole files for row selections.

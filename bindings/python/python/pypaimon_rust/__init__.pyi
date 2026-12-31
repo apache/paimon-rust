@@ -107,6 +107,8 @@ class TableSchema:
     def comment(self) -> Optional[str]: ...
 
 class SplitFile:
+    @property
+    def file_format(self) -> Optional[str]: ...
     """A physical data file referenced by a split."""
     @property
     def path(self) -> str: ...
@@ -148,6 +150,9 @@ class Split:
     @staticmethod
     def deserialize(state: bytes, *, schema: Optional[TableSchema] = None) -> "Split":
         """Decode a Java SplitSerializer v1 frame. Supply the source schema for partition and file fields."""
+        ...
+    def convert_to_raw_files(self, schema: TableSchema, columns: Optional[List[str]] = None) -> Optional[List[SplitFile]]:
+        """Return independently readable files, or None if a Paimon reader is required."""
         ...
     def files(self) -> List[SplitFile]:
         """Data files in read order, with resolved paths and physical sizes in bytes."""

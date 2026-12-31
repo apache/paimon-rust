@@ -27,6 +27,14 @@ pub use manifest::{
     read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
 };
 
+mod raw_files;
+pub use raw_files::convert_to_raw_files;
+
+/// Physical format of a file before external path resolution.
+pub fn raw_file_format(file: &crate::spec::DataFileMeta) -> Option<&str> {
+    super::data_file_path_factory::data_file_format_identifier(&file.file_name)
+}
+
 mod range_distribution;
 pub use range_distribution::{group_by_range, RangeGroup, RangeInput};
 
