@@ -65,26 +65,35 @@ fn ordered_on(on: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
     Ok(pairs)
 }
 
-/// Bind ON once before adapting callbacks. The target supplies the schema
-/// and write options for both local execution and distributed planning.
-#[pyclass(name = "_MergeBinding", module = "pypaimon_rust", frozen)]
-pub(crate) struct MergeBinding {
-    table: Arc<paimon::table::Table>,
-    #[pyo3(get)]
+/// Target-side actions resolved before a distributed source has to run.
+#[pyclass(name = "MergeActions", module = "pypaimon_rust", frozen)]
+pub struct PyMergeActions {
+    target: Arc<Schema>,
     pub(crate) on: Vec<(String, String)>,
     #[pyo3(get)]
+    pub(crate) matched: Vec<Py<PyWhenMatched>>,
+    #[pyo3(get)]
+    pub(crate) inserts: Vec<Py<PyWhenNotMatched>>,
+    required: BTreeSet<String>,
+    #[pyo3(get)]
     pub(crate) self_merge: bool,
+    read_columns: Vec<String>,
 }
 
-impl MergeBinding {
-    pub(crate) fn new(
-        table: &Arc<paimon::table::Table>,
+impl PyMergeActions {
+    pub(crate) fn resolve(
+        table: &paimon::table::Table,
         on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         same_view: bool,
+        read_columns: Vec<String>,
     ) -> PyResult<Self> {
+        let py = on.py();
+        let schema = table.schema();
         let on = ordered_on(on)?;
         for (name, _) in &on {
-            if name != ROW_ID && !table.schema().fields().iter().any(|f| f.name() == name) {
+            if name != ROW_ID && !schema.fields().iter().any(|f| f.name() == name) {
                 return Err(PyValueError::new_err(format!(
                     "unknown target column '{name}'"
                 )));
@@ -92,25 +101,6 @@ impl MergeBinding {
         }
         let self_merge =
             same_view && matches!(on.as_slice(), [(t, s)] if t == ROW_ID && s == ROW_ID);
-        Ok(Self {
-            table: Arc::clone(table),
-            on,
-            self_merge,
-        })
-    }
-}
-
-#[pymethods]
-impl MergeBinding {
-    #[pyo3(signature = (when_matched, when_not_matched, *, read_columns=Vec::new()))]
-    pub(crate) fn resolve(
-        &self,
-        py: Python<'_>,
-        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        read_columns: Vec<String>,
-    ) -> PyResult<crate::merge_types::PreparedClauses> {
-        let schema = self.table.schema();
         let options = schema.core_options();
         let has_delete = when_matched.iter().any(|(_, spec)| spec.is_none());
         for (valid, option) in [
@@ -127,20 +117,20 @@ impl MergeBinding {
                 )));
             }
         }
-        let result = crate::merge_types::prepare_clauses(
+        let (matched, inserts, required) = crate::merge_types::prepare_clauses(
             schema
                 .fields()
                 .iter()
                 .map(|f| f.name().to_owned())
                 .collect(),
-            self.on.iter().cloned().collect(),
+            on.iter().cloned().collect(),
             when_matched,
             when_not_matched,
             schema.partition_keys().to_vec(),
-            self.self_merge,
+            self_merge,
         )?;
         if !read_columns.is_empty() {
-            let has_callback = result.0.iter().any(|c| {
+            let has_callback = matched.iter().any(|c| {
                 c.assignments
                     .iter()
                     .any(|(_, a)| matches!(&a.borrow(py).value, AssignmentValue::Function(_)))
@@ -161,7 +151,114 @@ impl MergeBinding {
                 )));
             }
         }
-        Ok(result)
+        Ok(Self {
+            target: paimon::arrow::build_target_arrow_schema(schema.fields()).map_err(to_py_err)?,
+            on,
+            matched: matched
+                .into_iter()
+                .map(|c| Py::new(py, c))
+                .collect::<PyResult<_>>()?,
+            inserts: inserts
+                .into_iter()
+                .map(|c| Py::new(py, c))
+                .collect::<PyResult<_>>()?,
+            required,
+            self_merge,
+            read_columns,
+        })
+    }
+
+    /// A table reader resolves the ON keys, including explicitly requested metadata.
+    pub(crate) fn validate_source(
+        &self,
+        py: Python<'_>,
+        names: Vec<&str>,
+        table_source: bool,
+    ) -> PyResult<()> {
+        let mut known = names.iter().copied().collect::<BTreeSet<_>>();
+        if table_source {
+            known.extend(self.source_keys());
+        } else {
+            let missing = self
+                .source_keys()
+                .into_iter()
+                .filter(|name| !known.contains(name))
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return Err(PyValueError::new_err(format!(
+                    "'on' columns {} missing from source schema {}.",
+                    PyList::new(py, missing)?.repr()?,
+                    PyList::new(py, names)?.repr()?
+                )));
+            }
+        }
+        let missing = self
+            .required
+            .iter()
+            .filter(|name| !known.contains(name.as_str()))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "source is missing columns {} referenced by SET spec",
+                PyList::new(py, missing)?.repr()?
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl PyMergeActions {
+    #[getter]
+    fn target_keys(&self) -> Vec<&str> {
+        self.on.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[getter]
+    fn source_keys(&self) -> Vec<&str> {
+        self.on.iter().map(|(_, s)| s.as_str()).collect()
+    }
+
+    #[getter]
+    fn source_to_target(&self) -> Vec<(&str, &str)> {
+        self.on
+            .iter()
+            .map(|(t, s)| (s.as_str(), t.as_str()))
+            .collect()
+    }
+
+    #[getter]
+    fn read_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
+        pyo3::types::PyTuple::new(py, &self.read_columns)
+    }
+
+    /// Validate source references and derive the projections for each active branch.
+    #[pyo3(signature = (source_columns=None))]
+    fn plan(&self, py: Python<'_>, source_columns: Option<Vec<String>>) -> PyResult<PyMergePlan> {
+        let source = if self.self_merge {
+            let names = self
+                .target
+                .fields
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect();
+            self.validate_source(py, names, true)?;
+            None
+        } else {
+            let names = source_columns
+                .ok_or_else(|| PyValueError::new_err("MERGE join needs source columns"))?;
+            self.validate_source(py, names.iter().map(String::as_str).collect(), false)?;
+            Some(names)
+        };
+        PyMergePlan::plan(
+            py,
+            self.target.as_ref().clone(),
+            source,
+            &self.on,
+            &self.matched,
+            &self.inserts,
+            &self.read_columns,
+        )
     }
 }
 
@@ -184,52 +281,23 @@ impl PyMergePlan {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (table, on, *, same_view=false))]
-    fn _bind(
+    #[pyo3(signature = (table, on, *, when_matched=Vec::new(), when_not_matched=Vec::new(), same_view=false, read_columns=Vec::new()))]
+    fn resolve(
         table: &crate::table::PyTable,
         on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         same_view: bool,
-    ) -> PyResult<MergeBinding> {
-        MergeBinding::new(table.native()?, on, same_view)
-    }
-
-    /// Metadata columns of a table source are visible only as explicit join keys.
-    #[staticmethod]
-    #[pyo3(signature = (names, keys, required, *, table_source=false))]
-    pub(crate) fn validate_source_columns(
-        py: Python<'_>,
-        names: Vec<String>,
-        keys: Vec<String>,
-        mut required: BTreeSet<String>,
-        table_source: bool,
-    ) -> PyResult<()> {
-        let known = names.iter().collect::<BTreeSet<_>>();
-        if table_source {
-            for key in keys {
-                required.remove(&key);
-            }
-        } else {
-            let missing = keys
-                .iter()
-                .filter(|name| !known.contains(name))
-                .collect::<Vec<_>>();
-            if !missing.is_empty() {
-                return Err(PyValueError::new_err(format!(
-                    "'on' columns {} missing from source schema {}.",
-                    PyList::new(py, missing)?.repr()?,
-                    PyList::new(py, names)?.repr()?
-                )));
-            }
-        }
-        required.retain(|name| !known.contains(name));
-        if !required.is_empty() {
-            let missing = required.into_iter().collect::<Vec<_>>();
-            return Err(PyValueError::new_err(format!(
-                "source is missing columns {} referenced by SET spec",
-                PyList::new(py, missing)?.repr()?
-            )));
-        }
-        Ok(())
+        read_columns: Vec<String>,
+    ) -> PyResult<PyMergeActions> {
+        PyMergeActions::resolve(
+            table.native()?,
+            on,
+            when_matched,
+            when_not_matched,
+            same_view,
+            read_columns,
+        )
     }
 
     /// Resolve ordered SET specs into typed actions and required source columns.
@@ -270,10 +338,10 @@ impl PyMergePlan {
             py,
             Schema::from_pyarrow_bound(target_schema)?,
             Some(source_columns),
-            on,
-            when_matched,
-            when_not_matched,
-            Vec::new(),
+            &on,
+            &when_matched,
+            &when_not_matched,
+            &[],
         )
     }
 
@@ -289,10 +357,10 @@ impl PyMergePlan {
             py,
             Schema::from_pyarrow_bound(target_schema)?,
             None,
-            Vec::new(),
-            when_matched,
-            Vec::new(),
-            read_columns,
+            &[],
+            &when_matched,
+            &[],
+            &read_columns,
         )
     }
 }
@@ -326,10 +394,10 @@ impl PyMergePlan {
         py: Python<'_>,
         mut schema: Schema,
         source: Option<Vec<String>>,
-        on: Vec<(String, String)>,
-        matched: Vec<Py<PyWhenMatched>>,
-        inserts: Vec<Py<PyWhenNotMatched>>,
-        read_columns: Vec<String>,
+        on: &[(String, String)],
+        matched: &[Py<PyWhenMatched>],
+        inserts: &[Py<PyWhenNotMatched>],
+        read_columns: &[String],
     ) -> PyResult<Self> {
         // A scan may include the virtual row ID. It is a join key, never a writable field.
         if schema.column_with_name(ROW_ID).is_some() {
@@ -354,14 +422,14 @@ impl PyMergePlan {
             .map_err(to_py_err)?;
         let join_target: Vec<_> = on.iter().map(|(t, _)| t.clone()).collect();
         for (t, s) in on {
-            if t != ROW_ID && schema.column_with_name(&t).is_none() {
+            if t != ROW_ID && schema.column_with_name(t).is_none() {
                 return Err(PyValueError::new_err(format!(
                     "unknown target column '{t}'"
                 )));
             }
-            update.target_columns.insert(t);
+            update.target_columns.insert(t.clone());
             insert.source_columns.insert(s.clone());
-            update.source_columns.insert(s);
+            update.source_columns.insert(s.clone());
         }
         let project = |columns: &[String], needed: &BTreeSet<String>, side: &str| {
             let selected: Vec<_> = columns
@@ -422,7 +490,7 @@ impl PyMergePlan {
                 *assigned.entry(index).or_insert(0) += 1;
             }
             if self_merge && !read_columns.is_empty() {
-                assignments(py, &mut update, &clause.assignments, &read_columns, &[]);
+                assignments(py, &mut update, &clause.assignments, read_columns, &[]);
             } else {
                 assignments(py, &mut update, &clause.assignments, &target, source);
             }

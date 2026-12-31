@@ -93,43 +93,68 @@ fn joined_columns(
     (fields, indices)
 }
 
-/// Local joins retain the original source column. Like a distributed join,
-/// expose the matched target array under both names to callable SET values.
-/// Conditions and ordinary assignments still see the original source type.
-pub(crate) fn bind_callback_keys(
-    matched: &mut [paimon::table::WhenMatched],
+/// Only the callback sees the projected view. Conditions and column references
+/// continue to use the full joined batch. Local joins still have both key arrays.
+pub(crate) fn project_callbacks(
+    matched: &mut [WhenMatched],
+    inserts: &mut [WhenNotMatched],
     on: &[(String, String)],
+    columns: Vec<String>,
 ) {
-    use paimon::table::{MergeAssignment, UpdateAssignment};
+    use paimon::table::UpdateAssignment;
     let keys: Arc<[_]> = on.iter().map(|(t, s)| (s.clone(), t.clone())).collect();
-    for clause in matched {
-        for (_, assignment) in &mut clause.assignments {
-            let MergeAssignment::Value(UpdateAssignment::Function(function)) = assignment else {
-                continue;
+    let columns: Arc<[_]> = columns.into();
+    let assignments = matched
+        .iter_mut()
+        .flat_map(|c| &mut c.assignments)
+        .chain(inserts.iter_mut().flat_map(|c| &mut c.assignments));
+    for (_, assignment) in assignments {
+        let MergeAssignment::Value(UpdateAssignment::Function(function)) = assignment else {
+            continue;
+        };
+        let columns = Arc::clone(&columns);
+        let original = function.clone();
+        let keys = Arc::clone(&keys);
+        *function = Arc::new(move |batches| {
+            let Some(first) = batches.first() else {
+                return original(batches);
             };
-            let original = function.clone();
-            let keys = Arc::clone(&keys);
-            *function = Arc::new(move |batches| {
-                let Some(first) = batches.first() else {
-                    return original(batches);
-                };
-                let (fields, indices) = joined_columns(&first.schema(), &keys);
-                let schema = Arc::new(Schema::new(fields));
-                let projected = batches
-                    .iter()
-                    .map(|batch| {
-                        let columns = indices.iter().map(|i| batch.column(*i).clone()).collect();
-                        RecordBatch::try_new(schema.clone(), columns).map_err(|err| {
-                            paimon::Error::DataInvalid {
-                                message: err.to_string(),
+            let schema = first.schema();
+            let mut view = Vec::new();
+            if columns.is_empty() {
+                let (fields, indices) = joined_columns(&schema, &keys);
+                view.extend(fields.into_iter().zip(indices).filter(|(field, _)| {
+                    field.name().starts_with("s.") || field.name().starts_with("t.")
+                }));
+                view.sort_by(|a, b| a.0.name().cmp(b.0.name()));
+            } else {
+                for name in columns.iter() {
+                    let (index, field) =
+                        schema
+                            .column_with_name(&format!("t.{name}"))
+                            .ok_or_else(|| paimon::Error::DataInvalid {
+                                message: format!("Missing MERGE callback input t.{name}"),
                                 source: None,
-                            }
-                        })
+                            })?;
+                    view.push((Arc::new(field.clone().with_name(name)), index));
+                }
+            }
+            let (fields, indices): (Vec<_>, Vec<_>) = view.into_iter().unzip();
+            let schema = Arc::new(Schema::new(fields));
+            let projected = batches
+                .iter()
+                .map(|batch| {
+                    let columns = indices.iter().map(|i| batch.column(*i).clone()).collect();
+                    RecordBatch::try_new(schema.clone(), columns).map_err(|err| {
+                        paimon::Error::DataInvalid {
+                            message: err.to_string(),
+                            source: None,
+                        }
                     })
-                    .collect::<paimon::Result<Vec<_>>>()?;
-                original(&projected)
-            });
-        }
+                })
+                .collect::<paimon::Result<Vec<_>>>()?;
+            original(&projected)
+        });
     }
 }
 
@@ -187,6 +212,7 @@ impl PyMergeBatchExecution {
         clauses: &Bound<'_, PyAny>,
         output: MergeActionOutput,
         on_pairs: Vec<(String, String)>,
+        callable_input_columns: Vec<String>,
     ) -> PyResult<Self> {
         // Resolve the physical row ID once. Keep the original joined field visible to
         // conditions and callbacks and expose the canonical action ID only to Core.
@@ -220,7 +246,7 @@ impl PyMergeBatchExecution {
             output_schema.metadata().clone(),
         ));
         let callback_error = Arc::new(Mutex::new(None));
-        let (mut matched, not_matched) = if output == MergeActionOutput::Inserts {
+        let (mut matched, mut not_matched) = if output == MergeActionOutput::Inserts {
             (
                 Vec::new(),
                 crate::merge_into::not_matched(
@@ -244,6 +270,7 @@ impl PyMergeBatchExecution {
                 Vec::new(),
             )
         };
+        project_callbacks(&mut matched, &mut not_matched, &[], callable_input_columns);
         if matches!(output, MergeActionOutput::Updates | MergeActionOutput::All) {
             // The explicit output schema may request fields untouched by every
             // clause. Include them in core's shared update-column projection.
@@ -293,13 +320,14 @@ impl PyMergeBatchExecution {
 #[pymethods]
 impl PyMergeBatchExecution {
     #[staticmethod]
-    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new()))]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new(), callable_input_columns=Vec::new()))]
     fn for_matched(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
         on_pairs: Vec<(String, String)>,
+        callable_input_columns: Vec<String>,
     ) -> PyResult<Self> {
         Self::compile(
             py,
@@ -308,17 +336,19 @@ impl PyMergeBatchExecution {
             when_matched,
             MergeActionOutput::All,
             on_pairs,
+            callable_input_columns,
         )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new()))]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, *, on_pairs=Vec::new(), callable_input_columns=Vec::new()))]
     fn for_updates(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
         on_pairs: Vec<(String, String)>,
+        callable_input_columns: Vec<String>,
     ) -> PyResult<Self> {
         Self::compile(
             py,
@@ -327,6 +357,7 @@ impl PyMergeBatchExecution {
             when_matched,
             MergeActionOutput::Updates,
             on_pairs,
+            callable_input_columns,
         )
     }
 
@@ -359,6 +390,7 @@ impl PyMergeBatchExecution {
             when_matched,
             MergeActionOutput::Deletes,
             on_pairs,
+            Vec::new(),
         )
     }
 
@@ -375,6 +407,7 @@ impl PyMergeBatchExecution {
             Arc::new(Schema::from_pyarrow_bound(output_schema)?),
             when_not_matched,
             MergeActionOutput::Inserts,
+            Vec::new(),
             Vec::new(),
         )
     }

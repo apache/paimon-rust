@@ -274,14 +274,9 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
     def index_files():
         return {path for path in Path(table.location()).rglob('index-*') if path.is_file()}
 
-    # PyPaimon opts into Python int() semantics for plain iterables only.
-    assert update.delete_by_row_id(iter(['0', 0.9, False]), coerce_sequence=True, **options)
+    assert update.delete_by_row_id(iter([0, 0]), **options)
     prepared_indexes = index_files()
     assert prepared_indexes
-    for ids, error in [([0, None], ValueError), ([2 ** 63], OverflowError),
-                       (pa.array([0.9]), TypeError), (pa.array([True]), TypeError)]:
-        with pytest.raises(error):
-            update.delete_by_row_id(ids, coerce_sequence=True, **options)
     for ids, error in [
         (pa.array([None], type=pa.int64()), ValueError),
         (pa.chunked_array([[0], [None]], type=pa.int64()), ValueError),
@@ -293,7 +288,10 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
         (pa.chunked_array([[0], [2 ** 63]], type=pa.uint64()), pa.ArrowInvalid),
         (pa.array([-1], type=pa.int64()), ValueError),
         ([1.5], TypeError),
-        ([None], TypeError),
+        ([None], ValueError),
+        (iter([0, '0']), TypeError),
+        ([0, False], TypeError),
+        ([0, 0.9], TypeError),
         ([2 ** 63], OverflowError),
     ]:
         with pytest.raises(error):
@@ -1352,6 +1350,7 @@ def test_merge_from_exposes_target_key_type_to_callbacks(tmp_path, stream):
     source = pa.table({'key': pa.array([1], pa.int32()).dictionary_encode(), 'v': ['changed']})
 
     def values(batch):
+        assert batch.column_names == ['s.key', 's.v', 't._ROW_ID', 't.id', 't.v']
         assert batch['s.key'].type == pa.int32()
         assert batch['s.key'].equals(batch['t.id'])
         return batch['s.v']
@@ -1363,6 +1362,61 @@ def test_merge_from_exposes_target_key_type_to_callbacks(tmp_path, stream):
     commit.commit(8, messages) if stream else commit.commit(messages)
     assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.local_merge.t')).to_pylist() == [
         {'id': 1, 'v': 'changed'}]
+
+
+def test_resolve_merge_keeps_order_and_validates_source_at_plan_time(update_rows_table):
+    _, table = update_rows_table
+    actions = MergePlan.resolve(
+        table, {'name': 'label', 'id': 'key'}, when_matched=[(None, {'v': 's.delta'})],
+        when_not_matched=[(None, {'v': 's.delta'})])
+    assert actions.target_keys == ['name', 'id']
+    assert actions.source_keys == ['label', 'key']
+    assert actions.source_to_target == [('label', 'name'), ('key', 'id')]
+    assert not actions.self_merge
+    with pytest.raises(ValueError, match='missing from source'):
+        actions.plan(['key', 'delta'])
+    with pytest.raises(ValueError, match='missing columns'):
+        actions.plan(['label', 'key'])
+    plan = actions.plan(['key', 'delta', 'label', 'unused'])
+    assert plan.source_projection == ['key', 'delta', 'label']
+    assert plan.inserts.target_columns == ['name', 'id']
+    assert plan.updates.output_schema.names == ['_ROW_ID', 'v']
+
+
+def test_resolve_self_merge_defers_callback_projection_to_worker(update_rows_table):
+    from pypaimon_rust import MergeBatchExecution
+
+    _, table = update_rows_table
+    calls = []
+
+    def copy_id(rows):
+        calls.append(rows.to_pydict())
+        return rows['id']
+
+    clauses = [('s.v > 0', {'v': MergeAssignment.function(copy_id)})]
+    with pytest.raises(ValueError, match='unknown target'):
+        MergePlan.resolve(table, ['missing'], when_matched=clauses)
+    with pytest.raises(ValueError, match='Read column'):
+        MergePlan.resolve(table, ['_ROW_ID'], when_matched=clauses, read_columns=['missing'])
+    other = MergePlan.resolve(table, iter(['_ROW_ID']), when_matched=clauses)
+    assert not other.self_merge
+    with pytest.raises(ValueError, match='missing from source'):
+        other.plan(['id', 'v'])
+
+    actions = MergePlan.resolve(table, iter(['_ROW_ID']), same_view=True,
+                                when_matched=clauses, read_columns=['id'])
+    assert actions.self_merge
+    plan = actions.plan()
+    assert plan.updates.target_columns == ['_ROW_ID', 'id', 'v']
+    joined = pa.table({'t._ROW_ID': [7, 8], 't.id': [21, 22], 's.v': [1, 0]})
+    worker = MergeBatchExecution.for_matched(
+        joined.schema, plan.updates.output_schema, actions.matched,
+        on_pairs=actions.source_to_target, callable_input_columns=[*actions.read_columns, '_ROW_ID'])
+    assert not calls
+    updates, deletes = worker.execute(joined)
+    assert updates.to_pydict() == {'_ROW_ID': [7], 'v': [21]}
+    assert len(deletes) == 0
+    assert calls == [{'id': [21], '_ROW_ID': [7]}]
 
 
 def test_merge_normalizes_ordered_keys_once():
@@ -1378,9 +1432,6 @@ def test_merge_compiles_join_key_aliases_once(coalesced):
     assert MergePlan.normalize_on(['id']) == (['id'], ['id'])
     with pytest.raises(ValueError, match='non-empty'):
         MergePlan.normalize_on([])
-    MergePlan.validate_source_columns(['id'], ['_ROW_ID'], {'_ROW_ID'}, table_source=True)
-    with pytest.raises(ValueError, match='missing'):
-        MergePlan.validate_source_columns(['id'], ['key'], {'key'})
     joined = pa.table({'t._ROW_ID': [3], 't.id': [7]})
     if not coalesced:
         joined = joined.append_column('s.key', pa.array([9]))

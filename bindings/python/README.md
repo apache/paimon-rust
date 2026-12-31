@@ -371,10 +371,9 @@ for reading. It does not check row liveness or authorize file access; readers
 and mutation workers retain those checks. The selected plan is only for reading.
 
 Batch and stream updates accept integer Arrow arrays and chunked arrays through
-`delete_by_row_id`, as well as integer sequences. Arrow chunks and slices are
+`delete_by_row_id`, as well as integer iterables. Arrow chunks and slices are
 imported directly. Nulls and values outside Int64 are rejected before writing.
-Set `coerce_sequence=True` to apply Python's `int()` to non-null items of an
-iterable. Arrow inputs always require an integer type.
+Strings, booleans and floating-point IDs are rejected without conversion.
 
 ### Incremental row-ID updates
 
@@ -476,6 +475,15 @@ mapping or `"*"`. A missing matched spec denotes DELETE. It expands wildcards,
 skips identity assignments without dropping their conditions, fills missing
 INSERT keys from the join mapping and returns the typed actions and required
 source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
+
+For distributed execution, `actions = MergePlan.resolve(table, on,
+when_matched=matched, when_not_matched=inserts)` validates the target and resolves
+clauses before inspecting the source. Call `actions.plan(source_columns)` to
+validate the source and compute projections. For a full same-view row-ID merge,
+set `same_view=True` and call `actions.plan()`. Matched callbacks normally receive
+sorted, qualified columns. For a self-merge with a restricted input, pass the
+ordered target names including the row ID as `callable_input_columns` to
+`MergeBatchExecution.for_matched`. Only the callback sees these unqualified names.
 
 For local execution, call `update.merge_from(source, on=keys,
 when_matched=matched, when_not_matched=inserts)` with the same clause pairs.

@@ -859,28 +859,23 @@ impl UpdateContext {
 
         self.ensure_unplanned()?;
         let py = source.py();
-        let binding = crate::merge_plan::MergeBinding::new(
+        let actions = crate::merge_plan::PyMergeActions::resolve(
             &self.table,
             on,
+            when_matched,
+            when_not_matched,
             same_view && source.is_instance_of::<crate::read::PyReadBuilder>(),
+            Vec::new(),
         )?;
-        let (matched, inserts, required) =
-            binding.resolve(py, when_matched, when_not_matched, Vec::new())?;
         let mut source = Self::merge_source(Some(source))?;
         if let MergeSource::Table { table, .. } = &source {
             let schema = table.schema();
-            crate::merge_plan::PyMergePlan::validate_source_columns(
+            actions.validate_source(
                 py,
-                schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().to_owned())
-                    .collect(),
-                binding.on.iter().map(|(_, name)| name.clone()).collect(),
-                required,
+                schema.fields().iter().map(|f| f.name()).collect(),
                 true,
             )?;
-            if binding.self_merge {
+            if actions.self_merge {
                 source = MergeSource::SelfTable;
             } else if !schema.primary_keys().is_empty() && schema.trimmed_primary_keys().is_empty()
             {
@@ -889,7 +884,14 @@ impl UpdateContext {
                 ));
             }
         }
-        self.execute_merge(py, source, binding.on, &matched, &inserts, true)
+        self.execute_merge(
+            py,
+            source,
+            actions.on,
+            actions.matched.iter().map(|c| c.borrow(py)),
+            actions.inserts.iter().map(|c| c.borrow(py)),
+            true,
+        )
     }
 
     fn merge_source(source: Option<&Bound<'_, PyAny>>) -> PyResult<paimon::table::MergeSource> {
@@ -945,7 +947,7 @@ impl UpdateContext {
     ) -> PyResult<Vec<PyCommitMessage>> {
         let source_schema = self.merge_source_schema(&source)?;
         let errors = Arc::new(Mutex::new(None));
-        let (mut matched, not_matched) = crate::merge_into::compile(
+        let (mut matched, mut not_matched) = crate::merge_into::compile(
             py,
             &self.table,
             source_schema,
@@ -954,7 +956,12 @@ impl UpdateContext {
             errors.clone(),
         )?;
         if coalesce_keys {
-            crate::merge_execution::bind_callback_keys(&mut matched, &on);
+            crate::merge_execution::project_callbacks(
+                &mut matched,
+                &mut not_matched,
+                &on,
+                Vec::new(),
+            );
         }
         let result = py
             .detach(|| runtime().block_on(self.inner.merge_into(source, on, matched, not_matched)));
@@ -1138,15 +1145,9 @@ impl UpdateContext {
         &self,
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
-        coerce_sequence: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         use crate::arrow_input::RowIdInput;
-        let input = if coerce_sequence {
-            RowIdInput::CoerceSequence
-        } else {
-            RowIdInput::Integers
-        };
-        let arrays = crate::arrow_input::row_id_chunks(row_ids, input)?;
+        let arrays = crate::arrow_input::row_id_chunks(row_ids, RowIdInput::Integers)?;
         let messages = py
             .detach(|| {
                 runtime().block_on(
@@ -1745,17 +1746,16 @@ impl PyStreamTableUpdate {
         self.context.upsert_by_key(py, data, upsert_keys)
     }
 
-    #[pyo3(signature = (row_ids, commit_identifier, *, coerce_sequence=false))]
+    #[pyo3(signature = (row_ids, commit_identifier))]
     fn delete_by_row_id(
         &self,
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
         commit_identifier: i64,
-        coerce_sequence: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         // The stream committer applies the identifier to the returned messages.
         let _ = commit_identifier;
-        self.context.delete_by_row_id(py, row_ids, coerce_sequence)
+        self.context.delete_by_row_id(py, row_ids)
     }
 
     #[pyo3(signature = (predicate, commit_identifier))]
@@ -1924,14 +1924,13 @@ impl PyBatchTableUpdate {
         self.context.upsert_by_key(py, data, upsert_keys)
     }
 
-    #[pyo3(signature = (row_ids, *, coerce_sequence=false))]
+    #[pyo3(signature = (row_ids))]
     fn delete_by_row_id(
         &self,
         py: Python<'_>,
         row_ids: &Bound<'_, PyAny>,
-        coerce_sequence: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.context.delete_by_row_id(py, row_ids, coerce_sequence)
+        self.context.delete_by_row_id(py, row_ids)
     }
 }
 
@@ -2724,7 +2723,9 @@ invalid = [
     (pa.array([], type=pa.string()), 'type'),
     (pa.chunked_array([], type=pa.float64()), 'type'),
     ([1.5], 'type'),
-    ([None], 'type'),
+    ([None], 'value'),
+    ([True], 'type'),
+    (iter([0, '3']), 'type'),
     ([2 ** 63], 'overflow'),
 ]
 "#

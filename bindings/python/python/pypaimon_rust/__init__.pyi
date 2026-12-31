@@ -397,26 +397,35 @@ class MergeProjection:
     @property
     def output_schema(self) -> pyarrow.Schema: ...
 
-class _MergeBinding:
+class MergeActions:
+    """Resolved target actions. Only the clauses are sent to distributed workers."""
     @property
-    def on(self) -> List[Tuple[str, str]]: ...
+    def target_keys(self) -> List[str]: ...
+    @property
+    def source_keys(self) -> List[str]: ...
+    @property
+    def source_to_target(self) -> List[Tuple[str, str]]: ...
+    @property
+    def matched(self) -> List[WhenMatched]: ...
+    @property
+    def inserts(self) -> List[WhenNotMatched]: ...
     @property
     def self_merge(self) -> bool: ...
-    def resolve(
-        self, when_matched: Sequence[Tuple[Optional[str], Any]],
-        when_not_matched: Sequence[Tuple[Optional[str], Any]], *, read_columns: Sequence[str] = (),
-    ) -> Tuple[List[WhenMatched], List[WhenNotMatched], set[str]]: ...
+    @property
+    def read_columns(self) -> Tuple[str, ...]: ...
+    def plan(self, source_columns: Optional[Sequence[str]] = None) -> "MergePlan": ...
 
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
     @staticmethod
-    def _bind(table: "Table", on: Any, *, same_view: bool = False) -> _MergeBinding: ...
+    def resolve(
+        table: "Table", on: Union[Mapping[str, str], Iterable[str]], *,
+        when_matched: Sequence[Tuple[Optional[str], Any]] = (),
+        when_not_matched: Sequence[Tuple[Optional[str], Any]] = (),
+        same_view: bool = False, read_columns: Sequence[str] = (),
+    ) -> MergeActions: ...
     @staticmethod
     def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
-    @staticmethod
-    def validate_source_columns(
-        names: Sequence[str], keys: Sequence[str], required: set[str], *, table_source: bool = False,
-    ) -> None: ...
     @staticmethod
     def prepare_clauses(
         target_columns: Sequence[str], on: Mapping[str, str],
@@ -472,6 +481,7 @@ class MergeBatchExecution(Generic[_ActionResult]):
     def for_matched(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
+        callable_input_columns: Sequence[str] = (),
     ) -> "MergeBatchExecution[Tuple[pyarrow.Table, pyarrow.Int64Array]]":
         """Return updates and deleted row IDs together for a complete group of joined rows.
 
@@ -482,6 +492,7 @@ class MergeBatchExecution(Generic[_ActionResult]):
     def for_updates(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
+        callable_input_columns: Sequence[str] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(
@@ -1521,13 +1532,11 @@ class BatchTableUpdate:
     def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "BatchTableUpdate": ...
     def delete_by_row_id(
-        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray],
-        *, coerce_sequence: bool = False,
+        self, row_ids: Union[Iterable[int], pyarrow.Array, pyarrow.ChunkedArray],
     ) -> List[CommitMessage]:
         """Prepare row deletes from integer IDs; Arrow inputs retain chunks and slices.
 
         Nulls and values outside Int64 are rejected. Duplicate IDs are deleted once.
-        coerce_sequence applies int() to non-null sequence items only.
         """
         ...
     def delete_by_predicate(
@@ -1633,8 +1642,7 @@ class StreamTableUpdate:
     def update_columns(self) -> Optional[List[str]]: ...
     def with_update_type(self, update_cols: List[str]) -> "StreamTableUpdate": ...
     def delete_by_row_id(
-        self, row_ids: Union[Sequence[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int,
-        *, coerce_sequence: bool = False,
+        self, row_ids: Union[Iterable[int], pyarrow.Array, pyarrow.ChunkedArray], commit_identifier: int,
     ) -> List[CommitMessage]: ...
     def delete_by_predicate(
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
