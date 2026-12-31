@@ -353,7 +353,6 @@ impl PyReadBuilder {
             row_position_shard: None,
             chunk_shuffle: None,
             shard: None,
-            file_filters: None,
         }
     }
 }
@@ -662,7 +661,6 @@ pub struct PyTableScan {
     row_position_shard: Option<(u64, u64)>,
     chunk_shuffle: Option<PyChunkShuffle>,
     shard: Option<(usize, usize)>,
-    file_filters: Option<(Option<bool>, Option<bool>)>,
 }
 
 #[derive(Clone)]
@@ -696,11 +694,6 @@ fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<Inc
 impl PyTableScan {
     fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
         let mut scan = self.read_builder()?.new_scan();
-        if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
-            scan = scan
-                .with_file_filters(skip_level0, only_read_real_buckets)
-                .map_err(to_py_err)?;
-        }
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -1053,25 +1046,6 @@ impl PyStreamTableScan {
 
 #[pymethods]
 impl PyTableScan {
-    /// Apply batch file visibility, optionally overriding each filter.
-    #[pyo3(signature = (skip_level0=None, only_read_real_buckets=None))]
-    fn with_file_filters(
-        mut slf: PyRefMut<'_, Self>,
-        skip_level0: Option<bool>,
-        only_read_real_buckets: Option<bool>,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        if slf.incremental_scan.is_some() {
-            return Err(PyValueError::new_err(
-                "file filters use table snapshot or incremental-between-timestamp options",
-            ));
-        }
-        slf.core_scan()?
-            .with_file_filters(skip_level0, only_read_real_buckets)
-            .map_err(to_py_err)?;
-        slf.file_filters = Some((skip_level0, only_read_real_buckets));
-        Ok(slf)
-    }
-
     /// Supply an evaluated selection; validation and authorization stay in core.
     fn with_global_index_result<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -1156,8 +1130,9 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Plan a read. With all_files=True, include L0 and all matching Data Evolution
-    /// column files. Filters and limits still apply. Requires unrestricted access.
+    /// Plan a read. With all_files=True, include level-zero files, pending buckets
+    /// and all matching Data Evolution column files. Filters and limits still apply.
+    /// This mode requires unrestricted access.
     #[pyo3(signature = (*, all_files=false))]
     fn plan(&self, py: Python<'_>, all_files: bool) -> PyResult<PyPlan> {
         py.detach(|| {
@@ -3303,115 +3278,6 @@ assert routing.plan().snapshot_id() == 2
                 None,
             )
             .unwrap();
-        });
-    }
-
-    #[test]
-    fn file_filters_are_independent_of_limits_and_fresh_scans() {
-        Python::attach(|py| {
-            // Ordinary first-row reads exclude both level-zero files.
-            let schema = Schema::builder()
-                .column("id", DataType::Int(IntType::new()))
-                .primary_key(["id"])
-                .option("bucket", "1")
-                .option("merge-engine", "first-row")
-                .option("write-only", "true")
-                .build()
-                .unwrap();
-            let table = Arc::new(Table::new(
-                FileIOBuilder::new("memory").build().unwrap(),
-                Identifier::new("default", "file_binding"),
-                "memory:/file-binding".into(),
-                TableSchema::new(0, &schema),
-                None,
-            ));
-            py.detach(|| {
-                runtime().block_on(async {
-                    table
-                        .file_io()
-                        .mkdirs("memory:/file-binding/schema")
-                        .await
-                        .unwrap();
-                    table
-                        .file_io()
-                        .mkdirs("memory:/file-binding/snapshot")
-                        .await
-                        .unwrap();
-                    table
-                        .file_io()
-                        .new_output("memory:/file-binding/schema/schema-0")
-                        .unwrap()
-                        .write(serde_json::to_vec(table.schema()).unwrap().into())
-                        .await
-                        .unwrap();
-                    for id in [1, 1] {
-                        let builder = table.new_write_builder();
-                        let mut writer = builder.new_write().unwrap();
-                        let batch = RecordBatch::try_from_iter(vec![(
-                            "id",
-                            Arc::new(arrow::array::Int32Array::from(vec![id]))
-                                as arrow::array::ArrayRef,
-                        )])
-                        .unwrap();
-                        writer.write_arrow_batch(&batch).await.unwrap();
-                        builder
-                            .new_commit()
-                            .commit(writer.prepare_commit().await.unwrap())
-                            .await
-                            .unwrap();
-                        writer.close().await;
-                    }
-                })
-            });
-            let mut builder = PyReadBuilder::new(Arc::clone(&table));
-            let all_files = PyDict::new(py);
-            all_files.set_item("all_files", true).unwrap();
-            builder.limit = Some(0);
-            let scan = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
-            assert_eq!(
-                scan.bind(py)
-                    .call_method("plan", (), Some(&all_files))
-                    .unwrap()
-                    .len()
-                    .unwrap(),
-                0,
-                "plan(all_files=True) retains row LIMIT"
-            );
-            builder.limit = None;
-            let scan = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
-            assert_eq!(
-                scan.bind(py).call_method0("plan").unwrap().len().unwrap(),
-                0
-            );
-            for (skip_level0, expected_splits) in [(false, 1), (true, 0), (false, 1)] {
-                scan.bind(py)
-                    .call_method1("with_file_filters", (skip_level0, true))
-                    .unwrap();
-                assert_eq!(
-                    scan.bind(py).call_method0("plan").unwrap().len().unwrap(),
-                    expected_splits
-                );
-                let all = scan
-                    .bind(py)
-                    .call_method("plan", (), Some(&all_files))
-                    .unwrap();
-                let all = all.extract::<PyRef<'_, PyPlan>>().unwrap();
-                assert_eq!(
-                    all.inner
-                        .splits()
-                        .iter()
-                        .flat_map(|split| split.data_files())
-                        .count(),
-                    2,
-                    "plan(all_files=True) includes L0 even when explicit file filters exclude it"
-                );
-            }
-            let fresh = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
-            assert_eq!(
-                fresh.bind(py).call_method0("plan").unwrap().len().unwrap(),
-                0,
-                "file filters must not change a fresh query scan's defaults"
-            );
         });
     }
 

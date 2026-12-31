@@ -657,12 +657,6 @@ class GlobalIndexResult:
         ...
 
 class TableScan:
-    def with_file_filters(
-        self, skip_level0: Optional[bool] = None, only_read_real_buckets: Optional[bool] = None
-    ) -> TableScan:
-        """Use batch scan policies for plan(), optionally
-        overriding either filter. plan(all_files=True) always includes level zero."""
-        ...
     def with_global_index_result(self, result: GlobalIndexResult) -> "TableScan":
         """Reuse an index selection. Authorized scans ignore supplied index selections."""
         ...
@@ -678,8 +672,8 @@ class TableScan:
         ranges of shuffled chunks. With balanced=True, append tables use row positions."""
         ...
     def plan(self, *, all_files: bool = False) -> Plan:
-        """Plan the selected splits. With all_files=True, include level-zero files
-        and all matching Data Evolution column files, retaining filters and limits.
+        """Plan the selected splits. With all_files=True, include level-zero files,
+        pending buckets and all matching Data Evolution column files. Filters and limits still apply.
         This mode requires unrestricted access and does not apply to new_incremental_scan()."""
         ...
 

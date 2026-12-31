@@ -171,8 +171,9 @@ current snapshot. This reads the storage inventory for the table.
 
 Use `table.new_system_read("files").read()` for live file metadata. To inspect
 files selected by a scan, call `split.data_files()` on each split returned by
-`scan.plan().splits()`. Use `scan.plan(all_files=True)` to include level-zero files
-and all matching Data Evolution column files. This requires unrestricted access.
+`scan.plan().splits()`. Use `scan.plan(all_files=True)` to include level-zero files,
+pending buckets and all matching Data Evolution column files. This requires
+unrestricted access and applies only to that call.
 Both modes respect the scan limit. Explicit incremental scans created with
 `new_incremental_scan()` accept only `plan()` with the default file selection.
 
