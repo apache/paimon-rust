@@ -39,6 +39,7 @@ pub struct VectorSearchBuilder<'a> {
 }
 
 #[derive(Clone, Default)]
+#[cfg_attr(feature = "internal-api", derive(serde::Serialize, serde::Deserialize))]
 struct VectorSearchConfig {
     vector_column: Option<String>,
     query_vectors: Option<Vec<Vec<f32>>>,
@@ -50,6 +51,41 @@ struct VectorSearchConfig {
     include_row_ids: Option<Arc<roaring::RoaringTreemap>>,
     expected_distance_metric: Option<String>,
     row_range: Option<RowRange>,
+}
+
+/// A frozen search request. Workers bind it to their own table and read session.
+#[cfg(feature = "internal-api")]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct VectorSearchState {
+    snapshot: Option<super::ReadSnapshot>,
+    config: VectorSearchConfig,
+}
+
+#[cfg(feature = "internal-api")]
+impl VectorSearchState {
+    pub fn capture(builder: &VectorSearchBuilder<'_>, scan: bool) -> Self {
+        let mut config = builder.config.read().unwrap().clone();
+        // A scan selects sources independently of the query vectors.
+        if scan {
+            config.query_vectors = None;
+        }
+        Self {
+            snapshot: builder.snapshot.clone(),
+            config,
+        }
+    }
+
+    pub fn snapshot(&self) -> Option<&super::ReadSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    pub fn bind<'a>(&self, table: &'a Table) -> VectorSearchBuilder<'a> {
+        VectorSearchBuilder {
+            table: Cow::Borrowed(table),
+            snapshot: self.snapshot.clone(),
+            config: Arc::new(RwLock::new(self.config.clone())),
+        }
+    }
 }
 
 impl<'a> VectorSearchBuilder<'a> {

@@ -2690,6 +2690,7 @@ impl PySplit {
     fn data_files(&self) -> Vec<crate::commit_callback::PyDataFileMeta> {
         paimon::table::internal::split_data_files(&self.inner)
             .map(|(file, columns)| crate::commit_callback::PyDataFileMeta {
+                path: None,
                 inner: file.clone(),
                 columns,
             })

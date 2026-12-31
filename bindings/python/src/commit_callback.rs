@@ -32,15 +32,20 @@ use crate::snapshot::PySnapshot;
 use crate::write::PyCommitMessage;
 
 /// Retain the shared notification and materialize only the requested fields.
-#[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen)]
+#[pyclass(name = "CommitCallbackContext", module = "pypaimon_rust", frozen, dict)]
 pub struct PyCommitCallbackContext {
     inner: Arc<CommitCallbackContext>,
     keys: Option<Arc<FileColumns>>,
+    table: Arc<Table>,
 }
 
 impl PyCommitCallbackContext {
-    pub(crate) fn new(inner: Arc<CommitCallbackContext>, keys: Option<Arc<FileColumns>>) -> Self {
-        Self { inner, keys }
+    pub(crate) fn new(
+        inner: Arc<CommitCallbackContext>,
+        keys: Option<Arc<FileColumns>>,
+        table: Arc<Table>,
+    ) -> Self {
+        Self { inner, keys, table }
     }
 }
 
@@ -57,30 +62,27 @@ impl PyCommitCallbackContext {
     }
 
     #[getter]
-    fn commit_entries(&self) -> Vec<PyManifestEntry> {
-        self.inner
-            .commit_entries
+    fn commit_entries(&self) -> PyResult<Vec<PyManifestEntry>> {
+        let entries = &self.inner.commit_entries;
+        let paths = self
+            .table
+            .data_file_paths(entries.iter())
+            .map_err(crate::error::to_py_err)?;
+        Ok(entries
             .iter()
             .cloned()
-            .map(|inner| PyManifestEntry {
+            .zip(paths)
+            .map(|(inner, path)| PyManifestEntry {
                 inner,
                 columns: self.keys.clone(),
+                location: Some((self.table.clone(), path)),
             })
-            .collect()
+            .collect())
     }
 
     #[getter]
     fn identifier(&self) -> i64 {
         self.inner.identifier
-    }
-
-    /// Internal lossless Snapshot conversion for the PyPaimon adapter.
-    fn _snapshot_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner.snapshot).map_err(|error| {
-            pyo3::exceptions::PyValueError::new_err(format!(
-                "Cannot serialize callback snapshot: {error}"
-            ))
-        })
     }
 }
 
@@ -93,6 +95,7 @@ impl PyCommitCallbackContext {
 #[derive(Clone)]
 pub struct PyManifestEntry {
     pub(crate) inner: ManifestEntry,
+    location: Option<(Arc<Table>, String)>,
     columns: Option<Arc<FileColumns>>,
 }
 
@@ -104,7 +107,11 @@ pub(crate) async fn manifest_entries(
     let mut result = Vec::with_capacity(entries.len());
     for inner in entries {
         let columns = FileColumns::resolve(table, inner.file().schema_id, &mut schemas).await?;
-        result.push(PyManifestEntry { inner, columns });
+        result.push(PyManifestEntry {
+            inner,
+            columns,
+            location: None,
+        });
     }
     Ok(result)
 }
@@ -126,6 +133,18 @@ impl PyManifestEntry {
     }
 
     #[getter]
+    fn partition_spec(&self) -> PyResult<Option<HashMap<String, String>>> {
+        self.location
+            .as_ref()
+            .map(|(table, _)| {
+                paimon::table::internal::partition_spec(table, self.inner.partition())
+                    .map(|pairs| pairs.into_iter().collect())
+                    .map_err(crate::error::to_py_err)
+            })
+            .transpose()
+    }
+
+    #[getter]
     fn bucket(&self) -> i32 {
         self.inner.bucket()
     }
@@ -139,6 +158,7 @@ impl PyManifestEntry {
     fn file(&self) -> PyDataFileMeta {
         PyDataFileMeta {
             inner: self.inner.file().clone(),
+            path: self.location.as_ref().map(|(_, path)| path.clone()),
             columns: self.columns.clone(),
         }
     }
@@ -156,11 +176,30 @@ impl PyManifestEntry {
 #[pyclass(name = "DataFileMeta", module = "pypaimon_rust", frozen)]
 pub struct PyDataFileMeta {
     pub(crate) inner: DataFileMeta,
+    pub(crate) path: Option<String>,
     pub(crate) columns: Option<Arc<FileColumns>>,
 }
 
 #[pymethods]
 impl PyDataFileMeta {
+    #[getter]
+    fn file_path(&self) -> Option<&str> {
+        let path = self.path.as_deref()?;
+        // Escaped partition values are literal directory names. Passing them
+        // through a file URI parser a second time would turn %2F into a slash.
+        if path.contains(['%', '?', '#']) {
+            if let Some(local) = path.strip_prefix("file:") {
+                return Some(
+                    local
+                        .strip_prefix("//localhost")
+                        .or_else(|| local.strip_prefix("//").filter(|p| p.starts_with('/')))
+                        .unwrap_or(local),
+                );
+            }
+        }
+        Some(path)
+    }
+
     #[getter]
     fn file_name(&self) -> String {
         self.inner.file_name.clone()

@@ -408,7 +408,8 @@ impl GlobalIndexResult {
             .collect()
     }
 
-    pub(super) fn is_split_result(&self) -> bool {
+    /// Whether this selection addresses physical file positions, including an empty selection.
+    pub fn is_split_result(&self) -> bool {
         matches!(self.selection, GlobalIndexSelection::Splits { .. })
     }
 

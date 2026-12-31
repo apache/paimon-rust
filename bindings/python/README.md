@@ -119,6 +119,26 @@ The plan pins one snapshot and can be reused with different queries. Scalar and
 partition filters are applied before ranking. Batch builders return one result
 per input query, in input order, including empty results.
 
+Scans, readers and plans support pickle. A transported plan keeps its original
+snapshot and sources. To read a subset, construct a plan from the selected
+splits and the original snapshot. Primary-key vector searches require the
+captured plan for nonempty selections. Primary-key full-text splits can be
+read directly when they all identify the same snapshot.
+
+`read_plan`, `read_batch_plan` and hybrid `execute` accept an optional
+`executor`. A `SearchTaskExecutor` implements `map(tasks, ordered=True)`.
+Call `SearchTask.execute()` and yield `(ordinal, SearchTaskResult)` pairs
+in input order. Local execution keeps the tasks and results in Rust. For
+remote execution, send each task directly to its worker. Tasks and results
+support pickle. Rust encodes the batch once and reuses the encoded context
+when serializing individual tasks.
+
+The SDK shares one cancellation event across all routes of a query. A
+scheduler can observe this event in `cancellation_scope(event)` and return
+a query-specific view from `with_concurrency(self.concurrency)` to share
+capacity across concurrent searches. The SDK closes the result iterator and
+reports the first worker error.
+
 Data Evolution results expose scored global row IDs through `row_ids()`. PK
 results expose physical positions and Java-compatible scored split bytes;
 `new_read_builder()` reads both result types from their source snapshot and
