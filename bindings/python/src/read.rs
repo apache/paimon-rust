@@ -2140,6 +2140,10 @@ impl PyRowIdReadIndex {
         self.inner.contains(row_id)
     }
 
+    fn supports_lookup(&self) -> bool {
+        self.inner.supports_lookup()
+    }
+
     fn position_count(&self) -> Option<u64> {
         self.inner.position_count()
     }
