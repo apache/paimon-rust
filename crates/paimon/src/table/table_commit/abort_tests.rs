@@ -100,7 +100,7 @@ async fn failed_commit_preserves_files_after_a_lost_response() {
 }
 
 #[tokio::test]
-async fn guarded_retry_preserves_already_published_files() {
+async fn conflicting_index_commit_preserves_already_published_files() {
     let io = test_file_io();
     let path = "memory:/guarded-retry-preserves-files";
     setup_dirs(&io, path).await;
@@ -110,11 +110,13 @@ async fn guarded_retry_preserves_already_published_files() {
     io.new_output(&index_path).unwrap().write(bytes::Bytes::from_static(b"index")).await.unwrap();
     let mut message = CommitMessage::new(vec![], 0, vec![]);
     message.new_index_files = vec![test_global_index_file("global", 0, 0, 9)];
-    commit.commit_if_latest_snapshot(vec![message.clone()], 1).await.unwrap();
+    commit.commit(vec![message.clone()]).await.unwrap();
     let snapshot = latest_snapshot(&io, path).await.unwrap();
-    let error = commit.commit_if_latest_snapshot(vec![message.clone()], 1).await.unwrap_err();
-    assert!(error.to_string().contains("Snapshot changed"), "{error}");
-    // A refused retry does not make already published files safe to discard.
+    // A stale removal must not remove a published file with different metadata.
+    message.deleted_index_files = std::mem::take(&mut message.new_index_files);
+    message.deleted_index_files[0].file_size += 1;
+    let error = commit.commit(vec![message]).await.unwrap_err();
+    assert!(error.to_string().contains("metadata does not match"), "{error}");
     assert!(io.exists(&index_path).await.unwrap());
     assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), snapshot.id());
     assert!(snapshot.index_manifest().is_some());

@@ -42,10 +42,19 @@ pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
+pub use super::write_builder::new_commit_user;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
     TableWrite, VectorRead, VectorScanPlan,
 };
+
+/// Install a per-call reader for live Python BLOBs and return the previous reader.
+pub fn replace_row_id_blob_reader(
+    update: &mut super::TableUpdateByRowId,
+    reader: Option<std::sync::Arc<dyn crate::io::UriReaderFactory>>,
+) -> Option<std::sync::Arc<dyn crate::io::UriReaderFactory>> {
+    std::mem::replace(&mut update.blob_uri_reader_factory, reader)
+}
 
 /// The resolved view travels with a table, while authorization and snapshot verification
 /// always belong to the receiving process.

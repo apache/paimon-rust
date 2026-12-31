@@ -425,8 +425,7 @@ async fn local_and_transported_shards_resolve_field_defaults_and_procedure_overr
 
 #[tokio::test]
 async fn plan_and_validate_reject_invalid_options_before_snapshot_io() {
-    let table = test_table("memory:/ft_bad_plan", table_options("10"))
-        .copy_with_options(HashMap::from([("scan.snapshot-id".into(), "999".into())]));
+    let table = test_table("memory:/ft_bad_plan", table_options("10"));
     let mut builder = table.new_global_index_build_builder();
     builder
         .with_index_type("full-text")

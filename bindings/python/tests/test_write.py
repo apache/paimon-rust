@@ -98,6 +98,24 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
     assert [field.name() for field in table.schema().fields()] == ["id", "v"]
 
 
+def test_builder_identity_and_commit_file_summary(tmp_path):
+    _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path)).copy({"commit.user-prefix": "worker"})
+    builder = table.new_batch_write_builder()
+    stream = table.new_stream_write_builder()
+    assert builder.commit_user().startswith("worker_")
+    assert stream.commit_user().startswith("worker_")
+    assert builder.commit_user() != stream.commit_user()
+    assert builder.with_commit_user("app").commit_user() == "app"
+    writer = builder.new_write()
+    writer.write_arrow(_batch([1, 2], ["a", "b"]))
+    message, = writer.prepare_commit()
+    with pytest.raises(RuntimeError, match="one-time committing"):
+        writer.prepare_commit()
+    assert message.new_files_row_count() == 2
+    assert message.added_index_count() == message.deleted_index_count() == 0
+
+
 def test_writer_schema_tracks_projection_and_delete_fields(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})

@@ -163,29 +163,77 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
     crate::arrow_input::array_from_pyarrow(&input)
 }
 
+// Internal rows expose positional access. A projected row can supply fields
+// in a different order, so only read the requested names at their own positions.
+fn selected_row<'py>(
+    row: Bound<'py, PyAny>,
+    schema: &TableSchema,
+    names: &HashSet<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    // A cursor may reuse its dictionary or positional row on the next iteration.
+    let values = PyDict::new(row.py());
+    if let Ok(dict) = row.cast::<PyDict>() {
+        for &name in names {
+            if let Some(value) = dict.get_item(name)? {
+                values.set_item(name, value)?;
+            }
+        }
+        return Ok(values);
+    }
+    let read = |i: usize, name: &str| -> PyResult<()> {
+        if names.contains(name) {
+            if values.contains(name)? {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate row field: {name}"
+                )));
+            }
+            values.set_item(name, row.call_method1("get_field", (i,))?)?;
+        }
+        Ok(())
+    };
+    if let Some(fields) = row.getattr_opt("fields")?.filter(|f| !f.is_none()) {
+        for (i, field) in fields.try_iter()?.enumerate() {
+            read(i, &field?.getattr("name")?.extract::<String>()?)?;
+        }
+    } else {
+        if row.len()? != schema.fields().len() {
+            return Err(PyValueError::new_err(
+                "Rows without field metadata must have the same arity as the table schema",
+            ));
+        }
+        for (i, field) in schema.fields().iter().enumerate() {
+            read(i, field.name())?;
+        }
+    }
+    Ok(values)
+}
+
+type UpdateBatch = (RecordBatch, Option<Py<PyAny>>);
+
 /// Encode each selected value once. Only repeat Arrow values for rows with
 /// multiple targets. Core orders the matches within each file group.
 pub(crate) fn update_batch(
     schema: &TableSchema,
-    rows: Vec<Bound<'_, PyDict>>,
+    rows: &Bound<'_, PyAny>,
     row_ids_by_row: Vec<Vec<i64>>,
     names: &[String],
-) -> PyResult<Option<RecordBatch>> {
+    blob_row_encoder: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<UpdateBatch>> {
     if names.is_empty() {
         return Err(PyValueError::new_err("column_names cannot be empty"));
     }
-    if rows.len() != row_ids_by_row.len() {
-        return Err(PyValueError::new_err(
-            "rows and row_ids_by_row must have the same length",
-        ));
-    }
-    let mut selected = Vec::with_capacity(rows.len());
-    let mut ids = Vec::with_capacity(rows.len());
+    let length_error =
+        || PyValueError::new_err("rows and row_ids_by_row must have the same length");
+    let requested = names.iter().map(String::as_str).collect::<HashSet<_>>();
+    let mut selected = Vec::with_capacity(row_ids_by_row.len());
+    let mut ids = Vec::with_capacity(row_ids_by_row.len());
     let mut indices = row_ids_by_row
         .iter()
         .any(|group| group.len() > 1)
         .then(Vec::new);
-    for (row, targets) in rows.into_iter().zip(row_ids_by_row) {
+    let mut rows = rows.try_iter()?;
+    for targets in row_ids_by_row {
+        let row = rows.next().transpose()?.ok_or_else(length_error)?;
         if targets.is_empty() {
             continue;
         }
@@ -193,11 +241,18 @@ pub(crate) fn update_batch(
             indices.extend(std::iter::repeat_n(selected.len() as u64, targets.len()));
         }
         ids.extend(targets);
-        selected.push(row);
+        selected.push(selected_row(row, schema, &requested)?);
+    }
+    if rows.next().transpose()?.is_some() {
+        return Err(length_error());
     }
     if selected.is_empty() {
         return Ok(None);
     }
+    let readers = match blob_row_encoder {
+        Some(encode) => encode.call1((&selected,))?.extract::<Option<Py<PyAny>>>()?,
+        None => None,
+    };
     let indices = indices.map(UInt64Array::from);
     let mut fields = vec![Field::new(ROW_ID_FIELD_NAME, DataType::Int64, false)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids))];
@@ -223,7 +278,7 @@ pub(crate) fn update_batch(
         columns.push(values);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-        .map(Some)
+        .map(|batch| Some((batch, readers)))
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 

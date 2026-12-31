@@ -15,8 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, Dict, List, Mapping, overload
-from typing import BinaryIO, Iterable, Iterator, Optional, Sequence, TypeVar, Union
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TypeVar, Union, overload
 
 import pyarrow
 
@@ -115,7 +114,7 @@ class VideoFormatWriter:
         """Close without finalizing. The caller removes the incomplete output."""
         ...
 
-def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple]: ...
+def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
 
 def read_arrow_schema(fields: str) -> pyarrow.Schema:
     """Build an Arrow schema with the nullability declared in Paimon field JSON."""

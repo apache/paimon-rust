@@ -335,6 +335,15 @@ pub(super) fn ensure_paimon_table(table: &Table) -> crate::Result<()> {
     Ok(())
 }
 
+/// Generate the job identity shared by the Python writer and one-shot index actions.
+pub fn new_commit_user(table: &Table) -> String {
+    let user = Uuid::new_v4();
+    match table.schema().options().get("commit.user-prefix") {
+        Some(prefix) => format!("{prefix}_{user}"),
+        None => user.to_string(),
+    }
+}
+
 pub(super) fn validate_commit_user(commit_user: &str) -> crate::Result<()> {
     let is_invalid = commit_user.is_empty()
         || commit_user == "."

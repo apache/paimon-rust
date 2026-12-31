@@ -30,7 +30,7 @@ use crate::spec::{
     Predicate, Snapshot,
 };
 use crate::table::global_index_types::global_index_identity_type;
-use crate::table::{merge_row_ranges, RowRange, Table};
+use crate::table::{merge_row_ranges, CommitMessage, RowRange, Table};
 use crate::{Error, Result};
 use std::sync::Arc;
 
@@ -38,6 +38,38 @@ pub(crate) mod preparation;
 #[cfg(test)]
 mod source_tests;
 pub(crate) mod vector;
+
+/// Public index operations plan against the full branch head.
+pub(super) fn ensure_index_head(table: &Table) -> Result<()> {
+    let options = table.schema().core_options();
+    if table.is_time_traveled()
+        || options.has_time_travel_selector()
+        || options.incremental_or_creation_time_option().is_some()
+    {
+        return Err(Error::DataInvalid {
+            message: "Global index changes require a full view of the branch head".into(),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Publish the prepared delta through the same checks as a staged batch.
+/// A retry revalidates sources and removals without rebuilding or aborting files.
+pub(super) async fn commit_index_changes(
+    table: &Table,
+    messages: Vec<CommitMessage>,
+) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    table
+        .new_write_builder()
+        .with_commit_user(super::write_builder::new_commit_user(table))?
+        .try_new_commit()?
+        .commit(messages)
+        .await
+}
 
 /// Authorization for one local build. A grant stays on the worker that
 /// requested it and is never part of a captured view or a serialized shard.

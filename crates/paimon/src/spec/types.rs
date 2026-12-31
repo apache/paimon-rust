@@ -266,7 +266,7 @@ impl DataType {
     }
 
     /// Returns whether this field is stored in a dedicated `.blob` file.
-    pub(crate) fn is_blob_file_field(&self) -> bool {
+    pub fn is_blob_file_field(&self) -> bool {
         match self {
             DataType::Blob(_) => true,
             DataType::Array(array) => array.element_type().is_blob_type(),

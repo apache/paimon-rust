@@ -47,7 +47,7 @@ async fn direct_scalar_builder_normalizes_native_type_and_manifest_together() {
                 "1".into(),
             )]));
         let read = super::IndexBuildRead::authorize(&table).await.unwrap();
-        let (_, messages) = build.prepare(&read).await.unwrap();
+        let messages = build.prepare(&read).await.unwrap();
         let entries = messages
             .iter()
             .flat_map(|message| {
@@ -964,6 +964,89 @@ async fn test_execute_writes_btree_index_manifest_and_file() {
             assert_btree_build_version(version, budget).await;
         }
     }
+}
+
+#[tokio::test]
+async fn ordinary_append_indexes_reject_removed_source_rows() {
+    let mut options = table_options("10");
+    options.insert("data-evolution.enabled".into(), "false".into());
+    let table = test_table_with_path("memory:/index-append-rows", options);
+    setup_dirs(&table).await;
+    let builder = table.new_write_builder();
+    let mut write = builder.new_write().unwrap();
+    write
+        .write_arrow_batch(&data_batch(vec![1, 2], vec!["a", "b"]))
+        .await
+        .unwrap();
+    let commit = builder.new_commit();
+    commit
+        .commit(write.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+
+    let messages = table
+        .new_global_index_build_builder()
+        .with_index_column("name")
+        .build()
+        .await
+        .unwrap();
+    assert!(!messages.is_empty());
+    commit.overwrite(vec![], None).await.unwrap();
+    let error = commit.commit(messages).await.unwrap_err();
+    assert!(
+        error.to_string().contains("row ID existence conflict"),
+        "{error}"
+    );
+    let head = table
+        .snapshot_manager()
+        .get_latest_snapshot()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(head.id(), 2);
+    assert!(head.index_manifest().is_none());
+}
+
+#[tokio::test]
+async fn local_index_changes_use_the_table_commit_user_prefix() {
+    let mut options = table_options("10");
+    options.insert("commit.user-prefix".into(), "loader".into());
+    let table = test_table_with_path("memory:/index-commit-user", options);
+    setup_dirs(&table).await;
+    let mut writer = TableWrite::new(&table, "seed".to_string()).unwrap();
+    writer
+        .write_arrow_batch(&data_batch(vec![1, 2], vec!["a", "b"]))
+        .await
+        .unwrap();
+    table
+        .new_write_builder()
+        .new_commit()
+        .commit(writer.prepare_commit().await.unwrap())
+        .await
+        .unwrap();
+
+    let snapshots = table.snapshot_manager();
+    let count = table
+        .new_global_index_build_builder()
+        .with_index_column("name")
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+    let created = snapshots.get_latest_snapshot().await.unwrap().unwrap();
+    assert!(created.commit_user().starts_with("loader_"));
+
+    let mut drop = table.new_global_index_drop_builder();
+    drop.with_index_column("name").with_dry_run(true);
+    assert_eq!(drop.execute().await.unwrap(), count);
+    assert_eq!(
+        snapshots.get_latest_snapshot().await.unwrap().unwrap().id(),
+        created.id()
+    );
+    assert_eq!(drop.with_dry_run(false).execute().await.unwrap(), count);
+    let dropped = snapshots.get_latest_snapshot().await.unwrap().unwrap();
+    assert!(dropped.commit_user().starts_with("loader_"));
+    assert_ne!(created.commit_user(), dropped.commit_user());
 }
 
 async fn assert_btree_build_version(version: u32, budget: &str) {
@@ -3764,7 +3847,7 @@ async fn test_composite_btree_combines_different_index_coverage() {
         independent.execute().await.unwrap();
         // Keep real persisted files, with (name,id) covering [0,3] and the
         // independent flag definition covering [2,5]. Neither covers the table.
-        let (snapshot, entries) = composite_entries(&table).await;
+        let (_, entries) = composite_entries(&table).await;
         let mut deletions = HashMap::<_, Vec<IndexFileMeta>>::new();
         for entry in entries {
             let meta = entry.index_file.global_index_meta.as_ref().unwrap();
@@ -3787,7 +3870,7 @@ async fn test_composite_btree_combines_different_index_coverage() {
             })
             .collect();
         TableCommit::new(table.clone(), "partial-coverage-test".into())
-            .commit_if_latest_snapshot(messages, snapshot.id())
+            .commit(messages)
             .await
             .unwrap();
         let (_, entries) = composite_entries(&table).await;

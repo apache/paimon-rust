@@ -25,6 +25,7 @@ from typing import (
 import pyarrow
 
 from . import data as data, datafusion as datafusion
+from .row_input import BlobRowEncoder as BlobRowEncoder, PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
 def temporal_interpolate(
@@ -350,19 +351,21 @@ class WhenMatched:
     """An immutable, ordered UPDATE or DELETE clause with an optional SQL condition.
 
     Conditions reference quoted Arrow names, such as ``"s.value" > "t.value"``.
-    The first matching clause consumes a row; NULL conditions fall through.
+    The first matching clause consumes a row. NULL conditions fall through.
+    Assignments accept MergeAssignment, s./t. column references and literals.
+    Use MergeAssignment.literal() to escape a reference.
     """
     @staticmethod
     def update(
-        assignments: Mapping[str, MergeAssignment], condition: Optional[str] = None,
+        assignments: Mapping[str, Any], condition: Optional[str] = None,
     ) -> "WhenMatched": ...
     @staticmethod
     def delete(condition: Optional[str] = None) -> "WhenMatched": ...
 
 class WhenNotMatched:
-    """An immutable, ordered INSERT clause."""
+    """An ordered INSERT clause accepting MergeAssignment, s. references and literals."""
     def __init__(
-        self, assignments: Mapping[str, MergeAssignment], condition: Optional[str] = None,
+        self, assignments: Mapping[str, Any], condition: Optional[str] = None,
     ) -> None: ...
 
 class MergeProjection:
@@ -376,6 +379,21 @@ class MergeProjection:
 
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
+    @staticmethod
+    def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
+    @staticmethod
+    def validate_source_columns(
+        names: Sequence[str], keys: Sequence[str], required: set[str], *, table_source: bool = False,
+    ) -> None: ...
+    @staticmethod
+    def prepare_clauses(
+        target_columns: Sequence[str], on: Mapping[str, str],
+        when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
+        when_not_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"]]]],
+        *, partition_keys: Sequence[str] = (), self_merge: bool = False,
+    ) -> Tuple[List[WhenMatched], List[WhenNotMatched], set[str]]:
+        """Resolve (condition, spec) pairs. A missing matched spec means DELETE."""
+        ...
     @staticmethod
     def for_join(
         target_schema: pyarrow.Schema, source_columns: Sequence[str],
@@ -419,7 +437,7 @@ class MergeBatchExecution(Generic[_ActionResult]):
     @staticmethod
     def for_matched(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
-        when_matched: Sequence[WhenMatched],
+        when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[Tuple[pyarrow.Table, pyarrow.Int64Array]]":
         """Return updates and deleted row IDs together for a complete group of joined rows.
 
@@ -429,11 +447,11 @@ class MergeBatchExecution(Generic[_ActionResult]):
     @staticmethod
     def for_updates(
         input_schema: pyarrow.Schema, output_schema: pyarrow.Schema,
-        when_matched: Sequence[WhenMatched],
+        when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(
-        input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched],
+        input_schema: pyarrow.Schema, when_matched: Sequence[WhenMatched], *, on_pairs: Sequence[Tuple[str, str]] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]":
         """Keep all matched conditions; skip UPDATE assignment conversion and evaluation."""
         ...
@@ -1225,7 +1243,7 @@ class GlobalIndexBuildBuilder:
         """Build unpublished index files; the caller decides whether to commit or abort."""
         ...
     def execute(self) -> int:
-        """Build and publish indexes, rejecting a change to the planned snapshot."""
+        """Build once and publish after rechecking the indexed rows against the latest snapshot."""
         ...
     def append_shards(self) -> int:
         """Index uncovered rows in partitions that already have a centroid index."""
@@ -1300,8 +1318,13 @@ class CommitMessage:
     def written_files(self) -> List[WrittenFile]:
         """Lightweight statistics for newly written data files."""
         ...
+    def new_files_row_count(self) -> int:
+        """Rows in new data files excluding BLOB, video and vector sidecars."""
+        ...
     def added_index_count(self) -> int: ...
     def deleted_index_count(self) -> int: ...
+    @staticmethod
+    def non_empty(messages: Sequence[Any]) -> Optional[List["CommitMessage"]]: ...
     @staticmethod
     def _non_empty_mask(messages: List["CommitMessage"]) -> List[bool]: ...
     def partition(self) -> bytes: ...
@@ -1395,7 +1418,11 @@ class BatchTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(self) -> TableUpdateByRowId: ...
+    def new_update_by_row_id(
+        self, *, blob_row_encoder: Optional[BlobRowEncoder] = None
+    ) -> TableUpdateByRowId:
+        """The encoder can replace live BLOBs in projected row copies and return a reader for this call."""
+        ...
     def update_by_arrow_with_row_id(self, table: pyarrow.Table) -> List[CommitMessage]: ...
     def update_by_arrow_batches_with_row_id(
         self, tables: Iterable[pyarrow.Table]
@@ -1430,8 +1457,9 @@ class BatchTableUpdate:
         """Prepare partition metadata deletes or matching row deletion vectors in core."""
         ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch], Sequence[Dict[str, Any]]],
-        upsert_keys: List[str]
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
+                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
+        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ) -> List[CommitMessage]:
         """Match named rows or Arrow batches by key. Commit the returned messages once."""
         ...
@@ -1443,11 +1471,17 @@ class TableUpdateByRowId:
     def update_columns(self, data: pyarrow.Table, column_names: List[str]) -> List[CommitMessage]:
         """Stage one input table; return the cumulative messages to commit once."""
         ...
+    def update_row_columns(
+        self, row: UpdateRow, row_ids: Sequence[int], column_names: List[str],
+    ) -> List[CommitMessage]: ...
     def update_rows_columns(
-        self, rows: Sequence[Dict[str, Any]], row_ids_by_row: Sequence[Sequence[int]],
+        self, rows: Iterable[UpdateRow], row_ids_by_row: Sequence[Sequence[int]],
         column_names: List[str],
     ) -> List[CommitMessage]:
-        """Apply each named row to its target IDs using the same snapshot as update_columns.
+        """Apply each row to its target IDs using the same snapshot as update_columns.
+
+        Dictionaries use field names. Positional rows use get_field and the names
+        in row.fields, or the full table order when fields are absent.
 
         Only selected fields are encoded. With no targets, return an empty list
         and leave the cumulative commit messages unchanged.
@@ -1495,7 +1529,9 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         commit_identifier: int, read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(self, commit_identifier: int) -> TableUpdateByRowId: ...
+    def new_update_by_row_id(
+        self, commit_identifier: int, *, blob_row_encoder: Optional[BlobRowEncoder] = None
+    ) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...
@@ -1522,8 +1558,9 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], commit_identifier: int
     ) -> List[CommitMessage]: ...
     def upsert_by_key(
-        self, data: Union[pyarrow.Table, Sequence[pyarrow.RecordBatch], Sequence[Dict[str, Any]]],
-        upsert_keys: List[str]
+        self, data: Union[pyarrow.Table, pyarrow.RecordBatch, Dict[str, Any],
+                          Iterable[pyarrow.RecordBatch], Iterable[Dict[str, Any]]],
+        upsert_keys: List[str], *, row_adapter: Optional[Callable[[Any], Dict[str, Any]]] = None,
     ) -> List[CommitMessage]:
         """Match named rows or Arrow batches by key. Commit the returned messages once."""
         ...
@@ -1716,6 +1753,7 @@ class StreamTableCommit:
         ...
 
 class BatchWriteBuilder:
+    def commit_user(self) -> str: ...
     def with_commit_user(self, commit_user: str) -> "BatchWriteBuilder":
         """Set the commit identity shared by this builder's writers and committers."""
         ...
@@ -1732,7 +1770,7 @@ class BatchWriteBuilder:
         ...
     def with_restore_snapshot(self, snapshot_id: int) -> "BatchWriteBuilder": ...
     def new_write(self) -> BatchTableWrite: ...
-    def new_update(self) -> BatchTableUpdate: ...
+    def new_update(self, *, update_cols: Optional[Sequence[str]] = None) -> BatchTableUpdate: ...
     def new_commit(self) -> BatchTableCommit: ...
 
 class BucketRouter:
@@ -1804,6 +1842,7 @@ class PostponeFixedBucketWriteBuilder:
     Unknown partitions buffer until preparation; known layouts write directly.
     Rescaling and compaction are not performed.
     """
+    def commit_user(self) -> str: ...
     def with_commit_user(self, commit_user: str) -> "PostponeFixedBucketWriteBuilder": ...
     def resolve_bucket_plan(self) -> pyarrow.RecordBatch:
         """Known partition layouts from the latest writer snapshot, without SELECT.
@@ -1830,7 +1869,7 @@ class StreamWriteBuilder:
     def with_commit_user(self, commit_user: str) -> "StreamWriteBuilder": ...
     def with_restore_snapshot(self, snapshot_id: int) -> "StreamWriteBuilder": ...
     def new_write(self) -> StreamTableWrite: ...
-    def new_update(self) -> StreamTableUpdate: ...
+    def new_update(self, *, update_cols: Optional[Sequence[str]] = None) -> StreamTableUpdate: ...
     def new_commit(self) -> StreamTableCommit: ...
 
 class CatalogError(ValueError):
@@ -2415,7 +2454,12 @@ class FullTextRead:
     def read_plan(self, plan: FullTextScanPlan) -> GlobalIndexResult: ...
 
 class ShardTableUpdator:
-    def arrow_reader(self) -> RecordBatchReader:
+    def with_pyarrow_reader(
+        self, projection: Optional[List[str] | Dict[str, str | Tuple[str, ...]]] = None,
+    ) -> ShardTableUpdator:
+        """Return a PyArrow reader from arrow_reader(), optionally applying a final output projection."""
+        ...
+    def arrow_reader(self) -> RecordBatchReader | pyarrow.RecordBatchReader:
         """Read one captured shard once; values supplied later follow this reader's order."""
         ...
     def update_by_arrow_batch(self, data: pyarrow.RecordBatch) -> None: ...
