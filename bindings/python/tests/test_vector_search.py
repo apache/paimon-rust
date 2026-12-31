@@ -384,6 +384,19 @@ def test_vector_search_path_follows_selected_column(pk_table, table, batch):
     assert not _de_search(table, batch).is_primary_key_search()
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_primary_key_vectors_require_captured_plan(pk_table, batch):
+    search = _de_search(pk_table, batch).with_limit(2)
+    plan = search.new_vector_search_scan().scan()
+    read = (search.new_batch_vector_search_read().read_batch if batch
+            else search.new_vector_search_read().read)
+    with pytest.raises(ValueError, match="captured plan"):
+        read(iter(plan.splits()))
+    empty = read([]) if batch else [read([])]
+    assert len(empty) == (2 if batch else 1)
+    assert all(result.snapshot_id() is None and not result.positions() for result in empty)
+
+
 def test_full_text_search_path_before_scanning(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -397,6 +410,25 @@ def test_full_text_search_path_before_scanning(tmp_path):
     assert search.with_query("body", "needle").is_primary_key_search()
     assert not search.with_query("other", "needle").is_primary_key_search()
     assert not table.new_full_text_search_builder().with_query("body", "needle").is_primary_key_search()
+
+
+def test_primary_key_full_text_splits_keep_their_snapshot(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("CREATE TABLE paimon.db.t (id INT, body STRING, PRIMARY KEY (id)) "
+            "WITH ('bucket'='1', 'deletion-vectors.enabled'='true', 'global-index.full-text.index-columns'='body')")
+    ctx.sql("INSERT INTO paimon.db.t VALUES (1, 'needle')")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    search = table.new_full_text_search_builder().with_query('body', '{"match":{"query":"needle"}}').with_limit(2)
+    scan, reader = search.new_full_text_scan(), search.new_full_text_read()
+    plan = scan.scan()
+    ctx.sql("INSERT INTO paimon.db.t VALUES (2, 'needle')")
+    result = reader.read(iter(plan.splits()))
+    assert result.snapshot_id() == plan.snapshot().id()
+    assert result.positions() == reader.read_plan(plan).positions()
+    with pytest.raises(ValueError, match="share a captured snapshot"):
+        reader.read(plan.splits() + scan.scan().splits())
 
 
 def test_pk_distance_range_with_scalar_filter(pk_table):

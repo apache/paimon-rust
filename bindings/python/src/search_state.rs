@@ -70,6 +70,11 @@ impl<C: serde::Serialize + serde::de::DeserializeOwned> SearchSource<C> {
                 .cloned()
                 .map(crate::snapshot::PySnapshot::new));
         }
+        // Physical file positions belong to the scan that produced them.
+        // Resolving the head here could silently switch snapshots after a write.
+        if !self.table.schema().primary_keys().is_empty() {
+            return Ok(None);
+        }
         let snapshot =
             crate::catalog::execute(py, paimon::table::internal::resolve_snapshot(&self.table))?;
         Ok(snapshot.map(crate::snapshot::PySnapshot::new))

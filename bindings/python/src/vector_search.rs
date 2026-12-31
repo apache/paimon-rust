@@ -432,11 +432,15 @@ impl PyVectorScanPlan {
             splits.py(),
             split_iter(splits)?.collect::<PyResult<Vec<_>>>()?,
         )?;
-        let mut inner = VectorScanPlan::new(
-            snapshot.map(|snapshot| snapshot.inner.clone()),
-            vector_splits_from_python(original.as_any())?,
-        )
-        .map_err(to_py_err)?;
+        let splits = vector_splits_from_python(original.as_any())?;
+        if snapshot.is_none() && matches!(splits.first(), Some(SearchScanSplit::PrimaryKey { .. }))
+        {
+            return Err(PyValueError::new_err(
+                "Primary-key vector search requires a captured plan. Use read_plan() or read_batch_plan().",
+            ));
+        }
+        let mut inner =
+            VectorScanPlan::new(snapshot.map(|s| s.inner.clone()), splits).map_err(to_py_err)?;
         let mut sources = None;
         if let Some(ranges) = scalar_prefilter_ranges {
             inner = inner.with_scalar_prefilter_ranges(crate::search_plan::ranges(ranges)?);

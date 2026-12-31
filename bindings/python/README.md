@@ -121,8 +121,9 @@ per input query, in input order, including empty results.
 
 Scans, readers and plans support pickle. A transported plan keeps its original
 snapshot and sources. To read a subset, construct a plan from the selected
-splits and the original snapshot. For an unplanned list of splits, use
-`read(splits)` or `read_batch(splits)` on the reader.
+splits and the original snapshot. Primary-key vector searches require the
+captured plan for nonempty selections. Primary-key full-text splits can be
+read directly when they all identify the same snapshot.
 
 `read_plan`, `read_batch_plan` and hybrid `execute` accept an optional
 `executor`. A `SearchTaskExecutor` implements `map(tasks, ordered=True)`.

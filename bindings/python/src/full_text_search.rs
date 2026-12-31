@@ -27,7 +27,7 @@ use paimon::table::internal::plan_full_text_with_partitions;
 use paimon::table::internal::FullTextSearchState;
 use paimon::table::{
     FullTextRead, FullTextScan, FullTextScanPlan, FullTextSearchBuilder, HybridSearchRouteBuilder,
-    Table,
+    SearchScanSplit, Table,
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
@@ -228,9 +228,25 @@ impl PyFullTextRead {
     }
 
     fn read(&self, py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<PyGlobalIndexResult> {
+        let splits = full_text_splits_from_python(splits)?;
         let snapshot = self.source.snapshot(py, self.source.config.snapshot())?;
-        let plan = PyFullTextScanPlan::new(splits, snapshot.as_ref())?;
-        self.read_plan(py, &plan, None)
+        let snapshot = match (snapshot, splits.first()) {
+            (None, Some(SearchScanSplit::PrimaryKey { data_split, .. })) => {
+                let id = data_split.snapshot_id();
+                if id == 0 || !splits.iter().all(|split| {
+                    matches!(split, SearchScanSplit::PrimaryKey { data_split, .. } if data_split.snapshot_id() == id)
+                }) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "Primary-key search splits must share a captured snapshot",
+                    ));
+                }
+                let manager = self.source.table.snapshot_manager();
+                Some(crate::catalog::execute(py, manager.get_snapshot(id))?)
+            }
+            (snapshot, _) => snapshot.map(|s| s.inner),
+        };
+        let inner = FullTextScanPlan::new(snapshot, splits).map_err(to_py_err)?;
+        self.read_plan(py, &PyFullTextScanPlan { inner }, None)
     }
 
     #[pyo3(signature=(plan, executor=None))]
