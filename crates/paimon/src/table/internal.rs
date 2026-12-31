@@ -52,6 +52,7 @@ pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
+pub use super::table_merge_into::can_self_merge;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
 pub use super::vector_search_builder::VectorSearchState;
@@ -1087,4 +1088,29 @@ fn check_immutable_options(
     }
 
     Ok(())
+}
+
+/// Add rows and report retained input positions if buffered upsert rows were
+/// compacted. Callers can release resources attached to superseded rows.
+pub fn add_upsert_batch(
+    writer: &mut super::TableUpsert,
+    batch: arrow_array::RecordBatch,
+) -> crate::Result<Option<Vec<usize>>> {
+    writer.add_batch_with_selection(batch)
+}
+
+/// Complete the key pass and borrow the surviving key batches in source order.
+pub fn select_upsert_keys(
+    writer: &mut super::TableUpsert,
+) -> crate::Result<(&[arrow_array::RecordBatch], Option<Vec<usize>>)> {
+    writer.select_keys()
+}
+
+/// Attach payloads without changing the selected keys or their order. Splitting
+/// a batch by supplied fields preserves absent columns versus explicit NULLs.
+pub fn attach_upsert_payloads(
+    writer: &mut super::TableUpsert,
+    batches: Vec<arrow_array::RecordBatch>,
+) -> crate::Result<()> {
+    writer.attach_payloads(batches)
 }

@@ -172,6 +172,29 @@ def test_merge_map_keytime_after_rename(tmp_path, overwrite, expected):
     assert result["attrs"].to_pylist() == [[("key", {"ts": "10", "v": expected})]]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_internal_row_uses_ordered_fields_and_writer_projection(tmp_path, stream):
+    from types import SimpleNamespace
+
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    writer = builder.new_write().with_write_type(["id", "name"])
+    fields = [SimpleNamespace(name=name) for name in ["name", "unused", "id"]]
+    row = SimpleNamespace(fields=fields, get_field=lambda i: {0: "a", 2: 1}[i],
+                          get_row_kind=lambda: SimpleNamespace(value=0))
+    writer.write_row(row)
+    row.fields = [fields[0], fields[0]]
+    with pytest.raises(ValueError, match="duplicate row field"):
+        writer.write_row(row)
+    if stream:
+        builder.new_commit().commit(7, writer.prepare_commit(True, 7))
+    else:
+        builder.new_commit().commit(writer.prepare_commit())
+    assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pylist() == [
+        {"id": 1, "name": "a"}]
+
+
 def test_write_commit_read_roundtrip():
     with tempfile.TemporaryDirectory() as warehouse:
         ctx = _make_empty_table(warehouse)

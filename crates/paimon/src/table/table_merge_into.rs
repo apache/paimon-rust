@@ -415,6 +415,44 @@ impl MergeSource {
     }
 }
 
+/// A row-ID join can reuse the target scan only for two unrestricted reads
+/// of the same branch. A selected source must retain its own scan, even if
+/// it currently resolves to the head.
+#[cfg(feature = "internal-api")]
+pub fn can_self_merge(target: &Table, source: &MergeSource, on: &[(String, String)]) -> bool {
+    fn reads_head(table: &Table) -> bool {
+        let options = table.schema().core_options();
+        !table.is_time_traveled()
+            && !options.has_time_travel_selector()
+            && options.incremental_or_creation_time_option().is_none()
+            && matches!(options.scan_bucket(), Ok(None))
+            && table
+                .schema()
+                .options()
+                .get("scan.mode")
+                .is_none_or(|mode| {
+                    matches!(
+                        mode.to_ascii_lowercase().as_str(),
+                        "default" | "latest-full" | "full"
+                    )
+                })
+    }
+
+    let MergeSource::Table {
+        table,
+        snapshot: None,
+        ..
+    } = source
+    else {
+        return false;
+    };
+    matches!(on, [(left, right)] if left == ROW_ID && right == ROW_ID)
+        && target.branch() == table.branch()
+        && super::internal::same_table_location(target.location(), table.location())
+        && reads_head(target)
+        && reads_head(table)
+}
+
 fn invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::DataInvalid {
         message: message.into(),
