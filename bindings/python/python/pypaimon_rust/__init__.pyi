@@ -46,7 +46,7 @@ class RowIdExistenceConflict(RuntimeError):
     current_row_count: Optional[int]
 
 class TemporalIndex:
-    """Sort a source once by group, time and row ID for repeated temporal joins."""
+    """Sort once by group, time and row ID. Times must be non-null int64, float32 or float64."""
     def __init__(self, keys: pyarrow.RecordBatch, times: pyarrow.Array, row_ids: pyarrow.Array) -> None: ...
     @property
     def row_ids(self) -> pyarrow.Int64Array: ...
@@ -56,10 +56,6 @@ class TemporalIndex:
                       exact: bool = True, tolerance: Optional[float] = None,
                       preceding: Optional[float] = None, following: Optional[float] = None,
                       closed: str = "both") -> pyarrow.RecordBatch: ...
-
-class TemporalGroups:
-    def __init__(self, keys: pyarrow.RecordBatch) -> None: ...
-    def bounds(self, keys: pyarrow.RecordBatch) -> pyarrow.RecordBatch: ...
 
 class TemporalGather:
     def __init__(self, ids: pyarrow.Array, matches: Sequence[pyarrow.Array]) -> None: ...
@@ -80,12 +76,6 @@ class TemporalWindows:
         """Map output names to an operation or (source column, operation) in output order."""
         ...
     def aggregate(self, values: pyarrow.Array, operation: str) -> pyarrow.Array: ...
-
-def temporal_match(
-    times: pyarrow.Array, targets: pyarrow.Array, starts: pyarrow.Array, ends: pyarrow.Array,
-    mode: str, exact: bool = True, tolerance: Optional[float] = None,
-    preceding: Optional[float] = None, following: Optional[float] = None, left_closed: bool = True, right_closed: bool = True,
-) -> pyarrow.RecordBatch: ...
 
 class DataField:
     def __init__(self, id: int, name: str, data_type: Union[str, Dict[str, Any]],

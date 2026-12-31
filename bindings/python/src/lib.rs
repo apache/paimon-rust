@@ -77,10 +77,8 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     register_native_classes(m)?;
     context::register_module(py, m)?;
     m.add_class::<temporal::TemporalIndex>()?;
-    m.add_class::<temporal::TemporalGroups>()?;
     m.add_class::<temporal::TemporalWindows>()?;
     m.add_class::<temporal::TemporalGather>()?;
-    m.add_function(wrap_pyfunction!(temporal::temporal_match, m)?)?;
     m.add_function(wrap_pyfunction!(
         temporal_interpolation::temporal_interpolate,
         m

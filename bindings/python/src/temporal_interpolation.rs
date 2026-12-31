@@ -195,7 +195,7 @@ impl Times {
 }
 
 /// Interpolate two gathered Arrow columns at the supplied target times.
-/// The caller gathers endpoints using the positions returned by temporal_match.
+/// The caller gathers endpoints using the positions returned by TemporalIndex.match_indices.
 #[pyfunction]
 pub fn temporal_interpolate(
     py: Python<'_>,

@@ -17,10 +17,13 @@
 
 use super::array;
 use arrow::array::{
-    make_array, Array, ArrayData, ArrayRef, Decimal128Array, Float64Array, Int64Array,
+    make_array, Array, ArrayData, ArrayRef, ArrowNativeTypeOp, Decimal128Array, Float64Array,
+    Int64Array, PrimitiveArray, UInt64Array,
 };
 use arrow::compute::{cast, take};
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Field, Float32Type, Float64Type, Int64Type, Schema,
+};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use arrow_row::{RowConverter, SortField};
@@ -43,61 +46,77 @@ fn positions(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
 }
 
 /// Index the contiguous runs of a source sorted by group keys and time.
-#[pyclass(frozen, module = "pypaimon_rust")]
-pub struct TemporalGroups {
+pub(super) struct TemporalGroups {
     converter: RowConverter,
     ranges: HashMap<Vec<u8>, (i64, i64)>,
 }
 
-#[pymethods]
 impl TemporalGroups {
-    #[new]
-    fn new(py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Self> {
-        Self::build(py, RecordBatch::from_pyarrow_bound(keys)?)
+    // Encode each group once. Keep row positions 64-bit through the final gather.
+    pub(super) fn build(
+        keys: &RecordBatch,
+        times: &ArrayData,
+        ids: &Int64Array,
+    ) -> PyResult<(Self, UInt64Array)> {
+        match times.data_type() {
+            DataType::Int64 => Self::sorted::<Int64Type>(keys, times, ids),
+            DataType::Float32 => Self::sorted::<Float32Type>(keys, times, ids),
+            DataType::Float64 => Self::sorted::<Float64Type>(keys, times, ids),
+            _ => Err(invalid("Expected int64, float32 or float64 time keys")),
+        }
     }
 
-    fn bounds(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        let (starts, ends) = self.lookup(py, keys)?;
-        let bounds = RecordBatch::try_from_iter([
-            ("start", Arc::new(starts) as ArrayRef),
-            ("end", Arc::new(ends) as ArrayRef),
-        ])
-        .map_err(invalid)?;
-        Ok(bounds.to_pyarrow(py)?.unbind())
-    }
-}
-
-impl TemporalGroups {
-    pub(super) fn build(py: Python<'_>, keys: RecordBatch) -> PyResult<Self> {
+    fn sorted<T: ArrowPrimitiveType>(
+        keys: &RecordBatch,
+        times: &ArrayData,
+        ids: &Int64Array,
+    ) -> PyResult<(Self, UInt64Array)>
+    where
+        T::Native: ArrowNativeTypeOp,
+    {
+        let times = PrimitiveArray::<T>::from(times.clone());
         if keys.num_columns() == 0 {
             return Err(invalid("Expected at least one temporal key column"));
         }
-        py.detach(move || {
-            let fields = keys
-                .columns()
-                .iter()
-                .map(|a| SortField::new(a.data_type().clone()))
-                .collect();
-            let converter = RowConverter::new(fields).map_err(invalid)?;
-            let rows = converter.convert_columns(keys.columns()).map_err(invalid)?;
-            let mut ranges = HashMap::new();
-            let mut i = 0;
-            while i < rows.num_rows() {
-                let start = i;
-                let key = rows.row(i);
-                i += 1;
-                while i < rows.num_rows() && rows.row(i) == key {
-                    i += 1;
-                }
-                if ranges
-                    .insert(key.as_ref().to_vec(), (start as i64, i as i64))
-                    .is_some()
-                {
-                    return Err(invalid("Temporal source groups must be contiguous"));
-                }
+        let fields = keys
+            .columns()
+            .iter()
+            .map(|a| SortField::new(a.data_type().clone()))
+            .collect();
+        let converter = RowConverter::new(fields).map_err(invalid)?;
+        let rows = converter.convert_columns(keys.columns()).map_err(invalid)?;
+        let mut groups = HashMap::<_, Vec<u64>>::new();
+        // Hash each consecutive run only once, including already sorted inputs.
+        let mut start = 0;
+        while start < rows.num_rows() {
+            let key = rows.row(start);
+            let mut end = start + 1;
+            while end < rows.num_rows() && rows.row(end) == key {
+                end += 1;
             }
-            Ok(Self { converter, ranges })
-        })
+            groups
+                .entry(key.data())
+                .or_default()
+                .extend(start as u64..end as u64);
+            start = end;
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_unstable_by_key(|(key, _)| *key);
+        let mut ranges = HashMap::with_capacity(groups.len());
+        let mut order = Vec::with_capacity(keys.num_rows());
+        for (key, mut group) in groups {
+            group.sort_unstable_by(|&i, &j| {
+                let (i, j) = (i as usize, j as usize);
+                times
+                    .value(i)
+                    .compare(times.value(j))
+                    .then_with(|| ids.value(i).cmp(&ids.value(j)))
+            });
+            let start = order.len() as i64;
+            order.append(&mut group);
+            ranges.insert(key.to_vec(), (start, order.len() as i64));
+        }
+        Ok((Self { converter, ranges }, order.into()))
     }
 
     pub(super) fn lookup(
