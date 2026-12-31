@@ -917,7 +917,7 @@ class ConsumerManager:
     def expire(self, cutoff_millis: int) -> None: ...
 
 class IndexedLookup:
-    """Lookup plans share the validated index and pinned snapshot."""
+    """Pickle preserves the table, validated index and snapshot across workers."""
     def snapshot(self) -> Snapshot: ...
     def plan(self, keys: Union[pyarrow.Array, Sequence[Union[int, str]]]) -> Plan:
         """Arrow inputs must match the key type and contain no nulls."""
