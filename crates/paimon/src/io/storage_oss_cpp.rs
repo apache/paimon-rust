@@ -169,6 +169,7 @@ pub(crate) fn oss_cpp_config_build(
         config: config.clone(),
         bucket: bucket.to_string(),
     })
+    .map(super::with_executor)
     .map_err(|e| crate::Error::IoUnexpected {
         message: "Cannot build OSS C++ operator".to_string(),
         source: Box::new(e),
@@ -226,6 +227,10 @@ impl Service for CppService {
     fn info(&self) -> ServiceInfo {
         self.info.clone()
     }
+    fn hints(&self) -> opendal::Hints {
+        opendal::Hints::new().with_shared(true)
+    }
+
     fn capability(&self) -> Capability {
         oss_native::capability()
     }

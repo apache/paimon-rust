@@ -149,7 +149,7 @@ impl ConsumerManager {
             {
                 continue;
             }
-            // OpenDAL would trim this path and could delete an excluded consumer instead.
+            // Reject ambiguous names before deletion, even when the lister preserves whitespace.
             if status.path.trim_end() != status.path {
                 return Err(crate::Error::DataInvalid {
                     message: format!(
@@ -718,18 +718,19 @@ mod tests {
         for suffix in [" ", "\t", "\u{00a0}", "\u{3000}"] {
             let name = format!("consumer-job{suffix}");
             std::fs::write(directory.join(&name), "keep alias").unwrap();
-            // The filesystem lister normalizes these names to "consumer-job".
-            manager
+            // OpenDAL 0.60 preserves trailing whitespace in filesystem listings.
+            let error = manager
                 .clear(Some(&format!("job{suffix}")), Some("job"))
                 .await
-                .unwrap();
+                .unwrap_err();
+            assert!(error.to_string().contains("trailing whitespace"));
             assert_eq!(
                 std::fs::read(directory.join("consumer-job")).unwrap(),
                 b"keep"
             );
             assert_eq!(std::fs::read(directory.join(&name)).unwrap(), b"keep alias");
         }
-        manager.clear(None, Some("job")).await.unwrap();
+        assert!(manager.clear(None, Some("job")).await.is_err());
         assert_eq!(
             std::fs::read(directory.join("consumer-job")).unwrap(),
             b"keep"
