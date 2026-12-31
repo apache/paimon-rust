@@ -40,8 +40,12 @@ struct Edits {
 
 impl Edits {
     fn insert(&mut self, path: &str, idx: usize) -> Result<()> {
+        let segments = parse_path(path)?;
+        if segments.len() > super::MAX_NESTING_DEPTH {
+            return data_invalid("VARIANT update path exceeds maximum nesting depth");
+        }
         let mut node = self;
-        for segment in parse_path(path)? {
+        for segment in segments {
             if node.value.is_some() {
                 return data_invalid("VARIANT paths must not overlap");
             }
@@ -307,6 +311,7 @@ fn update(
     let mut cache = RebuildMetadataCache::default();
     let mut rows = Vec::with_capacity(column.len());
     let mut changed = [false, false];
+    let mut lengths = [0usize; 2];
     for row in 0..column.len() {
         if column.is_null(row) {
             rows.push(None);
@@ -315,21 +320,26 @@ fn update(
         let value = binary(column.column(0), row)?;
         let metadata = binary(column.column(1), row)?;
         let root = VariantRef::new(value, metadata, 0)?;
-        if let EditMode::Replace { strict } = mode {
-            if !edits.select(Some(root), strict, updates)? {
-                rows.push(Some([Cow::Borrowed(value), Cow::Borrowed(metadata)]));
-                continue;
+        let apply = match mode {
+            EditMode::Replace { strict } => edits.select(Some(root), strict, updates)?,
+            EditMode::Set => true,
+        };
+        let parts = if apply {
+            let mut out = VariantBuilder::with_source_metadata(cache.get_or_parse(metadata)?);
+            edits.write(&mut out, root, updates, row, matches!(mode, EditMode::Set))?;
+            let result = out.result()?;
+            changed[0] |= result.value() != value;
+            changed[1] |= result.metadata() != metadata;
+            [Cow::Owned(result.value), Cow::Owned(result.metadata)]
+        } else {
+            [Cow::Borrowed(value), Cow::Borrowed(metadata)]
+        };
+        for (i, part) in parts.iter().enumerate() {
+            if column.column(i).data_type() == &DataType::Binary {
+                lengths[i] = binary_offset(lengths[i], part.len())?;
             }
         }
-        let mut out = VariantBuilder::with_source_metadata(cache.get_or_parse(metadata)?);
-        edits.write(&mut out, root, updates, row, matches!(mode, EditMode::Set))?;
-        let result = out.result()?;
-        changed[0] |= result.value() != value;
-        changed[1] |= result.metadata() != metadata;
-        rows.push(Some([
-            Cow::Owned(result.value),
-            Cow::Owned(result.metadata),
-        ]));
+        rows.push(Some(parts));
     }
     let mut children = column.columns().to_vec();
     for (i, array) in children.iter_mut().enumerate() {
@@ -342,9 +352,6 @@ fn update(
         *array = if array.data_type() == &DataType::LargeBinary {
             Arc::new(LargeBinaryArray::from_iter(values))
         } else {
-            if values.clone().flatten().map(|v| v.len()).sum::<usize>() > i32::MAX as usize {
-                return data_invalid("VARIANT binary offsets exceed int32");
-            }
             Arc::new(BinaryArray::from_iter(values))
         };
     }
@@ -354,6 +361,13 @@ fn update(
             source: None,
         }
     })
+}
+
+fn binary_offset(previous: usize, len: usize) -> Result<usize> {
+    match previous.checked_add(len) {
+        Some(end) if end <= i32::MAX as usize => Ok(end),
+        _ => data_invalid("VARIANT binary offsets exceed int32"),
+    }
 }
 
 fn binary(array: &ArrayRef, row: usize) -> Result<&[u8]> {
@@ -366,5 +380,26 @@ fn binary(array: &ArrayRef, row: usize) -> Result<&[u8]> {
         Ok(a.value(row))
     } else {
         data_invalid("Variant child must be Binary or LargeBinary")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_offset_checks_each_append() {
+        let max = i32::MAX as usize;
+        assert_eq!(binary_offset(max - 1, 1).unwrap(), max);
+        assert!(binary_offset(max, 1).is_err());
+        assert!(binary_offset(1, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn oversized_paths_do_not_build_recursive_edits() {
+        let mut edits = Edits::default();
+        let path = format!("${}", ".a".repeat(super::super::MAX_NESTING_DEPTH + 1));
+        assert!(edits.insert(&path, 0).is_err());
+        assert!(edits.children.is_empty());
     }
 }

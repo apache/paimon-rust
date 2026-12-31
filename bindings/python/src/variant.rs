@@ -367,9 +367,16 @@ fn edit(
         .validate_full()
         .map_err(|err| PyValueError::new_err(err.to_string()))?;
     let input = StructArray::from(input);
+    let extension = pa.getattr("BaseExtensionType")?;
     let updates = updates
         .iter()
         .map(|(name, array)| {
+            let ty = array.getattr("type")?;
+            if ty.is_instance(&extension)? {
+                return Err(PyTypeError::new_err(format!(
+                    "Unsupported VARIANT update type: {ty}"
+                )));
+            }
             let array = crate::arrow_input::array_from_pyarrow(&array)?;
             Ok((name.extract::<String>()?, array))
         })

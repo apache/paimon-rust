@@ -354,6 +354,21 @@ def test_missing_replace_keeps_nonmonotonic_object_offsets(binary_type):
         variant_replace(array, {"$.missing": pa.array([5])}, strict=True)
 
 
+def test_variant_edits_reject_deep_paths_and_extension_storage():
+    from pypaimon_rust.data import variant_replace, variant_set
+
+    column = _json_column({})
+    arrays = [pa.ExtensionArray.from_storage(_LogicalIntType(), pa.array([1]))]
+    if hasattr(pa, "json_"):
+        arrays.append(pa.ExtensionArray.from_storage(pa.json_(), pa.array(["1"])))
+    for edit in (variant_set, variant_replace):
+        for array in arrays:
+            with pytest.raises(TypeError, match="Unsupported VARIANT update type"):
+                edit(column, {"$.x": array})
+        with pytest.raises(ValueError, match="nesting depth"):
+            edit(column, {"$" + ".x" * 1001: pa.array([1])})
+
+
 def test_typed_variant_edits_preserve_metadata_and_nulls():
     from pypaimon_rust.data import variant_replace, variant_set
     array = pa.StructArray.from_arrays([
