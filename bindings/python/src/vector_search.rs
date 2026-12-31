@@ -33,7 +33,9 @@ use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
 use crate::predicate::dict_to_table_predicate;
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
+use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
+use paimon::table::internal::VectorSearchState;
 
 fn build_distance_range(
     min_distance: Option<f64>,
@@ -49,9 +51,15 @@ fn build_distance_range(
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
+enum VectorScanState {
+    Single(VectorSearchState),
+    Batch(SearchConfig),
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct SearchConfig {
-    snapshot: Option<Option<paimon::spec::Snapshot>>,
+    snapshot: Option<paimon::table::ReadSnapshot>,
     column: Option<String>,
     limit: Option<usize>,
     distance_range: Option<VectorDistanceRange>,
@@ -67,7 +75,7 @@ impl SearchConfig {
     ) -> paimon::Result<paimon::table::BatchVectorSearchBuilder<'a>> {
         let mut builder = table.new_batch_vector_search_builder();
         if let Some(snapshot) = &self.snapshot {
-            builder.with_snapshot(snapshot.as_ref());
+            builder.with_snapshot(snapshot.snapshot());
         }
         if let Some(column) = &self.column {
             builder.with_vector_column(column);
@@ -94,18 +102,27 @@ impl SearchConfig {
 #[pyclass(name = "VectorSearchBuilder", module = "pypaimon_rust")]
 pub struct PyVectorSearchBuilder {
     table: Arc<Table>,
+    origin: Arc<crate::table::Origin>,
     inner: VectorSearchBuilder<'static>,
 }
 
 impl PyVectorSearchBuilder {
-    pub(crate) fn new(table: Arc<Table>) -> Self {
+    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
         let inner = table.new_vector_search_builder().into_owned();
-        Self { table, inner }
+        Self {
+            table,
+            inner,
+            origin,
+        }
     }
 
-    pub(crate) fn from_hybrid_route(route: &HybridSearchRouteBuilder) -> PyResult<Self> {
+    pub(crate) fn from_hybrid_route(
+        route: &HybridSearchRouteBuilder,
+        origin: Arc<crate::table::Origin>,
+    ) -> PyResult<Self> {
         Ok(Self {
             table: Arc::clone(route.table()),
+            origin,
             inner: route.vector_search_builder().map_err(to_py_err)?,
         })
     }
@@ -116,9 +133,9 @@ impl PyVectorSearchBuilder {
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
-        snapshot: Option<PyRef<'_, PySnapshot>>,
+        snapshot: Option<&PySnapshot>,
     ) -> PyRefMut<'py, Self> {
-        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        let snapshot = snapshot.map(|s| &s.inner);
         slf.inner.with_snapshot(snapshot);
         slf
     }
@@ -189,11 +206,25 @@ impl PyVectorSearchBuilder {
 
     fn new_vector_search_scan(&self) -> PyResult<PyVectorScan> {
         let inner = self.inner.new_scan().map_err(to_py_err)?;
-        Ok(PyVectorScan { inner })
+        Ok(PyVectorScan {
+            inner,
+            source: SearchSource::new(
+                &self.table,
+                &self.origin,
+                VectorScanState::Single(VectorSearchState::capture(&self.inner, true)),
+            ),
+        })
     }
     fn new_vector_search_read(&self) -> PyResult<PyVectorRead> {
         let inner = self.inner.new_read().map_err(to_py_err)?;
-        Ok(PyVectorRead { inner })
+        Ok(PyVectorRead {
+            inner,
+            source: SearchSource::new(
+                &self.table,
+                &self.origin,
+                VectorSearchState::capture(&self.inner, false),
+            ),
+        })
     }
     fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
         let results = py
@@ -206,14 +237,16 @@ impl PyVectorSearchBuilder {
 #[pyclass(name = "BatchVectorSearchBuilder", module = "pypaimon_rust")]
 pub struct PyBatchVectorSearchBuilder {
     table: Arc<Table>,
+    origin: Arc<crate::table::Origin>,
     config: SearchConfig,
     query: Option<Vec<Vec<f32>>>,
 }
 
 impl PyBatchVectorSearchBuilder {
-    pub(crate) fn new(table: Arc<Table>) -> Self {
+    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
         Self {
             table,
+            origin,
             config: SearchConfig::default(),
             query: None,
         }
@@ -225,10 +258,10 @@ impl PyBatchVectorSearchBuilder {
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
-        snapshot: Option<PyRef<'_, PySnapshot>>,
+        snapshot: Option<&PySnapshot>,
     ) -> PyRefMut<'py, Self> {
-        let snapshot = snapshot.as_deref().map(|s| &s.inner);
-        slf.config.snapshot = Some(snapshot.cloned());
+        let snapshot = snapshot.map(|s| &s.inner);
+        slf.config.snapshot = Some(paimon::table::ReadSnapshot::new(snapshot));
         slf
     }
 
@@ -304,7 +337,14 @@ impl PyBatchVectorSearchBuilder {
             .map_err(to_py_err)?
             .new_scan()
             .map_err(to_py_err)?;
-        Ok(PyVectorScan { inner })
+        Ok(PyVectorScan {
+            inner,
+            source: SearchSource::new(
+                &self.table,
+                &self.origin,
+                VectorScanState::Batch(self.config.clone()),
+            ),
+        })
     }
     fn new_batch_vector_search_read(&self) -> PyResult<PyBatchVectorRead> {
         let mut builder = self.config.batch(&self.table).map_err(to_py_err)?;
@@ -312,7 +352,14 @@ impl PyBatchVectorSearchBuilder {
             builder.with_query_vectors(query.clone());
         }
         let inner = builder.new_read().map_err(to_py_err)?;
-        Ok(PyBatchVectorRead { inner })
+        Ok(PyBatchVectorRead {
+            inner,
+            source: SearchSource::new(
+                &self.table,
+                &self.origin,
+                (self.config.clone(), self.query.clone().unwrap_or_default()),
+            ),
+        })
     }
     fn execute(&self, py: Python<'_>) -> PyResult<Vec<PyGlobalIndexResult>> {
         let mut builder = self.config.batch(&self.table).map_err(to_py_err)?;
@@ -328,11 +375,29 @@ impl PyBatchVectorSearchBuilder {
 
 #[pyclass(name = "VectorScan", module = "pypaimon_rust")]
 pub struct PyVectorScan {
+    source: SearchSource<VectorScanState>,
     inner: VectorScan,
 }
 
 #[pymethods]
 impl PyVectorScan {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        slf.borrow().source.reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<VectorScanState> = SearchSource::restore(table, state)?;
+        let inner = (match &source.config {
+            VectorScanState::Single(request) => request.bind(&source.table).new_scan(),
+            VectorScanState::Batch(request) => {
+                request.batch(&source.table).map_err(to_py_err)?.new_scan()
+            }
+        })
+        .map_err(to_py_err)?;
+        Ok(Self { inner, source })
+    }
+
     fn scan(&self, py: Python<'_>) -> PyResult<PyVectorScanPlan> {
         let inner = py
             .detach(|| runtime().block_on(plan_vector_with_partitions(&self.inner)))
@@ -357,13 +422,16 @@ impl PyVectorScanPlan {
     #[pyo3(signature = (splits, snapshot=None, *, scalar_prefilter_ranges=None))]
     fn new(
         splits: &Bound<'_, PyAny>,
-        snapshot: Option<PyRef<'_, PySnapshot>>,
+        snapshot: Option<&PySnapshot>,
         scalar_prefilter_ranges: Option<Vec<(i64, i64)>>,
     ) -> PyResult<Self> {
-        use crate::search_plan::{split_sequence, PyRawVectorSearchSplit};
+        use crate::search_plan::{split_iter, PyRawVectorSearchSplit};
         use paimon::table::SearchScanSplit;
 
-        let original = split_sequence(splits)?.to_tuple()?;
+        let original = PyTuple::new(
+            splits.py(),
+            split_iter(splits)?.collect::<PyResult<Vec<_>>>()?,
+        )?;
         let mut inner = VectorScanPlan::new(
             snapshot.map(|snapshot| snapshot.inner.clone()),
             vector_splits_from_python(original.as_any())?,
@@ -439,75 +507,121 @@ impl PyVectorScanPlan {
 
 #[pyclass(name = "VectorRead", module = "pypaimon_rust")]
 pub struct PyVectorRead {
+    source: SearchSource<VectorSearchState>,
     inner: VectorRead,
 }
 
 #[pymethods]
 impl PyVectorRead {
-    fn read_plan(&self, py: Python<'_>, plan: &PyVectorScanPlan) -> PyResult<PyGlobalIndexResult> {
-        py.detach(|| runtime().block_on(self.inner.read(plan.inner.clone())))
-            .map(PyGlobalIndexResult::new)
-            .map_err(to_py_err)
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        slf.borrow().source.reduce(slf.get_type())
     }
 
-    fn _read_plan_with_executor(
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<VectorSearchState> = SearchSource::restore(table, state)?;
+        let inner = source
+            .config
+            .bind(&source.table)
+            .new_read()
+            .map_err(to_py_err)?;
+        Ok(Self { inner, source })
+    }
+
+    fn read(&self, py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<PyGlobalIndexResult> {
+        let snapshot = self.source.snapshot(py, self.source.config.snapshot())?;
+        let plan = PyVectorScanPlan::new(splits, snapshot.as_ref(), None)?;
+        self.read_plan(py, &plan, None)
+    }
+
+    #[pyo3(signature=(plan, executor=None))]
+    fn read_plan(
         &self,
         py: Python<'_>,
         plan: &PyVectorScanPlan,
-        executor: Py<PyAny>,
+        executor: Option<Py<PyAny>>,
     ) -> PyResult<PyGlobalIndexResult> {
-        let executor = crate::search_task::PythonSearchTaskExecutor::new(executor);
-        let result = py.detach(|| {
-            runtime().block_on(paimon::table::internal::read_vector_with_executor(
-                &self.inner,
-                plan.inner.clone(),
-                &executor,
-            ))
-        });
-        if let Some(error) = executor.take_error() {
-            return Err(error);
-        }
-        result.map(PyGlobalIndexResult::new).map_err(to_py_err)
+        crate::search_task::run_search(
+            py,
+            executor,
+            || self.source.py_table(),
+            |executor| match executor {
+                None => runtime().block_on(self.inner.read(plan.inner.clone())),
+                Some(executor) => {
+                    runtime().block_on(paimon::table::internal::read_vector_with_executor(
+                        &self.inner,
+                        plan.inner.clone(),
+                        executor,
+                    ))
+                }
+            },
+        )
+        .map(PyGlobalIndexResult::new)
     }
 }
 
 #[pyclass(name = "BatchVectorRead", module = "pypaimon_rust")]
 pub struct PyBatchVectorRead {
+    source: SearchSource<(SearchConfig, Vec<Vec<f32>>)>,
     inner: BatchVectorRead,
 }
 
 #[pymethods]
 impl PyBatchVectorRead {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        slf.borrow().source.reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<(SearchConfig, Vec<Vec<f32>>)> =
+            SearchSource::restore(table, state)?;
+        let inner = (source
+            .config
+            .0
+            .batch(&source.table)
+            .map_err(to_py_err)?
+            .with_query_vectors(source.config.1.clone())
+            .new_read())
+        .map_err(to_py_err)?;
+        Ok(Self { inner, source })
+    }
+
+    fn read_batch(
+        &self,
+        py: Python<'_>,
+        splits: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<PyGlobalIndexResult>> {
+        let snapshot = self
+            .source
+            .snapshot(py, self.source.config.0.snapshot.as_ref())?;
+        let plan = PyVectorScanPlan::new(splits, snapshot.as_ref(), None)?;
+        self.read_batch_plan(py, &plan, None)
+    }
+
+    #[pyo3(signature=(plan, executor=None))]
     fn read_batch_plan(
         &self,
         py: Python<'_>,
         plan: &PyVectorScanPlan,
+        executor: Option<Py<PyAny>>,
     ) -> PyResult<Vec<PyGlobalIndexResult>> {
-        py.detach(|| runtime().block_on(self.inner.read(plan.inner.clone())))
-            .map(|results| results.into_iter().map(PyGlobalIndexResult::new).collect())
-            .map_err(to_py_err)
-    }
-
-    fn _read_batch_plan_with_executor(
-        &self,
-        py: Python<'_>,
-        plan: &PyVectorScanPlan,
-        executor: Py<PyAny>,
-    ) -> PyResult<Vec<PyGlobalIndexResult>> {
-        let executor = crate::search_task::PythonSearchTaskExecutor::new(executor);
-        let result = py.detach(|| {
-            runtime().block_on(paimon::table::internal::read_batch_vector_with_executor(
-                &self.inner,
-                plan.inner.clone(),
-                &executor,
-            ))
-        });
-        if let Some(error) = executor.take_error() {
-            return Err(error);
-        }
-        result
-            .map(|results| results.into_iter().map(PyGlobalIndexResult::new).collect())
-            .map_err(to_py_err)
+        crate::search_task::run_search(
+            py,
+            executor,
+            || self.source.py_table(),
+            |executor| match executor {
+                None => runtime().block_on(self.inner.read(plan.inner.clone())),
+                Some(executor) => {
+                    runtime().block_on(paimon::table::internal::read_batch_vector_with_executor(
+                        &self.inner,
+                        plan.inner.clone(),
+                        executor,
+                    ))
+                }
+            },
+        )
+        .map(|results| results.into_iter().map(PyGlobalIndexResult::new).collect())
     }
 }
 

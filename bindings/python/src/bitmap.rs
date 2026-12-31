@@ -36,6 +36,13 @@ struct Rows {
 type BitmapPickle = (Py<PyAny>, (Py<PyBytes>, bool));
 
 impl PyBitmap {
+    fn operand(other: &Bound<'_, PyAny>) -> PyResult<RoaringTreemap> {
+        if let Ok(bitmap) = other.cast::<Self>() {
+            return Ok(bitmap.get().rows().ids.clone());
+        }
+        other.try_iter()?.map(|v| v?.extract::<u64>()).collect()
+    }
+
     fn encoded(&self) -> PyResult<(Vec<u8>, bool)> {
         let rows = self.rows();
         let mut bytes = Vec::with_capacity(rows.ids.serialized_size());
@@ -80,6 +87,15 @@ impl PyBitmap {
         Ok(Self::from_ids(ids))
     }
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn cardinality(&self) -> usize {
+        self.len()
+    }
+    fn contains(&self, value: &Bound<'_, PyAny>) -> bool {
+        self.__contains__(value)
+    }
     fn __len__(&self) -> usize {
         self.len()
     }
@@ -119,10 +135,36 @@ impl PyBitmap {
             .ok_or_else(|| PyValueError::new_err("Empty bitmap"))
     }
 
-    fn intersection_cardinality(&self, other: &Self) -> u64 {
-        let right = other.rows().ids.clone();
-        self.rows().ids.intersection_len(&right)
+    fn intersection_cardinality(&self, other: &Bound<'_, PyAny>) -> PyResult<u64> {
+        let right = Self::operand(other)?;
+        Ok(self.rows().ids.intersection_len(&right))
     }
+
+    fn range_cardinality(&self, start: u64, end: u64) -> u64 {
+        let rows = self.rows();
+        rows.ids.rank(end).saturating_sub(
+            start
+                .checked_sub(1)
+                .map_or(0, |before| rows.ids.rank(before)),
+        )
+    }
+
+    fn to_list(&self) -> Vec<u64> {
+        self.rows().ids.iter().collect()
+    }
+
+    fn remove_all_inplace(&self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        let right = Self::operand(other)?;
+        self.edit(|ids| *ids -= right);
+        Ok(())
+    }
+
+    fn or_inplace(&self, other: &Bound<'_, PyAny>) -> PyResult<()> {
+        let right = Self::operand(other)?;
+        self.edit(|ids| *ids |= right);
+        Ok(())
+    }
+
     fn __and__(&self, other: &Self) -> Self {
         let right = other.rows().ids.clone();
         Self::from_ids(&self.rows().ids & right)

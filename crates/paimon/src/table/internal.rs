@@ -38,6 +38,7 @@ pub use super::blob_resolver::{read_range_views, BlobReadSpan};
 pub use super::branch_manager::create_branch;
 pub use super::chunk_shuffle::PythonRandom;
 pub use super::data_file_path_factory::BucketPaths;
+pub use super::full_text_search_builder::FullTextSearchState;
 pub use super::global_index_build_plan::index_build_source;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
@@ -45,6 +46,7 @@ pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
+pub use super::vector_search_builder::VectorSearchState;
 pub use super::write_builder::new_commit_user;
 use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,

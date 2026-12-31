@@ -119,6 +119,18 @@ The plan pins one snapshot and can be reused with different queries. Scalar and
 partition filters are applied before ranking. Batch builders return one result
 per input query, in input order, including empty results.
 
+Scans, readers and plans support pickle. A transported plan keeps its original
+snapshot and sources. To read a subset, construct a plan from the selected
+splits and the original snapshot. For an unplanned list of splits, use
+`read(splits)` or `read_batch(splits)` on the reader.
+
+`read_plan`, `read_batch_plan` and hybrid `execute` accept an optional
+`executor`. A callback receives the shared context bytes and an ordered list
+of task payloads. It returns the results of `table.execute_search_task(task,
+context)` in input order. A reusable scheduler can implement
+`bind_search(table)` to create a dedicated callback per query. The SDK calls
+`close()` on this callback when the query finishes, including on failure.
+
 Data Evolution results expose scored global row IDs through `row_ids()`. PK
 results expose physical positions and Java-compatible scored split bytes;
 `new_read_builder()` reads both result types from their source snapshot and

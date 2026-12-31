@@ -50,6 +50,7 @@ mod row_input;
 mod rows;
 mod schema;
 mod search_plan;
+mod search_state;
 mod search_task;
 mod shard_update;
 mod system_table;

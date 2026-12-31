@@ -20,6 +20,34 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyList};
 use std::sync::Mutex;
 
+/// A plain callable schedules batches directly. A reusable scheduler binds
+/// one callback per search, shared by all its routes and closed on every exit.
+pub(crate) fn run_search<T: Send>(
+    py: Python<'_>,
+    scheduler: Option<Py<PyAny>>,
+    table: impl FnOnce() -> crate::table::PyTable,
+    run: impl FnOnce(Option<&PythonSearchTaskExecutor>) -> paimon::Result<T> + Send,
+) -> PyResult<T> {
+    let Some(scheduler) = scheduler else {
+        return py.detach(|| run(None)).map_err(crate::error::to_py_err);
+    };
+    let bound = !scheduler.bind(py).is_callable();
+    let callback = if bound {
+        scheduler.call_method1(py, "bind_search", (table(),))?
+    } else {
+        scheduler
+    };
+    let executor = PythonSearchTaskExecutor::new(callback);
+    let result = py.detach(|| run(Some(&executor)));
+    if bound {
+        executor.callback.call_method0(py, "close")?;
+    }
+    if let Some(err) = executor.take_error() {
+        return Err(err);
+    }
+    result.map_err(crate::error::to_py_err)
+}
+
 pub(crate) struct PythonSearchTaskExecutor {
     callback: Py<PyAny>,
     error: Mutex<Option<PyErr>>,

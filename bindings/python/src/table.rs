@@ -52,7 +52,7 @@ type IndexEntry = (
 pub struct PyTable {
     source: TableSource,
     write_table: PyOnceLock<Arc<paimon::table::Table>>,
-    origin: Arc<Origin>,
+    pub(crate) origin: Arc<Origin>,
 }
 
 type Properties = HashMap<String, String>;
@@ -1034,7 +1034,7 @@ impl PyTable {
         })
     }
 
-    fn _execute_search_task<'py>(
+    fn execute_search_task<'py>(
         &self,
         py: Python<'py>,
         task: &[u8],
@@ -1056,18 +1056,21 @@ impl PyTable {
     ) -> PyResult<crate::full_text_search::PyFullTextSearchBuilder> {
         Ok(crate::full_text_search::PyFullTextSearchBuilder::new(
             Arc::clone(self.native()?),
+            self.origin.clone(),
         ))
     }
 
     fn new_hybrid_search_builder(&self) -> PyResult<crate::hybrid_search::PyHybridSearchBuilder> {
         Ok(crate::hybrid_search::PyHybridSearchBuilder::new(
             Arc::clone(self.native()?),
+            self.origin.clone(),
         ))
     }
 
     fn new_vector_search_builder(&self) -> PyResult<crate::vector_search::PyVectorSearchBuilder> {
         Ok(crate::vector_search::PyVectorSearchBuilder::new(
             Arc::clone(self.native()?),
+            self.origin.clone(),
         ))
     }
 
@@ -1076,6 +1079,7 @@ impl PyTable {
     ) -> PyResult<crate::vector_search::PyBatchVectorSearchBuilder> {
         Ok(crate::vector_search::PyBatchVectorSearchBuilder::new(
             Arc::clone(self.native()?),
+            self.origin.clone(),
         ))
     }
 

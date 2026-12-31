@@ -1033,6 +1033,8 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
         assert context.snapshot.commit_user() == 'callback-user'
     entry = context.commit_entries[0]
     file = entry.file
+    assert entry.partition_spec == {}
+    assert file.file_path.endswith('/' + file.file_name)
     assert isinstance(entry.partition, bytes)
     assert file.row_count == 2
     assert file.file_size > 0

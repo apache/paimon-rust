@@ -73,18 +73,71 @@ def _de_search(table, batch):
     return table.new_vector_search_builder().with_vector_column('embedding').with_query_vector([1, 0])
 
 
+@pytest.mark.parametrize('batch', [False, True])
+def test_transport_captures_search_and_empty_snapshot(table, batch):
+    import pickle
+
+    search = _de_search(table, batch).with_limit(2)
+    scan = search.new_vector_search_scan()
+    reader = search.new_batch_vector_search_read() if batch else search.new_vector_search_read()
+    search.with_limit(1).with_snapshot(None)
+    empty_scan = search.new_vector_search_scan()
+    scan, reader, empty_scan = pickle.loads(pickle.dumps((scan, reader, empty_scan)))
+    assert empty_scan.scan().snapshot() is None
+    plan = scan.scan()
+    assert plan.snapshot().id() == 1
+    if batch:
+        planned = reader.read_batch_plan(plan)
+        split_hits = reader.read_batch(iter(plan.splits()))
+    else:
+        planned = [reader.read_plan(plan)]
+        split_hits = [reader.read(iter(plan.splits()))]
+    assert [r.row_ids() for r in split_hits] == [r.row_ids() for r in planned]
+    for result in planned:
+        assert len(result) == 2
+        assert result.is_scored() and not result.is_split_result()
+        assert not result.is_empty()
+        assert result.results().cardinality() == 2
+        for row_id, score in result.row_ids().items():
+            assert result.score_getter()(row_id) == score
+
+
+def test_scheduler_binds_one_table_and_closes_after_worker_failure(table):
+    failure = RuntimeError('worker failed')
+    closed = []
+
+    class Scheduler:
+        def bind_search(self, source):
+            assert isinstance(source, Table)
+            return self.callback
+
+    def run(context, tasks):
+        assert context and tasks
+        raise failure
+
+    scheduler = Scheduler()
+    scheduler.callback = run
+    run.close = lambda: closed.append(True)
+    search = _single(table)
+    plan = search.new_vector_search_scan().scan()
+    with pytest.raises(RuntimeError) as caught:
+        search.new_vector_search_read().read_plan(plan, executor=scheduler)
+    assert caught.value is failure
+    assert closed == [True]
+
+
 def _read_with_executor(table, search, plan, batch):
     executed = 0
 
     def execute(context, tasks):
         nonlocal executed
         executed += len(tasks)
-        return [table._execute_search_task(task, context) for task in tasks]
+        return [table.execute_search_task(task, context) for task in tasks]
 
     if batch:
-        results = search.new_batch_vector_search_read()._read_batch_plan_with_executor(plan, execute)
+        results = search.new_batch_vector_search_read().read_batch_plan(plan, executor=execute)
     else:
-        results = [search.new_vector_search_read()._read_plan_with_executor(plan, execute)]
+        results = [search.new_vector_search_read().read_plan(plan, executor=execute)]
     assert executed > 0
     return results
 
@@ -699,9 +752,9 @@ def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
         for task in tasks:
             payload = json.loads(task)["task"]["payload"]
             filter_counts.append((len(payload["queries"]["filters"]), bool(payload.get("proven"))))
-        return [table._execute_search_task(task, context) for task in tasks]
+        return [table.execute_search_task(task, context) for task in tasks]
 
-    results = batch.new_batch_vector_search_read()._read_batch_plan_with_executor(plan, execute)
+    results = batch.new_batch_vector_search_read().read_batch_plan(plan, executor=execute)
     assert [list(result.row_ids()) for result in results] == [[2], [2]]
     # One worker reuses the ANN reader. The constraint and exact hits
     # are each shared across the batch, including the fallback query.

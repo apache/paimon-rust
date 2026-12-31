@@ -21,8 +21,10 @@ use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
 use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
+use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
 use paimon::table::internal::plan_full_text_with_partitions;
+use paimon::table::internal::FullTextSearchState;
 use paimon::table::{
     FullTextRead, FullTextScan, FullTextScanPlan, FullTextSearchBuilder, HybridSearchRouteBuilder,
     Table,
@@ -35,18 +37,27 @@ use std::sync::Arc;
 #[pyclass(name = "FullTextSearchBuilder", module = "pypaimon_rust")]
 pub struct PyFullTextSearchBuilder {
     table: Arc<Table>,
+    origin: Arc<crate::table::Origin>,
     inner: FullTextSearchBuilder<'static>,
 }
 
 impl PyFullTextSearchBuilder {
-    pub(crate) fn new(table: Arc<Table>) -> Self {
+    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
         let inner = table.new_full_text_search_builder().into_owned();
-        Self { table, inner }
+        Self {
+            table,
+            inner,
+            origin,
+        }
     }
 
-    pub(crate) fn from_hybrid_route(route: &HybridSearchRouteBuilder) -> PyResult<Self> {
+    pub(crate) fn from_hybrid_route(
+        route: &HybridSearchRouteBuilder,
+        origin: Arc<crate::table::Origin>,
+    ) -> PyResult<Self> {
         Ok(Self {
             table: Arc::clone(route.table()),
+            origin,
             inner: route.full_text_search_builder().map_err(to_py_err)?,
         })
     }
@@ -57,9 +68,9 @@ impl PyFullTextSearchBuilder {
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
-        snapshot: Option<PyRef<'_, PySnapshot>>,
+        snapshot: Option<&PySnapshot>,
     ) -> PyRefMut<'py, Self> {
-        let snapshot = snapshot.as_deref().map(|s| &s.inner);
+        let snapshot = snapshot.map(|s| &s.inner);
         slf.inner.with_snapshot(snapshot);
         slf
     }
@@ -109,11 +120,21 @@ impl PyFullTextSearchBuilder {
 
     fn new_full_text_scan(&self) -> PyResult<PyFullTextScan> {
         Ok(PyFullTextScan {
+            source: SearchSource::new(
+                &self.table,
+                &self.origin,
+                FullTextSearchState::capture(&self.inner),
+            ),
             inner: self.inner.new_scan().map_err(to_py_err)?,
         })
     }
     fn new_full_text_read(&self) -> PyResult<PyFullTextRead> {
         Ok(PyFullTextRead {
+            source: SearchSource::new(
+                &self.table,
+                &self.origin,
+                FullTextSearchState::capture(&self.inner),
+            ),
             inner: self.inner.new_read().map_err(to_py_err)?,
         })
     }
@@ -126,10 +147,22 @@ impl PyFullTextSearchBuilder {
 
 #[pyclass(name = "FullTextScan", module = "pypaimon_rust")]
 pub struct PyFullTextScan {
+    source: SearchSource<FullTextSearchState>,
     inner: FullTextScan,
 }
 #[pymethods]
 impl PyFullTextScan {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        slf.borrow().source.reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<FullTextSearchState> = SearchSource::restore(table, state)?;
+        let inner = (source.config.bind(&source.table).new_scan()).map_err(to_py_err)?;
+        Ok(Self { inner, source })
+    }
+
     fn scan(&self, py: Python<'_>) -> PyResult<PyFullTextScanPlan> {
         py.detach(|| runtime().block_on(plan_full_text_with_partitions(&self.inner)))
             .map(|inner| PyFullTextScanPlan { inner })
@@ -145,7 +178,7 @@ pub struct PyFullTextScanPlan {
 impl PyFullTextScanPlan {
     #[new]
     #[pyo3(signature = (splits, snapshot=None))]
-    fn new(splits: &Bound<'_, PyAny>, snapshot: Option<PyRef<'_, PySnapshot>>) -> PyResult<Self> {
+    fn new(splits: &Bound<'_, PyAny>, snapshot: Option<&PySnapshot>) -> PyResult<Self> {
         Ok(Self {
             inner: FullTextScanPlan::new(
                 snapshot.map(|snapshot| snapshot.inner.clone()),
@@ -174,37 +207,54 @@ impl PyFullTextScanPlan {
 
 #[pyclass(name = "FullTextRead", module = "pypaimon_rust")]
 pub struct PyFullTextRead {
+    source: SearchSource<FullTextSearchState>,
     inner: FullTextRead,
 }
 #[pymethods]
 impl PyFullTextRead {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        slf.borrow().source.reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<FullTextSearchState> = SearchSource::restore(table, state)?;
+        let inner = source
+            .config
+            .bind(&source.table)
+            .new_read()
+            .map_err(to_py_err)?;
+        Ok(Self { inner, source })
+    }
+
+    fn read(&self, py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<PyGlobalIndexResult> {
+        let snapshot = self.source.snapshot(py, self.source.config.snapshot())?;
+        let plan = PyFullTextScanPlan::new(splits, snapshot.as_ref())?;
+        self.read_plan(py, &plan, None)
+    }
+
+    #[pyo3(signature=(plan, executor=None))]
     fn read_plan(
         &self,
         py: Python<'_>,
         plan: &PyFullTextScanPlan,
+        executor: Option<Py<PyAny>>,
     ) -> PyResult<PyGlobalIndexResult> {
-        py.detach(|| runtime().block_on(self.inner.read(plan.inner.clone())))
-            .map(PyGlobalIndexResult::new)
-            .map_err(to_py_err)
-    }
-
-    fn _read_plan_with_executor(
-        &self,
-        py: Python<'_>,
-        plan: &PyFullTextScanPlan,
-        executor: Py<PyAny>,
-    ) -> PyResult<PyGlobalIndexResult> {
-        let executor = crate::search_task::PythonSearchTaskExecutor::new(executor);
-        let result = py.detach(|| {
-            runtime().block_on(paimon::table::internal::read_full_text_with_executor(
-                &self.inner,
-                plan.inner.clone(),
-                &executor,
-            ))
-        });
-        if let Some(error) = executor.take_error() {
-            return Err(error);
-        }
-        result.map(PyGlobalIndexResult::new).map_err(to_py_err)
+        crate::search_task::run_search(
+            py,
+            executor,
+            || self.source.py_table(),
+            |executor| match executor {
+                None => runtime().block_on(self.inner.read(plan.inner.clone())),
+                Some(executor) => {
+                    runtime().block_on(paimon::table::internal::read_full_text_with_executor(
+                        &self.inner,
+                        plan.inner.clone(),
+                        executor,
+                    ))
+                }
+            },
+        )
+        .map(PyGlobalIndexResult::new)
     }
 }
