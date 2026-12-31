@@ -391,7 +391,38 @@ writer and returns messages with the captured snapshot's conflict check. Repeate
 preparation reuses those messages. `close()` preserves prepared files; commit the
 messages with the matching builder's committer.
 
+### Keyed upserts
+
+`builder.new_update().upsert_by_key(data, keys)` accepts an Arrow table, one
+record batch, one dictionary or an iterable of batches or dictionaries. The
+last input row for a key wins across batches. For tables without BLOB fields,
+the binding converts dictionary iterators in groups of 4096 rows and releases
+the Python rows as it goes. Core receives batches incrementally and periodically
+discards superseded rows. Memory still grows with the number of distinct keys.
+Omit the update projection to update all columns. An explicit empty projection
+and invalid key names are rejected before opening the input iterator.
+Use `builder.new_update(update_cols=["v"])` to derive a projected updater
+without changing subsequent operations. The optional `row_adapter` converts
+custom Python rows into dictionaries. Arrow batches bypass this callback.
+For BLOB tables, the binding validates every key before reading live payloads.
+
 ### Prepared MERGE operations
+
+`MergePlan.normalize_on` preserves the order of key names and mappings.
+Pass `on_pairs=[("source_id", "id")]` to the matched batch executor when
+the join coalesces a source key with its target. The executor resolves aliases
+once and reuses the target Arrow arrays when evaluating each batch.
+
+Assignment maps accept source references such as `"s.price"`, target references
+such as `"t.price"`, and literals alongside typed `MergeAssignment` objects.
+Use `MergeAssignment.literal("s.price")` to store the string itself. INSERT
+assignments can only reference source columns.
+
+`MergePlan.prepare_clauses` accepts ordered pairs of a condition and a SET
+mapping or `"*"`. A missing matched spec denotes DELETE. It expands wildcards,
+skips identity assignments without dropping their conditions, fills missing
+INSERT keys from the join mapping and returns the typed actions and required
+source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core
@@ -492,6 +523,8 @@ The Python binding follows Java's batch/stream builder structure. Use
 `table.new_batch_write_builder()` for batch writes and
 `table.new_stream_write_builder().with_commit_user("ingest-job")` for streaming.
 Both create writers and committers with the same commit identity.
+`builder.commit_user()` returns that identity. The `commit.user-prefix` option
+applies to generated identities. Explicit identities are used as supplied.
 
 ```python
 from pypaimon_rust import CommitMessage
@@ -631,7 +664,9 @@ null. Batch writers permit one `prepare_commit()` call; reusable stream writers
 use `prepare_commit(wait_compaction, commit_identifier)`.
 
 `CommitMessage.written_files()` returns the file name, row count and size of
-each new data file. `added_index_count()` and `deleted_index_count()` count
+each new data file. `new_files_row_count()` totals the rows in ordinary data
+files, excluding separate BLOB, video and vector files for the same rows.
+`added_index_count()` and `deleted_index_count()` count
 the index changes in the data increment. These operations avoid copying full
 file metadata for connector summaries.
 
