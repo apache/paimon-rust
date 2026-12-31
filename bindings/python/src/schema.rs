@@ -33,6 +33,20 @@ impl PyTableSchema {
 
 #[pymethods]
 impl PyTableSchema {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (String,))> {
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (slf.borrow().to_json()?,),
+        ))
+    }
+
+    #[staticmethod]
+    fn _restore(json: &str) -> PyResult<Self> {
+        serde_json::from_str(json)
+            .map(Self::new)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+    }
+
     /// Apply options to the supplied schema without opening the table's storage.
     #[staticmethod]
     fn copy_with_options(

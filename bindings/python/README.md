@@ -350,6 +350,20 @@ Batch and stream updates accept integer Arrow arrays and chunked arrays through
 `delete_by_row_id`, as well as integer sequences. Arrow chunks and slices are
 imported directly; nulls and values outside Int64 are rejected before writing.
 
+### Incremental row-ID updates
+
+Import `UpdateRow`, `PositionalRow` and `BlobRowEncoder` from `pypaimon_rust`.
+`update_row_columns` and `update_rows_columns` accept dictionaries or objects
+that implement `PositionalRow.get_field(position)`. Projected rows supply
+`row.fields` in input order. Rows without field metadata must have the same
+length and order as the table schema. A selected field name must appear only
+once in the row metadata. Grouped updates read the selected values before
+advancing the iterator, so a cursor can reuse its row object.
+
+The optional `blob_row_encoder` on `new_update_by_row_id` receives copies
+of the selected values for rows with targets. It can replace live BLOBs
+with descriptors and return a `UriReaderFactory` for that call.
+
 ### Shard column updates
 
 The batch and stream update objects expose
