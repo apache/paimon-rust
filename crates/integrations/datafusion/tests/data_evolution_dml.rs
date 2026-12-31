@@ -343,6 +343,20 @@ async fn insert_without_columns_checks_the_value_count() {
                 "SELECT * FROM paimon.test_db.t UNION ALL SELECT 1, 2, 3",
                 "Column count doesn't match insert query!",
             ),
+            // DISTINCT ON has its own select list, above a scan with a real `_ROW_ID`.
+            (
+                "SELECT DISTINCT ON (id) id, value, 33 AS \"_ROW_ID\" FROM paimon.test_db.t",
+                "Column count doesn't match insert query!",
+            ),
+            (
+                "SELECT DISTINCT ON (id) id, value, value * 100 AS \"_ROW_ID\"
+                 FROM paimon.test_db.t ORDER BY id",
+                "Column count doesn't match insert query!",
+            ),
+            (
+                "SELECT DISTINCT ON (id) id, value, value AS \"_ROW_ID\" FROM paimon.test_db.t",
+                "Column count doesn't match insert query!",
+            ),
         ] {
             let sql = format!("{insert} paimon.test_db.t {source}");
             let error = plan_error(&ctx, &sql).await;
@@ -379,6 +393,9 @@ async fn insert_without_columns_reads_from_a_data_evolution_table() {
         "SELECT * FROM paimon.test_db.de_src VERSION AS OF 1",
         "WITH s AS (SELECT * FROM paimon.test_db.de_src) SELECT * FROM s ORDER BY id LIMIT 5",
         "SELECT DISTINCT * FROM paimon.test_db.de_src",
+        "SELECT DISTINCT ON (id) id, value, \"_ROW_ID\" FROM paimon.test_db.de_src",
+        "SELECT DISTINCT ON (id) * FROM paimon.test_db.de_src ORDER BY id",
+        "SELECT id, value, \"_ROW_ID\" FROM paimon.test_db.de_src GROUP BY id, value, \"_ROW_ID\"",
         "SELECT * FROM paimon.test_db.de_src WHERE id = 1
          UNION ALL SELECT * FROM paimon.test_db.de_src WHERE id = 2",
         "SELECT d.* FROM paimon.test_db.src s JOIN paimon.test_db.de_src d ON s.id = d.id",

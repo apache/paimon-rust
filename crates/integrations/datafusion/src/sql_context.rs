@@ -70,7 +70,7 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::execution::session_state::SessionState;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, Volatility,
+    ColumnarValue, Distinct, Expr as LogicalExpr, LogicalPlan, LogicalPlanBuilder, Volatility,
 };
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion::sql::parser::Statement as DataFusionStatement;
@@ -4435,6 +4435,13 @@ fn is_scanned_row_id(plan: &LogicalPlan, index: usize) -> bool {
             .maybe_index_of_column(column)
             .is_some_and(|index| is_scanned_row_id(input, index))
     };
+    // A select list can compute a column and still call it `_ROW_ID`.
+    let is_column_from = |mut expr: &LogicalExpr, input: &LogicalPlan| {
+        while let LogicalExpr::Alias(alias) = expr {
+            expr = &alias.expr;
+        }
+        matches!(expr, LogicalExpr::Column(column) if from_input(input, column))
+    };
     match plan {
         LogicalPlan::TableScan(scan) => {
             scan.projected_schema.field(index).name() == ROW_ID_FIELD_NAME
@@ -4448,11 +4455,10 @@ fn is_scanned_row_id(plan: &LogicalPlan, index: usize) -> bool {
                 })
         }
         LogicalPlan::Projection(projection) => {
-            let mut expr = &projection.expr[index];
-            while let LogicalExpr::Alias(alias) = expr {
-                expr = &alias.expr;
-            }
-            matches!(expr, LogicalExpr::Column(column) if from_input(&projection.input, column))
+            is_column_from(&projection.expr[index], &projection.input)
+        }
+        LogicalPlan::Distinct(Distinct::On(distinct)) => {
+            is_column_from(&distinct.select_expr[index], &distinct.input)
         }
         // These rename or merge their inputs' columns by position.
         LogicalPlan::SubqueryAlias(_) | LogicalPlan::Union(_) | LogicalPlan::RecursiveQuery(_) => {
@@ -4460,13 +4466,22 @@ fn is_scanned_row_id(plan: &LogicalPlan, index: usize) -> bool {
                 .into_iter()
                 .all(|input| is_scanned_row_id(input, index))
         }
-        // The other nodes pass a column on under its qualified name, or compute it.
-        _ => {
+        // These pass a column on under its qualified name.
+        LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Repartition(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Join(_)
+        | LogicalPlan::Aggregate(_)
+        | LogicalPlan::Window(_) => {
             let column = Column::from(plan.schema().qualified_field(index));
             plan.inputs()
                 .into_iter()
                 .any(|input| from_input(input, &column))
         }
+        // Any other node may compute the column.
+        _ => false,
     }
 }
 
