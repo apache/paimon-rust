@@ -191,6 +191,7 @@ impl IndexedLookupPlan {
         })
     }
 
+    #[cfg(feature = "internal-api")]
     pub fn snapshot(&self) -> &crate::spec::Snapshot {
         &self.snapshot
     }
