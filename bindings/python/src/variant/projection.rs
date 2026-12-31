@@ -53,10 +53,11 @@ fn to_python(py: Python<'_>, value: VariantRef<'_>) -> PyResult<Py<PyAny>> {
         K::Long => value.get_long().map_err(invalid)?.into_bound_py_any(py)?,
         K::Double => value.get_double().map_err(invalid)?.into_bound_py_any(py)?,
         K::Float => value.get_float().map_err(invalid)?.into_bound_py_any(py)?,
-        K::Decimal => py
-            .import("decimal")?
-            .getattr("Decimal")?
-            .call1((value.get_decimal().map_err(invalid)?.to_plain_string(),))?,
+        K::Decimal => {
+            let decimal = value.get_decimal().map_err(invalid)?;
+            let exact = format!("{}e{}", decimal.unscaled, -i32::from(decimal.scale));
+            py.import("decimal")?.getattr("Decimal")?.call1((exact,))?
+        }
         K::Binary => PyBytes::new(py, value.get_binary().map_err(invalid)?).into_any(),
         K::Uuid => py
             .import("uuid")?

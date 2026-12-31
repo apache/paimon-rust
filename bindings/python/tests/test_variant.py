@@ -406,6 +406,21 @@ def test_project_fields_reuses_layout_only_for_matching_dictionaries():
         {"a": 7}, {"a": 8}, {"b": 9}, {"b": 7}, {"a": 8}]
 
 
+def test_projection_preserves_decimal_scale_and_accepts_mappings():
+    from collections import UserDict
+    from types import MappingProxyType
+    from pypaimon_rust.data import variant_to_pylist
+
+    values = [b"\x02\x01\x00\x00\x06\x20\x02" + struct.pack("<i", n) for n in (1230, -50, 0)]
+    column = _column(values, b"\x01\x01\x00\x01a")
+    expected = [Decimal("12.30"), Decimal("-0.50"), Decimal("0.00")]
+    assert [item["a"].as_tuple() for item in variant_to_pylist(column, ["a"])] == [
+        v.as_tuple() for v in expected]
+    for mapping in (UserDict, MappingProxyType):
+        result = variant_get(column, mapping({"$.a": pa.decimal128(4, 2)}))
+        assert result["$.a"].to_pylist() == expected
+
+
 def test_extract_paths_in_one_pass():
     array = pa.StructArray.from_arrays([
         pa.array([b"\x0c\x07", None], type=pa.binary()),

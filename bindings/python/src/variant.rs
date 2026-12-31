@@ -23,7 +23,7 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyDict, PyList, PyMapping};
 
 use crate::error::to_py_err;
 
@@ -40,16 +40,14 @@ fn variant_get(
 ) -> PyResult<Py<PyAny>> {
     let pa = py.import("pyarrow")?;
     let types = pa.getattr("types")?;
-    let mapping = path.cast::<PyDict>().ok();
+    let mapping = path.cast::<PyMapping>().ok();
     let requests = if let Some(dict) = mapping {
         if data_type.is_some() {
             return Err(PyTypeError::new_err(
                 "VARIANT data_type must be omitted for path mappings",
             ));
         }
-        dict.iter()
-            .map(|(key, dtype)| Ok((key.extract::<String>()?, dtype)))
-            .collect::<PyResult<Vec<_>>>()?
+        dict.items()?.extract::<Vec<(String, Bound<'_, PyAny>)>>()?
     } else {
         vec![(
             path.extract::<String>()?,

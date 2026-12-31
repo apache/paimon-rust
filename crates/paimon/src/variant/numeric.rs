@@ -124,6 +124,9 @@ impl VariantObjectProjection {
         mode: Float32ProjectionMode<'_>,
     ) -> Result<()> {
         output.fill(None);
+        if value.len() > SIZE_LIMIT || metadata.len() > SIZE_LIMIT {
+            return data_invalid("Variant value or metadata exceeds constructor size limit");
+        }
         if value_kind(value, 0)? != VariantKind::Object {
             validate_payload(value, metadata)?;
             return Ok(());
@@ -208,6 +211,8 @@ impl VariantObjectProjection {
             self.order.extend(0..offsets.len());
             self.order.sort_unstable_by_key(|index| offsets[*index]);
             if !self.order_fits(offsets, data_size) {
+                // A rejected order cannot be reused with the preceding row's ranks.
+                self.order.clear();
                 return data_invalid("Malformed Variant object offsets");
             }
             self.rank.clear();
@@ -331,6 +336,9 @@ impl<'a> VariantProjection<'a> {
         value: &'a [u8],
         metadata: &'a [u8],
     ) -> Result<Option<&[Option<VariantRef<'a>>]>> {
+        if value.len() > SIZE_LIMIT || metadata.len() > SIZE_LIMIT {
+            return data_invalid("Variant value or metadata exceeds constructor size limit");
+        }
         if value_kind(value, 0)? != VariantKind::Object {
             validate_payload(value, metadata)?;
             return Ok(None);
@@ -486,6 +494,24 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "internal-api")]
+    #[test]
+    fn projection_checks_size_before_decoding_an_object() {
+        let mut large = vec![0; SIZE_LIMIT + 1];
+        large[0] = 2;
+        let variant = GenericVariant::parse_json("{}").unwrap();
+        for (value, metadata) in [
+            (large.as_slice(), variant.metadata()),
+            (variant.value(), large.as_slice()),
+        ] {
+            let mut projection = VariantProjection::new(&[]);
+            assert!(
+                matches!(projection.project(value, metadata), Err(Error::DataInvalid { message, .. })
+                if message.contains("size limit"))
+            );
+        }
+    }
+
     #[test]
     fn handles_non_monotonic_object_offsets() {
         let variant = GenericVariant::parse_json(r#"{"a":1,"b":2}"#).unwrap();
@@ -511,6 +537,17 @@ mod tests {
         let mut projection = VariantObjectProjection::new(variant.metadata(), &fields).unwrap();
         let mut offsets = Vec::new();
         let mut output = vec![None; fields.len()];
+        // The invalid and valid rows sort their offsets in exactly the same order.
+        let mut malformed = value.clone();
+        write_le_at(
+            &mut malformed,
+            layout.offset_start + layout.offset_size,
+            1,
+            layout.offset_size,
+        );
+        assert!(projection
+            .extract_float32(&malformed, variant.metadata(), &mut offsets, &mut output)
+            .is_err());
         projection
             .extract_float32(&value, variant.metadata(), &mut offsets, &mut output)
             .unwrap();
