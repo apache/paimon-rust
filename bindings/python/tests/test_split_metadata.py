@@ -41,7 +41,7 @@ def test_java_split_exposes_query_auth_result():
         auth.filter = []
     summary = Plan(split.snapshot_id(), [split]).summary()
     assert summary.has_auth
-    assert RowIdReadIndex.for_lookup(plan) is None
+    assert not RowIdReadIndex(plan).supports_lookup()
     assert summary.estimated_merged_row_count is None
     auth.column_masking.clear()
     assert split.auth_result().column_masking == auth.column_masking
@@ -395,7 +395,7 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
         assert selected
         for split in selected:
             assert split.scores()
-            assert RowIdReadIndex.for_lookup([split]) is None
+            assert not RowIdReadIndex([split]).supports_lookup()
             assert Split.deserialize(split.serialize()).scores() == split.scores()
             unscored = Split.deserialize(split.serialize(include_scores=False))
             assert unscored.scores() is None

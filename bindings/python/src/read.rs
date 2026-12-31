@@ -2116,30 +2116,16 @@ pub struct PyRowIdReadIndex {
 impl PyRowIdReadIndex {
     #[new]
     fn new(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let splits = Self::capture(py, splits)?;
-        Ok(py.detach(|| Self::build(splits)))
-    }
-
-    /// Lookup needs global row IDs and a read that can project them.
-    /// Ordinary filters and deletions still permit reading the visible IDs.
-    #[staticmethod]
-    fn for_lookup(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
-        let splits = Self::capture(py, splits)?;
-        Ok(py.detach(|| {
-            let available = splits.iter().all(|split| {
-                // A protected read cannot project _ROW_ID, even with an
-                // unrestricted grant. Leave grant validation to the full read.
-                matches!(
-                    paimon::table::internal::split_authorization(split),
-                    Ok(None)
-                ) && split.scores().is_none()
-                    && split
-                        .data_files()
-                        .iter()
-                        .all(|file| file.row_count == 0 || file.first_row_id.is_some())
-            });
-            available.then(|| Self::build(splits))
-        }))
+        let splits = if let Ok(plan) = splits.cast::<PyPlan>() {
+            let plan = plan.try_borrow()?;
+            let data = plan.inner.splits();
+            py.detach(|| data.to_vec())
+        } else {
+            extract_splits(splits)?
+        };
+        Ok(Self {
+            inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),
+        })
     }
 
     // Reuse the plan pickle so worker handoff never creates a Python object per split.
@@ -2152,6 +2138,10 @@ impl PyRowIdReadIndex {
 
     fn __contains__(&self, row_id: i64) -> bool {
         self.inner.contains(row_id)
+    }
+
+    fn supports_lookup(&self) -> bool {
+        self.inner.supports_lookup()
     }
 
     fn position_count(&self) -> Option<u64> {
@@ -2207,22 +2197,6 @@ impl PyRowIdReadIndex {
 }
 
 impl PyRowIdReadIndex {
-    fn capture(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSplit>> {
-        if let Ok(plan) = splits.cast::<PyPlan>() {
-            let plan = plan.try_borrow()?;
-            let data = plan.inner.splits();
-            Ok(py.detach(|| data.to_vec()))
-        } else {
-            extract_splits(splits)
-        }
-    }
-
-    fn build(splits: Vec<DataSplit>) -> Self {
-        Self {
-            inner: paimon::table::RowIdReadIndex::new(splits),
-        }
-    }
-
     fn selection(&self, py: Python<'_>, ids: &Int64Array, exact: bool) -> PyResult<Vec<DataSplit>> {
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
