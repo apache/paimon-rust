@@ -607,6 +607,7 @@ pub(crate) fn split_iter<'py>(
     if values.is_instance_of::<PyString>()
         || values.is_instance_of::<PyBytes>()
         || values.is_instance_of::<PyByteArray>()
+        || values.is_instance_of::<PyDict>()
     {
         return Err(PyTypeError::new_err(
             "Search plans require a sequence of typed search source splits",
