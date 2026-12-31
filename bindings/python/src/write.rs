@@ -965,12 +965,7 @@ impl UpdateContext {
             errors.clone(),
         )?;
         if coalesce_keys {
-            crate::merge_execution::project_callbacks(
-                &mut matched,
-                &mut not_matched,
-                &on,
-                Vec::new(),
-            );
+            crate::merge_execution::project_callbacks(&mut matched, &mut not_matched, &on, &[]);
         }
         let result = py
             .detach(|| runtime().block_on(self.inner.merge_into(source, on, matched, not_matched)));

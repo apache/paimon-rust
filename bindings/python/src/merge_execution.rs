@@ -24,6 +24,7 @@ use arrow::array::{Array, Int64Array};
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
+use paimon::spec::ROW_ID_FIELD_NAME as ROW_ID;
 use paimon::table::{
     evaluate_merge_actions, MergeActionOutput, MergeAssignment, UpdateAssignment, WhenMatched,
     WhenNotMatched,
@@ -42,9 +43,14 @@ pub struct PyMergeBatchExecution {
     output_schema: SchemaRef,
     clauses: Py<PyTuple>,
     output: MergeActionOutput,
-    on_pairs: Vec<(String, String)>,
-    callable_input_columns: Vec<String>,
+    layout: MergeInput,
     compiled: PyOnceLock<CompiledMerge>,
+}
+
+/// A self-merge reads one unqualified scan. Joins may coalesce key pairs.
+enum MergeInput {
+    Joined(Vec<(String, String)>),
+    SelfMerge { projection: Vec<String> },
 }
 
 struct CompiledMerge {
@@ -111,10 +117,10 @@ pub(crate) fn project_callbacks(
     matched: &mut [WhenMatched],
     inserts: &mut [WhenNotMatched],
     on: &[(String, String)],
-    columns: Vec<String>,
+    projection: &[String],
 ) {
     let keys: Arc<[_]> = on.iter().map(|(t, s)| (s.clone(), t.clone())).collect();
-    let columns: Arc<[_]> = columns.into();
+    let columns: Arc<[_]> = projection.into();
     let assignments = matched
         .iter_mut()
         .flat_map(|c| &mut c.assignments)
@@ -170,23 +176,42 @@ pub(crate) fn project_callbacks(
 }
 
 impl MatchedInput {
-    fn new(schema: &Schema, on_pairs: Vec<(String, String)>, row_id: &str) -> PyResult<Self> {
-        let (mut fields, mut indices) = joined_columns(schema, &on_pairs);
-        let qualified = format!("t.{row_id}");
-        let canonical = unique_row_id(schema, "_ROW_ID")?;
-        let target = unique_row_id(schema, &qualified)?;
-        let index = match (canonical, target) {
-            (Some(index), None) if row_id == "_ROW_ID" => index,
-            (None, Some(index)) => index,
-            (None, None) => {
-                return Err(PyValueError::new_err(format!(
-                    "Matched MERGE batch needs {qualified}"
-                )))
+    fn new(schema: &Schema, layout: &MergeInput, row_id: &str) -> PyResult<Self> {
+        let canonical = unique_row_id(schema, ROW_ID)?;
+        let (mut fields, mut indices, index) = match layout {
+            MergeInput::Joined(pairs) => {
+                let qualified = format!("t.{row_id}");
+                let index = match (canonical, unique_row_id(schema, &qualified)?) {
+                    (Some(index), None) if row_id == ROW_ID => index,
+                    (None, Some(index)) => index,
+                    (None, None) => {
+                        return Err(PyValueError::new_err(format!(
+                            "Matched MERGE batch needs {qualified}"
+                        )))
+                    }
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "Matched MERGE input has ambiguous _ROW_ID and {qualified} fields"
+                        )))
+                    }
+                };
+                let (fields, indices) = joined_columns(schema, pairs);
+                (fields, indices, index)
             }
-            _ => {
-                return Err(PyValueError::new_err(format!(
-                    "Matched MERGE input has ambiguous _ROW_ID and {qualified} fields"
-                )))
+            MergeInput::SelfMerge { .. } => {
+                let index = canonical
+                    .ok_or_else(|| PyValueError::new_err("Self-merge scan needs _ROW_ID"))?;
+                // Both aliases point at the same scan arrays, including the join key.
+                let mut fields = Vec::new();
+                let mut indices = Vec::new();
+                for side in ["t", "s"] {
+                    for (i, field) in schema.fields().iter().enumerate() {
+                        let name = format!("{side}.{}", field.name());
+                        fields.push(Arc::new(field.as_ref().clone().with_name(name)));
+                        indices.push(i);
+                    }
+                }
+                (fields, indices, index)
             }
         };
         if schema.field(index).data_type() != &DataType::Int64 {
@@ -194,7 +219,7 @@ impl MatchedInput {
                 "Matched MERGE input needs an Int64 _ROW_ID",
             ));
         }
-        if canonical.is_none() {
+        if canonical.is_none() || matches!(layout, MergeInput::SelfMerge { .. }) {
             fields.push(Arc::new(schema.field(index).clone().with_name("_ROW_ID")));
             indices.push(index);
         }
@@ -241,7 +266,7 @@ impl CompiledMerge {
                 unique_row_id(&output_schema, row_id.name())?,
                 Some(MatchedInput::new(
                     &input_schema,
-                    request.on_pairs.clone(),
+                    &request.layout,
                     row_id.name(),
                 )?),
             )
@@ -284,12 +309,11 @@ impl CompiledMerge {
                 Vec::new(),
             )
         };
-        project_callbacks(
-            &mut matched,
-            &mut not_matched,
-            &[],
-            request.callable_input_columns.clone(),
-        );
+        let projection = match &request.layout {
+            MergeInput::SelfMerge { projection } => projection.as_slice(),
+            MergeInput::Joined(_) => &[],
+        };
+        project_callbacks(&mut matched, &mut not_matched, &[], projection);
         // Deferred transforms receive a projected join. An omitted column
         // supplies a typed NULL, after resolving coalesced join keys.
         if request.input.is_none() {
@@ -366,7 +390,6 @@ impl PyMergeBatchExecution {
         clauses: &Bound<'_, PyAny>,
         output: MergeActionOutput,
         on_pairs: Vec<(String, String)>,
-        callable_input_columns: Vec<String>,
     ) -> PyResult<Self> {
         let input = if input.is_none() {
             None
@@ -380,8 +403,7 @@ impl PyMergeBatchExecution {
             output_schema,
             clauses,
             output,
-            on_pairs,
-            callable_input_columns,
+            layout: MergeInput::Joined(on_pairs),
             compiled: PyOnceLock::new(),
         };
         if let Some(schema) = &request.input {
@@ -399,14 +421,13 @@ impl PyMergeBatchExecution {
 #[pymethods]
 impl PyMergeBatchExecution {
     #[staticmethod]
-    #[pyo3(signature = (input_schema, output_schema, when_matched, on_pairs=Vec::new(), callable_input_columns=Vec::new()))]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, on_pairs=Vec::new()))]
     fn for_matched(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
         on_pairs: Vec<(String, String)>,
-        callable_input_columns: Vec<String>,
     ) -> PyResult<Self> {
         Self::prepare(
             py,
@@ -415,19 +436,17 @@ impl PyMergeBatchExecution {
             when_matched,
             MergeActionOutput::All,
             on_pairs,
-            callable_input_columns,
         )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (input_schema, output_schema, when_matched, on_pairs=Vec::new(), callable_input_columns=Vec::new()))]
+    #[pyo3(signature = (input_schema, output_schema, when_matched, on_pairs=Vec::new()))]
     fn for_updates(
         py: Python<'_>,
         input_schema: &Bound<'_, PyAny>,
         output_schema: &Bound<'_, PyAny>,
         when_matched: &Bound<'_, PyAny>,
         on_pairs: Vec<(String, String)>,
-        callable_input_columns: Vec<String>,
     ) -> PyResult<Self> {
         Self::prepare(
             py,
@@ -436,7 +455,6 @@ impl PyMergeBatchExecution {
             when_matched,
             MergeActionOutput::Updates,
             on_pairs,
-            callable_input_columns,
         )
     }
 
@@ -468,7 +486,6 @@ impl PyMergeBatchExecution {
             when_matched,
             MergeActionOutput::Deletes,
             on_pairs,
-            Vec::new(),
         )
     }
 
@@ -486,8 +503,32 @@ impl PyMergeBatchExecution {
             when_not_matched,
             MergeActionOutput::Inserts,
             Vec::new(),
-            Vec::new(),
         )
+    }
+
+    // Only the planner and pickle reconstruction build a scan operator.
+    #[staticmethod]
+    #[pyo3(name = "_self_merge")]
+    pub(crate) fn self_merge(
+        output_schema: &Bound<'_, PyAny>,
+        clauses: Py<PyTuple>,
+        projection: Vec<String>,
+    ) -> PyResult<Self> {
+        let output_schema = Arc::new(Schema::from_pyarrow_bound(output_schema)?);
+        // A delete-only projection contains just the row ID.
+        let output = if output_schema.fields().len() == 1 {
+            MergeActionOutput::Deletes
+        } else {
+            MergeActionOutput::All
+        };
+        Ok(Self {
+            input: None,
+            output_schema,
+            clauses,
+            output,
+            layout: MergeInput::SelfMerge { projection },
+            compiled: PyOnceLock::new(),
+        })
     }
 
     // A worker receives only immutable action descriptions, never compiled callbacks.
@@ -501,7 +542,16 @@ impl PyMergeBatchExecution {
             .transpose()?;
         let output = request.output_schema.to_pyarrow(py)?;
         let clauses = request.clauses.bind(py);
-        let pairs = &request.on_pairs;
+        let pairs = match &request.layout {
+            MergeInput::Joined(pairs) => pairs,
+            MergeInput::SelfMerge { projection } => {
+                let args = (output, clauses, projection).into_pyobject(py)?;
+                return Ok((
+                    slf.get_type().getattr("_self_merge")?.unbind(),
+                    args.unbind(),
+                ));
+            }
+        };
         let (factory, args) = match request.output {
             MergeActionOutput::Inserts => {
                 ("for_inserts", (input, output, clauses).into_pyobject(py)?)
@@ -516,14 +566,7 @@ impl PyMergeBatchExecution {
                 } else {
                     "for_updates"
                 },
-                (
-                    input,
-                    output,
-                    clauses,
-                    pairs,
-                    &request.callable_input_columns,
-                )
-                    .into_pyobject(py)?,
+                (input, output, clauses, pairs).into_pyobject(py)?,
             ),
         };
         Ok((slf.get_type().getattr(factory)?.unbind(), args.unbind()))

@@ -410,8 +410,6 @@ class MergeActions:
     def inserts(self) -> List[WhenNotMatched]: ...
     @property
     def self_merge(self) -> bool: ...
-    @property
-    def read_columns(self) -> Tuple[str, ...]: ...
     def plan(self, source_columns: Optional[Sequence[str]] = None) -> "MergePlan": ...
 
 class MergePlan:
@@ -452,6 +450,12 @@ class MergePlan:
     @property
     def updates(self) -> Optional[MergeProjection]: ...
     @property
+    def self_merge_execution(self) -> Optional[
+        MergeBatchExecution[Union[pyarrow.Table, Tuple[pyarrow.Table, pyarrow.Int64Array]]]
+    ]:
+        """Apply ordered actions to a raw scan. Delete-only plans return a row ID table."""
+        ...
+    @property
     def deletes(self) -> Optional[MergeProjection]: ...
     @property
     def inserts(self) -> Optional[MergeProjection]: ...
@@ -465,7 +469,10 @@ class MergePlan:
 _ActionResult = TypeVar("_ActionResult")
 
 class MergeBatchExecution(Generic[_ActionResult]):
-    """Evaluate ordered MERGE actions over already joined Arrow batches.
+    """Evaluate ordered MERGE actions on Arrow batches.
+
+    MergePlan.self_merge_execution takes an unqualified scan batch. The factories
+    below accept joined or source batches with qualified fields.
 
     Pass None for input_schema to compile on the first batch in each worker.
     Calling the execution is equivalent to execute(batch).
@@ -482,7 +489,6 @@ class MergeBatchExecution(Generic[_ActionResult]):
     def for_matched(
         input_schema: Optional[pyarrow.Schema], output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched], on_pairs: Sequence[Tuple[str, str]] = (),
-        callable_input_columns: Sequence[str] = (),
     ) -> "MergeBatchExecution[Tuple[pyarrow.Table, pyarrow.Int64Array]]":
         """Return updates and deleted row IDs together for a complete group of joined rows.
 
@@ -493,7 +499,6 @@ class MergeBatchExecution(Generic[_ActionResult]):
     def for_updates(
         input_schema: Optional[pyarrow.Schema], output_schema: pyarrow.Schema,
         when_matched: Sequence[WhenMatched], on_pairs: Sequence[Tuple[str, str]] = (),
-        callable_input_columns: Sequence[str] = (),
     ) -> "MergeBatchExecution[pyarrow.Table]": ...
     @staticmethod
     def for_deletes(

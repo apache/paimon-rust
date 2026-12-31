@@ -1423,8 +1423,6 @@ def test_merge_from_preserves_explicit_empty_reads(update_rows_table, stream):
 
 
 def test_resolve_self_merge_defers_callback_projection_to_worker(update_rows_table):
-    from pypaimon_rust import MergeBatchExecution
-
     _, table = update_rows_table
     calls = []
 
@@ -1447,15 +1445,48 @@ def test_resolve_self_merge_defers_callback_projection_to_worker(update_rows_tab
     assert actions.self_merge
     plan = actions.plan()
     assert plan.updates.target_columns == ['_ROW_ID', 'id', 'v']
-    joined = pa.table({'t._ROW_ID': [7, 8], 't.id': [21, 22], 's.v': [1, 0]})
-    worker = MergeBatchExecution.for_matched(
-        joined.schema, plan.updates.output_schema, actions.matched,
-        on_pairs=actions.source_to_target, callable_input_columns=[*actions.read_columns, '_ROW_ID'])
+    scan = pa.record_batch({'_ROW_ID': [7, 8], 'id': [21, 22], 'v': [1, 0]})
     assert not calls
-    updates, deletes = worker.execute(joined)
+    updates, deletes = plan.self_merge_execution(scan)
     assert updates.to_pydict() == {'_ROW_ID': [7], 'v': [21]}
     assert len(deletes) == 0
     assert calls == [{'id': [21], '_ROW_ID': [7]}]
+
+
+def _copy_projected_value(rows):
+    assert rows.column_names == ['v', 'id', '_ROW_ID']
+    assert rows.to_pydict() == {'v': [10], 'id': [42], '_ROW_ID': [2]}
+    return rows['v']
+
+
+def test_self_merge_worker_preserves_projection_and_clause_order_on_pickle():
+    import pickle
+
+    schema = pa.schema([('id', pa.int64()), ('flag', pa.int64()), ('v', pa.int64()), ('unused', pa.string())])
+    clauses = [
+        WhenMatched.delete('s.flag < 0'),
+        WhenMatched.update({'v': MergeAssignment.function(_copy_projected_value)}, 't.flag != 0'),
+    ]
+    plan = MergePlan.for_self_merge(schema, clauses, ['v', 'id', 'v'])
+    assert plan.updates.target_columns == ['_ROW_ID', 'id', 'flag', 'v']
+    scan = pa.table({'_ROW_ID': [1, 2, 3], 'id': [41, 42, 43], 'flag': [-1, 1, 0], 'v': [5, 10, 15]})
+    worker = plan.self_merge_execution
+    for _ in range(2):
+        worker = pickle.loads(pickle.dumps(worker))
+        updates, deletes = worker(scan)
+        assert updates.to_pydict() == {'_ROW_ID': [2], 'v': [10]}
+        assert deletes.to_pylist() == [1]
+
+
+def test_self_merge_delete_scan_exposes_both_row_id_aliases():
+    import pickle
+
+    schema = pa.schema([('v', pa.int64())])
+    plan = MergePlan.for_self_merge(schema, [WhenMatched.delete('s._ROW_ID = t._ROW_ID AND t.v > 0')])
+    worker = pickle.loads(pickle.dumps(plan.self_merge_execution))
+    assert worker(pa.table({'_ROW_ID': [6, 7], 'v': [0, 1]})).to_pydict() == {'_ROW_ID': [7]}
+    with pytest.raises(ValueError, match='_ROW_ID'):
+        plan.self_merge_execution(pa.table({'v': [1]}))
 
 
 def test_merge_normalizes_ordered_keys_once():

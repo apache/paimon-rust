@@ -27,9 +27,10 @@ use paimon::table::MergeSource;
 use paimon_datafusion::MergePlan;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyMapping};
+use pyo3::types::{PyDict, PyList, PyMapping, PyTuple};
 
 use crate::error::to_py_err;
+use crate::merge_execution::PyMergeBatchExecution;
 use crate::merge_types::{AssignmentValue, Assignments, PyWhenMatched, PyWhenNotMatched};
 
 /// Input columns and the exact Arrow output of one distributed MERGE branch.
@@ -228,11 +229,6 @@ impl PyMergeActions {
             .collect()
     }
 
-    #[getter]
-    fn read_columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, pyo3::types::PyTuple>> {
-        pyo3::types::PyTuple::new(py, &self.read_columns)
-    }
-
     /// Validate source references and derive the projections for each active branch.
     #[pyo3(signature = (source_columns=None))]
     fn plan(&self, py: Python<'_>, source_columns: Option<Vec<String>>) -> PyResult<PyMergePlan> {
@@ -267,6 +263,7 @@ impl PyMergeActions {
 #[pyclass(name = "MergePlan", module = "pypaimon_rust", frozen, get_all)]
 pub struct PyMergePlan {
     updates: Option<Py<PyMergeProjection>>,
+    self_merge_execution: Option<Py<PyMergeBatchExecution>>,
     deletes: Option<Py<PyMergeProjection>>,
     inserts: Option<Py<PyMergeProjection>>,
     source_projection: Vec<String>,
@@ -399,7 +396,7 @@ impl PyMergePlan {
         mut schema: Schema,
         source: Option<Vec<String>>,
         on: &[(String, String)],
-        matched: &[Py<PyWhenMatched>],
+        when_matched: &[Py<PyWhenMatched>],
         inserts: &[Py<PyWhenNotMatched>],
         read_columns: &[String],
     ) -> PyResult<Self> {
@@ -415,7 +412,10 @@ impl PyMergePlan {
         let target: Vec<_> = schema.fields.iter().map(|f| f.name().clone()).collect();
         let self_merge = source.is_none();
         let source = source.as_deref().unwrap_or(&target);
-        let matched = matched.iter().map(|c| c.borrow(py)).collect::<Vec<_>>();
+        let matched = when_matched
+            .iter()
+            .map(|c| c.borrow(py))
+            .collect::<Vec<_>>();
         let inserts = inserts.iter().map(|c| c.borrow(py)).collect::<Vec<_>>();
         let mut update = MergePlan::new(
             matched.iter().map(|c| c.condition.as_deref()),
@@ -527,6 +527,30 @@ impl PyMergePlan {
             .then(|| matched_projection(&update, fields))
             .transpose()?
             .filter(|_| has_assignments);
+        // The scan also needs columns used only by conditions or ordinary
+        // assignments. Keep the callback's requested order independent of it.
+        let self_merge_execution = if let Some(projection) =
+            updates.as_ref().or(deletes.as_ref()).filter(|_| self_merge)
+        {
+            let mut seen = BTreeSet::new();
+            let mut columns = Vec::new();
+            if !read_columns.is_empty() {
+                for name in read_columns {
+                    if name != ROW_ID && seen.insert(name) {
+                        columns.push(name.clone());
+                    }
+                }
+                columns.push(ROW_ID.to_owned());
+            }
+            let execution = PyMergeBatchExecution::self_merge(
+                projection.borrow(py).output_schema.bind(py),
+                PyTuple::new(py, when_matched)?.unbind(),
+                columns,
+            )?;
+            Some(Py::new(py, execution)?)
+        } else {
+            None
+        };
         let inserts = if inserts.is_empty() {
             None
         } else {
@@ -557,6 +581,7 @@ impl PyMergePlan {
             .map(Bound::unbind);
         Ok(Self {
             updates,
+            self_merge_execution,
             deletes,
             inserts,
             source_projection,

@@ -503,10 +503,34 @@ validate the source and compute projections. For a Paimon source, pass
 `source_read=source.new_read_builder()` to `resolve`. When `actions.self_merge`
 is true, call `actions.plan()` and reuse the target scan. Otherwise keep the
 source scan and pass its columns to `actions.plan(source_columns)`.
-Matched callbacks normally receive sorted, qualified columns. For a self-merge
-with a restricted input, pass the
-ordered target names including the row ID as `callable_input_columns` to
-`MergeBatchExecution.for_matched`. Only the callback sees these unqualified names.
+
+For a self-merge with updates, send `plan.self_merge_execution` to the worker
+and call it on batches read from `plan.updates.target_columns`. It returns
+updates and deleted row IDs. For a delete-only self-merge, run the same
+operator on `plan.deletes.target_columns` to get a table of row IDs.
+Pass `read_columns` to `resolve` to restrict callback inputs. The planner
+preserves the requested order and appends `_ROW_ID`. Without this restriction,
+callbacks see the sorted, qualified columns.
+
+Here `copy_price` sees only `price` and `_ROW_ID`. The scan also reads
+`active` for the condition.
+
+```python
+from pypaimon_rust import MergeAssignment, MergePlan
+
+def copy_price(rows):
+    return rows["price"]
+
+actions = MergePlan.resolve(
+    table, ["_ROW_ID"], source_read=table.new_read_builder(),
+    when_matched=[("t.active", {"last_price": MergeAssignment.function(copy_price)})],
+    read_columns=["price"],
+)
+plan = actions.plan()
+worker = plan.self_merge_execution
+# scan_batch contains the unqualified fields in plan.updates.target_columns.
+updates, deleted_ids = worker(scan_batch)
+```
 
 For local execution, call `update.merge_from(source, on=keys,
 when_matched=matched, when_not_matched=inserts)` with the same clause pairs.
