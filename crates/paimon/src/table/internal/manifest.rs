@@ -105,7 +105,7 @@ impl FileColumns {
     }
 }
 
-fn path(table: &Table, name: &str) -> crate::Result<String> {
+fn check_name(table: &Table, name: &str) -> crate::Result<()> {
     CoreOptions::new(table.schema().options()).ensure_read_authorized()?;
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
         return Err(crate::Error::DataInvalid {
@@ -113,6 +113,11 @@ fn path(table: &Table, name: &str) -> crate::Result<String> {
             source: None,
         });
     }
+    Ok(())
+}
+
+fn path(table: &Table, name: &str) -> crate::Result<String> {
+    check_name(table, name)?;
     Ok(table.snapshot_manager().manifest_path(name))
 }
 
@@ -145,33 +150,24 @@ pub async fn read_manifest(
     Ok(entries)
 }
 
-/// Read both lists concurrently, retaining base-before-delta manifest order.
-pub async fn read_snapshot_manifests(
-    table: &Table,
-    snapshot: &Snapshot,
-) -> crate::Result<Vec<ManifestFileMeta>> {
-    let (mut base, delta) = futures::try_join!(
-        read_manifest_list(
-            table,
-            snapshot.base_manifest_list(),
-            snapshot.base_manifest_list_size()
-        ),
-        read_manifest_list(
-            table,
-            snapshot.delta_manifest_list(),
-            snapshot.delta_manifest_list_size()
-        )
-    )?;
-    base.extend(delta);
-    Ok(base)
-}
-
 pub async fn read_snapshot_entries(
     table: &Table,
     snapshot: &Snapshot,
     drop_stats: bool,
 ) -> crate::Result<Vec<ManifestEntry>> {
-    let manifests = read_snapshot_manifests(table, snapshot).await?;
+    // The binding accepts caller-supplied snapshots with an empty list name.
+    let base = snapshot.base_manifest_list();
+    let delta = snapshot.delta_manifest_list();
+    let manifests = if base.is_empty() {
+        read_manifest_list(table, delta, snapshot.delta_manifest_list_size()).await?
+    } else if delta.is_empty() {
+        read_manifest_list(table, base, snapshot.base_manifest_list_size()).await?
+    } else {
+        check_name(table, base)?;
+        check_name(table, delta)?;
+        let manager = table.snapshot_manager();
+        manager.read_data_manifests(snapshot).await?
+    };
     let entries: Vec<Vec<_>> = stream::iter(manifests)
         .map(|meta| async move {
             read_manifest(table, meta.file_name(), Some(meta.file_size()), drop_stats).await

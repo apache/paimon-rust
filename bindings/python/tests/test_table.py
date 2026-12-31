@@ -1584,13 +1584,7 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
 def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
-    metadata = json.loads(snapshot._to_json())
-    base = main.read_manifest_list(metadata["baseManifestList"])
-    metas = main.read_manifest_list(metadata["deltaManifestList"])
-    assert base and metas
-    assert [m.file_name for m in main.read_snapshot_manifests(snapshot)] == [
-        m.file_name for m in base + metas
-    ]
+    metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
     for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
         original = read(arg)
         stripped = read(arg, drop_stats=True)
@@ -1610,6 +1604,21 @@ def test_physical_manifest_readers(branch_tables):
     assert not main.read_index_manifest("absent")
     with pytest.raises(ValueError, match="manifest file name"):
         main.read_manifest("../other")
+
+
+def test_snapshot_entries_accept_empty_manifest_lists(branch_tables):
+    main, _, _ = branch_tables
+    snapshot = main.latest_snapshot()
+    metadata = json.loads(snapshot._to_json())
+
+    def files(**lists):
+        captured = type(snapshot)._from_json(json.dumps({**metadata, **lists}))
+        return [entry.file.file_name for entry in main.read_snapshot_entries(captured)]
+
+    base = files(deltaManifestList="")
+    delta = files(baseManifestList="")
+    assert base and delta and files() == base + delta
+    assert files(baseManifestList="", deltaManifestList="") == []
 
 
 def test_manifest_data_file_paths(tmp_path):

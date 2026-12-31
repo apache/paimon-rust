@@ -24,8 +24,7 @@
 
 mod manifest;
 pub use manifest::{
-    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries,
-    read_snapshot_manifests, FileColumns,
+    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
 };
 
 mod range_distribution;

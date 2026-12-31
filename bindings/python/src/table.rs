@@ -929,20 +929,6 @@ impl PyTable {
         .collect())
     }
 
-    /// Read the base and delta manifest lists in snapshot order.
-    fn read_snapshot_manifests(
-        &self,
-        py: Python<'_>,
-        snapshot: &PySnapshot,
-    ) -> PyResult<Vec<crate::manifest::PyManifestFile>> {
-        let manifests =
-            paimon::table::internal::read_snapshot_manifests(self.native()?, &snapshot.inner);
-        Ok(execute(py, manifests)?
-            .into_iter()
-            .map(crate::manifest::PyManifestFile)
-            .collect())
-    }
-
     #[pyo3(signature = (name, *, drop_stats=false))]
     fn read_manifest(
         &self,
