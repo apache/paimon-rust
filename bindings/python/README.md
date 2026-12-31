@@ -265,8 +265,9 @@ with that snapshot ID. Restoring or closing a scan discards pending progress.
 
 ### Split parallelism
 
-By default, `read()` and `read_arrow()` use one worker except for eligible
-filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+By default, `read()`, `read_arrow()` and `read_row_ids()` use one worker.
+Eligible Data Evolution BLOB batch reads without `LIMIT` can run in parallel
+when a filter is set or every split has a row selection. These use up to
 64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
 Set `parallelism` to override the worker count and `ordered=True` to preserve
 split order.
