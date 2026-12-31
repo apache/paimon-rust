@@ -735,10 +735,11 @@ class RecordBatchReader:
         ...
 
 class TableRead:
-    def read_row_ids(self, index: RowIdReadIndex, row_ids: pyarrow.Int64Array, *,
+    def read_row_ids(self, index: Union[RowIdReadIndex, Plan], row_ids: pyarrow.Int64Array, *,
                      parallelism: Optional[int] = None) -> RecordBatchReader:
-        """Materialize rows in request order, including duplicates. Project _ROW_ID.
-        Reject IDs outside the index before reading. Missing rows raise KeyError.
+        """Materialize rows in request order, including duplicates.
+        The physical _ROW_ID is only returned when explicitly projected.
+        An index rejects out-of-domain IDs before reading. A plan reports all missing IDs together.
         """
         ...
     def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:

@@ -1027,8 +1027,20 @@ def test_index_captured_row_id_selections():
             filtered.new_read().read_row_ids(index, pa.array([0, 2, 0]))
         with pytest.raises(KeyError, match="outside Dataset: 9"):
             reader.read_row_ids(index, pa.array([9, 9]))
-        with pytest.raises(ValueError, match="projection"):
-            builder.new_read().read_row_ids(index, ids)
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
+            filtered.new_read().read_row_ids(plan, pa.array([9, 0, 1, 2, 9]))
+        for projected in (builder, table.new_read_builder().with_projection(["name"])):
+            read = projected.new_read()
+            expected = pa.RecordBatchReader.from_stream(read.read_arrow(plan)).schema
+            selected = pa.RecordBatchReader.from_stream(read.read_row_ids(index, ids)).read_all()
+            assert pa.RecordBatchReader.from_stream(read.read_row_ids(plan, ids)).read_all().equals(selected)
+            assert selected.schema.equals(expected, check_metadata=True)
+            assert selected["name"].to_pylist() == ["d", "c", "a", "c"]
+            assert read.read_row_ids(index, ids.slice(0, 0)).schema.equals(expected)
+        with_kind = table.new_read_builder().with_projection(["id"]).with_include_row_kind(True).new_read()
+        selected = pa.RecordBatchReader.from_stream(with_kind.read_row_ids(index, ids)).read_all()
+        assert selected.column_names == ["rowkind", "id"]
+        assert selected["id"].to_pylist() == [4, 3, 1, 3]
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
         assert ids.equals(pa.array([3, 2, 0, 2]))
