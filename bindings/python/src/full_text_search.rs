@@ -19,7 +19,9 @@
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
+use crate::predicate::{
+    dict_to_partition_predicate, dict_to_search_predicate, validate_full_text_filter,
+};
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -91,18 +93,8 @@ impl PyFullTextSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let schema = slf.table.schema();
-        let filter = if schema.primary_keys().is_empty() {
-            dict_to_table_predicate(predicate, schema, true)?
-        } else {
-            // Java treats every predicate as a data filter without partition keys.
-            if schema.partition_keys().is_empty() {
-                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                    "Primary-key full-text search does not support non-partition filters yet.",
-                ));
-            }
-            dict_to_partition_predicate(predicate, schema)?
-        };
+        let (filter, has_data) = dict_to_search_predicate(predicate, slf.table.schema())?;
+        validate_full_text_filter(has_data)?;
         slf.inner.with_filter(filter);
         Ok(slf)
     }

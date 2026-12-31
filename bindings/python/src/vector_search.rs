@@ -171,15 +171,27 @@ impl PyVectorSearchBuilder {
         slf
     }
 
-    fn with_option(mut slf: PyRefMut<'_, Self>, key: String, value: String) -> PyRefMut<'_, Self> {
-        slf.inner.with_options(HashMap::from([(key, value)]));
-        slf
+    #[pyo3(signature = (key, value))]
+    fn with_option(
+        slf: PyRefMut<'_, Self>,
+        key: String,
+        value: Option<String>,
+    ) -> PyRefMut<'_, Self> {
+        Self::with_options(slf, HashMap::from([(key, value)]))
     }
     fn with_options(
         mut slf: PyRefMut<'_, Self>,
-        options: HashMap<String, String>,
+        options: HashMap<String, Option<String>>,
     ) -> PyRefMut<'_, Self> {
-        slf.inner.with_options(options);
+        let mut values = HashMap::new();
+        for (key, value) in options {
+            if let Some(value) = value {
+                values.insert(key, value);
+            } else {
+                slf.inner.without_option(&key);
+            }
+        }
+        slf.inner.with_options(values);
         slf
     }
     fn with_filter<'py>(

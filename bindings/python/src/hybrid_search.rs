@@ -20,7 +20,9 @@
 use crate::error::to_py_err;
 use crate::full_text_search::PyFullTextSearchBuilder;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
+use crate::predicate::{
+    dict_to_partition_predicate, dict_to_search_predicate, validate_full_text_filter,
+};
 use crate::snapshot::PySnapshot;
 use crate::vector_search::PyVectorSearchBuilder;
 use paimon::spec::{Predicate, Snapshot};
@@ -260,6 +262,7 @@ pub struct PyHybridSearchBuilder {
     origin: Arc<crate::table::Origin>,
     routes: Vec<HybridSearchRoute>,
     filters: Vec<Predicate>,
+    has_pk_data_filter: bool,
     limit: Option<usize>,
     ranker: HybridSearchRanker,
     pinned_snapshot: Option<Option<Snapshot>>,
@@ -272,6 +275,7 @@ impl PyHybridSearchBuilder {
             origin,
             routes: Vec::new(),
             filters: Vec::new(),
+            has_pk_data_filter: false,
             limit: None,
             ranker: HybridSearchRanker::Rrf,
             pinned_snapshot: None,
@@ -332,6 +336,7 @@ impl PyHybridSearchBuilder {
         weight: f32,
         options: Option<HashMap<String, String>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        validate_full_text_filter(slf.has_pk_data_filter)?;
         let route = HybridSearchRoute::full_text(
             field_name,
             query,
@@ -381,7 +386,15 @@ impl PyHybridSearchBuilder {
         mut slf: PyRefMut<'py, Self>,
         predicate: &Bound<'_, PyDict>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let (filter, has_data) = dict_to_search_predicate(predicate, slf.table.schema())?;
+        if slf
+            .routes
+            .iter()
+            .any(|route| route.kind() == HybridSearchRouteKind::FullText)
+        {
+            validate_full_text_filter(has_data)?;
+        }
+        slf.has_pk_data_filter |= has_data;
         slf.filters.push(filter);
         Ok(slf)
     }

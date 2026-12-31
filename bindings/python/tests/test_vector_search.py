@@ -1280,6 +1280,19 @@ def test_hybrid_options_are_captured_with_the_route_builder(table):
     assert sorted(updated.execute().row_ids().values()) == pytest.approx([0, 1, 1])
 
 
+def test_captured_vector_route_removes_option_overrides(table):
+    key = "vector-index.search-mode"
+    hybrid = table.new_hybrid_search_builder().with_limit(3)
+    hybrid.add_vector_route("embedding", [1, 0], 3, options={key: "fast"})
+    route, = hybrid.route_builders()
+    builder = route.search_builder()
+    assert not route.execute().row_ids()
+    builder.with_option(key, None)
+    assert len(route.execute().row_ids()) == 3
+    builder.with_option(key, "fast").with_options({key: None})
+    assert len(route.execute().row_ids()) == 3
+
+
 def test_builders_have_no_separate_type_setter(table):
     for builder in (table.new_vector_search_builder(), table.new_batch_vector_search_builder(),
                     table.new_hybrid_search_builder()):

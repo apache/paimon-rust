@@ -549,6 +549,7 @@ pub(crate) fn dict_to_system_predicate(
 #[derive(Clone, Copy)]
 enum PredicateSource<'a> {
     Partition(&'a [String]),
+    Search(&'a [String], &'a std::cell::Cell<bool>),
     Table { case_sensitive: bool },
     System,
 }
@@ -617,6 +618,35 @@ pub(crate) fn dict_to_table_predicate(
     dict_to_predicate(node, &schema.fields_with_read_metadata(), case_sensitive)
 }
 
+/// Classify PK filters before simplification. A hybrid query may add a
+/// full-text route after the filter, including after it folds to a constant.
+pub(crate) fn dict_to_search_predicate(
+    node: &Bound<'_, PyDict>,
+    schema: &TableSchema,
+) -> PyResult<(Predicate, bool)> {
+    if schema.primary_keys().is_empty() {
+        return Ok((dict_to_table_predicate(node, schema, true)?, false));
+    }
+    let keys = schema.partition_keys();
+    // Without partition keys Java treats every filter as a data filter.
+    let data_filter = std::cell::Cell::new(keys.is_empty());
+    let predicate = parse_predicate(
+        node,
+        &schema.fields_with_read_metadata(),
+        PredicateSource::Search(keys, &data_filter),
+    )?;
+    Ok((predicate, data_filter.get()))
+}
+
+pub(crate) fn validate_full_text_filter(has_pk_data_filter: bool) -> PyResult<()> {
+    if has_pk_data_filter {
+        return Err(PyNotImplementedError::new_err(
+            "Primary-key full-text search does not support non-partition filters yet.",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate each original field before IN/NOT IN or a compound expression
 /// can fold away its references. A folded constant may still name its original field.
 pub(crate) fn dict_to_partition_predicate(
@@ -633,6 +663,12 @@ pub(crate) fn dict_to_partition_predicate(
 fn validate_field(source: PredicateSource<'_>, field_name: &str) -> PyResult<bool> {
     let case_sensitive = match source {
         PredicateSource::Table { case_sensitive } => case_sensitive,
+        PredicateSource::Search(keys, data_filter) => {
+            if !keys.iter().any(|key| key == field_name) {
+                data_filter.set(true);
+            }
+            true
+        }
         PredicateSource::Partition(keys) if !keys.iter().any(|key| key == field_name) => {
             return Err(PyNotImplementedError::new_err(format!(
                 "Partition filter must reference only partition keys, got non-partition field '{field_name}'"
