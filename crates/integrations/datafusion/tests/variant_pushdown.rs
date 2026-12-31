@@ -525,6 +525,75 @@ async fn variant_get_date_type_remains_unsupported() {
 }
 
 #[tokio::test]
+async fn schema_of_variant_reads_full_payload_with_variant_get() {
+    let (_tmp, ctx) = setup_shredded_variant_table().await;
+    common::exec(
+        &ctx,
+        "CREATE TABLE paimon.test_db.plain (id INT, payload VARIANT) WITH ('file.format' = 'parquet')",
+    )
+    .await;
+    let collect_full_payload = async |sql: &str| {
+        let df = ctx.sql(sql).await.unwrap();
+        let task_ctx = Arc::new(df.task_ctx());
+        let plan = df.create_physical_plan().await.unwrap();
+        let plan_text = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(!plan_text.contains("PushedVariants="), "{sql}\n{plan_text}");
+        let batches = collect(plan, task_ctx).await.unwrap();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    };
+    for table in ["paimon.test_db.plain", "paimon.test_db.t"] {
+        common::exec(
+            &ctx,
+            &format!(
+                r#"INSERT INTO {table}
+                   SELECT 1, parse_json('{{"age":27,"city":"Beijing","rest":[true,null]}}')
+                   UNION ALL SELECT 2, parse_json('null')
+                   UNION ALL SELECT 3, parse_json(CAST(NULL AS STRING))"#
+            ),
+        )
+        .await;
+        let sql = format!(
+            "SELECT schema_of_variant(payload) AS inferred, {AGE} FROM {table} ORDER BY id"
+        );
+        let batch = collect_full_payload(&sql).await;
+        let schemas = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let ages = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(
+            schemas.iter().collect::<Vec<_>>(),
+            [
+                Some("OBJECT<age: BIGINT, city: STRING, rest: ARRAY<BOOLEAN>>"),
+                Some("VOID"),
+                None,
+            ],
+            "{table}"
+        );
+        assert_eq!(ages.iter().collect::<Vec<_>>(), [Some(27), None, None]);
+
+        let sql = format!(
+            "SELECT id, {AGE} FROM {table} WHERE schema_of_variant(payload) LIKE 'OBJECT%'"
+        );
+        let filtered = collect_full_payload(&sql).await;
+        assert_eq!(filtered.num_rows(), 1, "{table}");
+        assert_eq!(
+            ScalarValue::try_from_array(filtered.column(0), 0).unwrap(),
+            Int32(Some(1))
+        );
+        assert_eq!(
+            ScalarValue::try_from_array(filtered.column(1), 0).unwrap(),
+            Int32(Some(27))
+        );
+    }
+}
+
+#[tokio::test]
 async fn full_variant_projection_prevents_extraction_pushdown() {
     let (_tmp, sql_context) = setup_shredded_variant_table_with_rows().await;
     let sql = r#"

@@ -15,11 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::cmp::Ordering;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
     Array, ArrayRef, BinaryArray, BinaryBuilder, BooleanBuilder, LargeStringArray, StringArray,
-    StringViewArray, StructArray,
+    StringBuilder, StringViewArray, StructArray,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{DataType as ArrowDataType, Field, FieldRef, Fields};
@@ -35,6 +37,7 @@ pub fn register_variant_functions(ctx: &SessionContext) {
     ctx.register_udf(ScalarUDF::from(ParseJsonFunc::new(false)));
     ctx.register_udf(ScalarUDF::from(ParseJsonFunc::new(true)));
     ctx.register_udf(ScalarUDF::from(IsVariantNullFunc::new()));
+    ctx.register_udf(ScalarUDF::from(SchemaOfVariantFunc::new()));
     ctx.register_udf(ScalarUDF::from(VariantGetFunc::new(false)));
     ctx.register_udf(ScalarUDF::from(VariantGetFunc::new(true)));
 }
@@ -167,6 +170,307 @@ impl ScalarUDFImpl for IsVariantNullFunc {
         }
         Ok(ColumnarValue::Array(Arc::new(builder.finish())))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SchemaOfVariantFunc {
+    signature: Signature,
+}
+
+impl SchemaOfVariantFunc {
+    fn new() -> Self {
+        Self {
+            signature: Signature::any(1, Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SchemaOfVariantFunc {
+    fn is_strict(&self) -> bool {
+        true
+    }
+
+    fn name(&self) -> &str {
+        "schema_of_variant"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[ArrowDataType]) -> DFResult<ArrowDataType> {
+        internal_err("return_field_from_args should be used for schema_of_variant")
+    }
+
+    fn return_field_from_args(&self, args: ReturnFieldArgs) -> DFResult<FieldRef> {
+        let [input] = args.arg_fields else {
+            return plan_err("schema_of_variant expects 1 argument");
+        };
+        let dt = input.data_type();
+        if dt != &ArrowDataType::Null && dt != &variant_arrow_type() {
+            return plan_err(format!(
+                "schema_of_variant expects a VARIANT argument, got {dt:?}"
+            ));
+        }
+        Ok(Arc::new(Field::new(
+            self.name(),
+            ArrowDataType::Utf8,
+            input.is_nullable() || dt == &ArrowDataType::Null,
+        )))
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DFResult<ColumnarValue> {
+        if args.args.len() != 1 {
+            return plan_err("schema_of_variant expects 1 argument");
+        }
+        let arrays = ColumnarValue::values_to_arrays(&args.args)?;
+        eval_schema_of_variant(arrays[0].as_ref(), i32::MAX as usize).map(ColumnarValue::Array)
+    }
+}
+
+fn eval_schema_of_variant(input: &dyn Array, max_output_bytes: usize) -> DFResult<ArrayRef> {
+    if input.data_type() == &ArrowDataType::Null {
+        return Ok(null_array(&ArrowDataType::Utf8, input.len()));
+    }
+    if input.data_type() != &variant_arrow_type() {
+        return plan_err(format!(
+            "schema_of_variant expects a VARIANT argument, got {:?}",
+            input.data_type()
+        ));
+    }
+    let Some((values, metadata)) = variant_children(input)? else {
+        return internal_err("Expected Variant input");
+    };
+    let mut builder = StringBuilder::new();
+    let mut schema = String::new();
+    // Arrow Utf8 offsets span the whole batch, including repeated dictionary keys.
+    let mut remaining = max_output_bytes;
+    for row in 0..input.len() {
+        if input.is_null(row) {
+            builder.append_null();
+            continue;
+        }
+        if values.is_null(row) || metadata.is_null(row) {
+            return Err(DataFusionError::Execution("Null VARIANT child".to_string()));
+        }
+        let variant =
+            VariantRef::new(values.value(row), metadata.value(row), 0).map_err(to_df_error)?;
+        schema.clear();
+        format_variant_sql_type(
+            &infer_variant_sql_type(variant)?,
+            &mut schema,
+            &mut remaining,
+        )?;
+        builder.append_value(&schema);
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+// Spark orders field names with Java String.compareTo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Utf16Key<'a>(&'a str);
+
+impl Ord for Utf16Key<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.encode_utf16().cmp(other.0.encode_utf16())
+    }
+}
+
+impl PartialOrd for Utf16Key<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VariantSqlType<'a> {
+    Void,
+    Boolean,
+    BigInt,
+    Float,
+    Double,
+    Decimal(u8, u8),
+    String,
+    Binary,
+    Date,
+    Timestamp,
+    TimestampNtz,
+    Uuid,
+    Array(Box<VariantSqlType<'a>>),
+    Object(BTreeMap<Utf16Key<'a>, VariantSqlType<'a>>),
+    Variant,
+}
+
+fn infer_variant_sql_type(variant: VariantRef<'_>) -> DFResult<VariantSqlType<'_>> {
+    use VariantSqlType::*;
+
+    Ok(match variant.kind().map_err(to_df_error)? {
+        VariantKind::Null => Void,
+        VariantKind::Boolean => Boolean,
+        VariantKind::Long => BigInt,
+        VariantKind::Float => Float,
+        VariantKind::Double => Double,
+        VariantKind::Decimal => {
+            let decimal = variant.get_decimal().map_err(to_df_error)?;
+            let mut unscaled = decimal.unscaled;
+            if unscaled == 0 {
+                return Ok(Decimal(1, 0));
+            }
+            // Spark strips trailing zeros, then expands negative scales to zero.
+            let mut scale = i32::from(decimal.scale);
+            while unscaled % 10 == 0 {
+                unscaled /= 10;
+                scale -= 1;
+            }
+            let precision = i32::from(decimal_precision(unscaled));
+            if scale < 0 {
+                Decimal((precision - scale) as u8, 0)
+            } else {
+                Decimal(precision.max(scale) as u8, scale as u8)
+            }
+        }
+        VariantKind::String => String,
+        VariantKind::Binary => Binary,
+        VariantKind::Date => Date,
+        VariantKind::Timestamp => Timestamp,
+        VariantKind::TimestampNtz => TimestampNtz,
+        VariantKind::Uuid => Uuid,
+        VariantKind::Array => {
+            let mut element = Void;
+            for child in variant.array_elements().map_err(to_df_error)? {
+                element = merge_variant_sql_types(element, infer_variant_sql_type(child)?);
+            }
+            Array(Box::new(element))
+        }
+        VariantKind::Object => {
+            let mut types = BTreeMap::new();
+            for (name, child) in variant.fields().map_err(to_df_error)? {
+                types.insert(Utf16Key(name), infer_variant_sql_type(child)?);
+            }
+            Object(types)
+        }
+    })
+}
+
+fn merge_variant_sql_types<'a>(
+    left: VariantSqlType<'a>,
+    right: VariantSqlType<'a>,
+) -> VariantSqlType<'a> {
+    use VariantSqlType::*;
+
+    if left == right {
+        return left;
+    }
+    match (left, right) {
+        (Void, ty) | (ty, Void) => ty,
+        (BigInt, Float) | (Float, BigInt) => Float,
+        (BigInt | Float | Decimal(..), Double)
+        | (Double, BigInt | Float | Decimal(..))
+        | (Float, Decimal(..))
+        | (Decimal(..), Float) => Double,
+        (BigInt, decimal @ Decimal(..)) | (decimal @ Decimal(..), BigInt) => {
+            merge_variant_sql_types(Decimal(20, 0), decimal)
+        }
+        (Decimal(p1, s1), Decimal(p2, s2)) => {
+            let scale = s1.max(s2);
+            let precision = (p1 - s1).max(p2 - s2) + scale;
+            if precision <= 38 {
+                Decimal(precision, scale)
+            } else {
+                Double
+            }
+        }
+        (Date | TimestampNtz, Timestamp) | (Timestamp, Date | TimestampNtz) => Timestamp,
+        (Date, TimestampNtz) | (TimestampNtz, Date) => TimestampNtz,
+        (Array(a), Array(b)) => Array(Box::new(merge_variant_sql_types(*a, *b))),
+        (Object(mut a), Object(mut b)) => {
+            if a.len() < b.len() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            for (key, ty) in b {
+                match a.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(ty);
+                    }
+                    Entry::Occupied(mut entry) => {
+                        let previous = entry.insert(Void);
+                        entry.insert(merge_variant_sql_types(previous, ty));
+                    }
+                }
+            }
+            Object(a)
+        }
+        _ => Variant,
+    }
+}
+
+fn push_bounded(out: &mut String, s: &str, remaining: &mut usize) -> DFResult<()> {
+    if s.len() > *remaining {
+        return Err(DataFusionError::Execution(
+            "schema_of_variant output exceeds Arrow Utf8 offset limit".to_string(),
+        ));
+    }
+    out.push_str(s);
+    *remaining -= s.len();
+    Ok(())
+}
+
+fn format_variant_sql_type(
+    ty: &VariantSqlType<'_>,
+    out: &mut String,
+    remaining: &mut usize,
+) -> DFResult<()> {
+    use VariantSqlType::*;
+
+    let text = match ty {
+        Void => "VOID",
+        Boolean => "BOOLEAN",
+        BigInt => "BIGINT",
+        Float => "FLOAT",
+        Double => "DOUBLE",
+        Decimal(p, s) => return push_bounded(out, &format!("DECIMAL({p},{s})"), remaining),
+        String => "STRING",
+        Binary => "BINARY",
+        Date => "DATE",
+        Timestamp => "TIMESTAMP",
+        TimestampNtz => "TIMESTAMP_NTZ",
+        Uuid => "UUID",
+        Array(element) => {
+            push_bounded(out, "ARRAY<", remaining)?;
+            format_variant_sql_type(element, out, remaining)?;
+            ">"
+        }
+        Object(fields) => {
+            push_bounded(out, "OBJECT<", remaining)?;
+            for (i, (Utf16Key(name), field)) in fields.iter().enumerate() {
+                if i > 0 {
+                    push_bounded(out, ", ", remaining)?;
+                }
+                let mut bytes = name.bytes();
+                if bytes
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    push_bounded(out, name, remaining)?;
+                } else {
+                    push_bounded(out, "`", remaining)?;
+                    for (j, part) in name.split('`').enumerate() {
+                        if j > 0 {
+                            push_bounded(out, "``", remaining)?;
+                        }
+                        push_bounded(out, part, remaining)?;
+                    }
+                    push_bounded(out, "`", remaining)?;
+                }
+                push_bounded(out, ": ", remaining)?;
+                format_variant_sql_type(field, out, remaining)?;
+            }
+            ">"
+        }
+        Variant => "VARIANT",
+    };
+    push_bounded(out, text, remaining)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -840,6 +1144,324 @@ mod tests {
                 .unwrap()
                 .value(0),
             2
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_of_variant_matches_spark() {
+        for (json, expected) in [
+            ("null", "VOID"),
+            ("1", "BIGINT"),
+            ("1.0", "DECIMAL(1,0)"),
+            ("0.01", "DECIMAL(2,2)"),
+            ("1.00", "DECIMAL(1,0)"),
+            ("10.00", "DECIMAL(2,0)"),
+            ("10.10", "DECIMAL(3,1)"),
+            ("0.0", "DECIMAL(1,0)"),
+            ("-0.0", "DECIMAL(1,0)"),
+            ("0.00", "DECIMAL(1,0)"),
+            ("2147483647.999", "DECIMAL(13,3)"),
+            ("9223372036854775808", "DECIMAL(19,0)"),
+            ("-9223372036854775808.0", "DECIMAL(19,0)"),
+            ("9999999999999999999.9999999999999999999", "DECIMAL(38,19)"),
+            ("9999999999999999999.99999999999999999999", "DOUBLE"),
+            ("1E0", "DOUBLE"),
+            ("true", "BOOLEAN"),
+            (r#""2000-01-01""#, "STRING"),
+            ("{}", "OBJECT<>"),
+            (r#"{"a":0}"#, "OBJECT<a: BIGINT>"),
+            (
+                r#"{"b":{"c":"c"},"a":["a"]}"#,
+                "OBJECT<a: ARRAY<STRING>, b: OBJECT<c: STRING>>",
+            ),
+            ("[]", "ARRAY<VOID>"),
+            ("[false]", "ARRAY<BOOLEAN>"),
+            ("[null, 1, 1.0]", "ARRAY<DECIMAL(20,0)>"),
+            ("[null, 1, 1.1]", "ARRAY<DECIMAL(21,1)>"),
+            ("[123.456, 1]", "ARRAY<DECIMAL(23,3)>"),
+            ("[123456.789, 123.456789]", "ARRAY<DECIMAL(12,6)>"),
+            ("[1, 11111111111111111111111111111111111111]", "ARRAY<DECIMAL(38,0)>"),
+            ("[1.1, 11111111111111111111111111111111111111]", "ARRAY<DOUBLE>"),
+            ("[1, 1.1234567890123456789]", "ARRAY<DOUBLE>"),
+            (r#"[1, "1"]"#, "ARRAY<VARIANT>"),
+            ("[{}, true]", "ARRAY<VARIANT>"),
+            ("[[], [1], [1E0]]", "ARRAY<ARRAY<DOUBLE>>"),
+            (
+                r#"[{"c":""},{"a":null},{"b":1}]"#,
+                "ARRAY<OBJECT<a: VOID, b: BIGINT, c: STRING>>",
+            ),
+            (
+                r#"[{"a":""},{"a":null},{"b":1}]"#,
+                "ARRAY<OBJECT<a: STRING, b: BIGINT>>",
+            ),
+            (
+                r#"[{"a":1,"b":null},{"b":true,"a":1E0}]"#,
+                "ARRAY<OBJECT<a: DOUBLE, b: BOOLEAN>>",
+            ),
+            (
+                r#"[{"a":{"x":[1]}},{"a":{"x":[true],"y":2}}]"#,
+                "ARRAY<OBJECT<a: OBJECT<x: ARRAY<VARIANT>, y: BIGINT>>>",
+            ),
+            (
+                r#"{"STRUCT":{"!special!":true}}"#,
+                "OBJECT<STRUCT: OBJECT<`!special!`: BOOLEAN>>",
+            ),
+            (
+                r#"{"it's":1,"1abc":2,"":3,"a`b":4,"a b":5,"_x2":6}"#,
+                "OBJECT<``: BIGINT, `1abc`: BIGINT, _x2: BIGINT, `a b`: BIGINT, `a``b`: BIGINT, `it's`: BIGINT>",
+            ),
+            (
+                r#"{"！":1,"😀":true}"#,
+                "OBJECT<`😀`: BOOLEAN, `！`: BIGINT>",
+            ),
+            (
+                r#"[{"！":1},{"😀":true,"！":1E0}]"#,
+                "ARRAY<OBJECT<`😀`: BOOLEAN, `！`: DOUBLE>>",
+            ),
+        ] {
+            let sql = format!("SELECT schema_of_variant(parse_json('{}'))", json.replace('\'', "''"));
+            let batch = collect_one(&sql).await;
+            let result = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(result.value(0), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn schema_of_variant_binary_primitives_and_merges() {
+        fn schema(value: &[u8]) -> String {
+            let variant = VariantRef::new(value, &[1, 0, 0], 0).unwrap();
+            let mut out = String::new();
+            let mut remaining = i32::MAX as usize;
+            format_variant_sql_type(
+                &infer_variant_sql_type(variant).unwrap(),
+                &mut out,
+                &mut remaining,
+            )
+            .unwrap();
+            out
+        }
+
+        // Primitive type tags occupy the high six bits of the header.
+        let decimal = [
+            vec![10 << 2, 19],
+            11_234_567_890_123_456_789_i128.to_le_bytes().to_vec(),
+        ]
+        .concat();
+        let primitives: &[(&str, &[u8])] = &[
+            ("VOID", &[0]),
+            ("BOOLEAN", &[1 << 2]),
+            ("BIGINT", &[3 << 2, 1]),
+            ("DOUBLE", &[7 << 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("DECIMAL(20,19)", &decimal),
+            ("DATE", &[11 << 2, 0, 0, 0, 0]),
+            ("TIMESTAMP", &[12 << 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("TIMESTAMP_NTZ", &[13 << 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+            ("FLOAT", &[14 << 2, 0, 0, 0, 0]),
+            ("BINARY", &[15 << 2, 1, 0, 0, 0, 42]),
+            ("STRING", &[1]),
+            (
+                "UUID",
+                &[20 << 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ),
+        ];
+        for &(a, left) in primitives {
+            assert_eq!(schema(left), a);
+            for &(b, right) in primitives {
+                let expected = match (a.min(b), a.max(b)) {
+                    _ if a == b || b == "VOID" => a,
+                    _ if a == "VOID" => b,
+                    ("BIGINT", "FLOAT") => "FLOAT",
+                    ("BIGINT", "DOUBLE" | "DECIMAL(20,19)")
+                    | ("DECIMAL(20,19)", "DOUBLE" | "FLOAT")
+                    | ("DOUBLE", "FLOAT") => "DOUBLE",
+                    ("DATE", "TIMESTAMP") | ("TIMESTAMP", "TIMESTAMP_NTZ") => "TIMESTAMP",
+                    ("DATE", "TIMESTAMP_NTZ") => "TIMESTAMP_NTZ",
+                    _ => "VARIANT",
+                };
+                // Two elements with one-byte offsets.
+                let offsets = [3, 2, 0, left.len() as u8, (left.len() + right.len()) as u8];
+                let array = [offsets.as_slice(), left, right].concat();
+                assert_eq!(schema(&array), format!("ARRAY<{expected}>"), "{a}, {b}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_of_variant_distinguishes_nulls() {
+        let batch = collect_one(
+            "SELECT schema_of_variant(NULL), schema_of_variant(parse_json(j))
+             FROM (VALUES (1, NULL), (2, 'null'), (3, '1')) AS t(id, j) ORDER BY id",
+        )
+        .await;
+        assert_eq!(batch.column(0).null_count(), 3);
+        let schemas = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(
+            schemas.iter().collect::<Vec<_>>(),
+            [None, Some("VOID"), Some("BIGINT")]
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_of_variant_rejects_invalid_arguments_at_plan_time() {
+        let ctx = SessionContext::new();
+        register_variant_functions(&ctx);
+        let literal = ctx.sql("SELECT X'00'").await.unwrap();
+        assert_eq!(
+            literal.schema().field(0).data_type(),
+            &ArrowDataType::Binary
+        );
+        for arg in [
+            "CAST(1 AS INT)",
+            "'text'",
+            "named_struct('value', 1, 'metadata', 2)",
+            "named_struct('value', X'00', 'metadata', X'010000')",
+        ] {
+            let sql = format!("SELECT schema_of_variant({arg})");
+            let err = ctx.sql(&sql).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("schema_of_variant expects a VARIANT argument"),
+                "{err}"
+            );
+        }
+        for (args, expected) in [
+            ("", "'schema_of_variant' does not support zero arguments"),
+            (
+                "NULL, NULL",
+                "'schema_of_variant' expected 1 arguments but received 2",
+            ),
+        ] {
+            let sql = format!("SELECT schema_of_variant({args})");
+            let err = ctx.sql(&sql).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
+    fn schema_of_variant_rejects_binary_struct_without_field_ids() {
+        let plain = StructArray::new(
+            vec![
+                Field::new("value", ArrowDataType::Binary, false),
+                Field::new("metadata", ArrowDataType::Binary, false),
+            ]
+            .into(),
+            vec![
+                Arc::new(BinaryArray::from(vec![&[0][..]])),
+                Arc::new(BinaryArray::from(vec![&[1, 0, 0][..]])),
+            ],
+            None,
+        );
+        let field = Arc::new(Field::new("v", plain.data_type().clone(), false));
+        let plan_err = SchemaOfVariantFunc::new()
+            .return_field_from_args(ReturnFieldArgs {
+                arg_fields: &[field],
+                scalar_arguments: &[None],
+            })
+            .unwrap_err();
+        let eval_err = eval_schema_of_variant(&plain, i32::MAX as usize).unwrap_err();
+        for err in [plan_err, eval_err] {
+            assert!(matches!(err, DataFusionError::Plan(msg)
+                if msg.contains("schema_of_variant expects a VARIANT argument")));
+        }
+    }
+
+    #[test]
+    fn schema_of_variant_limits_utf8_bytes_per_batch() {
+        let assert_overflow = |input: &dyn Array, limit| {
+            let err = eval_schema_of_variant(input, limit).unwrap_err();
+            assert!(matches!(err, DataFusionError::Execution(msg)
+                if msg == "schema_of_variant output exceeds Arrow Utf8 offset limit"));
+        };
+
+        // One dictionary entry expands twice, including the escaped backtick.
+        let value = GenericVariant::parse_json(r#"{"é`x":{"é`x":1}}"#).unwrap();
+        let row = variant_array(vec![Some(value)]).unwrap();
+        let expected = "OBJECT<`é``x`: OBJECT<`é``x`: BIGINT>>";
+        let output = eval_schema_of_variant(row.as_ref(), expected.len()).unwrap();
+        assert_eq!(
+            output
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+        assert_overflow(row.as_ref(), expected.len() - 1);
+        assert_overflow(row.as_ref(), "OBJECT<`é``x`: OBJECT<`é`".len());
+
+        let value = GenericVariant::parse_json("1").unwrap();
+        let batch = variant_array(vec![Some(value.clone()), None, Some(value)]).unwrap();
+        let limit = 2 * "BIGINT".len();
+        let output = eval_schema_of_variant(batch.as_ref(), limit).unwrap();
+        assert_eq!(output.null_count(), 1);
+        assert_overflow(batch.as_ref(), limit - 1);
+    }
+
+    #[test]
+    fn schema_of_variant_merges_wide_object_array() {
+        let objects = (0..2000)
+            .rev()
+            .map(|i| format!(r#"{{"k{i:04}":{i}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let fields = (0..2000)
+            .map(|i| format!("k{i:04}: BIGINT"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let value = GenericVariant::parse_json(&format!("[{objects}]")).unwrap();
+        let input = variant_array(vec![Some(value)]).unwrap();
+        let expected = format!("ARRAY<OBJECT<{fields}>>");
+        let output = eval_schema_of_variant(input.as_ref(), expected.len()).unwrap();
+        assert_eq!(
+            output
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+    }
+
+    #[test]
+    fn schema_of_variant_empty_batch_and_invalid_payloads() {
+        let udf = SchemaOfVariantFunc::new();
+        let invoke = |input: ArrayRef| {
+            let arg_fields = vec![Arc::new(Field::new("v", input.data_type().clone(), false))];
+            let return_field = udf.return_field_from_args(ReturnFieldArgs {
+                arg_fields: &arg_fields,
+                scalar_arguments: &[None],
+            })?;
+            assert!(!return_field.is_nullable());
+            udf.invoke_with_args(ScalarFunctionArgs {
+                number_rows: input.len(),
+                args: vec![ColumnarValue::Array(input)],
+                arg_fields,
+                return_field,
+                config_options: Default::default(),
+            })
+        };
+        let empty = invoke(variant_array(vec![]).unwrap()).unwrap();
+        assert_eq!(empty.data_type(), ArrowDataType::Utf8);
+        assert_eq!(empty.into_array(0).unwrap().len(), 0);
+
+        let malformed = StructArray::try_new(
+            variant_fields(),
+            vec![
+                Arc::new(BinaryArray::from(vec![&[0][..]])),
+                Arc::new(BinaryArray::from(vec![&[0][..]])),
+            ],
+            None,
+        )
+        .unwrap();
+        let err = invoke(Arc::new(malformed)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Malformed Variant metadata version"),
+            "{err}"
         );
     }
 
