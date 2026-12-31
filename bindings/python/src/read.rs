@@ -1059,12 +1059,18 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Select a Java file-name or bucket shard, or balanced shuffled chunks.
+    /// Use balanced row positions for append tables when requested. Primary-key
+    /// tables keep bucket boundaries and shuffled scans distribute whole chunks.
+    #[pyo3(signature = (index, count, *, balanced=false))]
     fn with_shard(
         mut slf: PyRefMut<'_, Self>,
         index: usize,
         count: usize,
+        balanced: bool,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        if balanced && slf.chunk_shuffle.is_none() && slf.table.schema().primary_keys().is_empty() {
+            return Self::with_row_position_shard(slf, index as u64, count as u64);
+        }
         slf.core_scan()?
             .with_shard(index, count)
             .map_err(to_py_err)?;
@@ -1388,6 +1394,8 @@ impl PyTableRead {
         splits: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         ordered: bool,
+        blob_parallelism: Option<usize>,
+        include_row_kind: Option<bool>,
     ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         let plan;
         let owned;
@@ -1398,7 +1406,14 @@ impl PyTableRead {
             owned = extract_splits(splits)?;
             owned.as_slice()
         };
-        self.read_splits(py, splits, parallelism, ordered)
+        self.read_splits(
+            py,
+            splits,
+            parallelism,
+            ordered,
+            blob_parallelism,
+            include_row_kind,
+        )
     }
 
     fn read_splits(
@@ -1407,12 +1422,17 @@ impl PyTableRead {
         splits: &[DataSplit],
         parallelism: Option<usize>,
         ordered: bool,
+        blob_parallelism: Option<usize>,
+        include_row_kind: Option<bool>,
     ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         py.detach(|| {
             // Validate config (e.g. projection) before the empty-splits fast
             // path so an invalid projection fails consistently regardless of
             // how many splits are passed.
-            let read = self.configured_read()?;
+            let mut read = self.configured_read()?;
+            if let Some(workers) = blob_parallelism {
+                read = read.with_blob_parallelism(workers).map_err(to_py_err)?;
+            }
             let parallelism = self.read_parallelism(parallelism)?;
             let (read, parallelism) = if let Some(workers) = parallelism {
                 (read, workers)
@@ -1436,8 +1456,12 @@ impl PyTableRead {
             let splits = runtime()
                 .block_on(read.authorize_splits(splits))
                 .map_err(to_py_err)?;
-            paimon::table::internal::read_arrow(&read, &splits, self.include_row_kind)
-                .map_err(to_py_err)
+            paimon::table::internal::read_arrow(
+                &read,
+                &splits,
+                include_row_kind.unwrap_or(self.include_row_kind),
+            )
+            .map_err(to_py_err)
         })
     }
 }
@@ -1455,18 +1479,20 @@ impl PyTableRead {
     }
 
     /// Gather selected rows in request order. Repeated IDs share the physical read.
-    #[pyo3(signature = (index, row_ids, *, parallelism=None))]
+    #[pyo3(signature = (index, row_ids, *, parallelism=None, blob_parallelism=None))]
     fn read_row_ids(
         &self,
         py: Python<'_>,
         index: &PyRowIdReadIndex,
         row_ids: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
+        blob_parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
         // A dataset lookup must reject out-of-range IDs before opening any file.
         let splits = index.selection(py, &requested, true)?;
-        let (schema, stream) = self.read_splits(py, &splits, parallelism, true)?;
+        let (schema, stream) =
+            self.read_splits(py, &splits, parallelism, true, blob_parallelism, None)?;
         let column = schema.index_of("_ROW_ID").map_err(|_| {
             PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")
         })?;
@@ -1543,19 +1569,23 @@ impl PyTableRead {
     /// limit can run in parallel. Set parallelism to a positive worker count to override.
     /// Ready groups return first. Set ordered=True to preserve split order
     /// and disable background Parquet prefetch. close() cancels pending reads.
-    #[pyo3(signature = (splits, *, parallelism = None, ordered = false))]
+    #[pyo3(signature = (splits, *, parallelism=None, ordered=false, blob_parallelism=None, include_row_kind=None))]
     fn read_arrow(
         &self,
         py: Python<'_>,
         splits: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         ordered: bool,
+        blob_parallelism: Option<usize>,
+        include_row_kind: Option<bool>,
     ) -> PyResult<PyRecordBatchReader> {
         Ok(PyRecordBatchReader::from_stream(self.read_stream(
             py,
             splits,
             parallelism,
             ordered,
+            blob_parallelism,
+            include_row_kind,
         )?))
     }
 
@@ -1568,7 +1598,7 @@ impl PyTableRead {
         parallelism: Option<usize>,
         ordered: bool,
     ) -> PyResult<Vec<Py<PyAny>>> {
-        let (_, stream) = self.read_stream(py, splits, parallelism, ordered)?;
+        let (_, stream) = self.read_stream(py, splits, parallelism, ordered, None, None)?;
         let rt = runtime();
         let batches = py.detach(|| {
             rt.block_on(stream.try_collect::<Vec<_>>())
@@ -1718,13 +1748,41 @@ impl PyRecordBatchReader {
         )
     }
 
-    /// Project the remaining batches in place and return this reader.
-    /// Pass a list of names like ["id", "id"] or a dict like {"city": ("profile", "city")}.
+    /// Project the remaining batches. Ordered (alias, path) pairs preserve
+    /// duplicate columns. A leading row kind is kept outside the projection.
+    #[pyo3(signature = (columns, *, row_kind_name=None))]
     fn project<'py>(
         mut slf: PyRefMut<'py, Self>,
         columns: &Bound<'_, PyAny>,
+        row_kind_name: Option<String>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.project_columns(projection_columns(columns)?)?;
+        if row_kind_name.is_some()
+            && slf
+                .schema
+                .fields()
+                .first()
+                .is_none_or(|field| field.name() != "rowkind")
+        {
+            return Err(PyValueError::new_err("Expected a leading rowkind column"));
+        }
+        if columns.is_none() {
+            if let Some(name) = row_kind_name.filter(|name| name != "rowkind") {
+                let mut names: Vec<_> = slf
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .collect();
+                names[0] = name;
+                return Self::rename_columns(slf, names);
+            }
+            return Ok(slf);
+        }
+        let mut columns = projection_columns(columns)?;
+        if let Some(name) = row_kind_name {
+            columns.insert(0, (name, vec!["rowkind".to_string()]));
+        }
+        slf.project_columns(columns)?;
         Ok(slf)
     }
 

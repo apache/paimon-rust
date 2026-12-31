@@ -35,6 +35,13 @@ pub(crate) fn projection_columns(
         return names
             .iter()
             .map(|name| {
+                if name.is_instance_of::<PyTuple>() {
+                    let (alias, path): (String, Vec<String>) = name.extract()?;
+                    if path.is_empty() {
+                        return Err(PyValueError::new_err("Expected a non-empty column path"));
+                    }
+                    return Ok((alias, path));
+                }
                 let name = name.extract::<String>()?;
                 Ok((name.clone(), vec![name]))
             })
