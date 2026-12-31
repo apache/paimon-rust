@@ -1080,6 +1080,12 @@ def test_index_captured_row_id_selections():
         selected = pa.RecordBatchReader.from_stream(with_kind.read_row_ids(index.select(ids, exact=True), ids)).read_all()
         assert selected.column_names == ["rowkind", "id"]
         assert selected["id"].to_pylist() == [4, 3, 1, 3]
+        explicit = table.new_read_builder().with_read_type(json.dumps({
+            "type": "ROW", "fields": [{"name": "_ROW_ID", "id": 42, "type": "BIGINT"}],
+        })).new_read()
+        batch = pa.RecordBatchReader.from_stream(explicit.read_row_ids(plan, ids)).read_all()
+        assert batch.column_names == ["_ROW_ID"]
+        assert batch.column(0).to_pylist() == ids.to_pylist()
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
         assert ids.equals(pa.array([3, 2, 0, 2]))

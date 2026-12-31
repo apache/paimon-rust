@@ -1591,7 +1591,11 @@ impl PyTableRead {
         // Only the gather needs an ID when the caller did not select it.
         let mut builder = self.builder(&self.table)?;
         let mut read = builder.new_read().map_err(to_py_err)?;
-        let hidden = !read.read_type().iter().any(|f| f.id() == ROW_ID_FIELD_ID);
+        // The DE reader projects system columns by name, including explicit read types.
+        let hidden = !read
+            .read_type()
+            .iter()
+            .any(|f| f.name() == ROW_ID_FIELD_NAME);
         if hidden {
             let mut fields = read.read_type().to_vec();
             fields.push(DataField::new(
