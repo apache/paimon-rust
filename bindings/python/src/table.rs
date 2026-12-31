@@ -411,12 +411,14 @@ impl PyTable {
         }
     }
 
+    fn historical_branch_error() -> PyErr {
+        PyValueError::new_err("Cannot operate on the branch head through a historical table")
+    }
+
     fn require_branch_head(&self) -> PyResult<()> {
         let table = self.native()?;
         if table.is_time_traveled() || table.schema().core_options().has_time_travel_selector() {
-            return Err(PyValueError::new_err(
-                "Cannot operate on the branch head through a historical table",
-            ));
+            return Err(Self::historical_branch_error());
         }
         Ok(())
     }
@@ -1121,8 +1123,13 @@ impl PyTable {
         PyBatchWriteBuilder::from_table(slf)
     }
 
-    fn branch_manager(slf: &Bound<'_, Self>) -> metadata::PyBranchManager {
-        metadata::PyBranchManager(slf.clone().unbind())
+    /// A caller may have pinned a read view without changing this table's options.
+    #[pyo3(signature = (*, pinned=false))]
+    fn branch_manager(slf: &Bound<'_, Self>, pinned: bool) -> metadata::PyBranchManager {
+        metadata::PyBranchManager {
+            table: slf.clone().unbind(),
+            pinned,
+        }
     }
 
     #[pyo3(name = "snapshot_manager")]

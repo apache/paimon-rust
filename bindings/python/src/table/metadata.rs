@@ -30,7 +30,10 @@ pub(crate) fn branch_name(name: Option<&str>) -> &str {
 }
 
 #[pyclass(name = "BranchManager", module = "pypaimon_rust")]
-pub(crate) struct PyBranchManager(pub Py<PyTable>);
+pub(crate) struct PyBranchManager {
+    pub table: Py<PyTable>,
+    pub pinned: bool,
+}
 
 #[pymethods]
 impl PyBranchManager {
@@ -42,29 +45,37 @@ impl PyBranchManager {
         tag_name: Option<&str>,
         ignore_if_exists: bool,
     ) -> PyResult<()> {
-        self.0
+        if self.pinned && tag_name.is_none() {
+            return Err(PyTable::historical_branch_error());
+        }
+        self.table
             .borrow(py)
             .create_branch(py, branch_name, tag_name, ignore_if_exists)
     }
 
     fn drop_branch(&self, py: Python<'_>, branch_name: &str) -> PyResult<()> {
-        self.0.borrow(py).drop_branch(py, branch_name)
+        self.table.borrow(py).drop_branch(py, branch_name)
     }
 
     fn rename_branch(&self, py: Python<'_>, from_branch: &str, to_branch: &str) -> PyResult<()> {
-        self.0.borrow(py).rename_branch(py, from_branch, to_branch)
+        self.table
+            .borrow(py)
+            .rename_branch(py, from_branch, to_branch)
     }
 
     fn branches(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        self.0.borrow(py).list_branches(py)
+        self.table.borrow(py).list_branches(py)
     }
 
     fn branch_exists(&self, py: Python<'_>, branch_name: &str) -> PyResult<bool> {
-        self.0.borrow(py).branch_exists(py, branch_name)
+        self.table.borrow(py).branch_exists(py, branch_name)
     }
 
     fn fast_forward(&self, py: Python<'_>, branch_name: &str) -> PyResult<()> {
-        self.0.borrow(py).fast_forward(py, branch_name)
+        if self.pinned {
+            return Err(PyTable::historical_branch_error());
+        }
+        self.table.borrow(py).fast_forward(py, branch_name)
     }
 }
 

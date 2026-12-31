@@ -1216,7 +1216,11 @@ def test_branch_scoped_managers_return_native_metadata(tmp_path):
     assert restored.tag_create_time == tag.tag_create_time
     assert restored.tag_time_retained == tag.tag_time_retained
     assert restored.trim_to_snapshot() == snapshot
-    branches = table.branch_manager()
+    branches = table.branch_manager(pinned=True)
+    with pytest.raises(ValueError, match="branch head"):
+        branches.create_branch("dev")
+    with pytest.raises(ValueError, match="branch head"):
+        branches.fast_forward("dev")
     branches.create_branch("dev", "one")
     _append(table, [2], [1])
     assert [s.id for s in snapshots.list_snapshots()] == [1, 2]
