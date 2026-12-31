@@ -151,6 +151,26 @@ def test_merge_empty_update_still_precedes_delete():
     assert MergeBatchExecution.for_deletes(batch.schema, matched).execute(batch).to_pylist() == [{"_ROW_ID": 11}]
 
 
+def test_merge_execution_resolves_aliased_row_id_once():
+    from pypaimon_rust import MergeAssignment, MergeBatchExecution, WhenMatched
+
+    rows = pa.table({"t.rid": [7, 8], "t.v": [10, 20]})
+    row_id = pa.field("rid", pa.int64(), nullable=False, metadata={"id": "kept"})
+    schema = pa.schema([row_id], metadata={"table": "test"})
+    updates = schema.append(pa.field("v", pa.int64()))
+    clauses = [WhenMatched.delete("t.rid = 7"), WhenMatched.update({"v": MergeAssignment.literal(33)})]
+    matched = MergeBatchExecution.for_matched(rows.schema, updates, clauses)
+    delete = MergeBatchExecution.for_deletes(rows.schema, clauses, output_schema=schema)
+    for batch in (rows, rows.to_batches()[0]):
+        changed, ids = matched.execute(batch)
+        assert changed.schema.equals(updates, check_metadata=True)
+        assert changed.to_pylist() == [{"rid": 8, "v": 33}]
+        assert ids.to_pylist() == [7]
+        deleted = delete.execute(batch)
+        assert deleted.schema.equals(schema, check_metadata=True)
+        assert deleted.to_pylist() == [{"rid": 7}]
+
+
 def test_merge_plan_validates_references_at_planning_time():
     from pypaimon_rust import MergeAssignment as A, MergePlan, WhenMatched
 
