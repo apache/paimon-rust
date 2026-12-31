@@ -53,7 +53,22 @@ pub struct TemporalGroups {
 impl TemporalGroups {
     #[new]
     fn new(py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let keys = RecordBatch::from_pyarrow_bound(keys)?;
+        Self::build(py, RecordBatch::from_pyarrow_bound(keys)?)
+    }
+
+    fn bounds(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let (starts, ends) = self.lookup(py, keys)?;
+        let bounds = RecordBatch::try_from_iter([
+            ("start", Arc::new(starts) as ArrayRef),
+            ("end", Arc::new(ends) as ArrayRef),
+        ])
+        .map_err(invalid)?;
+        Ok(bounds.to_pyarrow(py)?.unbind())
+    }
+}
+
+impl TemporalGroups {
+    pub(super) fn build(py: Python<'_>, keys: RecordBatch) -> PyResult<Self> {
         if keys.num_columns() == 0 {
             return Err(invalid("Expected at least one temporal key column"));
         }
@@ -85,7 +100,11 @@ impl TemporalGroups {
         })
     }
 
-    fn bounds(&self, py: Python<'_>, keys: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    pub(super) fn lookup(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+    ) -> PyResult<(Int64Array, Int64Array)> {
         let keys = RecordBatch::from_pyarrow_bound(keys)?;
         let (starts, ends): (Vec<_>, Vec<_>) = py.detach(|| {
             let rows = self
@@ -98,12 +117,7 @@ impl TemporalGroups {
                     .unzip(),
             )
         })?;
-        let bounds = RecordBatch::try_from_iter([
-            ("start", Arc::new(Int64Array::from(starts)) as ArrayRef),
-            ("end", Arc::new(Int64Array::from(ends)) as ArrayRef),
-        ])
-        .map_err(invalid)?;
-        Ok(bounds.to_pyarrow(py)?.unbind())
+        Ok((starts.into(), ends.into()))
     }
 }
 

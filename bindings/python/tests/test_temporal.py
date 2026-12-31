@@ -310,3 +310,20 @@ def test_temporal_window_extrema_preserve_type_and_precision(values):
 def test_temporal_window_mean(values, expected):
     windows = TemporalWindows(pa.array([0]), pa.array([len(values)]), len(values))
     assert windows.aggregate(pa.array(values), "mean").to_pylist() == [expected]
+
+
+def test_temporal_index_reuses_sorted_source_for_matches_and_windows():
+    from pypaimon_rust import TemporalIndex
+    keys = pa.record_batch({"g": ["b", "a", "a", "a"]})
+    index = TemporalIndex(keys, pa.array([3, 2, 1, 2]), pa.array([7, 9, 8, 4]))
+    assert index.times.to_pylist() == [1, 2, 2, 3]
+    assert index.row_ids.to_pylist() == [8, 4, 9, 7]
+    keys = pa.record_batch({"g": ["a", "b", "c"]})
+    targets = pa.array([2, 3, 1])
+    assert index.match_indices(keys, targets, "backward").column(0).to_pylist() == [2, 3, -1]
+    assert index.match_indices(keys, targets, "forward").column(0).to_pylist() == [1, 3, -1]
+    window = index.match_indices(keys, targets, "window", preceding=1, closed="right")
+    assert window.column(0).to_pylist()[:2] == [1, 3]
+    assert window.column(1).to_pylist()[:2] == [3, 4]
+    with pytest.raises(ValueError, match="equal lengths"):
+        TemporalIndex(keys, targets, pa.array([1]))

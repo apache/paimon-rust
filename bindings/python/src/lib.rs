@@ -76,6 +76,7 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_module(py, m)?;
     register_native_classes(m)?;
     context::register_module(py, m)?;
+    m.add_class::<temporal::TemporalIndex>()?;
     m.add_class::<temporal::TemporalGroups>()?;
     m.add_class::<temporal::TemporalWindows>()?;
     m.add_class::<temporal::TemporalGather>()?;

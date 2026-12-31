@@ -235,8 +235,135 @@ pub fn temporal_match(
             "Expected matching time types and int64 group bounds",
         ));
     }
-    let starts = Int64Array::from(starts);
-    let ends = Int64Array::from(ends);
+    match_indices(
+        py,
+        times,
+        targets,
+        Int64Array::from(starts),
+        Int64Array::from(ends),
+        mode,
+        exact,
+        tolerance,
+        preceding,
+        following,
+        left_closed,
+        right_closed,
+    )
+}
+
+/// The source permutation, group boundaries and lookup coordinates share one order.
+#[pyclass(frozen, module = "pypaimon_rust")]
+pub struct TemporalIndex {
+    groups: TemporalGroups,
+    times: ArrayData,
+    row_ids: ArrayData,
+}
+
+#[pymethods]
+impl TemporalIndex {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        times: &Bound<'_, PyAny>,
+        row_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        use arrow::compute::{lexsort_to_indices, SortColumn};
+        let keys = RecordBatch::from_pyarrow_bound(keys)?;
+        let times = arrow::array::make_array(array(times)?);
+        let ids = int64_array(row_ids)?;
+        if keys.num_rows() != times.len() || ids.len() != times.len() {
+            return Err(invalid(
+                "Temporal keys, times and row IDs must have equal lengths",
+            ));
+        }
+        let (sorted, times, row_ids) = py.detach(|| {
+            let columns = keys
+                .columns()
+                .iter()
+                .cloned()
+                .chain([times.clone(), Arc::new(ids.clone()) as ArrayRef])
+                .map(|values| SortColumn {
+                    values,
+                    options: None,
+                })
+                .collect::<Vec<_>>();
+            let indices = lexsort_to_indices(&columns, None).map_err(invalid)?;
+            let sorted = arrow::compute::take_record_batch(&keys, &indices).map_err(invalid)?;
+            let times = take(&times, &indices, None).map_err(invalid)?.to_data();
+            let ids = take(&ids, &indices, None).map_err(invalid)?.to_data();
+            Ok::<_, PyErr>((sorted, times, ids))
+        })?;
+        Ok(Self {
+            groups: TemporalGroups::build(py, sorted)?,
+            times,
+            row_ids,
+        })
+    }
+
+    #[getter]
+    fn row_ids(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.row_ids.to_pyarrow(py).map(Bound::unbind)
+    }
+
+    #[getter]
+    fn times(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.times.to_pyarrow(py).map(Bound::unbind)
+    }
+
+    #[pyo3(signature = (keys, targets, mode, *, exact=true, tolerance=None, preceding=None, following=None, closed="both"))]
+    #[allow(clippy::too_many_arguments)]
+    fn match_indices(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        mode: &str,
+        exact: bool,
+        tolerance: Option<&Bound<'_, PyAny>>,
+        preceding: Option<&Bound<'_, PyAny>>,
+        following: Option<&Bound<'_, PyAny>>,
+        closed: &str,
+    ) -> PyResult<Py<PyAny>> {
+        if !matches!(closed, "left" | "right" | "both" | "neither") {
+            return Err(invalid("Invalid window closure"));
+        }
+        let (starts, ends) = self.groups.lookup(py, keys)?;
+        match_indices(
+            py,
+            self.times.clone(),
+            array(targets)?,
+            starts,
+            ends,
+            mode,
+            exact,
+            tolerance,
+            preceding,
+            following,
+            matches!(closed, "left" | "both"),
+            matches!(closed, "right" | "both"),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_indices(
+    py: Python<'_>,
+    times: ArrayData,
+    targets: ArrayData,
+    starts: Int64Array,
+    ends: Int64Array,
+    mode: &str,
+    exact: bool,
+    tolerance: Option<&Bound<'_, PyAny>>,
+    preceding: Option<&Bound<'_, PyAny>>,
+    following: Option<&Bound<'_, PyAny>>,
+    left_closed: bool,
+    right_closed: bool,
+) -> PyResult<Py<PyAny>> {
+    if times.data_type() != targets.data_type() {
+        return Err(invalid("Expected matching time types"));
+    }
     let mode = match mode {
         "nearest" => Mode::Nearest,
         "backward" => Mode::Backward,
