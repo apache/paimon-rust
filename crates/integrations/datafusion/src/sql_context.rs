@@ -5392,14 +5392,9 @@ struct TimeTravelAliases {
 impl TimeTravelAliases {
     /// The name that qualifies the columns of a relation in FROM.
     fn relation_name(&self, relation: &TableFactor) -> Option<String> {
-        let name = match relation {
-            TableFactor::Table {
-                alias: Some(alias), ..
-            }
-            | TableFactor::Derived {
-                alias: Some(alias), ..
-            } => &alias.name,
-            TableFactor::Table { name, .. } => {
+        let name = match (relation_alias(relation), relation) {
+            (Some(alias), _) => &alias.name,
+            (None, TableFactor::Table { name, .. }) => {
                 let name = name.0.last()?.as_ident()?;
                 self.names.get(&name.value).unwrap_or(name)
             }
@@ -5410,35 +5405,24 @@ impl TimeTravelAliases {
             None => name.value.to_lowercase(),
         })
     }
-}
 
-fn for_each_relation(tables: &mut [TableWithJoins], f: &mut impl FnMut(&mut TableFactor)) {
-    for table in tables {
-        let joined = table.joins.iter_mut().map(|join| &mut join.relation);
-        for relation in std::iter::once(&mut table.relation).chain(joined) {
-            if let TableFactor::NestedJoin {
-                table_with_joins, ..
-            } = relation
-            {
-                for_each_relation(std::slice::from_mut(table_with_joins), f);
-            } else {
-                f(relation);
-            }
-        }
-    }
-}
-
-impl VisitorMut for TimeTravelAliases {
-    type Break = ();
-
-    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+    /// Adds the aliases to the relations of one scope: a FROM clause, or a nested join that
+    /// has an alias itself.
+    fn alias_scope(&mut self, tables: &mut [TableWithJoins]) {
         let mut counts: HashMap<String, usize> = HashMap::new();
-        for_each_relation(&mut select.from, &mut |relation| {
+        for_each_relation(tables, &mut |relation| {
             if let Some(name) = self.relation_name(relation) {
                 *counts.entry(name).or_default() += 1;
             }
         });
-        for_each_relation(&mut select.from, &mut |relation| {
+        for_each_relation(tables, &mut |relation| {
+            if let TableFactor::NestedJoin {
+                table_with_joins, ..
+            } = relation
+            {
+                self.alias_scope(std::slice::from_mut(table_with_joins));
+                return;
+            }
             // Two snapshots of one table can be joined without aliases, so leave them apart.
             if self
                 .relation_name(relation)
@@ -5464,6 +5448,51 @@ impl VisitorMut for TimeTravelAliases {
                 }
             }
         });
+    }
+}
+
+fn relation_alias(relation: &TableFactor) -> Option<&TableAlias> {
+    match relation {
+        TableFactor::Table { alias, .. }
+        | TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. }
+        | TableFactor::OpenJsonTable { alias, .. }
+        | TableFactor::NestedJoin { alias, .. }
+        | TableFactor::Pivot { alias, .. }
+        | TableFactor::Unpivot { alias, .. }
+        | TableFactor::MatchRecognize { alias, .. }
+        | TableFactor::XmlTable { alias, .. }
+        | TableFactor::SemanticView { alias, .. } => alias.as_ref(),
+    }
+}
+
+/// Calls `f` for the relations of a scope. A nested join with an alias is one relation, because
+/// only this alias is visible outside of it.
+fn for_each_relation(tables: &mut [TableWithJoins], f: &mut impl FnMut(&mut TableFactor)) {
+    for table in tables {
+        let joined = table.joins.iter_mut().map(|join| &mut join.relation);
+        for relation in std::iter::once(&mut table.relation).chain(joined) {
+            if let TableFactor::NestedJoin {
+                table_with_joins,
+                alias: None,
+            } = relation
+            {
+                for_each_relation(std::slice::from_mut(table_with_joins), f);
+            } else {
+                f(relation);
+            }
+        }
+    }
+}
+
+impl VisitorMut for TimeTravelAliases {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &mut Select) -> ControlFlow<()> {
+        self.alias_scope(&mut select.from);
         ControlFlow::Continue(())
     }
 }

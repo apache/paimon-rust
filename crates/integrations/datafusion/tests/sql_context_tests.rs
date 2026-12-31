@@ -2561,6 +2561,20 @@ async fn test_time_travel_keeps_table_name() {
             format!("SELECT * FROM {v1} CROSS JOIN (paimon.mydb.t CROSS JOIN {v2})"),
             9,
         ),
+        // Another relation can use the name as its alias
+        (
+            format!("SELECT t.id FROM {v1} CROSS JOIN UNNEST([8, 9]) AS t(id)"),
+            2,
+        ),
+        // Only the alias of a nested join is visible outside of it
+        (
+            format!("SELECT t.id FROM {v1} CROSS JOIN (paimon.mydb.t AS t CROSS JOIN (SELECT 1 AS y) AS y) AS other"),
+            3,
+        ),
+        (
+            format!("SELECT other.id FROM (SELECT 1 AS x) AS t CROSS JOIN ({v2} JOIN {v1} AS old ON t.id >= old.id) AS other(id, old_id)"),
+            3,
+        ),
     ] {
         let rows = sql_context
             .sql(&sql)
