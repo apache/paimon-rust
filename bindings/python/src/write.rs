@@ -669,9 +669,7 @@ fn add_upsert_input<'py>(
     if input.is_instance_of::<PyDict>() || input.hasattr("get_field")? {
         let rows = [convert(input.clone())?];
         return encoder
-            .batches(&rows, encoder.key_columns(&rows)?, |_, values| {
-                objects.append(values)
-            })?
+            .batches(&rows, encoder.key_columns(&rows)?, objects)?
             .into_iter()
             .try_for_each(add);
     }
@@ -683,78 +681,70 @@ fn add_upsert_input<'py>(
         }
         _ => {}
     }
-    // Stream row dictionaries in bounded chunks. Live BLOBs are only
-    // registered after all match keys validate. Track handles by the same
-    // positions core uses, even when a chunk spans multiple row shapes.
-    let mut handles = HashMap::<usize, crate::row_input::BlobObjects>::new();
-    let mut payload_error = None;
-    let has_blobs = has_blob_fields(schema);
-    let mut offset = 0;
+    let mut add_rows =
+        |writer: &mut paimon::table::TableUpsert, rows: &[Bound<'py, PyDict>], columns| {
+            for batch in encoder.batches(rows, columns, objects)? {
+                input
+                    .py()
+                    .detach(|| writer.add_batch(batch))
+                    .map_err(to_py_err)?;
+            }
+            Ok::<_, PyErr>(())
+        };
+    // A BLOB cell can itself be a one-shot iterator. Keep it opaque until
+    // every match and partition key has validated, even across chunks.
+    let defer_payloads = has_blob_fields(schema);
+    let mut deferred = Vec::new();
     let mut pending = Vec::with_capacity(4096);
     loop {
         for row in items.by_ref().take(4096) {
-            pending.push(convert(row?)?);
+            let row = convert(row?)?;
+            if defer_payloads {
+                crate::row_input::UpsertRows::snapshot_payloads(&row)?;
+            }
+            pending.push(row);
         }
         if pending.is_empty() {
             break;
         }
-        let key_columns = encoder.key_columns(&pending)?;
-        if payload_error.is_some() {
+        let columns = encoder.key_columns(&pending)?;
+        if !defer_payloads {
+            add_rows(writer, &pending, columns)?;
             pending.clear();
             continue;
         }
-        let mut chunk = HashMap::<usize, crate::row_input::BlobObjects>::new();
-        let batches = match encoder.batches(&pending, key_columns, |index, values| {
-            chunk.entry(index).or_default().append(values);
-        }) {
-            Ok(batches) => batches,
-            // BLOB row inputs historically validate all keys first. Once a
-            // payload fails, only check later keys. Never open a live source.
-            Err(error)
-                if has_blobs
-                    && error.is_instance_of::<pyo3::exceptions::PyException>(input.py()) =>
-            {
-                payload_error = Some(error);
-                handles.clear();
-                pending.clear();
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        let mut start = 0;
-        for batch in batches {
-            let rows = batch.num_rows();
-            if !chunk.is_empty() {
-                for index in 0..rows {
-                    if let Some(values) = chunk.remove(&(start + index)) {
-                        handles.insert(offset + index, values);
-                    }
-                }
-            }
-            start += rows;
-            offset += rows;
-            if let Some(kept) = input
-                .py()
-                .detach(|| paimon::table::internal::add_upsert_batch(writer, batch))
-                .map_err(to_py_err)?
-            {
-                offset = kept.len();
-                if !handles.is_empty() {
-                    handles = kept
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(to, from)| handles.remove(&from).map(|values| (to, values)))
-                        .collect();
-                }
-            }
+        deferred.append(&mut pending);
+        let kept = input
+            .py()
+            .detach(|| paimon::table::internal::add_upsert_batch(writer, columns))
+            .map_err(to_py_err)?;
+        retain_upsert_rows(&mut deferred, kept);
+    }
+    if defer_payloads {
+        let (batches, kept) = input
+            .py()
+            .detach(|| paimon::table::internal::take_upsert_keys(writer))
+            .map_err(to_py_err)?;
+        retain_upsert_rows(&mut deferred, kept);
+        let mut rows = deferred.into_iter();
+        for keys in batches {
+            pending.extend(rows.by_ref().take(keys.num_rows()));
+            add_rows(writer, &pending, keys)?;
+            pending.clear();
         }
-        pending.clear();
     }
-    if let Some(error) = payload_error {
-        return Err(error);
-    }
-    objects.extend(handles.into_values().flatten());
     Ok(())
+}
+
+// Core returns sorted positions in the retained input, including the latest
+// chunk. Drop superseded Python objects before requesting another chunk.
+fn retain_upsert_rows(rows: &mut Vec<Bound<'_, PyDict>>, kept: Option<Vec<usize>>) {
+    if let Some(kept) = kept {
+        for (to, &from) in kept.iter().enumerate() {
+            rows.swap(to, from);
+        }
+        rows.truncate(kept.len());
+    }
 }
 
 fn add_arrow_batches<'py>(

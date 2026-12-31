@@ -266,6 +266,14 @@ impl TableUpsert {
         Ok(changed.then_some(winners))
     }
 
+    // Finish the key-only pass for bindings with deferred row payloads. The
+    // returned keys have already passed the same selection as add_batch.
+    pub(super) fn take_keys(&mut self) -> crate::Result<(Vec<RecordBatch>, Option<Vec<usize>>)> {
+        let kept = self.compact()?;
+        self.retained_rows = 0;
+        Ok((std::mem::take(&mut self.source), kept))
+    }
+
     /// Appends use the ordinary write contract; matched values use the row-ID
     /// updater's conversion rules. Neither action touches discarded source rows.
     fn normalize_selected_batch(

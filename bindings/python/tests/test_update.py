@@ -575,6 +575,75 @@ def test_blob_upsert_validates_keys_beyond_first_chunk_before_converting_payload
         update.upsert_by_key(rows(), ['id'])
 
 
+@pytest.fixture
+def blob_map_upsert(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT NOT NULL, payload MAP(STRING, BLOB)) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+    return ctx, table
+
+
+def test_blob_upsert_can_retry_one_shot_map_after_invalid_key(blob_map_upsert):
+    ctx, table = blob_map_upsert
+    consumed = []
+
+    def entries():
+        consumed.append(True)
+        yield ('a', b'x')
+
+    rows = [{'id': 0, 'payload': entries()}]
+    rows.extend({'id': 1, 'payload': None} for _ in range(4095))
+    rows.append({'id': 1.5, 'payload': None})
+    builder = table.new_batch_write_builder()
+    update = builder.new_update()
+    with pytest.raises(NotImplementedError, match="upsert key 'id'"):
+        update.upsert_by_key(rows, ['id'])
+    assert not consumed
+
+    rows[-1]['id'] = 1
+    builder.new_commit().commit(update.upsert_by_key(rows, ['id']))
+    assert consumed == [True]
+    result = pa.Table.from_batches(ctx.sql(
+        'SELECT id, map_values(payload) AS items FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pylist() == [{'id': 0, 'items': [b'x']}, {'id': 1, 'items': None}]
+
+
+def test_blob_upsert_checks_row_schema_before_selecting_payloads(blob_map_upsert):
+    _, table = blob_map_upsert
+    update = table.new_batch_write_builder().new_update()
+    entries = iter([('a', b'x')])
+    with pytest.raises(ValueError, match='non-nullable'):
+        update.upsert_by_key({'id': None, 'payload': entries}, ['id'])
+    with pytest.raises(ValueError, match='table schema'):
+        update.upsert_by_key([{'id': 1, 'typo': 4}, {'id': 1, 'payload': entries}], ['id'])
+    assert list(entries) == [('a', b'x')]
+
+
+def test_blob_upsert_snapshots_reused_maps_and_skips_superseded_iterators(blob_map_upsert):
+    ctx, table = blob_map_upsert
+
+    def shadowed():
+        raise AssertionError('Superseded iterator was consumed')
+        yield
+
+    def rows():
+        mapping = {'k': b'first'}
+        yield {'id': 1, 'payload': mapping}
+        for _ in range(4095):
+            yield {'id': 2, 'payload': shadowed()}
+        mapping['k'] = b'last'
+        yield {'id': 2, 'payload': mapping}
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    result = pa.Table.from_batches(ctx.sql(
+        'SELECT id, map_values(payload) AS items FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pylist() == [{'id': 1, 'items': [b'first']}, {'id': 2, 'items': [b'last']}]
+
+
 def test_upsert_snapshots_reused_dicts_before_advancing_iterator(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})

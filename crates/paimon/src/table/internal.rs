@@ -1073,3 +1073,11 @@ pub fn add_upsert_batch(
 ) -> crate::Result<Option<Vec<usize>>> {
     writer.add_batch_with_selection(batch)
 }
+
+/// Drain validated upsert keys in source order after the last compaction.
+/// The caller will attach the selected payloads and submit complete batches.
+pub fn take_upsert_keys(
+    writer: &mut super::TableUpsert,
+) -> crate::Result<(Vec<arrow_array::RecordBatch>, Option<Vec<usize>>)> {
+    writer.take_keys()
+}

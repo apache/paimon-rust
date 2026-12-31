@@ -448,8 +448,9 @@ accept dictionaries and positional rows with `get_field(index)`. A projected
 row supplies `fields` with column names. A full-width row can supply its length
 and use table order.
 
-A live BLOB supplies `new_input_stream()`. The binding validates keys and lets
-core select the winning rows before opening streams. Optional `blob_source`
+A live BLOB supplies `new_input_stream()`. For row inputs with BLOB columns,
+the binding validates all match and partition keys before converting payloads.
+Only winning rows consume BLOB iterators or open streams. Optional `blob_source`
 metadata can expose literal bytes or a portable URI descriptor with `uri`,
 `offset` and `length`. Inline descriptor and view columns retain their references.
 Arrow batches continue to use their existing input path.
