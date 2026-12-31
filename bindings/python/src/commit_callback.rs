@@ -286,14 +286,7 @@ impl PyDataFileMeta {
             .as_ref()
             .filter(|columns| columns.values.is_some())
         {
-            let stats = self.inner.value_stats_cols.as_deref();
-            let projected = columns.project(stats.or(self.inner.write_cols.as_deref()));
-            if stats.is_some_and(|names| names.len() != projected.len()) {
-                return Err(pyo3::exceptions::PyValueError::new_err(
-                    "Unknown value statistics column in file schema",
-                ));
-            }
-            Some(projected.into_iter().cloned().collect())
+            Some(value_stats_fields(columns, &self.inner)?)
         } else {
             None
         };
@@ -302,6 +295,20 @@ impl PyDataFileMeta {
             fields,
         })
     }
+}
+
+pub(crate) fn value_stats_fields(
+    columns: &FileColumns,
+    file: &DataFileMeta,
+) -> PyResult<Vec<paimon::spec::DataField>> {
+    let stats = file.value_stats_cols.as_deref();
+    let projected = columns.project(stats.or(file.write_cols.as_deref()));
+    if stats.is_some_and(|names| names.len() != projected.len()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Unknown value statistics column in file schema",
+        ));
+    }
+    Ok(projected.into_iter().cloned().collect())
 }
 
 #[pyclass(name = "BinaryTableStats", module = "pypaimon_rust", frozen)]

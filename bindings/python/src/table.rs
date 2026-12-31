@@ -47,6 +47,7 @@ pub struct PyTable {
     pub(crate) origin: Arc<Origin>,
 }
 
+mod diagnostics;
 pub(crate) mod metadata;
 
 type Properties = HashMap<String, String>;
@@ -963,6 +964,23 @@ impl PyTable {
 
     fn partition_spec(&self, partition: &Bound<'_, PyAny>) -> PyResult<Vec<(String, String)>> {
         self.path_factory()?.values(partition)
+    }
+
+    /// List manifest files in snapshot order, retaining the source list and kind.
+    #[pyo3(signature = (snapshot, *, kind="all", limit=None))]
+    fn list_manifests(
+        &self,
+        py: Python<'_>,
+        snapshot: &PySnapshot,
+        kind: &str,
+        limit: Option<usize>,
+    ) -> PyResult<Vec<Py<PyDict>>> {
+        diagnostics::list_manifests(py, self.native()?, &snapshot.inner, kind, limit)
+    }
+
+    /// Inspect the original records of a named manifest, including DELETE records.
+    fn inspect_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<Py<PyDict>>> {
+        diagnostics::inspect_manifest(py, self.native()?, name)
     }
 
     /// Read metadata through the core system reader.

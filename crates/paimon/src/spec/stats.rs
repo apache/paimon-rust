@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
 use super::{
@@ -23,25 +23,6 @@ use super::{
     EMPTY_SERIALIZED_ROW,
 };
 use arrow_array::{Array, ArrowPrimitiveType, PrimitiveArray, RecordBatch};
-
-/// Deserialize `_NULL_COUNTS` which in Avro is `["null", {"type":"array","items":["null","long"]}]`.
-/// Preserves null items as `None` (meaning "unknown") rather than collapsing to 0.
-fn deserialize_null_counts<'de, D>(deserializer: D) -> Result<Vec<Option<i64>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let opt: Option<Vec<Option<i64>>> = Option::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
-}
-
-fn serialize_null_counts<S>(value: &[Option<i64>], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    // Serialize as Option<Vec<Option<i64>>> to match the Avro union schema.
-    let wrapped: Option<&[Option<i64>]> = Some(value);
-    wrapped.serialize(serializer)
-}
 
 /// The statistics for columns, supports the following stats.
 ///
@@ -58,13 +39,9 @@ pub struct BinaryTableStats {
     #[serde(rename = "_MAX_VALUES", with = "serde_bytes")]
     max_values: Vec<u8>,
 
-    /// the number of nulls of the columns
-    #[serde(
-        rename = "_NULL_COUNTS",
-        deserialize_with = "deserialize_null_counts",
-        serialize_with = "serialize_null_counts"
-    )]
-    null_counts: Vec<Option<i64>>,
+    /// Avro distinguishes missing counts, an empty array, and unknown counts per column.
+    #[serde(rename = "_NULL_COUNTS")]
+    null_counts: Option<Vec<Option<i64>>>,
 }
 
 impl BinaryTableStats {
@@ -83,7 +60,14 @@ impl BinaryTableStats {
     /// Get the number of nulls of the columns
     #[inline]
     pub fn null_counts(&self) -> &Vec<Option<i64>> {
-        &self.null_counts
+        static EMPTY: Vec<Option<i64>> = Vec::new();
+        self.null_counts.as_ref().unwrap_or(&EMPTY)
+    }
+
+    /// Preserve the original Avro union for physical manifest diagnostics.
+    #[cfg(feature = "internal-api")]
+    pub fn raw_null_counts(&self) -> Option<&[Option<i64>]> {
+        self.null_counts.as_deref()
     }
 
     pub fn new(
@@ -91,6 +75,14 @@ impl BinaryTableStats {
         max_values: Vec<u8>,
         null_counts: Vec<Option<i64>>,
     ) -> BinaryTableStats {
+        Self::from_avro(min_values, max_values, Some(null_counts))
+    }
+
+    pub(super) fn from_avro(
+        min_values: Vec<u8>,
+        max_values: Vec<u8>,
+        null_counts: Option<Vec<Option<i64>>>,
+    ) -> Self {
         Self {
             min_values,
             max_values,
@@ -106,11 +98,11 @@ impl BinaryTableStats {
     /// requires at least the 4-byte BE arity prefix and throws `BufferUnderflowException` on
     /// zero-length input.
     pub fn empty() -> BinaryTableStats {
-        Self {
-            min_values: EMPTY_SERIALIZED_ROW.clone(),
-            max_values: EMPTY_SERIALIZED_ROW.clone(),
-            null_counts: Vec::new(),
-        }
+        Self::new(
+            EMPTY_SERIALIZED_ROW.clone(),
+            EMPTY_SERIALIZED_ROW.clone(),
+            Vec::new(),
+        )
     }
 
     /// Serialize as a `SimpleStats.SCHEMA` BinaryRow (raw data, no arity prefix), matching
@@ -120,7 +112,7 @@ impl BinaryTableStats {
         let mut b = BinaryRowBuilder::new(3);
         b.write_bytes(0, &self.min_values);
         b.write_bytes(1, &self.max_values);
-        b.write_bytes(2, &serialize_binary_array_long(&self.null_counts));
+        b.write_bytes(2, &serialize_binary_array_long(self.null_counts()));
         b.build_row_data()
     }
 
@@ -144,7 +136,9 @@ impl Display for BinaryTableStats {
         write!(
             f,
             "BinaryTableStats{{minValues={:?}, maxValues={:?}, nullCounts={:?}}}",
-            self.min_values, self.max_values, self.null_counts
+            self.min_values,
+            self.max_values,
+            self.null_counts()
         )
     }
 }
@@ -407,6 +401,17 @@ mod tests {
             .expect("max_values must decode as a BinaryRow");
         assert_eq!(min_row.arity(), 0);
         assert_eq!(max_row.arity(), 0);
+    }
+
+    #[test]
+    fn missing_and_empty_counts_remain_distinct_in_manifest_metadata() {
+        let empty = BinaryTableStats::empty();
+        let mut value = serde_json::to_value(&empty).unwrap();
+        assert_eq!(value["_NULL_COUNTS"], serde_json::json!([]));
+        value["_NULL_COUNTS"] = serde_json::Value::Null;
+        let missing: BinaryTableStats = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(missing.null_counts(), empty.null_counts());
+        assert_eq!(serde_json::to_value(missing).unwrap(), value);
     }
 
     #[test]

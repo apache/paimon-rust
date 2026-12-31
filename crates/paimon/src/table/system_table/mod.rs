@@ -33,7 +33,7 @@ mod file_indexes;
 mod files;
 mod logs;
 pub(super) use logs::{binlog_stream, pack_binlog_split, wrap_data_fields};
-mod manifests;
+pub(super) mod manifests;
 mod options;
 mod partitions;
 mod physical_files_size;

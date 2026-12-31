@@ -1312,6 +1312,14 @@ class Table:
     def partition_spec(self, partition: Sequence[Any]) -> List[Tuple[str, str]]:
         """Return unescaped names and formatted values in partition key order."""
         ...
+    def list_manifests(
+        self, snapshot: Snapshot, *, kind: str = "all", limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """List base, delta or changelog manifests with their source list names."""
+        ...
+    def inspect_manifest(self, name: str) -> List[Dict[str, Any]]:
+        """Return ordered raw ADD and DELETE entries with decoded statistics."""
+        ...
     def new_system_read(self, name: str) -> SystemRead: ...
     def new_read_builder(self, options: Optional[Dict[str, str]] = None) -> ReadBuilder:
         """Create a read builder on a copy of this table with ``options``.

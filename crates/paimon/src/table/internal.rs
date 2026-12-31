@@ -23,6 +23,7 @@
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
 mod manifest;
+pub use super::system_table::manifests::manifest_list_rows;
 pub use manifest::FileColumns;
 
 mod raw_files;

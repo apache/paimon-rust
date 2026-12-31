@@ -1628,6 +1628,40 @@ def test_manifests_and_splits_use_selected_snapshot(branch_tables):
     assert main.new_system_read("files").read().num_rows == 2
 
 
+def test_raw_manifests_use_the_selected_lists_and_file(branch_tables):
+    main, _, _ = branch_tables
+    first = main.snapshots_by_id([1])[0]
+    meta, = main.new_system_read("manifests").with_snapshot(first).read().to_pylist()
+    expected = dict(meta, type="delta", manifest_list=first.delta_manifest_list)
+    assert main.list_manifests(first) == [expected]
+    entry, = main.inspect_manifest(meta["file_name"])
+    assert entry["kind"] == "ADD"
+    assert entry["partition"] == {"dt": "blue"}
+    assert entry["file"]["value_stats"]["min_values"]["id"] == 1
+    assert main.file_io().exists(entry["file"]["file_path"])
+
+    invalid = type(first).from_dict({**first.to_dict(), "baseManifestList": "../invalid"})
+    assert main.list_manifests(invalid, kind="delta") == [expected]
+    assert main.list_manifests(invalid, limit=0) == []
+    with pytest.raises(ValueError, match="file name"):
+        main.list_manifests(invalid)
+    with pytest.raises(ValueError, match="kind"):
+        main.list_manifests(first, kind="invalid")
+
+
+def test_raw_manifests_require_local_names_and_unrestricted_access(branch_tables):
+    main, _, _ = branch_tables
+    for name in ("", ".", "..", "../other", r"dir\other", "bad\0name"):
+        with pytest.raises(ValueError, match="file name"):
+            main.inspect_manifest(name)
+    snapshot = main.latest_snapshot()
+    auth = main.copy({"query-auth.enabled": "true"})
+    with pytest.raises(NotImplementedError, match="query-auth"):
+        auth.list_manifests(snapshot)
+    with pytest.raises(NotImplementedError, match="query-auth"):
+        auth.inspect_manifest("absent")
+
+
 def test_partitioned_bucket_paths(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
@@ -1641,6 +1675,10 @@ def test_partitioned_bucket_paths(tmp_path):
     assert sum("/data/pt=a%2Fb/bucket-0/" in path for path in paths) == 2
     assert sum("/data/pt=plain/bucket-0/" in path for path in paths) == 1
     assert all(table.file_io().exists(path) for path in paths)
+    delta, = table.list_manifests(table.latest_snapshot(), kind="delta")
+    entry, = table.inspect_manifest(delta["file_name"])
+    assert entry["partition"] == {"pt": "a/b"}
+    assert entry["file"]["file_path"] in paths
     for split in splits:
         partition, bucket = split.partition_bytes(), split.bucket()
         assert table.bucket_path(partition, bucket) == split.bucket_path()

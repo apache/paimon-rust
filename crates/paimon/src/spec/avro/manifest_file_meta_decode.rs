@@ -137,28 +137,23 @@ pub(crate) fn decode_nullable_binary_table_stats(
         match field.name.as_str() {
             "_MIN_VALUES" => min_values = Some(read_bytes_field(cursor, field.nullable)?),
             "_MAX_VALUES" => max_values = Some(read_bytes_field(cursor, field.nullable)?),
-            "_NULL_COUNTS" => {
-                null_counts = Some(decode_nullable_long_array(cursor, field.nullable)?)
-            }
+            "_NULL_COUNTS" => null_counts = decode_nullable_long_array(cursor, field.nullable)?,
             _ => super::schema::skip_nullable_field(cursor, &field.schema, field.nullable)?,
         }
     }
-    Ok(Some(BinaryTableStats::new(
+    Ok(Some(BinaryTableStats::from_avro(
         min_values.unwrap_or_default(),
         max_values.unwrap_or_default(),
-        null_counts.unwrap_or_default(),
+        null_counts,
     )))
 }
 
 fn decode_nullable_long_array(
     cursor: &mut AvroCursor,
     nullable: bool,
-) -> crate::Result<Vec<Option<i64>>> {
-    if nullable {
-        let idx = cursor.read_union_index()?;
-        if idx == 0 {
-            return Ok(vec![]);
-        }
+) -> crate::Result<Option<Vec<Option<i64>>>> {
+    if nullable && cursor.read_union_index()? == 0 {
+        return Ok(None);
     }
     let mut result = Vec::new();
     loop {
@@ -182,5 +177,5 @@ fn decode_nullable_long_array(
             }
         }
     }
-    Ok(result)
+    Ok(Some(result))
 }

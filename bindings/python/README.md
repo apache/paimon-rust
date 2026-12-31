@@ -206,6 +206,14 @@ for manifest file metadata and `table.new_system_read("table_indexes").read()`
 for index files. Both read builders and system reads accept
 `with_snapshot(snapshot)` to select a captured snapshot.
 
+For raw file diagnostics, `table.list_manifests(snapshot, kind="all", limit=None)`
+keeps the source list name and type (`base`, `delta` or `changelog`) with each
+manifest. Pass a single type as `kind` to read just that list.
+`table.inspect_manifest(name)` reads a file by name in the table's manifest
+directory. It preserves ADD and DELETE records in file order and decodes
+statistics with each file's schema. Both operations require a table without
+query authorization enabled.
+
 `table.new_system_read("audit_log")` exposes current-state rows with their
 `rowkind`. The batch `binlog` view wraps each data column in a singleton array
 and keeps `rowkind` and the optional sequence number scalar. Use `with_limit`
