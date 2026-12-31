@@ -18,7 +18,8 @@
 //! Batch temporal matching over sorted, non-null integer or floating-point keys.
 
 mod groups;
-pub use groups::{TemporalGroups, TemporalWindows};
+use groups::TemporalGroups;
+pub use groups::TemporalWindows;
 
 use arrow::array::{Array, ArrayData, ArrayRef, Int64Array, PrimitiveArray};
 use arrow::compute::{concat_batches, take, TakeOptions};
@@ -200,21 +201,94 @@ fn ticks(value: &Bound<'_, PyAny>) -> PyResult<(i128, bool)> {
     Ok((whole.min(1_i128 << 64), fractional))
 }
 
-/// Match each target within its [start, end) group of sorted times.
-/// Time arrays must have the same int64, float32 or float64 type. Floating
-/// distances and window boundaries use float64 arithmetic.
-/// Returns indices, not row IDs; -1 denotes a missing match. Window end indices
-/// are exclusive. Equal nearest/interpolation keys select the last duplicate;
-/// nearest ties select the earlier key. Arithmetic uses i128 at int64 limits.
-#[pyfunction]
-#[pyo3(signature = (times, targets, starts, ends, mode, exact=true, tolerance=None, preceding=None, following=None, left_closed=true, right_closed=true))]
+/// The source permutation, group boundaries and lookup coordinates share one order.
+#[pyclass(frozen, module = "pypaimon_rust")]
+pub struct TemporalIndex {
+    groups: TemporalGroups,
+    times: ArrayData,
+    row_ids: ArrayData,
+}
+
+#[pymethods]
+impl TemporalIndex {
+    #[new]
+    fn new(
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        times: &Bound<'_, PyAny>,
+        row_ids: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let keys = RecordBatch::from_pyarrow_bound(keys)?;
+        let times = array(times)?;
+        let ids = int64_array(row_ids)?;
+        if keys.num_rows() != times.len() || ids.len() != times.len() {
+            return Err(invalid(
+                "Temporal keys, times and row IDs must have equal lengths",
+            ));
+        }
+        py.detach(|| {
+            let (groups, indices) = TemporalGroups::build(&keys, &times, &ids)?;
+            let times = arrow::array::make_array(times);
+            Ok(Self {
+                groups,
+                times: take(&times, &indices, None).map_err(invalid)?.to_data(),
+                row_ids: take(&ids, &indices, None).map_err(invalid)?.to_data(),
+            })
+        })
+    }
+
+    #[getter]
+    fn row_ids(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.row_ids.to_pyarrow(py).map(Bound::unbind)
+    }
+
+    #[getter]
+    fn times(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.times.to_pyarrow(py).map(Bound::unbind)
+    }
+
+    #[pyo3(signature = (keys, targets, mode, *, exact=true, tolerance=None, preceding=None, following=None, closed="both"))]
+    #[allow(clippy::too_many_arguments)]
+    fn match_indices(
+        &self,
+        py: Python<'_>,
+        keys: &Bound<'_, PyAny>,
+        targets: &Bound<'_, PyAny>,
+        mode: &str,
+        exact: bool,
+        tolerance: Option<&Bound<'_, PyAny>>,
+        preceding: Option<&Bound<'_, PyAny>>,
+        following: Option<&Bound<'_, PyAny>>,
+        closed: &str,
+    ) -> PyResult<Py<PyAny>> {
+        if !matches!(closed, "left" | "right" | "both" | "neither") {
+            return Err(invalid("Invalid window closure"));
+        }
+        let (starts, ends) = self.groups.lookup(py, keys)?;
+        match_indices(
+            py,
+            self.times.clone(),
+            array(targets)?,
+            starts,
+            ends,
+            mode,
+            exact,
+            tolerance,
+            preceding,
+            following,
+            matches!(closed, "left" | "both"),
+            matches!(closed, "right" | "both"),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn temporal_match(
+fn match_indices(
     py: Python<'_>,
-    times: &Bound<'_, PyAny>,
-    targets: &Bound<'_, PyAny>,
-    starts: &Bound<'_, PyAny>,
-    ends: &Bound<'_, PyAny>,
+    times: ArrayData,
+    targets: ArrayData,
+    starts: Int64Array,
+    ends: Int64Array,
     mode: &str,
     exact: bool,
     tolerance: Option<&Bound<'_, PyAny>>,
@@ -223,20 +297,9 @@ pub fn temporal_match(
     left_closed: bool,
     right_closed: bool,
 ) -> PyResult<Py<PyAny>> {
-    let times = array(times)?;
-    let targets = array(targets)?;
-    let starts = array(starts)?;
-    let ends = array(ends)?;
-    if times.data_type() != targets.data_type()
-        || starts.data_type() != &DataType::Int64
-        || ends.data_type() != &DataType::Int64
-    {
-        return Err(PyValueError::new_err(
-            "Expected matching time types and int64 group bounds",
-        ));
+    if times.data_type() != targets.data_type() {
+        return Err(invalid("Expected matching time types"));
     }
-    let starts = Int64Array::from(starts);
-    let ends = Int64Array::from(ends);
     let mode = match mode {
         "nearest" => Mode::Nearest,
         "backward" => Mode::Backward,
@@ -249,11 +312,6 @@ pub fn temporal_match(
         return Err(PyValueError::new_err(
             "Target and group-bound arrays must have equal lengths",
         ));
-    }
-    for (&start, &end) in starts.values().iter().zip(ends.values()) {
-        if start < 0 || end < start || end as u64 > times.len() as u64 {
-            return Err(PyValueError::new_err("Invalid temporal group bounds"));
-        }
     }
     let starts = starts.values();
     let ends = ends.values();

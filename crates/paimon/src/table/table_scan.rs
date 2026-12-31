@@ -2180,7 +2180,12 @@ impl<'a> PaimonTableScan<'a> {
         };
         let options = self.table.schema().core_options();
         let incremental = !self.full_scan && options.has_incremental_scan();
-        let message = if self.row_ranges.is_some() {
+        let message = if result
+            .physical_source()
+            .is_some_and(|source| !source.matches(&self.table))
+        {
+            Some("Primary-key search and scan must use the same table and branch")
+        } else if self.row_ranges.is_some() {
             Some("with_global_index_result and with_row_ranges are mutually exclusive")
         } else if self.chunk_shuffle().is_some() {
             Some("chunk_shuffle cannot combine with global index results")

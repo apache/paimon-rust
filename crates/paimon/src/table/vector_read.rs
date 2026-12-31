@@ -19,7 +19,7 @@
 
 use crate::spec::{CoreOptions, Predicate};
 use crate::table::de_vector_read::DeVectorRead;
-use crate::table::pk_vector_read::{PkVectorRead, PkVectorSearchBatch};
+use crate::table::pk_vector_read::PkVectorRead;
 use crate::table::pk_vector_scan::{plan_from_search_splits, PkVectorScanPlan};
 use crate::table::pk_vector_search_params::PkVectorSearchParams;
 use crate::table::vector_scan::{PlanContext, VectorScanPlan};
@@ -61,21 +61,6 @@ impl VectorRead {
             self.batch.read_with_executor(plan, executor).await?,
             "vector search",
         )
-    }
-
-    pub(super) async fn search_primary_key(
-        &self,
-        plan: VectorScanPlan,
-    ) -> crate::Result<PkVectorSearchBatch> {
-        let table = self.batch.table_for_plan(&plan)?;
-        let VectorReadKind::PrimaryKey(reader) = &self.batch.reader else {
-            return Err(crate::Error::Unsupported {
-                message: "Primary-key vector search requires a primary-key vector reader".into(),
-            });
-        };
-        reader
-            .search(self.batch.primary_key_plan(&table, &plan)?)
-            .await
     }
 }
 
