@@ -219,6 +219,30 @@ print(f"\nRead: {batches_tt[0].num_rows} rows")
 print(batches_tt[0])
 ```
 
+### Continuous table scans
+
+Use `stream_sync()` or `async for plan in scan.stream()` to poll for updates.
+Only the iterator that yielded a plan acknowledges it on resume. Switching
+iterators leaves that plan unacknowledged and keeps the scan at its current
+position. A new iterator can retry a failed checkpoint write.
+
+```python
+from contextlib import closing
+
+builder = table.new_read_builder()
+with closing(builder.new_stream_scan().with_consumer_id("job")) as scan:
+    scan.poll_interval = 0.5  # seconds between empty polls
+    with closing(scan.stream_sync()) as plans:
+        for plan in plans:
+            for batch in builder.new_read().read(plan.splits()):
+                print(batch)
+```
+
+For manual checkpoints, call `plan()` once per poll and
+`notify_checkpoint_complete(scan.checkpoint())` after processing.
+Assigning `scan.next_snapshot_id` is equivalent to calling `restore()`
+with that snapshot ID. Restoring or closing a scan discards pending progress.
+
 ### Split parallelism
 
 By default, `read()` and `read_arrow()` use one worker except for eligible
