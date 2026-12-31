@@ -1056,20 +1056,6 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Distribute append rows by position, shuffled chunks by chunk, and
-    /// primary-key scans by their normal file or bucket routing.
-    fn with_balanced_shard(
-        slf: PyRefMut<'_, Self>,
-        index: usize,
-        count: usize,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        if slf.chunk_shuffle.is_some() || !slf.table.schema().primary_keys().is_empty() {
-            Self::with_shard(slf, index, count)
-        } else {
-            Self::with_row_position_shard(slf, index as u64, count as u64)
-        }
-    }
-
     /// Select a Java file-name or bucket shard, or balanced shuffled chunks.
     fn with_shard(
         mut slf: PyRefMut<'_, Self>,

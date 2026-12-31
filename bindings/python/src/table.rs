@@ -716,12 +716,6 @@ impl PyTable {
         self.with_table(table)
     }
 
-    /// Select a complete snapshot and its schema without looking up its ID again.
-    fn copy_as_of(&self, py: Python<'_>, snapshot: &PySnapshot) -> PyResult<Self> {
-        let view = paimon::table::internal::copy_as_of(self.native()?, &snapshot.inner);
-        self.with_table(execute(py, view)?)
-    }
-
     /// Keep the resolved schema when editing scan options.
     fn copy_without_time_travel(
         &self,
@@ -877,6 +871,12 @@ impl PyTable {
     fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
         let table = execute(py, self.native()?.copy_with_latest_schema())?;
         self.with_table(table)
+    }
+
+    /// Resolve historical fields for an explicit snapshot read, leaving pinning to the builder.
+    fn _with_snapshot_schema(&self, py: Python<'_>, snapshot: &PySnapshot) -> PyResult<Self> {
+        let view = paimon::table::internal::with_snapshot_schema(self.native()?, &snapshot.inner);
+        self.with_table(execute(py, view)?)
     }
 
     /// Get a version through the table's schema cache.
@@ -1171,24 +1171,7 @@ impl PyTable {
         Ok(execute(py, snapshot)?.map(PySnapshot::new))
     }
 
-    /// Look up a retained snapshot on the selected branch.
-    #[pyo3(signature = (snapshot_id, *, branch=None))]
-    fn snapshot(
-        &self,
-        py: Python<'_>,
-        snapshot_id: i64,
-        branch: Option<&str>,
-    ) -> PyResult<Option<PySnapshot>> {
-        let sm = self.snapshot_manager(branch)?;
-        Ok(execute(py, sm.try_get_snapshot(snapshot_id))?.map(PySnapshot::new))
-    }
-
-    #[pyo3(signature = (*, branch=None))]
-    fn latest_snapshot_id(&self, py: Python<'_>, branch: Option<&str>) -> PyResult<Option<i64>> {
-        let sm = self.snapshot_manager(branch)?;
-        execute(py, sm.get_latest_snapshot_id())
-    }
-
+    // ---------------- #285: observability ----------------
     #[pyo3(signature = (*, branch=None))]
     fn latest_snapshot(
         &self,
@@ -1196,7 +1179,12 @@ impl PyTable {
         branch: Option<&str>,
     ) -> PyResult<Option<PySnapshot>> {
         let sm = self.snapshot_manager(branch)?;
-        Ok(execute(py, sm.get_latest_snapshot())?.map(PySnapshot::new))
+        let snap = py.detach(|| {
+            runtime()
+                .block_on(sm.get_latest_snapshot())
+                .map_err(to_py_err)
+        })?;
+        Ok(snap.map(PySnapshot::new))
     }
 
     #[pyo3(signature = (*, branch=None, stop_id=None))]

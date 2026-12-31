@@ -784,21 +784,6 @@ def test_with_blob_parallelism():
             table.new_read_builder().with_blob_parallelism(0)
 
 
-def test_balanced_shard_preserves_primary_key_buckets(tmp_path):
-    ctx = SQLContext()
-    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
-    ctx.sql("CREATE TABLE paimon.default.t (id INT PRIMARY KEY, v INT) WITH ('bucket'='2')")
-    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 10), (2, 20)")
-    ctx.sql("INSERT INTO paimon.default.t VALUES (1, 11)")
-    builder = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t").new_read_builder()
-    rows = []
-    for index in range(2):
-        plan = builder.new_scan().with_balanced_shard(index, 2).plan()
-        assert all(split.bucket() == index for split in plan.splits())
-        rows.extend(row for batch in builder.new_read().read(plan.splits()) for row in batch.to_pylist())
-    assert sorted((row["id"], row["v"]) for row in rows) == [(1, 11), (2, 20)]
-
-
 def test_chunk_shuffle_takes_seed_and_chunk_size_before_optional_shard():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)
@@ -823,7 +808,7 @@ def test_chunk_shuffle_takes_seed_and_chunk_size_before_optional_shard():
             shard = (
                 builder.new_scan()
                 .with_chunk_shuffle(str(2 ** 70), 2)
-                .with_balanced_shard(index, 2)
+                .with_shard(index, 2)
                 .plan()
             )
             sharded.extend(
@@ -2836,8 +2821,6 @@ def test_row_position_slice_roundtrip_and_shards_read_exact_rows():
         assert plan.snapshot_id() == 2
         for index, expected in enumerate(([0, 1], [2, 3], [4], [5])):
             shard = builder.new_scan().with_row_position_shard(index, 4).plan()
-            balanced = builder.new_scan().with_balanced_shard(index, 4).plan()
-            assert [s.serialize() for s in balanced.splits()] == [s.serialize() for s in shard.splits()]
             actual = pa.Table.from_batches(builder.new_read().read(shard.splits()))
             assert actual.column("id").to_pylist() == expected
         assert builder.new_scan().with_row_position_slice(8, 9).plan().splits() == []
@@ -2906,8 +2889,6 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
         shards = []
         for index, expected in enumerate(([0, 1, 2], [3, 4], [5, 6], [7, 8])):
             plan = builder.new_scan().with_row_position_shard(index, 4).plan()
-            balanced = builder.new_scan().with_balanced_shard(index, 4).plan()
-            assert [s.serialize() for s in balanced.splits()] == [s.serialize() for s in plan.splits()]
             actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
             values = actual.column("id").to_pylist()
             assert values == expected

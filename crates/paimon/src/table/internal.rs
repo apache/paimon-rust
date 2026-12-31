@@ -933,21 +933,23 @@ pub async fn copy_with_resolved_schema(
     table.copy_with_resolved_schema(schema, branch)
 }
 
-/// Select the complete state and historical fields of an already captured snapshot.
-/// Keep a caller-supplied snapshot subject to the usual read-time verification.
-pub async fn copy_as_of(table: &Table, snapshot: &crate::spec::Snapshot) -> crate::Result<Table> {
-    let mut changes: std::collections::HashMap<_, _> = crate::spec::scan_selectors()
-        .filter(|key| table.schema().options().contains_key(*key))
-        .map(|key| (key.to_owned(), None))
-        .collect();
-    changes.insert("scan.mode".into(), Some("from-snapshot".into()));
-    changes.insert("scan.snapshot-id".into(), Some(snapshot.id().to_string()));
-    let mut view = copy_without_time_travel(table, changes).await?;
-    if snapshot.schema_id() != view.schema().id() {
-        view.use_snapshot_schema(snapshot.schema_id()).await?;
-        view.time_traveled = true;
+/// Use the captured schema for a read. The read builder supplies the snapshot
+/// and full-scan mode separately, just as it does for the current schema.
+pub async fn with_snapshot_schema(
+    table: &Table,
+    snapshot: &crate::spec::Snapshot,
+) -> crate::Result<Table> {
+    let mut view = table.with_snapshot_schema(snapshot).await?;
+    view.time_traveled |= snapshot.schema_id() != table.schema().id();
+    // A point selector belongs to the previous schema and may still be
+    // unresolved. The builder will supply the explicitly requested snapshot.
+    if view.schema().core_options().has_time_travel_selector() {
+        let removals = crate::spec::scan_selectors()
+            .filter(|key| view.schema().options().contains_key(*key))
+            .map(|key| (key.to_owned(), None))
+            .collect();
+        view = copy_without_time_travel(&view, removals).await?;
     }
-    view.travel_snapshot = Some(super::ReadSnapshot::new(Some(snapshot)));
     Ok(view)
 }
 
