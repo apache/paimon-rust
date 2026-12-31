@@ -31,7 +31,7 @@ impl TableCommit {
         index_entries: &[IndexManifestEntry],
         check_from_snapshot: Option<i64>,
     ) -> Result<()> {
-        if !self.data_evolution_enabled {
+        if !self.row_tracking_enabled || !self.table.schema().primary_keys().is_empty() {
             return Ok(());
         }
         let additions = index_entries
@@ -86,6 +86,11 @@ impl TableCommit {
                     "Global index row ID existence conflict: index file '{}' is not fully covered by current data files.",
                     entry.index_file.file_name
                 )));
+            }
+            // Ordinary append tables have immutable values for existing row IDs.
+            // Only Data Evolution can replace columns while retaining their IDs.
+            if !self.data_evolution_enabled {
+                continue;
             }
             let legacy = index_commit::legacy_sorted_file(&entry.index_file);
             if legacy

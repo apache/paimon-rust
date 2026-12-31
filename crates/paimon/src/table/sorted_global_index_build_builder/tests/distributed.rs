@@ -61,7 +61,7 @@ async fn publish(table: &Table, plan: &GlobalIndexBuildPlan) {
         messages.extend(built);
     }
     TableCommit::new(table.clone(), "publish".into())
-        .commit_if_latest_snapshot(messages, plan.snapshot_id().unwrap())
+        .commit(messages)
         .await
         .unwrap();
 }

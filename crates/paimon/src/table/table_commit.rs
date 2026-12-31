@@ -495,7 +495,6 @@ impl TableCommit {
                     planned_snapshot_id: prepared.snapshot_id,
                     automatic: None,
                 },
-                None,
                 BATCH_COMMIT_IDENTIFIER,
                 true,
             )
@@ -614,56 +613,8 @@ impl TableCommit {
                 new_index_entries,
                 check_from_snapshot,
             },
-            None,
             commit_identifier,
             filter_committed,
-        )
-        .await
-    }
-
-    pub(crate) async fn commit_if_latest_snapshot(
-        &self,
-        commit_messages: Vec<CommitMessage>,
-        expected_snapshot_id: i64,
-    ) -> Result<()> {
-        self.commit_if_latest_snapshot_with_identifier(
-            commit_messages,
-            expected_snapshot_id,
-            BATCH_COMMIT_IDENTIFIER,
-        )
-        .await
-    }
-
-    pub(crate) async fn commit_if_latest_snapshot_with_identifier(
-        &self,
-        commit_messages: Vec<CommitMessage>,
-        expected_snapshot_id: i64,
-        commit_identifier: i64,
-    ) -> Result<()> {
-        // A commit validates against the existing snapshot.
-        super::write_builder::ensure_table_write_authorized(&self.table)?;
-        reject_compact_increment(&commit_messages)?;
-        validate_fixed_bucket_commit_mode(&commit_messages, false)?;
-        validate_bucket_ownership(&commit_messages)?;
-
-        if commit_messages.is_empty() {
-            return Ok(());
-        }
-
-        let entries = self.messages_to_entries(&commit_messages);
-        let changelog_entries = self.messages_to_changelog_entries(&commit_messages);
-        let new_index_entries = self.messages_to_index_entries(&commit_messages);
-        let check_from_snapshot = self.check_from_snapshot(&commit_messages)?;
-        self.commit_with_maintenance(
-            CommitEntriesPlan::Direct {
-                entries,
-                changelog_entries,
-                new_index_entries,
-                check_from_snapshot,
-            },
-            Some(expected_snapshot_id),
-            commit_identifier,
-            false,
         )
         .await
     }
@@ -774,7 +725,6 @@ impl TableCommit {
                 full_scan_count: 0,
                 delta_probe_count: 0,
             },
-            None,
             commit_identifier,
             filter_committed,
         )
@@ -1005,7 +955,6 @@ impl TableCommit {
                 full_scan_count: 0,
                 delta_probe_count: 0,
             },
-            None,
             commit_identifier,
             filter_committed,
         )
@@ -1081,7 +1030,6 @@ impl TableCommit {
                 full_scan_count: 0,
                 delta_probe_count: 0,
             },
-            None,
             commit_identifier,
             filter_committed,
         )
@@ -1189,7 +1137,6 @@ impl TableCommit {
     async fn try_commit(
         &self,
         mut plan: CommitEntriesPlan,
-        expected_snapshot_id: Option<i64>,
         commit_identifier: i64,
         filter_committed: bool,
     ) -> Result<CommitOutcome> {
@@ -1258,7 +1205,6 @@ impl TableCommit {
                         break CommitOutcome::Published(Box::new(snapshot));
                     }
                 }
-                validate_expected_latest_snapshot(expected_snapshot_id, &latest_snapshot)?;
                 // Resolve duplicates before checking inputs that a successful
                 // publication may itself have removed. A replacement plan uses
                 // this attempt's head and the same CAS retry budget.
@@ -4330,29 +4276,6 @@ fn same_index_partition(left: &[u8], right: &[u8]) -> bool {
     partition_key(left) == partition_key(right)
 }
 
-fn validate_expected_latest_snapshot(
-    expected_snapshot_id: Option<i64>,
-    latest_snapshot: &Option<Snapshot>,
-) -> Result<()> {
-    let Some(expected_snapshot_id) = expected_snapshot_id else {
-        return Ok(());
-    };
-    let actual_snapshot_id = latest_snapshot.as_ref().map(Snapshot::id);
-    if actual_snapshot_id == Some(expected_snapshot_id) {
-        return Ok(());
-    }
-    Err(crate::Error::DataInvalid {
-        message: format!(
-            "Snapshot changed while committing index files: expected latest snapshot {}, got {}",
-            expected_snapshot_id,
-            actual_snapshot_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "none".to_string())
-        ),
-        source: None,
-    })
-}
-
 fn current_time_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5606,10 +5529,7 @@ mod tests {
 
         let mut message = CommitMessage::new(vec![], 0, vec![]);
         message.new_index_files = vec![test_global_index_file("diskann-0.index", 0, 0, 9)];
-        commit
-            .commit_if_latest_snapshot(vec![message], 1)
-            .await
-            .unwrap();
+        commit.commit(vec![message]).await.unwrap();
 
         let snap_manager = SnapshotManager::new(file_io.clone(), table_path.to_string());
         let snapshot = snap_manager.get_latest_snapshot().await.unwrap().unwrap();
@@ -5629,46 +5549,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_index_only_commit_rejects_stale_snapshot_guard() {
-        let file_io = test_file_io();
-        let table_path = "memory:/test_index_only_commit_snapshot_guard";
-        setup_dirs(&file_io, table_path).await;
+    async fn index_commit_rechecks_coverage_after_append_and_overwrite() {
+        let io = test_file_io();
+        let path = "memory:/index-source-recheck";
+        setup_dirs(&io, path).await;
+        let commit = setup_data_evolution_commit(&io, path);
+        let append = |name: &str| {
+            let mut file = test_data_file(name, 10);
+            file.file_source = Some(0);
+            CommitMessage::new(vec![], 0, vec![file])
+        };
+        commit.commit(vec![append("first.parquet")]).await.unwrap();
+        let mut prepared = CommitMessage::new(vec![], 0, vec![]);
+        prepared.new_index_files = vec![test_global_index_file("diskann-0.index", 0, 0, 9)];
+        commit.commit(vec![append("tail.parquet")]).await.unwrap();
+        commit.commit(vec![prepared]).await.unwrap();
 
-        let commit = setup_row_tracking_commit(&file_io, table_path);
-        let mut data_file = test_data_file("data-0.parquet", 10);
-        data_file.file_source = Some(0);
-        commit
-            .commit(vec![CommitMessage::new(vec![], 0, vec![data_file])])
-            .await
-            .unwrap();
-
-        let index_path = format!("{table_path}/index/diskann-0.index");
-        file_io
-            .mkdirs(&format!("{table_path}/index/"))
-            .await
-            .unwrap();
-        file_io
-            .new_output(&index_path)
-            .unwrap()
-            .write(bytes::Bytes::from_static(b"index"))
-            .await
-            .unwrap();
-        let mut message = CommitMessage::new(vec![], 0, vec![]);
-        message.new_index_files = vec![test_global_index_file("diskann-0.index", 0, 0, 9)];
-        let result = commit.commit_if_latest_snapshot(vec![message], 0).await;
-
-        assert!(result.is_err());
-        let err_msg = result.unwrap_err().to_string();
+        let mut stale = CommitMessage::new(vec![], 0, vec![]);
+        stale.new_index_files = vec![test_global_index_file("diskann-1.index", 0, 10, 19)];
+        commit.overwrite(vec![], None).await.unwrap();
+        let before = latest_snapshot(&io, path).await.unwrap();
+        let error = commit.commit(vec![stale]).await.unwrap_err();
         assert!(
-            err_msg.contains("Snapshot changed while committing index files"),
-            "expected snapshot guard error, got: {err_msg}"
+            error.to_string().contains("row ID existence conflict"),
+            "{error}"
         );
-
-        let snap_manager = SnapshotManager::new(file_io.clone(), table_path.to_string());
-        let snapshot = snap_manager.get_latest_snapshot().await.unwrap().unwrap();
-        assert_eq!(snapshot.id(), 1);
-        assert!(snapshot.index_manifest().is_none());
-        assert!(file_io.exists(&index_path).await.unwrap());
+        assert_eq!(latest_snapshot(&io, path).await.unwrap().id(), before.id());
     }
 
     #[tokio::test]

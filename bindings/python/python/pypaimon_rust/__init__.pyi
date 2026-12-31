@@ -1242,7 +1242,7 @@ class GlobalIndexBuildBuilder:
         """Build unpublished index files; the caller decides whether to commit or abort."""
         ...
     def execute(self) -> int:
-        """Build and publish indexes, rejecting a change to the planned snapshot."""
+        """Build once and publish after rechecking the indexed rows against the latest snapshot."""
         ...
     def append_shards(self) -> int:
         """Index uncovered rows in partitions that already have a centroid index."""
