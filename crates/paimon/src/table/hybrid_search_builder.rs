@@ -287,7 +287,7 @@ impl HybridSearchRouteBuilder {
 
     /// Execute this route against the same view as every sibling route.
     pub async fn execute(&self) -> crate::Result<GlobalIndexResult> {
-        self.execute_internal(None).await
+        self.prepare(None)?.await
     }
 
     fn require_kind(&self, expected: HybridSearchRouteKind) -> crate::Result<()> {
@@ -302,28 +302,32 @@ impl HybridSearchRouteBuilder {
         Ok(())
     }
 
-    async fn execute_internal(
+    // Validate all routes before scheduling any work, using the exact
+    // scan/read pair captured for execution.
+    fn prepare<'a>(
         &self,
-        executor: Option<&dyn super::SearchTaskExecutor>,
-    ) -> crate::Result<GlobalIndexResult> {
+        executor: Option<&'a dyn super::SearchTaskExecutor>,
+    ) -> crate::Result<futures::future::BoxFuture<'a, crate::Result<GlobalIndexResult>>> {
         match &self.builder {
             RouteSearchBuilder::Vector(builder) => {
-                if let Some(executor) = executor {
-                    let (scan, read) = builder.new_scan_and_read()?;
+                let (scan, read) = builder.new_scan_and_read()?;
+                Ok(Box::pin(async move {
                     let plan = scan.plan().await?;
-                    read.read_with_executor(plan, executor).await
-                } else {
-                    builder.execute().await
-                }
+                    match executor {
+                        Some(executor) => read.read_with_executor(plan, executor).await,
+                        None => read.read(plan).await,
+                    }
+                }))
             }
             RouteSearchBuilder::FullText(builder) => {
-                if let Some(executor) = executor {
-                    let (scan, read) = builder.new_scan_and_read()?;
+                let (scan, read) = builder.new_scan_and_read()?;
+                Ok(Box::pin(async move {
                     let plan = scan.scan().await?;
-                    read.read_with_executor(plan, executor).await
-                } else {
-                    builder.execute().await
-                }
+                    match executor {
+                        Some(executor) => read.read_with_executor(plan, executor).await,
+                        None => read.read(plan).await,
+                    }
+                }))
             }
         }
     }
@@ -553,16 +557,20 @@ impl<'a> HybridSearchBuilder<'a> {
             });
         }
         let routes = self.route_builders().await?;
-        self.validate_routes()?;
+        let work = routes
+            .iter()
+            .map(|route| route.prepare(executor))
+            .collect::<crate::Result<Vec<_>>>()?;
         // Bound concurrent route work while retaining input order for fusion.
-        let results = stream::iter(routes)
-            .map(|route| async move {
-                let result = route.execute_internal(executor).await?;
-                self.to_route_result(&route, result)
-            })
+        let results = stream::iter(work)
             .buffered(MAX_ROUTE_WORKERS)
             .try_collect::<Vec<_>>()
             .await?;
+        let results = routes
+            .iter()
+            .zip(results)
+            .map(|(route, result)| self.to_route_result(route, result))
+            .collect::<crate::Result<Vec<_>>>()?;
         self.rank(&results)
     }
 
@@ -641,6 +649,7 @@ impl<'a> HybridSearchBuilder<'a> {
             .collect()
     }
 
+    #[cfg(test)]
     fn vector_route_builder<'t>(
         &self,
         table: &'t Table,
@@ -651,24 +660,6 @@ impl<'a> HybridSearchBuilder<'a> {
             route,
             self.filter.as_ref(),
         )
-    }
-
-    fn validate_routes(&self) -> crate::Result<()> {
-        for route in &self.routes {
-            match route.kind {
-                HybridSearchRouteKind::Vector => {
-                    let builder = self.vector_route_builder(self.table, route);
-                    builder.new_scan()?;
-                    builder.new_read()?;
-                }
-                HybridSearchRouteKind::FullText => {
-                    let builder = full_text_route_builder(self.table, route, self.filter.as_ref());
-                    builder.new_scan()?;
-                    builder.new_read()?;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Materialize the fused hybrid search hits into Arrow rows, best-fused-score
@@ -754,6 +745,13 @@ impl HybridSearchRanker {
         let snapshot_id =
             check_single_snapshot(routes.iter().map(|r| r.result.snapshot_id().unwrap_or(0)))?
                 .unwrap_or(0);
+        let mut sources = routes.iter().filter_map(|r| r.result.physical_source());
+        let source = sources.next();
+        if sources.any(|other| Some(other) != source) {
+            return Err(crate::Error::ConfigInvalid {
+                message: "Primary-key hybrid routes must use the same table and branch".into(),
+            });
+        }
         let mut rankings = Vec::with_capacity(routes.len());
         for route in routes {
             let mut positions = route.result.positions()?.to_vec();
@@ -779,18 +777,8 @@ impl HybridSearchRanker {
         }?;
         let sources = collect_physical_sources(routes)?;
         let splits = build_hybrid_indexed_splits(&fused, &sources)?;
-        let table = routes
-            .first()
-            .filter(|first| {
-                routes
-                    .iter()
-                    .skip(1)
-                    .all(|r| first.result.shares_read_context(&r.result))
-            })
-            .and_then(|r| r.result.source_read())
-            .cloned()
-            .map(Arc::new);
-        GlobalIndexResult::from_indexed_splits(table, snapshot_id, fused, splits, None)
+        let table = rank_read_table(routes).cloned().map(Arc::new);
+        GlobalIndexResult::from_indexed_splits(table, snapshot_id, fused, splits, None, source)
     }
 }
 
@@ -995,6 +983,7 @@ fn configure_vector_route_builder<'t>(
     builder
 }
 
+#[cfg(test)]
 fn full_text_route_builder<'t>(
     table: &'t Table,
     route: &HybridSearchRoute,
@@ -1031,13 +1020,16 @@ struct WeightedRouteResult {
 fn rank_read_table(results: &[HybridSearchWeightedResult]) -> Option<&super::SnapshotRead> {
     let mut nonempty = results.iter().filter(|result| !result.result.is_empty());
     let Some(first) = nonempty.next() else {
-        return results
-            .iter()
-            .filter_map(|result| result.result.source_read())
-            .find(|table| table.selection.is_some());
+        return results.iter().find_map(|r| {
+            r.result
+                .source_read()
+                .filter(|table| r.result.is_split_result() || table.selection.is_some())
+        });
     };
     let table = first.result.source_read()?;
-    table.selection.as_ref()?;
+    if !first.result.is_split_result() {
+        table.selection.as_ref()?;
+    }
     for result in nonempty {
         if !first.result.shares_read_context(&result.result) {
             return None;
@@ -2009,12 +2001,67 @@ mod pk_hybrid_tests {
         let fused = builder.rank(&results).unwrap();
         assert!(fused.table().is_some());
         assert_eq!(direct.positions().unwrap(), fused.positions().unwrap());
+        let other = build_hybrid_table(
+            "memory:/pk_other_guard",
+            &[100],
+            &[[10.0, 0.0, 0.0, 0.0]],
+            &["alpha"],
+            &[],
+        )
+        .await;
+        let other_hit = other
+            .new_vector_search_builder()
+            .with_vector_column(VECTOR_COLUMN)
+            .with_query_vector(vec![10.0, 0.0, 0.0, 0.0])
+            .with_limit(1)
+            .execute()
+            .await
+            .unwrap();
+        let mut mixed = results.clone();
+        mixed[1].weighted.result =
+            serde_json::from_slice(&serde_json::to_vec(&other_hit).unwrap()).unwrap();
+        assert_eq!(
+            mixed[0].result().snapshot_id(),
+            mixed[1].result().snapshot_id()
+        );
+        assert!(builder
+            .rank(&mixed)
+            .unwrap_err()
+            .to_string()
+            .contains("same table and branch"));
+        assert!(other
+            .new_read_builder()
+            .new_scan()
+            .with_global_index_result(fused.clone())
+            .is_err());
+
+        let mut empty = results.clone();
+        let no_hits = table
+            .new_full_text_search_builder()
+            .with_query(TEXT_COLUMN, r#"{"match":{"query":"missing"}}"#)
+            .with_limit(2)
+            .execute()
+            .await
+            .unwrap();
+        assert!(no_hits.is_empty());
+        empty[0].weighted.result =
+            serde_json::from_slice(&serde_json::to_vec(&no_hits).unwrap()).unwrap();
+        assert!(builder.rank(&empty).unwrap().table().is_some());
+
         let mut transported = results.clone();
         let encoded = serde_json::to_vec(transported[1].result()).unwrap();
         transported[1].weighted.result = serde_json::from_slice(&encoded).unwrap();
         let detached = builder.rank(&transported).unwrap();
         assert!(detached.table().is_none());
         assert_eq!(detached.positions().unwrap(), fused.positions().unwrap());
+        for (actual, expected) in detached
+            .positions()
+            .unwrap()
+            .iter()
+            .zip(direct.positions().unwrap())
+        {
+            assert_eq!(actual.score, expected.score);
+        }
         assert_eq!(
             direct.serialize_primary_key_splits().unwrap(),
             fused.serialize_primary_key_splits().unwrap()

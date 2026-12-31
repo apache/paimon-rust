@@ -370,7 +370,7 @@ mod captured_routes {
             };
             // Mutating through a worker callback must succeed while execution is
             // awaiting I/O. The in-flight request keeps its original settings.
-            let result = require_send(route.execute_internal(Some(&executor)))
+            let result = require_send(route.prepare(Some(&executor)).unwrap())
                 .await
                 .unwrap();
             let mut ids = result.into_row_ids().unwrap().row_ids;

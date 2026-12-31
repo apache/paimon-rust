@@ -31,12 +31,35 @@ use std::sync::Arc;
 mod read;
 pub use read::GlobalIndexResultReadBuilder;
 
+/// File positions and snapshot IDs are scoped to one table branch. Preserve
+/// that identity across worker transport without serializing a live reader.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PhysicalSource {
+    location: String,
+    branch: String,
+}
+
+impl PhysicalSource {
+    fn new(table: &Table) -> Self {
+        Self {
+            location: table.location().trim_end_matches('/').to_owned(),
+            branch: table.branch().to_owned(),
+        }
+    }
+
+    pub(super) fn matches(&self, table: &Table) -> bool {
+        self.location == table.location().trim_end_matches('/') && self.branch == table.branch()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum GlobalIndexSelection {
     RowRanges(Vec<RowRange>),
     ScoredRowIds(ScoredRowIds),
     Splits {
         splits: Vec<DataSplit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<PhysicalSource>,
         positions: Option<Vec<PrimaryKeySearchPosition>>,
         // Public cosine scores can round distinct distances to the same value.
         // Keep raw distances for a subsequent physical route ranking.
@@ -101,6 +124,7 @@ impl GlobalIndexResult {
         Self {
             selection: GlobalIndexSelection::Splits {
                 splits,
+                source: None,
                 positions: None,
                 cosine_distances: None,
             },
@@ -149,7 +173,7 @@ impl GlobalIndexResult {
             .collect::<crate::Result<_>>()?;
         let splits =
             super::pk_full_text_read::build_full_text_indexed_splits(candidates, source_splits)?;
-        Self::from_indexed_splits(Some(table), snapshot_id, positions, splits, None)
+        Self::from_indexed_splits(Some(table), snapshot_id, positions, splits, None, None)
     }
 
     pub(super) fn from_primary_key(
@@ -177,7 +201,15 @@ impl GlobalIndexResult {
             positions,
             splits,
             distances,
+            None,
         )
+    }
+
+    pub(super) fn physical_source(&self) -> Option<&PhysicalSource> {
+        match &self.selection {
+            GlobalIndexSelection::Splits { source, .. } => source.as_ref(),
+            _ => None,
+        }
     }
 
     pub(super) fn cosine_distances(&self) -> Option<&[f32]> {
@@ -195,7 +227,11 @@ impl GlobalIndexResult {
         positions: Vec<PrimaryKeySearchPosition>,
         splits: Vec<PkVectorIndexedSplit>,
         cosine_distances: Option<Vec<f32>>,
+        inherited_source: Option<&PhysicalSource>,
     ) -> crate::Result<Self> {
+        let source = inherited_source
+            .cloned()
+            .or_else(|| table.as_ref().map(|t| PhysicalSource::new(t)));
         let splits = splits
             .into_iter()
             .map(|selected| {
@@ -217,6 +253,7 @@ impl GlobalIndexResult {
         Ok(Self {
             selection: GlobalIndexSelection::Splits {
                 splits,
+                source,
                 positions: Some(positions),
                 cosine_distances,
             },
