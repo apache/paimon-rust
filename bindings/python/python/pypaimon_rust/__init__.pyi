@@ -18,7 +18,8 @@
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
-    Any, BinaryIO, Callable, ClassVar, Dict, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple,
+    Any, AsyncGenerator, BinaryIO, Callable, ClassVar, Dict, Generator, Iterable, Iterator, List, Literal,
+    Mapping, Optional, Sequence, Tuple,
     Generic, TypeAlias, TypeVar, Union, overload,
 )
 
@@ -685,6 +686,11 @@ class FileScanPlan:
 class StreamTableScan:
     """Stateful continuous scan; checkpoint is the next snapshot to consume."""
 
+    poll_interval: float
+    next_snapshot_id: Optional[int]
+    def stream(self) -> AsyncGenerator[Plan, None]: ...
+    def stream_sync(self) -> Generator[Plan, None, None]: ...
+    def close(self) -> None: ...
     def __copy__(self) -> StreamTableScan:
         """Copy scan configuration and progress without persisting a consumer."""
         ...

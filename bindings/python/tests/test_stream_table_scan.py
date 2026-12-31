@@ -17,6 +17,7 @@
 
 """Stateful core streaming through the Python wrapper."""
 
+import asyncio
 import copy
 import gc
 import weakref
@@ -205,6 +206,106 @@ def test_consumer_is_only_persisted_by_explicit_acknowledgement(table):
     assert plan.snapshot_id() == 2
     assert all(split.is_streaming() for split in plan.splits())
     assert resumed.checkpoint() == 3
+
+
+def test_stream_sync_acknowledges_on_resume_and_discards_on_restore_or_close(table):
+    scan = table.new_stream_scan().with_consumer_id("sync")
+    consumer = table.consumer_manager()
+    scan.next_snapshot_id = 1
+    assert scan.poll_interval == 1.0
+    scan.poll_interval = 0.01
+    plans = scan.stream_sync()
+    try:
+        assert next(plans).snapshot_id() == 1
+        assert scan.next_snapshot_id == scan.checkpoint() == 2
+        assert consumer.get("sync") is None
+        scan.restore(1)
+        assert next(plans).snapshot_id() == 1
+        assert consumer.get("sync") is None
+        assert next(plans).snapshot_id() == 2
+        assert consumer.get("sync") == 2
+        assert copy.copy(scan).poll_interval == 0.01
+        scan.close()
+        scan.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            next(plans)
+        assert consumer.get("sync") == 2
+        with pytest.raises(RuntimeError, match="closed"):
+            scan.next_snapshot_id = 1
+        with pytest.raises(RuntimeError, match="closed"):
+            scan.notify_checkpoint_complete(3)
+    finally:
+        plans.close()
+        scan.close()
+
+
+def test_stream_cancellation_leaves_the_yielded_plan_unacknowledged(table):
+    scan = table.new_stream_scan().with_consumer_id("async")
+    scan.restore(1)
+
+    async def consume():
+        first = scan.stream()
+        assert (await first.__anext__()).snapshot_id() == 1
+        await first.aclose()
+        second = scan.stream()
+        try:
+            assert (await second.__anext__()).snapshot_id() == 2
+            assert table.consumer_manager().get("async") is None
+        finally:
+            await second.aclose()
+
+    asyncio.run(consume())
+    scan.close()
+
+
+@pytest.mark.parametrize("action", ["restore", "close"])
+def test_bucket_callback_invalidates_in_flight_plan(table, action):
+    scan = table.new_stream_scan()
+
+    def select(bucket):
+        if action == "restore":
+            scan.restore(1)
+        else:
+            scan.close()
+        return True
+
+    scan.with_bucket_filter(select)
+    with pytest.raises(RuntimeError, match="restored during planning" if action == "restore" else "closed"):
+        scan.plan()
+    if action == "restore":
+        assert scan.next_snapshot_id == 1
+        assert scan.with_bucket_filter().plan().snapshot_id() == 1
+    else:
+        assert scan.checkpoint() is None
+    scan.close()
+
+
+def test_empty_poll_retries_failed_consumer_write(table, monkeypatch):
+    scan = table.new_stream_scan().with_consumer_id("filtered").with_bucket_filter(lambda _: False)
+    scan.restore(1)
+    scan.poll_interval = 0.01
+
+    def unavailable(self, checkpoint):
+        raise OSError("consumer unavailable")
+
+    async def stop(delay):
+        assert delay == 0.01
+        raise asyncio.CancelledError
+
+    async def consume():
+        with monkeypatch.context() as patch:
+            patch.setattr(StreamTableScan, "notify_checkpoint_complete", unavailable)
+            with pytest.raises(OSError, match="consumer unavailable"):
+                await scan.stream().__anext__()
+        assert scan.checkpoint() == 3
+        assert table.consumer_manager().get("filtered") is None
+        monkeypatch.setattr(asyncio, "sleep", stop)
+        with pytest.raises(asyncio.CancelledError):
+            await scan.stream().__anext__()
+        assert table.consumer_manager().get("filtered") == 3
+
+    asyncio.run(consume())
+    scan.close()
 
 
 def test_missing_checkpoint_waits_then_rejects_out_of_range(table):

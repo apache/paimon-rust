@@ -590,6 +590,11 @@ impl PyReadBuilder {
                 .map_err(to_py_err)?,
             table: self.table.clone(),
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState::default())),
+            poll_interval: 1.0,
+            _pending: None,
+            closed: false,
+            planning: false,
+            generation: 0,
         })
     }
 
@@ -805,12 +810,21 @@ impl PyTableScan {
     }
 }
 
-/// A thin wrapper: planning, cursor and consumer progress belong to core.
+/// Continuous scan with explicit planning or automatic polling and acknowledgement.
 #[pyclass(name = "StreamTableScan", module = "pypaimon_rust")]
 pub struct PyStreamTableScan {
     scan: StreamTableScan,
     table: Arc<Table>,
     bucket_filter: Arc<Mutex<PyBucketFilterState>>,
+    /// Delay in seconds between empty polls.
+    #[pyo3(get, set)]
+    poll_interval: f64,
+    // (iterator owner, next snapshot) survives a failed consumer write.
+    #[pyo3(get, set)]
+    _pending: Option<(Py<PyAny>, i64)>,
+    closed: bool,
+    planning: bool,
+    generation: u64,
 }
 
 // The wrapper and core closure share one Python reference per object, so GC
@@ -822,6 +836,21 @@ struct PyBucketFilterState {
 }
 
 impl PyStreamTableScan {
+    fn require_open(&self) -> PyResult<()> {
+        if self.closed {
+            return Err(PyRuntimeError::new_err("stream scan is closed"));
+        }
+        Ok(())
+    }
+
+    fn require_idle(&self) -> PyResult<()> {
+        self.require_open()?;
+        if self.planning {
+            return Err(PyRuntimeError::new_err("stream scan is already planning"));
+        }
+        Ok(())
+    }
+
     fn install_bucket_filter(&mut self) {
         if self.bucket_filter.lock().unwrap().filter.is_none() {
             self.scan.with_bucket_filter(|_| Ok(true));
@@ -861,12 +890,16 @@ impl PyStreamTableScan {
 #[pymethods]
 impl PyStreamTableScan {
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some((owner, _)) = &self._pending {
+            visit.call(owner)?;
+        }
         let state = self.bucket_filter.lock().unwrap();
         visit.call(&state.filter)?;
         visit.call(&state.error)
     }
 
     fn __clear__(&mut self) {
+        self._pending = None;
         let references = {
             let mut state = self.bucket_filter.lock().unwrap();
             (state.filter.take(), state.error.take())
@@ -888,6 +921,11 @@ impl PyStreamTableScan {
         let mut copy = Self {
             scan: self.scan.clone(),
             table: self.table.clone(),
+            poll_interval: self.poll_interval,
+            _pending: None,
+            closed: self.closed,
+            planning: false,
+            generation: 0,
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState {
                 filter,
                 error: None,
@@ -904,6 +942,7 @@ impl PyStreamTableScan {
         mut slf: PyRefMut<'_, Self>,
         filter: Option<Py<PyAny>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.require_idle()?;
         if filter
             .as_ref()
             .is_some_and(|filter| !filter.bind(slf.py()).is_callable())
@@ -921,6 +960,7 @@ impl PyStreamTableScan {
         mut slf: PyRefMut<'_, Self>,
         consumer_id: String,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.require_idle()?;
         slf.scan.with_consumer_id(consumer_id).map_err(to_py_err)?;
         Ok(slf)
     }
@@ -930,6 +970,7 @@ impl PyStreamTableScan {
         index: usize,
         count: usize,
     ) -> PyResult<PyRefMut<'_, Self>> {
+        slf.require_idle()?;
         slf.scan.with_shard(index, count).map_err(to_py_err)?;
         Ok(slf)
     }
@@ -942,9 +983,43 @@ impl PyStreamTableScan {
         self.scan.watermark()
     }
 
+    #[getter]
+    fn next_snapshot_id(&self) -> Option<i64> {
+        self.checkpoint()
+    }
+
+    #[setter]
+    fn set_next_snapshot_id(&mut self, next_snapshot_id: Option<i64>) -> PyResult<()> {
+        self.restore(next_snapshot_id)
+    }
+
     #[pyo3(signature = (next_snapshot_id = None))]
     fn restore(&mut self, next_snapshot_id: Option<i64>) -> PyResult<()> {
-        self.scan.restore(next_snapshot_id).map_err(to_py_err)
+        self.require_open()?;
+        self.scan.restore(next_snapshot_id).map_err(to_py_err)?;
+        self.generation += 1;
+        self._pending = None;
+        Ok(())
+    }
+
+    /// Stop polling without acknowledging a yielded plan.
+    fn close(&mut self) {
+        self.closed = true;
+        self._pending = None;
+    }
+
+    /// Poll asynchronously and acknowledge each plan when the iterator resumes.
+    fn stream<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        slf.py()
+            .import("pypaimon_rust.streaming")?
+            .call_method1("stream", (slf,))
+    }
+
+    /// Poll synchronously with the same consumer semantics as stream().
+    fn stream_sync<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        slf.py()
+            .import("pypaimon_rust.streaming")?
+            .call_method1("stream_sync", (slf,))
     }
 
     fn notify_checkpoint_complete(
@@ -952,20 +1027,39 @@ impl PyStreamTableScan {
         py: Python<'_>,
         next_snapshot: Option<i64>,
     ) -> PyResult<()> {
+        self.require_idle()?;
         py.detach(|| runtime().block_on(self.scan.notify_checkpoint_complete(next_snapshot)))
             .map_err(to_py_err)
     }
 
-    fn plan(&mut self, py: Python<'_>) -> PyResult<Option<PyPlan>> {
+    fn plan(slf: &Bound<'_, Self>) -> PyResult<Option<PyPlan>> {
+        let py = slf.py();
+        // Release the Python borrow during I/O and bucket callbacks. A concurrent
+        // restore or close wins over any progress made by the in-flight scan.
+        let (mut scan, table, generation) = {
+            let mut state = slf.try_borrow_mut()?;
+            state.require_idle()?;
+            state.planning = true;
+            (state.scan.clone(), state.table.clone(), state.generation)
+        };
         let plan = py.detach(|| {
             runtime().block_on(async {
-                match self.scan.plan().await? {
-                    Some(plan) => PyPlan::capture(&self.table, plan).await.map(Some),
+                match scan.plan().await? {
+                    Some(plan) => PyPlan::capture(&table, plan).await.map(Some),
                     None => Ok(None),
                 }
             })
         });
-        let error = self.bucket_filter.lock().unwrap().error.take();
+        let mut state = slf.try_borrow_mut()?;
+        state.planning = false;
+        let error = state.bucket_filter.lock().unwrap().error.take();
+        state.require_open()?;
+        if state.generation != generation {
+            return Err(PyRuntimeError::new_err(
+                "stream scan was restored during planning",
+            ));
+        }
+        state.scan = scan;
         if let Some(error) = error {
             return Err(PyErr::from_value(error.into_bound(py).into_any()));
         }
