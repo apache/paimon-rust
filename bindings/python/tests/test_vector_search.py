@@ -104,31 +104,32 @@ def test_transport_captures_search_and_empty_snapshot(table, batch):
 
 def test_scheduler_receives_pickleable_sdk_tasks(table):
     import pickle
-    from pypaimon_rust import SearchTask
+    from pypaimon_rust import SearchTask, SearchTaskExecutor, SearchTaskResult, VectorSearchSplit
 
     calls = []
 
-    class Scheduler:
+    class Scheduler(SearchTaskExecutor):
         def map(self, tasks, *, ordered):
             assert ordered and tasks
             assert all(type(task) is SearchTask and not task.dependencies for task in tasks)
-            assert all(task.context is tasks[0].context for task in tasks)
-            copies = pickle.loads(pickle.dumps(tasks))
-            assert all(task.context is copies[0].context for task in copies)
             calls.append(len(tasks))
-            for index, task in enumerate(copies):
-                operation = pickle.loads(pickle.dumps(task.operation))
-                value = operation(task.context, task.item)
-                assert value == task.execute()
-                yield index, value
+            for index, task in enumerate(pickle.loads(pickle.dumps(tasks))):
+                result = task.execute()
+                assert type(result) is SearchTaskResult
+                yield index, pickle.loads(pickle.dumps(result))
 
     search = _single(table)
     plan = search.new_vector_search_scan().scan()
-    hits = search.new_vector_search_read().read_plan(plan, executor=Scheduler())
+    assert all(isinstance(split, VectorSearchSplit) for split in plan.splits())
+    reader = search.new_vector_search_read()
+    hits = reader.read_plan(plan, executor=Scheduler())
     assert calls and hits.row_ids() == search.execute().row_ids()
+    assert not hasattr(table, 'execute_search_task')
+    with pytest.raises(TypeError, match="map"):
+        reader.read_plan(plan, executor=lambda context, tasks: [])
 
 
-@pytest.mark.parametrize('mode', ['missing', 'ordinal', 'duplicate', 'decode', 'cleanup', 'cancel'])
+@pytest.mark.parametrize('mode', ['missing', 'ordinal', 'duplicate', 'type', 'cleanup', 'cancel'])
 def test_scheduler_failure_closes_iterator_and_preserves_cause(table, mode):
     from concurrent.futures import CancelledError
 
@@ -147,19 +148,19 @@ def test_scheduler_failure_closes_iterator_and_preserves_cause(table, mode):
             if mode == 'missing':
                 return
             for i, task in enumerate(self.tasks):
-                value = b'invalid result' if mode == 'decode' else task.execute()
+                value = b'invalid result' if mode == 'type' else task.execute()
                 yield (i + 1 if mode == 'ordinal' else i), value
             if mode == 'duplicate':
                 yield 0, value
 
         def close(self):
             closed.append(True)
-            if mode in ('cancel', 'decode', 'cleanup'):
+            if mode in ('cancel', 'type', 'cleanup'):
                 raise cleanup
 
     search = _single(table)
     plan = search.new_vector_search_scan().scan()
-    with pytest.raises((ValueError, RuntimeError, CancelledError)) as caught:
+    with pytest.raises((ValueError, RuntimeError, TypeError, CancelledError)) as caught:
         search.new_vector_search_read().read_plan(plan, executor=Scheduler())
     assert closed == [True]
     if mode == 'cancel':
@@ -168,8 +169,25 @@ def test_scheduler_failure_closes_iterator_and_preserves_cause(table, mode):
         assert caught.value is cleanup
     else:
         assert caught.value is not cleanup
-        reasons = {'missing': 'count', 'ordinal': 'order', 'duplicate': 'order', 'decode': 'Invalid search task'}
+        reasons = {'missing': 'count', 'ordinal': 'order', 'duplicate': 'order', 'type': 'SearchTaskResult'}
         assert reasons[mode] in str(caught.value)
+
+
+def test_scheduler_rejects_results_from_another_search(table):
+    search = _single(table)
+    reader = search.new_vector_search_read()
+    plan = search.new_vector_search_scan().scan()
+    previous = []
+
+    class Replay:
+        def map(self, tasks, *, ordered):
+            if not previous:
+                previous.extend(task.execute() for task in tasks)
+            return enumerate(previous)
+
+    reader.read_plan(plan, executor=Replay())
+    with pytest.raises(ValueError, match="another task"):
+        reader.read_plan(plan, executor=Replay())
 
 
 def test_hybrid_scheduler_keeps_first_worker_error_during_sibling_cancellation(table):
@@ -214,19 +232,24 @@ def test_hybrid_scheduler_keeps_first_worker_error_during_sibling_cancellation(t
     assert all(event is events[0] for event in events)
 
 
-def _read_with_executor(table, search, plan, batch):
-    executed = 0
+class InlineExecutor:
+    def __init__(self):
+        self.tasks = []
 
-    def execute(context, tasks):
-        nonlocal executed
-        executed += len(tasks)
-        return [table.execute_search_task(task, context) for task in tasks]
+    def map(self, tasks, *, ordered):
+        assert ordered
+        self.tasks.extend(tasks)
+        for ordinal, task in enumerate(tasks):
+            yield ordinal, task.execute()
 
+
+def _read_with_executor(search, plan, batch):
+    executor = InlineExecutor()
     if batch:
-        results = search.new_batch_vector_search_read().read_batch_plan(plan, executor=execute)
+        results = search.new_batch_vector_search_read().read_batch_plan(plan, executor=executor)
     else:
-        results = [search.new_vector_search_read().read_plan(plan, executor=execute)]
-    assert executed > 0
+        results = [search.new_vector_search_read().read_plan(plan, executor=executor)]
+    assert executor.tasks
     return results
 
 
@@ -245,7 +268,7 @@ def test_de_distance_range_mixed_sources(tmp_path, batch):
             search.with_limit(limit)
         plan = search.new_vector_search_scan().scan()
         direct = search.execute() if batch else [search.execute()]
-        scheduled = _read_with_executor(table, search, plan, batch)
+        scheduled = _read_with_executor(search, plan, batch)
         assert [r.row_ids() for r in scheduled] == [r.row_ids() for r in direct]
         fast = search.with_option('vector-index.search-mode', 'fast').execute()
         assert len(direct) == (2 if batch else 1)
@@ -397,7 +420,7 @@ def test_pk_distance_range_and_pickled_plan(pk_table, batch):
             direct = [search.execute()]
             planned = [search.new_vector_search_read().read_plan(plan)]
         assert len(direct) == len(planned) == (2 if batch else 1)
-        scheduled = _read_with_executor(pk_table, search, plan, batch)
+        scheduled = _read_with_executor(search, plan, batch)
         assert [r.positions() for r in scheduled] == [r.positions() for r in direct]
         for i, result in enumerate(planned):
             ids = [1, 2, 3] if i == 0 else [3, 2, 1]
@@ -790,7 +813,7 @@ def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
     batch = (table.new_batch_vector_search_builder().with_vector_column("embedding")
              .with_query_vectors([[0, 1], [1, 0]]).with_limit(1).with_filter(either))
     plan = batch.new_vector_search_scan().scan()
-    for results in [batch.execute(), _read_with_executor(table, batch, plan, True)]:
+    for results in [batch.execute(), _read_with_executor(batch, plan, True)]:
         assert [list(result.row_ids()) for result in results] == [[2], [2]]
 
 
@@ -834,19 +857,15 @@ def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
              .with_query_vectors([[0, 1], [1, 0]]).with_limit(1).with_filter(guarded)
              .with_partition_filter({"method": "equal", "field": "pt", "literals": [0]}))
     plan = batch.new_vector_search_scan().scan()
-    filter_counts = []
-
-    def execute(context, tasks):
-        for task in tasks:
-            payload = json.loads(task)["task"]["payload"]
-            filter_counts.append((len(payload["queries"]["filters"]), bool(payload.get("proven"))))
-        return [table.execute_search_task(task, context) for task in tasks]
-
-    results = batch.new_batch_vector_search_read().read_batch_plan(plan, executor=execute)
+    executor = InlineExecutor()
+    results = batch.new_batch_vector_search_read().read_batch_plan(plan, executor=executor)
     assert [list(result.row_ids()) for result in results] == [[2], [2]]
-    # One worker reuses the ANN reader. The constraint and exact hits
-    # are each shared across the batch, including the fallback query.
-    assert filter_counts == [(1, True)]
+    # The transport should contain one shared constraint and one set of
+    # proven hits for both queries, including the fallback query.
+    task, = executor.tasks
+    _, (_, frame) = task.__reduce__()
+    payload = json.loads(frame)["task"]["payload"]
+    assert len(payload["queries"]["filters"]) == 1 and payload["proven"]
 
     # The indexed id arm cannot discharge the guard for its NULL array.
     table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
@@ -1070,7 +1089,7 @@ def test_partial_or_maxsim_trims_each_token_before_union(tmp_path):
                   .with_option("refine_factor", "1").with_filter(predicate))
         assert list(search.execute().row_ids()) == [0]
         plan = search.new_vector_search_scan().scan()
-        result, = _read_with_executor(table, search, plan, False)
+        result, = _read_with_executor(search, plan, False)
         assert list(result.row_ids()) == [0]
 
 
@@ -1404,7 +1423,7 @@ def test_partial_or_does_not_fetch_confirmed_blob(tmp_path):
     batch = (table.new_batch_vector_search_builder().with_vector_column('embedding')
              .with_query_vectors([[0, 1], [0, 1]]).with_limit(1).with_filter(predicate))
     plan = batch.new_vector_search_scan().scan()
-    for results in [batch.execute(), _read_with_executor(table, batch, plan, True)]:
+    for results in [batch.execute(), _read_with_executor(batch, plan, True)]:
         assert [list(result.row_ids()) for result in results] == [[0], [0]]
 
 

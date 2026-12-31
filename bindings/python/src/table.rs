@@ -1034,23 +1034,6 @@ impl PyTable {
         })
     }
 
-    pub(crate) fn execute_search_task<'py>(
-        &self,
-        py: Python<'py>,
-        task: &[u8],
-        context: &[u8],
-    ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-        let inner = self.native()?;
-        let result = py
-            .detach(|| {
-                runtime().block_on(paimon::table::internal::execute_search_task(
-                    inner, task, context,
-                ))
-            })
-            .map_err(to_py_err)?;
-        Ok(pyo3::types::PyBytes::new(py, &result))
-    }
-
     fn new_full_text_search_builder(
         &self,
     ) -> PyResult<crate::full_text_search::PyFullTextSearchBuilder> {

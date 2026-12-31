@@ -340,7 +340,7 @@ struct SharedTaskFrame {
     references: Vec<(String, usize)>,
 }
 
-#[cfg(any(feature = "internal-api", test))]
+#[cfg(test)]
 impl Table {
     /// Internal worker bridge; ordinary callers execute a constructed scan plan.
     pub(crate) async fn execute_search_task(

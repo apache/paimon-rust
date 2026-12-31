@@ -573,14 +573,6 @@ impl PackedVideoWriter {
     }
 }
 
-pub async fn execute_search_task(
-    table: &Table,
-    task: &[u8],
-    context: &[u8],
-) -> crate::Result<Vec<u8>> {
-    table.execute_search_task(task, context).await
-}
-
 pub async fn read_vector_with_executor(
     reader: &VectorRead,
     plan: VectorScanPlan,

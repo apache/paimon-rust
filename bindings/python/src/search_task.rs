@@ -15,52 +15,97 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::error::to_py_err;
 use crate::table::PyTable;
 use paimon::table::internal::{SearchTask, SearchTaskExecutor, SearchTaskResult};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use paimon_datafusion::runtime::runtime;
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 use std::sync::{Arc, OnceLock};
 
-/// One opaque unit of work. Ray can store the shared table and context once
-/// per batch and send only the individual item to each worker.
-#[pyclass(name = "SearchTask", module = "pypaimon_rust", frozen, get_all)]
+/// A local scheduler runs the original tasks. Only serialization needs the
+/// shared wire context and individual frames, built once for the entire map.
+struct TaskBatch {
+    table: Py<PyTable>,
+    tasks: Vec<SearchTask>,
+    encoded: PyOnceLock<(Py<PyTuple>, Vec<Vec<u8>>)>,
+}
+
+#[pyclass(name = "SearchTask", module = "pypaimon_rust", frozen)]
 pub(crate) struct PySearchTask {
-    context: Py<PyTuple>,
-    item: Py<PyBytes>,
+    batch: Arc<TaskBatch>,
+    index: usize,
 }
 
 #[pymethods]
 impl PySearchTask {
-    #[new]
-    fn new(context: Py<PyTuple>, item: Py<PyBytes>) -> Self {
-        Self { context, item }
-    }
-
     #[getter]
     fn dependencies<'py>(&self, py: Python<'py>) -> Bound<'py, PyTuple> {
         PyTuple::empty(py)
     }
 
-    #[staticmethod]
-    fn operation<'py>(
-        py: Python<'py>,
-        context: &Bound<'py, PyTuple>,
-        item: &[u8],
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        let (table, shared): (PyRef<'_, PyTable>, Bound<'_, PyBytes>) = context.extract()?;
-        table.execute_search_task(py, item, shared.as_bytes())
-    }
-
-    fn execute<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Self::operation(py, self.context.bind(py), self.item.bind(py).as_bytes())
+    fn execute(&self, py: Python<'_>) -> PyResult<PySearchTaskResult> {
+        let table = self.batch.table.borrow(py);
+        let native = table.native()?;
+        let task = &self.batch.tasks[self.index];
+        py.detach(|| runtime().block_on(task.execute(native)))
+            .map(PySearchTaskResult)
+            .map_err(to_py_err)
     }
 
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
         let py = slf.py();
         let task = slf.get();
-        let args = (task.context.bind(py), task.item.bind(py)).into_pyobject(py)?;
-        Ok((slf.get_type().unbind().into_any(), args.unbind()))
+        let batch = &task.batch;
+        let (context, frames) = batch.encoded.get_or_try_init(py, || {
+            let (shared, frames) = py
+                .detach(|| SearchTask::serialize_batch(&batch.tasks))
+                .map_err(to_py_err)?;
+            let context = (batch.table.bind(py), PyBytes::new(py, &shared)).into_pyobject(py)?;
+            Ok::<_, PyErr>((context.unbind(), frames))
+        })?;
+        let args = (context.bind(py), PyBytes::new(py, &frames[task.index])).into_pyobject(py)?;
+        Ok((slf.get_type().getattr("_restore")?.unbind(), args.unbind()))
+    }
+
+    #[staticmethod]
+    fn _restore(context: (Py<PyTable>, Bound<'_, PyBytes>), frame: &[u8]) -> PyResult<Self> {
+        let (table, shared) = context;
+        let task =
+            SearchTask::deserialize_with_context(frame, shared.as_bytes()).map_err(to_py_err)?;
+        Ok(Self {
+            batch: Arc::new(TaskBatch {
+                table,
+                tasks: vec![task],
+                encoded: PyOnceLock::new(),
+            }),
+            index: 0,
+        })
+    }
+}
+
+#[pyclass(name = "SearchTaskResult", module = "pypaimon_rust", frozen)]
+pub(crate) struct PySearchTaskResult(SearchTaskResult);
+
+#[pymethods]
+impl PySearchTaskResult {
+    fn __reduce__<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<(Bound<'py, PyAny>, (Bound<'py, PyBytes>,))> {
+        let bytes = slf.get().0.serialize().map_err(to_py_err)?;
+        Ok((
+            slf.get_type().getattr("_restore")?,
+            (PyBytes::new(slf.py(), &bytes),),
+        ))
+    }
+
+    #[staticmethod]
+    fn _restore(bytes: &[u8]) -> PyResult<Self> {
+        SearchTaskResult::deserialize(bytes)
+            .map(Self)
+            .map_err(to_py_err)
     }
 }
 
@@ -83,13 +128,10 @@ pub(crate) fn run_search<T: Send>(
     result.map_err(crate::error::to_py_err)
 }
 
-enum Scheduler {
-    Callback(Py<PyAny>),
-    Map {
-        executor: Py<PyAny>,
-        table: Py<PyTable>,
-        cancelled: Py<PyAny>,
-    },
+struct Scheduler {
+    executor: Py<PyAny>,
+    table: Py<PyTable>,
+    cancelled: Py<PyAny>,
 }
 
 /// Each search owns one scheduler view. Blocking route callbacks can outlive
@@ -106,23 +148,23 @@ impl PythonSearchTaskExecutor {
         scheduler: Py<PyAny>,
         table: impl FnOnce() -> PyTable,
     ) -> PyResult<Self> {
-        let scheduler = if scheduler.bind(py).hasattr("map")? {
-            let executor = if scheduler.bind(py).hasattr("with_concurrency")? {
-                let limit = scheduler.getattr(py, "concurrency")?;
-                scheduler.call_method1(py, "with_concurrency", (limit,))?
-            } else {
-                scheduler
-            };
-            Scheduler::Map {
+        if !scheduler.bind(py).hasattr("map")? {
+            return Err(PyTypeError::new_err(
+                "Search executor must implement map(tasks, ordered=True)",
+            ));
+        }
+        let executor = if scheduler.bind(py).hasattr("with_concurrency")? {
+            let limit = scheduler.getattr(py, "concurrency")?;
+            scheduler.call_method1(py, "with_concurrency", (limit,))?
+        } else {
+            scheduler
+        };
+        Ok(Self {
+            scheduler: Arc::new(Scheduler {
                 executor,
                 table: Py::new(py, table())?,
                 cancelled: py.import("threading")?.getattr("Event")?.call0()?.unbind(),
-            }
-        } else {
-            Scheduler::Callback(scheduler)
-        };
-        Ok(Self {
-            scheduler: Arc::new(scheduler),
+            }),
             outcome: Arc::new(OnceLock::new()),
         })
     }
@@ -138,9 +180,7 @@ impl PythonSearchTaskExecutor {
         if self.outcome.set(error).is_err() {
             return;
         }
-        if let Scheduler::Map { cancelled, .. } = self.scheduler.as_ref() {
-            let _ = cancelled.call_method0(py, "set");
-        }
+        let _ = self.scheduler.cancelled.call_method0(py, "set");
     }
 
     fn check_active(&self) -> PyResult<()> {
@@ -165,28 +205,19 @@ impl PythonSearchTaskExecutor {
         Ok(value)
     }
 
-    fn collect(&self, output: &Bound<'_, PyAny>, ordered: bool) -> PyResult<Vec<SearchTaskResult>> {
+    fn collect(&self, output: &Bound<'_, PyAny>) -> PyResult<Vec<SearchTaskResult>> {
         let py = output.py();
         let result = (|| {
             let mut results = Vec::new();
             for item in output.try_iter()? {
                 self.check_active()?;
-                let item = item?;
-                let bytes = if ordered {
-                    let (ordinal, bytes): (usize, Bound<'_, PyBytes>) = item.extract()?;
-                    if ordinal != results.len() {
-                        return Err(PyValueError::new_err(
-                            "Search task executor did not preserve task order",
-                        ));
-                    }
-                    bytes
-                } else {
-                    item.cast_into::<PyBytes>()?
-                };
-                results.push(
-                    SearchTaskResult::deserialize(bytes.as_bytes())
-                        .map_err(crate::error::to_py_err)?,
-                );
+                let (ordinal, result): (usize, Py<PySearchTaskResult>) = item?.extract()?;
+                if ordinal != results.len() {
+                    return Err(PyValueError::new_err(
+                        "Search task executor did not preserve task order",
+                    ));
+                }
+                results.push(result.get().0.clone());
             }
             Ok(results)
         })();
@@ -198,76 +229,59 @@ impl PythonSearchTaskExecutor {
         })
     }
 
-    fn dispatch(
-        &self,
-        py: Python<'_>,
-        context: &[u8],
-        items: &[Vec<u8>],
-    ) -> PyResult<Vec<SearchTaskResult>> {
+    fn dispatch(&self, py: Python<'_>, tasks: Vec<SearchTask>) -> PyResult<Vec<SearchTaskResult>> {
         self.check_active()?;
-        let shared = PyBytes::new(py, context);
-        match self.scheduler.as_ref() {
-            Scheduler::Callback(callback) => {
-                let input = PyList::new(py, items.iter().map(|item| PyBytes::new(py, item)))?;
-                let output = callback.bind(py).call1((shared, input))?;
-                self.collect(&output, false)
-            }
-            Scheduler::Map {
-                executor,
-                table,
-                cancelled,
-            } => {
-                let shared = (table.bind(py), shared).into_pyobject(py)?;
-                let tasks = PyList::new(
-                    py,
-                    items.iter().map(|item| {
-                        PySearchTask::new(shared.clone().unbind(), PyBytes::new(py, item).unbind())
-                    }),
-                )?;
-                let executor = executor.bind(py);
-                let kwargs = PyDict::new(py);
-                kwargs.set_item("ordered", true)?;
-                let scope = if executor.hasattr("cancellation_scope")? {
-                    let scope =
-                        executor.call_method1("cancellation_scope", (cancelled.bind(py),))?;
-                    scope.call_method0("__enter__")?;
-                    Some(scope)
-                } else {
-                    None
+        let batch = Arc::new(TaskBatch {
+            table: self.scheduler.table.clone_ref(py),
+            tasks,
+            encoded: PyOnceLock::new(),
+        });
+        let tasks = PyList::new(
+            py,
+            (0..batch.tasks.len()).map(|index| PySearchTask {
+                batch: batch.clone(),
+                index,
+            }),
+        )?;
+        let executor = self.scheduler.executor.bind(py);
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("ordered", true)?;
+        let scope = if executor.hasattr("cancellation_scope")? {
+            let scope = executor
+                .call_method1("cancellation_scope", (self.scheduler.cancelled.bind(py),))?;
+            scope.call_method0("__enter__")?;
+            Some(scope)
+        } else {
+            None
+        };
+        let result = self
+            .check_active()
+            .and_then(|_| executor.call_method("map", (tasks,), Some(&kwargs)))
+            .and_then(|output| self.collect(&output));
+        self.with_cleanup(py, result, |failure| {
+            if let Some(scope) = scope {
+                match failure {
+                    Some(err) => scope.call_method1(
+                        "__exit__",
+                        (err.get_type(py), err.value(py), err.traceback(py)),
+                    )?,
+                    None => scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?,
                 };
-                let result = self
-                    .check_active()
-                    .and_then(|_| executor.call_method("map", (tasks,), Some(&kwargs)))
-                    .and_then(|output| self.collect(&output, true));
-                self.with_cleanup(py, result, |failure| {
-                    if let Some(scope) = scope {
-                        match failure {
-                            Some(err) => scope.call_method1(
-                                "__exit__",
-                                (err.get_type(py), err.value(py), err.traceback(py)),
-                            )?,
-                            None => {
-                                scope.call_method1("__exit__", (py.None(), py.None(), py.None()))?
-                            }
-                        };
-                    }
-                    Ok(())
-                })
             }
-        }
+            Ok(())
+        })
     }
 }
 
 #[async_trait::async_trait]
 impl SearchTaskExecutor for PythonSearchTaskExecutor {
     async fn execute(&self, tasks: Vec<SearchTask>) -> paimon::Result<Vec<SearchTaskResult>> {
-        let (context, items) = SearchTask::serialize_batch(&tasks)?;
         let executor = self.clone();
         // A callback may wait for remote workers. Yield this route's future so
         // the hybrid driver can poll and dispatch its other routes as well.
         tokio::task::spawn_blocking(move || {
             Python::attach(|py| {
-                executor.dispatch(py, &context, &items).map_err(|err| {
+                executor.dispatch(py, tasks).map_err(|err| {
                     executor.finish(py, Some(&err));
                     paimon::Error::UnexpectedError {
                         message: "Search task executor failed".into(),
@@ -278,7 +292,7 @@ impl SearchTaskExecutor for PythonSearchTaskExecutor {
         })
         .await
         .map_err(|error| paimon::Error::UnexpectedError {
-            message: "Search task callback join failed".into(),
+            message: "Search task scheduler join failed".into(),
             source: Some(Box::new(error)),
         })?
     }
@@ -287,8 +301,36 @@ impl SearchTaskExecutor for PythonSearchTaskExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn callback_executor(callback: Py<PyAny>) -> PythonSearchTaskExecutor {
-        Python::attach(|py| PythonSearchTaskExecutor::new(py, callback, || unreachable!()).unwrap())
+    fn test_executor(map: Py<PyAny>) -> PythonSearchTaskExecutor {
+        use paimon::catalog::Identifier;
+        use paimon::io::FileIOBuilder;
+        use paimon::spec::{DataType, IntType, Schema, TableSchema};
+        use paimon::table::Table;
+
+        Python::attach(|py| {
+            let scheduler = py
+                .import("types")
+                .unwrap()
+                .getattr("SimpleNamespace")
+                .unwrap()
+                .call0()
+                .unwrap();
+            scheduler.setattr("map", map).unwrap();
+            PythonSearchTaskExecutor::new(py, scheduler.unbind(), || {
+                let schema = Schema::builder()
+                    .column("id", DataType::Int(IntType::new()))
+                    .build()
+                    .unwrap();
+                PyTable::new(Arc::new(Table::new(
+                    FileIOBuilder::new("memory").build().unwrap(),
+                    Identifier::new("default", "search"),
+                    "memory:/search".into(),
+                    TableSchema::new(0, &schema),
+                    None,
+                )))
+            })
+            .unwrap()
+        })
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -299,7 +341,7 @@ mod tests {
                 c"
 import threading
 barrier = threading.Barrier(2)
-def execute(context, tasks):
+def execute(tasks, *, ordered):
     barrier.wait(timeout=5)
     return []
 ",
@@ -309,7 +351,7 @@ def execute(context, tasks):
             .unwrap();
             globals.get_item("execute").unwrap().unwrap().unbind()
         });
-        let executor = callback_executor(callback);
+        let executor = test_executor(callback);
         // Both routes must dispatch before either finishes, even with only one
         // async runtime thread. A blocking inline callback breaks the barrier.
         let (left, right) =
@@ -326,7 +368,7 @@ def execute(context, tasks):
             py.run(
                 c"
 failure = KeyboardInterrupt('cancelled search')
-def execute(context, tasks):
+def execute(tasks, *, ordered):
     raise failure
 ",
                 Some(&globals),
@@ -338,22 +380,22 @@ def execute(context, tasks):
                 globals.get_item("failure").unwrap().unwrap().unbind(),
             )
         });
-        let executor = callback_executor(callback);
+        let executor = test_executor(callback);
         assert!(executor.execute(Vec::new()).await.is_err());
         let error = Python::attach(|py| executor.error(py)).unwrap();
         Python::attach(|py| assert!(error.value(py).is(failure.bind(py))));
     }
 
     #[tokio::test]
-    async fn scheduled_python_executor_closes_result_iterator_after_decode_error() {
+    async fn scheduled_python_executor_closes_result_iterator_after_invalid_result() {
         let (callback, globals) = Python::attach(|py| {
             let globals = PyDict::new(py);
             py.run(
                 c"
 closed = []
-def execute(context, tasks):
+def execute(tasks, *, ordered):
     try:
-        yield b'invalid task result'
+        yield 0, b'invalid task result'
     finally:
         closed.append(True)
 ",
@@ -366,7 +408,7 @@ def execute(context, tasks):
                 globals.unbind(),
             )
         });
-        let executor = callback_executor(callback);
+        let executor = test_executor(callback);
         assert!(executor.execute(Vec::new()).await.is_err());
         Python::attach(|py| {
             let closed: Vec<bool> = globals
