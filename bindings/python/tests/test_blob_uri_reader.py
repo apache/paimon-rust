@@ -298,31 +298,61 @@ def _update_table(tmp_path):
     return context, PaimonCatalog({'warehouse': str(tmp_path)}).get_table('blobs.t')
 
 
-def test_row_encoder_restores_configured_reader_after_failure(tmp_path):
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('configure_on_writer', [False, True])
+def test_row_updates_release_live_blobs_and_keep_configured_reader(tmp_path, stream, configure_on_writer):
     context, table = _update_table(tmp_path)
     builder = table.new_batch_write_builder()
     seed = builder.new_write()
     try:
-        seed.write_arrow(_batch([0], [b'old']))
+        seed.write_arrow(_batch([0, 1], [b'old', b'old']))
         builder.new_commit().commit(seed.prepare_commit())
     finally:
         seed.close()
-    row_id = context.sql('SELECT "_ROW_ID" FROM paimon.blobs.t')[0].column(0)[0].as_py()
-    builder = table.new_batch_write_builder()
-    configured, temporary = ReaderFactory(), ReaderFactory()
-    temporary.failure = OSError('temporary reader failed')
-    update = builder.new_update().with_blob_uri_reader_factory(configured)
-    writer = update.new_update_by_row_id(blob_row_encoder=lambda rows: temporary)
-    ref = descriptor(2, 4)
-    with pytest.raises(OSError, match='temporary reader failed'):
-        writer.update_row_columns({'payload': ref}, [row_id], ['payload'])
-    assert temporary.opens == temporary.closes == 1
+    ids = pa.Table.from_batches(context.sql(
+        'SELECT "_ROW_ID" FROM paimon.blobs.t ORDER BY id')).column(0).to_pylist()
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    configured = ReaderFactory()
+    update = builder.new_update()
+    if not configure_on_writer:
+        update.with_blob_uri_reader_factory(configured)
+    writer = update.new_update_by_row_id(7) if stream else update.new_update_by_row_id()
+    if configure_on_writer:
+        writer.with_blob_uri_reader_factory(configured)
+
+    class Payload:
+        def __init__(self, body):
+            self.body = body
+
+        def new_input_stream(self):
+            if self.body is None:
+                raise OSError('live reader failed')
+            return io.BytesIO(self.body)
+
+    failing = Payload(None)
+    failed = weakref.ref(failing)
+    with pytest.raises(OSError, match='live reader failed'):
+        writer.update_row_columns({'payload': failing}, [ids[0]], ['payload'])
+    del failing
+    gc.collect()
+    assert failed() is None
     assert configured.opens == 0
-    data = pa.table({'_ROW_ID': [row_id], 'payload': pa.array([ref], type=pa.large_binary())})
-    messages = writer.update_columns(data, ['payload'])
-    builder.new_commit().commit(messages)
+
+    row = {'payload': Payload(b'live')}
+    live = weakref.ref(row['payload'])
+    messages = writer.update_rows_columns(
+        [row, {'payload': descriptor(2, 4)}], [[ids[0]], [ids[1]]], ['payload'])
+    assert row['payload'] is live()
+    del row
+    gc.collect()
+    assert live() is None
+    commit = builder.new_commit()
+    try:
+        commit.commit(7, messages) if stream else commit.commit(messages)
+    finally:
+        commit.close()
     assert configured.opens == configured.closes == 1
-    assert _read(context) == {'id': [0], 'payload': [b'2345']}
+    assert _read(context) == {'id': [0, 1], 'payload': [b'live', b'2345']}
 
 
 def _reference(uri, offset=0, length=-1):

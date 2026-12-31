@@ -22,7 +22,7 @@ import pytest
 
 import pypaimon_rust
 from pypaimon_rust import (
-    BlobRowEncoder, MergeAssignment, PaimonCatalog, Plan, PositionalRow, RowIdPlan, UpdateRow,
+    MergeAssignment, PaimonCatalog, Plan, PositionalRow, RowIdPlan, UpdateRow,
     WhenMatched, WhenNotMatched,
 )
 from pypaimon_rust.datafusion import MergePlan, SQLContext
@@ -812,13 +812,7 @@ def test_row_updates_read_only_selected_fields_and_preserve_input(update_rows_ta
             assert index == 2
             return 20
 
-    def encode(rows):
-        for row in rows:
-            assert list(row) == ['v']
-            row['v'] += 1
-
-    encoder: BlobRowEncoder = encode
-    writer = builder.new_update().new_update_by_row_id(blob_row_encoder=encoder)
+    writer = builder.new_update().new_update_by_row_id()
     with pytest.raises(ValueError, match='arity'):
         writer.update_row_columns([0], [0], ['v'])
     assert writer.update_row_columns(object(), [], ['v']) == []
@@ -834,7 +828,7 @@ def test_row_updates_read_only_selected_fields_and_preserve_input(update_rows_ta
     messages = writer.update_row_columns({'name': 'new'}, [0, 2], ['name'])
     builder.new_commit().commit(messages)
     result = pa.Table.from_batches(context.sql('SELECT * FROM paimon.rows.t ORDER BY id'))
-    assert result.to_pydict() == {'id': [1, 2, 3], 'name': ['new', 'b', 'new'], 'v': [11, 21, 31]}
+    assert result.to_pydict() == {'id': [1, 2, 3], 'name': ['new', 'b', 'new'], 'v': [10, 20, 30]}
 
 
 def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):

@@ -25,7 +25,7 @@ from typing import (
 import pyarrow
 
 from . import data as data, datafusion as datafusion
-from .row_input import BlobRowEncoder as BlobRowEncoder, PositionalRow as PositionalRow, UpdateRow as UpdateRow
+from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
 def temporal_interpolate(
@@ -1464,11 +1464,7 @@ class BatchTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(
-        self, *, blob_row_encoder: Optional[BlobRowEncoder] = None
-    ) -> TableUpdateByRowId:
-        """The encoder can replace live BLOBs in projected row copies and return a reader for this call."""
-        ...
+    def new_update_by_row_id(self) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(self, table: pyarrow.Table) -> List[CommitMessage]: ...
     def update_by_arrow_batches_with_row_id(
         self, tables: Iterable[pyarrow.Table]
@@ -1575,9 +1571,7 @@ class StreamTableUpdate:
         self, predicate: Optional[Dict[str, Any]], assignments: Dict[str, Any],
         commit_identifier: int, read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
-    def new_update_by_row_id(
-        self, commit_identifier: int, *, blob_row_encoder: Optional[BlobRowEncoder] = None
-    ) -> TableUpdateByRowId: ...
+    def new_update_by_row_id(self, commit_identifier: int) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...

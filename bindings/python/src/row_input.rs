@@ -362,8 +362,6 @@ pub(crate) fn encode_blobs(
     Ok(())
 }
 
-type UpdateBatch = (RecordBatch, Option<Py<PyAny>>);
-
 /// Encode each selected value once. Only repeat Arrow values for rows with
 /// multiple targets. Core orders the matches within each file group.
 pub(crate) fn update_batch(
@@ -371,9 +369,8 @@ pub(crate) fn update_batch(
     rows: &Bound<'_, PyAny>,
     row_ids_by_row: Vec<Vec<i64>>,
     names: &[String],
-    blob_row_encoder: Option<&Bound<'_, PyAny>>,
     objects: &mut BlobObjects,
-) -> PyResult<Option<UpdateBatch>> {
+) -> PyResult<Option<RecordBatch>> {
     if names.is_empty() {
         return Err(PyValueError::new_err("column_names cannot be empty"));
     }
@@ -404,13 +401,7 @@ pub(crate) fn update_batch(
     if selected.is_empty() {
         return Ok(None);
     }
-    let readers = match blob_row_encoder {
-        Some(encode) => encode.call1((&selected,))?.extract::<Option<Py<PyAny>>>()?,
-        None => {
-            encode_blobs(schema, &selected, &[], objects)?;
-            None
-        }
-    };
+    encode_blobs(schema, &selected, &[], objects)?;
     let indices = indices.map(UInt64Array::from);
     let mut fields = vec![Field::new(ROW_ID_FIELD_NAME, DataType::Int64, false)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids))];
@@ -436,7 +427,7 @@ pub(crate) fn update_batch(
         columns.push(values);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-        .map(|batch| Some((batch, readers)))
+        .map(Some)
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 

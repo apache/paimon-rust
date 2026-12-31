@@ -37,7 +37,7 @@ use pyo3::types::{PyBool, PyBytes, PyDict, PyString, PyType};
 use pyo3::{PyTraverseError, PyVisit};
 
 use crate::blob_uri_reader::{
-    callback_error, optional_uri_reader_factory, to_callback_error, BlobSources,
+    callback_error, to_callback_error, update_uri_reader_factory, BlobSources,
     PythonUriReaderFactory, PythonUriReferences,
 };
 use crate::commit_callback::{PyCommitCallbackContext, PyDataFileMeta};
@@ -683,6 +683,22 @@ fn add_arrow_batches<'py>(
     Ok(())
 }
 
+// The same source can be selected for multiple row IDs. Retain it for the
+// duration of the update and release only this call's sources on either outcome.
+fn with_update_blobs<T>(
+    sources: Option<&BlobSources>,
+    objects: crate::row_input::BlobObjects,
+    update: impl FnOnce() -> T,
+) -> T {
+    let Some(sources) = sources else {
+        return update();
+    };
+    let keys = sources.register(objects);
+    let result = update();
+    sources.discard(keys);
+    result
+}
+
 #[derive(Clone)]
 struct UpdateContext {
     blobs: Option<Arc<BlobSources>>,
@@ -721,11 +737,8 @@ impl UpdateContext {
         factory: Option<Py<PyAny>>,
         py: Python<'_>,
     ) -> PyResult<()> {
-        let factory = optional_uri_reader_factory(factory, py)?;
-        self.inner.with_blob_uri_reader_factory(match &self.blobs {
-            Some(sources) => Some(sources.factory(factory)),
-            None => factory,
-        });
+        let factory = update_uri_reader_factory(self.blobs.as_ref(), factory, py)?;
+        self.inner.with_blob_uri_reader_factory(factory);
         Ok(())
     }
 
@@ -926,17 +939,13 @@ impl UpdateContext {
         ))
     }
 
-    fn new_update_by_row_id(
-        &self,
-        py: Python<'_>,
-        blob_row_encoder: Option<Py<PyAny>>,
-    ) -> PyResult<PyTableUpdateByRowId> {
+    fn new_update_by_row_id(&self, py: Python<'_>) -> PyResult<PyTableUpdateByRowId> {
         let inner = py
             .detach(|| runtime().block_on(self.inner.new_update_by_row_id()))
             .map_err(to_py_err)?;
         Ok(PyTableUpdateByRowId {
             inner,
-            blob_row_encoder,
+            blobs: self.blobs.clone(),
             origin: self.origin.clone(),
             table: self.table.clone(),
         })
@@ -952,15 +961,11 @@ impl UpdateContext {
         let mut writer = self.inner.new_upsert(keys.clone()).map_err(to_py_err)?;
         let mut objects = Vec::new();
         add_upsert_input(self.table.schema(), data, &keys, &mut writer, &mut objects)?;
-        let registered = self
-            .blobs
-            .as_ref()
-            .map(|sources| (sources, sources.register(objects)));
-        let result = py.detach(|| runtime().block_on(writer.prepare_commit()));
-        if let Some((sources, keys)) = registered {
-            sources.discard(keys);
-        }
-        Ok(self.origin.wrap(result.map_err(to_callback_error)?))
+        let messages = with_update_blobs(self.blobs.as_deref(), objects, || {
+            py.detach(|| runtime().block_on(writer.prepare_commit()))
+        })
+        .map_err(to_callback_error)?;
+        Ok(self.origin.wrap(messages))
     }
 
     fn delete_by_predicate(
@@ -1343,7 +1348,7 @@ pub struct PyBatchTableUpdate {
 #[pyclass(name = "TableUpdateByRowId", module = "pypaimon_rust")]
 pub struct PyTableUpdateByRowId {
     inner: TableUpdateByRowId,
-    blob_row_encoder: Option<Py<PyAny>>,
+    blobs: Option<Arc<BlobSources>>,
     origin: Arc<MessageOrigin>,
     table: Arc<Table>,
 }
@@ -1353,31 +1358,25 @@ impl PyTableUpdateByRowId {
         &mut self,
         py: Python<'_>,
         batches: Vec<RecordBatch>,
+        objects: crate::row_input::BlobObjects,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        let messages = py
-            .detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
-            .map_err(to_callback_error)?;
+        let messages = with_update_blobs(self.blobs.as_deref(), objects, || {
+            py.detach(|| runtime().block_on(self.inner.update_columns(batches, column_names)))
+        })
+        .map_err(to_callback_error)?;
         Ok(self.origin.wrap(messages))
     }
 }
 
 #[pymethods]
 impl PyTableUpdateByRowId {
-    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
-        visit.call(&self.blob_row_encoder)
-    }
-
-    fn __clear__(&mut self) {
-        self.blob_row_encoder = None;
-    }
-
     #[pyo3(signature = (factory))]
     fn with_blob_uri_reader_factory(
         mut slf: PyRefMut<'_, Self>,
         factory: Option<Py<PyAny>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        let factory = optional_uri_reader_factory(factory, slf.py())?;
+        let factory = update_uri_reader_factory(slf.blobs.as_ref(), factory, slf.py())?;
         slf.inner.with_blob_uri_reader_factory(factory);
         Ok(slf)
     }
@@ -1388,7 +1387,7 @@ impl PyTableUpdateByRowId {
         data: &Bound<'_, PyAny>,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        self.stage(py, arrow_table_batches(data)?, column_names)
+        self.stage(py, arrow_table_batches(data)?, Vec::new(), column_names)
     }
 
     fn update_row_columns(
@@ -1409,35 +1408,18 @@ impl PyTableUpdateByRowId {
         row_ids_by_row: Vec<Vec<i64>>,
         column_names: Vec<String>,
     ) -> PyResult<Vec<PyCommitMessage>> {
-        use paimon::table::internal::replace_row_id_blob_reader;
         let mut objects = Vec::new();
-        let Some((batch, readers)) = crate::row_input::update_batch(
+        let Some(batch) = crate::row_input::update_batch(
             self.table.schema(),
             rows,
             row_ids_by_row,
             &column_names,
-            self.blob_row_encoder
-                .as_ref()
-                .map(|encoder| encoder.bind(py)),
             &mut objects,
         )?
         else {
             return Ok(Vec::new());
         };
-        let reader = optional_uri_reader_factory(readers, py)?;
-        if reader.is_none() && objects.is_empty() {
-            return self.stage(py, vec![batch], column_names);
-        }
-        let previous = replace_row_id_blob_reader(&mut self.inner, None);
-        let reader = reader.unwrap_or_else(|| {
-            let sources = Arc::new(BlobSources::default());
-            sources.register(objects);
-            sources.factory(previous.clone())
-        });
-        self.inner.with_blob_uri_reader_factory(Some(reader));
-        let result = self.stage(py, vec![batch], column_names);
-        replace_row_id_blob_reader(&mut self.inner, previous);
-        result
+        self.stage(py, vec![batch], objects, column_names)
     }
 
     #[getter]
@@ -1532,15 +1514,13 @@ impl PyStreamTableUpdate {
         self.context.update_by_arrow_with_row_id(py, table)
     }
 
-    #[pyo3(signature = (commit_identifier, *, blob_row_encoder=None))]
     fn new_update_by_row_id(
         &self,
         py: Python<'_>,
         commit_identifier: i64,
-        blob_row_encoder: Option<Py<PyAny>>,
     ) -> PyResult<PyTableUpdateByRowId> {
         let _ = commit_identifier;
-        self.context.new_update_by_row_id(py, blob_row_encoder)
+        self.context.new_update_by_row_id(py)
     }
 
     #[pyo3(signature = (shard_num, total_shard_count, *, read_type=None, projection=None))]
@@ -1697,13 +1677,8 @@ impl PyBatchTableUpdate {
         self.context.update_by_arrow_batches_with_row_id(py, tables)
     }
 
-    #[pyo3(signature = (*, blob_row_encoder=None))]
-    fn new_update_by_row_id(
-        &self,
-        py: Python<'_>,
-        blob_row_encoder: Option<Py<PyAny>>,
-    ) -> PyResult<PyTableUpdateByRowId> {
-        self.context.new_update_by_row_id(py, blob_row_encoder)
+    fn new_update_by_row_id(&self, py: Python<'_>) -> PyResult<PyTableUpdateByRowId> {
+        self.context.new_update_by_row_id(py)
     }
 
     #[pyo3(signature = (shard_num, total_shard_count, *, read_type=None, projection=None))]

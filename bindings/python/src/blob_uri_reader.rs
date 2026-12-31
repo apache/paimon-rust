@@ -214,16 +214,21 @@ pub(crate) struct PythonUriReaderFactory {
     readers: Mutex<HashMap<usize, Weak<PythonUriReader>>>,
 }
 
-pub(crate) fn optional_uri_reader_factory(
+pub(crate) fn update_uri_reader_factory(
+    sources: Option<&Arc<BlobSources>>,
     factory: Option<Py<PyAny>>,
     py: Python<'_>,
 ) -> PyResult<Option<Arc<dyn UriReaderFactory>>> {
-    factory
+    let factory = factory
         .map(|factory| {
             PythonUriReaderFactory::new(factory, py)
                 .map(|factory| Arc::new(factory) as Arc<dyn UriReaderFactory>)
         })
-        .transpose()
+        .transpose()?;
+    Ok(match sources {
+        Some(sources) => Some(sources.factory(factory)),
+        None => factory,
+    })
 }
 
 impl PythonUriReaderFactory {
