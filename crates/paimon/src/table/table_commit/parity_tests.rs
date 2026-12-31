@@ -26,9 +26,9 @@ fn dv_message(name: &str, data_file: &str) -> CommitMessage {
 }
 
 #[tokio::test]
-async fn small_manifests_remain_unchanged_across_many_commits() {
+async fn small_manifests_merge_at_java_merge_min_count_threshold() {
     let io = test_file_io();
-    let path = "memory:/no-small-manifest-merge";
+    let path = "memory:/small-manifest-minor-merge";
     setup_dirs(&io, path).await;
     let table = test_table_with_options(
         &io,
@@ -40,9 +40,9 @@ async fn small_manifests_remain_unchanged_across_many_commits() {
     let mut original_manifests = Vec::new();
     let mut original_bytes = HashMap::new();
 
-    // Every previous delta must remain an unchanged base manifest across
-    // repeated commits, even though all these files fit within the target size.
-    for id in 0..35 {
+    // Below Java's default `manifest.merge-min-count` (30), historical small
+    // manifests remain untouched in base_manifest_list.
+    for id in 0..30 {
         commit
             .commit(vec![append_message(&format!("data-{id}.parquet"))])
             .await
@@ -56,7 +56,7 @@ async fn small_manifests_remain_unchanged_across_many_commits() {
         .unwrap();
         assert_eq!(
             base, original_manifests,
-            "commit {id} rewrote historical manifests"
+            "commit {id} unexpectedly merged before reaching merge-min-count=30"
         );
         let delta = ManifestList::read(
             &io,
@@ -71,6 +71,7 @@ async fn small_manifests_remain_unchanged_across_many_commits() {
         original_manifests.extend(delta);
     }
 
+    assert_eq!(original_manifests.len(), 30);
     assert!(
         original_manifests
             .iter()
@@ -78,21 +79,86 @@ async fn small_manifests_remain_unchanged_across_many_commits() {
             .sum::<i64>()
             < commit.manifest_target_size
     );
-    let stored_manifests = manifest_paths(&io, path)
+
+    // Commit 30 sees 30 existing small manifests (>= merge-min-count), so minor
+    // compaction merges them into a single base manifest.
+    commit
+        .commit(vec![append_message("data-30.parquet")])
         .await
-        .into_iter()
-        .filter(|path| {
-            let name = path.rsplit('/').next().unwrap();
-            name.starts_with("manifest-") && !name.starts_with("manifest-list-")
-        })
-        .collect::<HashSet<_>>();
-    assert_eq!(stored_manifests, original_bytes.keys().cloned().collect());
-    for (path, expected) in original_bytes {
-        assert_eq!(io.new_input(&path).unwrap().read().await.unwrap(), expected);
-    }
+        .unwrap();
     let snapshot = latest_snapshot(&io, path).await.unwrap();
-    assert_eq!(snapshot.total_record_count(), Some(350));
-    assert_eq!(active_entries(&io, path, &snapshot).await.len(), 35);
+    let base = ManifestList::read(
+        &io,
+        &format!("{manifest_dir}/{}", snapshot.base_manifest_list()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(base.len(), 1);
+    assert_eq!(base[0].num_added_files(), 30);
+    assert_eq!(base[0].num_deleted_files(), 0);
+    assert_eq!(snapshot.total_record_count(), Some(310));
+    assert_eq!(active_entries(&io, path, &snapshot).await.len(), 31);
+
+    // Historical manifest files from prior snapshots stay intact on storage.
+    for (manifest_path, expected) in original_bytes {
+        assert_eq!(
+            io.new_input(&manifest_path).unwrap().read().await.unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn write_only_skip_option_defers_commit_merge_but_not_explicit_compact() {
+    let io = test_file_io();
+    let path = "memory:/write-only-skip-manifest-merge";
+    setup_dirs(&io, path).await;
+    let table = test_table_with_options(
+        &io,
+        path,
+        HashMap::from([
+            ("write-only".into(), "true".into()),
+            ("manifest.merge.skip-on-write-only".into(), "true".into()),
+            ("manifest.merge-min-count".into(), "3".into()),
+            ("manifest.target-file-size".into(), "8 mb".into()),
+        ]),
+    );
+    let commit = TableCommit::new(table, "test-user".into());
+    let manifest_dir = format!("{path}/manifest");
+
+    for id in 0..6 {
+        commit
+            .commit(vec![append_message(&format!("data-{id}.parquet"))])
+            .await
+            .unwrap();
+    }
+
+    let snapshot = latest_snapshot(&io, path).await.unwrap();
+    let base = ManifestList::read(
+        &io,
+        &format!("{manifest_dir}/{}", snapshot.base_manifest_list()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(base.len(), 5, "commit-time merge must be skipped");
+
+    // Explicit compact_manifest ignores write-only skip.
+    commit.compact_manifest().await.unwrap();
+    let compacted_snapshot = latest_snapshot(&io, path).await.unwrap();
+    assert_eq!(compacted_snapshot.id(), snapshot.id() + 1);
+    assert_eq!(compacted_snapshot.commit_kind(), &CommitKind::COMPACT);
+    let compacted_base = ManifestList::read(
+        &io,
+        &format!("{manifest_dir}/{}", compacted_snapshot.base_manifest_list()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(compacted_base.len(), 1);
+    assert_eq!(compacted_base[0].num_added_files(), 6);
+    assert_eq!(
+        active_entries(&io, path, &compacted_snapshot).await.len(),
+        6
+    );
 }
 
 #[tokio::test]
@@ -123,7 +189,10 @@ async fn dv_replacement_rejects_missing_old_index() {
     setup_dirs(&io, path).await;
     let commit = setup_commit(&io, path);
     commit
-        .commit(vec![append_message("data.parquet"), dv_message("current-dv", "data.parquet")])
+        .commit(vec![
+            append_message("data.parquet"),
+            dv_message("current-dv", "data.parquet"),
+        ])
         .await
         .unwrap();
     let mut message = dv_message("new-dv", "data.parquet");

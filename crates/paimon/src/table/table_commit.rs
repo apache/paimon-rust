@@ -59,6 +59,9 @@ mod auto_index_tests;
 mod auto_maintenance;
 mod global_index_source_check;
 mod index_commit;
+mod manifest_merger;
+#[cfg(test)]
+mod manifest_merger_tests;
 mod rest_lease;
 mod row_id_fields;
 mod row_id_rewrite;
@@ -221,6 +224,11 @@ pub struct TableCommit {
     commit_max_retry_wait_ms: u64,
     manifest_compression: String,
     manifest_target_size: i64,
+    manifest_merge_min_count: usize,
+    manifest_full_compaction_threshold_size: i64,
+    manifest_merge_skip_on_write_only: bool,
+    write_only: bool,
+    manifest_read_parallelism: usize,
     manifest_sidecar_enabled: bool,
     row_tracking_enabled: bool,
     data_evolution_enabled: bool,
@@ -245,6 +253,19 @@ impl TableCommit {
         let commit_max_retry_wait_ms = core_options.commit_max_retry_wait_ms();
         let manifest_compression = core_options.manifest_compression().to_string();
         let manifest_target_size = core_options.manifest_target_size();
+        let manifest_merge_min_count = core_options.manifest_merge_min_count();
+        let manifest_full_compaction_threshold_size =
+            core_options.manifest_full_compaction_threshold_size();
+        let manifest_merge_skip_on_write_only = core_options.manifest_merge_skip_on_write_only();
+        let write_only = core_options.write_only().unwrap_or(false);
+        let manifest_read_parallelism =
+            core_options
+                .scan_manifest_parallelism()
+                .unwrap_or_else(|_| {
+                    std::thread::available_parallelism()
+                        .map(|value| value.get())
+                        .unwrap_or(1)
+                });
         let manifest_sidecar_enabled = core_options.manifest_sidecar_enabled();
         let row_tracking_enabled = core_options.row_tracking_enabled();
         let data_evolution_enabled = core_options.data_evolution_enabled();
@@ -264,6 +285,11 @@ impl TableCommit {
             commit_max_retry_wait_ms,
             manifest_compression,
             manifest_target_size,
+            manifest_merge_min_count,
+            manifest_full_compaction_threshold_size,
+            manifest_merge_skip_on_write_only,
+            write_only,
+            manifest_read_parallelism,
             manifest_sidecar_enabled,
             row_tracking_enabled,
             data_evolution_enabled,
@@ -1052,6 +1078,223 @@ impl TableCommit {
         Ok(())
     }
 
+    /// Explicitly compact the table's manifest files using Java Paimon's forced
+    /// full-compaction strategy (`manifest.merge-min-count = 1`,
+    /// `manifest.full-compaction-threshold-size = 1B`).
+    ///
+    /// Commits a `COMPACT` snapshot with an empty delta manifest list if any
+    /// manifests were compacted; returns `Ok(())` without committing when the
+    /// table has no snapshot or no compaction is needed.
+    ///
+    /// Explicit manifest compaction is not affected by `write-only` or
+    /// `manifest.merge.skip-on-write-only`.
+    pub async fn compact_manifest(&self) -> Result<()> {
+        if self.table.is_format_table() {
+            return Err(crate::Error::Unsupported {
+                message: "Manifest compaction requires a Paimon table".into(),
+            });
+        }
+        super::write_builder::ensure_table_write_authorized(&self.table)?;
+        if self.table.is_time_traveled()
+            || self
+                .table
+                .schema()
+                .core_options()
+                .has_time_travel_selector()
+        {
+            return Err(crate::Error::DataInvalid {
+                message: "Cannot compact manifests through a historical table".into(),
+                source: None,
+            });
+        }
+        if let Some(env) = self.table.rest_env() {
+            if env.identifier().parsed_object_name()?.branch_or_default() != self.table.branch() {
+                return Err(crate::Error::DataInvalid {
+                    message: "Manifest compaction requires the REST identity of the target branch"
+                        .into(),
+                    source: None,
+                });
+            }
+        }
+
+        // Use a dedicated maintenance identity so `BATCH_COMMIT_IDENTIFIER`
+        // (`i64::MAX`) never advances the caller's checkpoint recovery watermarks.
+        let maintenance_user = format!(
+            "{}-manifest-compact-{}",
+            self.commit_user,
+            uuid::Uuid::new_v4()
+        );
+        let mut retries = CommitRetries {
+            started_ms: current_time_millis(),
+            count: 0,
+            first_publication: None,
+            last_error: None,
+        };
+        let lock = CommitLock::new(self, &maintenance_user)?;
+        let mut lease: Option<Lease> = None;
+        let forced_options = manifest_merger::ManifestMergeOptions {
+            target_size: self.manifest_target_size,
+            merge_min_count: 1,
+            full_compaction_threshold_size: 1,
+            read_parallelism: self.manifest_read_parallelism,
+        };
+
+        let result = async {
+            loop {
+                let Some(latest_snapshot) = self.snapshot_manager.get_latest_snapshot().await?
+                else {
+                    return Ok(());
+                };
+                let new_snapshot_id = latest_snapshot.id() + 1;
+
+                let mut created_files = Vec::new();
+                let prepared: Result<Option<Snapshot>> = async {
+                    let merge_before = self
+                        .snapshot_manager
+                        .read_data_manifests(&latest_snapshot)
+                        .await?;
+                    if merge_before.is_empty() {
+                        return Ok(None);
+                    }
+                    let merge_after = manifest_merger::merge(
+                        self,
+                        merge_before.clone(),
+                        forced_options,
+                        &mut created_files,
+                    )
+                    .await?;
+
+                    let before_names: HashSet<&str> = merge_before
+                        .iter()
+                        .map(ManifestFileMeta::file_name)
+                        .collect();
+                    let after_names: HashSet<&str> = merge_after
+                        .iter()
+                        .map(ManifestFileMeta::file_name)
+                        .collect();
+                    if before_names == after_names {
+                        return Ok(None);
+                    }
+
+                    let file_io = self.snapshot_manager.file_io();
+                    let manifest_dir = self.snapshot_manager.manifest_dir();
+                    let unique_id = uuid::Uuid::new_v4();
+                    let base_manifest_list_name = format!("manifest-list-{unique_id}-0");
+                    let delta_manifest_list_name = format!("manifest-list-{unique_id}-1");
+                    let base_manifest_list_path =
+                        format!("{manifest_dir}/{base_manifest_list_name}");
+                    let delta_manifest_list_path =
+                        format!("{manifest_dir}/{delta_manifest_list_name}");
+
+                    created_files.push(base_manifest_list_path.clone());
+                    let base_manifest_list_size = ManifestList::write_with_size(
+                        file_io,
+                        &base_manifest_list_path,
+                        &merge_after,
+                        &self.manifest_compression,
+                    )
+                    .await?;
+
+                    created_files.push(delta_manifest_list_path.clone());
+                    let delta_manifest_list_size = ManifestList::write_with_size(
+                        file_io,
+                        &delta_manifest_list_path,
+                        &[],
+                        &self.manifest_compression,
+                    )
+                    .await?;
+
+                    let snapshot = Snapshot::builder()
+                        .version(3)
+                        .uuid(Some(uuid::Uuid::new_v4().to_string()))
+                        .id(new_snapshot_id)
+                        .schema_id(latest_snapshot.schema_id())
+                        .base_manifest_list(base_manifest_list_name)
+                        .base_manifest_list_size(Some(base_manifest_list_size))
+                        .delta_manifest_list(delta_manifest_list_name)
+                        .delta_manifest_list_size(Some(delta_manifest_list_size))
+                        .commit_user(maintenance_user.clone())
+                        .commit_identifier(BATCH_COMMIT_IDENTIFIER)
+                        .commit_kind(CommitKind::COMPACT)
+                        .time_millis(current_time_millis())
+                        .total_record_count(latest_snapshot.total_record_count())
+                        .delta_record_count(Some(0))
+                        .watermark(latest_snapshot.watermark())
+                        .statistics(latest_snapshot.statistics().map(ToString::to_string))
+                        .next_row_id(latest_snapshot.next_row_id())
+                        .index_manifest(latest_snapshot.index_manifest().map(ToString::to_string))
+                        .properties(latest_snapshot.properties().cloned())
+                        .build();
+
+                    Ok(Some(snapshot))
+                }
+                .await;
+
+                let snapshot = match prepared {
+                    Ok(Some(snapshot)) => snapshot,
+                    Ok(None) => {
+                        self.clean_unpublished_files(created_files).await;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.clean_unpublished_files(created_files).await;
+                        return Err(error);
+                    }
+                };
+
+                if let Some(held) = lease.as_ref() {
+                    if let Err(error) = held.check() {
+                        Lease::close(&mut lease).await;
+                        self.clean_unpublished_files(created_files).await;
+                        retries.last_error.get_or_insert(error);
+                        self.check_retry_budget(&mut retries, new_snapshot_id)?;
+                        let retry_lock = lock
+                            .as_ref()
+                            .filter(|_| retries.first_publication.is_some());
+                        lease = self
+                            .wait_for_commit_retry(retry_lock, &mut retries.count)
+                            .await?;
+                        continue;
+                    }
+                }
+
+                let published = self
+                    .snapshot_commit
+                    .commit(latest_snapshot.uuid(), &snapshot, self.table.branch(), &[])
+                    .await;
+                Lease::close(&mut lease).await;
+                match published {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {
+                        retries.first_publication.get_or_insert(new_snapshot_id);
+                    }
+                    Err(error) => {
+                        // Publication outcome is unknown; retain prepared files and
+                        // surface the error without blindly publishing a second COMPACT,
+                        // matching Java `FileStoreCommitImpl.commitSnapshotImpl`.
+                        return Err(crate::Error::UnexpectedError {
+                            message:
+                                "Manifest compaction outcome may be unknown; retain prepared files"
+                                    .into(),
+                            source: Some(Box::new(error)),
+                        });
+                    }
+                }
+
+                self.check_retry_budget(&mut retries, new_snapshot_id)?;
+                let retry_lock = lock
+                    .as_ref()
+                    .filter(|_| retries.first_publication.is_some());
+                lease = self
+                    .wait_for_commit_retry(retry_lock, &mut retries.count)
+                    .await?;
+            }
+        }
+        .await;
+        Lease::close(&mut lease).await;
+        result
+    }
+
     /// Delete new files for an explicitly abandoned, known-uncommitted write.
     ///
     /// Mirrors Java `FileStoreCommitImpl.abort`; removed inputs are preserved.
@@ -1161,7 +1404,7 @@ impl TableCommit {
 
         let mut publication_uncertain = false;
         let lock = CommitLock::new(self, &self.commit_user)?;
-        let mut lease = None;
+        let mut lease: Option<Lease> = None;
         let result = async {
             let outcome = loop {
                 let latest_snapshot = self.snapshot_manager.get_latest_snapshot().await?;
@@ -1271,6 +1514,7 @@ impl TableCommit {
                             .try_commit_once(
                                 resolved,
                                 &latest_snapshot,
+                                retry_state.as_deref(),
                                 commit_identifier,
                                 &mut lease,
                             )
@@ -1424,6 +1668,7 @@ impl TableCommit {
         &self,
         mut resolved: ResolvedCommit,
         latest_snapshot: &Option<Snapshot>,
+        retry_state: Option<&RetryState>,
         commit_identifier: i64,
         lease: &mut Option<Lease>,
     ) -> Result<CommitAttemptResult> {
@@ -1432,11 +1677,12 @@ impl TableCommit {
             .prepare_snapshot(
                 &mut resolved,
                 latest_snapshot,
+                retry_state,
                 commit_identifier,
                 &mut created_files,
             )
             .await;
-        let (snapshot, statistics) = match prepared {
+        let (snapshot, statistics, manifest_merge_result) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 self.clean_unpublished_files(created_files).await;
@@ -1510,6 +1756,11 @@ impl TableCommit {
         Ok(CommitAttemptResult::Retry(Box::new(RetryState {
             latest_snapshot: latest_snapshot.clone(),
             base_data_files: resolved.base_data_files.take(),
+            manifest_merge_result: if publication_error.is_none() {
+                manifest_merge_result
+            } else {
+                None
+            },
             publication_error,
         })))
     }
@@ -1518,9 +1769,14 @@ impl TableCommit {
         &self,
         resolved: &mut ResolvedCommit,
         latest_snapshot: &Option<Snapshot>,
+        retry_state: Option<&RetryState>,
         commit_identifier: i64,
         created_files: &mut Vec<String>,
-    ) -> Result<(Snapshot, Vec<PartitionStatistics>)> {
+    ) -> Result<(
+        Snapshot,
+        Vec<PartitionStatistics>,
+        Option<manifest_merger::ManifestMergeResult>,
+    )> {
         let new_snapshot_id = latest_snapshot.as_ref().map(|s| s.id() + 1).unwrap_or(1);
         let previous_next_row_id = latest_snapshot.as_ref().and_then(Snapshot::next_row_id);
 
@@ -1659,9 +1915,11 @@ impl TableCommit {
                 )
             };
 
-        // Read existing manifests (base + delta from previous snapshot) and write base manifest list
+        // Read existing manifests (base + delta from previous snapshot), apply
+        // Java-aligned minor/full manifest compaction (or retry reuse), and
+        // write the base manifest list.
         let mut total_record_count: i64 = 0;
-        let existing_manifest_files = if let Some(snap) = latest_snapshot {
+        let merge_before_manifests = if let Some(snap) = latest_snapshot {
             if let Some(prev) = snap.total_record_count() {
                 total_record_count += prev;
             }
@@ -1673,11 +1931,46 @@ impl TableCommit {
             vec![]
         };
 
+        let skip_for_write_only = self.write_only && self.manifest_merge_skip_on_write_only;
+        let reused = if skip_for_write_only {
+            None
+        } else {
+            manifest_merger::try_reuse_manifest_merge_result(
+                retry_state.and_then(|state| state.manifest_merge_result.as_ref()),
+                &merge_before_manifests,
+            )
+        };
+        let skip_manifest_merge =
+            skip_for_write_only || (reused.is_none() && retry_state.is_some());
+        let merge_after_manifests = if let Some(reused_manifests) = reused {
+            reused_manifests
+        } else if skip_manifest_merge {
+            merge_before_manifests.clone()
+        } else {
+            manifest_merger::merge(
+                self,
+                merge_before_manifests.clone(),
+                manifest_merger::ManifestMergeOptions {
+                    target_size: self.manifest_target_size,
+                    merge_min_count: self.manifest_merge_min_count,
+                    full_compaction_threshold_size: self.manifest_full_compaction_threshold_size,
+                    read_parallelism: self.manifest_read_parallelism,
+                },
+                created_files,
+            )
+            .await?
+        };
+        let manifest_merge_result =
+            (!skip_manifest_merge).then_some(manifest_merger::ManifestMergeResult {
+                merge_before: merge_before_manifests,
+                merge_after: merge_after_manifests.clone(),
+            });
+
         created_files.push(base_manifest_list_path.clone());
         let base_manifest_list_size = ManifestList::write_with_size(
             file_io,
             &base_manifest_list_path,
-            &existing_manifest_files,
+            &merge_after_manifests,
             &self.manifest_compression,
         )
         .await?;
@@ -1737,7 +2030,7 @@ impl TableCommit {
 
         let statistics = self.generate_partition_statistics(&resolved.entries)?;
 
-        Ok((snapshot, statistics))
+        Ok((snapshot, statistics, manifest_merge_result))
     }
 
     async fn latest_schema_id(&self) -> Result<i64> {
@@ -1939,13 +2232,15 @@ impl TableCommit {
         let mut all_entries_have_row_id = !entries.is_empty();
         let mut total_buckets: Option<i32> = None;
         let mut total_buckets_known = true;
-        let mut schema_id = self.table.schema().id();
+        let mut schema_id: Option<i64> = None;
         for entry in entries {
             match entry.kind() {
                 FileKind::Add => added_file_count += 1,
                 FileKind::Delete => deleted_file_count += 1,
             }
-            schema_id = schema_id.max(entry.file().schema_id);
+            schema_id = Some(schema_id.map_or(entry.file().schema_id, |cur| {
+                cur.max(entry.file().schema_id)
+            }));
             let b = entry.bucket();
             let candidate = entry.total_buckets();
             if candidate <= 0 || total_buckets.is_some_and(|value| value != candidate) {
@@ -1971,6 +2266,7 @@ impl TableCommit {
         }
 
         let partition_stats = self.compute_partition_stats(entries)?;
+        let schema_id = schema_id.unwrap_or_else(|| self.table.schema().id());
 
         Ok(ManifestFileMeta::new(
             file_name.to_string(),
@@ -4203,6 +4499,7 @@ struct CommitRetries {
 struct RetryState {
     latest_snapshot: Option<Snapshot>,
     base_data_files: Option<Vec<ManifestEntry>>,
+    manifest_merge_result: Option<manifest_merger::ManifestMergeResult>,
     publication_error: Option<crate::Error>,
 }
 
