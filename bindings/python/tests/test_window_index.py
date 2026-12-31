@@ -127,3 +127,21 @@ def test_window_index_restores_executable_schedule(dtype):
     assert restored.select([1, 2], [-1, 0]).row_ids.to_pylist() == [1, 3, 0]
     bare = WindowIndex(index.row_ids, index.groups["start"])
     assert pickle.loads(pickle.dumps(bare)).select([2], [-1]).row_ids.to_pylist() == [0]
+
+
+@pytest.mark.parametrize("groups", [
+    pa.nulls(2),
+    pa.DictionaryArray.from_arrays(pa.array([0, 1]), pa.array(["a", None])),
+])
+def test_reject_logical_null_group_keys(groups):
+    batch = pa.record_batch([groups, [1, 2], [0, 1]], names=["group", "step", "_ROW_ID"])
+    with pytest.raises(ValueError, match="non-null"):
+        WindowIndex.plan(batch, (0, 0))
+
+
+def test_sliced_struct_group_keys():
+    groups = pa.array([{"key": {"v": v}} for v in [0, 9, 7, 7, 9]]).slice(1, 3)
+    batch = pa.record_batch([groups, [0, 1, 0], [2, 1, 0]], names=["group", "step", "_ROW_ID"])
+    index = WindowIndex.plan(batch, (0, 1))
+    assert index.groups["key"].to_pylist() == [{"key": {"v": 7}}, {"key": {"v": 9}}]
+    assert index.row_ids.to_pylist() == [0, 1, 2]

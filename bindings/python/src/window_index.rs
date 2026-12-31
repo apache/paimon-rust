@@ -20,13 +20,13 @@ use std::collections::HashMap;
 use arrow::array::{Array, BooleanBuilder, FixedSizeListBuilder, Int64Array, Int64Builder};
 use arrow::array::{ArrayRef, AsArray};
 use arrow::datatypes::{Int64Type, UInt64Type};
-use arrow::pyarrow::{FromPyArrow, ToPyArrow};
+use arrow::pyarrow::ToPyArrow;
 use arrow::record_batch::RecordBatch;
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-use crate::arrow_input::array_from_pyarrow;
+use crate::arrow_input::{array_from_pyarrow, batch_from_pyarrow};
 
 /// The two arrays are shared across all batches of a contiguous-window dataset.
 #[pyclass(module = "pypaimon_rust.data", frozen)]
@@ -59,6 +59,13 @@ fn invalid(error: impl ToString) -> PyErr {
     PyValueError::new_err(error.to_string())
 }
 
+// Arrow lexsort produces UInt32 indices. Check before inspecting or sorting columns.
+fn check_sort_size(rows: usize) -> PyResult<()> {
+    u32::try_from(rows)
+        .map(|_| ())
+        .map_err(|_| invalid("Too many rows for Arrow window sorting"))
+}
+
 fn plan_windows(
     input: RecordBatch,
     bounds: (i64, i64),
@@ -71,8 +78,9 @@ fn plan_windows(
     use arrow::util::display::array_value_to_string;
     use std::collections::HashSet;
 
+    check_sort_size(input.num_rows())?;
     if input.num_columns() != 3
-        || input.columns().iter().any(|a| a.null_count() != 0)
+        || input.columns().iter().any(|a| a.logical_null_count() != 0)
         || !input.column(1).data_type().is_integer()
         || input.column(2).data_type() != &DataType::Int64
     {
@@ -216,7 +224,7 @@ impl WindowIndex {
         boundary: &str,
         anchor_row_ids: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let batch = RecordBatch::from_pyarrow_bound(index)?;
+        let batch = batch_from_pyarrow(index)?;
         let selected = anchor_row_ids.map(int64_array).transpose()?;
         let (ids, groups, anchors) =
             py.detach(|| plan_windows(batch, bounds, stride, boundary, selected))?;
@@ -353,5 +361,15 @@ impl WindowIndex {
             indices: indices.to_data().to_pyarrow(py)?.unbind(),
             is_pad: is_pad.to_data().to_pyarrow(py)?.unbind(),
         })
+    }
+}
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod tests {
+    #[test]
+    fn check_arrow_sort_index_width() {
+        let max = u32::MAX as usize;
+        assert!(super::check_sort_size(max).is_ok());
+        assert!(super::check_sort_size(max + 1).is_err());
     }
 }
