@@ -60,6 +60,7 @@ mod variant;
 mod vector_search;
 mod video;
 mod vindex;
+mod window_index;
 mod write;
 mod write_routing;
 // ---- #285: observability ----

@@ -23,6 +23,33 @@ from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
 
+class WindowIndex:
+    """Row IDs in group order, with the absolute position of each group's first row."""
+    def __init__(self, row_ids: pyarrow.Int64Array, group_starts: pyarrow.Int64Array) -> None: ...
+    def select(
+        self, anchors: Sequence[int], offsets: Sequence[int], *, padding: str = "edge"
+    ) -> "WindowSelection":
+        """Apply offsets to absolute anchor positions without crossing group boundaries.
+
+        Out-of-bounds offsets repeat the endpoint for "edge" or yield null indices for "constant".
+        """
+        ...
+
+class WindowSelection:
+    """One fixed-size list per anchor, preserving offset order and duplicates."""
+    @property
+    def row_ids(self) -> pyarrow.Int64Array:
+        """Distinct IDs to read in first-seen order."""
+        ...
+    @property
+    def indices(self) -> pyarrow.FixedSizeListArray:
+        """Positions in row_ids, with nulls for constant padding."""
+        ...
+    @property
+    def is_pad(self) -> pyarrow.FixedSizeListArray:
+        """True for each out-of-bounds offset, including repeated endpoints."""
+        ...
+
 def rebatch(batches: Iterable[pyarrow.RecordBatch], batch_size: int) -> Iterator[pyarrow.RecordBatch]:
     """Preserve row order and emit up to batch_size rows, respecting Arrow offset limits."""
     ...
