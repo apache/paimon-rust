@@ -1514,7 +1514,7 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
 
     window = table.copy({"incremental-between": "1,2", "read.batch-size": "7"})
     view = window._with_snapshot_schema(snapshot)
-    assert view.schema().options() == window.schema().options()
+    assert view.schema().options == window.schema().options
     assert view.schema().fields[0].name == "id"
     assert window.schema().fields[0].name == "renamed"
     read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
@@ -1522,9 +1522,9 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
 
     selected = historical.copy_with_latest_schema()
     assert selected._with_snapshot_schema(snapshot).resolve_snapshot().id == 1
-    metadata = json.loads(snapshot._to_json())
+    metadata = snapshot.to_dict()
     metadata["deltaManifestList"] = "different-list"
-    other = type(snapshot)._from_json(json.dumps(metadata))
+    other = type(snapshot).from_dict(metadata)
     assert selected._with_snapshot_schema(other).resolve_snapshot().id == 2
 
     for selected in (
@@ -1532,7 +1532,7 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
         table.copy({"scan.snapshot-id": "2"}),
     ):
         view = selected._with_snapshot_schema(snapshot)
-        assert "scan.snapshot-id" not in view.schema().options()
+        assert "scan.snapshot-id" not in view.schema().options
         read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
         assert read.new_scan().plan().snapshot_id() == 1
         assert selected.resolve_snapshot().id == 2
@@ -1558,7 +1558,7 @@ def test_captured_snapshot_only_removes_point_selectors(branch_tables):
     ):
         source = main.copy_without_time_travel({"scan.snapshot-id": "2", **window})
         view = source._with_snapshot_schema(snapshot)
-        assert view.schema().options() == {**main.schema().options(), **window}
+        assert view.schema().options == {**main.schema().options, **window}
         read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
         assert read.new_scan().plan().snapshot_id() == 1
 
@@ -1568,7 +1568,7 @@ def test_captured_snapshot_only_removes_point_selectors(branch_tables):
         ("from-timestamp", "scan.timestamp-millis"),
     ):
         source = main.copy_without_time_travel({"scan.mode": mode, key: "2"})
-        assert source._with_snapshot_schema(snapshot).schema().options() == main.schema().options()
+        assert source._with_snapshot_schema(snapshot).schema().options == main.schema().options
 
     invalid = main.copy_without_time_travel({"scan.snapshot-id": "2", "scan.mode": "unknown"})
     view = invalid._with_snapshot_schema(snapshot)
@@ -1661,7 +1661,7 @@ def test_file_store_paths_use_partition_values_and_serialized_rows(tmp_path):
               'index-file-in-data-file-dir'='true')""")
     ctx.sql("INSERT INTO paimon.default.t VALUES (1, 'a/b')")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
-    [entry] = table.read_snapshot_entries(table.latest_snapshot())
+    split, = table.new_read_builder().new_scan().plan().splits()
     paths = table.path_factory()
     assert type(paths) is FileStorePathFactory
     assert paths.index_file_in_data_file_dir
@@ -1673,7 +1673,7 @@ def test_file_store_paths_use_partition_values_and_serialized_rows(tmp_path):
     assert paths.statistics_path() == root + "/statistics"
     assert paths.data_file_path() == root + "/data"
     parent = root + "/data/pt=a%2Fb/bucket-0"
-    for partition in (("a/b",), ["a/b"], entry.partition):
+    for partition in (("a/b",), ["a/b"], split.partition_bytes()):
         assert table.partition_spec(partition) == [("pt", "a/b")]
         assert paths.partition_spec(partition) == {"pt": "a/b"}
         assert paths.relative_bucket_path(partition, 0) == "data/pt=a%2Fb/bucket-0"
