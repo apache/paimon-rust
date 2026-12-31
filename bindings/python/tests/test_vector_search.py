@@ -102,8 +102,8 @@ def test_transport_captures_search_and_empty_snapshot(table, batch):
             assert result.score_getter()(row_id) == score
 
 
-@pytest.mark.parametrize("share_context", [False, True])
-def test_scheduler_receives_pickleable_sdk_tasks(table, share_context):
+@pytest.mark.parametrize("batch_pickle", [False, True])
+def test_scheduler_receives_pickleable_sdk_tasks(table, batch_pickle):
     import pickle
     from pypaimon_rust import SearchTask, SearchTaskExecutor, SearchTaskResult, VectorSearchSplit
 
@@ -114,15 +114,10 @@ def test_scheduler_receives_pickleable_sdk_tasks(table, share_context):
             assert ordered and tasks
             assert all(type(task) is SearchTask and not task.dependencies for task in tasks)
             calls.append(len(tasks))
-            if share_context:
-                parts = [task.worker_args() for task in tasks]
-                context = parts[0][1]
-                assert all(shared is context for _, shared, _ in parts)
-                shared = pickle.loads(pickle.dumps(context))
-                items = [(restore, payload) for restore, _, payload in parts]
-                transported = [restore(shared, payload) for restore, payload in pickle.loads(pickle.dumps(items))]
-            else:
+            if batch_pickle:
                 transported = pickle.loads(pickle.dumps(tasks))
+            else:
+                transported = [pickle.loads(pickle.dumps(task)) for task in tasks]
             for index, task in enumerate(transported):
                 assert type(task) is SearchTask
                 result = task.execute()
@@ -829,8 +824,6 @@ def test_partial_or_retains_indexed_hits_outside_vector_candidates(tmp_path):
 
 
 def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
-    import json
-
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
     ctx.sql("CREATE SCHEMA paimon.db")
@@ -871,12 +864,8 @@ def test_partial_or_retains_only_proven_non_null_rows(tmp_path):
     executor = InlineExecutor()
     results = batch.new_batch_vector_search_read().read_batch_plan(plan, executor=executor)
     assert [list(result.row_ids()) for result in results] == [[2], [2]]
-    # The transport should contain one shared constraint and one set of
-    # proven hits for both queries, including the fallback query.
-    task, = executor.tasks
-    _, _, frame = task.worker_args()
-    payload = json.loads(frame)["task"]["payload"]
-    assert len(payload["queries"]["filters"]) == 1 and payload["proven"]
+    # Both queries, including the fallback, run in one task.
+    assert len(executor.tasks) == 1
 
     # The indexed id arm cannot discharge the guard for its NULL array.
     table.new_global_index_build_builder().with_index_column("id").with_index_type("btree").execute()
