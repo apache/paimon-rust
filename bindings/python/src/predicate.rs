@@ -565,7 +565,7 @@ fn parse_predicate(
 
     match method.as_str() {
         "alwaysTrue" | "alwaysFalse" => {
-            if let Some(field) = node.get_item("field")? {
+            if let Some(field) = node.get_item("field")?.filter(|field| !field.is_none()) {
                 validate_field(source, &field.extract::<String>()?)?;
             }
             ensure_no_literals(&method, node.get_item("literals")?)?;

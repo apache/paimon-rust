@@ -760,6 +760,13 @@ def test_indexed_partition_filter_uses_table_field_positions(table, mode, batch)
         assert rows.column('id').to_pylist() == [3]
 
 
+def test_constant_filters_without_a_field(table):
+    search = _single(table).with_filter({'method': 'alwaysTrue', 'field': None})
+    assert len(search.execute()) == 3
+    search.with_partition_filter({'method': 'alwaysFalse', 'field': None})
+    assert len(search.execute()) == 0
+
+
 @pytest.mark.parametrize('batch', [False, True])
 def test_partition_filter_rejects_data_fields(table, batch):
     builder = table.new_batch_vector_search_builder() if batch else table.new_vector_search_builder()
