@@ -51,6 +51,7 @@ pub(crate) mod blob_descriptors;
 mod plan_distribution;
 pub(crate) mod plan_summary;
 mod range_distribution;
+pub(crate) use range_distribution::PyRangeGroup;
 
 struct PyReadProjection<'a> {
     columns: &'a Option<Vec<String>>,
@@ -1900,15 +1901,16 @@ impl PyPlan {
         })
     }
 
-    /// Co-partition live plans on comparable columns using their manifest bounds.
-    #[staticmethod]
+    /// Split two live plans into matching half-open ranges on their join keys.
     fn group_by_range(
+        &self,
         py: Python<'_>,
-        inputs: Vec<(PyRef<'_, Self>, String)>,
+        right: &Self,
+        left_key: &str,
+        right_key: &str,
         count: usize,
-    ) -> PyResult<Vec<range_distribution::Group>> {
-        let plans: Vec<_> = inputs.iter().map(|(p, c)| (&**p, c.as_str())).collect();
-        range_distribution::group(py, &plans, count)
+    ) -> PyResult<Vec<PyRangeGroup>> {
+        range_distribution::group(py, self, right, left_key, right_key, count)
     }
 
     /// Return the inclusive (min, max) for each split in plan order, or None if unknown.

@@ -28,7 +28,7 @@ pub use manifest::{
 };
 
 mod range_distribution;
-pub use range_distribution::{group_by_range, RangeDistribution};
+pub use range_distribution::{group_by_range, RangeGroup, RangeInput};
 
 mod split_output;
 pub use split_output::{split_output_requirements, SplitOutputRequirements};

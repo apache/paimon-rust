@@ -215,14 +215,24 @@ class PlanSummary:
     @property
     def has_auth(self) -> bool: ...
 
+class RangeGroup:
+    """Candidate plans for [lower, upper). None denotes an unbounded end."""
+    @property
+    def lower(self) -> Optional[Any]: ...
+    @property
+    def upper(self) -> Optional[Any]: ...
+    @property
+    def left(self) -> "Plan": ...
+    @property
+    def right(self) -> "Plan": ...
+
 class Plan:
     """A captured scan. Slices and worker plans retain the original planning
     counters and snapshot, with output totals for the selected splits.
     """
 
-    @staticmethod
-    def group_by_range(inputs: Sequence[Tuple["Plan", str]], count: int) -> List[Tuple[Optional[Any], Optional[Any], List["Plan"]]]:
-        """Half-open key intervals and one captured subplan per input, in input order."""
+    def group_by_range(self, right: "Plan", left_key: str, right_key: str, count: int) -> List[RangeGroup]:
+        """Partition both scans on the same half-open key ranges."""
         ...
     def split_min_max(self, column: str) -> List[Optional[Tuple[Any, Any]]]:
         """Return (min, max) in split order, or None for unknown values. Requires a live scan plan."""

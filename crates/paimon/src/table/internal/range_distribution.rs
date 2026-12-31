@@ -16,7 +16,7 @@
 // under the License.
 
 use super::split_min_max;
-use crate::spec::Datum;
+use crate::spec::{DataType, Datum};
 use crate::table::{Plan, Table};
 use crate::{Error, Result};
 use std::ops::RangeInclusive;
@@ -31,14 +31,10 @@ fn span(bounds: &Bounds, cuts: &[Datum]) -> RangeInclusive<usize> {
     }
 }
 
-fn cuts(
-    plans: &[(&Table, &Plan, &str)],
-    bounds: &[Vec<Bounds>],
-    mut count: usize,
-) -> Result<Vec<Datum>> {
+fn cuts(sides: [(&Plan, &[Bounds]); 2], mut count: usize) -> Result<Vec<Datum>> {
     let mut points = Vec::new();
     let mut costs = Vec::new();
-    for ((_, plan, _), side) in plans.iter().zip(bounds) {
+    for (plan, side) in sides {
         for (split, pair) in plan.splits().iter().zip(side) {
             costs.push((pair, u128::from(split.total_size())));
             if let Some((lo, hi)) = pair {
@@ -63,7 +59,8 @@ fn cuts(
         let mut weight = 0;
         for &(point, rows) in &points {
             weight += rows;
-            if weight * count as u128 >= total * (selected.len() + 1) as u128
+            if point > points[0].0
+                && weight * count as u128 >= total * (selected.len() + 1) as u128
                 && selected.last().is_none_or(|last| point > last)
             {
                 selected.push(point.clone());
@@ -88,42 +85,86 @@ fn cuts(
     Ok(vec![])
 }
 
-/// Row-weighted cut points and one plan per input for each half-open range.
-/// Unknown bounds must reach every range. Consumers clip rows at the cuts.
-pub struct RangeDistribution {
-    pub cuts: Vec<Datum>,
-    pub groups: Vec<Vec<Plan>>,
+/// A captured scan and the column used to partition it.
+pub struct RangeInput<'a> {
+    pub table: &'a Table,
+    pub plan: &'a Plan,
+    pub key: &'a str,
 }
 
-/// Distribute already captured plans without re-planning or opening data files.
-pub async fn group_by_range(
-    inputs: &[(&Table, &Plan, &str)],
-    count: usize,
-) -> Result<RangeDistribution> {
-    if count == 0 || inputs.is_empty() {
-        return Err(Error::DataInvalid {
-            message: "Expected plans and a positive range count".into(),
-            source: None,
-        });
+impl RangeInput<'_> {
+    fn key_type(&self) -> Result<&DataType> {
+        self.table
+            .schema()
+            .fields()
+            .iter()
+            .find(|field| field.name() == self.key)
+            .map(|field| field.data_type())
+            .ok_or_else(|| Error::DataInvalid {
+                message: format!("Unknown column '{}'", self.key),
+                source: None,
+            })
     }
-    let mut bounds = Vec::with_capacity(inputs.len());
-    for (table, plan, column) in inputs {
-        bounds.push(split_min_max(table, plan, column).await?);
-    }
-    let cuts = cuts(inputs, &bounds, count)?;
-    let mut groups = vec![Vec::new(); cuts.len() + 1];
-    for ((_, plan, _), side) in inputs.iter().zip(&bounds) {
-        let mut buckets = vec![vec![]; groups.len()];
-        for (split, pair) in plan.splits().iter().zip(side) {
-            for idx in span(pair, &cuts) {
+
+    fn distribute(&self, bounds: &[Bounds], cuts: &[Datum]) -> Vec<Plan> {
+        let mut buckets = vec![vec![]; cuts.len() + 1];
+        for (split, pair) in self.plan.splits().iter().zip(bounds) {
+            for idx in span(pair, cuts) {
                 buckets[idx].push(split.clone());
             }
         }
-        for (group, splits) in groups.iter_mut().zip(buckets) {
-            group.push(plan.with_splits(splits));
-        }
+        buckets
+            .into_iter()
+            .map(|splits| self.plan.with_splits(splits))
+            .collect()
     }
-    Ok(RangeDistribution { cuts, groups })
+}
+
+/// The two candidate plans for one half-open interval [lower, upper).
+pub struct RangeGroup {
+    pub lower: Option<Datum>,
+    pub upper: Option<Datum>,
+    pub left: Plan,
+    pub right: Plan,
+}
+
+/// Partition two captured scans on the same boundaries, without opening data files.
+pub async fn group_by_range(
+    left: RangeInput<'_>,
+    right: RangeInput<'_>,
+    count: usize,
+) -> Result<Vec<RangeGroup>> {
+    if count == 0 {
+        return Err(Error::DataInvalid {
+            message: "Expected a positive range count".into(),
+            source: None,
+        });
+    }
+    if !left.key_type()?.equals_ignore_nullable(right.key_type()?) {
+        return Err(Error::DataInvalid {
+            message: "Range columns must have the same type".into(),
+            source: None,
+        });
+    }
+    let lhs = split_min_max(left.table, left.plan, left.key).await?;
+    let rhs = split_min_max(right.table, right.plan, right.key).await?;
+    let cuts = cuts([(left.plan, &lhs), (right.plan, &rhs)], count)?;
+    let left = left.distribute(&lhs, &cuts);
+    let right = right.distribute(&rhs, &cuts);
+    Ok(left
+        .into_iter()
+        .zip(right)
+        .enumerate()
+        .map(|(index, (left, right))| {
+            let upper = cuts.get(index).cloned();
+            RangeGroup {
+                lower: index.checked_sub(1).map(|i| cuts[i].clone()),
+                upper,
+                left,
+                right,
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]

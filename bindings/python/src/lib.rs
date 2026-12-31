@@ -141,6 +141,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PyTableScan>()?;
     m.add_class::<read::PyStreamTableScan>()?;
     m.add_class::<read::PyPlan>()?;
+    m.add_class::<read::PyRangeGroup>()?;
     m.add_class::<read::plan_summary::PyPlanSummary>()?;
     m.add_class::<read::PyRowIdPlan>()?;
     m.add_class::<read::PyRowIdReadIndex>()?;

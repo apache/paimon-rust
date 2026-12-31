@@ -16,55 +16,66 @@
 // under the License.
 
 use super::{plan_summary::bound_value, PyPlan};
+use paimon::table::internal::{group_by_range, RangeInput};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-pub(super) type Group = (Option<Py<PyAny>>, Option<Py<PyAny>>, Vec<PyPlan>);
+#[pyclass(name = "RangeGroup", module = "pypaimon_rust", frozen, get_all)]
+pub(crate) struct PyRangeGroup {
+    lower: Option<Py<PyAny>>,
+    upper: Option<Py<PyAny>>,
+    left: Py<PyPlan>,
+    right: Py<PyPlan>,
+}
+
+fn input<'a>(plan: &'a PyPlan, key: &'a str) -> PyResult<RangeInput<'a>> {
+    let table = plan
+        .table
+        .as_deref()
+        .ok_or_else(|| PyValueError::new_err("group_by_range requires live scan plans"))?;
+    Ok(RangeInput {
+        table,
+        plan: &plan.inner,
+        key,
+    })
+}
 
 pub(super) fn group(
     py: Python<'_>,
-    plans: &[(&PyPlan, &str)],
+    left: &PyPlan,
+    right: &PyPlan,
+    left_key: &str,
+    right_key: &str,
     count: usize,
-) -> PyResult<Vec<Group>> {
-    let inputs = plans
-        .iter()
-        .map(|(plan, column)| {
-            let table = plan
-                .table
-                .as_deref()
-                .ok_or_else(|| PyValueError::new_err("group_by_range requires live scan plans"))?;
-            Ok((table, &plan.inner, *column))
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let distribution =
-        crate::catalog::execute(py, paimon::table::internal::group_by_range(&inputs, count))?;
-    let mut edges = vec![None];
-    for cut in distribution.cuts {
-        let Some(value) = bound_value(py, cut)? else {
-            // Python cannot clip rows at this cut. Keep each input exactly once.
-            let originals = plans
-                .iter()
-                .map(|(p, _)| p.derived(p.inner.clone()))
-                .collect();
-            return Ok(vec![(None, None, originals)]);
+) -> PyResult<Vec<PyRangeGroup>> {
+    let groups = crate::catalog::execute(
+        py,
+        group_by_range(input(left, left_key)?, input(right, right_key)?, count),
+    )?;
+    let mut output = Vec::with_capacity(groups.len());
+    let mut lower = None;
+    for group in groups {
+        let upper = if let Some(cut) = group.upper {
+            let Some(value) = bound_value(py, cut)? else {
+                // Clipping requires a representable cut. Keep both inputs exactly once.
+                return Ok(vec![PyRangeGroup {
+                    lower: None,
+                    upper: None,
+                    left: Py::new(py, left.derived(left.inner.clone()))?,
+                    right: Py::new(py, right.derived(right.inner.clone()))?,
+                }]);
+            };
+            Some(value)
+        } else {
+            None
         };
-        edges.push(Some(value));
+        output.push(PyRangeGroup {
+            lower,
+            upper: upper.as_ref().map(|v| v.clone().unbind()),
+            left: Py::new(py, left.derived(group.left))?,
+            right: Py::new(py, right.derived(group.right))?,
+        });
+        lower = upper.map(Bound::unbind);
     }
-    edges.push(None);
-    Ok(edges
-        .windows(2)
-        .zip(distribution.groups)
-        .map(|(pair, group)| {
-            let sides = plans
-                .iter()
-                .zip(group)
-                .map(|((p, _), side)| p.derived(side))
-                .collect();
-            (
-                pair[0].as_ref().map(|x| x.clone().unbind()),
-                pair[1].as_ref().map(|x| x.clone().unbind()),
-                sides,
-            )
-        })
-        .collect())
+    Ok(output)
 }
