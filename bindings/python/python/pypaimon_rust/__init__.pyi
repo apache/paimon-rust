@@ -743,6 +743,7 @@ class TableRead:
         ...
     def preload_blob_descriptors(self, index: RowIdReadIndex, max_bytes: int) -> pyarrow.Table:
         """Cache projected scalars and one managed BLOB as a nullable struct of file, offset and length.
+        Requires unrestricted splits without row ranges or deletions.
         File paths are dictionary encoded. Raises MemoryError if projected metadata exceeds max_bytes.
         """
         ...
