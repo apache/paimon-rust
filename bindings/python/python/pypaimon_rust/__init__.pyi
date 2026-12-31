@@ -108,9 +108,9 @@ class TableSchema:
     def comment(self) -> Optional[str]: ...
 
 class SplitFile:
+    """A physical data file referenced by a split."""
     @property
     def file_format(self) -> Optional[str]: ...
-    """A physical data file referenced by a split."""
     @property
     def path(self) -> str: ...
     @property
@@ -152,8 +152,8 @@ class Split:
     def deserialize(state: bytes, *, schema: Optional[TableSchema] = None) -> "Split":
         """Decode a Java SplitSerializer v1 frame. Supply the source schema for partition and file fields."""
         ...
-    def convert_to_raw_files(self, schema: TableSchema, columns: Optional[List[str]] = None) -> Optional[List[SplitFile]]:
-        """Return independently readable files, or None if a Paimon reader is required."""
+    def convert_to_raw_files(self) -> Optional[List[SplitFile]]:
+        """Return the physical files for a raw-convertible split, without applying a projection."""
         ...
     def files(self) -> List[SplitFile]:
         """Data files in read order, with resolved paths and physical sizes in bytes."""
@@ -749,6 +749,9 @@ class RecordBatchReader:
         ...
 
 class TableRead:
+    def raw_files(self, split: Split) -> Optional[List[SplitFile]]:
+        """Return complete files covering this projection by name, or None if table processing is required."""
+        ...
     def read_row_ids(self, index: RowIdReadIndex, row_ids: pyarrow.Int64Array, *,
                      parallelism: Optional[int] = None, blob_parallelism: Optional[int] = None) -> RecordBatchReader:
         """Materialize rows in request order, including duplicates. Project _ROW_ID.

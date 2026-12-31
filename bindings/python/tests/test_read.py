@@ -2159,10 +2159,13 @@ def test_preload_managed_blob_descriptors(tmp_path):
     builder = table.new_read_builder().with_projection(["payload", "caption", "_ROW_ID"])
     splits = builder.new_scan().plan().splits()[::-1]
     assert len(splits) == 2
+    all_columns = table.new_read_builder().new_read()
+    blob = table.new_read_builder().with_projection(["payload"]).new_read()
+    scalars = table.new_read_builder().with_projection(["id", "caption"]).new_read()
     for split in splits:
-        assert split.convert_to_raw_files(table.schema()) is None
-        assert split.convert_to_raw_files(table.schema(), ["payload"]) is None
-        files = split.convert_to_raw_files(table.schema(), ["id", "caption"])
+        assert all_columns.raw_files(split) is None
+        assert blob.raw_files(split) is None
+        files = scalars.raw_files(split)
         assert len(files) == 1 and files[0].file_format == "parquet"
     index = RowIdReadIndex(splits)
     read = builder.new_read()
@@ -3687,13 +3690,15 @@ def test_split_raw_files_use_physical_format_and_projection(tmp_path):
         writer = write.new_write()
         writer.write_arrow(pa.record_batch([pa.array([i], pa.int32())], names=["id"]))
         write.new_commit().commit(writer.prepare_commit())
-    schema = table.schema()
     plan = table.new_read_builder().new_scan().plan()
-    files = [f for s in plan.splits() for f in s.convert_to_raw_files(schema, ["id"])]
+    read = table.new_read_builder().with_projection(["id"]).new_read()
+    files = [f for s in plan.splits() for f in s.convert_to_raw_files()]
+    assert [f.path for f in files] == [f.path for s in plan.splits() for f in read.raw_files(s)]
     assert sorted(f.file_format for f in files) == ["orc", "parquet"]
-    assert all(s.convert_to_raw_files(schema, ["_ROW_ID"]) is None for s in plan.splits())
+    row_ids = table.new_read_builder().with_projection(["_ROW_ID"]).new_read()
+    assert all(row_ids.raw_files(s) is None for s in plan.splits())
     limited = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan()
-    assert limited and all(s.convert_to_raw_files(schema) is None for s in limited.splits())
+    assert limited and all(read.raw_files(s) is None for s in limited.splits())
 
 
 def test_raw_files_check_write_columns_after_projection_pruning(tmp_path):
@@ -3710,5 +3715,29 @@ def test_raw_files_check_write_columns_after_projection_pruning(tmp_path):
     write.new_commit().commit(writer.prepare_commit())
     plan = table.new_read_builder().with_projection(["id"]).new_scan().plan()
     split, = plan.splits()
-    assert split.convert_to_raw_files(table.schema(), ["name"]) is None
-    assert len(split.convert_to_raw_files(table.schema(), ["id"])) == 1
+    assert table.new_read_builder().with_projection(["name"]).new_read().raw_files(split) is None
+    assert len(table.new_read_builder().with_projection(["id"]).new_read().raw_files(split)) == 1
+
+
+def test_raw_file_projection_reuses_schema_but_checks_each_split(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    names = [f"col_{i}" for i in range(256)]
+    columns = ", ".join(f"{name} INT" for name in names)
+    ctx.sql(f"""CREATE TABLE paimon.db.wide ({columns}) WITH (
+        'row-tracking.enabled' = 'true', 'write-only' = 'true', 'file.format' = 'parquet')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.wide")
+    write = table.new_batch_write_builder()
+    writer = write.new_write()
+    writer.write_arrow(pa.record_batch([pa.array([1, 2], pa.int32())] * len(names), names=names))
+    write.new_commit().commit(writer.prepare_commit())
+    split, = table.new_read_builder().new_scan().plan().splits()
+    selected, = table.new_read_builder().with_row_ranges([(1, 1)]).new_scan().plan().splits()
+    reader = table.new_read_builder().with_projection(names[::-1]).new_read()
+    for source in (split, selected, split):
+        files = reader.raw_files(source)
+        if source is selected:
+            assert files is None
+        else:
+            assert [f.path for f in files] == [f.path for f in source.files()]

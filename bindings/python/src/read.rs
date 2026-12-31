@@ -629,6 +629,7 @@ impl PyReadBuilder {
 
     fn new_read(&self) -> PyTableRead {
         PyTableRead {
+            raw_projection: Mutex::new(None),
             update_read: self.update_read,
             full_scan: self.full_scan,
             table: Arc::clone(&self.table),
@@ -1386,6 +1387,7 @@ impl PyScanStats {
 
 #[pyclass(name = "TableRead", module = "pypaimon_rust")]
 pub struct PyTableRead {
+    raw_projection: Mutex<Option<paimon::table::internal::RawFileProjection>>,
     full_scan: bool,
     snapshot: Option<ReadSnapshot>,
     update_read: bool,
@@ -1563,6 +1565,35 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
+    /// Complete files for an external reader that binds columns by name.
+    /// Cache schema compatibility for this projection, never the split decision.
+    fn raw_files(&self, split: &PySplit) -> PyResult<Option<Vec<PySplitFile>>> {
+        if self.include_row_kind
+            || self.update_read
+            || self.filter.is_some()
+            || self.limit.is_some()
+        {
+            return Ok(None);
+        }
+        let mut cached = self
+            .raw_projection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let projection = match cached.as_mut() {
+            Some(projection) => projection,
+            None => cached.insert(paimon::table::internal::RawFileProjection::new(
+                self.table.schema(),
+                self.configured_read()?.read_type(),
+            )),
+        };
+        Ok(projection.files(&split.inner).map(|files| {
+            files
+                .into_iter()
+                .map(|file| split.split_file(file))
+                .collect()
+        }))
+    }
+
     /// Read projected scalars and dictionary-encoded managed BLOB locations in index order.
     fn preload_blob_descriptors(
         &self,
@@ -2682,24 +2713,9 @@ impl PySplit {
             .collect()
     }
 
-    /// Only return files that independently cover the requested projection.
-    #[pyo3(signature=(schema,columns=None))]
-    fn convert_to_raw_files(
-        &self,
-        schema: &crate::schema::PyTableSchema,
-        columns: Option<Vec<String>>,
-    ) -> Option<Vec<PySplitFile>> {
-        paimon::table::internal::convert_to_raw_files(
-            &self.inner,
-            &schema.inner,
-            columns.as_deref(),
-        )
-        .map(|files| {
-            files
-                .into_iter()
-                .map(|file| self.split_file(file))
-                .collect()
-        })
+    /// Physical conversion only. Use TableRead.raw_files to check a projection.
+    fn convert_to_raw_files(&self) -> Option<Vec<PySplitFile>> {
+        self.inner.convert_to_raw_files().map(|_| self.files())
     }
 
     /// Sum of known data file sizes in bytes, including whole files for row selections.

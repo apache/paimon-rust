@@ -28,7 +28,7 @@ pub use manifest::{
 };
 
 mod raw_files;
-pub use raw_files::convert_to_raw_files;
+pub use raw_files::RawFileProjection;
 
 /// Physical format of a file before external path resolution.
 pub fn raw_file_format(file: &crate::spec::DataFileMeta) -> Option<&str> {
