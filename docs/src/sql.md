@@ -839,6 +839,10 @@ SELECT
 
 `schema_of_variant` returns `'VOID'` for JSON `null` and propagates SQL `NULL`.
 It combines the element types of each array into a single type.
+When merging objects, `schema_of_variant` matches field names case-sensitively,
+as Spark does with `spark.sql.caseSensitive=true`. Fields that differ only in
+case remain distinct. For example, `[{"id":1},{"ID":2}]` produces
+`ARRAY<OBJECT<ID: BIGINT, id: BIGINT>>`.
 
 ```sql
 SELECT schema_of_variant(parse_json('{"items":[1,null]}')); -- OBJECT<items: ARRAY<BIGINT>>

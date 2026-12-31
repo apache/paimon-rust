@@ -1226,6 +1226,37 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn schema_of_variant_merges_object_keys_case_sensitively() {
+        for (json, expected) in [
+            (
+                r#"[{"id":1},{"ID":2}]"#,
+                "ARRAY<OBJECT<ID: BIGINT, id: BIGINT>>",
+            ),
+            (
+                r#"[{"ID":2},{"id":1}]"#,
+                "ARRAY<OBJECT<ID: BIGINT, id: BIGINT>>",
+            ),
+            (
+                r#"[{"id":1},{"ID":true}]"#,
+                "ARRAY<OBJECT<ID: BOOLEAN, id: BIGINT>>",
+            ),
+            (
+                r#"[{"a":{"id":1}},{"a":{"ID":2}}]"#,
+                "ARRAY<OBJECT<a: OBJECT<ID: BIGINT, id: BIGINT>>>",
+            ),
+        ] {
+            let sql = format!("SELECT schema_of_variant(parse_json('{json}'))");
+            let batch = collect_one(&sql).await;
+            let result = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(result.value(0), expected, "{json}");
+        }
+    }
+
     #[test]
     fn schema_of_variant_binary_primitives_and_merges() {
         fn schema(value: &[u8]) -> String {
