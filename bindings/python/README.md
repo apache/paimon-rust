@@ -149,6 +149,13 @@ current snapshot. This reads the storage inventory for the table.
 
 ### Native Read / Write
 
+Use `table.new_read_builder().new_scan().plan_files().files()` for live
+manifest entries selected by a scan. To inspect individual ADD and DELETE
+records, get file names from `table.new_system_read("manifests")` and call
+`table.read_manifest(name)`. Use `table.new_system_read("table_indexes").read()`
+to inspect index files. Both read builders and system reads accept
+`with_snapshot(snapshot)` to select a captured snapshot.
+
 `table.new_system_read("audit_log")` exposes current-state rows with their
 `rowkind`. The batch `binlog` view wraps each data column in a singleton array
 and keeps `rowkind` and the optional sequence number scalar. Use `with_limit`

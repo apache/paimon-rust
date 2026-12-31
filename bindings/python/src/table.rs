@@ -41,13 +41,6 @@ use crate::snapshot::PySnapshot;
 use crate::tag::PyTag;
 use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStreamWriteBuilder};
 
-type IndexEntry = (
-    i32,
-    Py<pyo3::types::PyBytes>,
-    i32,
-    crate::search_plan::PyIndexFileMeta,
-);
-
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
     source: TableSource,
@@ -938,8 +931,7 @@ impl PyTable {
     ) -> PyResult<Vec<PyManifestEntry>> {
         let table = self.native()?;
         execute(py, async {
-            let entries =
-                paimon::table::internal::read_manifest(table, name, None, drop_stats).await?;
+            let entries = paimon::table::internal::read_manifest(table, name, drop_stats).await?;
             crate::commit_callback::manifest_entries(table, entries).await
         })
     }
@@ -981,41 +973,6 @@ impl PyTable {
 
     fn partition_spec(&self, partition: &[u8]) -> PyResult<Vec<(String, String)>> {
         paimon::table::internal::partition_spec(self.native()?, partition).map_err(to_py_err)
-    }
-
-    #[pyo3(signature = (snapshot, *, drop_stats=false))]
-    fn read_snapshot_entries(
-        &self,
-        py: Python<'_>,
-        snapshot: &PySnapshot,
-        drop_stats: bool,
-    ) -> PyResult<Vec<PyManifestEntry>> {
-        let table = self.native()?;
-        execute(py, async {
-            let entries =
-                paimon::table::internal::read_snapshot_entries(table, &snapshot.inner, drop_stats)
-                    .await?;
-            crate::commit_callback::manifest_entries(table, entries).await
-        })
-    }
-
-    fn read_index_manifest(&self, py: Python<'_>, name: &str) -> PyResult<Vec<IndexEntry>> {
-        Ok(execute(
-            py,
-            paimon::table::internal::read_index_manifest(self.native()?, name),
-        )?
-        .into_iter()
-        .map(|e| {
-            (
-                i32::from(e.kind == paimon::spec::FileKind::Delete),
-                pyo3::types::PyBytes::new(py, &e.partition).unbind(),
-                e.bucket,
-                crate::search_plan::PyIndexFileMeta {
-                    inner: e.index_file,
-                },
-            )
-        })
-        .collect())
     }
 
     /// Read metadata through the core system reader.

@@ -87,8 +87,9 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
         builder.new_commit().commit(writer.prepare_commit())
     finally:
         writer.close()
-    entry, = table.read_snapshot_entries(table.latest_snapshot())
-    split, = table.new_read_builder().new_scan().plan().splits()
+    scan = table.new_read_builder().new_scan()
+    entry, = scan.plan_files().files()
+    split, = scan.plan().splits()
     file, = split.data_files()
     for resolved in [entry.file, file]:
         assert resolved.physical_columns == ["id", "v", "_SPARSE_UPDATE"]

@@ -1620,41 +1620,26 @@ def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
 def test_physical_manifest_readers(branch_tables):
     main, _, _ = branch_tables
     snapshot = main.latest_snapshot()
-    metas = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
-    for read, arg in [(main.read_manifest, metas[0].file_name), (main.read_snapshot_entries, snapshot)]:
-        original = read(arg)
-        stripped = read(arg, drop_stats=True)
-        assert original and len(original) == len(stripped)
-        assert any(entry.file.value_stats.null_counts for entry in original)
-        for entry, projected in zip(original, stripped):
-            before, after = entry.file, projected.file
-            assert after.file_name == before.file_name
-            assert after.key_stats.min_values == before.key_stats.min_values
-            assert after.key_stats.max_values == before.key_stats.max_values
-            assert after.value_stats.null_counts == []
-            assert after.value_stats_cols == []
-            assert after.value_stats.fields == []
-            assert before.physical_columns == after.physical_columns
-            assert before.write_cols == after.write_cols
-        assert read(arg)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
-    assert not main.read_index_manifest("absent")
+    manifest, = main.read_manifest_list(json.loads(snapshot._to_json())["deltaManifestList"])
+    name = manifest.file_name
+    original = main.read_manifest(name)
+    stripped = main.read_manifest(name, drop_stats=True)
+    assert original and len(original) == len(stripped)
+    assert any(entry.file.value_stats.null_counts for entry in original)
+    for entry, projected in zip(original, stripped):
+        before, after = entry.file, projected.file
+        assert after.file_name == before.file_name
+        assert after.key_stats.min_values == before.key_stats.min_values
+        assert after.key_stats.max_values == before.key_stats.max_values
+        assert after.value_stats.null_counts == []
+        assert after.value_stats_cols == []
+        assert after.value_stats.fields == []
+        assert before.physical_columns == after.physical_columns
+        assert before.write_cols == after.write_cols
+    assert main.read_manifest(name)[0].file.value_stats.null_counts == original[0].file.value_stats.null_counts
+    assert not main.read_manifest_list("")
     with pytest.raises(ValueError, match="manifest file name"):
         main.read_manifest("../other")
-
-
-def test_snapshot_entries_accept_empty_manifest_lists(branch_tables):
-    main, _, _ = branch_tables
-    snapshot = main.latest_snapshot()
-    metadata = json.loads(snapshot._to_json())
-
-    def files(**lists):
-        captured = type(snapshot)._from_json(json.dumps({**metadata, **lists}))
-        return [entry.file.file_name for entry in main.read_snapshot_entries(captured)]
-
-    base = files(deltaManifestList="")
-    delta = files(baseManifestList="")
-    assert base and delta and files() == base + delta
-    assert files(baseManifestList="", deltaManifestList="") == []
 
 
 def test_manifest_data_file_paths(tmp_path):
@@ -1666,7 +1651,7 @@ def test_manifest_data_file_paths(tmp_path):
     ctx.sql("INSERT INTO paimon.default.t VALUES (3, 'a/b')")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
     assert table.data_file_paths([]) == []
-    first, second, third = table.read_snapshot_entries(table.latest_snapshot())
+    first, second, third = table.new_read_builder().new_scan().plan_files().files()
     entries = [second, first, third, first]
     paths = table.data_file_paths(entries)
     assert len(paths) == len(entries)
@@ -1691,7 +1676,7 @@ def test_unpartitioned_bucket_path_rejects_partitioned_row(tmp_path):
     ctx.sql("CREATE TABLE paimon.default.dst (id INT, pt STRING)")
     catalog = PaimonCatalog({"warehouse": str(tmp_path)})
     source, target = catalog.get_table("default.src"), catalog.get_table("default.dst")
-    [entry] = source.read_snapshot_entries(source.latest_snapshot())
+    [entry] = source.new_read_builder().new_scan().plan_files().files()
     root = "s3://bucket/warehouse//t"
     remote = Table.from_resolved_schema(root, target.schema_json())
     assert remote.bucket_path(b"", 0) == root + "/bucket-0"
@@ -1716,7 +1701,7 @@ def test_manifest_data_file_paths_distinguish_buckets(tmp_path):
     ctx.sql("CREATE TABLE paimon.default.t (id INT, PRIMARY KEY (id)) WITH ('bucket'='2')")
     ctx.sql("INSERT INTO paimon.default.t VALUES (1), (2), (3), (4)")
     table = PaimonCatalog({"warehouse": tmp_path.as_uri()}).get_table("default.t")
-    entries = table.read_snapshot_entries(table.latest_snapshot())
+    entries = table.new_read_builder().new_scan().plan_files().files()
     assert {entry.bucket for entry in entries} == {0, 1}
     paths = table.data_file_paths(entries)
     assert len(paths) == len(entries)
@@ -1736,7 +1721,7 @@ def test_manifest_data_file_paths_preserve_external_paths(tmp_path):
         'data-file.external-paths'='{external}', 'data-file.external-paths.strategy'='round-robin')""")
     ctx.sql("INSERT INTO paimon.default.t VALUES (1)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
-    entry, = table.read_snapshot_entries(table.latest_snapshot())
+    entry, = table.new_read_builder().new_scan().plan_files().files()
     assert entry.file.external_path is not None
     assert table.data_file_paths([entry]) == [entry.file.external_path]
 
@@ -1748,9 +1733,9 @@ def test_drop_stats_keeps_primary_key_bounds(tmp_path):
         WITH ('bucket'='1', 'write-only'='true')""")
     ctx.sql("INSERT INTO paimon.default.t VALUES (10, 100), (20, 200)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("default.t")
-    snapshot = table.latest_snapshot()
-    full = table.read_snapshot_entries(snapshot)[0].file
-    stripped = table.read_snapshot_entries(snapshot, drop_stats=True)[0].file
+    name, = table.new_system_read("manifests").with_projection(["file_name"]).read().column(0).to_pylist()
+    full = table.read_manifest(name)[0].file
+    stripped = table.read_manifest(name, drop_stats=True)[0].file
     assert full.min_key != full.max_key
     assert (stripped.min_key, stripped.max_key) == (full.min_key, full.max_key)
     assert stripped.key_stats.min_values == full.key_stats.min_values

@@ -18,10 +18,8 @@
 //! Physical metadata access via the original table's FileIO.
 use super::Table;
 use crate::spec::{
-    BinaryTableStats, CoreOptions, IndexManifest, IndexManifestEntry, Manifest, ManifestEntry,
-    ManifestFileMeta, ManifestList, Snapshot,
+    BinaryTableStats, CoreOptions, Manifest, ManifestEntry, ManifestFileMeta, ManifestList,
 };
-use futures::{stream, StreamExt, TryStreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -105,7 +103,7 @@ impl FileColumns {
     }
 }
 
-fn check_name(table: &Table, name: &str) -> crate::Result<()> {
+fn path(table: &Table, name: &str) -> crate::Result<String> {
     CoreOptions::new(table.schema().options()).ensure_read_authorized()?;
     if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
         return Err(crate::Error::DataInvalid {
@@ -113,11 +111,6 @@ fn check_name(table: &Table, name: &str) -> crate::Result<()> {
             source: None,
         });
     }
-    Ok(())
-}
-
-fn path(table: &Table, name: &str) -> crate::Result<String> {
-    check_name(table, name)?;
     Ok(table.snapshot_manager().manifest_path(name))
 }
 
@@ -135,58 +128,15 @@ pub async fn read_manifest_list(
 pub async fn read_manifest(
     table: &Table,
     name: &str,
-    size: Option<i64>,
     drop_stats: bool,
 ) -> crate::Result<Vec<ManifestEntry>> {
-    let mut entries = Manifest::read_with_size(table.file_io(), &path(table, name)?, size).await?;
+    let mut entries = Manifest::read(table.file_io(), &path(table, name)?).await?;
     if drop_stats {
-        // Match DataFileMeta.copyWithoutStats. Drop value bounds before buffering
-        // the other manifests, retaining keys and file identity for merging.
+        // Match DataFileMeta.copyWithoutStats by retaining key bounds and key statistics.
         for entry in &mut entries {
             entry.file.value_stats = BinaryTableStats::empty();
             entry.file.value_stats_cols = Some(Vec::new());
         }
     }
     Ok(entries)
-}
-
-pub async fn read_snapshot_entries(
-    table: &Table,
-    snapshot: &Snapshot,
-    drop_stats: bool,
-) -> crate::Result<Vec<ManifestEntry>> {
-    // The binding accepts caller-supplied snapshots with an empty list name.
-    let base = snapshot.base_manifest_list();
-    let delta = snapshot.delta_manifest_list();
-    let manifests = if base.is_empty() {
-        read_manifest_list(table, delta, snapshot.delta_manifest_list_size()).await?
-    } else if delta.is_empty() {
-        read_manifest_list(table, base, snapshot.base_manifest_list_size()).await?
-    } else {
-        check_name(table, base)?;
-        check_name(table, delta)?;
-        let manager = table.snapshot_manager();
-        manager.read_data_manifests(snapshot).await?
-    };
-    let entries: Vec<Vec<_>> = stream::iter(manifests)
-        .map(|meta| async move {
-            read_manifest(table, meta.file_name(), Some(meta.file_size()), drop_stats).await
-        })
-        .buffered(8)
-        .try_collect()
-        .await?;
-    Ok(super::super::table_scan::merge_manifest_entries(
-        entries.into_iter().flatten().collect(),
-    ))
-}
-
-pub async fn read_index_manifest(
-    table: &Table,
-    name: &str,
-) -> crate::Result<Vec<IndexManifestEntry>> {
-    let path = path(table, name)?;
-    if !table.file_io().exists(&path).await? {
-        return Ok(Vec::new());
-    }
-    IndexManifest::read(table.file_io(), &path).await
 }
