@@ -53,7 +53,7 @@ fn join_ids(mut parts: Vec<Int32Array>) -> Int32Array {
 pub struct PyBucketRouter {
     schema: TableSchema,
     inner: BucketRouter,
-    plan: Option<RecordBatch>,
+    plan: Option<PostponeBucketPlan>,
 }
 
 #[pymethods]
@@ -75,7 +75,12 @@ impl PyBucketRouter {
     fn __getstate__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
         self.plan
             .as_ref()
-            .map(|batch| batch.to_pyarrow(py).map(Bound::unbind))
+            .map(|plan| {
+                plan.to_arrow(&self.schema)
+                    .map_err(to_py_err)?
+                    .to_pyarrow(py)
+                    .map(Bound::unbind)
+            })
             .transpose()
     }
 
@@ -92,9 +97,9 @@ impl PyBucketRouter {
         slf.inner = slf
             .inner
             .clone()
-            .with_bucket_plan(plan)
+            .with_bucket_plan(plan.clone())
             .map_err(to_py_err)?;
-        slf.plan = Some(batch);
+        slf.plan = Some(plan);
         Ok(slf)
     }
 

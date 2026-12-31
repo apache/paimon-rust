@@ -169,14 +169,10 @@ fn selected_row<'py>(
     row: Bound<'py, PyAny>,
     schema: &TableSchema,
     names: &HashSet<&str>,
-    copy_dict: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    // A cursor may reuse its dictionary or positional row on the next iteration.
+    let values = PyDict::new(row.py());
     if let Ok(dict) = row.cast::<PyDict>() {
-        if !copy_dict {
-            return Ok(dict.clone());
-        }
-        // The encoder replaces live values with descriptors in a private row.
-        let values = PyDict::new(row.py());
         for &name in names {
             if let Some(value) = dict.get_item(name)? {
                 values.set_item(name, value)?;
@@ -184,9 +180,13 @@ fn selected_row<'py>(
         }
         return Ok(values);
     }
-    let values = PyDict::new(row.py());
     let read = |i: usize, name: &str| -> PyResult<()> {
         if names.contains(name) {
+            if values.contains(name)? {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate row field: {name}"
+                )));
+            }
             values.set_item(name, row.call_method1("get_field", (i,))?)?;
         }
         Ok(())
@@ -214,7 +214,7 @@ type UpdateBatch = (RecordBatch, Option<Py<PyAny>>);
 /// multiple targets. Core orders the matches within each file group.
 pub(crate) fn update_batch(
     schema: &TableSchema,
-    rows: Vec<Bound<'_, PyAny>>,
+    rows: &Bound<'_, PyAny>,
     row_ids_by_row: Vec<Vec<i64>>,
     names: &[String],
     blob_row_encoder: Option<&Bound<'_, PyAny>>,
@@ -222,19 +222,18 @@ pub(crate) fn update_batch(
     if names.is_empty() {
         return Err(PyValueError::new_err("column_names cannot be empty"));
     }
-    if rows.len() != row_ids_by_row.len() {
-        return Err(PyValueError::new_err(
-            "rows and row_ids_by_row must have the same length",
-        ));
-    }
+    let length_error =
+        || PyValueError::new_err("rows and row_ids_by_row must have the same length");
     let requested = names.iter().map(String::as_str).collect::<HashSet<_>>();
-    let mut selected = Vec::with_capacity(rows.len());
-    let mut ids = Vec::with_capacity(rows.len());
+    let mut selected = Vec::with_capacity(row_ids_by_row.len());
+    let mut ids = Vec::with_capacity(row_ids_by_row.len());
     let mut indices = row_ids_by_row
         .iter()
         .any(|group| group.len() > 1)
         .then(Vec::new);
-    for (row, targets) in rows.into_iter().zip(row_ids_by_row) {
+    let mut rows = rows.try_iter()?;
+    for targets in row_ids_by_row {
+        let row = rows.next().transpose()?.ok_or_else(length_error)?;
         if targets.is_empty() {
             continue;
         }
@@ -242,12 +241,10 @@ pub(crate) fn update_batch(
             indices.extend(std::iter::repeat_n(selected.len() as u64, targets.len()));
         }
         ids.extend(targets);
-        selected.push(selected_row(
-            row,
-            schema,
-            &requested,
-            blob_row_encoder.is_some(),
-        )?);
+        selected.push(selected_row(row, schema, &requested)?);
+    }
+    if rows.next().transpose()?.is_some() {
+        return Err(length_error());
     }
     if selected.is_empty() {
         return Ok(None);

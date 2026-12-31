@@ -15,6 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from array import array
 import json
 import pickle
 
@@ -93,6 +94,19 @@ def test_plan_streams_partial_statistics_before_inferring_buckets(tmp_path):
     table = pa.Table.from_batches(partials)
     for source in [table, table.to_reader()]:
         assert PostponeBucketPlanner(schema).plan(source).equals(expected)
+
+
+def test_router_pickle_uses_the_parsed_plan(tmp_path):
+    schema = _table(tmp_path, -2).schema()
+    counts = array('i', [4])
+    values = pa.Array.from_buffers(pa.int32(), 1, [None, pa.py_buffer(counts)])
+    plan = pa.record_batch([['a'], values], names=['pt', 'total_buckets'])
+    router = BucketRouter(schema).with_bucket_plan(plan)
+    counts[0] = 0
+    assert plan.column(1)[0].as_py() == 0
+    restored = pickle.loads(pickle.dumps(router))
+    batch, _ = _input()
+    assert restored.route(batch).equals(router.route(batch))
 
 
 def test_lazy_statistics_can_pickle_worker_planner_during_plan(tmp_path):

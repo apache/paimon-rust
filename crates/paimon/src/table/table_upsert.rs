@@ -100,19 +100,23 @@ fn selected_rows(batch: &RecordBatch, rows: &[usize]) -> crate::Result<RecordBat
 }
 
 /// Upsert Arrow rows into a data-evolution table without primary keys.
-/// Internal executor for `TableUpdate::upsert_by_arrow_with_key`. Existing
+/// Created by `TableUpdate::new_upsert`. Existing
 /// keys are updated by row ID; new keys are appended.
 #[must_use = "upsert must be used to call prepare_commit()"]
-pub(super) struct TableUpsert {
+pub struct TableUpsert {
     table: SnapshotRead,
     commit_user: String,
     keys: Vec<String>,
     update_columns: Vec<String>,
     source: Vec<RecordBatch>,
+    retained_rows: usize,
+    compact_at: usize,
     blob_uri_reader_factory: Option<Arc<dyn crate::io::UriReaderFactory>>,
 }
 
 impl TableUpsert {
+    const MIN_COMPACT_ROWS: usize = 8192;
+
     pub(super) fn new(
         table: &SnapshotRead,
         commit_user: String,
@@ -138,7 +142,7 @@ impl TableUpsert {
             }
         }
         if update_columns.is_empty() {
-            return Err(invalid("upsert update columns must not be empty"));
+            return Err(invalid("column_names cannot be empty"));
         }
         // Reuse the row-ID writer's precondition and column-path checks.
         let _validated_update =
@@ -160,6 +164,8 @@ impl TableUpsert {
             keys,
             update_columns,
             source: Vec::new(),
+            retained_rows: 0,
+            compact_at: Self::MIN_COMPACT_ROWS,
             blob_uri_reader_factory: None,
         })
     }
@@ -175,7 +181,8 @@ impl TableUpsert {
     /// differ from the table schema. Keep original payloads, including keys,
     /// until last-write-wins and matching have selected their action.
     /// Batches may carry different non-key columns, preserving absent fields.
-    pub(super) fn add_batch(&mut self, batch: RecordBatch) -> crate::Result<()> {
+    /// On error, the rejected batch is not retained.
+    pub fn add_batch(&mut self, batch: RecordBatch) -> crate::Result<()> {
         let target = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
         let input_schema = batch.schema();
         for field in input_schema.fields() {
@@ -216,7 +223,37 @@ impl TableUpsert {
         }
         let ordered = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
             .map_err(|error| invalid(format!("cannot order upsert columns: {error}")))?;
+        if ordered.num_rows() == 0 {
+            return Ok(());
+        }
+        let rows = ordered.num_rows();
         self.source.push(ordered);
+        self.retained_rows += rows;
+        if self.retained_rows >= self.compact_at {
+            if let Err(err) = self.compact() {
+                self.source.pop();
+                self.retained_rows -= rows;
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    // Build the replacement before changing the buffered batches. A rejected
+    // add_batch must leave all previously accepted rows available for commit.
+    fn compact(&mut self) -> crate::Result<()> {
+        let matcher = UpsertKeyMatcher::new(&self.key_rows()?, self.keys.clone())?;
+        let (_, _, winners) = matcher.finish();
+        if winners.len() < self.retained_rows {
+            self.source = self
+                .selected_batches(&winners)?
+                .into_iter()
+                .map(|(batch, _)| batch)
+                .collect();
+            self.retained_rows = winners.len();
+        }
+        // Amortize key normalization for mostly distinct input.
+        self.compact_at = Self::MIN_COMPACT_ROWS.max(self.retained_rows.saturating_mul(2));
         Ok(())
     }
 
@@ -541,7 +578,7 @@ impl TableUpsert {
     /// Match source keys against the target snapshot, stage row-ID updates and
     /// new rows, then return both sets of commit messages as one operation.
     #[must_use = "commit messages must be passed to TableCommit"]
-    pub(super) async fn prepare_commit(self) -> crate::Result<Vec<CommitMessage>> {
+    pub async fn prepare_commit(self) -> crate::Result<Vec<CommitMessage>> {
         let source = self.key_rows()?;
         if source.num_rows() == 0 {
             return Err(invalid("Input data is empty"));
@@ -777,6 +814,79 @@ mod tests {
         }
         rows.sort();
         rows
+    }
+
+    #[tokio::test]
+    async fn rejected_compaction_batch_does_not_poison_upsert() {
+        let table = numeric_table("memory:/atomic_upsert").await;
+        let mut update = table.new_write_builder().new_update().unwrap();
+        update.with_update_type(vec!["value".into()]).unwrap();
+        let mut upsert = update.new_upsert(vec!["key".into()]).unwrap();
+        let n = TableUpsert::MIN_COMPACT_ROWS - 1;
+        upsert
+            .add_batch(numeric_source(
+                vec![1; n],
+                Arc::new(Int32Array::from(vec![3; n])),
+            ))
+            .unwrap();
+        let invalid = RecordBatch::try_from_iter([
+            ("key", Arc::new(StringArray::from(vec!["bad"])) as ArrayRef),
+            ("value", Arc::new(Int32Array::from(vec![0])) as ArrayRef),
+        ])
+        .unwrap();
+        assert!(upsert.add_batch(invalid).is_err());
+        assert_eq!(upsert.retained_rows, n);
+        upsert
+            .add_batch(numeric_source(vec![2], Arc::new(Int32Array::from(vec![4]))))
+            .unwrap();
+        let messages = upsert.prepare_commit().await.unwrap();
+        TableCommit::new(table.clone(), "upsert".into())
+            .commit(messages)
+            .await
+            .unwrap();
+        assert_eq!(
+            numeric_rows(&table).await,
+            vec![
+                (0, 1, Some(3), Some(10)),
+                (1, 1, Some(3), Some(11)),
+                (2, 2, Some(4), Some(12)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn incremental_upsert_drops_superseded_payloads_before_commit() {
+        let table = numeric_table("memory:/incremental_upsert").await;
+        let mut update = table.new_write_builder().new_update().unwrap();
+        update.with_update_type(vec!["value".into()]).unwrap();
+        let mut upsert = update.new_upsert(vec!["key".into()]).unwrap();
+        for value in [3, 4] {
+            let n = TableUpsert::MIN_COMPACT_ROWS / 2;
+            upsert
+                .add_batch(numeric_source(
+                    vec![1; n],
+                    Arc::new(Int32Array::from(vec![value; n])),
+                ))
+                .unwrap();
+        }
+        assert_eq!(upsert.source.len(), 1);
+        assert_eq!(upsert.source[0].num_rows(), 1);
+        upsert
+            .add_batch(numeric_source(vec![1], Arc::new(Int32Array::from(vec![5]))))
+            .unwrap();
+        let messages = upsert.prepare_commit().await.unwrap();
+        TableCommit::new(table.clone(), "upsert".into())
+            .commit(messages)
+            .await
+            .unwrap();
+        assert_eq!(
+            numeric_rows(&table).await,
+            vec![
+                (0, 1, Some(5), Some(10)),
+                (1, 1, Some(5), Some(11)),
+                (2, 2, Some(0), Some(12)),
+            ]
+        );
     }
 
     #[tokio::test]
