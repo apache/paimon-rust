@@ -122,6 +122,7 @@ pub(super) fn preload(
         || options.blob_as_descriptor()
         || index.splits().iter().any(|s| {
             s.is_streaming()
+                || s.row_ranges().is_some()
                 || s.has_query_auth_rules()
                 || s.data_deletion_files()
                     .is_some_and(|files| files.iter().any(Option::is_some))

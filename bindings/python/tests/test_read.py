@@ -2185,6 +2185,10 @@ def test_preload_managed_blob_descriptors(tmp_path):
     empty = RowIdReadIndex([])
     assert only.preload_blob_descriptors(empty, 4096).num_rows == 0
     assert read.preload_blob_descriptors(empty, 4096).schema == data.schema
+    selected = table.new_read_builder().with_row_ranges([(0, 0), (2, 2)]).new_scan().plan()
+    for items in (selected, selected.splits()):
+        with pytest.raises(ValueError, match="managed BLOB"):
+            read.preload_blob_descriptors(RowIdReadIndex(items), 4096)
     for invalid in (table.new_read_builder().with_limit(1),
                     table.new_read_builder().with_projection(["id"]),
                     table.copy({"blob-as-descriptor": "true"}).new_read_builder()):
