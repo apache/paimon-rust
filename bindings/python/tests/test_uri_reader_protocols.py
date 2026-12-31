@@ -35,7 +35,7 @@ engine = types.ModuleType('pypaimon_rust.pypaimon_rust')
 engine._TABLE_TYPES = ['table']
 engine.datafusion = types.ModuleType('pypaimon_rust.datafusion')
 engine.__all__ = ['datafusion']
-# The search type aliases in the package bootstrap use these SDK types at runtime.
+# The package also imports the search protocols, whose aliases use native types.
 for name in ('IndexVectorSearchSplit', 'RawVectorSearchSplit', 'PrimaryKeyVectorSearchSplit',
              'SearchTask', 'SearchTaskResult'):
     setattr(engine, name, type(name, (), {}))

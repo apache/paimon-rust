@@ -274,6 +274,7 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
     def index_files():
         return {path for path in Path(table.location()).rglob('index-*') if path.is_file()}
 
+    assert update.delete_by_row_id(iter([0, 0]), **options)
     prepared_indexes = index_files()
     assert prepared_indexes
     for ids, error in [
@@ -287,7 +288,10 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
         (pa.chunked_array([[0], [2 ** 63]], type=pa.uint64()), pa.ArrowInvalid),
         (pa.array([-1], type=pa.int64()), ValueError),
         ([1.5], TypeError),
-        ([None], TypeError),
+        ([None], ValueError),
+        (iter([0, '0']), TypeError),
+        ([0, False], TypeError),
+        ([0, 0.9], TypeError),
         ([2 ** 63], OverflowError),
     ]:
         with pytest.raises(error):
@@ -367,6 +371,44 @@ def test_upsert_untyped_null_key_matches_only_null_rows(tmp_path):
     builder.new_commit().commit(update.upsert_by_key(data, ['id']))
     rows = pa.Table.from_batches(context.sql('SELECT id, score FROM paimon.nullkeys.t ORDER BY score'))
     assert rows.to_pylist() == [{'id': 1, 'score': 10}, {'id': None, 'score': 30}]
+
+
+def test_upsert_positional_rows_snapshot_cursor_and_preserve_field_order(tmp_path):
+    from types import SimpleNamespace
+
+    context = SQLContext()
+    context.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    context.sql('CREATE SCHEMA paimon.positional')
+    context.sql("""CREATE TABLE paimon.positional.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('positional.t')
+
+    class Row(list):
+        def get_field(self, i):
+            return self[i]
+
+    first = table.new_batch_write_builder()
+    first.new_commit().commit(first.new_update().upsert_by_key(Row([1, 10]), ['id']))
+
+    def rows():
+        row = Row()
+        row.fields = [SimpleNamespace(name='v'), SimpleNamespace(name='id')]
+        for i in range(1, 4):
+            row[:] = [11 * i, i]
+            yield row
+
+    second = table.new_batch_write_builder()
+    second.new_commit().commit(second.new_update().upsert_by_key(rows(), ['id']))
+    assert pa.Table.from_batches(context.sql(
+        'SELECT id, v FROM paimon.positional.t ORDER BY id')).to_pydict() == {
+            'id': [1, 2, 3], 'v': [11, 22, 33]}
+    update = second.new_update()
+    duplicate = Row([1, 2])
+    duplicate.fields = [SimpleNamespace(name='id')] * 2
+    with pytest.raises(ValueError, match='duplicate row field'):
+        update.upsert_by_key([duplicate], ['id'])
+    with pytest.raises(ValueError, match='same arity'):
+        update.upsert_by_key([Row([1])], ['id'])
 
 
 @pytest.mark.parametrize("rows", [True, False])
@@ -470,6 +512,47 @@ def test_upsert_direct_inputs_and_last_row_across_chunks(tmp_path):
         {'id': 1, 'v': 4096}, {'id': 2, 'v': 4}]
 
 
+def test_blob_upsert_releases_superseded_sources_between_chunks(tmp_path):
+    import io
+    import weakref
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+
+    opened = []
+
+    class Winner:
+        def new_input_stream(self):
+            opened.append(2)
+            return io.BytesIO(b'kept')
+
+    class Shadowed:
+        def new_input_stream(self):
+            raise AssertionError("Superseded payload must not be opened")
+
+    def rows():
+        first = Shadowed()
+        reference = weakref.ref(first)
+        yield {'id': 1, 'payload': first}
+        del first
+        yield {'id': 2, 'payload': Winner()}
+        for _ in range(8190):
+            yield {'id': 1, 'payload': b'x'}
+        assert reference() is None
+        assert not opened
+        yield {'id': 1, 'payload': b'winner'}
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    assert opened == [2]
+    assert pa.Table.from_batches(ctx.sql('SELECT id FROM paimon.upserts.t ORDER BY id')).to_pylist() == [
+        {'id': 1}, {'id': 2}]
+
+
 def test_blob_upsert_validates_keys_beyond_first_chunk_before_converting_payloads(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
@@ -488,6 +571,113 @@ def test_blob_upsert_validates_keys_beyond_first_chunk_before_converting_payload
     update = table.new_batch_write_builder().new_update()
     with pytest.raises(NotImplementedError, match="upsert key 'id'"):
         update.upsert_by_key(rows(), ['id'])
+
+
+@pytest.fixture
+def blob_map_upsert(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT NOT NULL, payload MAP(STRING, BLOB)) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+    return ctx, table
+
+
+def test_blob_upsert_preserves_typed_views_in_non_blob_columns(tmp_path):
+    from array import array
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, items INT[], payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+    builder = table.new_batch_write_builder()
+    row = {'id': 1, 'items': memoryview(array('i', [1000, 1002])), 'payload': b'a'}
+    builder.new_commit().commit(builder.new_update().upsert_by_key([row], ['id']))
+    result = pa.Table.from_batches(ctx.sql('SELECT items FROM paimon.upserts.t'))
+    assert result.to_pylist() == [{'items': [1000, 1002]}]
+
+
+def test_blob_upsert_can_retry_one_shot_map_after_invalid_key(blob_map_upsert):
+    ctx, table = blob_map_upsert
+    consumed = []
+
+    def entries():
+        consumed.append(True)
+        yield ('a', b'x')
+
+    rows = [{'id': 0, 'payload': entries()}]
+    rows.extend({'id': 1, 'payload': None} for _ in range(4095))
+    rows.append({'id': 1.5, 'payload': None})
+    builder = table.new_batch_write_builder()
+    update = builder.new_update()
+    with pytest.raises(NotImplementedError, match="upsert key 'id'"):
+        update.upsert_by_key(rows, ['id'])
+    assert not consumed
+
+    rows[-1]['id'] = 1
+    builder.new_commit().commit(update.upsert_by_key(rows, ['id']))
+    assert consumed == [True]
+    result = pa.Table.from_batches(ctx.sql(
+        'SELECT id, map_values(payload) AS items FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pylist() == [{'id': 0, 'items': [b'x']}, {'id': 1, 'items': None}]
+
+
+def test_blob_upsert_checks_row_schema_before_selecting_payloads(blob_map_upsert):
+    _, table = blob_map_upsert
+    update = table.new_batch_write_builder().new_update()
+    entries = iter([('a', b'x')])
+    with pytest.raises(ValueError, match='non-nullable'):
+        update.upsert_by_key({'id': None, 'payload': entries}, ['id'])
+    with pytest.raises(ValueError, match='table schema'):
+        update.upsert_by_key([{'id': 1, 'typo': 4}, {'id': 1, 'payload': entries}], ['id'])
+    assert list(entries) == [('a', b'x')]
+
+
+@pytest.mark.parametrize('pairs', [False, True])
+def test_blob_upsert_freezes_nested_buffers_across_compaction(blob_map_upsert, pairs):
+    from collections import OrderedDict
+
+    ctx, table = blob_map_upsert
+
+    def rows():
+        buf = bytearray(b'a')
+        payload = [('k', memoryview(buf))] if pairs else OrderedDict(k=buf)
+        yield {'id': 1, 'payload': payload}
+        for _ in range(8190):
+            yield {'id': 2, 'payload': None}
+        buf[:] = b'b'
+        yield {'id': 2, 'payload': payload}
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    result = pa.Table.from_batches(ctx.sql(
+        'SELECT id, map_values(payload) AS items FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pylist() == [{'id': 1, 'items': [b'a']}, {'id': 2, 'items': [b'b']}]
+
+
+def test_blob_upsert_snapshots_reused_maps_and_skips_superseded_iterators(blob_map_upsert):
+    ctx, table = blob_map_upsert
+
+    def shadowed():
+        raise AssertionError('Superseded iterator was consumed')
+        yield
+
+    def rows():
+        mapping = {'k': b'first'}
+        yield {'id': 1, 'payload': mapping}
+        for _ in range(4095):
+            yield {'id': 2, 'payload': shadowed()}
+        mapping['k'] = b'last'
+        yield {'id': 2, 'payload': mapping}
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    result = pa.Table.from_batches(ctx.sql(
+        'SELECT id, map_values(payload) AS items FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pylist() == [{'id': 1, 'items': [b'first']}, {'id': 2, 'items': [b'last']}]
 
 
 def test_upsert_snapshots_reused_dicts_before_advancing_iterator(tmp_path):
@@ -1119,6 +1309,191 @@ def test_projected_builder_validates_before_opening_upsert_rows(tmp_path, stream
     assert pa.Table.from_batches(ctx.sql('SELECT id, v FROM paimon.projected.t')).to_pylist() == [{'id': 1, 'v': 3}]
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_merge_from_resolves_aliased_update_and_insert(tmp_path, stream):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.prepared')
+    ctx.sql("""CREATE TABLE paimon.prepared.t (id INT, v STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.prepared.t (id, v) VALUES (1, 'original')")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('prepared.t')
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    source = pa.table({'key': pa.array([1, 2], pa.int32()), 'v': ['updated', 'inserted']})
+    update = builder.new_update()
+    with pytest.raises(ValueError, match="unknown target column 'missing'"):
+        update.merge_from(source, on={'missing': 'key'}, when_matched=[], when_not_matched=[(None, '*')])
+    with pytest.raises(ValueError, match='missing columns'):
+        update.merge_from(table.new_read_builder(), on=['id'], when_matched=[(None, {'v': 's.unknown'})],
+                          when_not_matched=[])
+    with pytest.raises(ValueError, match='Self-merge'):
+        update.merge_from(table.new_read_builder(), on=iter(['_ROW_ID']),
+                          when_matched=[], when_not_matched=[(None, '*')])
+    messages = update.merge_from(source, on={'id': 'key'}, when_matched=[(None, {'v': 's.v'})],
+                                 when_not_matched=[(None, '*')])
+    commit = builder.new_commit()
+    commit.commit(8, messages) if stream else commit.commit(messages)
+    assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.prepared.t ORDER BY id')).to_pylist() == [
+        {'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'inserted'}]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_merge_from_exposes_target_key_type_to_callbacks(tmp_path, stream):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.local_merge')
+    ctx.sql("""CREATE TABLE paimon.local_merge.t (id INT, v STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.local_merge.t (id, v) VALUES (1, 'original')")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('local_merge.t')
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    source = pa.table({'key': pa.array([1], pa.int32()).dictionary_encode(), 'v': ['changed']})
+
+    def values(batch):
+        assert batch.column_names == ['s.key', 's.v', 't._ROW_ID', 't.id', 't.v']
+        assert batch['s.key'].type == pa.int32()
+        assert batch['s.key'].equals(batch['t.id'])
+        return batch['s.v']
+
+    messages = builder.new_update().merge_from(
+        source, on={'id': 'key'}, when_matched=[(None, {'v': MergeAssignment.function(values)})],
+        when_not_matched=[])
+    commit = builder.new_commit()
+    commit.commit(8, messages) if stream else commit.commit(messages)
+    assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.local_merge.t')).to_pylist() == [
+        {'id': 1, 'v': 'changed'}]
+
+
+def test_resolve_merge_keeps_order_and_validates_source_at_plan_time(update_rows_table):
+    _, table = update_rows_table
+    actions = MergePlan.resolve(
+        table, {'name': 'label', 'id': 'key'}, when_matched=[(None, {'v': 's.delta'})],
+        when_not_matched=[(None, {'v': 's.delta'})])
+    assert actions.target_keys == ['name', 'id']
+    assert actions.source_keys == ['label', 'key']
+    assert actions.source_to_target == [('label', 'name'), ('key', 'id')]
+    assert not actions.self_merge
+    with pytest.raises(ValueError, match='missing from source'):
+        actions.plan(['key', 'delta'])
+    with pytest.raises(ValueError, match='missing columns'):
+        actions.plan(['label', 'key'])
+    plan = actions.plan(['key', 'delta', 'label', 'unused'])
+    assert plan.source_projection == ['key', 'delta', 'label']
+    assert plan.inserts.target_columns == ['name', 'id']
+    assert plan.updates.output_schema.names == ['_ROW_ID', 'v']
+
+
+def test_merge_plan_requires_an_unrestricted_row_id_source_on_the_same_branch(update_rows_table, tmp_path):
+    _, table = update_rows_table
+
+    def resolve(source, keys=('_ROW_ID',)):
+        return MergePlan.resolve(table, iter(keys), source_read=source,
+                                 when_matched=[(None, {'v': 's.id'})]).self_merge
+
+    reopened = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('rows.t')
+    assert resolve(reopened.new_read_builder())
+    assert resolve(reopened.copy({'scan.mode': 'latest-full'}).new_read_builder())
+    assert not resolve(None)
+    assert not resolve(table.new_read_builder(), ('_ROW_ID', 'id'))
+    assert not resolve(table.new_read_builder().with_snapshot(None))
+    assert not resolve(table.new_read_builder().with_snapshot(table.latest_snapshot()))
+    assert not resolve(table.copy({'scan.snapshot-id': '1'}).new_read_builder())
+    assert not resolve(table.copy({'scan.mode': 'latest-delta'}).new_read_builder())
+    assert not resolve(table.copy({'scan.file-creation-time-millis': '1'}).new_read_builder())
+    assert not resolve(table.copy({'scan.bucket': '1'}).new_read_builder())
+    table.create_branch('dev')
+    assert not resolve(table.copy({'branch': 'dev'}).new_read_builder())
+    with pytest.raises(ValueError, match='snapshot only'):
+        resolve(table.new_read_builder().with_limit(1))
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_merge_from_preserves_explicit_empty_reads(update_rows_table, stream):
+    _, table = update_rows_table
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    empty_source = table.new_read_builder().with_snapshot(None)
+    assert builder.new_update().merge_from(
+        empty_source, on=['_ROW_ID'], when_matched=[(None, {'v': 's.id'})], when_not_matched=[]) == []
+
+    # All source rows are unmatched against an explicitly empty target.
+    update = builder.new_update().with_snapshot(None)
+    messages = update.merge_from(table.new_read_builder(), on=['_ROW_ID'],
+                                 when_matched=[], when_not_matched=[(None, '*')])
+    assert sum(file.row_count for m in messages for file in m.new_files_increment().new_files()) == 3
+
+
+def test_resolve_self_merge_defers_callback_projection_to_worker(update_rows_table):
+    _, table = update_rows_table
+    calls = []
+
+    def copy_id(rows):
+        calls.append(rows.to_pydict())
+        return rows['id']
+
+    clauses = [('s.v > 0', {'v': MergeAssignment.function(copy_id)})]
+    with pytest.raises(ValueError, match='unknown target'):
+        MergePlan.resolve(table, ['missing'], when_matched=clauses)
+    with pytest.raises(ValueError, match='Read column'):
+        MergePlan.resolve(table, ['_ROW_ID'], when_matched=clauses, read_columns=['missing'])
+    other = MergePlan.resolve(table, iter(['_ROW_ID']), when_matched=clauses)
+    assert not other.self_merge
+    with pytest.raises(ValueError, match='missing from source'):
+        other.plan(['id', 'v'])
+
+    actions = MergePlan.resolve(table, iter(['_ROW_ID']), source_read=table.new_read_builder(),
+                                when_matched=clauses, read_columns=['id'])
+    assert actions.self_merge
+    plan = actions.plan()
+    assert plan.updates.target_columns == ['_ROW_ID', 'id', 'v']
+    scan = pa.record_batch({'_ROW_ID': [7, 8], 'id': [21, 22], 'v': [1, 0]})
+    assert not calls
+    updates, deletes = plan.self_merge_execution(scan)
+    assert updates.to_pydict() == {'_ROW_ID': [7], 'v': [21]}
+    assert len(deletes) == 0
+    assert calls == [{'id': [21], '_ROW_ID': [7]}]
+
+
+def _copy_projected_value(rows):
+    assert rows.column_names == ['v', 'id', '_ROW_ID']
+    assert rows.to_pydict() == {'v': [10], 'id': [42], '_ROW_ID': [2]}
+    return rows['v']
+
+
+def test_self_merge_worker_preserves_projection_and_clause_order_on_pickle():
+    import pickle
+
+    schema = pa.schema([('id', pa.int64()), ('flag', pa.int64()), ('v', pa.int64()), ('unused', pa.string())])
+    clauses = [
+        WhenMatched.delete('s.flag < 0'),
+        WhenMatched.update({'v': MergeAssignment.function(_copy_projected_value)}, 't.flag != 0'),
+    ]
+    plan = MergePlan.for_self_merge(schema, clauses, ['v', 'id', 'v'])
+    assert plan.updates.target_columns == ['_ROW_ID', 'id', 'flag', 'v']
+    scan = pa.table({'_ROW_ID': [1, 2, 3], 'id': [41, 42, 43], 'flag': [-1, 1, 0], 'v': [5, 10, 15]})
+    worker = plan.self_merge_execution
+    for _ in range(2):
+        worker = pickle.loads(pickle.dumps(worker))
+        updates, deletes = worker(scan)
+        assert updates.to_pydict() == {'_ROW_ID': [2], 'v': [10]}
+        assert deletes.to_pylist() == [1]
+
+
+def test_self_merge_delete_scan_exposes_both_row_id_aliases():
+    import pickle
+
+    schema = pa.schema([('v', pa.int64())])
+    plan = MergePlan.for_self_merge(schema, [WhenMatched.delete('s._ROW_ID = t._ROW_ID AND t.v > 0')])
+    worker = pickle.loads(pickle.dumps(plan.self_merge_execution))
+    assert worker(pa.table({'_ROW_ID': [6, 7], 'v': [0, 1]})).to_pydict() == {'_ROW_ID': [7]}
+    with pytest.raises(ValueError, match='_ROW_ID'):
+        plan.self_merge_execution(pa.table({'v': [1]}))
+
+
+def test_merge_normalizes_ordered_keys_once():
+    assert MergePlan.normalize_on({'k2': 'b', 'k1': 'a'}) == (['k2', 'k1'], ['b', 'a'])
+    assert MergePlan.normalize_on(iter(['k2', 'k1'])) == (['k2', 'k1'], ['k2', 'k1'])
+
+
 @pytest.mark.parametrize('coalesced', [False, True])
 def test_merge_compiles_join_key_aliases_once(coalesced):
     from pypaimon_rust import MergeBatchExecution
@@ -1127,9 +1502,6 @@ def test_merge_compiles_join_key_aliases_once(coalesced):
     assert MergePlan.normalize_on(['id']) == (['id'], ['id'])
     with pytest.raises(ValueError, match='non-empty'):
         MergePlan.normalize_on([])
-    MergePlan.validate_source_columns(['id'], ['_ROW_ID'], {'_ROW_ID'}, table_source=True)
-    with pytest.raises(ValueError, match='missing'):
-        MergePlan.validate_source_columns(['id'], ['key'], {'key'})
     joined = pa.table({'t._ROW_ID': [3], 't.id': [7]})
     if not coalesced:
         joined = joined.append_column('s.key', pa.array([9]))

@@ -82,6 +82,20 @@ def test_postpone_statistics_aggregate_across_chunks(tmp_path):
     assert planner.input_statistics(table.slice(0, 0)).num_rows == 0
 
 
+def test_builder_planner_preserves_explicit_counts_and_statistics_schema(tmp_path):
+    table = _table(tmp_path, -2)
+    builder = table.new_postpone_fixed_bucket_write_builder().with_overwrite()
+    planner = builder.new_bucket_planner()
+    batch, _ = _input()
+    partial = planner.input_statistics(batch)
+    assert partial.schema == planner.statistics_schema()
+    assert planner.current_plan().num_rows == 0
+    plan = planner.plan(pa.RecordBatchReader.from_batches(planner.statistics_schema(), [partial]))
+    restored = builder.with_bucket_plan(plan).new_bucket_planner()
+    assert restored.current_plan().equals(plan)
+    assert restored.plan(partial).equals(plan)
+
+
 def test_plan_streams_partial_statistics_before_inferring_buckets(tmp_path):
     schema = _table(tmp_path, -2).schema()
     planner = PostponeBucketPlanner(schema)
