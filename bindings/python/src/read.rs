@@ -1171,25 +1171,6 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Return a split Plan including L0 and all matching data-evolution column files.
-    /// Scan filters and limits remain in effect; requires unrestricted query authorization.
-    fn plan_all(&self, py: Python<'_>) -> PyResult<PyPlan> {
-        if self
-            .incremental_scan
-            .is_some_and(|scan| scan.mode == IncrementalScanMode::Diff)
-        {
-            return Err(PyValueError::new_err(
-                "plan_all cannot apply DIFF row selection. Use plan() instead",
-            ));
-        }
-        py.detach(|| {
-            runtime().block_on(async {
-                let plan = self.core_scan()?.plan_all().await.map_err(to_py_err)?;
-                PyPlan::capture(&self.table, plan).await.map_err(to_py_err)
-            })
-        })
-    }
-
     fn file_group_ranges(&self, py: Python<'_>) -> PyResult<Vec<(i64, i64)>> {
         py.detach(|| {
             let ranges = runtime()
@@ -1220,10 +1201,17 @@ impl PyTableScan {
         })
     }
 
-    fn plan(&self, py: Python<'_>) -> PyResult<PyPlan> {
+    /// Plan a read. With all_files=True, include L0 and all matching Data Evolution
+    /// column files. Filters and limits still apply. Requires unrestricted access.
+    #[pyo3(signature = (*, all_files=false))]
+    fn plan(&self, py: Python<'_>, all_files: bool) -> PyResult<PyPlan> {
         py.detach(|| {
             runtime().block_on(async {
                 let plan = match self.incremental_scan {
+                    // A batch scan would discard the explicit incremental range.
+                    Some(_) if all_files => return Err(PyValueError::new_err(
+                        "all_files=True is unsupported for new_incremental_scan(). Use plan() for the selected range",
+                    )),
                     Some(incremental) => {
                         self.core_incremental_scan(
                             incremental.start_snapshot_id,
@@ -1233,6 +1221,7 @@ impl PyTableScan {
                         .plan_combined()
                         .await
                     }
+                    None if all_files => self.core_scan()?.plan_all().await,
                     None => self.core_scan()?.plan().await,
                 }
                 .map_err(to_py_err)?;
@@ -3419,16 +3408,18 @@ assert routing.plan().snapshot_id() == 2
                 })
             });
             let mut builder = PyReadBuilder::new(Arc::clone(&table));
+            let all_files = PyDict::new(py);
+            all_files.set_item("all_files", true).unwrap();
             builder.limit = Some(0);
             let scan = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
             assert_eq!(
                 scan.bind(py)
-                    .call_method0("plan_all")
+                    .call_method("plan", (), Some(&all_files))
                     .unwrap()
                     .len()
                     .unwrap(),
                 0,
-                "plan_all retains row LIMIT"
+                "plan(all_files=True) retains row LIMIT"
             );
             scan.bind(py)
                 .call_method1("with_file_filters", (false, true))
@@ -3470,7 +3461,10 @@ assert routing.plan().snapshot_id() == 2
                     scan.bind(py).call_method0("plan").unwrap().len().unwrap(),
                     expected_splits
                 );
-                let all = scan.bind(py).call_method0("plan_all").unwrap();
+                let all = scan
+                    .bind(py)
+                    .call_method("plan", (), Some(&all_files))
+                    .unwrap();
                 let all = all.extract::<PyRef<'_, PyPlan>>().unwrap();
                 assert_eq!(
                     all.inner
@@ -3479,7 +3473,7 @@ assert routing.plan().snapshot_id() == 2
                         .flat_map(|split| split.data_files())
                         .count(),
                     2,
-                    "plan_all includes L0 even when explicit file filters exclude it"
+                    "plan(all_files=True) includes L0 even when explicit file filters exclude it"
                 );
             }
             let fresh = Py::new(py, builder.new_scan(py).unwrap()).unwrap();

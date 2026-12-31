@@ -2929,8 +2929,9 @@ def test_de_snapshot_diff(tmp_path):
     }).with_projection(["id"])
     configured.with_filter({"method": "greaterThan", "field": "id", "literals": [2]})
     assert ids(configured, configured.new_scan()) == [4, 5]
-    with pytest.raises(ValueError, match="plan_all.*DIFF"):
-        reader.new_incremental_scan(1, 4, "diff").plan_all()
+    for mode in ("diff", "delta", "changelog", "auto"):
+        with pytest.raises(ValueError, match="all_files=True.*new_incremental_scan"):
+            reader.new_incremental_scan(1, 4, mode).plan(all_files=True)
     for scan in (reader.new_incremental_scan(1, 5, "diff"),
                  reader.new_incremental_scan(5, 5, "diff"), configured.new_scan()):
         with pytest.raises(NotImplementedError, match="supplied index results"):

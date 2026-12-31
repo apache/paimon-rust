@@ -282,7 +282,7 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
 
     for other in (
         pickle.loads(pickle.dumps(plan)),
-        builder.new_scan().plan_all(),
+        builder.new_scan().plan(all_files=True),
         builder.new_stream_scan().plan(),
         builder.new_incremental_scan(0, 2).plan(),
     ):

@@ -111,8 +111,10 @@ def test_batch_file_filters_apply_independently(tmp_path):
     })
     _append(table, [1], [2])
     scan = table.new_read_builder().new_scan()
-    split, = scan.plan_all().splits()
+    assert not scan.plan().splits()
+    split, = scan.plan(all_files=True).splits()
     assert [file.level for file in split.data_files()] == [0]
+    assert not scan.plan().splits()
     assert not scan.with_file_filters(only_read_real_buckets=False).plan().splits()
     assert len(scan.with_file_filters(skip_level0=False).plan().splits()) == 1
 
@@ -983,12 +985,12 @@ def test_commit_context_and_pinned_mutation_plan(tmp_path):
     commit.commit(_prepare(builder, [1, 2], [10, 20]))
     commit.close()
     assert ids == [1]
-    plan = empty.new_scan().plan_all()
+    plan = empty.new_scan().plan(all_files=True)
     assert plan.snapshot() is None and plan.snapshot_id() is None and len(plan) == 0
     captured = table.new_read_builder().with_snapshot(table.latest_snapshot())
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(_prepare(builder, [3], [30]))
-    plan = captured.new_scan().plan_all()
+    plan = captured.new_scan().plan(all_files=True)
     assert plan.snapshot().id() == plan.snapshot_id() == 1
     assert len(plan) == 1
 

@@ -151,8 +151,11 @@ current snapshot. This reads the storage inventory for the table.
 
 Use `table.new_system_read("files").read()` for live file metadata. To inspect
 files selected by a scan, call `split.data_files()` on each split returned by
-`scan.plan().splits()`. Use `scan.plan_all()` to include level-zero files and
-all matching Data Evolution column files. Both plans respect the scan limit.
+`scan.plan().splits()`. Use `scan.plan(all_files=True)` to include level-zero files
+and all matching Data Evolution column files. This requires unrestricted access.
+Both modes respect the scan limit. Explicit incremental scans created with
+`new_incremental_scan()` accept only `plan()` with the default file selection.
+
 Use `table.new_system_read("manifests").read()`
 for manifest file metadata and `table.new_system_read("table_indexes").read()`
 for index files. Both read builders and system reads accept
@@ -363,7 +366,7 @@ ranges and can be serialized like ordinary indexed splits.
 ```python
 from pypaimon_rust import RowIdPlan
 
-routing = RowIdPlan(table.new_read_builder().new_scan().plan_all())
+routing = RowIdPlan(table.new_read_builder().new_scan().plan(all_files=True))
 first_row_ids = routing.route(row_ids)  # row_ids is an Arrow Int64Array
 delete_groups = routing.route_by_bucket(row_ids)
 selected = routing.select(row_ids)

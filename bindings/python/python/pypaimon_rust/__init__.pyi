@@ -644,7 +644,7 @@ class TableScan:
         self, skip_level0: Optional[bool] = None, only_read_real_buckets: Optional[bool] = None
     ) -> TableScan:
         """Use batch scan policies for plan(), optionally
-        overriding either filter. plan_all() always includes level zero."""
+        overriding either filter. plan(all_files=True) always includes level zero."""
         ...
     def with_global_index_result(self, result: GlobalIndexResult) -> "TableScan":
         """Reuse an index selection. Authorized scans ignore supplied index selections."""
@@ -660,10 +660,10 @@ class TableScan:
         """Select a Java file-name or bucket shard; chunk shuffle uses balanced
         ranges of shuffled chunks. With balanced=True, append tables use row positions."""
         ...
-    def plan(self) -> Plan: ...
-    def plan_all(self) -> Plan:
-        """Split Plan including L0 and all matching data-evolution column files.
-        Retains scan filters and limits. Requires unrestricted query authorization."""
+    def plan(self, *, all_files: bool = False) -> Plan:
+        """Plan the selected splits. With all_files=True, include level-zero files
+        and all matching Data Evolution column files, retaining filters and limits.
+        This mode requires unrestricted access and does not apply to new_incremental_scan()."""
         ...
     def file_group_ranges(self) -> List[Tuple[int, int]]:
         """Inclusive ranges of overlapping files before projection, row selection and LIMIT."""
@@ -1403,7 +1403,7 @@ class BatchTableWrite:
 class BatchTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "BatchTableUpdate": ...
     def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "BatchTableUpdate":
-        """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
+        """Reuse file groups from plan(all_files=True) for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
         Data manifests are not replanned. Deletes still read the captured index
@@ -1509,7 +1509,7 @@ class TableUpdateByRowId:
 class StreamTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "StreamTableUpdate": ...
     def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "StreamTableUpdate":
-        """Reuse complete plan_all file groups for row-ID updates, deletes and shards.
+        """Reuse file groups from plan(all_files=True) for row-ID updates, deletes and shards.
 
         Workers reauthorize against the table; a plan is metadata, not a grant.
         Data manifests are not replanned. Deletes still read the captured index
