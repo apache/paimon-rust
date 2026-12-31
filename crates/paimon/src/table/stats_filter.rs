@@ -297,6 +297,16 @@ pub async fn split_min_max(
             message: format!("Unknown column '{column}'"),
             source: None,
         })?;
+    if plan.splits().iter().any(|split| {
+        split
+            .query_auth_grant()
+            .and_then(|grant| grant.select())
+            .is_some_and(|select| !select.iter().any(|name| name == column))
+    }) {
+        return Err(super::query_auth::unsupported(&format!(
+            "'{column}' is outside the columns this plan was authorized for"
+        )));
+    }
     let ty = schema.fields()[index].data_type();
     // A merge engine can produce non-key values outside the stored bounds.
     if !schema.primary_keys().is_empty() && !schema.primary_keys().iter().any(|k| k == column) {

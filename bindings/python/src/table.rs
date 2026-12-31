@@ -58,7 +58,7 @@ pub struct PyTable {
 type Properties = HashMap<String, String>;
 type TablePickle = (Py<PyAny>, (Py<PyBytes>, Option<Py<PaimonCatalog>>));
 
-enum Origin {
+pub(crate) enum Origin {
     Path(Properties),
     Filesystem(Py<PaimonCatalog>),
     Rest(Py<PaimonCatalog>, bool),
@@ -175,19 +175,19 @@ impl PySchemaManager {
 impl PyTable {
     #[cfg(test)]
     pub fn new(inner: Arc<paimon::table::Table>) -> Self {
+        Self::from_native(inner, Arc::new(Origin::Path(Properties::new())))
+    }
+
+    pub(crate) fn from_native(inner: Arc<paimon::table::Table>, origin: Arc<Origin>) -> Self {
         Self {
             source: TableSource::Native(inner),
             write_table: PyOnceLock::new(),
-            origin: Arc::new(Origin::Path(Properties::new())),
+            origin,
         }
     }
 
     pub(crate) fn from_catalog(table: paimon::table::Table, catalog: Py<PaimonCatalog>) -> Self {
-        Self {
-            source: TableSource::Native(Arc::new(table)),
-            write_table: PyOnceLock::new(),
-            origin: Arc::new(Origin::Filesystem(catalog)),
-        }
+        Self::from_native(Arc::new(table), Arc::new(Origin::Filesystem(catalog)))
     }
 
     pub(crate) fn from_catalog_schema(
@@ -258,11 +258,7 @@ impl PyTable {
                 crate::catalog::validate_hive_scan(table.schema().options())?;
             }
         }
-        Ok(Self {
-            source: TableSource::Native(Arc::new(table)),
-            write_table: PyOnceLock::new(),
-            origin: self.origin.clone(),
-        })
+        Ok(Self::from_native(Arc::new(table), self.origin.clone()))
     }
 
     // Writers and committers share the same storage and resolved snapshot.
@@ -901,9 +897,13 @@ impl PyTable {
             Some(dict) if !dict.is_empty() => {
                 let opts = crate::read::extract_options(dict)?;
                 let table = Arc::clone(self.native()?);
-                py.detach(|| PyReadBuilder::from_options(table, opts))
+                let origin = self.origin.clone();
+                py.detach(|| PyReadBuilder::from_options(table, origin, opts))
             }
-            _ => Ok(PyReadBuilder::new(Arc::clone(self.native()?))),
+            _ => Ok(PyReadBuilder::with_origin(
+                Arc::clone(self.native()?),
+                self.origin.clone(),
+            )),
         }
     }
 
@@ -1130,7 +1130,8 @@ impl PyTable {
     }
 
     fn new_stream_scan(&self) -> PyResult<crate::read::PyStreamTableScan> {
-        PyReadBuilder::new(Arc::clone(self.native()?)).new_stream_scan()
+        PyReadBuilder::with_origin(Arc::clone(self.native()?), self.origin.clone())
+            .new_stream_scan()
     }
 
     fn new_postpone_fixed_bucket_write_builder(

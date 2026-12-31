@@ -4615,6 +4615,13 @@ pub(super) mod tests {
                 },
             );
             let split = split_with_grant(Some(grant));
+            let plan = crate::table::Plan::new(vec![split.clone()]);
+            let bounds =
+                crate::table::stats_filter::split_min_max(&table, &plan, fields[0].name()).await;
+            assert!(
+                matches!(bounds, Err(crate::Error::Unsupported { ref message })
+                if message.contains("outside the columns"))
+            );
             let narrow = TableRead::new(&table, Vec::new(), Vec::new());
             assert!(narrow.to_arrow(std::slice::from_ref(&split)).is_ok());
             let wide = TableRead::new(&table, fields.clone(), Vec::new());
