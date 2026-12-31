@@ -2005,6 +2005,8 @@ pub struct Plan {
     /// Uniform count observed before manifest entries were packed into splits.
     #[cfg_attr(feature = "internal-api", serde(skip))]
     pub(super) snapshot_bucket_count: Option<i32>,
+    #[cfg_attr(feature = "internal-api", serde(default))]
+    used_global_index: bool,
     #[cfg_attr(
         feature = "internal-api",
         serde(default, skip_serializing_if = "Option::is_none")
@@ -2082,6 +2084,7 @@ impl Plan {
             snapshot_id: None,
             scan_stats: super::ScanStats::default(),
             snapshot_bucket_count: None,
+            used_global_index: false,
             row_id_source: None,
             snapshot: None,
         };
@@ -2089,6 +2092,17 @@ impl Plan {
         plan.scan_stats.split_candidates_built = plan.splits.len();
         plan.scan_stats.splits_before_limit = plan.splits.len();
         plan
+    }
+
+    /// Whether a scalar global index supplied the selection, even for zero matches.
+    /// Explicit row ranges and file statistics alone do not imply an index lookup.
+    pub fn used_global_index(&self) -> bool {
+        self.used_global_index
+    }
+
+    pub(super) fn with_global_index_used(mut self, used: bool) -> Self {
+        self.used_global_index = used;
+        self
     }
 
     pub(super) fn with_row_id_source(mut self, table: &super::Table) -> Self {
@@ -2181,6 +2195,7 @@ impl Plan {
             snapshot_id: self.snapshot_id,
             snapshot: self.snapshot.clone(),
             snapshot_bucket_count: self.snapshot_bucket_count,
+            used_global_index: self.used_global_index,
             row_id_source: self.row_id_source.clone(),
             scan_stats: self.scan_stats.clone(),
         };

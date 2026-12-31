@@ -204,6 +204,7 @@ impl IndexedLookup {
 
     /// Only the key index selects candidate rows. Additional filters belong to the reader.
     pub async fn plan(&self, keys: Vec<Datum>) -> Result<Plan> {
+        let used_global_index = !keys.is_empty();
         let ranges = if keys.is_empty() {
             Vec::new()
         } else {
@@ -221,5 +222,6 @@ impl IndexedLookup {
             .with_global_index_result(GlobalIndexResult::from_row_ranges(ranges))?
             .plan()
             .await
+            .map(|plan| plan.with_global_index_used(used_global_index))
     }
 }

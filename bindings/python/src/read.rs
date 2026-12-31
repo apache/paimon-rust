@@ -1925,12 +1925,9 @@ impl PyPlan {
             .collect()
     }
 
-    /// True if every split has an explicit row-range selection, including an empty plan.
-    fn is_indexed(&self) -> bool {
-        self.inner
-            .splits()
-            .iter()
-            .all(|split| split.row_ranges().is_some())
+    /// True if planning actually used a scalar global index.
+    fn used_global_index(&self) -> bool {
+        self.inner.used_global_index()
     }
 
     /// Whether any split carries row filters or column masks.

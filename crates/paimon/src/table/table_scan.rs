@@ -3713,9 +3713,12 @@ impl<'a> PaimonTableScan<'a> {
             }
             _ => self.row_ranges.clone().map(ScalarSelection::Ranges),
         };
+        let mut used_global_index = index.is_some() && selection.is_some();
         if matches!(&selection, Some(ScalarSelection::Ranges(ranges)) if ranges.is_empty()) {
             scan_stats.record_split_planning(0, false);
-            return Ok(Plan::new(Vec::new()).with_snapshot_id(snapshot.id()));
+            return Ok(Plan::new(Vec::new())
+                .with_snapshot_id(snapshot.id())
+                .with_global_index_used(used_global_index));
         }
         // Positional scans count all candidate row IDs. Pruning a preceding
         // manifest or file here would renumber the surviving rows; intersect
@@ -3749,6 +3752,7 @@ impl<'a> PaimonTableScan<'a> {
                 selection = self
                     .evaluate_global_index(snapshot, files, settings, &data_ranges)
                     .await?;
+                used_global_index = selection.is_some();
             }
         }
         self.plan_snapshot_from_entries(
@@ -3761,6 +3765,7 @@ impl<'a> PaimonTableScan<'a> {
             scan_stats,
         )
         .await
+        .map(|plan| plan.with_global_index_used(used_global_index))
     }
 
     #[allow(clippy::too_many_arguments)]
