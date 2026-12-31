@@ -1008,3 +1008,66 @@ def test_nested_sequence_order(tmp_path, separate_files, kind, dtype, order, fir
         seq = dict(fields[1], type=dict(type="ROW", fields=kind["fields"][:1]))
         read_type = json.dumps(dict(type="ROW", fields=[fields[2], seq]))
         assert values(table.new_read_builder().with_read_type(read_type)) == ["first"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_positional_row_uses_live_projection_and_header(tmp_path, streaming):
+    from types import SimpleNamespace
+
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path)).copy({"ignore-update-before": "true"})
+    builder = table.new_stream_write_builder() if streaming else table.new_batch_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+
+    class Row:
+        fields = [SimpleNamespace(name="name"), SimpleNamespace(name="id")]
+
+        def __init__(self, header):
+            self.header = header
+
+        def get_row_kind(self):
+            return SimpleNamespace(value=self.header)
+
+        def get_field(self, index):
+            assert index == 1
+            return 17
+
+    try:
+        writer.with_write_type(["id"])
+        writer.write_row(Row(1))
+        writer.write_row(Row(0))
+        original = {"id": 19, "name": "excluded"}
+        writer.write_row(original)
+        assert original == {"id": 19, "name": "excluded"}
+        messages = writer.prepare_commit(7) if streaming else writer.prepare_commit()
+        writer.abort()
+        commit.commit(7, messages) if streaming else commit.commit(messages)
+    finally:
+        writer.close()
+        commit.close()
+    assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t ORDER BY id")).to_pydict() == {
+        "id": [17, 19], "name": [None, None]}
+
+
+def test_stream_writer_accepts_checkpoint_and_legacy_compaction_flag(tmp_path):
+    _make_empty_table(str(tmp_path))
+    builder = _get_table(str(tmp_path)).new_stream_write_builder()
+    writer, commit = builder.new_write(), builder.new_commit()
+    try:
+        with pytest.raises(TypeError):
+            writer.prepare_commit()
+        with pytest.raises(TypeError):
+            writer.prepare_commit(wait_compaction=True)
+        with pytest.raises(OverflowError):
+            writer.prepare_commit(1 << 63)
+        for i, prepare in enumerate([
+            lambda: writer.prepare_commit(1),
+            lambda: writer.prepare_commit(commit_identifier=2),
+            lambda: writer.prepare_commit(False, 3),
+            lambda: writer.prepare_commit(wait_compaction=True, commit_identifier=4),
+        ], start=1):
+            writer.write_arrow_batch(_batch([i], ["value"]))
+            commit.commit(i, prepare())
+    finally:
+        writer.close()
+        commit.close()

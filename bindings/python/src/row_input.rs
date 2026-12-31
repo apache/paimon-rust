@@ -19,10 +19,10 @@ use arrow::array::{Array, ArrayRef, Int64Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::pyarrow::ToPyArrow;
 use arrow::record_batch::RecordBatch;
-use paimon::spec::{TableSchema, ROW_ID_FIELD_NAME};
+use paimon::spec::{BlobDescriptor, DataType as PaimonType, TableSchema, ROW_ID_FIELD_NAME};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyInt, PyList};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyInt, PyList, PyString, PyTuple};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -117,7 +117,12 @@ fn blob_map_column(
     crate::arrow_input::array_from_pyarrow(&array)
 }
 
-fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> PyResult<ArrayRef> {
+pub(crate) fn column(
+    rows: &[Bound<'_, PyDict>],
+    name: &str,
+    ty: &DataType,
+    key: bool,
+) -> PyResult<ArrayRef> {
     let py = rows[0].py();
     let arrow = py.import("pyarrow")?;
     let values = rows
@@ -165,14 +170,17 @@ fn column(rows: &[Bound<'_, PyDict>], name: &str, ty: &DataType, key: bool) -> P
 
 // Internal rows expose positional access. A projected row can supply fields
 // in a different order, so only read the requested names at their own positions.
-fn selected_row<'py>(
+pub(crate) fn selected_row<'py>(
     row: Bound<'py, PyAny>,
     schema: &TableSchema,
-    names: &HashSet<&str>,
+    names: Option<&HashSet<&str>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     // A cursor may reuse its dictionary or positional row on the next iteration.
     let values = PyDict::new(row.py());
     if let Ok(dict) = row.cast::<PyDict>() {
+        let Some(names) = names else {
+            return dict.copy();
+        };
         for &name in names {
             if let Some(value) = dict.get_item(name)? {
                 values.set_item(name, value)?;
@@ -181,7 +189,7 @@ fn selected_row<'py>(
         return Ok(values);
     }
     let read = |i: usize, name: &str| -> PyResult<()> {
-        if names.contains(name) {
+        if names.is_none_or(|names| names.contains(name)) {
             if values.contains(name)? {
                 return Err(PyValueError::new_err(format!(
                     "duplicate row field: {name}"
@@ -208,7 +216,151 @@ fn selected_row<'py>(
     Ok(values)
 }
 
-type UpdateBatch = (RecordBatch, Option<Py<PyAny>>);
+/// Python objects stay live until core selects and consumes their payloads.
+/// The caller supplies private dictionaries, never a user's mutable input.
+pub(crate) type BlobObjects = Vec<(String, Py<PyAny>)>;
+
+fn blob_value<'py>(
+    value: Bound<'py, PyAny>,
+    ty: &PaimonType,
+    objects: &mut BlobObjects,
+) -> PyResult<Bound<'py, PyAny>> {
+    let py = value.py();
+    let value = if value.hasattr("as_py")? {
+        value.call_method0("as_py")?
+    } else {
+        value
+    };
+    if value.is_none() || value.is_instance_of::<PyBytes>() {
+        return Ok(value);
+    }
+    let scalar = value.is_instance_of::<PyString>() || value.is_instance_of::<PyByteArray>();
+    match ty {
+        PaimonType::Array(array) => {
+            if scalar {
+                return Err(PyValueError::new_err(
+                    "ARRAY<BLOB> field value must be a list or tuple.",
+                ));
+            }
+            let result = PyList::empty(py);
+            for item in value.try_iter()? {
+                result.append(blob_value(item?, array.element_type(), objects)?)?;
+            }
+            Ok(result.into_any())
+        }
+        PaimonType::Map(map) => {
+            if scalar || !value.hasattr("__iter__")? {
+                return Err(PyValueError::new_err(
+                    "MAP<X, BLOB> field value must be a mapping or key/value pairs",
+                ));
+            }
+            let entries = if value.hasattr("items")? {
+                value.call_method0("items")?
+            } else {
+                value
+            };
+            let result = PyList::empty(py);
+            for item in entries.try_iter()? {
+                let item = item?;
+                if !(item.is_instance_of::<PyList>() || item.is_instance_of::<PyTuple>())
+                    || item.len()? != 2
+                {
+                    return Err(PyValueError::new_err(
+                        "MAP<X, BLOB> entries must be key/value pairs",
+                    ));
+                }
+                result.append((
+                    item.get_item(0)?,
+                    blob_value(item.get_item(1)?, map.value_type(), objects)?,
+                ))?;
+            }
+            Ok(result.into_any())
+        }
+        _ if value.hasattr("new_input_stream")? => {
+            if value
+                .getattr_opt("PLACE_HOLDER")?
+                .is_some_and(|marker| value.is(&marker))
+            {
+                return Err(PyValueError::new_err(
+                    "Blob placeholders are reserved for unchanged rows.",
+                ));
+            }
+            // The optional source is literal bytes or a portable descriptor.
+            // Even descriptor-shaped literal bytes must be copied as payload.
+            if let Some(source) = value.getattr_opt("blob_source")?.filter(|s| !s.is_none()) {
+                if let Ok(bytes) = source.cast::<PyBytes>() {
+                    if !crate::blob::is_serialized_descriptor(bytes.as_bytes()) {
+                        return Ok(source);
+                    }
+                } else {
+                    let descriptor = BlobDescriptor::new(
+                        source.getattr("uri")?.extract()?,
+                        source.getattr("offset")?.extract()?,
+                        source.getattr("length")?.extract()?,
+                    );
+                    return Ok(PyBytes::new(py, &descriptor.serialize()).into_any());
+                }
+            }
+            let uri = format!("pypaimon-blob-row://{}", uuid::Uuid::new_v4());
+            let bytes = BlobDescriptor::new(uri.clone(), 0, -1).serialize();
+            objects.push((uri, value.unbind()));
+            Ok(PyBytes::new(py, &bytes).into_any())
+        }
+        _ => Ok(value),
+    }
+}
+
+pub(crate) fn encode_blobs(
+    schema: &TableSchema,
+    rows: &[Bound<'_, PyDict>],
+    keys: &[String],
+    objects: &mut BlobObjects,
+) -> PyResult<()> {
+    for field in schema.fields() {
+        let name = field.name();
+        if !field.data_type().is_blob_file_field() || keys.iter().any(|key| key == name) {
+            continue;
+        }
+        let descriptor = schema
+            .core_options()
+            .blob_descriptor_fields()
+            .contains(name);
+        let view = schema.core_options().blob_view_fields().contains(name);
+        for row in rows {
+            let Some(value) = row.get_item(name)? else {
+                continue;
+            };
+            if value.is_none()
+                || value.is_instance_of::<PyBytes>()
+                || value.hasattr("__arrow_array__")?
+            {
+                continue;
+            }
+            let encoded = if descriptor && value.hasattr("to_descriptor")? {
+                value
+                    .call_method0("to_descriptor")
+                    .and_then(|d| d.call_method0("serialize"))
+                    .map_err(|err| {
+                        let error = PyValueError::new_err(concat!(
+                            "blob-descriptor-field row values must be serialized ",
+                            "BlobDescriptor bytes or a Blob with a descriptor."
+                        ));
+                        error.set_cause(value.py(), Some(err));
+                        error
+                    })?
+            } else if view && value.hasattr("view_struct")? {
+                value.getattr("view_struct")?.call_method0("serialize")?
+            } else if descriptor || view {
+                // Inline fields cannot contain temporary stream references.
+                continue;
+            } else {
+                blob_value(value, field.data_type(), objects)?
+            };
+            row.set_item(name, encoded)?;
+        }
+    }
+    Ok(())
+}
 
 /// Encode each selected value once. Only repeat Arrow values for rows with
 /// multiple targets. Core orders the matches within each file group.
@@ -217,8 +369,8 @@ pub(crate) fn update_batch(
     rows: &Bound<'_, PyAny>,
     row_ids_by_row: Vec<Vec<i64>>,
     names: &[String],
-    blob_row_encoder: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Option<UpdateBatch>> {
+    objects: &mut BlobObjects,
+) -> PyResult<Option<RecordBatch>> {
     if names.is_empty() {
         return Err(PyValueError::new_err("column_names cannot be empty"));
     }
@@ -241,7 +393,7 @@ pub(crate) fn update_batch(
             indices.extend(std::iter::repeat_n(selected.len() as u64, targets.len()));
         }
         ids.extend(targets);
-        selected.push(selected_row(row, schema, &requested)?);
+        selected.push(selected_row(row, schema, Some(&requested))?);
     }
     if rows.next().transpose()?.is_some() {
         return Err(length_error());
@@ -249,10 +401,7 @@ pub(crate) fn update_batch(
     if selected.is_empty() {
         return Ok(None);
     }
-    let readers = match blob_row_encoder {
-        Some(encode) => encode.call1((&selected,))?.extract::<Option<Py<PyAny>>>()?,
-        None => None,
-    };
+    encode_blobs(schema, &selected, &[], objects)?;
     let indices = indices.map(UInt64Array::from);
     let mut fields = vec![Field::new(ROW_ID_FIELD_NAME, DataType::Int64, false)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids))];
@@ -278,7 +427,7 @@ pub(crate) fn update_batch(
         columns.push(values);
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-        .map(|batch| Some((batch, readers)))
+        .map(Some)
         .map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
@@ -288,6 +437,7 @@ pub(crate) fn upsert_batches(
     schema: &TableSchema,
     rows: &[Bound<'_, PyDict>],
     keys: &[String],
+    objects: &mut BlobObjects,
 ) -> PyResult<Vec<RecordBatch>> {
     let fields = schema
         .fields()
@@ -308,6 +458,7 @@ pub(crate) fn upsert_batches(
             encoded.insert(name, column(rows, name, field.data_type(), true)?);
         }
     }
+    encode_blobs(schema, rows, keys, objects)?;
     let mut batches = Vec::new();
     let mut start = 0;
     while start < rows.len() {

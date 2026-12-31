@@ -51,14 +51,6 @@ use super::{
     TableWrite, VectorRead, VectorScanPlan,
 };
 
-/// Install a per-call reader for live Python BLOBs and return the previous reader.
-pub fn replace_row_id_blob_reader(
-    update: &mut super::TableUpdateByRowId,
-    reader: Option<std::sync::Arc<dyn crate::io::UriReaderFactory>>,
-) -> Option<std::sync::Arc<dyn crate::io::UriReaderFactory>> {
-    std::mem::replace(&mut update.blob_uri_reader_factory, reader)
-}
-
 /// The resolved view travels with a table, while authorization and snapshot verification
 /// always belong to the receiving process.
 #[derive(serde::Serialize, serde::Deserialize)]
