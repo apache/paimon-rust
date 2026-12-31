@@ -32,7 +32,6 @@ use pyo3::types::PyDict;
 
 use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
-use crate::commit_callback::PyManifestEntry;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
 use crate::read::{read_row_ranges, PyReadBuilder, PySplit};
@@ -904,16 +903,6 @@ impl PyTable {
                 self.origin.clone(),
             )),
         }
-    }
-
-    fn data_file_paths(
-        &self,
-        py: Python<'_>,
-        entries: Vec<Py<PyManifestEntry>>,
-    ) -> PyResult<Vec<String>> {
-        let table = self.native()?;
-        py.detach(|| table.data_file_paths(entries.iter().map(|entry| &entry.get().inner)))
-            .map_err(to_py_err)
     }
 
     /// Intersect the split with inclusive row ranges and half-open file slices.
