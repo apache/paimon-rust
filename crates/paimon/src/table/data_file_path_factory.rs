@@ -96,6 +96,7 @@ pub(super) fn partition_computer(
 }
 
 /// Check serialized worker input before resolving a path or importing an unpartitioned commit.
+#[cfg(feature = "internal-api")]
 pub fn validate_unpartitioned_input(table: &Table, partition: &[u8]) -> Result<()> {
     if table.schema().partition_keys().is_empty() {
         validate_empty_partition(partition)?;
