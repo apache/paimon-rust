@@ -1982,6 +1982,19 @@ impl PyPlan {
             .collect()
     }
 
+    /// True if planning actually used a scalar global index.
+    fn used_global_index(&self) -> bool {
+        self.inner.used_global_index()
+    }
+
+    /// Whether any split carries row filters or column masks.
+    fn has_query_auth_rules(&self) -> bool {
+        self.inner
+            .splits()
+            .iter()
+            .any(|split| split.has_query_auth_rules())
+    }
+
     /// Summarize the current slice without exporting individual splits or files.
     fn summary(&self, py: Python<'_>) -> PyResult<plan_summary::PyPlanSummary> {
         py.detach(|| plan_summary::PyPlanSummary::from_splits(self.inner.splits()))

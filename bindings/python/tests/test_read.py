@@ -353,11 +353,40 @@ def test_bucket_check_cannot_reuse_pre_grouped_splits(tmp_path):
         scan.with_global_index_result(selected).plan().group_by_bucket()
 
 
+def test_scan_tracks_global_index_use_independently_of_split_ranges(tmp_path):
+    import pickle
+
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.rdb")
+    ctx.sql("CREATE TABLE paimon.rdb.t (id INT) WITH ("
+            "'bucket'='-1', 'data-evolution.enabled'='true', 'row-tracking.enabled'='true')")
+    ctx.sql("INSERT INTO paimon.rdb.t (id) VALUES (1), (3)")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("rdb.t")
+
+    def plan(key):
+        return table.new_read_builder().with_filter(
+            {"method": "equal", "field": "id", "literals": [key]}).new_scan().plan()
+
+    assert not plan(9).used_global_index()
+    table.new_global_index_build_builder().with_index_type("btree").with_index_column("id").execute()
+    for ranges in ([], [(0, 1)]):
+        explicit = table.new_read_builder().with_row_ranges(ranges).new_scan().plan()
+        assert not explicit.used_global_index()
+    for key in (1, 2, 9):
+        result = plan(key)
+        assert result.used_global_index()
+        assert pickle.loads(pickle.dumps(result[:0])).used_global_index()
+
+
 def test_split_min_max_reuses_one_captured_plan(tmp_path):
     import pickle
 
     table = _make_table_with_data(str(tmp_path))
     plan = table.new_read_builder().new_scan().plan()
+    assert not plan.used_global_index()
+    assert not plan.has_query_auth_rules()
+    assert not plan[:0].used_global_index()
     assert plan.split_min_max("id") == [(1, 3)]
     assert len(plan.splits()) == 1
     ctx = SQLContext()
@@ -3074,6 +3103,7 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     payload = pickle.dumps(lookup)
     pinned = lookup.snapshot().id()
     assert not lookup.plan([]).splits()
+    assert lookup.plan([needle]).used_global_index()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
     ctx.sql("INSERT INTO paimon.rdb.t (id, name) VALUES (1, 'a')")
     with pytest.raises(ValueError, match="incomplete"):
