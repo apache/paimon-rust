@@ -421,7 +421,7 @@ class MergePlan:
         table: "Table", on: Union[Mapping[str, str], Iterable[str]], *,
         when_matched: Sequence[Tuple[Optional[str], Any]] = (),
         when_not_matched: Sequence[Tuple[Optional[str], Any]] = (),
-        same_view: bool = False, read_columns: Sequence[str] = (),
+        source_read: Optional["ReadBuilder"] = None, read_columns: Sequence[str] = (),
     ) -> MergeActions: ...
     @staticmethod
     def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
@@ -1510,7 +1510,7 @@ class BatchTableUpdate:
     ) -> "BatchTableUpdate": ...
     def merge_from(
         self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
-        when_not_matched: Sequence[Tuple[Optional[str], Any]], same_view: bool = False,
+        when_not_matched: Sequence[Tuple[Optional[str], Any]],
     ) -> List[CommitMessage]: ...
     def merge_into(
         self, source: Optional[Union[pyarrow.Table, Table, ReadBuilder]], *, on: Sequence[Tuple[str, str]],
@@ -1620,7 +1620,7 @@ class StreamTableUpdate:
     ) -> "StreamTableUpdate": ...
     def merge_from(
         self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
-        when_not_matched: Sequence[Tuple[Optional[str], Any]], same_view: bool = False,
+        when_not_matched: Sequence[Tuple[Optional[str], Any]],
     ) -> List[CommitMessage]: ...
     def merge_into(
         self, source: Optional[Union[pyarrow.Table, Table, ReadBuilder]], *, on: Sequence[Tuple[str, str]],

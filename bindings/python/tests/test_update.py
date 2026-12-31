@@ -1327,7 +1327,7 @@ def test_merge_from_resolves_aliased_update_and_insert(tmp_path, stream):
         update.merge_from(table.new_read_builder(), on=['id'], when_matched=[(None, {'v': 's.unknown'})],
                           when_not_matched=[])
     with pytest.raises(ValueError, match='Self-merge'):
-        update.merge_from(table.new_read_builder(), on=iter(['_ROW_ID']), same_view=True,
+        update.merge_from(table.new_read_builder(), on=iter(['_ROW_ID']),
                           when_matched=[], when_not_matched=[(None, '*')])
     messages = update.merge_from(source, on={'id': 'key'}, when_matched=[(None, {'v': 's.v'})],
                                  when_not_matched=[(None, '*')])
@@ -1383,6 +1383,45 @@ def test_resolve_merge_keeps_order_and_validates_source_at_plan_time(update_rows
     assert plan.updates.output_schema.names == ['_ROW_ID', 'v']
 
 
+def test_merge_plan_requires_an_unrestricted_row_id_source_on_the_same_branch(update_rows_table, tmp_path):
+    _, table = update_rows_table
+
+    def resolve(source, keys=('_ROW_ID',)):
+        return MergePlan.resolve(table, iter(keys), source_read=source,
+                                 when_matched=[(None, {'v': 's.id'})]).self_merge
+
+    reopened = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('rows.t')
+    assert resolve(reopened.new_read_builder())
+    assert resolve(reopened.copy({'scan.mode': 'latest-full'}).new_read_builder())
+    assert not resolve(None)
+    assert not resolve(table.new_read_builder(), ('_ROW_ID', 'id'))
+    assert not resolve(table.new_read_builder().with_snapshot(None))
+    assert not resolve(table.new_read_builder().with_snapshot(table.latest_snapshot()))
+    assert not resolve(table.copy({'scan.snapshot-id': '1'}).new_read_builder())
+    assert not resolve(table.copy({'scan.mode': 'latest-delta'}).new_read_builder())
+    assert not resolve(table.copy({'scan.file-creation-time-millis': '1'}).new_read_builder())
+    assert not resolve(table.copy({'scan.bucket': '1'}).new_read_builder())
+    table.create_branch('dev')
+    assert not resolve(table.copy({'branch': 'dev'}).new_read_builder())
+    with pytest.raises(ValueError, match='snapshot only'):
+        resolve(table.new_read_builder().with_limit(1))
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_merge_from_preserves_explicit_empty_reads(update_rows_table, stream):
+    _, table = update_rows_table
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    empty_source = table.new_read_builder().with_snapshot(None)
+    assert builder.new_update().merge_from(
+        empty_source, on=['_ROW_ID'], when_matched=[(None, {'v': 's.id'})], when_not_matched=[]) == []
+
+    # All source rows are unmatched against an explicitly empty target.
+    update = builder.new_update().with_snapshot(None)
+    messages = update.merge_from(table.new_read_builder(), on=['_ROW_ID'],
+                                 when_matched=[], when_not_matched=[(None, '*')])
+    assert sum(file.row_count for m in messages for file in m.new_files_increment().new_files()) == 3
+
+
 def test_resolve_self_merge_defers_callback_projection_to_worker(update_rows_table):
     from pypaimon_rust import MergeBatchExecution
 
@@ -1403,7 +1442,7 @@ def test_resolve_self_merge_defers_callback_projection_to_worker(update_rows_tab
     with pytest.raises(ValueError, match='missing from source'):
         other.plan(['id', 'v'])
 
-    actions = MergePlan.resolve(table, iter(['_ROW_ID']), same_view=True,
+    actions = MergePlan.resolve(table, iter(['_ROW_ID']), source_read=table.new_read_builder(),
                                 when_matched=clauses, read_columns=['id'])
     assert actions.self_merge
     plan = actions.plan()

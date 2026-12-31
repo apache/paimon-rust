@@ -853,21 +853,26 @@ impl UpdateContext {
         on: &Bound<'_, PyAny>,
         when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        same_view: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         use paimon::table::MergeSource;
 
         self.ensure_unplanned()?;
         let py = source.py();
+        let table_source = Self::table_source(source)?;
         let actions = crate::merge_plan::PyMergeActions::resolve(
             &self.table,
             on,
             when_matched,
             when_not_matched,
-            same_view && source.is_instance_of::<crate::read::PyReadBuilder>(),
+            table_source
+                .as_ref()
+                .filter(|_| !self.inner.is_snapshot_pinned()),
             Vec::new(),
         )?;
-        let mut source = Self::merge_source(Some(source))?;
+        let mut source = match table_source {
+            Some(source) => source,
+            None => MergeSource::Batches(arrow_table_batches(source)?),
+        };
         if let MergeSource::Table { table, .. } = &source {
             let schema = table.schema();
             actions.validate_source(
@@ -894,22 +899,26 @@ impl UpdateContext {
         )
     }
 
+    fn table_source(source: &Bound<'_, PyAny>) -> PyResult<Option<paimon::table::MergeSource>> {
+        if let Ok(reader) = source.cast::<crate::read::PyReadBuilder>() {
+            return reader.try_borrow()?.merge_source().map(Some);
+        }
+        if let Ok(table) = source.cast::<crate::table::PyTable>() {
+            return Ok(Some(paimon::table::MergeSource::table(
+                table.try_borrow()?.native()?.clone(),
+            )));
+        }
+        Ok(None)
+    }
+
     fn merge_source(source: Option<&Bound<'_, PyAny>>) -> PyResult<paimon::table::MergeSource> {
         use paimon::table::MergeSource;
-        match source {
-            None => Ok(MergeSource::SelfTable),
-            Some(source) if source.is_instance_of::<crate::read::PyReadBuilder>() => source
-                .extract::<PyRef<crate::read::PyReadBuilder>>()?
-                .merge_source(),
-            Some(source) if source.is_instance_of::<crate::table::PyTable>() => {
-                Ok(MergeSource::table(
-                    source
-                        .extract::<PyRef<crate::table::PyTable>>()?
-                        .native()?
-                        .clone(),
-                ))
-            }
-            Some(source) => Ok(MergeSource::Batches(arrow_table_batches(source)?)),
+        let Some(source) = source else {
+            return Ok(MergeSource::SelfTable);
+        };
+        match Self::table_source(source)? {
+            Some(table) => Ok(table),
+            None => Ok(MergeSource::Batches(arrow_table_batches(source)?)),
         }
     }
 
@@ -1634,17 +1643,16 @@ impl PyStreamTableUpdate {
     }
 
     /// Prepare and execute a local MERGE using the actual table schemas.
-    #[pyo3(signature = (source, *, on, when_matched, when_not_matched, same_view=false))]
+    #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
     fn merge_from(
         &self,
         source: &Bound<'_, PyAny>,
         on: &Bound<'_, PyAny>,
         when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        same_view: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.context
-            .merge_from(source, on, when_matched, when_not_matched, same_view)
+            .merge_from(source, on, when_matched, when_not_matched)
     }
 
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched, commit_identifier))]
@@ -1816,17 +1824,16 @@ impl PyBatchTableUpdate {
     }
 
     /// Prepare and execute a local MERGE using the actual table schemas.
-    #[pyo3(signature = (source, *, on, when_matched, when_not_matched, same_view=false))]
+    #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]
     fn merge_from(
         &self,
         source: &Bound<'_, PyAny>,
         on: &Bound<'_, PyAny>,
         when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        same_view: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.context
-            .merge_from(source, on, when_matched, when_not_matched, same_view)
+            .merge_from(source, on, when_matched, when_not_matched)
     }
 
     #[pyo3(signature = (source, *, on, when_matched, when_not_matched))]

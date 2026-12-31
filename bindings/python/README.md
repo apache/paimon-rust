@@ -498,17 +498,22 @@ source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
 
 For distributed execution, `actions = MergePlan.resolve(table, on,
 when_matched=matched, when_not_matched=inserts)` validates the target and resolves
-clauses before inspecting the source. Call `actions.plan(source_columns)` to
-validate the source and compute projections. For a full same-view row-ID merge,
-set `same_view=True` and call `actions.plan()`. Matched callbacks normally receive
-sorted, qualified columns. For a self-merge with a restricted input, pass the
+clauses before reading source rows. Call `actions.plan(source_columns)` to
+validate the source and compute projections. For a Paimon source, pass
+`source_read=source.new_read_builder()` to `resolve`. When `actions.self_merge`
+is true, call `actions.plan()` and reuse the target scan. Otherwise keep the
+source scan and pass its columns to `actions.plan(source_columns)`.
+Matched callbacks normally receive sorted, qualified columns. For a self-merge
+with a restricted input, pass the
 ordered target names including the row ID as `callable_input_columns` to
 `MergeBatchExecution.for_matched`. Only the callback sees these unqualified names.
 
 For local execution, call `update.merge_from(source, on=keys,
 when_matched=matched, when_not_matched=inserts)` with the same clause pairs.
 The SDK obtains the schemas from the target and any source read builder.
-Set `same_view=True` only for a table source sharing the target read view.
+Only an exact `_ROW_ID` join on unrestricted reads of the same table location
+and branch can reuse the target scan. Pinned and incremental reads keep their
+own source scan.
 Matched callbacks see the target key type under both join aliases.
 For streams, pass the checkpoint identifier to the committer.
 

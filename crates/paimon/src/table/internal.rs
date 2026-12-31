@@ -52,6 +52,7 @@ pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
+pub use super::table_merge_into::can_self_merge;
 pub use super::table_read::index_batch::read_plans;
 pub use super::update_input::parse_timestamp_text;
 pub use super::vector_search_builder::VectorSearchState;

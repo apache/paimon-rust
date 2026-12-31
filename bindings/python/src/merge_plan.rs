@@ -23,6 +23,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use paimon::spec::{Datum, Predicate, PredicateOperator as Op, ROW_ID_FIELD_NAME as ROW_ID};
+use paimon::table::MergeSource;
 use paimon_datafusion::MergePlan;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -86,7 +87,7 @@ impl PyMergeActions {
         on: &Bound<'_, PyAny>,
         when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        same_view: bool,
+        source: Option<&MergeSource>,
         read_columns: Vec<String>,
     ) -> PyResult<Self> {
         let py = on.py();
@@ -100,7 +101,7 @@ impl PyMergeActions {
             }
         }
         let self_merge =
-            same_view && matches!(on.as_slice(), [(t, s)] if t == ROW_ID && s == ROW_ID);
+            source.is_some_and(|s| paimon::table::internal::can_self_merge(table, s, &on));
         let options = schema.core_options();
         let has_delete = when_matched.iter().any(|(_, spec)| spec.is_none());
         for (valid, option) in [
@@ -281,21 +282,24 @@ impl PyMergePlan {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (table, on, *, when_matched=Vec::new(), when_not_matched=Vec::new(), same_view=false, read_columns=Vec::new()))]
+    #[pyo3(signature = (table, on, *, when_matched=Vec::new(), when_not_matched=Vec::new(), source_read=None, read_columns=Vec::new()))]
     fn resolve(
         table: &crate::table::PyTable,
         on: &Bound<'_, PyAny>,
         when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
         when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
-        same_view: bool,
+        source_read: Option<&crate::read::PyReadBuilder>,
         read_columns: Vec<String>,
     ) -> PyResult<PyMergeActions> {
+        let source = source_read
+            .map(crate::read::PyReadBuilder::merge_source)
+            .transpose()?;
         PyMergeActions::resolve(
             table.native()?,
             on,
             when_matched,
             when_not_matched,
-            same_view,
+            source.as_ref(),
             read_columns,
         )
     }
