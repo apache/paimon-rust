@@ -86,6 +86,7 @@ fn validate_empty_partition(partition: &[u8]) -> Result<()> {
 }
 
 impl BucketPaths {
+    #[cfg(feature = "internal-api")]
     pub fn for_schema(location: &str, schema: &TableSchema) -> Result<Self> {
         let root = data_file_path(location, schema.core_options().data_file_path_directory());
         Self::new(java_file_path(&root), schema)
