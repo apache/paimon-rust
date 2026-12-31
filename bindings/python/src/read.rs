@@ -2120,25 +2120,26 @@ impl PyRowIdReadIndex {
         Ok(py.detach(|| Self::build(splits)))
     }
 
-    /// Positional reads cannot reproduce scores or identify rows by masked IDs.
-    /// Filters and deletions still permit lookup after reading the visible IDs.
+    /// Lookup needs global row IDs and a read that can project them.
+    /// Ordinary filters and deletions still permit reading the visible IDs.
     #[staticmethod]
     fn for_lookup(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
         let splits = Self::capture(py, splits)?;
-        py.detach(|| {
-            for split in &splits {
-                let auth =
-                    paimon::table::internal::split_authorization(split).map_err(to_py_err)?;
-                if split.scores().is_some()
-                    || auth
-                        .and_then(|a| a.column_masking.as_ref())
-                        .is_some_and(|m| m.contains_key("_ROW_ID"))
-                {
-                    return Ok(None);
-                }
-            }
-            Ok(Some(Self::build(splits)))
-        })
+        Ok(py.detach(|| {
+            let available = splits.iter().all(|split| {
+                // A protected read cannot project _ROW_ID, even with an
+                // unrestricted grant. Leave grant validation to the full read.
+                matches!(
+                    paimon::table::internal::split_authorization(split),
+                    Ok(None)
+                ) && split.scores().is_none()
+                    && split
+                        .data_files()
+                        .iter()
+                        .all(|file| file.row_count == 0 || file.first_row_id.is_some())
+            });
+            available.then(|| Self::build(splits))
+        }))
     }
 
     // Reuse the plan pickle so worker handoff never creates a Python object per split.
