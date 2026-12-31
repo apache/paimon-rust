@@ -337,6 +337,23 @@ def test_variant_get_sliced_nonnullable_children(binary_type, metadata):
         assert variant_get(sliced, "$", pa.int64()).to_pylist() == expected
 
 
+@pytest.mark.parametrize("binary_type", [pa.binary(), pa.large_binary()])
+def test_missing_replace_keeps_nonmonotonic_object_offsets(binary_type):
+    from pypaimon_rust.data import variant_replace
+
+    # Java sorts field names independently of the order in which values were appended.
+    value = bytes([2, 2, 1, 0, 2, 0, 4, 12, 2, 12, 1])
+    metadata = b"\x01\x02\x00\x01\x02za"
+    array = pa.StructArray.from_arrays([
+        pa.array([value], type=binary_type), pa.array([metadata], type=binary_type)
+    ], names=["value", "metadata"])
+    result = variant_replace(array, {"$.missing": pa.array([5])})
+    assert result.equals(array)
+    assert result.field(0).buffers()[2].address == array.field(0).buffers()[2].address
+    with pytest.raises(ValueError, match="does not exist"):
+        variant_replace(array, {"$.missing": pa.array([5])}, strict=True)
+
+
 def test_typed_variant_edits_preserve_metadata_and_nulls():
     from pypaimon_rust.data import variant_replace, variant_set
     array = pa.StructArray.from_arrays([

@@ -28,10 +28,12 @@ use arrow_array::{
     LargeStringArray, StringArray, StructArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Default)]
 struct Edits {
+    skip: bool,
     value: Option<usize>,
     children: Vec<(PathSegment, Edits)>,
 }
@@ -58,6 +60,32 @@ impl Edits {
         Ok(())
     }
 
+    // Resolve replacement paths before allocating a builder. A missing path must
+    // not reorder an object whose physical values are not in field-name order.
+    fn select(
+        &mut self,
+        value: Option<VariantRef<'_>>,
+        strict: bool,
+        updates: &[(String, ArrayRef)],
+    ) -> Result<bool> {
+        if let Some(i) = self.value {
+            if strict && value.is_none() {
+                return data_invalid(format!("VARIANT path does not exist: {}", updates[i].0));
+            }
+            self.skip = value.is_none();
+        } else {
+            self.skip = true;
+            for (segment, child) in &mut self.children {
+                let next = match value {
+                    Some(parent) => parent.get_path_segments(std::slice::from_ref(segment))?,
+                    None => None,
+                };
+                self.skip &= !child.select(next, strict, updates)?;
+            }
+        }
+        Ok(!self.skip)
+    }
+
     fn write(
         &self,
         out: &mut VariantBuilder,
@@ -79,10 +107,9 @@ impl Edits {
                         id: f.id,
                         offset: out.write_pos() - start,
                     });
-                    let child = self
-                        .children
-                        .iter()
-                        .find(|(s, _)| matches!(s, PathSegment::Key(k) if k==f.key));
+                    let child = self.children.iter().find(|(s, child)| {
+                        !child.skip && matches!(s, PathSegment::Key(k) if k==f.key)
+                    });
                     if let Some((_, child)) = child {
                         child.write(out, f.value, args, row, insert)?;
                     } else {
@@ -126,7 +153,7 @@ impl Edits {
                     if let Some((_, child)) = self
                         .children
                         .iter()
-                        .find(|(s, _)| *s == PathSegment::Index(i))
+                        .find(|(s, child)| !child.skip && *s == PathSegment::Index(i))
                     {
                         child.write(out, element, args, row, insert)?;
                     } else {
@@ -238,7 +265,7 @@ fn append(
 
 /// Update existing exact paths, or insert a missing final object key.
 pub fn variant_set(column: &StructArray, updates: &[(String, ArrayRef)]) -> Result<StructArray> {
-    update(column, updates, true, false)
+    update(column, updates, EditMode::Set)
 }
 
 /// Replace existing exact paths, optionally rejecting missing paths.
@@ -247,14 +274,18 @@ pub fn variant_replace(
     updates: &[(String, ArrayRef)],
     strict: bool,
 ) -> Result<StructArray> {
-    update(column, updates, false, strict)
+    update(column, updates, EditMode::Replace { strict })
+}
+
+enum EditMode {
+    Set,
+    Replace { strict: bool },
 }
 
 fn update(
     column: &StructArray,
     updates: &[(String, ArrayRef)],
-    insert: bool,
-    strict: bool,
+    mode: EditMode,
 ) -> Result<StructArray> {
     let mut edits = Edits::default();
     for (i, (path, v)) in updates.iter().enumerate() {
@@ -276,14 +307,6 @@ fn update(
     let mut cache = RebuildMetadataCache::default();
     let mut rows = Vec::with_capacity(column.len());
     let mut changed = [false, false];
-    let paths = if strict {
-        updates
-            .iter()
-            .map(|(path, _)| parse_path(path))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
     for row in 0..column.len() {
         if column.is_null(row) {
             rows.push(None);
@@ -292,17 +315,21 @@ fn update(
         let value = binary(column.column(0), row)?;
         let metadata = binary(column.column(1), row)?;
         let root = VariantRef::new(value, metadata, 0)?;
-        for (path, (name, _)) in paths.iter().zip(updates) {
-            if root.get_path_segments(path)?.is_none() {
-                return data_invalid(format!("VARIANT path does not exist: {name}"));
+        if let EditMode::Replace { strict } = mode {
+            if !edits.select(Some(root), strict, updates)? {
+                rows.push(Some([Cow::Borrowed(value), Cow::Borrowed(metadata)]));
+                continue;
             }
         }
         let mut out = VariantBuilder::with_source_metadata(cache.get_or_parse(metadata)?);
-        edits.write(&mut out, root, updates, row, insert)?;
+        edits.write(&mut out, root, updates, row, matches!(mode, EditMode::Set))?;
         let result = out.result()?;
         changed[0] |= result.value() != value;
         changed[1] |= result.metadata() != metadata;
-        rows.push(Some([result.value, result.metadata]));
+        rows.push(Some([
+            Cow::Owned(result.value),
+            Cow::Owned(result.metadata),
+        ]));
     }
     let mut children = column.columns().to_vec();
     for (i, array) in children.iter_mut().enumerate() {
@@ -311,7 +338,7 @@ fn update(
         }
         let values = rows
             .iter()
-            .map(|v| v.as_ref().map(|parts| parts[i].as_slice()));
+            .map(|v| v.as_ref().map(|parts| parts[i].as_ref()));
         *array = if array.data_type() == &DataType::LargeBinary {
             Arc::new(LargeBinaryArray::from_iter(values))
         } else {
