@@ -1052,22 +1052,40 @@ def test_index_captured_row_id_selections():
         assert index.row_ids_at([1, 0]).equals(RowIdReadIndex(splits).row_ids_at([1, 0]))
         reader = table.new_read_builder().with_projection(["name", "_ROW_ID"]).new_read()
         ids = pa.array([1, 3, 2, 0, 2]).slice(1)
-        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index, ids)).read_all()
+        result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index.select(ids, exact=True), ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
-        assert list(reader.read_row_ids(index, ids.slice(0, 0), blob_parallelism=2)) == []
+        assert list(reader.read_row_ids(plan, ids.slice(0, 0), blob_parallelism=2)) == []
         with pytest.raises(ValueError, match="must be greater than zero"):
-            reader.read_row_ids(index, ids, blob_parallelism=0)
+            reader.read_row_ids(index.select(ids, exact=True), ids, blob_parallelism=0)
         with pytest.raises(KeyError, match="outside Dataset: 1"):
-            reader.read_row_ids(index, pa.array([0, 1]))
+            index.select(pa.array([0, 1]), exact=True)
         # The captured index contains row 0 but the reader can still filter it out.
         filtered = (table.new_read_builder().with_projection(["name", "_ROW_ID"])
                     .with_filter({"method": "equal", "field": "name", "literals": ["c"]}))
         with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
-            filtered.new_read().read_row_ids(index, pa.array([0, 2, 0]))
+            filtered.new_read().read_row_ids(plan, pa.array([0, 2, 0]))
         with pytest.raises(KeyError, match="outside Dataset: 9"):
-            reader.read_row_ids(index, pa.array([9, 9]))
-        with pytest.raises(ValueError, match="projection"):
-            builder.new_read().read_row_ids(index, ids)
+            index.select(pa.array([9, 9]), exact=True)
+        with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
+            filtered.new_read().read_row_ids(plan, pa.array([9, 0, 1, 2, 9]))
+        for projected in (builder, table.new_read_builder().with_projection(["name"])):
+            read = projected.new_read()
+            expected = pa.RecordBatchReader.from_stream(read.read_arrow(plan)).schema
+            selected = pa.RecordBatchReader.from_stream(read.read_row_ids(index.select(ids, exact=True), ids)).read_all()
+            assert pa.RecordBatchReader.from_stream(read.read_row_ids(plan, ids)).read_all().equals(selected)
+            assert selected.schema.equals(expected, check_metadata=True)
+            assert selected["name"].to_pylist() == ["d", "c", "a", "c"]
+            assert read.read_row_ids(plan, ids.slice(0, 0)).schema.equals(expected)
+        with_kind = table.new_read_builder().with_projection(["id"]).with_include_row_kind(True).new_read()
+        selected = pa.RecordBatchReader.from_stream(with_kind.read_row_ids(index.select(ids, exact=True), ids)).read_all()
+        assert selected.column_names == ["rowkind", "id"]
+        assert selected["id"].to_pylist() == [4, 3, 1, 3]
+        explicit = table.new_read_builder().with_read_type(json.dumps({
+            "type": "ROW", "fields": [{"name": "_ROW_ID", "id": 42, "type": "BIGINT"}],
+        })).new_read()
+        batch = pa.RecordBatchReader.from_stream(explicit.read_row_ids(plan, ids)).read_all()
+        assert batch.column_names == ["_ROW_ID"]
+        assert batch.column(0).to_pylist() == ids.to_pylist()
         assert index.position_count() == 3
         ids = index.row_ids_at([2, 1, 0, 1])
         assert ids.equals(pa.array([3, 2, 0, 2]))
@@ -1128,22 +1146,25 @@ def test_indexed_read_checks_membership_before_opening_data_files(tmp_path):
     for path in files:
         path.rename(path.with_suffix(".hidden"))
     with pytest.raises(KeyError, match="outside Dataset: 9"):
-        builder.new_read().read_row_ids(index, pa.array([0, 9]))
+        index.select(pa.array([0, 9]), exact=True)
 
 
-def test_row_id_take_indices():
-    take = RowIdReadIndex.take_indices
-    found = pa.array([0, 9, 4, 2**63 - 1]).slice(1)
-    requested = pa.array([4, 2**63 - 1, 9, 4])
-    assert found.take(take(found, requested)).equals(requested)
-    empty = pa.array([], type=pa.int64())
-    assert take(empty, empty).equals(empty)
-    with pytest.raises(KeyError, match=r"Row IDs not found: \[9, 0, 1\]"):
-        take(pa.array([2]), pa.array([9, 0, 2, 9, 1, 0]))
+def test_row_id_gather_reads_only_the_supplied_plan(tmp_path):
+    table = _make_append_position_table(str(tmp_path), row_tracking=True)
+    builder = table.new_read_builder().with_projection(["id"])
+    plan = builder.new_scan().plan()
+    reader = builder.new_read()
+    ids = pa.array([0, 0])
+    index = RowIdReadIndex(plan)
+    with pytest.raises(TypeError):
+        reader.read_row_ids(index, ids)
+    with pytest.raises(ValueError, match="null"):
+        reader.read_row_ids(plan, pa.array([0, None]))
     with pytest.raises(RuntimeError, match="Duplicate"):
-        take(pa.array([4, 4]), pa.array([4]))
-    with pytest.raises(RuntimeError, match="Null"):
-        take(found, pa.array([4, None]))
+        reader.read_row_ids(Plan(plan.snapshot_id(), plan.splits() * 2), ids)
+    with pytest.raises(KeyError, match=r"Row IDs not found: \[0\]"):
+        reader.read_row_ids(plan[:0], ids)
+    assert pa.RecordBatchReader.from_stream(reader.read_row_ids(index.select(ids), ids)).read_all().num_rows == 2
 
 
 def test_with_row_ranges():
@@ -2193,6 +2214,10 @@ def test_preload_managed_blob_descriptors(tmp_path):
     empty = RowIdReadIndex([])
     assert only.preload_blob_descriptors(empty, 4096).num_rows == 0
     assert read.preload_blob_descriptors(empty, 4096).schema == data.schema
+    selected = table.new_read_builder().with_row_ranges([(0, 0), (2, 2)]).new_scan().plan()
+    for items in (selected, selected.splits()):
+        with pytest.raises(ValueError, match="managed BLOB"):
+            read.preload_blob_descriptors(RowIdReadIndex(items), 4096)
     for invalid in (table.new_read_builder().with_limit(1),
                     table.new_read_builder().with_projection(["id"]),
                     table.copy({"blob-as-descriptor": "true"}).new_read_builder()):

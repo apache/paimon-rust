@@ -152,7 +152,7 @@ pub(super) async fn read_retained_vector_index_header(
         Ok(header) => header,
         Err(error) => {
             let check_size = match &error {
-                // OpenDAL reports a local EISDIR as a temporary Unexpected error.
+                // Some backends wrap EISDIR in a temporary Unexpected error.
                 crate::Error::IoUnexpected { source, .. }
                     if std::error::Error::source(source)
                         .and_then(|cause| cause.downcast_ref::<io::Error>())
@@ -161,7 +161,9 @@ pub(super) async fn read_retained_vector_index_header(
                     true
                 }
                 crate::Error::IoUnexpected { source, .. } if !source.is_temporary() => {
-                    if source.is_permanent() && source.kind() == opendal::ErrorKind::NotFound {
+                    if source.kind() == opendal::ErrorKind::IsADirectory
+                        || (source.is_permanent() && source.kind() == opendal::ErrorKind::NotFound)
+                    {
                         return Ok(None);
                     }
                     // Retry layers mark terminal errors as persistent, including 404s.
@@ -186,8 +188,8 @@ pub(super) async fn read_retained_vector_index_header(
             return Err(vector_header_read_error(path, error));
         }
     };
-    // With an unknown total in Content-Range, OpenDAL may report the length
-    // of the response fragment. Confirm a potentially short object with stat.
+    // Some backends report only the fragment length. Confirm a potentially
+    // short object with stat before treating the index as truncated.
     let object_size = match header
         .reported_size
         .filter(|&size| size >= header.expected_size)

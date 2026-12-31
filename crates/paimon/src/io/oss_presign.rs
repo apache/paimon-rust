@@ -26,7 +26,7 @@ use reqsign_aliyun_oss::{
     AssumeRoleWithOidcCredentialProvider, Credential, EcsRamRoleCredentialProvider,
     EnvCredentialProvider, RequestSigner, SigningVersion, StaticCredentialProvider,
 };
-use reqsign_core::{Context, OsEnv, ProvideCredentialChain, Signer};
+use reqsign_core::{OsEnv, ProvideCredentialChain, Signer};
 use reqsign_file_read_tokio::TokioFileRead;
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,7 @@ impl SigningOptions {
         let transport =
             super::user_agent::UserAgentTransport::new(&super::user_agent::oss_user_agent(props));
         let user_agent = transport.user_agent().clone();
-        let context = Context::new()
+        let context = opendal::raw::reqsign_context()
             .with_env(OsEnv)
             .with_file_read(TokioFileRead)
             .with_http_send(opendal::HttpTransporter::new(transport));
@@ -977,7 +977,7 @@ mod tests {
         let mut io = builder.build().unwrap();
         let options = Arc::get_mut(io.oss_signing.as_mut().unwrap()).unwrap();
         if let Some(envs) = env {
-            let ctx = Context::new()
+            let ctx = opendal::raw::reqsign_context()
                 .with_env(reqsign_core::StaticEnv {
                     envs,
                     home_dir: None,

@@ -1505,9 +1505,9 @@ impl PyTableRead {
         };
         self.read_splits(
             py,
+            self.configured_read()?.with_ordered(ordered),
             splits,
             parallelism,
-            ordered,
             blob_parallelism,
             include_row_kind,
         )
@@ -1516,17 +1516,13 @@ impl PyTableRead {
     fn read_splits(
         &self,
         py: Python<'_>,
+        mut read: TableRead<'_>,
         splits: &[DataSplit],
         parallelism: Option<usize>,
-        ordered: bool,
         blob_parallelism: Option<usize>,
         include_row_kind: Option<bool>,
     ) -> PyResult<(SchemaRef, ArrowRecordBatchStream)> {
         py.detach(|| {
-            // Validate config (e.g. projection) before the empty-splits fast
-            // path so an invalid projection fails consistently regardless of
-            // how many splits are passed.
-            let mut read = self.configured_read()?;
             if let Some(workers) = blob_parallelism {
                 read = read.with_blob_parallelism(workers).map_err(to_py_err)?;
             }
@@ -1546,10 +1542,7 @@ impl PyTableRead {
                 };
                 (read, policy.workers)
             };
-            let read = read
-                .with_parallelism(parallelism)
-                .map_err(to_py_err)?
-                .with_ordered(ordered);
+            let read = read.with_parallelism(parallelism).map_err(to_py_err)?;
             let splits = runtime()
                 .block_on(read.authorize_splits(splits))
                 .map_err(to_py_err)?;
@@ -1604,24 +1597,70 @@ impl PyTableRead {
         blob_descriptors::preload(py, self, &index.inner, max_bytes)
     }
 
-    /// Gather selected rows in request order. Repeated IDs share the physical read.
-    #[pyo3(signature = (index, row_ids, *, parallelism=None, blob_parallelism=None))]
+    /// Gather a preselected plan in request order. Repeated IDs share the physical read.
+    #[pyo3(signature = (plan, row_ids, *, parallelism=None, blob_parallelism=None))]
     fn read_row_ids(
         &self,
         py: Python<'_>,
-        index: &PyRowIdReadIndex,
+        plan: &PyPlan,
         row_ids: &Bound<'_, PyAny>,
         parallelism: Option<usize>,
         blob_parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
         let requested = row_id_array(row_ids)?;
-        // A dataset lookup must reject out-of-range IDs before opening any file.
-        let splits = index.selection(py, &requested, true)?;
-        let (schema, stream) =
-            self.read_splits(py, &splits, parallelism, true, blob_parallelism, None)?;
-        let column = schema.index_of("_ROW_ID").map_err(|_| {
-            PyValueError::new_err("read_row_ids requires _ROW_ID in the projection")
-        })?;
+        if requested.null_count() != 0 {
+            return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
+        }
+        let splits = if requested.is_empty() {
+            &[][..]
+        } else {
+            plan.inner.splits()
+        };
+        use paimon::spec::{BigIntType, ROW_ID_FIELD_ID, ROW_ID_FIELD_NAME};
+
+        // Keep the caller's physical projection (including nested read types) intact.
+        // Only the gather needs an ID when the caller did not select it.
+        let mut builder = self.builder(&self.table)?;
+        let mut read = builder.new_read().map_err(to_py_err)?;
+        // The DE reader projects system columns by name, including explicit read types.
+        let hidden = !read
+            .read_type()
+            .iter()
+            .any(|f| f.name() == ROW_ID_FIELD_NAME);
+        if hidden {
+            let mut fields = read.read_type().to_vec();
+            fields.push(DataField::new(
+                ROW_ID_FIELD_ID,
+                ROW_ID_FIELD_NAME.to_owned(),
+                DataType::BigInt(BigIntType::new()),
+            ));
+            read = builder
+                .with_read_type(fields)
+                .new_read()
+                .map_err(to_py_err)?;
+        }
+        let (mut schema, stream) = self.read_splits(
+            py,
+            read.with_ordered(true),
+            splits,
+            parallelism,
+            blob_parallelism,
+            None,
+        )?;
+        let column = schema
+            .index_of(ROW_ID_FIELD_NAME)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        if hidden {
+            let mut output = schema.as_ref().clone();
+            output.fields = output
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != column)
+                .map(|(_, field)| field.clone())
+                .collect();
+            schema = Arc::new(output);
+        }
         let batches = py.detach(|| -> PyResult<Vec<RecordBatch>> {
             let input = runtime()
                 .block_on(stream.try_collect::<Vec<_>>())
@@ -1652,6 +1691,11 @@ impl PyTableRead {
                     None,
                 )
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
+            if hidden {
+                for batch in &mut out {
+                    batch.remove_column(column);
+                }
             }
             Ok(out)
         })?;
@@ -2332,7 +2376,7 @@ impl PyRowIdReadIndex {
         self.inner.position_count()
     }
 
-    /// Return IDs in the Arrow representation used by select and take_indices.
+    /// Return IDs in the Arrow representation used by select.
     fn row_ids_at(&self, py: Python<'_>, positions: Vec<u64>) -> PyResult<Py<PyAny>> {
         let ids = py.detach(|| {
             positions
@@ -2349,52 +2393,25 @@ impl PyRowIdReadIndex {
         ids.to_data().to_pyarrow(py).map(Bound::unbind)
     }
 
-    /// Map a request into a returned batch, independent of split and read order.
-    /// A row may be requested repeatedly but must identify a single physical result.
-    #[staticmethod]
-    fn take_indices(
-        py: Python<'_>,
-        found: &Bound<'_, PyAny>,
-        requested: &Bound<'_, PyAny>,
-    ) -> PyResult<Py<PyAny>> {
-        let found = row_id_array(found)?;
-        let requested = row_id_array(requested)?;
-        if found.null_count() != 0 || requested.null_count() != 0 {
-            return Err(PyRuntimeError::new_err("Null row id in row selection"));
-        }
-        let indices = py.detach(|| -> PyResult<Int64Array> {
-            row_id_positions(
-                &requested,
-                found.iter().enumerate().map(|(i, id)| (id, i as i64)),
-            )
-            .map(Int64Array::from)
-        })?;
-        indices.to_data().to_pyarrow(py).map(Bound::unbind)
-    }
-
     /// Intersect with the captured ranges, or reject the first missing ID for an exact lookup.
     #[pyo3(signature = (row_ids, *, exact=false))]
     fn select(&self, py: Python<'_>, row_ids: &Bound<'_, PyAny>, exact: bool) -> PyResult<PyPlan> {
-        let splits = self.selection(py, &row_id_array(row_ids)?, exact)?;
-        Ok(paimon::table::Plan::new(splits).into())
-    }
-}
-
-impl PyRowIdReadIndex {
-    fn selection(&self, py: Python<'_>, ids: &Int64Array, exact: bool) -> PyResult<Vec<DataSplit>> {
+        let ids = row_id_array(row_ids)?;
         if ids.null_count() != 0 {
             return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
         }
-        py.detach(|| {
-            if exact {
-                self.inner.select_exact(ids.values())
-            } else {
-                Ok(self.inner.select(ids.values()))
-            }
-        })
-        .map_err(|id| {
-            pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
-        })
+        let splits = py
+            .detach(|| {
+                if exact {
+                    self.inner.select_exact(ids.values())
+                } else {
+                    Ok(self.inner.select(ids.values()))
+                }
+            })
+            .map_err(|id| {
+                pyo3::exceptions::PyKeyError::new_err(format!("Row ID outside Dataset: {id}"))
+            })?;
+        Ok(paimon::table::Plan::new(splits).into())
     }
 }
 

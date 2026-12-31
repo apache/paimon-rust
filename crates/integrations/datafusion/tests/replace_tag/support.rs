@@ -167,6 +167,10 @@ impl Service for FailTagWrites {
         self.inner.info()
     }
 
+    fn hints(&self) -> opendal::Hints {
+        self.inner.hints()
+    }
+
     fn capability(&self) -> Capability {
         self.inner.capability()
     }

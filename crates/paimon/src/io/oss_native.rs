@@ -29,25 +29,22 @@ use opendal::{
 pub(super) mod tests;
 
 pub(super) fn capability() -> Capability {
-    Capability {
-        stat: true,
-        read: true,
-        read_with_suffix: true,
-        list: true,
-        list_with_recursive: true,
-        shared: true,
-        write: true,
-        write_can_empty: true,
-        write_can_multi: true,
-        write_with_if_not_exists: true,
-        write_multi_min_size: Some(100 * 1024),
-        write_multi_max_size: Some(usize::try_from(5_u64 << 30).unwrap_or(usize::MAX)),
-        create_dir: true,
-        delete: true,
-        copy: true,
-        copy_with_if_not_exists: true,
-        ..Default::default()
-    }
+    Capability::new()
+        .with_stat(true)
+        .with_read(true)
+        .with_read_with_suffix(true)
+        .with_list(true)
+        .with_list_with_recursive(true)
+        .with_write(true)
+        .with_write_can_empty(true)
+        .with_write_can_multi(true)
+        .with_write_with_if_not_exists(true)
+        .with_write_multi_min_size(Some(100 * 1024))
+        .with_write_multi_max_size(Some(5_u64 << 30))
+        .with_create_dir(true)
+        .with_delete(true)
+        .with_copy(true)
+        .with_copy_with_if_not_exists(true)
 }
 
 /// Dispatch through the same lazy initialization, fork check and request gate
