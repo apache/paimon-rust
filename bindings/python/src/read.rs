@@ -30,7 +30,6 @@ use futures::TryStreamExt;
 use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
 use paimon::table::internal::{
     blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
-    SplitPartitions,
 };
 use paimon::table::{
     ArrowRecordBatchStream, DataSplit, GlobalIndexResult, IncrementalScanMode, ReadSnapshot,
@@ -695,18 +694,13 @@ fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<Inc
 }
 
 impl PyTableScan {
-    fn base_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
+    fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
         let mut scan = self.read_builder()?.new_scan();
         if let Some((skip_level0, only_read_real_buckets)) = self.file_filters {
             scan = scan
                 .with_file_filters(skip_level0, only_read_real_buckets)
                 .map_err(to_py_err)?;
         }
-        Ok(scan)
-    }
-
-    fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
-        let mut scan = self.base_scan()?;
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -1160,32 +1154,6 @@ impl PyTableScan {
             .map_err(to_py_err)?;
         slf.shard = Some((index, count));
         Ok(slf)
-    }
-
-    /// Return one entry per selected partition before projection and LIMIT.
-    fn list_partition_entries(
-        &self,
-        py: Python<'_>,
-    ) -> PyResult<Vec<crate::partition::PyPartitionEntry>> {
-        if self.incremental_scan.is_some() {
-            return Err(PyValueError::new_err(
-                "file metadata uses table snapshot or incremental-between-timestamp options",
-            ));
-        }
-        py.detach(|| {
-            let entries = runtime()
-                .block_on(self.base_scan()?.list_partition_entries())
-                .map_err(to_py_err)?;
-            let partitions =
-                Arc::new(SplitPartitions::new(self.table.schema()).map_err(to_py_err)?);
-            Ok(entries
-                .into_iter()
-                .map(|inner| crate::partition::PyPartitionEntry {
-                    inner,
-                    partitions: Arc::clone(&partitions),
-                })
-                .collect())
-        })
     }
 
     /// Plan a read. With all_files=True, include L0 and all matching Data Evolution
@@ -3409,32 +3377,6 @@ assert routing.plan().snapshot_id() == 2
                 0,
                 "plan(all_files=True) retains row LIMIT"
             );
-            scan.bind(py)
-                .call_method1("with_file_filters", (false, true))
-                .unwrap();
-            let entries = scan
-                .bind(py)
-                .call_method0("list_partition_entries")
-                .unwrap();
-            let entry = entries.get_item(0).unwrap();
-            assert_eq!(
-                entry
-                    .getattr("file_count")
-                    .unwrap()
-                    .extract::<i64>()
-                    .unwrap(),
-                2,
-                "partition metadata ignores row LIMIT"
-            );
-            assert_eq!(
-                entry
-                    .getattr("total_buckets")
-                    .unwrap()
-                    .extract::<i32>()
-                    .unwrap(),
-                1
-            );
-
             builder.limit = None;
             let scan = Py::new(py, builder.new_scan(py).unwrap()).unwrap();
             assert_eq!(

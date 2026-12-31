@@ -23,7 +23,7 @@ from pathlib import Path
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, PartitionEntry, RowIdPlan, Table, TableSchema
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, RowIdPlan, Table, TableSchema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -914,7 +914,7 @@ def test_pin_batch_scan_caps_delta_and_creation_time(branch_tables):
     for key in ("scan.file-creation-time-millis", "scan.creation-time-millis"):
         builder = main.copy({key: future}).new_read_builder().with_snapshot(first)
         assert not builder.new_scan().plan().splits()
-        assert not builder.new_scan().list_partition_entries()
+        assert not builder.new_scan().plan(all_files=True).splits()
     assert len(main.new_read_builder().with_snapshot(first).new_scan().plan().splits()) == 1
 
 
@@ -1295,37 +1295,35 @@ def test_filesystem_partition_spec_uses_schema_order(tmp_path):
     rows, token = catalog.list_partitions_paged("db.t", max_results=1)
     assert token is None
     table = catalog.get_table("db.t")
-    entries = table.new_read_builder().new_scan().list_partition_entries()
-    assert [entry.spec for entry in entries] == [part.spec for part in rows]
-    assert [list(entry.spec) for entry in entries] == [["z", "a"], ["z", "a"]]
+    assert [list(part.spec) for part in rows] == [["z", "a"], ["z", "a"]]
+    partitions = table.new_system_read("partitions").with_projection(["partition"]).read()
+    assert sorted(partitions.column("partition").to_pylist()) == ["z=42/a=11", "z=43/a=22"]
 
 
-def test_partition_entries_follow_scan_snapshot(branch_tables):
+def test_partitions_system_table_follows_snapshot(branch_tables):
     main, _, empty = branch_tables
     view = main.copy({"scan.snapshot-id": "1"})
-    part, = view.new_read_builder().new_scan().list_partition_entries()
-    assert isinstance(part, PartitionEntry)
-    assert part.spec == {"dt": "blue"}
-    assert part.record_count == part.file_count == 1
-    assert part.file_size_in_bytes > 0 and part.last_file_creation_time > 0
+    part, = view.new_system_read("partitions").read().to_pylist()
+    assert part["partition"] == "dt=blue"
+    assert part["record_count"] == part["file_count"] == 1
+    assert part["file_size_in_bytes"] > 0 and part["last_update_time"] is not None
     split, = view.new_read_builder().new_scan().plan().splits()
-    assert part.partition == split.partition_bytes()
-    assert part.total_buckets == split.total_buckets()
-    builder = main.new_read_builder().with_snapshot(main.snapshots_by_id([1])[0])
-    pinned, = builder.new_scan().list_partition_entries()
-    assert pinned.spec == part.spec
-    assert builder.with_snapshot(None).new_scan().list_partition_entries() == []
-    assert empty.new_read_builder().new_scan().list_partition_entries() == []
+    assert split.partition() == {"dt": "blue"}
+    assert part["total_buckets"] == split.total_buckets()
+    read = main.new_system_read("partitions")
+    assert read.with_snapshot(main.earliest_snapshot()).read().to_pylist() == [part]
+    assert read.with_snapshot(None).read().num_rows == 0
+    assert empty.new_system_read("partitions").read().num_rows == 0
 
 
-def test_partition_entries_follow_filters_before_limit(branch_tables):
+def test_partition_selection_is_local_to_the_scan(branch_tables):
     main, _, _ = branch_tables
     builder = main.new_read_builder().with_limit(1)
-    assert len(builder.new_scan().list_partition_entries()) == 2
     predicate = {"method": "equal", "field": "dt", "literals": ["main"]}
-    entry, = builder.with_partition_filter(predicate).new_scan().list_partition_entries()
-    assert entry.spec == {"dt": "main"}
-    assert builder.with_snapshot(main.snapshots_by_id([1])[0]).new_scan().list_partition_entries() == []
+    split, = builder.with_partition_filter(predicate).new_scan().plan().splits()
+    assert split.partition() == {"dt": "main"}
+    assert not builder.with_snapshot(main.earliest_snapshot()).new_scan().plan().splits()
+    assert main.new_system_read("partitions").read().num_rows == 2
 
 
 def test_catalog_lists_manifest_partitions_through_existing_api(tmp_path, branch_tables):

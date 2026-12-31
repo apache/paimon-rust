@@ -793,6 +793,12 @@ the bucket count and last file creation time. A filesystem catalog returns one
 page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
 the catalog manages the table's partitions.
 
+Use `table.new_system_read("partitions").with_snapshot(snapshot).read()` for
+partition statistics at a specific snapshot. This system table includes
+level-zero files and renders partition names for display. Use the catalog
+for structured partition specs, or `split.partition()` on `scan.plan().splits()`
+for the partitions selected by a read.
+
 A REST catalog returns a table from a single lookup by name or ID. The
 resolved schema includes the registration path, audit fields and any branch
 name. Use `table.uuid()` and `table.is_external()` for registration identity
