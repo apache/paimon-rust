@@ -75,3 +75,28 @@ def test_empty_index_and_invalid_inputs():
         index.select([0], [])
     with pytest.raises(ValueError, match="padding"):
         index.select([0], [0], padding="unknown")
+
+
+def test_plan_windows_in_group_order():
+    batch = pa.record_batch([["b", "a", "a", "b", "b"], [4, 11, 10, 3, 5], [3, 1, 0, 2, 4]],
+                            names=["group", "step", "_ROW_ID"])
+    plan = WindowIndex.plan(batch, (0, 1), stride=2, boundary="drop")
+    assert plan.row_ids.to_pylist() == [0, 1, 2, 3, 4]
+    assert plan.groups.to_pydict() == {"key": ["a", "b"], "order": [10, 3],
+                                       "start": [0, 2], "length": [2, 3]}
+    assert plan.anchors.to_pydict() == {"group": [0, 1], "start": [0, 0]}
+    plan = WindowIndex.plan(batch, (-1, 1), anchor_row_ids=pa.array([4, 0, 4]))
+    assert plan.anchors.to_pydict() == {"group": [0, 1], "start": [0, 2]}
+    with pytest.raises(ValueError, match="outside the context"):
+        WindowIndex.plan(batch, (0, 0), anchor_row_ids=pa.array([8]))
+    with pytest.raises(ValueError, match="Group a.*incomplete"):
+        WindowIndex.plan(batch, (0, 2), boundary="error")
+    empty = WindowIndex.plan(batch.slice(0, 0), (0, 1))
+    assert not len(empty.row_ids) and not len(empty.groups) and not len(empty.anchors)
+
+
+@pytest.mark.parametrize("orders, error", [([1, 1], "duplicate"), ([1, 3], "not contiguous")])
+def test_check_window_contiguity(orders, error):
+    batch = pa.record_batch([[0, 0], orders, [1, 2]], names=["g", "t", "id"])
+    with pytest.raises(ValueError, match=error):
+        WindowIndex.plan(batch, (0, 0))

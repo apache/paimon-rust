@@ -18,9 +18,13 @@
 use std::collections::HashMap;
 
 use arrow::array::{Array, BooleanBuilder, FixedSizeListBuilder, Int64Array, Int64Builder};
-use arrow::pyarrow::ToPyArrow;
+use arrow::array::{ArrayRef, AsArray};
+use arrow::datatypes::{Decimal128Type, Int64Type};
+use arrow::pyarrow::{FromPyArrow, ToPyArrow};
+use arrow::record_batch::RecordBatch;
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
+use std::sync::Arc;
 
 use crate::arrow_input::array_from_pyarrow;
 
@@ -47,8 +51,178 @@ fn int64_array(value: &Bound<'_, PyAny>) -> PyResult<Int64Array> {
         .ok_or_else(|| PyValueError::new_err("Expected a non-null int64 array"))
 }
 
+/// Compact layout for distributed workers. Each group stores its key and first
+/// order once. Anchors address a group and a zero-based offset inside it.
+#[pyclass(module = "pypaimon_rust.data", frozen, get_all)]
+pub(crate) struct WindowPlan {
+    row_ids: Py<PyAny>,
+    groups: Py<PyAny>,
+    anchors: Py<PyAny>,
+}
+
+fn invalid(error: impl ToString) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+fn plan_windows(
+    input: RecordBatch,
+    bounds: (i64, i64),
+    stride: usize,
+    boundary: &str,
+    selected: Option<Int64Array>,
+) -> PyResult<(ArrayRef, RecordBatch, RecordBatch)> {
+    use arrow::compute::{cast, lexsort_to_indices, partition, take, SortColumn};
+    use arrow::datatypes::DataType;
+    use arrow::util::display::array_value_to_string;
+    use std::collections::HashSet;
+
+    if input.num_columns() != 3
+        || input.columns().iter().any(|a| a.null_count() != 0)
+        || !input.column(1).data_type().is_integer()
+        || input.column(2).data_type() != &DataType::Int64
+    {
+        return Err(invalid(
+            "Expected non-null group, integer order and int64 row ID columns",
+        ));
+    }
+    if stride == 0 || bounds.0 > bounds.1 || !matches!(boundary, "pad" | "drop" | "error") {
+        return Err(invalid("Invalid window stride, bounds or boundary"));
+    }
+    let indices = lexsort_to_indices(
+        &[0, 1].map(|i| SortColumn {
+            values: input.column(i).clone(),
+            options: None,
+        }),
+        None,
+    )
+    .map_err(invalid)?;
+    let sorted = |i| take(input.column(i), &indices, None).map_err(invalid);
+    let keys = sorted(0)?;
+    let orders = sorted(1)?;
+    let ids = sorted(2)?;
+    let row_ids = ids.as_primitive::<Int64Type>();
+    let wanted = selected
+        .as_ref()
+        .map(|a| a.values().iter().copied().collect::<HashSet<_>>());
+    if let (Some(ids), Some(selection)) = (&wanted, &selected) {
+        let mut missing = ids.clone();
+        for id in row_ids.values() {
+            missing.remove(id);
+            if missing.is_empty() {
+                break;
+            }
+        }
+        if !missing.is_empty() {
+            let missing: Vec<_> = selection
+                .values()
+                .iter()
+                .filter(|id| missing.contains(id))
+                .take(10)
+                .collect();
+            return Err(invalid(format!(
+                "anchor_row_ids contains IDs outside the context query: {missing:?}"
+            )));
+        }
+    }
+    // Differences must fit even for unsigned 64-bit order values.
+    let wide = cast(&orders, &DataType::Decimal128(20, 0)).map_err(invalid)?;
+    let order = wide.as_primitive::<Decimal128Type>().values();
+    let partitions = partition(std::slice::from_ref(&keys)).map_err(invalid)?;
+    let mut starts = Vec::new();
+    let mut lengths = Vec::new();
+    let mut groups = Vec::new();
+    let mut anchors = Vec::new();
+    for (group, range) in partitions.ranges().into_iter().enumerate() {
+        let key = || array_value_to_string(&keys, range.start).map_err(invalid);
+        for pair in order[range.clone()].windows(2) {
+            if pair[0] == pair[1] {
+                return Err(invalid(format!(
+                    "Group {} has duplicate order value {} in {}",
+                    key()?,
+                    pair[0],
+                    input.schema().field(1).name()
+                )));
+            }
+            if pair[0] + 1 != pair[1] {
+                return Err(invalid(format!(
+                    "Group {} is not contiguous in {}: {} followed by {}",
+                    key()?,
+                    input.schema().field(1).name(),
+                    pair[0],
+                    pair[1]
+                )));
+            }
+        }
+        starts.push(range.start as i64);
+        lengths.push(range.len() as i64);
+        for pos in (0..range.len()).step_by(stride) {
+            let i = range.start + pos;
+            if wanted
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&row_ids.value(i)))
+            {
+                continue;
+            }
+            if pos as i128 + i128::from(bounds.0) < 0
+                || pos as i128 + i128::from(bounds.1) >= range.len() as i128
+            {
+                match boundary {
+                    "drop" => continue,
+                    "error" => {
+                        return Err(invalid(format!(
+                            "Group {} has an incomplete window at {}: offset bounds=[{}, {}].",
+                            key()?,
+                            order[i],
+                            bounds.0,
+                            bounds.1
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            groups.push(group as i64);
+            anchors.push(pos as i64);
+        }
+    }
+    let starts = Int64Array::from(starts);
+    let column = |v| Arc::new(Int64Array::from(v)) as ArrayRef;
+    let metadata = RecordBatch::try_from_iter([
+        ("key", take(&keys, &starts, None).map_err(invalid)?),
+        ("order", take(&orders, &starts, None).map_err(invalid)?),
+        ("start", Arc::new(starts)),
+        ("length", column(lengths)),
+    ])
+    .map_err(invalid)?;
+    let schedule =
+        RecordBatch::try_from_iter([("group", column(groups)), ("start", column(anchors))])
+            .map_err(invalid)?;
+    Ok((ids, metadata, schedule))
+}
+
 #[pymethods]
 impl WindowIndex {
+    /// Plan a batch of (group key, order key, row ID) in group and order key order.
+    #[staticmethod]
+    #[pyo3(signature = (index, bounds, *, stride=1, boundary="pad", anchor_row_ids=None))]
+    fn plan(
+        py: Python<'_>,
+        index: &Bound<'_, PyAny>,
+        bounds: (i64, i64),
+        stride: usize,
+        boundary: &str,
+        anchor_row_ids: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<WindowPlan> {
+        let batch = RecordBatch::from_pyarrow_bound(index)?;
+        let selected = anchor_row_ids.map(int64_array).transpose()?;
+        let (ids, groups, anchors) =
+            py.detach(|| plan_windows(batch, bounds, stride, boundary, selected))?;
+        Ok(WindowPlan {
+            row_ids: ids.to_data().to_pyarrow(py)?.unbind(),
+            groups: groups.to_pyarrow(py)?.unbind(),
+            anchors: anchors.to_pyarrow(py)?.unbind(),
+        })
+    }
+
     #[new]
     fn new(row_ids: &Bound<'_, PyAny>, group_starts: &Bound<'_, PyAny>) -> PyResult<Self> {
         let row_ids = int64_array(row_ids)?;

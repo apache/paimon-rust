@@ -23,8 +23,22 @@ from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
 
+class WindowPlan:
+    """Sorted IDs, group metadata (key, order, start, length) and anchors (group, start)."""
+    @property
+    def row_ids(self) -> pyarrow.Int64Array: ...
+    @property
+    def groups(self) -> pyarrow.RecordBatch: ...
+    @property
+    def anchors(self) -> pyarrow.RecordBatch: ...
+
 class WindowIndex:
     """Row IDs in group order, with the absolute position of each group's first row."""
+    @staticmethod
+    def plan(index: pyarrow.RecordBatch, bounds: tuple[int, int], *, stride: int = 1,
+             boundary: str = "pad", anchor_row_ids: Optional[pyarrow.Int64Array] = None) -> WindowPlan:
+        """Sort (group, order, row ID), validate continuity and schedule inclusive offset bounds."""
+        ...
     def __init__(self, row_ids: pyarrow.Int64Array, group_starts: pyarrow.Int64Array) -> None: ...
     def select(
         self, anchors: Sequence[int], offsets: Sequence[int], *, padding: str = "edge"
