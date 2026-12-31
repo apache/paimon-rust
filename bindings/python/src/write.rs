@@ -3672,14 +3672,14 @@ invalid = source.slice(0, 1)
             .unwrap();
             let source = locals.get_item("source").unwrap().unwrap();
             let messages = context
-                .upsert_by_key(py, &source, vec!["id".into()], None)
+                .upsert_by_key(py, &source, vec!["id".into()])
                 .unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0].inner.new_files.len(), 1);
             assert_eq!(messages[0].inner.new_files[0].row_count, 1);
             let invalid = locals.get_item("invalid").unwrap().unwrap();
             let error = context
-                .upsert_by_key(py, &invalid, vec!["id".into()], None)
+                .upsert_by_key(py, &invalid, vec!["id".into()])
                 .err()
                 .expect("a surviving NULL must still fail the declared target schema")
                 .to_string();
