@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyMapping;
+use pyo3::types::{PyDict, PyMapping, PyTuple};
 use pyo3::{PyTraverseError, PyVisit};
 
 pub(crate) enum AssignmentValue {
@@ -89,6 +89,18 @@ impl PyMergeAssignment {
         })
     }
 
+    // Ray transports the already resolved description. Reconstruct through
+    // typed factories so escaped literals cannot turn back into references.
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let (name, args) = match &self.value {
+            AssignmentValue::Literal(v) => ("literal", (v,).into_pyobject(py)?),
+            AssignmentValue::Function(v) => ("function", (v,).into_pyobject(py)?),
+            AssignmentValue::SourceColumn(v) => ("source_column", (v,).into_pyobject(py)?),
+            AssignmentValue::TargetColumn(v) => ("target_column", (v,).into_pyobject(py)?),
+        };
+        Ok((py.get_type::<Self>().getattr(name)?.unbind(), args.unbind()))
+    }
+
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
         match &self.value {
             AssignmentValue::Literal(value) | AssignmentValue::Function(value) => visit.call(value),
@@ -112,6 +124,14 @@ fn assignments(values: &Bound<'_, PyMapping>) -> PyResult<Assignments> {
             Ok((name, assignment))
         })
         .collect()
+}
+
+fn assignment_dict<'py>(py: Python<'py>, values: &Assignments) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    for (name, value) in values {
+        dict.set_item(name, value)?;
+    }
+    Ok(dict)
 }
 
 pub(crate) type ClauseInput<'py> = (Option<String>, Bound<'py, PyAny>);
@@ -248,6 +268,18 @@ pub struct PyWhenMatched {
 
 #[pymethods]
 impl PyWhenMatched {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let (name, args) = if self.delete {
+            ("delete", (&self.condition,).into_pyobject(py)?)
+        } else {
+            (
+                "update",
+                (assignment_dict(py, &self.assignments)?, &self.condition).into_pyobject(py)?,
+            )
+        };
+        Ok((py.get_type::<Self>().getattr(name)?.unbind(), args.unbind()))
+    }
+
     #[staticmethod]
     #[pyo3(signature = (assignments, condition=None))]
     fn update(assignments: &Bound<'_, PyMapping>, condition: Option<String>) -> PyResult<Self> {
@@ -285,6 +317,11 @@ pub struct PyWhenNotMatched {
 
 #[pymethods]
 impl PyWhenNotMatched {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<(Py<PyAny>, Py<PyTuple>)> {
+        let args = (assignment_dict(py, &self.assignments)?, &self.condition).into_pyobject(py)?;
+        Ok((py.get_type::<Self>().into_any().unbind(), args.unbind()))
+    }
+
     #[new]
     #[pyo3(signature = (assignments, condition=None))]
     fn new(assignments: &Bound<'_, PyMapping>, condition: Option<String>) -> PyResult<Self> {
@@ -329,17 +366,17 @@ mapping = {'value': value}
 matched = WhenMatched.update(MappingProxyType(mapping), condition='"s.value" > 0')
 unmatched = WhenNotMatched(mapping)
 mapping.clear()
+literal_update = WhenMatched.update({'value': 1})
+literal_insert = WhenNotMatched({'value': 1})
 for make in [
     lambda: MergeAssignment(),
     lambda: MergeAssignment.source_column(1),
     lambda: MergeAssignment.target_column(None),
     lambda: MergeAssignment.function(1),
     lambda: WhenMatched(),
-    lambda: WhenMatched.update({'value': 1}),
     lambda: WhenMatched.update({1: value}),
     lambda: WhenMatched.update({'value': value}, condition={'sql': 'true'}),
     lambda: WhenMatched.delete(condition={'sql': 'true'}),
-    lambda: WhenNotMatched({'value': 1}),
     lambda: WhenNotMatched({'value': value}, condition={'sql': 'true'}),
 ]:
     try:
@@ -373,6 +410,24 @@ for description in [value, matched, unmatched]:
                 .unwrap()
                 .extract::<PyRef<PyWhenNotMatched>>()
                 .unwrap();
+            for name in ["literal_update", "literal_insert"] {
+                let clause = locals.get_item(name).unwrap().unwrap();
+                let assignments = if let Ok(update) = clause.extract::<PyRef<PyWhenMatched>>() {
+                    update.assignments[0].1.clone_ref(py)
+                } else {
+                    clause
+                        .extract::<PyRef<PyWhenNotMatched>>()
+                        .unwrap()
+                        .assignments[0]
+                        .1
+                        .clone_ref(py)
+                };
+                let assignment = assignments.borrow(py);
+                let AssignmentValue::Literal(value) = &assignment.value else {
+                    panic!("expected a literal assignment")
+                };
+                assert_eq!(value.extract::<i32>(py).unwrap(), 1);
+            }
             assert_eq!(matched.assignments.len(), 1);
             assert_eq!(unmatched.assignments.len(), 1);
             assert_eq!(matched.assignments[0].0, "value");

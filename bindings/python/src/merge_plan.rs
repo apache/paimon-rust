@@ -82,6 +82,7 @@ impl PyMergePlan {
     #[staticmethod]
     #[pyo3(signature = (names, keys, required, *, table_source=false))]
     fn validate_source_columns(
+        py: Python<'_>,
         names: Vec<String>,
         keys: Vec<String>,
         mut required: BTreeSet<String>,
@@ -99,7 +100,9 @@ impl PyMergePlan {
                 .collect::<Vec<_>>();
             if !missing.is_empty() {
                 return Err(PyValueError::new_err(format!(
-                    "'on' columns {missing:?} missing from source schema {names:?}."
+                    "'on' columns {} missing from source schema {}.",
+                    PyList::new(py, missing)?.repr()?,
+                    PyList::new(py, names)?.repr()?
                 )));
             }
         }
@@ -107,7 +110,8 @@ impl PyMergePlan {
         if !required.is_empty() {
             let missing = required.into_iter().collect::<Vec<_>>();
             return Err(PyValueError::new_err(format!(
-                "source is missing columns {missing:?} referenced by SET spec"
+                "source is missing columns {} referenced by SET spec",
+                PyList::new(py, missing)?.repr()?
             )));
         }
         Ok(())

@@ -680,7 +680,9 @@ fn add_upsert_input<'py>(
     // Validate all keys before reading live BLOB values.
     let mut pending = Vec::new();
     for row in items {
-        pending.push(convert(row?)?);
+        // A generator or adapter can reuse its dictionary on the next call.
+        // Snapshot its fields without reading any live BLOB values.
+        pending.push(convert(row?)?.copy()?);
         if !has_blobs && pending.len() == 4096 {
             add_rows(&pending)?;
             pending.clear();

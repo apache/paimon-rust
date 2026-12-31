@@ -466,6 +466,26 @@ def test_upsert_direct_inputs_and_last_row_across_chunks(tmp_path):
         {'id': 1, 'v': 4096}, {'id': 2, 'v': 4}]
 
 
+def test_upsert_snapshots_reused_dicts_before_advancing_iterator(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, v INT) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+
+    def rows():
+        row = {}
+        for i in range(4097):
+            row.update(id=i, v=2 * i)
+            yield row
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    result = pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pydict() == {'id': list(range(4097)), 'v': list(range(0, 8194, 2))}
+
+
 def test_table_upsert_updates_duplicate_targets_and_appends(tmp_path):
     for name in ('_match_upsert_keys', 'UpsertKeyMatcher', 'BatchTableDelete'):
         assert not hasattr(pypaimon_rust, name)
@@ -1002,6 +1022,26 @@ def test_merge_compiles_join_key_aliases_once(coalesced):
     for value in [7, 12]:
         batch = joined.set_column(1, 't.id', pa.array([value]))
         assert operation.execute(batch).to_pydict() == {'_ROW_ID': [3], 'v': [value]}
+
+
+def test_prepared_actions_survive_worker_transport():
+    import pickle
+    from pypaimon_rust import MergeBatchExecution
+
+    matched, inserts, _ = MergePlan.prepare_clauses(
+        ['id', 'v', 'keep'], {'id': 'key'},
+        [('s.v < 0', None), (None, {'v': 's.v', 'keep': MergeAssignment.target_column('keep')})],
+        [(None, {'v': MergeAssignment.literal('s.v')})])
+    matched, inserts = pickle.loads(pickle.dumps((matched, inserts)))
+    joined = pa.table({'t._ROW_ID': [0, 1], 't.id': [2, 3], 's.v': [-1, 88]})
+    output = pa.schema([pa.field('_ROW_ID', pa.int64(), nullable=False), ('v', pa.int64())])
+    updates, deletes = MergeBatchExecution.for_matched(joined.schema, output, matched).execute(joined)
+    assert updates.to_pydict() == {'_ROW_ID': [1], 'v': [88]}
+    assert deletes.to_pylist() == [0]
+    source = pa.table({'s.key': [4]})
+    target = pa.schema([('id', pa.int64()), ('v', pa.string())])
+    assert MergeBatchExecution.for_inserts(source.schema, target, inserts).execute(source).to_pydict() == {
+        'id': [4], 'v': ['s.v']}
 
 
 def test_prepare_merge_clauses_for_local_and_distributed_plans():
