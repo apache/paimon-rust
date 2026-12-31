@@ -1126,13 +1126,7 @@ impl SQLContext {
         // keep the positional mapping for such a source.
         if !matches!(source.body.as_ref(), SetExpr::Values(_)) {
             let source = crate::read_files::sql(&self.ctx, &source.to_string(), options).await;
-            if source.is_ok_and(|source| {
-                source
-                    .schema()
-                    .fields()
-                    .last()
-                    .is_some_and(|field| field.name() == ROW_ID_FIELD_NAME)
-            }) {
+            if source.is_ok_and(|source| ends_with_scanned_row_id(source.logical_plan())) {
                 return Ok(false);
             }
         }
@@ -4420,6 +4414,59 @@ fn statement_insert_mut(statement: &mut Statement) -> Option<&mut Insert> {
     match inner {
         Statement::Insert(insert) => Some(insert),
         _ => None,
+    }
+}
+
+/// Whether the last output column of `plan` is named `_ROW_ID` and is the
+/// virtual column of a data-evolution table, not an expression with that name.
+fn ends_with_scanned_row_id(plan: &LogicalPlan) -> bool {
+    let fields = plan.schema().fields();
+    fields
+        .last()
+        .is_some_and(|field| field.name() == ROW_ID_FIELD_NAME)
+        && is_scanned_row_id(plan, fields.len() - 1)
+}
+
+/// Follows output column `index` of `plan` down to the table scans it comes from.
+fn is_scanned_row_id(plan: &LogicalPlan, index: usize) -> bool {
+    let from_input = |input: &LogicalPlan, column: &Column| {
+        input
+            .schema()
+            .maybe_index_of_column(column)
+            .is_some_and(|index| is_scanned_row_id(input, index))
+    };
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            scan.projected_schema.field(index).name() == ROW_ID_FIELD_NAME
+                && source_as_provider(&scan.source).is_ok_and(|provider| {
+                    provider
+                        .downcast_ref::<PaimonTableProvider>()
+                        .is_some_and(|provider| {
+                            let schema = provider.table().schema();
+                            schema.core_options().data_evolution_enabled()
+                        })
+                })
+        }
+        LogicalPlan::Projection(projection) => {
+            let mut expr = &projection.expr[index];
+            while let LogicalExpr::Alias(alias) = expr {
+                expr = &alias.expr;
+            }
+            matches!(expr, LogicalExpr::Column(column) if from_input(&projection.input, column))
+        }
+        // These rename or merge their inputs' columns by position.
+        LogicalPlan::SubqueryAlias(_) | LogicalPlan::Union(_) | LogicalPlan::RecursiveQuery(_) => {
+            plan.inputs()
+                .into_iter()
+                .all(|input| is_scanned_row_id(input, index))
+        }
+        // The other nodes pass a column on under its qualified name, or compute it.
+        _ => {
+            let column = Column::from(plan.schema().qualified_field(index));
+            plan.inputs()
+                .into_iter()
+                .any(|input| from_input(input, &column))
+        }
     }
 }
 

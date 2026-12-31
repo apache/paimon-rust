@@ -319,19 +319,38 @@ async fn insert_without_columns_ignores_the_virtual_row_id() {
 #[tokio::test]
 async fn insert_without_columns_checks_the_value_count() {
     let (_tmp, ctx) = setup_positional_insert().await;
+    exec(&ctx, "INSERT INTO paimon.test_db.t VALUES (7, 70)").await;
     for insert in ["INSERT INTO", "INSERT OVERWRITE"] {
         for (source, message) in [
             ("VALUES (1)", "got 1 values in row 0 but expected 2"),
             ("VALUES (1, 2, 3)", "got 3 values in row 0 but expected 2"),
             ("SELECT 1", "Column count doesn't match insert query!"),
             ("SELECT 1, 2, 3", "Column count doesn't match insert query!"),
+            // Only the name of the last column is that of the virtual row ID.
+            (
+                "SELECT 1, 2, 33 AS \"_ROW_ID\"",
+                "Column count doesn't match insert query!",
+            ),
+            (
+                "SELECT * FROM (SELECT id, value, id AS \"_ROW_ID\" FROM paimon.test_db.src) s",
+                "Column count doesn't match insert query!",
+            ),
+            (
+                "SELECT id, value, value AS \"_ROW_ID\" FROM paimon.test_db.t",
+                "Column count doesn't match insert query!",
+            ),
+            (
+                "SELECT * FROM paimon.test_db.t UNION ALL SELECT 1, 2, 3",
+                "Column count doesn't match insert query!",
+            ),
         ] {
             let sql = format!("{insert} paimon.test_db.t {source}");
             let error = plan_error(&ctx, &sql).await;
             assert!(error.contains(message), "{sql}: {error}");
         }
     }
-    assert!(collect_id_value(&ctx, ALL_ROWS).await.is_empty());
+    // The failed OVERWRITEs must not have replaced anything either.
+    assert_eq!(collect_id_value(&ctx, ALL_ROWS).await, [(7, 70)]);
 }
 
 #[tokio::test]
@@ -358,6 +377,11 @@ async fn insert_without_columns_reads_from_a_data_evolution_table() {
         "SELECT * FROM paimon.test_db.de_src",
         "SELECT * FROM (SELECT * FROM paimon.test_db.de_src WHERE id > 0) s",
         "SELECT * FROM paimon.test_db.de_src VERSION AS OF 1",
+        "WITH s AS (SELECT * FROM paimon.test_db.de_src) SELECT * FROM s ORDER BY id LIMIT 5",
+        "SELECT DISTINCT * FROM paimon.test_db.de_src",
+        "SELECT * FROM paimon.test_db.de_src WHERE id = 1
+         UNION ALL SELECT * FROM paimon.test_db.de_src WHERE id = 2",
+        "SELECT d.* FROM paimon.test_db.src s JOIN paimon.test_db.de_src d ON s.id = d.id",
         "SELECT id, value FROM paimon.test_db.de_src",
     ] {
         exec(&ctx, &format!("INSERT OVERWRITE paimon.test_db.t {source}")).await;
