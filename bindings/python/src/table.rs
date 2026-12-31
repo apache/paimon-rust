@@ -125,10 +125,6 @@ impl PySchemaManager {
             .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
     }
 
-    fn _to_schema_path(&self, schema_id: i64) -> String {
-        self.inner.schema_path(schema_id)
-    }
-
     fn get_schema(&self, py: Python<'_>, schema_id: i64) -> PyResult<Py<PyAny>> {
         convert(py, &self.factory, self.schema(py, schema_id)?)
     }
