@@ -217,6 +217,18 @@ impl ScoredRowIds {
         }
     }
 
+    /// Restore relevance order after iterating a set of distinct row IDs.
+    pub(crate) fn into_ranked(self) -> Self {
+        let mut rows: Vec<_> = self
+            .row_ids
+            .into_iter()
+            .zip(self.scores)
+            .map(|(row_id, score)| ScoredRow { row_id, score })
+            .collect();
+        sort_scored_rows_by_rank(&mut rows);
+        Self::from_scored_rows(rows)
+    }
+
     pub fn from_scored_map(map: HashMap<u64, f32>) -> Self {
         let mut row_ids = Vec::with_capacity(map.len());
         let mut scores = Vec::with_capacity(map.len());

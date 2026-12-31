@@ -83,8 +83,10 @@ impl PyBitmap {
     fn __len__(&self) -> usize {
         self.len()
     }
-    fn __contains__(&self, value: u64) -> bool {
-        self.rows().ids.contains(value)
+    fn __contains__(&self, value: &Bound<'_, PyAny>) -> bool {
+        value
+            .extract::<u64>()
+            .is_ok_and(|id| self.rows().ids.contains(id))
     }
     fn __iter__(&self) -> RowIds {
         RowIds(self.rows().ids.clone().into_iter())

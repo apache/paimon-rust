@@ -84,7 +84,7 @@ impl PyGlobalIndexResult {
                 .zip(hits.scores.iter().copied())
                 .collect()
         });
-        Ok(move |id: u64| scores.get(&id.wrapping_sub_signed(self.offset)).copied())
+        Ok(move |id: u64| scores.get(&id.checked_sub_signed(self.offset)?).copied())
     }
 
     // Keep the ranked vectors until the caller edits the shared bitmap.
@@ -97,6 +97,9 @@ impl PyGlobalIndexResult {
         };
         rows.get()
             .edited(|ids| {
+                if ids.max().is_some_and(|id| id > i64::MAX as u64) {
+                    return Err(PyValueError::new_err("Global row ID exceeds i64"));
+                }
                 let score = self.score_getter()?;
                 let size = ids.len() as usize;
                 let mut hits =
@@ -112,17 +115,20 @@ impl PyGlobalIndexResult {
             .unwrap_or(Ok(Cow::Borrowed(&self.inner)))
     }
 
-    fn derived(slf: &Bound<'_, Self>, inner: GlobalIndexResult, shift: i64) -> Self {
+    fn derived(slf: &Bound<'_, Self>, inner: GlobalIndexResult, shift: i64) -> PyResult<Self> {
         let current = slf.get();
         let source = current
             .source
             .as_ref()
             .map_or_else(|| slf.clone().unbind(), |source| source.clone_ref(slf.py()));
-        Self {
+        Ok(Self {
             source: Some(source),
-            offset: current.offset.wrapping_add(shift),
+            offset: current
+                .offset
+                .checked_add(shift)
+                .ok_or_else(|| PyValueError::new_err("Row ID offset exceeds int64"))?,
             ..Self::new(inner)
-        }
+        })
     }
 }
 
@@ -169,7 +175,7 @@ impl PyGlobalIndexResult {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (state, source, offset, rows=None))]
+    #[pyo3(signature = (state, source=None, offset=0, rows=None))]
     fn _restore(
         state: &[u8],
         source: Option<Py<Self>>,
@@ -225,7 +231,10 @@ impl PyGlobalIndexResult {
     }
 
     fn score(&self, row_id: i64) -> PyResult<Option<f32>> {
-        Ok(self.score_getter()?(row_id as u64))
+        let Ok(id) = u64::try_from(row_id) else {
+            return Ok(None);
+        };
+        Ok(self.score_getter()?(id))
     }
 
     /// Mutable row IDs shared by all consumers of this result.
@@ -347,7 +356,7 @@ impl PyGlobalIndexResult {
     fn top_k(slf: &Bound<'_, Self>, k: usize) -> PyResult<Self> {
         let current = slf.get().current(None)?;
         let inner = slf.py().detach(|| current.top_k(k)).map_err(to_py_err)?;
-        Ok(Self::derived(slf, inner, 0))
+        Self::derived(slf, inner, 0)
     }
     fn offset(slf: &Bound<'_, Self>, offset: i64) -> PyResult<Self> {
         let current = slf.get().current(None)?;
@@ -355,7 +364,7 @@ impl PyGlobalIndexResult {
             .py()
             .detach(|| current.offset(offset))
             .map_err(to_py_err)?;
-        Ok(Self::derived(slf, inner, offset))
+        Self::derived(slf, inner, offset)
     }
     fn row_ids(&self) -> PyResult<HashMap<u64, f32>> {
         let current = self.current(None)?;
