@@ -1074,10 +1074,18 @@ pub fn add_upsert_batch(
     writer.add_batch_with_selection(batch)
 }
 
-/// Drain validated upsert keys in source order after the last compaction.
-/// The caller will attach the selected payloads and submit complete batches.
-pub fn take_upsert_keys(
+/// Complete the key pass and borrow the surviving key batches in source order.
+pub fn select_upsert_keys(
     writer: &mut super::TableUpsert,
-) -> crate::Result<(Vec<arrow_array::RecordBatch>, Option<Vec<usize>>)> {
-    writer.take_keys()
+) -> crate::Result<(&[arrow_array::RecordBatch], Option<Vec<usize>>)> {
+    writer.select_keys()
+}
+
+/// Attach payloads without changing the selected keys or their order. Splitting
+/// a batch by supplied fields preserves absent columns versus explicit NULLs.
+pub fn attach_upsert_payloads(
+    writer: &mut super::TableUpsert,
+    batches: Vec<arrow_array::RecordBatch>,
+) -> crate::Result<()> {
+    writer.attach_payloads(batches)
 }

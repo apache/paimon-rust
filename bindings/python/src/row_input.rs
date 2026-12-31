@@ -22,7 +22,9 @@ use arrow::record_batch::RecordBatch;
 use paimon::spec::{BlobDescriptor, DataType as PaimonType, TableSchema, ROW_ID_FIELD_NAME};
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyFrozenSet, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{
+    PyByteArray, PyBytes, PyDict, PyFrozenSet, PyInt, PyList, PyMemoryView, PyString, PyTuple,
+};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -486,11 +488,54 @@ impl<'a> UpsertRows<'a> {
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
-    /// A cursor can reuse a materialized collection on the next iteration.
-    /// Snapshot the container without traversing a one-shot iterable.
-    pub(crate) fn snapshot_payloads(row: &Bound<'_, PyDict>) -> PyResult<()> {
-        for (name, value) in row.iter() {
-            if let Ok(map) = value.cast_exact::<PyDict>() {
+    /// Freeze built-in BLOB containers before advancing a reusable cursor.
+    /// MAP may be a sequence of pairs, so at most two container levels are
+    /// needed. Never advance an iterator or open a stream until selection.
+    pub(crate) fn snapshot_payloads(&self, row: &Bound<'_, PyDict>) -> PyResult<()> {
+        fn snapshot(value: Bound<'_, PyAny>, depth: usize) -> PyResult<Bound<'_, PyAny>> {
+            let py = value.py();
+            if let Ok(bytes) = value.cast::<PyByteArray>() {
+                return Ok(PyBytes::new(py, &bytes.to_vec()).into_any());
+            }
+            if value.is_instance_of::<PyMemoryView>() {
+                return value.call_method0("tobytes");
+            }
+            if depth > 0 {
+                if let Ok(map) = value.cast::<PyDict>() {
+                    let copy = PyDict::new(py);
+                    for (key, item) in map.iter() {
+                        copy.set_item(key, snapshot(item, depth - 1)?)?;
+                    }
+                    return Ok(copy.into_any());
+                }
+                if value.is_instance_of::<PyList>() || value.is_instance_of::<PyTuple>() {
+                    let items = value
+                        .try_iter()?
+                        .map(|item| snapshot(item?, depth - 1))
+                        .collect::<PyResult<Vec<_>>>()?;
+                    return if value.is_instance_of::<PyTuple>() {
+                        Ok(PyTuple::new(py, items)?.into_any())
+                    } else {
+                        Ok(PyList::new(py, items)?.into_any())
+                    };
+                }
+            }
+            Ok(value)
+        }
+
+        for field in self.schema.fields() {
+            let name = field.name();
+            let Some(value) = row.get_item(name)? else {
+                continue;
+            };
+            // Only BLOB buffers are raw bytes. Other Arrow fields can use a
+            // typed memoryview as a sequence, e.g. ARRAY<INT>.
+            if field.data_type().is_blob_file_field() {
+                let frozen = snapshot(value.clone(), 2)?;
+                if !frozen.is(&value) {
+                    row.set_item(name, frozen)?;
+                }
+            } else if let Ok(map) = value.cast_exact::<PyDict>() {
                 row.set_item(name, map.copy()?)?;
             } else if let Ok(list) = value.cast_exact::<PyList>() {
                 row.set_item(name, list.get_slice(0, list.len()))?;

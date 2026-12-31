@@ -111,6 +111,8 @@ pub struct TableUpsert {
     source: Vec<RecordBatch>,
     retained_rows: usize,
     compact_at: usize,
+    // Normalized keys and their encoded positions stay valid until another input arrives.
+    selection: Option<(RecordBatch, UpsertKeyMatcher)>,
     blob_uri_reader_factory: Option<Arc<dyn crate::io::UriReaderFactory>>,
 }
 
@@ -166,6 +168,7 @@ impl TableUpsert {
             source: Vec::new(),
             retained_rows: 0,
             compact_at: Self::MIN_COMPACT_ROWS,
+            selection: None,
             blob_uri_reader_factory: None,
         })
     }
@@ -236,6 +239,7 @@ impl TableUpsert {
             return Ok(None);
         }
         let rows = ordered.num_rows();
+        self.selection = None;
         self.source.push(ordered);
         self.retained_rows += rows;
         if self.retained_rows < self.compact_at {
@@ -250,28 +254,47 @@ impl TableUpsert {
     // Build the replacement before changing the buffered batches. A rejected
     // add_batch must leave all previously accepted rows available for commit.
     fn compact(&mut self) -> crate::Result<Option<Vec<usize>>> {
-        let matcher = UpsertKeyMatcher::new(&self.key_rows()?, self.keys.clone())?;
-        let (_, _, winners) = matcher.finish();
-        let changed = winners.len() < self.retained_rows;
-        if changed {
+        if self.selection.is_some() {
+            return Ok(None);
+        }
+        let (mut keys, mut matcher) = self.match_keys()?;
+        let kept = matcher.compact_indices(self.retained_rows);
+        if let Some(winners) = &kept {
+            keys = selected_rows(&keys, winners)?;
             self.source = self
-                .selected_batches(&winners)?
+                .selected_batches(winners)?
                 .into_iter()
                 .map(|(batch, _)| batch)
                 .collect();
             self.retained_rows = winners.len();
         }
+        self.selection = Some((keys, matcher));
         // Amortize key normalization for mostly distinct input.
         self.compact_at = Self::MIN_COMPACT_ROWS.max(self.retained_rows.saturating_mul(2));
-        Ok(changed.then_some(winners))
+        Ok(kept)
     }
 
-    // Finish the key-only pass for bindings with deferred row payloads. The
-    // returned keys have already passed the same selection as add_batch.
-    pub(super) fn take_keys(&mut self) -> crate::Result<(Vec<RecordBatch>, Option<Vec<usize>>)> {
+    fn match_keys(&self) -> crate::Result<(RecordBatch, UpsertKeyMatcher)> {
+        let keys = self.key_rows()?;
+        let matcher = UpsertKeyMatcher::new(&keys, self.keys.clone())?;
+        Ok((keys, matcher))
+    }
+
+    #[cfg(any(test, feature = "internal-api"))]
+    pub(super) fn select_keys(&mut self) -> crate::Result<(&[RecordBatch], Option<Vec<usize>>)> {
         let kept = self.compact()?;
-        self.retained_rows = 0;
-        Ok((std::mem::take(&mut self.source), kept))
+        Ok((&self.source, kept))
+    }
+
+    #[cfg(any(test, feature = "internal-api"))]
+    pub(super) fn attach_payloads(&mut self, batches: Vec<RecordBatch>) -> crate::Result<()> {
+        if self.selection.is_none()
+            || batches.iter().map(RecordBatch::num_rows).sum::<usize>() != self.retained_rows
+        {
+            return Err(invalid("upsert payloads must align with selected keys"));
+        }
+        self.source = batches;
+        Ok(())
     }
 
     /// Appends use the ordinary write contract; matched values use the row-ID
@@ -595,12 +618,11 @@ impl TableUpsert {
     /// Match source keys against the target snapshot, stage row-ID updates and
     /// new rows, then return both sets of commit messages as one operation.
     #[must_use = "commit messages must be passed to TableCommit"]
-    pub async fn prepare_commit(self) -> crate::Result<Vec<CommitMessage>> {
-        let source = self.key_rows()?;
-        if source.num_rows() == 0 {
-            return Err(invalid("Input data is empty"));
-        }
-        let mut matcher = UpsertKeyMatcher::new(&source, self.keys.clone())?;
+    pub async fn prepare_commit(mut self) -> crate::Result<Vec<CommitMessage>> {
+        let (source, mut matcher) = match self.selection.take() {
+            Some(selection) => selection,
+            None => self.match_keys()?,
+        };
 
         let plan = self.match_existing(&source, &mut matcher).await?;
         let (matched_indices, row_ids, new_indices) = matcher.finish();
@@ -867,6 +889,42 @@ mod tests {
                 (0, 1, Some(3), Some(10)),
                 (1, 1, Some(3), Some(11)),
                 (2, 2, Some(4), Some(12)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_payloads_follow_compacted_keys_and_duplicate_targets() {
+        let table = numeric_table("memory:/deferred_upsert").await;
+        let mut update = table.new_write_builder().new_update().unwrap();
+        update.with_update_type(vec!["value".into()]).unwrap();
+        let mut upsert = update.new_upsert(vec!["key".into()]).unwrap();
+        let keys = numeric_source(vec![1, 3, 1], Arc::new(Int32Array::from(vec![0; 3])))
+            .project(&[0])
+            .unwrap();
+        upsert.add_batch(keys).unwrap();
+        let (selected, kept) = upsert.select_keys().unwrap();
+        assert_eq!(kept, Some(vec![1, 2]));
+        assert_eq!(selected[0].num_rows(), 2);
+        assert!(upsert.attach_payloads(vec![]).is_err());
+        upsert
+            .attach_payloads(vec![
+                numeric_source(vec![3], Arc::new(Int32Array::from(vec![30]))),
+                numeric_source(vec![1], Arc::new(Int32Array::from(vec![10]))),
+            ])
+            .unwrap();
+        let messages = upsert.prepare_commit().await.unwrap();
+        TableCommit::new(table.clone(), "upsert".into())
+            .commit(messages)
+            .await
+            .unwrap();
+        assert_eq!(
+            numeric_rows(&table).await,
+            vec![
+                (0, 1, Some(10), Some(10)),
+                (1, 1, Some(10), Some(11)),
+                (2, 2, Some(0), Some(12)),
+                (3, 3, Some(30), None),
             ]
         );
     }

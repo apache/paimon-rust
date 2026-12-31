@@ -586,6 +586,22 @@ def blob_map_upsert(tmp_path):
     return ctx, table
 
 
+def test_blob_upsert_preserves_typed_views_in_non_blob_columns(tmp_path):
+    from array import array
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, items INT[], payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+    builder = table.new_batch_write_builder()
+    row = {'id': 1, 'items': memoryview(array('i', [1000, 1002])), 'payload': b'a'}
+    builder.new_commit().commit(builder.new_update().upsert_by_key([row], ['id']))
+    result = pa.Table.from_batches(ctx.sql('SELECT items FROM paimon.upserts.t'))
+    assert result.to_pylist() == [{'items': [1000, 1002]}]
+
+
 def test_blob_upsert_can_retry_one_shot_map_after_invalid_key(blob_map_upsert):
     ctx, table = blob_map_upsert
     consumed = []
@@ -620,6 +636,28 @@ def test_blob_upsert_checks_row_schema_before_selecting_payloads(blob_map_upsert
     with pytest.raises(ValueError, match='table schema'):
         update.upsert_by_key([{'id': 1, 'typo': 4}, {'id': 1, 'payload': entries}], ['id'])
     assert list(entries) == [('a', b'x')]
+
+
+@pytest.mark.parametrize('pairs', [False, True])
+def test_blob_upsert_freezes_nested_buffers_across_compaction(blob_map_upsert, pairs):
+    from collections import OrderedDict
+
+    ctx, table = blob_map_upsert
+
+    def rows():
+        buf = bytearray(b'a')
+        payload = [('k', memoryview(buf))] if pairs else OrderedDict(k=buf)
+        yield {'id': 1, 'payload': payload}
+        for _ in range(8190):
+            yield {'id': 2, 'payload': None}
+        buf[:] = b'b'
+        yield {'id': 2, 'payload': payload}
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    result = pa.Table.from_batches(ctx.sql(
+        'SELECT id, map_values(payload) AS items FROM paimon.upserts.t ORDER BY id'))
+    assert result.to_pylist() == [{'id': 1, 'items': [b'a']}, {'id': 2, 'items': [b'b']}]
 
 
 def test_blob_upsert_snapshots_reused_maps_and_skips_superseded_iterators(blob_map_upsert):
@@ -1285,6 +1323,8 @@ def test_merge_from_resolves_aliased_update_and_insert(tmp_path, stream):
     builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
     source = pa.table({'key': pa.array([1, 2], pa.int32()), 'v': ['updated', 'inserted']})
     update = builder.new_update()
+    with pytest.raises(ValueError, match="unknown target column 'missing'"):
+        update.merge_from(source, on={'missing': 'key'}, when_matched=[], when_not_matched=[(None, '*')])
     with pytest.raises(ValueError, match='missing columns'):
         update.merge_from(table.new_read_builder(), on=['id'], when_matched=[(None, {'v': 's.unknown'})],
                           when_not_matched=[])

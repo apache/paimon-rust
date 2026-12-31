@@ -83,6 +83,13 @@ impl MergeBinding {
         same_view: bool,
     ) -> PyResult<Self> {
         let on = ordered_on(on)?;
+        for (name, _) in &on {
+            if name != ROW_ID && !table.schema().fields().iter().any(|f| f.name() == name) {
+                return Err(PyValueError::new_err(format!(
+                    "unknown target column '{name}'"
+                )));
+            }
+        }
         let self_merge =
             same_view && matches!(on.as_slice(), [(t, s)] if t == ROW_ID && s == ROW_ID);
         Ok(Self {

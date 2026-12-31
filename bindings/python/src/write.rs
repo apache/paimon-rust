@@ -681,16 +681,6 @@ fn add_upsert_input<'py>(
         }
         _ => {}
     }
-    let mut add_rows =
-        |writer: &mut paimon::table::TableUpsert, rows: &[Bound<'py, PyDict>], columns| {
-            for batch in encoder.batches(rows, columns, objects)? {
-                input
-                    .py()
-                    .detach(|| writer.add_batch(batch))
-                    .map_err(to_py_err)?;
-            }
-            Ok::<_, PyErr>(())
-        };
     // A BLOB cell can itself be a one-shot iterator. Keep it opaque until
     // every match and partition key has validated, even across chunks.
     let defer_payloads = has_blob_fields(schema);
@@ -700,7 +690,7 @@ fn add_upsert_input<'py>(
         for row in items.by_ref().take(4096) {
             let row = convert(row?)?;
             if defer_payloads {
-                crate::row_input::UpsertRows::snapshot_payloads(&row)?;
+                encoder.snapshot_payloads(&row)?;
             }
             pending.push(row);
         }
@@ -709,7 +699,12 @@ fn add_upsert_input<'py>(
         }
         let columns = encoder.key_columns(&pending)?;
         if !defer_payloads {
-            add_rows(writer, &pending, columns)?;
+            for batch in encoder.batches(&pending, columns, objects)? {
+                input
+                    .py()
+                    .detach(|| writer.add_batch(batch))
+                    .map_err(to_py_err)?;
+            }
             pending.clear();
             continue;
         }
@@ -723,15 +718,17 @@ fn add_upsert_input<'py>(
     if defer_payloads {
         let (batches, kept) = input
             .py()
-            .detach(|| paimon::table::internal::take_upsert_keys(writer))
+            .detach(|| paimon::table::internal::select_upsert_keys(writer))
             .map_err(to_py_err)?;
         retain_upsert_rows(&mut deferred, kept);
         let mut rows = deferred.into_iter();
+        let mut payloads = Vec::with_capacity(batches.len());
         for keys in batches {
             pending.extend(rows.by_ref().take(keys.num_rows()));
-            add_rows(writer, &pending, keys)?;
+            payloads.extend(encoder.batches(&pending, keys.clone(), objects)?);
             pending.clear();
         }
+        paimon::table::internal::attach_upsert_payloads(writer, payloads).map_err(to_py_err)?;
     }
     Ok(())
 }

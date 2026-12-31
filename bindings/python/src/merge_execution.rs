@@ -101,16 +101,14 @@ pub(crate) fn bind_callback_keys(
     on: &[(String, String)],
 ) {
     use paimon::table::{MergeAssignment, UpdateAssignment};
+    let keys: Arc<[_]> = on.iter().map(|(t, s)| (s.clone(), t.clone())).collect();
     for clause in matched {
         for (_, assignment) in &mut clause.assignments {
             let MergeAssignment::Value(UpdateAssignment::Function(function)) = assignment else {
                 continue;
             };
             let original = function.clone();
-            let keys = on
-                .iter()
-                .map(|(t, s)| (s.clone(), t.clone()))
-                .collect::<Vec<_>>();
+            let keys = Arc::clone(&keys);
             *function = Arc::new(move |batches| {
                 let Some(first) = batches.first() else {
                     return original(batches);
