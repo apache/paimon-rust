@@ -22,7 +22,8 @@ import pytest
 
 import pypaimon_rust
 from pypaimon_rust import (
-    MergeAssignment, PaimonCatalog, Plan, RowIdPlan, WhenMatched, WhenNotMatched,
+    BlobRowEncoder, MergeAssignment, PaimonCatalog, Plan, PositionalRow, RowIdPlan, UpdateRow,
+    WhenMatched, WhenNotMatched,
 )
 from pypaimon_rust.datafusion import SQLContext
 
@@ -696,12 +697,15 @@ def test_row_updates_read_only_selected_fields_and_preserve_input(tmp_path):
             assert list(row) == ['v']
             row['v'] += 1
 
-    writer = builder.new_update().new_update_by_row_id(blob_row_encoder=encode)
+    encoder: BlobRowEncoder = encode
+    writer = builder.new_update().new_update_by_row_id(blob_row_encoder=encoder)
     with pytest.raises(ValueError, match='arity'):
         writer.update_row_columns([0], [0], ['v'])
     assert writer.update_row_columns(object(), [], ['v']) == []
     original = {'v': 30, 'id': object()}
-    messages = writer.update_rows_columns([Projected(), Positional(), original], [[0], [1], [2]], ['v'])
+    projected: PositionalRow = Projected()
+    rows: list[UpdateRow] = [projected, Positional(), original]
+    messages = writer.update_rows_columns(rows, [[0], [1], [2]], ['v'])
     assert original['v'] == 30
     assert writer.update_row_columns({'name': 'new'}, [], ['name']) == []
     builder.new_commit().commit(messages)

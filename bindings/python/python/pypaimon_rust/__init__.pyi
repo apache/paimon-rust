@@ -19,12 +19,13 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Any, BinaryIO, Callable, ClassVar, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Tuple,
-    Generic, Protocol, TypeAlias, TypeVar, Union, overload,
+    Generic, TypeAlias, TypeVar, Union, overload,
 )
 
 import pyarrow
 
 from . import data as data, datafusion as datafusion
+from .row_input import BlobRowEncoder as BlobRowEncoder, PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
 def temporal_interpolate(
@@ -1358,13 +1359,6 @@ class BatchTableWrite:
         """Prepare once per instance, including empty or failed attempts."""
         ...
 
-class _PositionalRow(Protocol):
-    def __len__(self) -> int: ...
-    def get_field(self, pos: int, /) -> Any: ...
-
-_UpdateRow: TypeAlias = Union[Dict[str, Any], _PositionalRow]
-_BlobRowEncoder: TypeAlias = Callable[[List[Dict[str, Any]]], Optional[UriReaderFactory]]
-
 class BatchTableUpdate:
     def with_snapshot(self, snapshot: Optional["Snapshot"]) -> "BatchTableUpdate": ...
     def with_plan(self, plan: Union[Plan, RowIdPlan]) -> "BatchTableUpdate":
@@ -1403,7 +1397,7 @@ class BatchTableUpdate:
         read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
     def new_update_by_row_id(
-        self, *, blob_row_encoder: Optional[_BlobRowEncoder] = None
+        self, *, blob_row_encoder: Optional[BlobRowEncoder] = None
     ) -> TableUpdateByRowId:
         """The encoder can replace live BLOBs in projected row copies and return a reader for this call."""
         ...
@@ -1455,10 +1449,10 @@ class TableUpdateByRowId:
         """Stage one input table; return the cumulative messages to commit once."""
         ...
     def update_row_columns(
-        self, row: _UpdateRow, row_ids: Sequence[int], column_names: List[str],
+        self, row: UpdateRow, row_ids: Sequence[int], column_names: List[str],
     ) -> List[CommitMessage]: ...
     def update_rows_columns(
-        self, rows: Sequence[_UpdateRow], row_ids_by_row: Sequence[Sequence[int]],
+        self, rows: Sequence[UpdateRow], row_ids_by_row: Sequence[Sequence[int]],
         column_names: List[str],
     ) -> List[CommitMessage]:
         """Apply each row to its target IDs using the same snapshot as update_columns.
@@ -1513,7 +1507,7 @@ class StreamTableUpdate:
         commit_identifier: int, read_columns: Optional[Sequence[str]] = None
     ) -> List[CommitMessage]: ...
     def new_update_by_row_id(
-        self, commit_identifier: int, *, blob_row_encoder: Optional[_BlobRowEncoder] = None
+        self, commit_identifier: int, *, blob_row_encoder: Optional[BlobRowEncoder] = None
     ) -> TableUpdateByRowId: ...
     def update_by_arrow_with_row_id(
         self, table: pyarrow.Table, commit_identifier: int

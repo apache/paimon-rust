@@ -20,6 +20,7 @@ from enum import Enum as _Enum
 from .pypaimon_rust import *
 from .pypaimon_rust import _TABLE_TYPES
 from .pypaimon_rust import datafusion as datafusion
+from .row_input import BlobRowEncoder as BlobRowEncoder, PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
 
