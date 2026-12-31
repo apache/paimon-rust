@@ -411,10 +411,11 @@ messages with the matching builder's committer.
 
 `builder.new_update().upsert_by_key(data, keys)` accepts an Arrow table, one
 record batch, one dictionary or an iterable of batches or dictionaries. The
-last input row for a key wins across batches. For tables without BLOB fields,
-the binding converts dictionary iterators in groups of 4096 rows and releases
-the Python rows as it goes. Core receives batches incrementally and periodically
-discards superseded rows. Memory still grows with the number of distinct keys.
+last input row for a key wins across batches. The binding converts dictionary
+iterators in groups of 4096 rows, including rows with BLOB fields. Core receives
+batches incrementally and periodically discards superseded rows. The binding
+releases the corresponding live BLOB references at the same time. Memory still
+grows with the number of distinct keys.
 Omit the update projection to update all columns. An explicit empty projection
 and invalid key names are rejected before opening the input iterator.
 Use `builder.new_update(update_cols=["v"])` to derive a projected updater
@@ -447,7 +448,14 @@ skips identity assignments without dropping their conditions, fills missing
 INSERT keys from the join mapping and returns the typed actions and required
 source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
 
-For local execution, `MergePlan.prepare` combines key normalization, clause
+For local execution, call `update.merge_from(source, on=keys,
+when_matched=matched, when_not_matched=inserts)` with the same clause pairs.
+The SDK obtains the schemas from the target and any source read builder.
+Set `same_view=True` only for a table source sharing the target read view.
+Matched callbacks see the target key type under both join aliases.
+For streams, pass the checkpoint identifier to the committer.
+
+To prepare a reusable plan, `MergePlan.prepare` combines key normalization, clause
 preparation and table source validation. Pass `source_columns` for table
 sources and set `same_view` only when both sides share a read view. The result
 exposes ordered key pairs in `on` and the row-ID self-merge flag in

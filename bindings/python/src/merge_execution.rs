@@ -70,24 +70,74 @@ fn unique_row_id(schema: &Schema, name: &str) -> PyResult<Option<usize>> {
     Ok(index)
 }
 
-impl MatchedInput {
-    fn new(schema: &Schema, on_pairs: Vec<(String, String)>, row_id: &str) -> PyResult<Self> {
-        let mut fields = schema.fields().to_vec();
-        let mut indices: Vec<_> = (0..fields.len()).collect();
-        for (source, target) in on_pairs {
-            let Ok(index) = schema.index_of(&format!("t.{target}")) else {
+fn joined_columns(
+    schema: &Schema,
+    keys: &[(String, String)],
+) -> (Vec<arrow::datatypes::FieldRef>, Vec<usize>) {
+    let mut fields = schema.fields().to_vec();
+    let mut indices: Vec<_> = (0..fields.len()).collect();
+    for (source, target) in keys {
+        let Ok(index) = schema.index_of(&format!("t.{target}")) else {
+            continue;
+        };
+        let alias = format!("s.{source}");
+        let field = Arc::new(schema.field(index).clone().with_name(&alias));
+        if let Some(existing) = fields.iter().position(|f| f.name() == &alias) {
+            fields[existing] = field;
+            indices[existing] = index;
+        } else {
+            fields.push(field);
+            indices.push(index);
+        }
+    }
+    (fields, indices)
+}
+
+/// Local joins retain the original source column. Like a distributed join,
+/// expose the matched target array under both names to callable SET values.
+/// Conditions and ordinary assignments still see the original source type.
+pub(crate) fn bind_callback_keys(
+    matched: &mut [paimon::table::WhenMatched],
+    on: &[(String, String)],
+) {
+    use paimon::table::{MergeAssignment, UpdateAssignment};
+    for clause in matched {
+        for (_, assignment) in &mut clause.assignments {
+            let MergeAssignment::Value(UpdateAssignment::Function(function)) = assignment else {
                 continue;
             };
-            let alias = format!("s.{source}");
-            let field = Arc::new(schema.field(index).clone().with_name(&alias));
-            if let Some(existing) = fields.iter().position(|f| f.name() == &alias) {
-                fields[existing] = field;
-                indices[existing] = index;
-            } else {
-                fields.push(field);
-                indices.push(index);
-            }
+            let original = function.clone();
+            let keys = on
+                .iter()
+                .map(|(t, s)| (s.clone(), t.clone()))
+                .collect::<Vec<_>>();
+            *function = Arc::new(move |batches| {
+                let Some(first) = batches.first() else {
+                    return original(batches);
+                };
+                let (fields, indices) = joined_columns(&first.schema(), &keys);
+                let schema = Arc::new(Schema::new(fields));
+                let projected = batches
+                    .iter()
+                    .map(|batch| {
+                        let columns = indices.iter().map(|i| batch.column(*i).clone()).collect();
+                        RecordBatch::try_new(schema.clone(), columns).map_err(|err| {
+                            paimon::Error::DataInvalid {
+                                message: err.to_string(),
+                                source: None,
+                            }
+                        })
+                    })
+                    .collect::<paimon::Result<Vec<_>>>()?;
+                original(&projected)
+            });
         }
+    }
+}
+
+impl MatchedInput {
+    fn new(schema: &Schema, on_pairs: Vec<(String, String)>, row_id: &str) -> PyResult<Self> {
+        let (mut fields, mut indices) = joined_columns(schema, &on_pairs);
         let qualified = format!("t.{row_id}");
         let canonical = unique_row_id(schema, "_ROW_ID")?;
         let target = unique_row_id(schema, &qualified)?;

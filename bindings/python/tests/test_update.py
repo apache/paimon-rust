@@ -514,6 +514,47 @@ def test_upsert_direct_inputs_and_last_row_across_chunks(tmp_path):
         {'id': 1, 'v': 4096}, {'id': 2, 'v': 4}]
 
 
+def test_blob_upsert_releases_superseded_sources_between_chunks(tmp_path):
+    import io
+    import weakref
+
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.upserts')
+    ctx.sql("""CREATE TABLE paimon.upserts.t (id INT, payload BLOB) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('upserts.t')
+
+    opened = []
+
+    class Winner:
+        def new_input_stream(self):
+            opened.append(2)
+            return io.BytesIO(b'kept')
+
+    class Shadowed:
+        def new_input_stream(self):
+            raise AssertionError("Superseded payload must not be opened")
+
+    def rows():
+        first = Shadowed()
+        reference = weakref.ref(first)
+        yield {'id': 1, 'payload': first}
+        del first
+        yield {'id': 2, 'payload': Winner()}
+        for _ in range(8190):
+            yield {'id': 1, 'payload': b'x'}
+        assert reference() is None
+        assert not opened
+        yield {'id': 1, 'payload': b'winner'}
+
+    builder = table.new_batch_write_builder()
+    builder.new_commit().commit(builder.new_update().upsert_by_key(rows(), ['id']))
+    assert opened == [2]
+    assert pa.Table.from_batches(ctx.sql('SELECT id FROM paimon.upserts.t ORDER BY id')).to_pylist() == [
+        {'id': 1}, {'id': 2}]
+
+
 def test_blob_upsert_validates_keys_beyond_first_chunk_before_converting_payloads(tmp_path):
     ctx = SQLContext()
     ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
@@ -1185,6 +1226,32 @@ def test_prepared_merge_executes_typed_actions(tmp_path, stream):
     commit.commit(8, messages) if stream else commit.commit(messages)
     assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.prepared.t ORDER BY id')).to_pylist() == [
         {'id': 1, 'v': 'updated'}, {'id': 2, 'v': 'inserted'}]
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_merge_from_exposes_target_key_type_to_callbacks(tmp_path, stream):
+    ctx = SQLContext()
+    ctx.register_catalog('paimon', {'warehouse': str(tmp_path)})
+    ctx.sql('CREATE SCHEMA paimon.local_merge')
+    ctx.sql("""CREATE TABLE paimon.local_merge.t (id INT, v STRING) WITH (
+        'row-tracking.enabled' = 'true', 'data-evolution.enabled' = 'true')""")
+    ctx.sql("INSERT INTO paimon.local_merge.t (id, v) VALUES (1, 'original')")
+    table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('local_merge.t')
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    source = pa.table({'key': pa.array([1], pa.int32()).dictionary_encode(), 'v': ['changed']})
+
+    def values(batch):
+        assert batch['s.key'].type == pa.int32()
+        assert batch['s.key'].equals(batch['t.id'])
+        return batch['s.v']
+
+    messages = builder.new_update().merge_from(
+        source, on={'id': 'key'}, when_matched=[(None, {'v': MergeAssignment.function(values)})],
+        when_not_matched=[])
+    commit = builder.new_commit()
+    commit.commit(8, messages) if stream else commit.commit(messages)
+    assert pa.Table.from_batches(ctx.sql('SELECT * FROM paimon.local_merge.t')).to_pylist() == [
+        {'id': 1, 'v': 'changed'}]
 
 
 def test_prepare_local_merge_preserves_order_and_selected_views():

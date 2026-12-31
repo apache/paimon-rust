@@ -183,6 +183,15 @@ impl TableUpsert {
     /// Batches may carry different non-key columns, preserving absent fields.
     /// On error, the rejected batch is not retained.
     pub fn add_batch(&mut self, batch: RecordBatch) -> crate::Result<()> {
+        self.add_batch_with_selection(batch).map(|_| ())
+    }
+
+    // Bindings with out-of-band payloads need the same last-write-wins
+    // selection as the Arrow batches, including the newly appended rows.
+    pub(super) fn add_batch_with_selection(
+        &mut self,
+        batch: RecordBatch,
+    ) -> crate::Result<Option<Vec<usize>>> {
         let target = crate::arrow::build_target_arrow_schema(self.table.schema().fields())?;
         let input_schema = batch.schema();
         for field in input_schema.fields() {
@@ -224,27 +233,27 @@ impl TableUpsert {
         let ordered = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
             .map_err(|error| invalid(format!("cannot order upsert columns: {error}")))?;
         if ordered.num_rows() == 0 {
-            return Ok(());
+            return Ok(None);
         }
         let rows = ordered.num_rows();
         self.source.push(ordered);
         self.retained_rows += rows;
-        if self.retained_rows >= self.compact_at {
-            if let Err(err) = self.compact() {
-                self.source.pop();
-                self.retained_rows -= rows;
-                return Err(err);
-            }
+        if self.retained_rows < self.compact_at {
+            return Ok(None);
         }
-        Ok(())
+        self.compact().inspect_err(|_| {
+            self.source.pop();
+            self.retained_rows -= rows;
+        })
     }
 
     // Build the replacement before changing the buffered batches. A rejected
     // add_batch must leave all previously accepted rows available for commit.
-    fn compact(&mut self) -> crate::Result<()> {
+    fn compact(&mut self) -> crate::Result<Option<Vec<usize>>> {
         let matcher = UpsertKeyMatcher::new(&self.key_rows()?, self.keys.clone())?;
         let (_, _, winners) = matcher.finish();
-        if winners.len() < self.retained_rows {
+        let changed = winners.len() < self.retained_rows;
+        if changed {
             self.source = self
                 .selected_batches(&winners)?
                 .into_iter()
@@ -254,7 +263,7 @@ impl TableUpsert {
         }
         // Amortize key normalization for mostly distinct input.
         self.compact_at = Self::MIN_COMPACT_ROWS.max(self.retained_rows.saturating_mul(2));
-        Ok(())
+        Ok(changed.then_some(winners))
     }
 
     /// Appends use the ordinary write contract; matched values use the row-ID

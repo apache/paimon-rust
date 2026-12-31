@@ -1064,3 +1064,12 @@ fn check_immutable_options(
 
     Ok(())
 }
+
+/// Add rows and report retained input positions if buffered upsert rows were
+/// compacted. Callers can release resources attached to superseded rows.
+pub fn add_upsert_batch(
+    writer: &mut super::TableUpsert,
+    batch: arrow_array::RecordBatch,
+) -> crate::Result<Option<Vec<usize>>> {
+    writer.add_batch_with_selection(batch)
+}

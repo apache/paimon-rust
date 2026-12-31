@@ -664,14 +664,16 @@ fn add_upsert_input<'py>(
     if input.hasattr("__arrow_c_array__")? {
         return add(crate::arrow_input::write_batch_from_pyarrow(input)?);
     }
-    let mut add_rows = |rows: &[Bound<'_, PyDict>]| {
-        crate::row_input::upsert_batches(schema, rows, keys, objects)?
-            .into_iter()
-            .try_for_each(&mut add)
-    };
     let convert = |row| crate::row_input::selected_row(row, schema, None);
+    let encoder = crate::row_input::UpsertRows::new(schema, keys)?;
     if input.is_instance_of::<PyDict>() || input.hasattr("get_field")? {
-        return add_rows(&[convert(input.clone())?]);
+        let rows = [convert(input.clone())?];
+        return encoder
+            .batches(&rows, encoder.key_columns(&rows)?, |_, values| {
+                objects.append(values)
+            })?
+            .into_iter()
+            .try_for_each(add);
     }
     let mut items = input.try_iter()?.peekable();
     match items.peek() {
@@ -681,19 +683,77 @@ fn add_upsert_input<'py>(
         }
         _ => {}
     }
+    // Stream row dictionaries in bounded chunks. Live BLOBs are only
+    // registered after all match keys validate. Track handles by the same
+    // positions core uses, even when a chunk spans multiple row shapes.
+    let mut handles = HashMap::<usize, crate::row_input::BlobObjects>::new();
+    let mut payload_error = None;
     let has_blobs = has_blob_fields(schema);
-    let mut pending = Vec::new();
-    for row in items {
-        // Take a snapshot before advancing a cursor that may reuse its row.
-        pending.push(convert(row?)?);
-        if !has_blobs && pending.len() == 4096 {
-            add_rows(&pending)?;
-            pending.clear();
+    let mut offset = 0;
+    let mut pending = Vec::with_capacity(4096);
+    loop {
+        for row in items.by_ref().take(4096) {
+            pending.push(convert(row?)?);
         }
+        if pending.is_empty() {
+            break;
+        }
+        let key_columns = encoder.key_columns(&pending)?;
+        if payload_error.is_some() {
+            pending.clear();
+            continue;
+        }
+        let mut chunk = HashMap::<usize, crate::row_input::BlobObjects>::new();
+        let batches = match encoder.batches(&pending, key_columns, |index, values| {
+            chunk.entry(index).or_default().append(values);
+        }) {
+            Ok(batches) => batches,
+            // BLOB row inputs historically validate all keys first. Once a
+            // payload fails, only check later keys. Never open a live source.
+            Err(error)
+                if has_blobs
+                    && error.is_instance_of::<pyo3::exceptions::PyException>(input.py()) =>
+            {
+                payload_error = Some(error);
+                handles.clear();
+                pending.clear();
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let mut start = 0;
+        for batch in batches {
+            let rows = batch.num_rows();
+            if !chunk.is_empty() {
+                for index in 0..rows {
+                    if let Some(values) = chunk.remove(&(start + index)) {
+                        handles.insert(offset + index, values);
+                    }
+                }
+            }
+            start += rows;
+            offset += rows;
+            if let Some(kept) = input
+                .py()
+                .detach(|| paimon::table::internal::add_upsert_batch(writer, batch))
+                .map_err(to_py_err)?
+            {
+                offset = kept.len();
+                if !handles.is_empty() {
+                    handles = kept
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(to, from)| handles.remove(&from).map(|values| (to, values)))
+                        .collect();
+                }
+            }
+        }
+        pending.clear();
     }
-    if !pending.is_empty() {
-        add_rows(&pending)?;
+    if let Some(error) = payload_error {
+        return Err(error);
     }
+    objects.extend(handles.into_values().flatten());
     Ok(())
 }
 
@@ -800,6 +860,53 @@ impl UpdateContext {
             .map_err(to_py_err)
     }
 
+    fn merge_from(
+        &self,
+        source: &Bound<'_, PyAny>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        same_view: bool,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.ensure_unplanned()?;
+        let schema = self.table.schema();
+        let names = |schema: &TableSchema| {
+            schema
+                .fields()
+                .iter()
+                .map(|f| f.name().to_owned())
+                .collect()
+        };
+        let source_table = if let Ok(read) = source.extract::<PyRef<crate::read::PyReadBuilder>>() {
+            let paimon::table::MergeSource::Table { table, .. } = read.merge_source()? else {
+                unreachable!("a table read builder always provides a table source")
+            };
+            Some(table)
+        } else {
+            None
+        };
+        let plan = crate::merge_plan::PyMergePlan::prepare(
+            names(schema),
+            on,
+            when_matched,
+            when_not_matched,
+            schema.partition_keys().to_vec(),
+            source_table.as_ref().map(|table| names(table.schema())),
+            same_view && source_table.is_some(),
+        )?;
+        if !plan.self_merge
+            && source_table.is_some_and(|table| {
+                !table.schema().primary_keys().is_empty()
+                    && table.schema().trimmed_primary_keys().is_empty()
+            })
+        {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "MERGE source",
+            ));
+        }
+        self.merge_prepared(source.py(), (!plan.self_merge).then_some(source), &plan)
+    }
+
     fn merge_prepared(
         &self,
         py: Python<'_>,
@@ -811,7 +918,14 @@ impl UpdateContext {
                 "MERGE source does not match the prepared read view",
             ));
         }
-        self.merge_into(py, source, plan.on.clone(), &plan.matched, &plan.inserts)
+        self.merge_into(
+            py,
+            source,
+            plan.on.clone(),
+            &plan.matched,
+            &plan.inserts,
+            true,
+        )
     }
 
     fn merge_into(
@@ -825,6 +939,7 @@ impl UpdateContext {
         when_not_matched: impl IntoIterator<
             Item = impl std::ops::Deref<Target = crate::merge_types::PyWhenNotMatched>,
         >,
+        coalesce_keys: bool,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let source = match source {
@@ -839,7 +954,7 @@ impl UpdateContext {
         };
         let source_schema = self.merge_source_schema(&source)?;
         let errors = Arc::new(Mutex::new(None));
-        let (matched, not_matched) = crate::merge_into::compile(
+        let (mut matched, not_matched) = crate::merge_into::compile(
             py,
             &self.table,
             source_schema,
@@ -847,6 +962,9 @@ impl UpdateContext {
             when_not_matched,
             errors.clone(),
         )?;
+        if coalesce_keys {
+            crate::merge_execution::bind_callback_keys(&mut matched, &on);
+        }
         let result = py
             .detach(|| runtime().block_on(self.inner.merge_into(source, on, matched, not_matched)));
         if let Some(error) = errors.lock().unwrap().take() {
@@ -1523,6 +1641,20 @@ impl PyStreamTableUpdate {
         Ok(slf)
     }
 
+    /// Prepare and execute a local MERGE using the actual table schemas.
+    #[pyo3(signature = (source, *, on, when_matched, when_not_matched, same_view=false))]
+    fn merge_from(
+        &self,
+        source: &Bound<'_, PyAny>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        same_view: bool,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.context
+            .merge_from(source, on, when_matched, when_not_matched, same_view)
+    }
+
     fn merge_prepared(
         &self,
         py: Python<'_>,
@@ -1552,6 +1684,7 @@ impl PyStreamTableUpdate {
             on,
             crate::merge_into::clauses(when_matched)?,
             crate::merge_into::clauses(when_not_matched)?,
+            false,
         )
     }
 
@@ -1703,6 +1836,20 @@ impl PyBatchTableUpdate {
         Ok(slf)
     }
 
+    /// Prepare and execute a local MERGE using the actual table schemas.
+    #[pyo3(signature = (source, *, on, when_matched, when_not_matched, same_view=false))]
+    fn merge_from(
+        &self,
+        source: &Bound<'_, PyAny>,
+        on: &Bound<'_, PyAny>,
+        when_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        when_not_matched: Vec<crate::merge_types::ClauseInput<'_>>,
+        same_view: bool,
+    ) -> PyResult<Vec<PyCommitMessage>> {
+        self.context
+            .merge_from(source, on, when_matched, when_not_matched, same_view)
+    }
+
     fn merge_prepared(
         &self,
         py: Python<'_>,
@@ -1727,6 +1874,7 @@ impl PyBatchTableUpdate {
             on,
             crate::merge_into::clauses(when_matched)?,
             crate::merge_into::clauses(when_not_matched)?,
+            false,
         )
     }
 
@@ -3469,6 +3617,7 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                             &locals.get_item("not_matched").unwrap().unwrap(),
                         )
                         .unwrap(),
+                        false,
                     )
                     .unwrap();
                 // Conditions must compile even when both snapshots are empty;
@@ -3600,6 +3749,7 @@ not_matched = [WhenNotMatched({'id': MergeAssignment.source_column(metadata),
                             &locals.get_item("not_matched").unwrap().unwrap(),
                         )
                         .unwrap(),
+                        false,
                     )
                     .unwrap();
                 assert!(messages
@@ -3856,6 +4006,7 @@ not_matched = []
                         vec![("id".into(), "id".into())],
                         crate::merge_into::clauses(&matched).unwrap(),
                         crate::merge_into::clauses(&not_matched).unwrap(),
+                        false,
                     )
                     .unwrap();
                 assert_eq!(messages.len(), 1);

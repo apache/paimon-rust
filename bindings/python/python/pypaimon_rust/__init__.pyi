@@ -402,6 +402,8 @@ class PreparedMerge:
 class MergePlan:
     """Column projections and optional scan predicate for distributed MERGE."""
     @staticmethod
+    def distributed_keys(table: "Table", on: Any, same_table: bool, has_delete: bool) -> Tuple[List[str], List[str], bool]: ...
+    @staticmethod
     def normalize_on(on: Union[Mapping[str, str], Sequence[str]]) -> Tuple[List[str], List[str]]: ...
     @staticmethod
     def validate_source_columns(
@@ -412,7 +414,7 @@ class MergePlan:
         target_columns: Sequence[str], on: Mapping[str, str],
         when_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"], None]]],
         when_not_matched: Sequence[Tuple[Optional[str], Union[Mapping[str, Any], Literal["*"]]]],
-        *, partition_keys: Sequence[str] = (), self_merge: bool = False,
+        *, partition_keys: Sequence[str] = (), self_merge: bool = False, read_columns: Sequence[str] = (),
     ) -> Tuple[List[WhenMatched], List[WhenNotMatched], set[str]]:
         """Resolve (condition, spec) pairs. A missing matched spec means DELETE."""
         ...
@@ -1466,6 +1468,10 @@ class BatchTableUpdate:
     def with_blob_uri_reader_factory(
         self, factory: Optional[UriReaderFactory]
     ) -> "BatchTableUpdate": ...
+    def merge_from(
+        self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
+        when_not_matched: Sequence[Tuple[Optional[str], Any]], same_view: bool = False,
+    ) -> List[CommitMessage]: ...
     def merge_prepared(
         self, source: Any, plan: PreparedMerge
     ) -> List[CommitMessage]: ...
@@ -1577,6 +1583,10 @@ class StreamTableUpdate:
     def with_blob_uri_reader_factory(
         self, factory: Optional[UriReaderFactory]
     ) -> "StreamTableUpdate": ...
+    def merge_from(
+        self, source: Union[pyarrow.Table, ReadBuilder], *, on: Any, when_matched: Sequence[Tuple[Optional[str], Any]],
+        when_not_matched: Sequence[Tuple[Optional[str], Any]], same_view: bool = False,
+    ) -> List[CommitMessage]: ...
     def merge_prepared(
         self, source: Any, plan: PreparedMerge, commit_identifier: int
     ) -> List[CommitMessage]: ...
