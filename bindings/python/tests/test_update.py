@@ -1766,3 +1766,44 @@ def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_pa
     reader = builder.new_read()
     assert pa.Table.from_batches(reader.read(splits)).to_pydict() == {
         '_ROW_ID': [0, 1], 'id': [1, 2]}
+
+
+def test_shard_projection_widens_required_nested_fields(tmp_path):
+    import json
+
+    catalog = PaimonCatalog({"warehouse": str(tmp_path)})
+    catalog.create_database("db")
+    child = {"id": 2, "name": "x", "type": "INT NOT NULL"}
+    catalog.create_table("db.t", json.dumps({
+        "fields": [{"id": 0, "name": "id", "type": "INT"},
+                   {"id": 1, "name": "value", "type": {"type": "ROW", "fields": [child]}}],
+        "partitionKeys": [], "primaryKeys": [],
+        "options": {"row-tracking.enabled": "true", "data-evolution.enabled": "true"},
+    }))
+    table = catalog.get_table("db.t")
+    builder = table.new_batch_write_builder()
+    writer = builder.new_write()
+    value = pa.struct([pa.field("x", pa.int32(), nullable=False)])
+    values = [{"x": 2}, None]
+    writer.write_arrow(pa.table({"id": pa.array([1, 2], pa.int32()), "value": pa.array(values, value)}))
+    builder.new_commit().commit(writer.prepare_commit())
+
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(["value"])
+    shard = update.new_shard_updator(0, 1, projection=["value"]).with_pyarrow_reader()
+    try:
+        with shard.arrow_reader() as reader:
+            assert reader.schema.field("value").type[0].nullable
+            batch, = reader
+            assert batch.column("value").to_pylist() == values
+        invalid = pa.array([{"x": None}, None], batch.column("value").type)
+        with pytest.raises(ValueError, match="non-nullable"):
+            shard.update_by_arrow_batch(pa.record_batch([invalid], schema=batch.schema))
+        shard.update_by_arrow_batch(batch)
+        builder.new_commit().commit(shard.prepare_commit())
+    finally:
+        shard.close()
+
+    read = table.new_read_builder()
+    result = pa.Table.from_batches(read.new_read().read(read.new_scan().plan().splits()))
+    assert result.column("value").to_pylist() == values

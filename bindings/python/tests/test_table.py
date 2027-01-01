@@ -1963,3 +1963,27 @@ def test_known_size_input_streams_share_blocks_and_keep_separate_cursors(tmp_pat
             assert first.tell() == 7
             assert second.seek(-6, 2) == 4
             assert second.read(4) == b"4567"
+
+
+def test_table_schema_arrow_and_field_transport(branch_tables):
+    import pickle
+    from pypaimon_rust.data import to_arrow_schema
+
+    table, _, _ = branch_tables
+    schema = table.schema()
+    assert schema.field_names == ["id", "dt"]
+    assert schema.trimmed_primary_keys == []
+    fields = pickle.loads(pickle.dumps(schema.fields))
+    assert fields == schema.fields
+    assert schema.to_arrow_schema().equals(to_arrow_schema(fields), check_metadata=True)
+
+
+def test_fixed_system_fields_do_not_require_a_reader(branch_tables):
+    from pypaimon_rust import SystemRead
+
+    table, _, _ = branch_tables
+    for name in ("options", "snapshots", "schemas", "table_indexes", "SNAPSHOTS", "TaBlE_InDeXeS"):
+        assert SystemRead.declared_fields(name) == table.new_system_read(name).read_type()
+    for name in ("audit_log", "binlog", "AuDiT_LoG", "BINLOG", "not_a_system_table"):
+        with pytest.raises(ValueError, match="no static schema"):
+            SystemRead.declared_fields(name)

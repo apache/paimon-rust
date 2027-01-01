@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use arrow::pyarrow::ToPyArrow;
 use paimon::spec::{ArrayType, DataField, DataType, MapType, RowType, TableSchema};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
@@ -81,6 +82,13 @@ impl PyTableSchema {
         Ok(pythonize::pythonize(py, &self.resolved(py)?)?)
     }
 
+    /// Convert the declared fields directly, without materializing Python field objects.
+    fn to_arrow_schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let schema = paimon::arrow::build_declared_arrow_schema(self.inner.fields())
+            .map_err(crate::error::to_py_err)?;
+        Ok(schema.to_pyarrow(py)?.unbind())
+    }
+
     fn to_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(pythonize::pythonize(py, &self.resolved(py)?.to_schema())?)
     }
@@ -111,6 +119,20 @@ impl PyTableSchema {
     #[getter]
     fn time_millis(&self) -> i64 {
         self.inner.time_millis()
+    }
+
+    #[getter]
+    fn field_names(&self) -> Vec<&str> {
+        self.inner
+            .fields()
+            .iter()
+            .map(|field| field.name())
+            .collect()
+    }
+
+    #[getter]
+    fn trimmed_primary_keys(&self) -> Vec<String> {
+        self.inner.trimmed_primary_keys()
     }
 
     #[getter]
@@ -208,15 +230,14 @@ fn runtime_type(ty: &DataType, nullable: bool) -> paimon::Result<DataType> {
     })
 }
 
+pub(crate) fn runtime_field(field: &DataField) -> paimon::Result<DataField> {
+    Ok(field
+        .clone()
+        .with_data_type(runtime_type(field.data_type(), true)?))
+}
+
 pub(crate) fn runtime_fields(fields: &[DataField]) -> paimon::Result<Vec<DataField>> {
-    fields
-        .iter()
-        .map(|field| {
-            Ok(field
-                .clone()
-                .with_data_type(runtime_type(field.data_type(), true)?))
-        })
-        .collect()
+    fields.iter().map(runtime_field).collect()
 }
 
 pub(crate) fn read_fields(value: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> {
@@ -244,6 +265,18 @@ impl PyDataField {
 
 #[pymethods]
 impl PyDataField {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (String,))> {
+        Ok((
+            slf.get_type().getattr("_restore")?.unbind(),
+            (crate::catalog::encode(&slf.borrow().inner)?,),
+        ))
+    }
+
+    #[staticmethod]
+    fn _restore(json: &str) -> PyResult<Self> {
+        crate::catalog::decode(json).map(Self::new)
+    }
+
     #[new]
     #[pyo3(signature = (id, name, data_type, description=None, default_value=None))]
     fn py_new(

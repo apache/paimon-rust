@@ -30,7 +30,8 @@ use crate::spec::{row_id_data_field, DataField};
 use super::data_evolution_writer::{authorize_row_id_plan, RowIdFileIndex};
 use super::update_input::{cast_update_value, unique_column_index, CastMode};
 use super::{
-    ArrowRecordBatchStream, CommitMessage, DataEvolutionWriter, DataSplit, RowIdPlan, Table,
+    normalize_write_array, ArrowRecordBatchStream, CommitMessage, DataEvolutionWriter, DataSplit,
+    RowIdPlan, Table,
 };
 
 const ROW_ID: &str = "_ROW_ID";
@@ -205,11 +206,15 @@ impl ShardTableUpdater {
         let mut columns = Vec::<ArrayRef>::new();
         for field in self.write_schema.fields() {
             let index = unique_column_index(data.schema().as_ref(), field.name())?;
-            columns.push(cast_update_value(
-                data.column(index),
-                field.data_type(),
-                CastMode::Assignment,
-            )?);
+            let column = data.column(index);
+            let target = field.data_type();
+            // A shard read can widen nested nullability. Validate the visible
+            // values against the write schema before consuming any row IDs.
+            columns.push(if column.data_type().contains(target) {
+                normalize_write_array(column, target)?
+            } else {
+                cast_update_value(column, target, CastMode::Assignment)?
+            });
         }
         let ids = {
             let state = self

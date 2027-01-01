@@ -1256,11 +1256,7 @@ impl UpdateContext {
                 let field = fields.get(name.as_str()).ok_or_else(|| {
                     PyValueError::new_err(format!("Unknown projection field '{name}'"))
                 })?;
-                let ty = field
-                    .data_type()
-                    .copy_with_nullable(true)
-                    .map_err(to_py_err)?;
-                columns.push((*field).clone().with_data_type(ty));
+                columns.push(crate::schema::runtime_field(field).map_err(to_py_err)?);
             }
             Some(columns)
         } else {
