@@ -32,6 +32,16 @@ pub struct PySystemRead {
 
 #[pymethods]
 impl PySystemRead {
+    /// Return a fixed system table's declared fields without opening a reader.
+    #[staticmethod]
+    fn declared_fields(name: &str) -> PyResult<Vec<PyDataField>> {
+        Ok(SystemRead::declared_fields(name)
+            .map_err(to_py_err)?
+            .into_iter()
+            .map(PyDataField::new)
+            .collect())
+    }
+
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,

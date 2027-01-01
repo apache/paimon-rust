@@ -27,7 +27,7 @@ use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
-use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
+use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate};
 use paimon::table::internal::{
     blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
 };
@@ -396,14 +396,13 @@ impl PyReadBuilder {
     }
 
     /// Set the complete Paimon ROW read type, including nested field metadata.
-    /// The JSON representation is the same as RowType in a Paimon schema.
+    /// Accept native fields, structured fields or legacy Paimon ROW JSON.
     fn with_read_type<'py>(
         mut slf: PyRefMut<'py, Self>,
-        read_type_json: &str,
+        read_type_json: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let read_type: RowType = serde_json::from_str(read_type_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid Paimon read type: {e}")))?;
-        for field in read_type.fields() {
+        let read_type = crate::schema::read_fields(read_type_json)?;
+        for field in &read_type {
             let source = slf
                 .table
                 .schema()
@@ -424,7 +423,7 @@ impl PyReadBuilder {
                 }
             }
         }
-        slf.read_type = Some(read_type.fields().to_vec());
+        slf.read_type = Some(read_type);
         slf.projection = None;
         Ok(slf)
     }

@@ -22,7 +22,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use paimon::spec::{
-    BlobConsumer, BlobDescriptor, CoreOptions, DataFileMeta, DataType, Datum, RowType, TableSchema,
+    BlobConsumer, BlobDescriptor, CoreOptions, DataFileMeta, DataType, Datum, TableSchema,
 };
 use paimon::table::internal::{BucketPaths, FileColumns};
 use paimon::table::{
@@ -1240,7 +1240,7 @@ impl UpdateContext {
         py: Python<'_>,
         shard: usize,
         count: usize,
-        read_type: Option<&str>,
+        read_type: Option<&Bound<'_, PyAny>>,
         projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         let read_type = if let Some(names) = projection {
@@ -1264,15 +1264,7 @@ impl UpdateContext {
             }
             Some(columns)
         } else {
-            read_type
-                .map(|json| {
-                    serde_json::from_str::<RowType>(json)
-                        .map(|row| row.fields().to_vec())
-                        .map_err(|e| {
-                            PyValueError::new_err(format!("invalid Paimon read type: {e}"))
-                        })
-                })
-                .transpose()?
+            read_type.map(crate::schema::read_fields).transpose()?
         };
         let inner = py
             .detach(|| runtime().block_on(self.inner.new_shard_updater(shard, count, read_type)))
@@ -1906,7 +1898,7 @@ impl PyStreamTableUpdate {
         py: Python<'_>,
         shard_num: usize,
         total_shard_count: usize,
-        read_type: Option<&str>,
+        read_type: Option<&Bound<'_, PyAny>>,
         projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         self.context
@@ -2092,7 +2084,7 @@ impl PyBatchTableUpdate {
         py: Python<'_>,
         shard_num: usize,
         total_shard_count: usize,
-        read_type: Option<&str>,
+        read_type: Option<&Bound<'_, PyAny>>,
         projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         self.context

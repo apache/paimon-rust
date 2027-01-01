@@ -118,6 +118,10 @@ class TableSchema:
     @property
     def time_millis(self) -> int: ...
     @property
+    def field_names(self) -> List[str]: ...
+    @property
+    def trimmed_primary_keys(self) -> List[str]: ...
+    @property
     def bucket_keys(self) -> List[str]: ...
     def cross_partition_update(self) -> bool: ...
     def to_dict(self) -> Dict[str, Any]: ...
@@ -136,6 +140,8 @@ class TableSchema:
     def options(self) -> Dict[str, str]: ...
     @property
     def comment(self) -> Optional[str]: ...
+
+_SchemaFields: TypeAlias = Union[str, TableSchema, Iterable[Union[DataField, Dict[str, Any]]]]
 
 class SplitFile:
     """A physical data file referenced by a split."""
@@ -848,8 +854,8 @@ class ReadBuilder:
         None selects an empty batch. For historical fields, use Table.copy with scan.snapshot-id.
         """
         ...
-    def with_read_type(self, read_type_json: str) -> "ReadBuilder":
-        """Set the complete structured reader type as Paimon ROW schema JSON.
+    def with_read_type(self, read_type_json: _SchemaFields) -> "ReadBuilder":
+        """Set the reader type from fields, a table schema or Paimon ROW schema JSON.
         Preserve source field IDs for nested ROW pruning. Field descriptions
         carry VARIANT extraction and selected-key MAP metadata. Results retain
         the requested structure; output aliases and flattening belong to callers.
@@ -1660,7 +1666,7 @@ class BatchTableUpdate:
         self, tables: Iterable[pyarrow.Table]
     ) -> List[CommitMessage]: ...
     def new_shard_updator(
-        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None,
+        self, shard_num: int, total_shard_count: int, *, read_type: Optional[_SchemaFields] = None,
         projection: Optional[List[str]] = None,
     ) -> ShardTableUpdator:
         """Select top-level columns by name or pass a Paimon ROW read type encoded as JSON.
@@ -1770,7 +1776,7 @@ class StreamTableUpdate:
         self, table: pyarrow.Table, commit_identifier: int
     ) -> List[CommitMessage]: ...
     def new_shard_updator(
-        self, shard_num: int, total_shard_count: int, *, read_type: Optional[str] = None,
+        self, shard_num: int, total_shard_count: int, *, read_type: Optional[_SchemaFields] = None,
         projection: Optional[List[str]] = None,
     ) -> ShardTableUpdator:
         """Select top-level columns by name or pass a Paimon ROW read type encoded as JSON.
@@ -2744,6 +2750,8 @@ class ShardTableUpdator:
 
 
 class SystemRead:
+    @staticmethod
+    def declared_fields(name: str) -> List[DataField]: ...
     def with_snapshot(self, snapshot: Optional[Snapshot]) -> SystemRead: ...
     def read_type(self) -> List[DataField]: ...
     def with_projection(self, columns: List[str]) -> SystemRead: ...

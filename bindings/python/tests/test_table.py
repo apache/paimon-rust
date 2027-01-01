@@ -1922,3 +1922,48 @@ def test_known_size_input_streams_share_blocks_and_keep_separate_cursors(tmp_pat
             assert first.tell() == 7
             assert second.seek(-6, 2) == 4
             assert second.read(4) == b"4567"
+
+
+def test_structured_schema_and_field_transport(branch_tables):
+    import pickle
+    from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
+
+    table, _, _ = branch_tables
+    schema = table.schema()
+    assert schema.field_names == ["id", "dt"]
+    assert schema.trimmed_primary_keys == []
+    fields = pickle.loads(pickle.dumps(schema.fields))
+    assert fields == schema.fields
+    for convert in (to_arrow_schema, read_arrow_schema):
+        expected = convert(json.dumps(schema.to_dict()["fields"]))
+        for source in (schema, fields, iter([fields[0], fields[1].to_dict()])):
+            assert convert(source).equals(expected, check_metadata=True)
+
+    builder = table.new_read_builder().with_read_type([fields[0]])
+    splits = builder.new_scan().plan().splits()
+    assert sorted(row for batch in builder.new_read().read_arrow(splits) for row in batch.column(0).to_pylist()) == [1, 2]
+
+
+def test_structured_nested_fields_keep_ids_and_comments():
+    from pypaimon_rust import DataField
+    from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
+
+    row = DataField(4, "nested", {
+        "type": "ROW", "fields": [{"id": 8, "name": "x", "type": "INT NOT NULL", "description": "child"}],
+    }, "parent")
+    assert to_arrow_schema([row])[0].type[0].metadata == {b"description": b"child"}
+    assert not read_arrow_schema([row])[0].type[0].nullable
+    assert read_arrow_schema([row])[0].metadata == {b"PARQUET:field_id": b"4"}
+    with pytest.raises(ValueError, match="Invalid Paimon field"):
+        to_arrow_schema([{"id": 0}])
+
+
+def test_fixed_system_fields_do_not_require_a_reader(branch_tables):
+    from pypaimon_rust import SystemRead
+
+    table, _, _ = branch_tables
+    for name in ("options", "snapshots", "schemas", "table_indexes"):
+        assert SystemRead.declared_fields(name) == table.new_system_read(name).read_type()
+    for name in ("audit_log", "binlog", "not_a_system_table"):
+        with pytest.raises(ValueError, match="no static schema"):
+            SystemRead.declared_fields(name)

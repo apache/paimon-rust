@@ -108,20 +108,8 @@ impl SystemRead {
         let (fields, full_schema) = if matches!(name, "audit_log" | "binlog") {
             logs::schema(&table, name == "binlog")?
         } else {
-            let schema = schema_for_name(name);
-            let fields = schema
-                .fields()
-                .iter()
-                .enumerate()
-                .map(|(index, field)| {
-                    Ok(DataField::new(
-                        index as i32,
-                        field.name().clone(),
-                        crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
-                    ))
-                })
-                .collect::<Result<_>>()?;
-
+            let schema = schema_for_name(name)?;
+            let fields = logical_fields(&schema)?;
             (fields, schema)
         };
         let file_path_roots =
@@ -136,6 +124,12 @@ impl SystemRead {
             limit: None,
             file_path_roots,
         })
+    }
+
+    /// Static metadata only. No table, snapshot, or read authorization is acquired.
+    /// Audit and binlog schemas depend on the source table and require a reader.
+    pub fn declared_fields(name: &str) -> Result<Vec<DataField>> {
+        logical_fields(&schema_for_name(name)?)
     }
 
     /// Full logical schema used to resolve predicates, including unprojected columns.
@@ -328,8 +322,23 @@ fn normalize_predicate(predicate: Predicate, fields: &[DataField]) -> Result<Pre
     })
 }
 
-fn schema_for_name(name: &str) -> SchemaRef {
-    match name {
+fn logical_fields(schema: &SchemaRef) -> Result<Vec<DataField>> {
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            Ok(DataField::new(
+                index as i32,
+                field.name().clone(),
+                crate::arrow::arrow_to_paimon_type(field.data_type(), field.is_nullable())?,
+            ))
+        })
+        .collect::<Result<_>>()
+}
+
+fn schema_for_name(name: &str) -> Result<SchemaRef> {
+    Ok(match name {
         "aggregation_fields" => aggregation_fields::schema(),
         "branches" => branches::branches_schema(),
         "buckets" => buckets::buckets_schema(),
@@ -346,8 +355,12 @@ fn schema_for_name(name: &str) -> SchemaRef {
         "snapshots" => snapshots::snapshots_schema(),
         "table_indexes" => table_indexes::table_indexes_schema(),
         "tags" => tags::tags_schema(),
-        _ => unreachable!("validated name"),
-    }
+        _ => {
+            return Err(invalid(format!(
+                "System table '{name}' has no static schema"
+            )))
+        }
+    })
 }
 
 fn record_batch(schema: SchemaRef, columns: Vec<ArrayRef>) -> Result<RecordBatch> {
