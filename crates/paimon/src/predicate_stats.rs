@@ -381,9 +381,7 @@ pub(crate) fn data_leaf_must_match<T: StatsAccessor>(
             let (Some(low), Some(high)) = (literals.first(), literals.get(1)) else {
                 return false;
             };
-            let min_ge_low = !matches!(min_value.partial_cmp(low), Some(Ordering::Less));
-            let max_le_high = !matches!(max_value.partial_cmp(high), Some(Ordering::Greater));
-            min_ge_low && max_le_high
+            bounds_within_range(&min_value, &max_value, low, high)
         }
         PredicateOperator::NotBetween => {
             let (Some(low), Some(high)) = (literals.first(), literals.get(1)) else {
@@ -465,6 +463,22 @@ pub(crate) fn missing_field_must_match(op: PredicateOperator, row_count: i64) ->
     row_count > 0 && matches!(op, PredicateOperator::IsNull)
 }
 
+/// Whether `[min_value, max_value]` is a valid non-inverted interval provably
+/// contained in `[low, high]`. Uses positive `Ordering` matches so incomparable
+/// literals return `false` (keeping the file for `NotBetween` and `NOT(Between)`).
+fn bounds_within_range(min_value: &Datum, max_value: &Datum, low: &Datum, high: &Datum) -> bool {
+    matches!(
+        min_value.partial_cmp(max_value),
+        Some(Ordering::Less | Ordering::Equal)
+    ) && matches!(
+        min_value.partial_cmp(low),
+        Some(Ordering::Greater | Ordering::Equal)
+    ) && matches!(
+        max_value.partial_cmp(high),
+        Some(Ordering::Less | Ordering::Equal)
+    )
+}
+
 /// Stats-prune `field BETWEEN low AND high` (and its negation) by treating it
 /// as the conjunction `field >= low AND field <= high`:
 /// * `Between` may match iff the file's `[min, max]` overlaps `[low, high]`.
@@ -503,18 +517,13 @@ fn between_may_match<T: StatsAccessor>(
         None => return true,
     };
 
-    let max_ge_low = !matches!(max_value.partial_cmp(low), Some(Ordering::Less));
-    let min_le_high = !matches!(min_value.partial_cmp(high), Some(Ordering::Greater));
-    let overlaps = max_ge_low && min_le_high;
-
     match op {
-        PredicateOperator::Between => overlaps,
-        PredicateOperator::NotBetween => {
-            // Prune only when [min, max] is entirely inside [low, high].
-            let min_ge_low = !matches!(min_value.partial_cmp(low), Some(Ordering::Less));
-            let max_le_high = !matches!(max_value.partial_cmp(high), Some(Ordering::Greater));
-            !(min_ge_low && max_le_high)
+        PredicateOperator::Between => {
+            let max_ge_low = !matches!(max_value.partial_cmp(low), Some(Ordering::Less));
+            let min_le_high = !matches!(min_value.partial_cmp(high), Some(Ordering::Greater));
+            max_ge_low && min_le_high
         }
+        PredicateOperator::NotBetween => !bounds_within_range(&min_value, &max_value, low, high),
         _ => unreachable!("between_may_match is only called for Between/NotBetween"),
     }
 }
@@ -1105,6 +1114,56 @@ mod tests {
         assert!(run_int(
             PredicateOperator::NotBetween,
             &[Datum::Int(50), Datum::Int(60)],
+            &stats,
+        ));
+    }
+
+    #[test]
+    fn not_between_and_must_match_between_fail_open_on_incomparable_or_inverted_bounds() {
+        let dt = DataType::Int(IntType::new());
+        let stats = int_stats(10, 20);
+
+        // Either bound being incomparable must fail open (keep the file).
+        for literals in [
+            [Datum::Long(0), Datum::Int(100)],
+            [Datum::Int(0), Datum::Long(100)],
+        ] {
+            assert!(run_int(PredicateOperator::NotBetween, &literals, &stats));
+            assert!(!data_leaf_must_match(
+                0,
+                &dt,
+                &dt,
+                PredicateOperator::Between,
+                &literals,
+                &stats,
+            ));
+        }
+
+        // Inverted bounds must fail open for NotBetween.
+        let inverted = int_stats(20, 10);
+        assert!(run_int(
+            PredicateOperator::NotBetween,
+            &[Datum::Int(15), Datum::Int(18)],
+            &inverted,
+        ));
+
+        // Exact boundaries still prune, while an empty range (low > high) keeps.
+        assert!(!run_int(
+            PredicateOperator::NotBetween,
+            &[Datum::Int(10), Datum::Int(20)],
+            &stats,
+        ));
+        assert!(data_leaf_must_match(
+            0,
+            &dt,
+            &dt,
+            PredicateOperator::Between,
+            &[Datum::Int(10), Datum::Int(20)],
+            &stats,
+        ));
+        assert!(run_int(
+            PredicateOperator::NotBetween,
+            &[Datum::Int(15), Datum::Int(12)],
             &stats,
         ));
     }
