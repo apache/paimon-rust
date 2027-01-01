@@ -419,6 +419,60 @@ def test_balanced_shards_and_python_integer_shuffle(tmp_path):
         builder.new_scan().with_chunk_shuffle(str(seed), 1))
 
 
+def test_read_projection_rejects_empty_paths_and_preserves_duplicate_names(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    builder = table.new_read_builder()
+    with pytest.raises(ValueError, match="non-empty column path"):
+        builder.new_read(columns=[("x", [])])
+
+    plan = builder.new_scan().plan()
+    fields = table.schema().fields
+    builder.with_read_type(json.dumps({"type": "ROW", "fields": [
+        {"id": fields[0].id, "name": "same", "type": "INT"},
+        {"id": fields[1].id, "name": "same", "type": "STRING"},
+    ]}))
+    plain = builder.new_read().to_arrow(plan)
+    reader = builder.with_include_row_kind(True).new_read()
+    for splits in (plan, []):
+        result = reader.to_arrow(splits)
+        assert result.column_names == ["_row_kind", "same", "same"]
+        assert result.schema.types[1:] == plain.schema.types
+        assert result.column(1).to_pylist() == ([1, 2, 3] if splits else [])
+        assert result.column(2).to_pylist() == (["a", "b", "c"] if splits else [])
+
+
+def test_chunk_shuffle_validates_before_replacing_selection(tmp_path):
+    class Seed(int):
+        def __str__(self):
+            return "invalid"
+
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    reader = builder.new_read()
+
+    def ids(scan):
+        return reader.to_arrow(scan.plan()).column(0).to_pylist()
+
+    for seed, text in [(Seed(7), "7"), (Seed(-(10 ** 5000)), "-1" + "0" * 5000)]:
+        before = builder.new_scan().with_shard(0, 2, balanced=True).with_chunk_shuffle(seed, 1)
+        after = builder.new_scan().with_chunk_shuffle(text, 1).with_shard(0, 2)
+        assert ids(before) == ids(after)
+
+    for context in (None, object()):
+        scan = builder.new_scan(context=context).with_chunk_shuffle(7, 1)
+        expected = ids(scan)
+        for seed, size in [(True, 1), (False, 1), (8, 2 ** 63)]:
+            with pytest.raises(ValueError, match="seed|chunk_size"):
+                scan.with_chunk_shuffle(seed, size)
+            assert ids(scan) == expected
+        with pytest.raises(ValueError, match="chunk_shuffle"):
+            scan.with_slice(0, 1)
+        assert ids(scan) == expected
+        scan = builder.new_scan(context=context).with_slice(0, 1)
+        with pytest.raises((ValueError, NotImplementedError), match="chunk_shuffle"):
+            scan.with_chunk_shuffle(7, 1)
+        assert ids(scan) == [1]
+
+
 def test_python_read_options_are_resolved_by_the_reader(tmp_path):
     table = _make_table_with_data(str(tmp_path))
     with pytest.raises(ValueError, match="latest-delta"):

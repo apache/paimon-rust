@@ -579,7 +579,7 @@ impl PyReadBuilder {
         Ok(PyStreamTableScan {
             scan: self
                 .table_scan()
-                .read_builder()?
+                .read_builder(false)?
                 .new_stream_scan()
                 .map_err(to_py_err)?,
             table: self.table.clone(),
@@ -625,11 +625,11 @@ impl PyReadBuilder {
     fn new_read(
         &self,
         context: Option<Py<PyAny>>,
-        columns: Option<Vec<(String, Vec<String>)>>,
-    ) -> PyTableRead {
-        PyTableRead {
+        columns: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyTableRead> {
+        Ok(PyTableRead {
             context,
-            columns,
+            columns: columns.map(projection_columns).transpose()?,
             raw_projection: Mutex::new(None),
             update_read: self.update_read,
             full_scan: self.full_scan,
@@ -642,7 +642,7 @@ impl PyReadBuilder {
             case_sensitive: self.case_sensitive,
             blob_parallelism: self.blob_parallelism,
             include_row_kind: self.include_row_kind,
-        }
+        })
     }
 }
 
@@ -706,7 +706,15 @@ fn parse_incremental_scan_mode(mode: &str, data_evolution: bool) -> PyResult<Inc
 
 impl PyTableScan {
     fn core_scan(&self) -> PyResult<paimon::table::TableScan<'_>> {
-        let mut scan = self.read_builder()?.new_scan();
+        self.configured_scan(self.chunk_shuffle.as_ref(), self.shard)
+    }
+
+    fn configured_scan(
+        &self,
+        shuffle: Option<&PyChunkShuffle>,
+        shard: Option<PyShard>,
+    ) -> PyResult<paimon::table::TableScan<'_>> {
+        let mut scan = self.read_builder(shuffle.is_some())?.new_scan();
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -717,7 +725,7 @@ impl PyTableScan {
                 .with_row_position_slice(start, end)
                 .map_err(to_py_err)?;
         }
-        if let Some(chunk_shuffle) = &self.chunk_shuffle {
+        if let Some(chunk_shuffle) = shuffle {
             scan = scan
                 .with_chunk_shuffle(&chunk_shuffle.seed, chunk_shuffle.chunk_size)
                 .map_err(|error| {
@@ -728,7 +736,7 @@ impl PyTableScan {
                     }
                 })?;
         }
-        match self.shard {
+        match shard {
             Some(PyShard::Standard(index, count)) => scan.with_shard(index, count),
             Some(PyShard::RowPosition(index, count)) => scan.with_row_position_shard(index, count),
             None => Ok(scan),
@@ -742,7 +750,9 @@ impl PyTableScan {
         end: i64,
         mode: IncrementalScanMode,
     ) -> PyResult<paimon::table::IncrementalScan<'_>> {
-        let mut scan = self.read_builder()?.new_incremental_scan(mode, start, end);
+        let mut scan = self
+            .read_builder(self.chunk_shuffle.is_some())?
+            .new_incremental_scan(mode, start, end);
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -766,7 +776,7 @@ impl PyTableScan {
         .map_err(to_py_err)
     }
 
-    fn read_builder(&self) -> PyResult<paimon::table::ReadBuilder<'_>> {
+    fn read_builder(&self, shuffled: bool) -> PyResult<paimon::table::ReadBuilder<'_>> {
         let mut builder = self.table.new_read_builder();
         if self.update_read {
             builder.for_update();
@@ -780,7 +790,7 @@ impl PyTableScan {
         apply_read_config(
             &mut builder,
             PyReadProjection {
-                columns: if self.chunk_shuffle.is_some() && self.context.is_some() {
+                columns: if shuffled && self.context.is_some() {
                     &None
                 } else {
                     &self.projection
@@ -1117,17 +1127,27 @@ impl PyTableScan {
         Ok(slf)
     }
 
-    /// Deterministically shuffle fixed-live-row chunks. `seed` is a decimal
-    /// Python integer string so arbitrarily large seeds retain Python's
-    /// `random.Random` semantics.
+    /// Shuffle fixed-live-row chunks with a Python integer or SDK decimal seed.
     fn with_chunk_shuffle<'py>(
         mut slf: PyRefMut<'py, Self>,
         seed: &Bound<'_, PyAny>,
         chunk_size: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let seed = if seed.is_instance_of::<pyo3::types::PyInt>() {
-            seed.str()?.to_string()
-        } else if slf.context.is_none() {
+        use pyo3::types::{PyBool, PyInt};
+        let seed = if seed.is_instance_of::<PyInt>() && !seed.is_instance_of::<PyBool>() {
+            // Decimal converts the integer value exactly, bypassing both the
+            // CPython digit limit and an int subclass's string formatting.
+            match seed.extract::<i128>() {
+                Ok(n) => n.to_string(),
+                Err(_) => seed
+                    .py()
+                    .import("decimal")?
+                    .getattr("Decimal")?
+                    .call1((seed,))?
+                    .str()?
+                    .to_string(),
+            }
+        } else if slf.context.is_none() && seed.is_instance_of::<pyo3::types::PyString>() {
             seed.extract::<String>()?
         } else {
             return Err(PyValueError::new_err("chunk_shuffle seed must be an int"));
@@ -1139,16 +1159,15 @@ impl PyTableScan {
             .ok_or_else(|| {
                 PyValueError::new_err("chunk_shuffle chunk_size must be a positive int")
             })?;
-        if slf.context.is_none() {
-            slf.core_scan()?
-                .with_chunk_shuffle(&seed, chunk_size)
-                .map_err(to_py_err)?;
-        }
-        // Shuffling distributes whole chunks, even if the shard was set first.
-        if let Some(PyShard::RowPosition(i, n)) = slf.shard {
-            slf.shard = Some(PyShard::Standard(i as usize, n as usize));
-        }
-        slf.chunk_shuffle = Some(PyChunkShuffle { seed, chunk_size });
+        // Validate the whole candidate before replacing a usable selection.
+        let shard = match slf.shard {
+            Some(PyShard::RowPosition(i, n)) => Some(PyShard::Standard(i as usize, n as usize)),
+            shard => shard,
+        };
+        let shuffle = PyChunkShuffle { seed, chunk_size };
+        slf.configured_scan(Some(&shuffle), shard)?;
+        slf.shard = shard;
+        slf.chunk_shuffle = Some(shuffle);
         Ok(slf)
     }
 
@@ -1161,13 +1180,26 @@ impl PyTableScan {
         count: &Bound<'_, PyAny>,
         balanced: Option<bool>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let count = count.extract::<usize>().ok().filter(|n| *n > 0)
-            .ok_or_else(|| PyValueError::new_err("shard count must be positive (number_of_para_subtasks must be a positive integer)"))?;
+        let count = count
+            .extract::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                PyValueError::new_err(if slf.context.is_some() {
+                    "number_of_para_subtasks must be a positive integer"
+                } else {
+                    "shard count must be positive"
+                })
+            })?;
         let index = index.extract::<usize>().map_err(|_| {
             PyValueError::new_err("idx_of_this_subtask must be a non-negative integer")
         })?;
         if index >= count {
-            return Err(PyValueError::new_err("shard index out of range: idx_of_this_subtask must be less than number_of_para_subtasks"));
+            return Err(PyValueError::new_err(if slf.context.is_some() {
+                "idx_of_this_subtask must be less than number_of_para_subtasks"
+            } else {
+                "shard index out of range"
+            }));
         }
         if slf.context.is_some() && slf.row_position_slice.is_some() {
             return Err(PyValueError::new_err(
@@ -1183,14 +1215,7 @@ impl PyTableScan {
         } else {
             PyShard::Standard(index, count)
         };
-        if slf.context.is_none() {
-            let scan = slf.core_scan()?;
-            match shard {
-                PyShard::Standard(i, n) => scan.with_shard(i, n),
-                PyShard::RowPosition(i, n) => scan.with_row_position_shard(i, n),
-            }
-            .map_err(to_py_err)?;
-        }
+        slf.configured_scan(slf.chunk_shuffle.as_ref(), Some(shard))?;
         slf.shard = Some(shard);
         Ok(slf)
     }
@@ -1211,6 +1236,11 @@ impl PyTableScan {
         if slf.global_index_result.is_some() {
             return Err(PyValueError::new_err(
                 "with_row_ranges and with_global_index_result are mutually exclusive",
+            ));
+        }
+        if slf.chunk_shuffle.is_some() {
+            return Err(PyValueError::new_err(
+                "chunk_shuffle cannot combine with row ranges",
             ));
         }
         let ranges = parse_row_ranges(slf.py(), row_ranges)?;
@@ -1242,6 +1272,11 @@ impl PyTableScan {
         if slf.shard.is_some() {
             return Err(PyValueError::new_err(
                 "with_shard and with_slice cannot be used simultaneously",
+            ));
+        }
+        if slf.chunk_shuffle.is_some() {
+            return Err(PyValueError::new_err(
+                "chunk_shuffle and with_slice cannot be used simultaneously",
             ));
         }
         slf.row_position_slice = Some(bounds);
@@ -1355,7 +1390,8 @@ impl PyTableScan {
                 self.row_ranges(),
                 result,
                 shuffle,
-                self.shard(),
+                self.shard()
+                    .map(|(i, n)| (i, n, matches!(self.shard, Some(PyShard::RowPosition(..))))),
                 self.row_slice(),
             ),
         )
@@ -1731,22 +1767,7 @@ impl PyTableRead {
         } else {
             None
         };
-        if self.columns.is_none() && (internal || kind.is_none()) {
-            return Ok(());
-        }
-        let mut columns = self.columns.clone().unwrap_or_else(|| {
-            reader
-                .schema
-                .fields()
-                .iter()
-                .skip(1)
-                .map(|f| (f.name().clone(), vec![f.name().clone()]))
-                .collect()
-        });
-        if let Some(kind) = kind {
-            columns.insert(0, (kind.to_owned(), vec!["rowkind".to_owned()]));
-        }
-        reader.project_columns(columns)
+        reader.apply_projection(self.columns.clone(), kind)
     }
 
     fn batches(
@@ -2221,6 +2242,64 @@ impl PyRecordBatchReader {
         }
     }
 
+    fn apply_projection(
+        &mut self,
+        columns: Option<Vec<(String, Vec<String>)>>,
+        row_kind_name: Option<&str>,
+    ) -> PyResult<()> {
+        if row_kind_name.is_some()
+            && self
+                .schema
+                .fields()
+                .first()
+                .is_none_or(|field| field.name() != "rowkind")
+        {
+            return Err(PyValueError::new_err("Expected a leading rowkind column"));
+        }
+        if let Some(mut columns) = columns {
+            if let Some(name) = row_kind_name {
+                columns.insert(0, (name.to_owned(), vec!["rowkind".to_owned()]));
+            }
+            return self.project_columns(columns);
+        }
+        if let Some(name) = row_kind_name.filter(|name| *name != "rowkind") {
+            let mut names: Vec<_> = self
+                .schema
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            names[0] = name.to_owned();
+            self.rename_by_position(names)?;
+        }
+        Ok(())
+    }
+
+    fn rename_by_position(&mut self, names: Vec<String>) -> PyResult<()> {
+        use arrow::datatypes::Schema;
+        use arrow::record_batch::RecordBatchOptions;
+
+        if names.len() != self.schema.fields().len() {
+            return Err(PyValueError::new_err("Expected one name per output column"));
+        }
+        let fields: Vec<_> = self
+            .schema
+            .fields()
+            .iter()
+            .zip(names)
+            .map(|(field, name)| field.as_ref().clone().with_name(name))
+            .collect();
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            self.schema.metadata().clone(),
+        ));
+        self.map_batches(schema, |batch, output| {
+            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+            RecordBatch::try_new_with_options(output.clone(), batch.columns().to_vec(), &options)
+                .map_err(|err| PyValueError::new_err(err.to_string()))
+        })
+    }
+
     pub(crate) fn project_columns(&mut self, columns: Vec<(String, Vec<String>)>) -> PyResult<()> {
         let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
         let schema = project_schema(&self.schema, &columns).map_err(error)?;
@@ -2341,33 +2420,12 @@ impl PyRecordBatchReader {
         columns: &Bound<'_, PyAny>,
         row_kind_name: Option<String>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        if row_kind_name.is_some()
-            && slf
-                .schema
-                .fields()
-                .first()
-                .is_none_or(|field| field.name() != "rowkind")
-        {
-            return Err(PyValueError::new_err("Expected a leading rowkind column"));
-        }
-        if columns.is_none() {
-            if let Some(name) = row_kind_name.filter(|name| name != "rowkind") {
-                let mut names: Vec<_> = slf
-                    .schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().clone())
-                    .collect();
-                names[0] = name;
-                return Self::rename_columns(slf, names);
-            }
-            return Ok(slf);
-        }
-        let mut columns = projection_columns(columns)?;
-        if let Some(name) = row_kind_name {
-            columns.insert(0, (name, vec!["rowkind".to_string()]));
-        }
-        slf.project_columns(columns)?;
+        let columns = if columns.is_none() {
+            None
+        } else {
+            Some(projection_columns(columns)?)
+        };
+        slf.apply_projection(columns, row_kind_name.as_deref())?;
         Ok(slf)
     }
 
@@ -2376,28 +2434,7 @@ impl PyRecordBatchReader {
         mut slf: PyRefMut<'_, Self>,
         names: Vec<String>,
     ) -> PyResult<PyRefMut<'_, Self>> {
-        use arrow::datatypes::Schema;
-        use arrow::record_batch::RecordBatchOptions;
-
-        if names.len() != slf.schema.fields().len() {
-            return Err(PyValueError::new_err("Expected one name per output column"));
-        }
-        let fields: Vec<_> = slf
-            .schema
-            .fields()
-            .iter()
-            .zip(names)
-            .map(|(field, name)| field.as_ref().clone().with_name(name))
-            .collect();
-        let schema = Arc::new(Schema::new_with_metadata(
-            fields,
-            slf.schema.metadata().clone(),
-        ));
-        slf.map_batches(schema, |batch, output| {
-            let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-            RecordBatch::try_new_with_options(output.clone(), batch.columns().to_vec(), &options)
-                .map_err(|err| PyValueError::new_err(err.to_string()))
-        })?;
+        slf.rename_by_position(names)?;
         Ok(slf)
     }
 
@@ -3955,7 +3992,8 @@ assert reference() is None
                 TableSchema::new(0, &schema),
                 None,
             ));
-            let read = Py::new(py, PyReadBuilder::new(table).new_read(None, None)).unwrap();
+            let read =
+                Py::new(py, PyReadBuilder::new(table).new_read(None, None).unwrap()).unwrap();
             for method in ["read", "read_arrow"] {
                 for ordered in [false, true] {
                     let kwargs = PyDict::new(py);
