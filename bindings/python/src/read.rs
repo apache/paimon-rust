@@ -85,32 +85,6 @@ pub(crate) fn extract_options(options: &Bound<'_, PyDict>) -> PyResult<HashMap<S
     Ok(out)
 }
 
-pub(crate) fn selects_snapshot(options: &HashMap<String, Option<String>>) -> bool {
-    options.keys().any(|key| {
-        TIME_TRAVEL_SELECTORS.contains(&key.as_str())
-            || matches!(
-                key.as_str(),
-                "scan.file-creation-time-millis"
-                    | "scan.creation-time-millis"
-                    | "incremental-between"
-                    | "incremental-between-timestamp"
-                    | "incremental-to-auto-tag"
-                    | "branch"
-                    | "scan.mode"
-            )
-    })
-}
-
-pub(crate) fn capture_snapshot(
-    py: Python<'_>,
-    table: &Table,
-    snapshot: Option<&crate::snapshot::PySnapshot>,
-) -> PyResult<ReadSnapshot> {
-    py.detach(|| runtime().block_on(paimon::table::internal::validate_read_snapshot(table)))
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
-    Ok(snapshot.map_or_else(|| ReadSnapshot::new(None), |s| s.read_snapshot()))
-}
-
 /// Return the first configured time-travel selector as (name, value), if any.
 fn find_time_travel_selector(opts: &HashMap<String, String>) -> Option<(&str, &str)> {
     TIME_TRAVEL_SELECTORS
@@ -248,20 +222,15 @@ pub struct PyReadBuilder {
 impl PyReadBuilder {
     #[cfg(test)]
     fn new(table: Arc<Table>) -> Self {
-        Self::with_origin(table, Arc::new(Origin::Path(HashMap::new())), None, false)
+        Self::with_origin(table, Arc::new(Origin::Path(HashMap::new())))
     }
 
-    pub(crate) fn with_origin(
-        table: Arc<Table>,
-        origin: Arc<Origin>,
-        snapshot: Option<ReadSnapshot>,
-        full_scan: bool,
-    ) -> Self {
+    pub(crate) fn with_origin(table: Arc<Table>, origin: Arc<Origin>) -> Self {
         Self {
             table,
             origin,
-            snapshot,
-            full_scan,
+            snapshot: None,
+            full_scan: false,
             update_read: false,
             projection: None,
             read_type: None,
@@ -332,7 +301,7 @@ impl PyReadBuilder {
         let traveled = rt
             .block_on(async { table.copy_with_time_travel(opts).await })
             .map_err(to_py_err)?;
-        Ok(Self::with_origin(Arc::new(traveled), origin, None, false))
+        Ok(Self::with_origin(Arc::new(traveled), origin))
     }
 
     /// Raise if the table's time-travel selector resolves to no snapshot. A
@@ -393,7 +362,13 @@ impl PyReadBuilder {
         py: Python<'_>,
         snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.snapshot = Some(capture_snapshot(py, &slf.table, snapshot.as_deref())?);
+        let table = Arc::clone(&slf.table);
+        py.detach(|| runtime().block_on(paimon::table::internal::validate_read_snapshot(&table)))
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        slf.snapshot = Some(match snapshot {
+            Some(snapshot) => snapshot.read_snapshot(),
+            None => ReadSnapshot::new(None),
+        });
         Ok(slf)
     }
 

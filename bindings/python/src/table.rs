@@ -22,7 +22,7 @@ use std::sync::Arc;
 use paimon::catalog::{Identifier, RESTToken, DEFAULT_MAIN_BRANCH};
 use paimon::spec::{TableSchema, TableType};
 use paimon::table::internal::{cached_table_token, TableView};
-use paimon::table::{ReadSnapshot, RestTableMetadata};
+use paimon::table::RestTableMetadata;
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::{PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
@@ -42,10 +42,6 @@ use crate::write::{PyBatchWriteBuilder, PyPostponeFixedBucketWriteBuilder, PyStr
 
 #[pyclass(name = "Table", module = "pypaimon_rust")]
 pub struct PyTable {
-    // A captured read head is distinct from the table's dynamic scan options.
-    // The outer Option distinguishes an empty snapshot from an unpinned read.
-    read_snapshot: Option<ReadSnapshot>,
-    full_scan: bool,
     source: TableSource,
     write_table: PyOnceLock<Arc<paimon::table::Table>>,
     pub(crate) origin: Arc<Origin>,
@@ -192,8 +188,6 @@ impl PyTable {
     pub(crate) fn from_native(inner: Arc<paimon::table::Table>, origin: Arc<Origin>) -> Self {
         Self {
             source: TableSource::Native(inner),
-            read_snapshot: None,
-            full_scan: false,
             write_table: PyOnceLock::new(),
             origin,
         }
@@ -260,25 +254,18 @@ impl PyTable {
         };
         Ok(Self {
             source,
-            read_snapshot: None,
-            full_scan: false,
             write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Rest(catalog, external)),
         })
     }
 
-    fn with_table(&self, table: paimon::table::Table, keep_snapshot: bool) -> PyResult<Self> {
+    fn with_table(&self, table: paimon::table::Table) -> PyResult<Self> {
         if let Origin::Filesystem(catalog) = self.origin.as_ref() {
             if catalog.get().as_hive().is_some() {
                 crate::catalog::validate_hive_scan(table.schema().options())?;
             }
         }
-        let mut view = Self::from_native(Arc::new(table), self.origin.clone());
-        if keep_snapshot && view.branch() == self.branch() {
-            view.read_snapshot = self.read_snapshot.clone();
-            view.full_scan = self.full_scan;
-        }
-        Ok(view)
+        Ok(Self::from_native(Arc::new(table), self.origin.clone()))
     }
 
     // Writers and committers share the same storage and resolved snapshot.
@@ -360,10 +347,7 @@ impl PyTable {
                 },
             },
         };
-        let mut view = TableView::capture(table);
-        view.read_snapshot = self.read_snapshot.clone();
-        view.full_scan = self.full_scan;
-        (state, Some(view))
+        (state, Some(TableView::capture(table)))
     }
 
     fn from_state(
@@ -391,9 +375,7 @@ impl PyTable {
                 }
             }
         };
-        if let (TableSource::Native(table), Some(mut view)) = (&mut result.source, view) {
-            result.read_snapshot = view.read_snapshot.take();
-            result.full_scan = view.full_scan;
+        if let (TableSource::Native(table), Some(view)) = (&mut result.source, view) {
             view.apply(Arc::make_mut(table));
         }
         Ok(result)
@@ -435,11 +417,6 @@ impl PyTable {
 
     fn require_branch_head(&self) -> PyResult<()> {
         let table = self.native()?;
-        if self.is_snapshot_pinned() {
-            return Err(PyValueError::new_err(
-                "Cannot operate on the branch head through a historical table with a pinned snapshot",
-            ));
-        }
         if table.is_time_traveled() || table.schema().core_options().has_time_travel_selector() {
             return Err(Self::historical_branch_error());
         }
@@ -482,8 +459,6 @@ impl PyTable {
                 .map_err(to_py_err)?;
         Ok(Self {
             source: TableSource::Native(Arc::new(table)),
-            read_snapshot: None,
-            full_scan: false,
             write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(options)),
         })
@@ -624,8 +599,6 @@ impl PyTable {
         .map_err(to_py_err)?;
         Ok(Self {
             source: TableSource::Native(Arc::new(table)),
-            read_snapshot: None,
-            full_scan: false,
             write_table: PyOnceLock::new(),
             origin: Arc::new(Origin::Path(options)),
         })
@@ -736,35 +709,12 @@ impl PyTable {
                 ))
             })
             .map_err(to_py_err)?;
-        self.with_table(table, true)
-    }
-
-    /// Pin all reads to a captured head, including an explicitly empty table.
-    #[pyo3(signature = (snapshot, *, full_scan=false))]
-    fn copy_with_snapshot(
-        &self,
-        py: Python<'_>,
-        snapshot: Option<&PySnapshot>,
-        full_scan: bool,
-    ) -> PyResult<Self> {
-        let table = self.native()?;
-        let head = crate::read::capture_snapshot(py, table, snapshot)?;
-        let mut result = Self::from_native(table.clone(), self.origin.clone());
-        result.read_snapshot = Some(head);
-        result.full_scan = full_scan;
-        Ok(result)
-    }
-
-    fn is_snapshot_pinned(&self) -> bool {
-        self.read_snapshot.is_some()
+        self.with_table(table)
     }
 
     /// Java Table.copy: apply dynamic options and resolve the selected schema.
     fn copy(&self, py: Python<'_>, options: HashMap<String, Option<String>>) -> PyResult<Self> {
         let inner = self.native()?;
-        if self.is_snapshot_pinned() && !crate::read::selects_snapshot(&options) {
-            return self.copy_without_time_travel(py, options);
-        }
         let table = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::copy_with_dynamic_options(
@@ -772,7 +722,7 @@ impl PyTable {
                 ))
             })
             .map_err(copy_error)?;
-        self.with_table(table, false)
+        self.with_table(table)
     }
 
     /// Keep the resolved schema when editing scan options.
@@ -782,7 +732,6 @@ impl PyTable {
         options: HashMap<String, Option<String>>,
     ) -> PyResult<Self> {
         let inner = self.native()?;
-        let reset = crate::read::selects_snapshot(&options);
         let table = py
             .detach(|| {
                 runtime().block_on(paimon::table::internal::copy_without_time_travel(
@@ -790,7 +739,7 @@ impl PyTable {
                 ))
             })
             .map_err(copy_error)?;
-        self.with_table(table, !reset)
+        self.with_table(table)
     }
 
     /// The declared type, defaulting to TableType.TABLE for a file-store table.
@@ -930,13 +879,13 @@ impl PyTable {
     /// Refresh this branch's schema, retaining the current options and FileIO.
     fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
         let table = execute(py, self.native()?.copy_with_latest_schema())?;
-        self.with_table(table, true)
+        self.with_table(table)
     }
 
     /// Resolve historical fields for an explicit snapshot read, leaving pinning to the builder.
     fn _with_snapshot_schema(&self, py: Python<'_>, snapshot: &PySnapshot) -> PyResult<Self> {
         let view = paimon::table::internal::with_snapshot_schema(self.native()?, &snapshot.inner);
-        self.with_table(execute(py, view)?, true)
+        self.with_table(execute(py, view)?)
     }
 
     /// Get a version through the table's schema cache.
@@ -945,7 +894,7 @@ impl PyTable {
         let table = self.native()?.clone();
         Ok(PySchemaManager {
             inner: table.schema_manager().clone(),
-            read_only: read_only || self.is_snapshot_pinned(),
+            read_only,
             branch: table.branch().to_owned(),
             table,
             origin: self.origin.clone(),
@@ -961,22 +910,18 @@ impl PyTable {
         py: Python<'_>,
         options: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<PyReadBuilder> {
-        if let Some(dict) = options.filter(|dict| !dict.is_empty()) {
-            let opts = crate::read::extract_options(dict)?;
-            if self.is_snapshot_pinned() {
-                let view = self.copy(py, opts.into_iter().map(|(k, v)| (k, Some(v))).collect())?;
-                return view.new_read_builder(py, None);
+        match options {
+            Some(dict) if !dict.is_empty() => {
+                let opts = crate::read::extract_options(dict)?;
+                let table = Arc::clone(self.native()?);
+                let origin = self.origin.clone();
+                py.detach(|| PyReadBuilder::from_options(table, origin, opts))
             }
-            let table = Arc::clone(self.native()?);
-            let origin = self.origin.clone();
-            return py.detach(|| PyReadBuilder::from_options(table, origin, opts));
+            _ => Ok(PyReadBuilder::with_origin(
+                Arc::clone(self.native()?),
+                self.origin.clone(),
+            )),
         }
-        Ok(PyReadBuilder::with_origin(
-            self.native()?.clone(),
-            self.origin.clone(),
-            self.read_snapshot.clone(),
-            self.full_scan,
-        ))
     }
 
     /// Intersect the split with inclusive row ranges and half-open file slices.
@@ -1040,11 +985,9 @@ impl PyTable {
 
     /// Read metadata through the core system reader.
     fn new_system_read(&self, name: &str) -> PyResult<crate::system_table::PySystemRead> {
-        let mut inner = self.native()?.new_system_read(name).map_err(to_py_err)?;
-        if let Some(head) = &self.read_snapshot {
-            inner.with_snapshot(head.snapshot());
-        }
-        Ok(crate::system_table::PySystemRead { inner })
+        Ok(crate::system_table::PySystemRead {
+            inner: self.native()?.new_system_read(name).map_err(to_py_err)?,
+        })
     }
 
     fn _new_system_read_with_catalog_location(
@@ -1052,16 +995,14 @@ impl PyTable {
         name: &str,
         catalog_location: &str,
     ) -> PyResult<crate::system_table::PySystemRead> {
-        let mut inner = paimon::table::internal::new_system_read_with_catalog_location(
-            self.native()?,
-            name,
-            catalog_location,
-        )
-        .map_err(to_py_err)?;
-        if let Some(head) = &self.read_snapshot {
-            inner.with_snapshot(head.snapshot());
-        }
-        Ok(crate::system_table::PySystemRead { inner })
+        Ok(crate::system_table::PySystemRead {
+            inner: paimon::table::internal::new_system_read_with_catalog_location(
+                self.native()?,
+                name,
+                catalog_location,
+            )
+            .map_err(to_py_err)?,
+        })
     }
 
     fn new_full_text_search_builder(
@@ -1070,7 +1011,6 @@ impl PyTable {
         Ok(crate::full_text_search::PyFullTextSearchBuilder::new(
             Arc::clone(self.native()?),
             self.origin.clone(),
-            self.read_snapshot.as_ref(),
         ))
     }
 
@@ -1078,7 +1018,6 @@ impl PyTable {
         Ok(crate::hybrid_search::PyHybridSearchBuilder::new(
             Arc::clone(self.native()?),
             self.origin.clone(),
-            self.read_snapshot.as_ref(),
         ))
     }
 
@@ -1086,7 +1025,6 @@ impl PyTable {
         Ok(crate::vector_search::PyVectorSearchBuilder::new(
             Arc::clone(self.native()?),
             self.origin.clone(),
-            self.read_snapshot.as_ref(),
         ))
     }
 
@@ -1096,7 +1034,6 @@ impl PyTable {
         Ok(crate::vector_search::PyBatchVectorSearchBuilder::new(
             Arc::clone(self.native()?),
             self.origin.clone(),
-            self.read_snapshot.as_ref(),
         ))
     }
 
@@ -1133,7 +1070,7 @@ impl PyTable {
     fn branch_manager(slf: &Bound<'_, Self>, pinned: bool) -> metadata::PyBranchManager {
         metadata::PyBranchManager {
             table: slf.clone().unbind(),
-            pinned: pinned || slf.borrow().is_snapshot_pinned(),
+            pinned,
         }
     }
 
@@ -1182,8 +1119,9 @@ impl PyTable {
         )))
     }
 
-    fn new_stream_scan(&self, py: Python<'_>) -> PyResult<crate::read::PyStreamTableScan> {
-        self.new_read_builder(py, None)?.new_stream_scan()
+    fn new_stream_scan(&self) -> PyResult<crate::read::PyStreamTableScan> {
+        PyReadBuilder::with_origin(Arc::clone(self.native()?), self.origin.clone())
+            .new_stream_scan()
     }
 
     fn new_postpone_fixed_bucket_write_builder(
@@ -1198,9 +1136,6 @@ impl PyTable {
 
     /// Resolve the snapshot for this table's batch read, including time travel.
     fn resolve_snapshot(&self, py: Python<'_>) -> PyResult<Option<PySnapshot>> {
-        if let Some(head) = &self.read_snapshot {
-            return Ok(head.snapshot().cloned().map(PySnapshot::new));
-        }
         let snapshot = paimon::table::internal::resolve_snapshot(self.native()?);
         Ok(execute(py, snapshot)?.map(PySnapshot::new))
     }

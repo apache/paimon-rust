@@ -184,12 +184,10 @@ unrestricted access and applies only to that call.
 Both modes respect the scan limit. Explicit incremental scans created with
 `new_incremental_scan()` accept only `plan()` with the default file selection.
 
-Use `table.copy_with_snapshot(snapshot)` to keep the current schema and bind
-batch scans, system reads and searches to the same head. Passing `None`
-captures an empty view. In either case, `table.is_snapshot_pinned()` returns
-`True` on the copy. Use `full_scan=True` to read the complete captured snapshot
-even when the table has an incremental window. Both settings survive pickling
-and ordinary option changes. A new snapshot selector or branch replaces them.
+Use `builder.with_snapshot(snapshot)` to keep the current schema and bind a
+read to a captured snapshot. Passing `None` selects an empty batch. Chain
+`with_full_scan()` to ignore startup windows. System reads and searches accept
+the same snapshot through their own `with_snapshot()` methods.
 
 `builder.with_read_type(fields)` accepts SDK fields, field dictionaries or
 objects with `to_dict()`. The reader allows missing values during schema evolution.

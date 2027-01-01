@@ -17,7 +17,6 @@
 
 import json
 import os
-import pickle
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -847,34 +846,13 @@ def test_resolve_snapshot_reuses_the_selected_view(tmp_path):
     assert view.resolve_snapshot().id == view.new_read_builder().new_scan().plan().snapshot_id() == 1
 
 
-@pytest.mark.parametrize("snapshot_id", [None, 1])
-def test_captured_table_read_survives_copy_and_pickle(branch_tables, snapshot_id):
+def test_snapshot_publication_requires_branch_head(branch_tables):
     main, _, _ = branch_tables
-    snapshot = main.earliest_snapshot() if snapshot_id else None
-    pinned = main.copy_with_snapshot(snapshot)
-    assert not main.is_snapshot_pinned()
-    for table in (main, pinned):
-        assert len(json.loads(table.__reduce__()[1][0])) == 2
-    assert pickle.loads(pickle.dumps(main)).resolve_snapshot().id == 2
-    for view in [pinned, pinned.copy({"read.batch-size": "1"}), pickle.loads(pickle.dumps(pinned))]:
-        assert view.is_snapshot_pinned()
-        selected = view.resolve_snapshot()
-        assert (selected.id if selected else None) == snapshot_id
-        builder = view.new_read_builder({"read.batch-size": "2"})
-        plan = builder.new_scan().plan()
-        assert plan.snapshot_id() == snapshot_id
-        batches = builder.new_read().read(plan)
-        assert [row["id"] for batch in batches for row in batch.to_pylist()] == ([1] if snapshot else [])
-        assert view.new_system_read("files").read().num_rows == (1 if snapshot else 0)
-        files = view._new_system_read_with_catalog_location("files", main.location()).read()
-        assert files.num_rows == (1 if snapshot else 0)
-        with pytest.raises(ValueError, match="historical"):
-            view.create_branch("work")
-        with pytest.raises(ValueError, match="pinned"):
-            view.new_snapshot_commit()
-    latest = pinned.copy({"scan.snapshot-id": "2"})
-    assert not latest.is_snapshot_pinned()
-    assert latest.resolve_snapshot().id == 2
+    historical = main.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.new_snapshot_commit()
+    with pytest.raises(ValueError, match="historical"):
+        historical.commit_snapshot(None, main.latest_snapshot(), [])
 
 
 def test_structured_read_fields_and_predicates(branch_tables):
@@ -988,13 +966,6 @@ def test_full_scan_and_window_share_the_original_table(branch_tables):
     builder = window.new_read_builder().with_snapshot(head)
     delta = builder.new_scan()
     full = builder.with_full_scan().new_scan()
-
-    for full_scan, expected in [(False, [2]), (True, [1, 2])]:
-        pinned = window.copy_with_snapshot(head, full_scan=full_scan)
-        restored = pickle.loads(pickle.dumps(pinned))
-        read = restored.new_read_builder()
-        batches = read.new_read().read(read.new_scan().plan())
-        assert sorted(row["id"] for batch in batches for row in batch.to_pylist()) == expected
 
     splits = full.plan().splits()
     assert sum(len(split.data_files()) for split in splits) == 2

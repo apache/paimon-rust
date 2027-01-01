@@ -42,15 +42,8 @@ pub struct PyFullTextSearchBuilder {
 }
 
 impl PyFullTextSearchBuilder {
-    pub(crate) fn new(
-        table: Arc<Table>,
-        origin: Arc<crate::table::Origin>,
-        snapshot: Option<&paimon::table::ReadSnapshot>,
-    ) -> Self {
-        let mut inner = table.new_full_text_search_builder().into_owned();
-        if let Some(head) = snapshot {
-            inner.with_snapshot(head.snapshot());
-        }
+    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
+        let inner = table.new_full_text_search_builder().into_owned();
         Self {
             table,
             inner,
