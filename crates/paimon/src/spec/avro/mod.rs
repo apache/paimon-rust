@@ -116,7 +116,6 @@ pub fn from_avro_bytes_with_cache<T: AvroRecordDecode>(
 
     let mut results = Vec::new();
     while let Some(block) = block_iter.next_block()? {
-        results.reserve(block.object_count);
         let mut cursor = AvroCursor::new(&block.data);
         for _ in 0..block.object_count {
             let record = decode_top_level_record::<T>(&mut cursor, &writer_schema)?;
@@ -185,9 +184,6 @@ where
 
     let mut results = Vec::new();
     while let Some(block) = block_iter.next_block()? {
-        if keep.is_none() {
-            results.reserve(block.object_count);
-        }
         let mut cursor = AvroCursor::new(&block.data);
         for _ in 0..block.object_count {
             if let Some(entry) = index_manifest_entry_decode::decode_index_manifest_entry_filtered(
@@ -273,7 +269,6 @@ where
 {
     let mut results = Vec::new();
     while let Some(block) = block_iter.next_block()? {
-        results.reserve(block.object_count);
         let mut cursor = AvroCursor::new(&block.data);
         for _ in 0..block.object_count {
             if let Some(entry) = manifest_entry_decode::decode_manifest_entries_filtered(

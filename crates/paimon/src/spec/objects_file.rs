@@ -93,16 +93,39 @@ pub(crate) fn avro_codec(compression: &str) -> crate::Result<Codec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spec::avro::cursor::AvroCursor;
     use crate::spec::avro::from_avro_bytes_fast;
+    use crate::spec::avro::ocf::parse_ocf_streaming;
+    use crate::spec::avro::SchemaCache;
     use crate::spec::index_manifest::INDEX_MANIFEST_ENTRY_SCHEMA;
     use crate::spec::manifest_common::FileKind;
     use crate::spec::manifest_entry::{ManifestEntry, MANIFEST_ENTRY_SCHEMA};
     use crate::spec::manifest_file_meta::MANIFEST_FILE_META_SCHEMA;
     use crate::spec::stats::BinaryTableStats;
-    use crate::spec::{DataFileMeta, IndexManifestEntry, ManifestFileMeta};
+    use crate::spec::{DataFileMeta, IndexManifest, IndexManifestEntry, ManifestFileMeta};
     use apache_avro::types::Value;
     use apache_avro::Reader;
     use chrono::{DateTime, Utc};
+
+    fn write_avro_long(value: i64, output: &mut Vec<u8>) {
+        let mut encoded = ((value as u64) << 1) ^ ((value >> 63) as u64);
+        while encoded >= 0x80 {
+            output.push((encoded as u8) | 0x80);
+            encoded >>= 7;
+        }
+        output.push(encoded as u8);
+    }
+
+    fn corrupt_first_block_count(bytes: &[u8], count: i64) -> Vec<u8> {
+        let (header, _) = parse_ocf_streaming(bytes).unwrap();
+        let mut cursor = AvroCursor::new(&bytes[header.encoded_len..]);
+        let _ = cursor.read_long().unwrap();
+        let rest = &bytes[header.encoded_len + cursor.position()..];
+        let mut changed = bytes[..header.encoded_len].to_vec();
+        write_avro_long(count, &mut changed);
+        changed.extend_from_slice(rest);
+        changed
+    }
 
     // Check the record decoded from the OCF writer schema, including fields whose
     // values were omitted by serde and filled from Avro defaults.
@@ -683,5 +706,75 @@ mod tests {
                 ),
             ]
         )
+    }
+
+    #[test]
+    fn test_fast_manifest_readers_reject_oversized_block_count() {
+        let manifest_list = to_avro_bytes_with_compression(
+            MANIFEST_FILE_META_SCHEMA,
+            &[ManifestFileMeta::new(
+                "manifest-test-0".to_string(),
+                1024,
+                5,
+                2,
+                BinaryTableStats::empty(),
+                0,
+            )],
+            "null",
+        )
+        .unwrap();
+        let corrupt = corrupt_first_block_count(&manifest_list, i64::MAX);
+        let error = from_avro_bytes_fast::<ManifestFileMeta>(&corrupt).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds block data size"),
+            "{error}"
+        );
+
+        let manifest =
+            to_avro_bytes_with_compression(MANIFEST_ENTRY_SCHEMA, &[manifest_entry()], "null")
+                .unwrap();
+        let corrupt = corrupt_first_block_count(&manifest, i64::MAX);
+        let error = from_avro_bytes_fast::<ManifestEntry>(&corrupt).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds block data size"),
+            "{error}"
+        );
+        let error = crate::spec::avro::from_manifest_bytes_filtered(
+            &corrupt,
+            &mut SchemaCache::new(),
+            &mut |_, _, _, _| true,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds block data size"),
+            "{error}"
+        );
+
+        let index_entry: IndexManifestEntry = serde_json::from_value(serde_json::json!({
+            "_VERSION": 1,
+            "_KIND": 0,
+            "_PARTITION": [0, 0, 0, 0],
+            "_BUCKET": 2,
+            "_INDEX_TYPE": "DELETION_VECTORS",
+            "_FILE_NAME": "index-0",
+            "_FILE_SIZE": 42,
+            "_ROW_COUNT": 7,
+            "_DELETIONS_VECTORS_RANGES": [{"f0": "data-0", "f1": 1, "f2": 24, "_CARDINALITY": 3}]
+        }))
+        .unwrap();
+        let index_manifest =
+            to_avro_bytes_with_compression(INDEX_MANIFEST_ENTRY_SCHEMA, &[index_entry], "null")
+                .unwrap();
+        let corrupt = corrupt_first_block_count(&index_manifest, i64::MAX);
+        let error = from_avro_bytes_fast::<IndexManifestEntry>(&corrupt).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds block data size"),
+            "{error}"
+        );
+        let error = IndexManifest::read_from_bytes_projected(&corrupt, false, true).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds block data size"),
+            "{error}"
+        );
     }
 }
