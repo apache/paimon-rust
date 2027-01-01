@@ -70,6 +70,12 @@ pub struct TableView {
     branch_reference: bool,
     time_traveled: bool,
     snapshot: Option<crate::spec::Snapshot>,
+    // A batch selection is independent of the time-travel schema. An explicit
+    // empty selection must remain empty when a worker restores the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_snapshot: Option<super::ReadSnapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_scan: bool,
     dynamic_keys: std::collections::HashSet<String>,
     has_session: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -82,6 +88,8 @@ impl TableView {
             branch_reference: table.branch_reference,
             time_traveled: table.time_traveled,
             snapshot: table.travel_snapshot().cloned(),
+            read_snapshot: None,
+            full_scan: false,
             dynamic_keys: table.applied_dynamic_option_keys.clone(),
             has_session: table.query_auth_session.is_some(),
             hive_external: table.hive_external,

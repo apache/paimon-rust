@@ -246,7 +246,7 @@ impl PyFileIO {
 
     /// Read serialized descriptors, mixed binary columns or decoded Arrow locations in input order.
     #[pyo3(signature = (descriptors, *, parallelism=None, descriptor_columns=None))]
-    pub(crate) fn read_blobs<'py>(
+    fn read_blobs<'py>(
         &self,
         py: Python<'py>,
         descriptors: &Bound<'py, PyAny>,

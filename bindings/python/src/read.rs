@@ -231,8 +231,8 @@ impl PyIndexedLookup {
 pub struct PyReadBuilder {
     origin: Arc<Origin>,
     update_read: bool,
-    pub(crate) full_scan: bool,
-    pub(crate) snapshot: Option<ReadSnapshot>,
+    full_scan: bool,
+    snapshot: Option<ReadSnapshot>,
     table: Arc<Table>,
     projection: Option<Vec<String>>,
     read_type: Option<Vec<DataField>>,
@@ -248,15 +248,20 @@ pub struct PyReadBuilder {
 impl PyReadBuilder {
     #[cfg(test)]
     fn new(table: Arc<Table>) -> Self {
-        Self::with_origin(table, Arc::new(Origin::Path(HashMap::new())))
+        Self::with_origin(table, Arc::new(Origin::Path(HashMap::new())), None, false)
     }
 
-    pub(crate) fn with_origin(table: Arc<Table>, origin: Arc<Origin>) -> Self {
+    pub(crate) fn with_origin(
+        table: Arc<Table>,
+        origin: Arc<Origin>,
+        snapshot: Option<ReadSnapshot>,
+        full_scan: bool,
+    ) -> Self {
         Self {
             table,
             origin,
-            snapshot: None,
-            full_scan: false,
+            snapshot,
+            full_scan,
             update_read: false,
             projection: None,
             read_type: None,
@@ -327,7 +332,7 @@ impl PyReadBuilder {
         let traveled = rt
             .block_on(async { table.copy_with_time_travel(opts).await })
             .map_err(to_py_err)?;
-        Ok(Self::with_origin(Arc::new(traveled), origin))
+        Ok(Self::with_origin(Arc::new(traveled), origin, None, false))
     }
 
     /// Raise if the table's time-travel selector resolves to no snapshot. A
@@ -604,14 +609,7 @@ impl PyReadBuilder {
 
     /// Create a stateful Java-compatible stream scan. Its first plan resolves
     /// the start from `scan.mode`, so selectors need not resolve here.
-    #[pyo3(signature = (*, poll_interval_ms=1000, bucket_filter=None, consumer_id=None))]
-    pub(crate) fn new_stream_scan(
-        &self,
-        py: Python<'_>,
-        poll_interval_ms: u64,
-        bucket_filter: Option<Py<PyAny>>,
-        consumer_id: Option<String>,
-    ) -> PyResult<PyStreamTableScan> {
+    pub(crate) fn new_stream_scan(&self) -> PyResult<PyStreamTableScan> {
         // The Python streaming API rejects batch-only scans at construction,
         // even when a later restore would skip startup option resolution.
         if self.table.schema().core_options().latest_delta() {
@@ -619,7 +617,7 @@ impl PyReadBuilder {
                 "scan.mode 'latest-delta' is only supported for batch reads.",
             ));
         }
-        let mut result = PyStreamTableScan {
+        Ok(PyStreamTableScan {
             scan: self
                 .table_scan()
                 .read_builder()?
@@ -627,19 +625,12 @@ impl PyReadBuilder {
                 .map_err(to_py_err)?,
             table: self.table.clone(),
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState::default())),
-            poll_interval: poll_interval_ms as f64 / 1000.0,
+            poll_interval: 1.0,
             _pending: None,
             closed: false,
             planning: false,
             generation: 0,
-        };
-        if let Some(filter) = bucket_filter {
-            result.set_bucket_filter(py, Some(filter))?;
-        }
-        if let Some(id) = consumer_id {
-            result.scan.with_consumer_id(id).map_err(to_py_err)?;
-        }
-        Ok(result)
+        })
     }
 
     /// Plan physical changes in (start_snapshot_id, end_snapshot_id] as one
@@ -875,20 +866,6 @@ impl PyStreamTableScan {
         Ok(())
     }
 
-    fn set_bucket_filter(&mut self, py: Python<'_>, filter: Option<Py<PyAny>>) -> PyResult<()> {
-        if filter
-            .as_ref()
-            .is_some_and(|filter| !filter.bind(py).is_callable())
-        {
-            return Err(PyTypeError::new_err("bucket filter must be callable"));
-        }
-        let previous_filter =
-            std::mem::replace(&mut self.bucket_filter.lock().unwrap().filter, filter);
-        drop(previous_filter);
-        self.install_bucket_filter();
-        Ok(())
-    }
-
     fn install_bucket_filter(&mut self) {
         if self.bucket_filter.lock().unwrap().filter.is_none() {
             self.scan.with_bucket_filter(|_| Ok(true));
@@ -981,8 +958,16 @@ impl PyStreamTableScan {
         filter: Option<Py<PyAny>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.require_idle()?;
-        let py = slf.py();
-        slf.set_bucket_filter(py, filter)?;
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !filter.bind(slf.py()).is_callable())
+        {
+            return Err(PyTypeError::new_err("bucket filter must be callable"));
+        }
+        let previous_filter =
+            std::mem::replace(&mut slf.bucket_filter.lock().unwrap().filter, filter);
+        drop(previous_filter);
+        slf.install_bucket_filter();
         Ok(slf)
     }
 
@@ -1510,47 +1495,6 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
-    /// Return payloads by column. Ordinary BLOBs already contain bytes after
-    /// a payload read. Only video-frame columns still carry descriptors.
-    #[pyo3(signature = (batch, columns, *, parallelism=None))]
-    fn materialize_blobs<'py>(
-        &self,
-        py: Python<'py>,
-        batch: &Bound<'py, PyAny>,
-        columns: &Bound<'py, PyDict>,
-        parallelism: Option<usize>,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let videos = self.table.schema().core_options().video_frame_fields();
-        let result = PyDict::new(py);
-        let mut frames = Vec::new();
-        let mut names = Vec::new();
-        for (key, index) in columns.iter() {
-            let name = key.extract::<String>()?;
-            let column = batch.call_method1("column", (index.extract::<usize>()?,))?;
-            if videos.contains(&name) {
-                let column = if column.hasattr("combine_chunks")? {
-                    column.call_method0("combine_chunks")?
-                } else {
-                    column
-                };
-                frames.push(column);
-                names.push(name);
-            } else {
-                result.set_item(name, column.call_method0("to_pylist")?)?;
-            }
-        }
-        if !frames.is_empty() {
-            let io = crate::file_io::PyFileIO(self.table.file_io().clone());
-            let frames = pyo3::types::PyList::new(py, frames)?;
-            let values = io.read_blobs(py, &frames, parallelism, None)?;
-            let rows = batch.getattr("num_rows")?.extract::<usize>()?;
-            for (i, name) in names.iter().enumerate() {
-                result.set_item(name, values.get_slice(i * rows, (i + 1) * rows))?;
-            }
-        }
-        Ok(result)
-    }
-
     /// Complete files for an external reader that binds columns by name.
     /// Cache schema compatibility for this projection, never the split decision.
     fn raw_files(&self, split: &PySplit) -> PyResult<Option<Vec<PySplitFile>>> {
@@ -3431,13 +3375,8 @@ assert routing.plan().snapshot_id() == 2
                     TableSchema::new(0, &schema),
                     None,
                 ));
-                let scan = Py::new(
-                    py,
-                    PyReadBuilder::new(table)
-                        .new_stream_scan(py, 1000, None, None)
-                        .unwrap(),
-                )
-                .unwrap();
+                let scan =
+                    Py::new(py, PyReadBuilder::new(table).new_stream_scan().unwrap()).unwrap();
                 let globals = PyDict::new(py);
                 globals.set_item("scan", scan).unwrap();
                 globals.set_item("bound_method", bound_method).unwrap();

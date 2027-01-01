@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Protocol, Sequence, TypeAlias, TypeVar, Union, overload
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, TypeVar, Union, overload
 
 import pyarrow
 
@@ -154,16 +154,11 @@ class VideoFormatWriter:
 
 def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
 
-class _Field(Protocol):
-    def to_dict(self) -> Dict[str, Any]: ...
-
-_FieldInput: TypeAlias = Union[str, Sequence[Union[_Field, Dict[str, Any]]]]
-
-def to_arrow_schema(fields: _FieldInput) -> pyarrow.Schema:
+def to_arrow_schema(fields: Union[str, Sequence[object]]) -> pyarrow.Schema:
     """Convert Paimon fields or field JSON to an Arrow schema with nested column comments."""
     ...
 
-def read_arrow_schema(fields: _FieldInput) -> pyarrow.Schema:
+def read_arrow_schema(fields: Union[str, Sequence[object]]) -> pyarrow.Schema:
     """Build the reader's Arrow schema with storage field IDs and generation expressions."""
     ...
 

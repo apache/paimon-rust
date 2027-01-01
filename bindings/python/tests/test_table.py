@@ -853,7 +853,8 @@ def test_captured_table_read_survives_copy_and_pickle(branch_tables, snapshot_id
     snapshot = main.earliest_snapshot() if snapshot_id else None
     pinned = main.copy_with_snapshot(snapshot)
     assert not main.is_snapshot_pinned()
-    assert len(json.loads(main.__reduce__()[1][0])) == 2
+    for table in (main, pinned):
+        assert len(json.loads(table.__reduce__()[1][0])) == 2
     assert pickle.loads(pickle.dumps(main)).resolve_snapshot().id == 2
     for view in [pinned, pinned.copy({"read.batch-size": "1"}), pickle.loads(pickle.dumps(pinned))]:
         assert view.is_snapshot_pinned()
@@ -889,8 +890,9 @@ def test_structured_read_fields_and_predicates(branch_tables):
     assert [row for batch in batches for row in batch.to_pylist()] == [{"dt": "main"}]
     null_filter = SimpleNamespace(method="notEqual", field="id", literals=[None])
     assert not main.new_read_builder().with_filter(null_filter).new_scan().plan().splits()
-    stream = main.new_read_builder().with_read_type(None).new_stream_scan(
-        poll_interval_ms=10, bucket_filter=lambda bucket: False, consumer_id="reader")
+    stream = main.new_read_builder().with_read_type(None).new_stream_scan()
+    stream.poll_interval = 0.01
+    stream.with_bucket_filter(lambda bucket: False).with_consumer_id("reader")
     assert not stream.plan().splits()
 
 
@@ -986,6 +988,13 @@ def test_full_scan_and_window_share_the_original_table(branch_tables):
     builder = window.new_read_builder().with_snapshot(head)
     delta = builder.new_scan()
     full = builder.with_full_scan().new_scan()
+
+    for full_scan, expected in [(False, [2]), (True, [1, 2])]:
+        pinned = window.copy_with_snapshot(head, full_scan=full_scan)
+        restored = pickle.loads(pickle.dumps(pinned))
+        read = restored.new_read_builder()
+        batches = read.new_read().read(read.new_scan().plan())
+        assert sorted(row["id"] for batch in batches for row in batch.to_pylist()) == expected
 
     splits = full.plan().splits()
     assert sum(len(split.data_files()) for split in splits) == 2

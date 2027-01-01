@@ -358,11 +358,15 @@ pub struct PyHybridSearchBuilder {
     has_pk_data_filter: bool,
     limit: Option<usize>,
     ranker: HybridSearchRanker,
-    pub(crate) pinned_snapshot: Option<Option<Snapshot>>,
+    pinned_snapshot: Option<Option<Snapshot>>,
 }
 
 impl PyHybridSearchBuilder {
-    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
+    pub(crate) fn new(
+        table: Arc<Table>,
+        origin: Arc<crate::table::Origin>,
+        snapshot: Option<&paimon::table::ReadSnapshot>,
+    ) -> Self {
         Self {
             table,
             origin,
@@ -371,7 +375,7 @@ impl PyHybridSearchBuilder {
             has_pk_data_filter: false,
             limit: None,
             ranker: HybridSearchRanker::Rrf,
-            pinned_snapshot: None,
+            pinned_snapshot: snapshot.map(|head| head.snapshot().cloned()),
         }
     }
 
@@ -745,6 +749,7 @@ else:
                     PyHybridSearchBuilder::new(
                         table(),
                         Arc::new(crate::table::Origin::Path(Default::default())),
+                        None,
                     ),
                 )
                 .unwrap();
@@ -754,6 +759,7 @@ else:
                     PyHybridSearchBuilder::new(
                         table(),
                         Arc::new(crate::table::Origin::Path(Default::default())),
+                        None,
                     ),
                 )
                 .unwrap();
@@ -763,6 +769,7 @@ else:
                     PyHybridSearchBuilder::new(
                         table(),
                         Arc::new(crate::table::Origin::Path(Default::default())),
+                        None,
                     ),
                 )
                 .unwrap();
@@ -880,6 +887,7 @@ else:
                 PyHybridSearchBuilder::new(
                     table,
                     Arc::new(crate::table::Origin::Path(Default::default())),
+                    None,
                 ),
             )
             .unwrap();

@@ -103,12 +103,19 @@ impl SearchConfig {
 pub struct PyVectorSearchBuilder {
     table: Arc<Table>,
     origin: Arc<crate::table::Origin>,
-    pub(crate) inner: VectorSearchBuilder<'static>,
+    inner: VectorSearchBuilder<'static>,
 }
 
 impl PyVectorSearchBuilder {
-    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
-        let inner = table.new_vector_search_builder().into_owned();
+    pub(crate) fn new(
+        table: Arc<Table>,
+        origin: Arc<crate::table::Origin>,
+        snapshot: Option<&paimon::table::ReadSnapshot>,
+    ) -> Self {
+        let mut inner = table.new_vector_search_builder().into_owned();
+        if let Some(head) = snapshot {
+            inner.with_snapshot(head.snapshot());
+        }
         Self {
             table,
             inner,
@@ -276,15 +283,18 @@ pub struct PyBatchVectorSearchBuilder {
 }
 
 impl PyBatchVectorSearchBuilder {
-    pub(crate) fn pin_snapshot(&mut self, head: paimon::table::ReadSnapshot) {
-        self.config.snapshot = Some(head);
-    }
-
-    pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
+    pub(crate) fn new(
+        table: Arc<Table>,
+        origin: Arc<crate::table::Origin>,
+        snapshot: Option<&paimon::table::ReadSnapshot>,
+    ) -> Self {
         Self {
             table,
             origin,
-            config: SearchConfig::default(),
+            config: SearchConfig {
+                snapshot: snapshot.cloned(),
+                ..Default::default()
+            },
             query: None,
         }
     }
