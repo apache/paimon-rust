@@ -435,6 +435,17 @@ impl FileIO {
         }
     }
 
+    #[cfg(feature = "storage-oss")]
+    pub(crate) fn provider_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        match &self.backend {
+            FileIOBackend::Provider { provider, .. } => {
+                let provider: Arc<dyn std::any::Any + Send + Sync> = provider.clone();
+                provider.downcast().ok()
+            }
+            FileIOBackend::Storage(_) => None,
+        }
+    }
+
     pub(crate) fn with_internal_provider(
         mut self,
         provider: Arc<dyn FileIOProvider>,
@@ -1579,7 +1590,7 @@ pub(super) fn reject_dot_segments(relative_path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
+pub(crate) fn validate_object_path(path: &str, relative_path: &str) -> Result<()> {
     if !path.starts_with("file:/") {
         reject_dot_segments(relative_path)?;
     }

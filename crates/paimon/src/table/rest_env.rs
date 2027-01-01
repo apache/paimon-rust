@@ -527,7 +527,8 @@ impl RESTEnv {
         .await?;
 
         if object_table {
-            let object = ObjectTable::try_new(file_io, identifier, &table_schema)?;
+            let mut object = ObjectTable::try_new(file_io, identifier, &table_schema)?;
+            object.rest_uuid = uuid.clone();
             return Ok(Table::from_object_table(object, uuid));
         }
         let uuid = uuid.ok_or_else(|| Error::DataInvalid {

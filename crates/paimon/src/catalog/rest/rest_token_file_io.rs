@@ -36,6 +36,9 @@ use crate::Result;
 
 use super::rest_token::RESTToken;
 
+#[cfg(feature = "storage-oss")]
+mod operator;
+
 /// Safe time margin (in milliseconds) before token expiration to trigger refresh.
 const TOKEN_EXPIRATION_SAFE_TIME_MILLIS: i64 = 3_600_000;
 const OSS_ENDPOINT: &str = "fs.oss.endpoint";
