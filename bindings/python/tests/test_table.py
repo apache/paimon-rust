@@ -1549,34 +1549,18 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
     ]))
     ctx.sql("INSERT INTO paimon.default.t VALUES (2)")
     table = catalog.get_table("default.t")
-    snapshot = table.snapshots_by_id([1])[0]
-    historical = table.copy({"scan.snapshot-id": "1"})
+    window = table.copy({"incremental-between": "1,2", "read.batch-size": "7"})
+    historical = window.copy({"incremental-between": None, "scan.snapshot-id": "1"})
     (Path(table.location()) / "snapshot" / "snapshot-1").unlink()
 
-    window = table.copy({"incremental-between": "1,2", "read.batch-size": "7"})
-    view = window._with_snapshot_schema(snapshot)
-    assert view.schema().options == window.schema().options
-    assert view.schema().fields[0].name == "id"
+    # The copy already resolved the historical schema and snapshot together.
+    snapshot = historical.resolve_snapshot()
+    assert snapshot.id == 1
+    assert historical.schema().options["read.batch-size"] == "7"
+    assert "incremental-between" not in historical.schema().options
+    assert window.schema().options["incremental-between"] == "1,2"
     assert window.schema().fields[0].name == "renamed"
-    read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
-    assert read.new_scan().plan().snapshot_id() == 1
-
-    selected = historical.copy_with_latest_schema()
-    assert selected._with_snapshot_schema(snapshot).resolve_snapshot().id == 1
-    metadata = snapshot.to_dict()
-    metadata["deltaManifestList"] = "different-list"
-    other = type(snapshot).from_dict(metadata)
-    assert selected._with_snapshot_schema(other).resolve_snapshot().id == 2
-
-    for selected in (
-        table.copy_without_time_travel({"scan.snapshot-id": "2"}),
-        table.copy({"scan.snapshot-id": "2"}),
-    ):
-        view = selected._with_snapshot_schema(snapshot)
-        assert "scan.snapshot-id" not in view.schema().options
-        read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
-        assert read.new_scan().plan().snapshot_id() == 1
-        assert selected.resolve_snapshot().id == 2
+    assert historical.copy_with_latest_schema().resolve_snapshot().id == 1
 
     for source, column in [(table, "renamed"), (historical, "id")]:
         read = source.new_read_builder().with_snapshot(snapshot)
@@ -1588,33 +1572,13 @@ def test_captured_snapshot_uses_input_table_schema(tmp_path):
     assert table.new_read_builder().new_scan().plan().snapshot_id() == 2
 
 
-def test_captured_snapshot_only_removes_point_selectors(branch_tables):
+def test_copy_replaces_selected_snapshot_without_changing_source(branch_tables):
     main, _, _ = branch_tables
-    snapshot = main.earliest_snapshot()
-    for window in (
-        {"scan.mode": "incremental", "incremental-between": "1,2"},
-        {"scan.mode": "from-file-creation-time", "scan.file-creation-time-millis": "1"},
-        {"scan.creation-time-millis": "1"},
-        {"scan.mode": "latest-delta"},
-    ):
-        source = main.copy_without_time_travel({"scan.snapshot-id": "2", **window})
-        view = source._with_snapshot_schema(snapshot)
-        assert view.schema().options == {**main.schema().options, **window}
-        read = view.new_read_builder().with_snapshot(snapshot).with_full_scan()
-        assert read.new_scan().plan().snapshot_id() == 1
-
-    for mode, key in (
-        ("from-snapshot", "scan.snapshot-id"),
-        ("FROM-SNAPSHOT-FULL", "scan.snapshot-id"),
-        ("from-timestamp", "scan.timestamp-millis"),
-    ):
-        source = main.copy_without_time_travel({"scan.mode": mode, key: "2"})
-        assert source._with_snapshot_schema(snapshot).schema().options == main.schema().options
-
-    invalid = main.copy_without_time_travel({"scan.snapshot-id": "2", "scan.mode": "unknown"})
-    view = invalid._with_snapshot_schema(snapshot)
-    with pytest.raises(ValueError, match="scan.mode=unknown"):
-        view.new_read_builder().with_snapshot(snapshot)
+    selected = main.copy({"scan.snapshot-id": "2"})
+    earlier = selected.copy({"scan.snapshot-id": "1"})
+    assert earlier.resolve_snapshot().id == 1
+    assert earlier.new_read_builder().new_scan().plan().snapshot_id() == 1
+    assert selected.resolve_snapshot().id == 2
 
 
 def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):

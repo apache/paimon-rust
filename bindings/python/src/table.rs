@@ -882,12 +882,6 @@ impl PyTable {
         self.with_table(table)
     }
 
-    /// Resolve historical fields for an explicit snapshot read, leaving pinning to the builder.
-    fn _with_snapshot_schema(&self, py: Python<'_>, snapshot: &PySnapshot) -> PyResult<Self> {
-        let view = paimon::table::internal::with_snapshot_schema(self.native()?, &snapshot.inner);
-        self.with_table(execute(py, view)?)
-    }
-
     /// Get a version through the table's schema cache.
     #[pyo3(signature = (*, read_only=false))]
     fn schema_manager(&self, read_only: bool) -> PyResult<PySchemaManager> {
