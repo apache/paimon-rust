@@ -66,6 +66,25 @@ pub(crate) fn decode<T: DeserializeOwned>(value: &str) -> PyResult<T> {
     serde_json::from_str(value).map_err(|err| PyValueError::new_err(err.to_string()))
 }
 
+/// Accept the SDK's existing JSON input and structured records from Python callers.
+pub(crate) fn records<T: DeserializeOwned>(values: &Bound<'_, PyAny>) -> PyResult<Vec<T>> {
+    if let Ok(json) = values.cast::<pyo3::types::PyString>() {
+        return decode(json.to_str()?);
+    }
+    values
+        .try_iter()?
+        .map(|item| {
+            let item = item?;
+            let data = if item.is_instance_of::<pyo3::types::PyDict>() {
+                item
+            } else {
+                item.call_method0("to_dict")?
+            };
+            pythonize::depythonize(&data).map_err(|err| PyValueError::new_err(err.to_string()))
+        })
+        .collect()
+}
+
 pub(crate) fn encode(value: &impl Serialize) -> PyResult<String> {
     serde_json::to_string(value).map_err(|err| PyValueError::new_err(err.to_string()))
 }
@@ -628,16 +647,16 @@ impl PaimonCatalog {
         execute(py, self.catalog.create_table(&id, schema, ignore_if_exists))
     }
 
-    #[pyo3(signature = (identifier, changes_json, ignore_if_not_exists=false))]
+    #[pyo3(signature = (identifier, changes, ignore_if_not_exists=false))]
     fn alter_table(
         &self,
         py: Python<'_>,
         identifier: PyIdentifier,
-        changes_json: &str,
+        changes: &Bound<'_, PyAny>,
         ignore_if_not_exists: bool,
     ) -> PyResult<()> {
         let id = identifier.into_table()?;
-        let changes: Vec<SchemaChange> = decode(changes_json)?;
+        let changes: Vec<SchemaChange> = records(changes)?;
         execute(
             py,
             self.catalog.alter_table(&id, changes, ignore_if_not_exists),
@@ -792,12 +811,12 @@ impl PaimonCatalog {
         identifier: PyIdentifier,
         table_uuid: Option<&str>,
         base_snapshot_uuid: Option<&str>,
-        snapshot_json: &str,
-        statistics_json: &str,
+        snapshot: &crate::snapshot::PySnapshot,
+        statistics: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
         let id = identifier.into_table()?;
-        let snapshot = decode(snapshot_json)?;
-        let statistics: Vec<paimon::spec::PartitionStatistics> = decode(statistics_json)?;
+        let snapshot = snapshot.prepared(py)?;
+        let statistics = records(statistics)?;
         execute(
             py,
             self.rest()?.commit_snapshot(
@@ -1299,6 +1318,7 @@ impl PaimonCatalog {
         time_retained: Option<&str>,
         ignore_if_exists: bool,
     ) -> PyResult<()> {
+        crate::tag::validate_retention(time_retained)?;
         let identifier = identifier.0;
         py.detach(|| {
             runtime().block_on(self.catalog.create_tag_with_retention(

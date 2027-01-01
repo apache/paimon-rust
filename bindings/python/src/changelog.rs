@@ -22,6 +22,8 @@ use crate::snapshot::PySnapshot;
 
 #[pyclass(name = "ChangelogManager", module = "pypaimon_rust")]
 pub(crate) struct PyChangelogManager {
+    #[pyo3(get)]
+    pub(crate) branch: String,
     pub(crate) inner: paimon::table::ChangelogManager,
 }
 
@@ -32,7 +34,7 @@ impl PyChangelogManager {
     }
 
     fn commit(&self, py: Python<'_>, id: i64, snapshot: &PySnapshot) -> PyResult<()> {
-        execute(py, self.inner.commit(id, &snapshot.inner))
+        execute(py, self.inner.commit(id, &snapshot.prepared(py)?))
     }
 
     fn exists(&self, py: Python<'_>, id: i64) -> PyResult<bool> {
@@ -66,5 +68,95 @@ impl PyChangelogManager {
     #[pyo3(signature = (id))]
     fn set_earliest_hint(&self, py: Python<'_>, id: Option<i64>) -> PyResult<()> {
         execute(py, self.inner.set_earliest_hint(id))
+    }
+
+    fn changelog_directory(&self) -> &str {
+        self.inner.directory()
+    }
+
+    fn long_lived_changelog_path(&self, snapshot_id: i64) -> String {
+        self.inner.path(snapshot_id)
+    }
+
+    fn latest_long_lived_changelog_id(&self, py: Python<'_>) -> PyResult<Option<i64>> {
+        self.latest_id(py)
+    }
+
+    fn earliest_long_lived_changelog_id(&self, py: Python<'_>) -> PyResult<Option<i64>> {
+        self.earliest_id(py)
+    }
+
+    fn long_lived_changelog_exists(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<bool> {
+        self.exists(py, snapshot_id)
+    }
+
+    fn try_get_changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<PySnapshot> {
+        self.get(py, snapshot_id)?.ok_or_else(|| {
+            pyo3::exceptions::PyFileNotFoundError::new_err(self.inner.path(snapshot_id))
+        })
+    }
+
+    fn changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<PySnapshot> {
+        self.get(py, snapshot_id)?.ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to read changelog from path {}",
+                self.inner.path(snapshot_id)
+            ))
+        })
+    }
+
+    fn long_lived_changelog(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<PySnapshot> {
+        self.changelog(py, snapshot_id)
+    }
+
+    fn commit_changelog(
+        &self,
+        py: Python<'_>,
+        changelog: &PySnapshot,
+        changelog_id: i64,
+    ) -> PyResult<()> {
+        self.commit(py, changelog_id, changelog)
+    }
+
+    fn list_changelog_ids(&self, py: Python<'_>) -> PyResult<Vec<i64>> {
+        self.list_ids(py)
+    }
+
+    fn safely_get_all_changelogs(&self, py: Python<'_>) -> PyResult<Vec<PySnapshot>> {
+        self.list_all(py)
+    }
+
+    fn changelogs(slf: &Bound<'_, Self>) -> PyResult<Py<PyAny>> {
+        let py = slf.py();
+        let ids = slf.borrow().list_ids(py)?;
+        Ok(py
+            .import("builtins")?
+            .getattr("map")?
+            .call1((slf.getattr("changelog")?, ids))?
+            .unbind())
+    }
+
+    fn commit_long_lived_changelog_latest_hint(
+        &self,
+        py: Python<'_>,
+        snapshot_id: i64,
+    ) -> PyResult<()> {
+        self.set_latest_hint(py, Some(snapshot_id))
+    }
+
+    fn commit_long_lived_changelog_earliest_hint(
+        &self,
+        py: Python<'_>,
+        snapshot_id: i64,
+    ) -> PyResult<()> {
+        self.set_earliest_hint(py, Some(snapshot_id))
+    }
+
+    fn delete_latest_hint(&self, py: Python<'_>) -> PyResult<()> {
+        self.set_latest_hint(py, None)
+    }
+
+    fn delete_earliest_hint(&self, py: Python<'_>) -> PyResult<()> {
+        self.set_earliest_hint(py, None)
     }
 }

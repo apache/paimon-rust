@@ -121,6 +121,21 @@ impl UpsertKeyMatcher {
         })
     }
 
+    /// Retain the encoded keys for target matching, now indexed by the compacted
+    /// source rows. The returned positions refer to the old source order.
+    pub(super) fn compact_indices(&mut self, rows: usize) -> Option<Vec<usize>> {
+        if self.input.len() == rows {
+            return None;
+        }
+        Some(
+            self.input
+                .iter_mut()
+                .enumerate()
+                .map(|(index, (old, _))| std::mem::replace(old, index))
+                .collect(),
+        )
+    }
+
     pub(super) fn add_existing_batch(&mut self, batch: &RecordBatch) -> crate::Result<()> {
         let columns = key_columns(batch, &self.keys)?;
         for (column, expected) in columns.iter().zip(&self.types) {

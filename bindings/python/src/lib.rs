@@ -37,7 +37,6 @@ mod full_text_search;
 mod global_index_result;
 mod hybrid_search;
 mod index_build;
-mod manifest;
 mod merge_execution;
 mod merge_into;
 mod merge_plan;
@@ -66,6 +65,7 @@ mod write;
 mod write_routing;
 // ---- #285: observability ----
 mod partition;
+mod paths;
 mod snapshot;
 mod tag;
 mod temporal;
@@ -76,10 +76,9 @@ fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_module(py, m)?;
     register_native_classes(m)?;
     context::register_module(py, m)?;
-    m.add_class::<temporal::TemporalGroups>()?;
+    m.add_class::<temporal::TemporalIndex>()?;
     m.add_class::<temporal::TemporalWindows>()?;
     m.add_class::<temporal::TemporalGather>()?;
-    m.add_function(wrap_pyfunction!(temporal::temporal_match, m)?)?;
     m.add_function(wrap_pyfunction!(
         temporal_interpolation::temporal_interpolate,
         m
@@ -100,12 +99,12 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
     )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<paths::PyFileStorePathFactory>()?;
     m.add_class::<file_io::PyFileIO>()?;
     m.add_class::<file_io::PyFileStatus>()?;
     m.add_class::<file_io::PyPresignedBlob>()?;
     m.add_class::<read::PyIndexedLookup>()?;
     m.add_class::<blob_batch::PyBlobBatchReader>()?;
-    m.add_class::<manifest::PyManifestFile>()?;
     m.add_class::<system_table::PySystemRead>()?;
     m.add_class::<index_build::PyGlobalIndexBuildBuilder>()?;
     m.add_class::<index_build::PyGlobalIndexBuildPlan>()?;
@@ -151,7 +150,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::plan_summary::PyPlanSummary>()?;
     m.add_class::<read::PyRowIdPlan>()?;
     m.add_class::<read::PyRowIdReadIndex>()?;
-    m.add_class::<read::PyFileScanPlan>()?;
     m.add_class::<read::PyScanStats>()?;
     m.add_class::<read::PyTableRead>()?;
     m.add_class::<read::PyRecordBatchReader>()?;
@@ -160,9 +158,14 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<table::PySchemaManager>()?;
+    m.add_class::<table::metadata::PyTagManager>()?;
+    m.add_class::<table::metadata::PySnapshotManager>()?;
+    m.add_class::<table::metadata::PySnapshotCommit>()?;
+    m.add_class::<table::metadata::PyBranchManager>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
     m.add_class::<changelog::PyChangelogManager>()?;
+    m.add_class::<consumer::PyConsumer>()?;
     m.add_class::<consumer::PyConsumerManager>()?;
     m.add_class::<compact::PyCompactBuilder>()?;
     m.add_class::<write::PyPostponeFixedBucketWriteBuilder>()?;
@@ -175,6 +178,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<write::PyBatchTableUpdate>()?;
     m.add_class::<write::PyTableUpdateByRowId>()?;
     m.add_class::<merge_execution::PyMergeBatchExecution>()?;
+    m.add_class::<merge_plan::PyMergeActions>()?;
     m.add_class::<merge_plan::PyMergePlan>()?;
     m.add_class::<merge_plan::PyMergeProjection>()?;
     m.add_class::<merge_types::PyMergeAssignment>()?;
@@ -198,7 +202,6 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<commit_callback::PyBinaryTableStats>()?;
     m.add_class::<snapshot::PySnapshot>()?;
     m.add_class::<tag::PyTag>()?;
-    m.add_class::<partition::PyPartitionEntry>()?;
     m.add_class::<partition::PyPartitionStat>()?;
     Ok(())
 }

@@ -17,17 +17,30 @@
 
 use std::collections::HashMap;
 
-use paimon::spec::{DataField, TableSchema};
+use paimon::spec::{ArrayType, DataField, DataType, MapType, RowType, TableSchema};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
+use pyo3::types::PyDict;
 
 #[pyclass(name = "TableSchema", module = "pypaimon_rust")]
 pub struct PyTableSchema {
     pub(crate) inner: TableSchema,
+    options: PyOnceLock<Py<PyDict>>,
 }
 
 impl PyTableSchema {
     pub fn new(inner: TableSchema) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            options: PyOnceLock::new(),
+        }
+    }
+
+    fn resolved(&self, py: Python<'_>) -> PyResult<TableSchema> {
+        match self.options.get(py) {
+            Some(options) => Ok(self.inner.copy_with_replaced_options(options.extract(py)?)),
+            None => Ok(self.inner.clone()),
+        }
     }
 }
 
@@ -36,7 +49,7 @@ impl PyTableSchema {
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (String,))> {
         Ok((
             slf.get_type().getattr("_restore")?.unbind(),
-            (slf.borrow().to_json()?,),
+            (slf.borrow().to_json(slf.py())?,),
         ))
     }
 
@@ -60,11 +73,67 @@ impl PyTableSchema {
             .map_err(crate::table::copy_error)
     }
 
-    fn to_json(&self) -> PyResult<String> {
-        serde_json::to_string(&self.inner)
+    fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
+        Ok(self.resolved(py)? == other.resolved(py)?)
+    }
+
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.resolved(py)?)?)
+    }
+
+    fn to_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.resolved(py)?.to_schema())?)
+    }
+
+    #[pyo3(signature = (new_options=None))]
+    fn copy(&self, py: Python<'_>, new_options: Option<HashMap<String, String>>) -> PyResult<Self> {
+        Ok(Self::new(match new_options {
+            Some(options) => self.inner.copy_with_replaced_options(options),
+            None => self.resolved(py)?,
+        }))
+    }
+
+    #[getter]
+    fn version(&self) -> i32 {
+        self.inner.version()
+    }
+
+    #[getter]
+    fn id(&self) -> i64 {
+        self.inner.id()
+    }
+
+    #[getter]
+    fn highest_field_id(&self) -> i32 {
+        self.inner.highest_field_id()
+    }
+
+    #[getter]
+    fn time_millis(&self) -> i64 {
+        self.inner.time_millis()
+    }
+
+    #[getter]
+    fn bucket_keys(&self, py: Python<'_>) -> PyResult<Vec<String>> {
+        Ok(self.resolved(py)?.bucket_keys())
+    }
+
+    fn cross_partition_update(&self) -> bool {
+        let keys = self.inner.primary_keys();
+        !keys.is_empty()
+            && self
+                .inner
+                .partition_keys()
+                .iter()
+                .any(|k| !keys.contains(k))
+    }
+
+    fn to_json(&self, py: Python<'_>) -> PyResult<String> {
+        serde_json::to_string(&self.resolved(py)?)
             .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
+    #[getter]
     fn fields(&self) -> Vec<PyDataField> {
         self.inner
             .fields()
@@ -74,25 +143,95 @@ impl PyTableSchema {
             .collect()
     }
 
+    #[getter]
     fn partition_keys(&self) -> Vec<String> {
         self.inner.partition_keys().to_vec()
     }
 
+    #[getter]
     fn primary_keys(&self) -> Vec<String> {
         self.inner.primary_keys().to_vec()
     }
 
-    fn options(&self) -> HashMap<String, String> {
-        self.inner.options().clone()
+    #[getter]
+    fn options(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let options = self.options.get_or_try_init(py, || {
+            self.inner.options().into_pyobject(py).map(Bound::unbind)
+        })?;
+        Ok(options.clone_ref(py))
     }
 
+    #[getter]
     fn comment(&self) -> Option<String> {
         self.inner.comment().map(str::to_string)
     }
 }
 
-#[pyclass(name = "DataField", module = "pypaimon_rust", from_py_object)]
-#[derive(Clone)]
+/// Read fields directly from the SDK or from an object exposing the Paimon
+/// field representation. Only the latter crosses the Python object boundary.
+pub(crate) fn fields_from_python(fields: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> {
+    fields
+        .try_iter()?
+        .map(|item| {
+            let item = item?;
+            if let Ok(field) = item.cast::<PyDataField>() {
+                return Ok(field.borrow().inner.clone());
+            }
+            let value = if item.is_instance_of::<PyDict>() {
+                item
+            } else {
+                item.call_method0("to_dict")?
+            };
+            Ok(pythonize::depythonize(&value)?)
+        })
+        .collect()
+}
+
+// Missing columns and casts can produce NULL even for required fields.
+// Arrow map keys keep their declared nullability.
+fn runtime_type(ty: &DataType, nullable: bool) -> paimon::Result<DataType> {
+    Ok(match ty {
+        DataType::Row(row) => DataType::Row(RowType::with_nullable(
+            nullable,
+            runtime_fields(row.fields())?,
+        )),
+        DataType::Array(array) => DataType::Array(ArrayType::with_nullable(
+            nullable,
+            runtime_type(array.element_type(), true)?,
+        )),
+        DataType::Map(map) => DataType::Map(MapType::with_nullable(
+            nullable,
+            runtime_type(map.key_type(), map.key_type().is_nullable())?,
+            runtime_type(map.value_type(), true)?,
+        )),
+        _ => ty.copy_with_nullable(nullable)?,
+    })
+}
+
+pub(crate) fn runtime_fields(fields: &[DataField]) -> paimon::Result<Vec<DataField>> {
+    fields
+        .iter()
+        .map(|field| {
+            Ok(field
+                .clone()
+                .with_data_type(runtime_type(field.data_type(), true)?))
+        })
+        .collect()
+}
+
+pub(crate) fn read_fields(value: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> {
+    if let Ok(json) = value.extract::<String>() {
+        return serde_json::from_str::<RowType>(&json)
+            .map(|row| row.fields().to_vec())
+            .map_err(|err| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid Paimon read type: {err}"))
+            });
+    }
+    runtime_fields(&fields_from_python(value)?).map_err(crate::error::to_py_err)
+}
+
+#[pyclass(name = "DataField", module = "pypaimon_rust", from_py_object, eq)]
+#[derive(Clone, PartialEq)]
 pub struct PyDataField {
     pub(crate) inner: DataField,
 }
@@ -122,19 +261,26 @@ impl PyDataField {
         ))
     }
 
+    fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.inner)?)
+    }
+
     /// Structured schema type, including nested field IDs and nullability.
     fn data_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         Ok(pythonize::pythonize(py, self.inner.data_type())?)
     }
 
+    #[getter]
     fn default_value(&self) -> Option<&str> {
         self.inner.default_value()
     }
 
+    #[getter]
     fn id(&self) -> i32 {
         self.inner.id()
     }
 
+    #[getter]
     fn name(&self) -> String {
         self.inner.name().to_string()
     }
@@ -149,6 +295,7 @@ impl PyDataField {
         self.inner.data_type().is_nullable()
     }
 
+    #[getter]
     fn description(&self) -> Option<String> {
         self.inner.description().map(str::to_string)
     }
@@ -171,7 +318,7 @@ mod tests {
             .unwrap(),
         );
         Python::attach(|py| {
-            let fields = Bound::new(py, schema)?.call_method0("fields")?;
+            let fields = Bound::new(py, schema)?.getattr("fields")?;
             let expressions = fields
                 .try_iter()?
                 .map(|field| {

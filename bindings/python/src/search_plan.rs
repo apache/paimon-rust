@@ -23,7 +23,7 @@ use paimon::spec::IndexFileMeta;
 use paimon::table::{RowRange, SearchScanSplit};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyDict, PyString};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyMapping, PyString};
 
 use crate::error::to_py_err;
 use crate::read::PySplit;
@@ -604,9 +604,11 @@ split_methods!(
 pub(crate) fn split_iter<'py>(
     values: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
-    if values.is_instance_of::<PyString>()
+    if values.is_instance_of::<PyMapping>()
+        || values.is_instance_of::<PyString>()
         || values.is_instance_of::<PyBytes>()
         || values.is_instance_of::<PyByteArray>()
+        || values.is_instance_of::<PyDict>()
     {
         return Err(PyTypeError::new_err(
             "Search plans require a sequence of typed search source splits",

@@ -43,7 +43,7 @@ pub(super) fn new_global_index_file_name(prefix: &str) -> String {
 }
 
 /// How to resolve an index file that carries no explicit external path.
-pub(crate) enum IndexFileLocation<'a> {
+pub enum IndexFileLocation<'a> {
     /// Global index files (data-evolution row-id space) always live under the
     /// table's `index/` directory.
     Global { table_path: &'a str },
@@ -65,7 +65,7 @@ impl IndexFileLocation<'_> {
     /// The directory a file with no explicit external path resolves into. A
     /// writer needs it to create the directory it is about to write into, so it
     /// must come from here rather than be re-derived from the resolved path.
-    pub(crate) fn directory(&self) -> String {
+    pub fn directory(&self) -> String {
         match self {
             IndexFileLocation::Global { table_path } => format!("{table_path}/{INDEX_DIR}"),
             IndexFileLocation::BucketLocal {
@@ -84,7 +84,7 @@ impl IndexFileLocation<'_> {
 
     /// Resolve the full path of `file_name`, honoring an explicit
     /// `external_path` when present.
-    pub(crate) fn resolve(&self, file_name: &str, external_path: Option<&str>) -> String {
+    pub fn resolve(&self, file_name: &str, external_path: Option<&str>) -> String {
         match external_path {
             Some(external) => external.to_string(),
             None => format!("{}/{file_name}", self.directory()),

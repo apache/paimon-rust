@@ -19,7 +19,7 @@
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
+use crate::predicate::{partition_predicate, search_predicate, validate_full_text_filter};
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -31,7 +31,7 @@ use paimon::table::{
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 use std::sync::Arc;
 
 #[pyclass(name = "FullTextSearchBuilder", module = "pypaimon_rust")]
@@ -65,6 +65,27 @@ impl PyFullTextSearchBuilder {
 
 #[pymethods]
 impl PyFullTextSearchBuilder {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        let builder = slf.borrow();
+        SearchSource::new(
+            &builder.table,
+            &builder.origin,
+            FullTextSearchState::capture(&builder.inner),
+        )
+        .reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<FullTextSearchState> = SearchSource::restore(table, state)?;
+        let inner = source.config.bind(&source.table).into_owned();
+        Ok(Self {
+            table: source.table,
+            origin: source.origin,
+            inner,
+        })
+    }
+
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -89,28 +110,18 @@ impl PyFullTextSearchBuilder {
     }
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let schema = slf.table.schema();
-        let filter = if schema.primary_keys().is_empty() {
-            dict_to_table_predicate(predicate, schema, true)?
-        } else {
-            // Java treats every predicate as a data filter without partition keys.
-            if schema.partition_keys().is_empty() {
-                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                    "Primary-key full-text search does not support non-partition filters yet.",
-                ));
-            }
-            dict_to_partition_predicate(predicate, schema)?
-        };
+        let (filter, has_data) = search_predicate(predicate, slf.table.schema())?;
+        validate_full_text_filter(has_data)?;
         slf.inner.with_filter(filter);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let filter = partition_predicate(predicate, slf.table.schema())?;
         slf.inner.with_partition_filter(filter).map_err(to_py_err)?;
         Ok(slf)
     }
@@ -138,7 +149,7 @@ impl PyFullTextSearchBuilder {
             inner: self.inner.new_read().map_err(to_py_err)?,
         })
     }
-    fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
+    pub(crate) fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
         py.detach(|| runtime().block_on(self.inner.execute()))
             .map(PyGlobalIndexResult::new)
             .map_err(to_py_err)

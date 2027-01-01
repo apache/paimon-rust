@@ -38,13 +38,13 @@ fn data_invalid(message: impl Into<String>) -> crate::Error {
 
 /// A scored physical row position in a primary-key table snapshot. Mirrors Java
 /// `PrimaryKeySearchPosition`.
-#[derive(Clone, Debug)]
-pub(crate) struct PrimaryKeySearchPosition {
-    partition: BinaryRow,
-    bucket: i32,
-    data_file_name: String,
-    row_position: i64,
-    score: f32,
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PrimaryKeySearchPosition {
+    pub partition: BinaryRow,
+    pub bucket: i32,
+    pub data_file_name: String,
+    pub row_position: i64,
+    pub score: f32,
 }
 
 impl PrimaryKeySearchPosition {

@@ -87,15 +87,12 @@ def test_implicit_value_fields_include_sparse_update_metadata(tmp_path):
         builder.new_commit().commit(writer.prepare_commit())
     finally:
         writer.close()
-    entry, = table.read_snapshot_entries(table.latest_snapshot())
     split, = table.new_read_builder().new_scan().plan().splits()
     file, = split.data_files()
-    for resolved in [entry.file, file]:
-        assert resolved.physical_columns == ["id", "v", "_SPARSE_UPDATE"]
-        assert resolved.write_cols is None
-        assert [field["name"] for field in resolved.key_stats.fields] == ["id"]
-    assert file.value_stats_cols == entry.file.value_stats_cols
-    assert [field.name() for field in table.schema().fields()] == ["id", "v"]
+    assert file.physical_columns == ["id", "v", "_SPARSE_UPDATE"]
+    assert file.write_cols is None
+    assert [field["name"] for field in file.key_stats.fields] == ["id"]
+    assert [field.name for field in table.schema().fields] == ["id", "v"]
 
 
 def test_builder_identity_and_commit_file_summary(tmp_path):
@@ -170,6 +167,29 @@ def test_merge_map_keytime_after_rename(tmp_path, overwrite, expected):
     read = table.new_read_builder()
     result = pa.Table.from_batches(read.new_read().read(read.new_scan().plan().splits()))
     assert result["attrs"].to_pylist() == [[("key", {"ts": "10", "v": expected})]]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_internal_row_uses_ordered_fields_and_writer_projection(tmp_path, stream):
+    from types import SimpleNamespace
+
+    ctx = _make_empty_table(str(tmp_path))
+    table = _get_table(str(tmp_path))
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    writer = builder.new_write().with_write_type(["id", "name"])
+    fields = [SimpleNamespace(name=name) for name in ["name", "unused", "id"]]
+    row = SimpleNamespace(fields=fields, get_field=lambda i: {0: "a", 2: 1}[i],
+                          get_row_kind=lambda: SimpleNamespace(value=0))
+    writer.write_row(row)
+    row.fields = [fields[0], fields[0]]
+    with pytest.raises(ValueError, match="duplicate row field"):
+        writer.write_row(row)
+    if stream:
+        builder.new_commit().commit(7, writer.prepare_commit(True, 7))
+    else:
+        builder.new_commit().commit(writer.prepare_commit())
+    assert pa.Table.from_batches(ctx.sql("SELECT id, name FROM paimon.wdb.t")).to_pylist() == [
+        {"id": 1, "name": "a"}]
 
 
 def test_write_commit_read_roundtrip():
@@ -790,7 +810,7 @@ def test_ltz_schema_alias_write_roundtrip(tmp_path, precision, unit, micros, fra
     schema["fields"][1]["type"] = "TIMESTAMP_LTZ({})".format(precision)
     schema_path.write_text(json.dumps(schema))
     table = _get_table(str(tmp_path))
-    assert table.schema().fields()[1].field_type() == (
+    assert table.schema().fields[1].field_type() == (
         f"TIMESTAMP({precision}) WITH LOCAL TIME ZONE"
     )
     value = datetime(2026, 9, 15, 20, 0, 0, micros, tzinfo=timezone.utc)

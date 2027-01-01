@@ -22,8 +22,8 @@ import tempfile
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdReadIndex, Split, TableType
-from pypaimon_rust.data import read_arrow_schema
+from pypaimon_rust import GlobalIndexResult, PaimonCatalog, Plan, RowIdPlan, RowIdReadIndex, Split, TableType
+from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -149,6 +149,38 @@ def test_merge_empty_update_still_precedes_delete():
     assert plan.deletes.target_columns == ["_ROW_ID", "v"]
     batch = pa.table({"t._ROW_ID": [10, 11], "t.v": [1, 2]})
     assert MergeBatchExecution.for_deletes(batch.schema, matched).execute(batch).to_pylist() == [{"_ROW_ID": 11}]
+
+
+def test_self_merge_preserves_callback_schema_and_source_row_id():
+    from pypaimon_rust import MergeAssignment, MergePlan, WhenMatched
+
+    def increment(rows):
+        assert rows.column_names == ["v", "_ROW_ID"]
+        assert rows.schema.metadata == {b"unit": b"kWh"}
+        return rows["_ROW_ID"]
+
+    clauses = [WhenMatched.update({"v": MergeAssignment.function(increment)}, "s._ROW_ID > 0")]
+    plan = MergePlan.for_self_merge(pa.schema([("v", pa.int64())]), clauses, ["v"])
+    for value in (7, 8):
+        batch = pa.table({"_ROW_ID": [0, value], "v": [2, 3]}, metadata={"unit": "kWh"})
+        updates, _ = plan.self_merge_execution(batch)
+        assert updates.to_pylist() == [{"_ROW_ID": value, "v": value}]
+
+
+@pytest.mark.parametrize("row_id", ["_ROW_ID", "t._ROW_ID"])
+def test_merge_callback_with_only_row_id(row_id):
+    from pypaimon_rust import MergeAssignment, MergeBatchExecution, WhenMatched
+
+    def copy_id(rows):
+        assert rows.column_names == ["t._ROW_ID"]
+        assert rows.schema.metadata == {b"table": b"events"}
+        return rows["t._ROW_ID"]
+
+    clauses = [WhenMatched.update({"v": MergeAssignment.function(copy_id)})]
+    output = pa.schema([("_ROW_ID", pa.int64()), ("v", pa.int64())])
+    batch = pa.table({row_id: [7]}, metadata={"table": "events"})
+    execution = MergeBatchExecution.for_updates(batch.schema, output, clauses)
+    assert execution(batch).to_pylist() == [{"_ROW_ID": 7, "v": 7}]
 
 
 def test_merge_execution_resolves_aliased_row_id_once():
@@ -317,6 +349,25 @@ def test_read_arrow_schema_preserves_declared_nullability():
     assert not schema.field("items").type.value_field.nullable
 
 
+def test_declared_schema_separates_recursive_comments_from_storage_metadata():
+    row = {"type": "ROW", "fields": [{"id": 7, "name": "x", "type": "INT NOT NULL", "description": "child"}]}
+    fields = json.dumps([
+        {"id": 1, "name": "r", "type": row, "description": "parent"},
+        {"id": 2, "name": "a", "type": {"type": "ARRAY", "element": row}},
+        {"id": 3, "name": "m", "type": {"type": "MAP", "key": "INT", "value": row}},
+    ])
+    storage = read_arrow_schema(fields)
+    declared = to_arrow_schema(fields)
+    assert declared == storage
+    assert storage[0].metadata == {b"PARQUET:field_id": b"1"}
+    assert storage[0].type[0].metadata is None
+    assert declared[0].metadata == {b"description": b"parent"}
+    assert declared[1].metadata is None
+    for nested in (declared[0].type, declared[1].type.value_type, declared[2].type.item_type):
+        assert nested[0].metadata == {b"description": b"child"}
+        assert not nested[0].nullable
+
+
 def _make_table_with_data(warehouse):
     ctx = SQLContext()
     ctx.register_catalog("paimon", {"warehouse": warehouse})
@@ -365,7 +416,7 @@ def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     assert sorted(path for part in buckets.values() for path in part.file_paths()) == sorted(plan.file_paths())
     for bucket, part in buckets.items():
         assert part.snapshot_id() == plan.snapshot_id()
-        assert part.snapshot().id() == plan.snapshot_id()
+        assert part.snapshot().id == plan.snapshot_id()
         assert part.stats().final_splits == len(part)
         assert part.stats().split_candidates_built == plan.stats().split_candidates_built
         assert all(split.bucket() == bucket for split in part.splits())
@@ -616,7 +667,7 @@ def test_combined_incremental_scan_statistics(start, entry_count):
 
 def _variant_read_type(table, columns, paths, fail_on_error=False):
     fields = []
-    by_name = {field.name(): field for field in table.schema().fields()}
+    by_name = {field.name: field for field in table.schema().fields}
     for name in columns:
         field = by_name[name]
         data_type = field.field_type()
@@ -636,7 +687,7 @@ def _variant_read_type(table, columns, paths, fail_on_error=False):
                     for index, path in enumerate(paths)
                 ],
             }
-        fields.append({"id": field.id(), "name": name, "type": data_type})
+        fields.append({"id": field.id, "name": name, "type": data_type})
     return json.dumps({"type": "ROW", "fields": fields})
 
 
@@ -667,11 +718,11 @@ def test_with_projection():
 def test_with_read_type_plain_projection():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)
-        field = next(field for field in table.schema().fields() if field.name() == "id")
+        field = next(field for field in table.schema().fields if field.name == "id")
         read_type = json.dumps({
             "type": "ROW",
             "fields": [{
-                "id": field.id(), "name": field.name(),
+                "id": field.id, "name": field.name,
                 "type": field.field_type(),
             }],
         })
@@ -781,7 +832,7 @@ def test_with_read_type_replaces_variant_extraction():
         table = _make_variant_table_with_data(warehouse)
         builder = table.new_read_builder().with_read_type(_variant_read_type(
             table, ["payload"], ["$.age"])).with_read_type(json.dumps({"type": "ROW", "fields": [{
-                "id": table.schema().fields()[0].id(), "name": "id", "type": "INT"}]}))
+                "id": table.schema().fields[0].id, "name": "id", "type": "INT"}]}))
         plan = builder.new_scan().plan()
         result = pa.Table.from_batches(builder.new_read().read(plan.splits()))
         assert result.schema.names == ["id"]
@@ -880,7 +931,7 @@ def test_chunk_shuffle_takes_seed_and_chunk_size_before_optional_shard():
             shard = (
                 builder.new_scan()
                 .with_chunk_shuffle(str(2 ** 70), 2)
-                .with_shard(index, 2)
+                .with_shard(index, 2, balanced=True)
                 .plan()
             )
             sharded.extend(
@@ -1020,9 +1071,16 @@ def test_index_captured_row_id_selections():
         ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
             VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
-        request = table.new_read_builder().with_row_ranges(pa.array([1, 3, 0, 3, 2]).slice(1))
-        stream = request.new_read().read_arrow(request.new_scan().plan())
-        assert pa.Table.from_batches(stream, schema=stream.schema).column("id").to_pylist() == [1, 3, 4]
+        ids = pa.array([1, 3, 0, 3, 2]).slice(1)
+        for selection in (ids, pa.chunked_array([ids[:2], ids[2:2], ids[2:]])):
+            request = table.new_read_builder().with_row_ranges(selection)
+            stream = request.new_read().read_arrow(request.new_scan().plan())
+            assert pa.Table.from_batches(stream, schema=stream.schema).column("id").to_pylist() == [1, 3, 4]
+        assert not table.new_read_builder().with_row_ranges(pa.chunked_array([], type=pa.int64())).new_scan().plan()
+        with pytest.raises(ValueError, match="null"):
+            table.new_read_builder().with_row_ranges(pa.chunked_array([[0], [1, None]]))
+        with pytest.raises(TypeError, match="Int64Array"):
+            table.new_read_builder().with_row_ranges(pa.chunked_array([], type=pa.int32()))
         assert not table.new_read_builder().with_row_ranges(pa.array([], type=pa.int64())).new_scan().plan()
         with pytest.raises(ValueError, match="null"):
             table.new_read_builder().with_row_ranges(pa.array([0, None]))
@@ -1301,10 +1359,10 @@ def test_row_tracking_append_row_ranges_keep_global_row_ids():
         ctx.sql("""INSERT INTO paimon.rdb.tracked VALUES
             (4, 'b'), (5, 'b'), (6, 'b')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.tracked")
-        scan = table.new_read_builder().with_projection(["id"]).with_limit(1).new_scan()
-        assert scan.file_group_ranges() == [(0, 2), (3, 5)]
-        selected = table.new_read_builder().with_partition_spec({"pt": "b"}).new_scan()
-        assert selected.file_group_ranges() == [(3, 5)]
+        plan = table.new_read_builder().new_scan().plan(all_files=True)
+        assert [(lo, hi) for lo, hi, _ in RowIdPlan(plan).groups()] == [(0, 2), (3, 5)]
+        selected = table.new_read_builder().with_partition_filter(spec={"pt": "b"}).new_scan()
+        assert [(lo, hi) for lo, hi, _ in RowIdPlan(selected.plan(all_files=True)).groups()] == [(3, 5)]
         builder = table.new_read_builder().with_row_ranges([(3, 4)])
 
         plan = builder.new_scan().plan()
@@ -1569,11 +1627,17 @@ def test_partition_spec_uses_typed_values_and_the_default_name(tmp_path):
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("pdb.spec")
     builder = table.new_read_builder().with_projection(["id"])
     for value, ids in [("__DEFAULT_PARTITION__", [2]), (None, [2]), ("false", [1]), (False, [1])]:
-        builder.with_partition_spec({"pt": value})
+        builder.with_partition_filter(spec={"pt": value})
         assert _read_partition_ids(builder, builder.new_scan().plan()) == ids
     with pytest.raises(ValueError, match="not a partition column"):
-        builder.with_partition_spec({"id": 2})
-    builder.with_partition_spec({})
+        builder.with_partition_filter(spec={"id": 2})
+    predicate = {"method": "isNull", "field": "pt"}
+    with pytest.raises(ValueError, match="either predicate or spec"):
+        builder.with_partition_filter(predicate, spec={"pt": False})
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [1]
+    assert builder.with_partition_filter(predicate) is builder
+    assert _read_partition_ids(builder, builder.new_scan().plan()) == [2]
+    builder.with_partition_filter(spec={})
     assert _read_partition_ids(builder, builder.new_scan().plan()) == [1, 2]
 
 
@@ -2922,8 +2986,9 @@ def test_de_snapshot_diff(tmp_path):
     }).with_projection(["id"])
     configured.with_filter({"method": "greaterThan", "field": "id", "literals": [2]})
     assert ids(configured, configured.new_scan()) == [4, 5]
-    with pytest.raises(ValueError, match="plan_all.*DIFF"):
-        reader.new_incremental_scan(1, 4, "diff").plan_all()
+    for mode in ("diff", "delta", "changelog", "auto"):
+        with pytest.raises(ValueError, match="all_files=True.*new_incremental_scan"):
+            reader.new_incremental_scan(1, 4, mode).plan(all_files=True)
     for scan in (reader.new_incremental_scan(1, 5, "diff"),
                  reader.new_incremental_scan(5, 5, "diff"), configured.new_scan()):
         with pytest.raises(NotImplementedError, match="supplied index results"):
@@ -2955,11 +3020,11 @@ def test_row_position_slice_roundtrip_and_shards_read_exact_rows():
         assert pa.Table.from_batches(builder.new_read().read(restored)).column("id").to_pylist() == [2, 3, 4]
         assert plan.snapshot_id() == 2
         for index, expected in enumerate(([0, 1], [2, 3], [4], [5])):
-            shard = builder.new_scan().with_row_position_shard(index, 4).plan()
+            shard = builder.new_scan().with_shard(index, 4, balanced=True).plan()
             actual = pa.Table.from_batches(builder.new_read().read(shard.splits()))
             assert actual.column("id").to_pylist() == expected
         assert builder.new_scan().with_row_position_slice(8, 9).plan().splits() == []
-        assert builder.new_scan().with_row_position_shard(8, 9).plan().splits() == []
+        assert builder.new_scan().with_shard(8, 9, balanced=True).plan().splits() == []
         # Explicit row IDs intersect the position selection; they do not renumber it.
         builder.with_row_ranges([(1, 3)])
         intersection = builder.new_scan().with_row_position_slice(2, 5).plan()
@@ -2975,13 +3040,11 @@ def test_row_position_selection_validates_parameters_and_combinations():
                 builder.new_scan().with_row_position_slice(start, end)
         for index, count in ((0, 0), (2, 2)):
             with pytest.raises(ValueError, match="shard"):
-                builder.new_scan().with_row_position_shard(index, count)
-        for scan, method, args in (
-            (builder.new_scan().with_row_position_slice(0, 1), "with_row_position_shard", (0, 2)),
-            (builder.new_scan().with_row_position_shard(0, 2), "with_row_position_slice", (0, 1)),
-        ):
-            with pytest.raises(ValueError, match="cannot be used simultaneously"):
-                getattr(scan, method)(*args)
+                builder.new_scan().with_shard(index, count, balanced=True)
+        with pytest.raises(ValueError, match="cannot be used simultaneously"):
+            builder.new_scan().with_row_position_slice(0, 1).with_shard(0, 2, balanced=True)
+        with pytest.raises(ValueError, match="cannot be used simultaneously"):
+            builder.new_scan().with_shard(0, 2, balanced=True).with_row_position_slice(0, 1)
 
 
 def _make_append_position_table(warehouse, row_tracking=False):
@@ -3027,7 +3090,7 @@ def test_append_row_position_slices_and_shards_are_native_readable(row_tracking)
 
         shards = []
         for index, expected in enumerate(([0, 1, 2], [3, 4], [5, 6], [7, 8])):
-            plan = builder.new_scan().with_row_position_shard(index, 4).plan()
+            plan = builder.new_scan().with_shard(index, 4, balanced=True).plan()
             actual = pa.Table.from_batches(builder.new_read().read(plan.splits(), ordered=True))
             values = actual.column("id").to_pylist()
             assert values == expected
@@ -3080,16 +3143,21 @@ def test_append_incremental_row_positions_use_combined_delta_order():
             assert actual.column("id").to_pylist() == expected
 
 
-def test_primary_key_row_position_selection_remains_unsupported():
-    with tempfile.TemporaryDirectory() as warehouse:
-        ctx = SQLContext()
-        ctx.register_catalog("paimon", {"warehouse": warehouse})
-        ctx.sql("CREATE SCHEMA paimon.pkpos")
-        ctx.sql("CREATE TABLE paimon.pkpos.t (id INT, value STRING, PRIMARY KEY (id) NOT ENFORCED)")
-        table = PaimonCatalog({"warehouse": warehouse}).get_table("pkpos.t")
-        for method in ("with_row_position_slice", "with_row_position_shard"):
-            with pytest.raises(NotImplementedError, match="append tables"):
-                getattr(table.new_read_builder().new_scan(), method)(0, 1)
+def test_balanced_primary_key_shards_keep_buckets_intact(tmp_path):
+    warehouse = str(tmp_path)
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": warehouse})
+    ctx.sql("CREATE SCHEMA paimon.pkpos")
+    ctx.sql("CREATE TABLE paimon.pkpos.t (id INT PRIMARY KEY, v STRING) WITH ('bucket'='2')")
+    ctx.sql("INSERT INTO paimon.pkpos.t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+    builder = PaimonCatalog({"warehouse": warehouse}).get_table("pkpos.t").new_read_builder()
+    with pytest.raises(NotImplementedError, match="append tables"):
+        builder.new_scan().with_row_position_slice(0, 1)
+
+    buckets = builder.new_scan().plan().group_by_bucket()
+    for index in range(2):
+        plan = builder.new_scan().with_shard(index, 2, balanced=True).plan()
+        assert plan.file_paths() == buckets[index].file_paths()
 
 
 def test_incremental_row_positions_use_combined_delta_batch():
@@ -3099,7 +3167,7 @@ def test_incremental_row_positions_use_combined_delta_batch():
         for scan, expected in (
             (builder.new_incremental_scan(0, 2).with_row_position_slice(2, 5), [2, 3, 4]),
             (builder.new_incremental_scan(1, 2).with_row_position_slice(1, 3), [4, 5]),
-            (builder.new_incremental_scan(0, 2).with_row_position_shard(1, 4), [2, 3]),
+            (builder.new_incremental_scan(0, 2).with_shard(1, 4, balanced=True), [2, 3]),
         ):
             plan = scan.plan()
             assert plan.snapshot_id() == 2
@@ -3247,7 +3315,7 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     lookup = table.new_read_builder().new_indexed_lookup(key)
     import pickle
     payload = pickle.dumps(lookup)
-    pinned = lookup.snapshot().id()
+    pinned = lookup.snapshot().id
     assert not lookup.plan([]).splits()
     assert lookup.plan([needle]).used_global_index()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
@@ -3255,7 +3323,7 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     with pytest.raises(ValueError, match="incomplete"):
         table.new_read_builder().new_indexed_lookup(key)
     worker_lookup = pickle.loads(payload)
-    assert worker_lookup.snapshot().id() == pinned
+    assert worker_lookup.snapshot().id == pinned
     assert worker_lookup.plan([needle]).file_paths() == lookup.plan([needle]).file_paths()
     assert pickle.loads(pickle.dumps(worker_lookup)).plan([needle]).snapshot_id() == pinned
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
@@ -3326,7 +3394,7 @@ def test_indexed_lookup_restores_only_valid_state_for_its_table(tmp_path):
         view = table.new_read_builder(options).with_snapshot(lookup.snapshot()).new_indexed_lookup("id")
         for reader in (view, pickle.loads(pickle.dumps(view))):
             assert reader.plan([1]).file_paths() == lookup.plan([1]).file_paths()
-            assert reader.plan([1]).snapshot_id() == lookup.snapshot().id()
+            assert reader.plan([1]).snapshot_id() == lookup.snapshot().id
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])

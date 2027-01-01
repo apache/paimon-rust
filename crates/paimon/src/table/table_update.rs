@@ -72,6 +72,12 @@ impl TableUpdate {
         }
     }
 
+    /// A pinned empty snapshot is also a selection, distinct from the live branch head.
+    #[cfg(feature = "internal-api")]
+    pub fn is_snapshot_pinned(&self) -> bool {
+        self.target.selection.is_some()
+    }
+
     /// Match and update rows in the complete target snapshot. An explicit
     /// empty snapshot permits inserts but can never match concurrently added rows.
     /// Use a plan instead for workers assigned a subset of the file groups.
@@ -132,6 +138,12 @@ impl TableUpdate {
         }
         self.plan = Some(plan);
         Ok(self)
+    }
+
+    /// Whether this request targets a specific set of file groups.
+    #[cfg(feature = "internal-api")]
+    pub fn has_plan(&self) -> bool {
+        self.plan.is_some()
     }
 
     fn ensure_unplanned(&self) -> crate::Result<()> {

@@ -296,6 +296,24 @@ impl Snapshot {
         self.refresh_state.as_ref()
     }
 
+    /// Replace the user-supplied properties on a prepared snapshot.
+    pub fn with_properties(mut self, properties: Option<HashMap<String, String>>) -> Self {
+        self.properties = properties;
+        self
+    }
+
+    /// Set the source offsets on a prepared snapshot.
+    pub fn with_log_offsets(mut self, log_offsets: Option<HashMap<i32, i64>>) -> Self {
+        self.log_offsets = log_offsets;
+        self
+    }
+
+    /// Set the materialized table refresh progress on a prepared snapshot.
+    pub fn with_refresh_state(mut self, refresh_state: Option<RefreshState>) -> Self {
+        self.refresh_state = refresh_state;
+        self
+    }
+
     /// Get the commit kind of this snapshot.
     #[inline]
     pub fn commit_kind(&self) -> &CommitKind {

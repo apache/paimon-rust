@@ -313,7 +313,7 @@ pub use table_update_by_row_id::{RowIdPlan, TableUpdateByRowId};
 pub use table_upsert::TableUpsert;
 pub use table_write::TableWrite;
 pub(crate) use tag_manager::TagCache;
-pub use tag_manager::TagManager;
+pub use tag_manager::{TagManager, TagMetadata};
 pub use update_assignment::UpdateAssignment;
 pub use vector_read::{BatchVectorRead, VectorRead};
 pub use vector_scan::{VectorScan, VectorScanPlan};

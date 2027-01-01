@@ -34,17 +34,13 @@ use datafusion::catalog::TableFunctionImpl;
 use datafusion::common::project_schema;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::empty::EmptyExec;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::SessionContext;
-use futures::stream;
 use paimon::catalog::Catalog;
 use paimon::spec::Predicate;
-use paimon::table::{GlobalIndexResult, Table};
+use paimon::table::Table;
 
 use crate::error::{to_datafusion_error, to_datafusion_table_error};
 use crate::filter_pushdown::ranked_full_text_predicate;
@@ -54,7 +50,7 @@ use crate::table_function_args::{
     extract_int_literal, extract_string_literal, parse_table_identifier,
 };
 use crate::table_loader::load_search_table;
-use crate::vector_search::{read_position_hits_with_score, SEARCH_SCORE_COLUMN};
+use crate::vector_search::{position_hits_exec, SEARCH_SCORE_COLUMN};
 use crate::DynamicOptions;
 
 const FUNCTION_NAME: &str = "full_text_search";
@@ -262,18 +258,7 @@ impl TableProvider for FullTextSearchTableProvider {
         }
         if result.positions().is_ok() {
             let schema = project_schema(&self.schema, projection)?;
-            let hits = FullTextPositionHits {
-                result: Arc::new(result),
-                schema: schema.clone(),
-            };
-            return Ok(Arc::new(StreamingTableExec::try_new(
-                schema,
-                vec![Arc::new(hits)],
-                None,
-                [],
-                false,
-                limit,
-            )?));
+            return position_hits_exec(result, schema, SCORE_COLUMN, limit);
         }
 
         // Read matching row IDs from the same snapshot that supplied the hits.
@@ -326,34 +311,5 @@ impl TableProvider for FullTextSearchTableProvider {
                 }
             })
             .collect())
-    }
-}
-
-/// Keep the ranked positions and their snapshot together until execution.
-#[derive(Debug)]
-struct FullTextPositionHits {
-    result: Arc<GlobalIndexResult>,
-    schema: ArrowSchemaRef,
-}
-
-impl PartitionStream for FullTextPositionHits {
-    fn schema(&self) -> &ArrowSchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let result = self.result.clone();
-        let schema = self.schema.clone();
-        Box::pin(RecordBatchStreamAdapter::new(
-            self.schema.clone(),
-            stream::once(async move {
-                await_with_runtime(read_position_hits_with_score(
-                    &result,
-                    &schema,
-                    SCORE_COLUMN,
-                ))
-                .await
-            }),
-        ))
     }
 }

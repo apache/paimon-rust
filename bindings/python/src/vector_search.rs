@@ -27,11 +27,11 @@ use paimon::table::{
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::{partition_predicate, table_predicate};
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -130,6 +130,27 @@ impl PyVectorSearchBuilder {
 
 #[pymethods]
 impl PyVectorSearchBuilder {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        let builder = slf.borrow();
+        SearchSource::new(
+            &builder.table,
+            &builder.origin,
+            VectorSearchState::capture(&builder.inner, false),
+        )
+        .reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<VectorSearchState> = SearchSource::restore(table, state)?;
+        let inner = source.config.bind(&source.table).into_owned();
+        Ok(Self {
+            table: source.table,
+            origin: source.origin,
+            inner,
+        })
+    }
+
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -171,30 +192,42 @@ impl PyVectorSearchBuilder {
         slf
     }
 
-    fn with_option(mut slf: PyRefMut<'_, Self>, key: String, value: String) -> PyRefMut<'_, Self> {
-        slf.inner.with_options(HashMap::from([(key, value)]));
-        slf
+    #[pyo3(signature = (key, value))]
+    fn with_option(
+        slf: PyRefMut<'_, Self>,
+        key: String,
+        value: Option<String>,
+    ) -> PyRefMut<'_, Self> {
+        Self::with_options(slf, HashMap::from([(key, value)]))
     }
     fn with_options(
         mut slf: PyRefMut<'_, Self>,
-        options: HashMap<String, String>,
+        options: HashMap<String, Option<String>>,
     ) -> PyRefMut<'_, Self> {
-        slf.inner.with_options(options);
+        let mut values = HashMap::new();
+        for (key, value) in options {
+            if let Some(value) = value {
+                values.insert(key, value);
+            } else {
+                slf.inner.without_option(&key);
+            }
+        }
+        slf.inner.with_options(values);
         slf
     }
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = table_predicate(predicate, slf.table.schema(), true)?;
         slf.inner.with_filter(predicate);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = partition_predicate(predicate, slf.table.schema())?;
         slf.inner
             .with_partition_filter(predicate)
             .map_err(to_py_err)?;
@@ -226,7 +259,7 @@ impl PyVectorSearchBuilder {
             ),
         })
     }
-    fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
+    pub(crate) fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
         let results = py
             .detach(|| runtime().block_on(self.inner.execute()))
             .map_err(to_py_err)?;
@@ -303,17 +336,17 @@ impl PyBatchVectorSearchBuilder {
     }
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = table_predicate(predicate, slf.table.schema(), true)?;
         slf.config.filters.push(predicate);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = partition_predicate(predicate, slf.table.schema())?;
         slf.config
             .batch(&slf.table)
             .map_err(to_py_err)?
@@ -721,7 +754,7 @@ mod source_plan_tests {
                     )]),
                 },
             ];
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", &module).unwrap();
             locals
                 .set_item("snapshot", PySnapshot::new(snapshot()))
@@ -773,7 +806,7 @@ assert pk.data_split().serialize() == split_bytes
 rebuilt = pk_cls(pk.data_split(), pk.payloads(), pk.uncovered_data_files(), pk.row_ranges_by_file())
 plan = cls([rebuilt], snapshot)
 restored = pickle.loads(pickle.dumps(plan))
-assert restored.snapshot().id() == 7
+assert restored.snapshot().id == 7
 assert restored.splits()[0].data_split().serialize() == split_bytes
 assert restored.splits()[0].payloads()[0]._serialize() == index_bytes
 assert restored.splits()[0].row_ranges_by_file() == {'data-1.parquet': [(1, 2)]}
@@ -789,7 +822,7 @@ assert restored.splits()[0].row_ranges_by_file() == {'data-1.parquet': [(1, 2)]}
     #[test]
     fn python_source_plan_constructors_capture_typed_snapshot_and_splits() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item("snapshot", PySnapshot::new(snapshot()))
@@ -814,12 +847,13 @@ for cls, raw_cls, indexed in (
     plan = cls(sources, snapshot)
     sources.clear()
     ranges.clear()
-    assert plan.snapshot().id() == 7
+    assert plan.snapshot().id == 7
     assert len(plan.splits()) == 2
     assert plan.splits()[1].row_ranges() == [(2, 4)]
     plan.splits().clear()
     assert len(plan.splits()) == 2
     assert len(cls(tuple(plan.splits()), snapshot).splits()) == 2
+    assert len(cls(iter(plan.splits()), snapshot).splits()) == 2
     restored = pickle.loads(pickle.dumps(plan))
     assert restored.snapshot()._to_json() == snapshot._to_json()
     assert restored.splits()[0].row_range_start() == 0
@@ -835,13 +869,15 @@ for cls, raw_cls, indexed in (
     #[test]
     fn source_plan_constructors_reject_wire_values_and_wrong_source_types() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item("snapshot", PySnapshot::new(snapshot()))
                 .unwrap();
             py.run(
                 cr#"
+from collections import UserDict
+
 def rejects(error, fn, *args):
     try:
         fn(*args)
@@ -855,6 +891,7 @@ for cls, raw_cls, wrong_cls in (
     rejects(TypeError, cls, '[]', snapshot)
     rejects(TypeError, cls, '', snapshot)
     rejects(TypeError, cls, {}, snapshot)
+    rejects(TypeError, cls, UserDict(), snapshot)
     rejects(TypeError, cls, b'', snapshot)
     rejects(TypeError, cls, bytearray(), snapshot)
     rejects(TypeError, cls, [{'kind': 'raw'}], snapshot)
@@ -899,7 +936,7 @@ rejects(ValueError, sdk.Split.deserialize, b'bad')
             None,
         ));
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item("table", crate::table::PyTable::new(table))

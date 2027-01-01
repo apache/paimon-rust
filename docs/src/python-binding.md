@@ -357,13 +357,17 @@ if plan is not None:
 resolves to no snapshot, while `new_stream_scan()` resolves its start at the
 first plan, so snapshot 5 may also be the next commit or an expired one.
 
-For append and Data Evolution tables, select half-open row positions or one
-balanced shard on a scan:
+For ordinary append and Data Evolution tables, select a half-open range of
+row positions or a balanced shard.
 
 ```python
 plan = rb.new_scan().with_row_position_slice(10, 20).plan()
-plan = rb.new_scan().with_row_position_shard(1, 4).plan()
+plan = rb.new_scan().with_shard(1, 4, balanced=True).plan()
 ```
+
+By default, `with_shard` uses file names or buckets. Primary-key tables keep
+that behavior even with `balanced=True`. Configure `with_chunk_shuffle` before
+`with_shard` to distribute whole shuffled chunks.
 
 For ordinary append tables, positions follow the final stats-pruned split and
 file order. Row-tracked tables encode selected stable row IDs; tables without
@@ -719,17 +723,29 @@ assert branch_table.branch() == "blue"
 inspect the selected branch, including returning empty metadata for an empty
 branch.
 
+Metadata objects expose fields as attributes. Use `snapshot.id`, `schema.fields`,
+and `field.name` in place of the earlier method calls. The table and its
+managers return the same SDK types. Changelog entries use the snapshot
+format, and a tag retains its creation time and retention interval.
+
 ```python
+schema = table.schema()
+print(schema.id, schema.version, [field.name for field in schema.fields])
+
+consumer = table.consumer_manager().consumer("reader")
+if consumer is not None:
+    print(consumer.next_snapshot)
+
 # Latest snapshot
 snap = table.latest_snapshot()
 if snap:
-    print(f"Snapshot {snap.id()} at {snap.commit_time_ms()}")
-    print(f"  commit kind: {snap.commit_kind()}")
-    print(f"  total records: {snap.total_record_count()}")
+    print(f"Snapshot {snap.id} at {snap.time_millis}")
+    print(f"  commit kind: {snap.commit_kind}")
+    print(f"  total records: {snap.total_record_count}")
 
 # All snapshots (newest first)
 for snap in table.list_snapshots():
-    print(snap.id(), snap.commit_kind())
+    print(snap.id, snap.commit_kind)
 
 # Tags pinned on this table/branch
 for tag in table.list_tags():
@@ -756,7 +772,7 @@ identifier = ("my_db", "users")
 # Pin the latest snapshot, or pass snapshot_id=... for an explicit snapshot.
 catalog.create_tag(identifier, "release-1.0")
 tag = catalog.get_tag(identifier, "release-1.0")
-print(tag.tag_name(), tag.snapshot().id())
+print(tag.tag_name, tag.snapshot.id)
 
 catalog.delete_tag(identifier, "release-1.0")
 ```

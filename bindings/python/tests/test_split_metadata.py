@@ -67,6 +67,23 @@ def test_format_plan_has_no_physical_row_bound(tmp_path):
     plan = _format_table(tmp_path).new_read_builder().new_scan().plan()
     assert len(plan) == 1
     assert plan.row_count_upper_bound() is None
+    assert plan.partition_values() is None
+
+
+def test_partition_batch_preserves_typed_values_and_plan_order(tmp_path):
+    table = _format_table(tmp_path, [("day", "DATE"), ("pt", "STRING")])
+    assert table.new_read_builder().new_scan().plan().partition_values() is None
+    for day, pt in [("2024-01-01", "a%2Fb"), ("2024-01-02", "__DEFAULT_PARTITION__")]:
+        path = tmp_path / f"day={day}" / f"pt={pt}" / "data.parquet"
+        path.parent.mkdir(parents=True)
+        pq.write_table(pa.table({"id": pa.array([1], pa.int32())}), path)
+    splits = sorted(table.new_read_builder().new_scan().plan().splits(), key=lambda s: s.partition()["day"])
+    plan = pickle.loads(pickle.dumps(Plan(None, [splits[1], splits[1], splits[0]])))
+    batch = plan.partition_values()
+    assert batch.column_names == ["day", "pt"]
+    assert batch.column(0).type == pa.date32()
+    assert batch.column(0).cast(pa.int32()).to_pylist() == [19724, 19724, 19723]
+    assert batch.column(1).to_pylist() == [None, None, "a/b"]
 
 
 def test_format_split_keeps_the_planned_partition_and_file(tmp_path):
@@ -282,7 +299,7 @@ def test_regular_split_keeps_all_files_in_one_partition(tmp_path):
 
     for other in (
         pickle.loads(pickle.dumps(plan)),
-        builder.new_scan().plan_all(),
+        builder.new_scan().plan(all_files=True),
         builder.new_stream_scan().plan(),
         builder.new_incremental_scan(0, 2).plan(),
     ):
@@ -334,9 +351,7 @@ def test_plan_captures_each_files_schema_before_worker_handoff(tmp_path):
     ctx.sql("ALTER TABLE paimon.db.t ADD COLUMN v INT")
     ctx.sql("INSERT INTO paimon.db.t VALUES (2, 20)")
     table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
-    scan = table.new_read_builder().new_scan()
-    plan = scan.plan()
-    file_plan = scan.plan_files()
+    plan = table.new_read_builder().new_scan().plan()
     # A worker inspecting the plan has no access to the table's schema directory.
     (Path(table.location()) / "schema").rename(tmp_path / "saved-schema")
     restored = pickle.loads(pickle.dumps(plan))
@@ -349,7 +364,7 @@ def test_plan_captures_each_files_schema_before_worker_handoff(tmp_path):
             (f.write_cols, f.value_stats_cols) for f in split.data_files()
         ]
     for files in (
-        [entry.file for entry in file_plan.files()],
+        [file for split in plan.splits() for file in split.data_files()],
         [file for split in restored.splits() for file in split.data_files()],
         [file for split in splits for file in split.data_files()],
     ):
@@ -412,6 +427,12 @@ def test_primary_key_search_keeps_the_data_split_partition(tmp_path):
     ):
         with pytest.raises(NotImplementedError, match="non-partition"):
             text().with_filter(predicate)
+        hybrid = table.new_hybrid_search_builder().with_limit(2)
+        with pytest.raises(NotImplementedError, match="non-partition"):
+            hybrid.with_filter(predicate).add_full_text_route("body", "text", 2)
+        hybrid = table.new_hybrid_search_builder().add_full_text_route("body", "text", 2)
+        with pytest.raises(NotImplementedError, match="non-partition"):
+            hybrid.with_filter(predicate)
 
     true, false = {"method": "alwaysTrue"}, {"method": "alwaysFalse"}
     for predicate, expected in (

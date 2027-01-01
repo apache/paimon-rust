@@ -154,8 +154,12 @@ class VideoFormatWriter:
 
 def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
 
-def read_arrow_schema(fields: str) -> pyarrow.Schema:
-    """Build an Arrow schema with the nullability declared in Paimon field JSON."""
+def to_arrow_schema(fields: Union[str, Sequence[object]]) -> pyarrow.Schema:
+    """Convert Paimon fields or field JSON to an Arrow schema with nested column comments."""
+    ...
+
+def read_arrow_schema(fields: Union[str, Sequence[object]]) -> pyarrow.Schema:
+    """Build the reader's Arrow schema with storage field IDs and generation expressions."""
     ...
 
 def normalize_array_for_write(column: pyarrow.Array, target_type: pyarrow.DataType) -> pyarrow.Array:

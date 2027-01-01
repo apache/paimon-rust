@@ -23,9 +23,8 @@
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
 mod manifest;
-pub use manifest::{
-    read_index_manifest, read_manifest, read_manifest_list, read_snapshot_entries, FileColumns,
-};
+pub use super::system_table::manifests::manifest_list_rows;
+pub use manifest::FileColumns;
 
 mod raw_files;
 pub use raw_files::RawFileProjection;
@@ -48,11 +47,14 @@ pub use super::chunk_shuffle::PythonRandom;
 pub use super::data_file_path_factory::BucketPaths;
 pub use super::full_text_search_builder::FullTextSearchState;
 pub use super::global_index_build_plan::index_build_source;
+pub use super::index_file_path::IndexFileLocation;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
+pub use super::table_merge_into::can_self_merge;
 pub use super::table_read::index_batch::read_plans;
+pub use super::tag_manager::parse_tag_time_retained;
 pub use super::update_input::parse_timestamp_text;
 pub use super::vector_search_builder::VectorSearchState;
 pub use super::write_builder::new_commit_user;
@@ -214,13 +216,14 @@ pub fn blob_read_layout(
         return BlobReadLayout::Unknown;
     };
     // Treat implicit writes as potential BLOB payloads.
-    let budget = BlobOutputBudget::new(
+    let mut budget = BlobOutputBudget::new(
         max_bytes,
         fields,
         schema,
         table.schema_manager().clone(),
         true,
     );
+    budget.register_cached_schemas(splits);
     let mut layout = BlobReadLayout::Descriptors;
     for file in splits.iter().flat_map(super::DataSplit::data_files) {
         if file.file_name.ends_with(".blob") {
@@ -808,28 +811,6 @@ pub fn partition_spec(table: &Table, partition: &[u8]) -> crate::Result<Vec<(Str
         .values(partition)
 }
 
-/// Resolve a serialized partition using the same path factory as manifest entries.
-pub fn bucket_path(
-    table: &Table,
-    partition: &[u8],
-    bucket: i32,
-    relative: bool,
-) -> crate::Result<String> {
-    use super::data_file_path_factory::{java_file_path, BucketPaths};
-    let paths = BucketPaths::for_schema(table.location(), table.schema())?;
-    if relative {
-        paths.relative(
-            partition,
-            bucket,
-            table.schema().core_options().data_file_path_directory(),
-        )
-    } else {
-        paths
-            .resolve(partition, bucket)
-            .map(|path| java_file_path(&path))
-    }
-}
-
 /// Java split frames carry the binary row without partition field names or types.
 pub fn split_partition(split: &super::DataSplit) -> Option<&[(String, String)]> {
     if split.partition().arity() == 0 {
@@ -852,6 +833,62 @@ pub fn split_partition_fields(split: &super::DataSplit) -> Option<&[crate::spec:
             .as_ref()
             .map(|part| part.fields.as_ref())
     }
+}
+
+/// Decode the typed partition columns in split order, including repeated buckets.
+/// Adjacent splits in the same partition share one decode per column.
+pub fn plan_partition_values(
+    plan: &super::Plan,
+) -> crate::Result<Option<arrow_array::RecordBatch>> {
+    let splits = plan.splits();
+    let Some(first) = splits.first() else {
+        return Ok(None);
+    };
+    let fields = split_partition_fields(first).ok_or_else(|| crate::Error::ConfigInvalid {
+        message: "Partition values require the source schema".into(),
+    })?;
+    if splits
+        .iter()
+        .any(|split| split_partition_fields(split) != Some(fields))
+    {
+        return Err(crate::Error::ConfigInvalid {
+            message: "Inconsistent partition fields across splits".into(),
+        });
+    }
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    let schema = crate::arrow::build_target_arrow_schema(fields)?;
+    let mut columns = Vec::with_capacity(fields.len());
+    for (index, field) in fields.iter().enumerate() {
+        let mut chunks = Vec::new();
+        for group in splits.chunk_by(|a, b| a.partition() == b.partition()) {
+            chunks.push(crate::arrow::partition::partition_array(
+                group[0].partition(),
+                index,
+                field.data_type(),
+                group.len(),
+            )?);
+        }
+        let column = if chunks.len() == 1 {
+            chunks.remove(0)
+        } else {
+            arrow_select::concat::concat(&chunks.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+                .map_err(|err| crate::Error::DataInvalid {
+                    message: err.to_string(),
+                    source: None,
+                })?
+        };
+        columns.push(column);
+    }
+    Ok(Some(
+        arrow_array::RecordBatch::try_new(schema, columns).map_err(|err| {
+            crate::Error::DataInvalid {
+                message: err.to_string(),
+                source: None,
+            }
+        })?,
+    ))
 }
 
 /// Preserve an absent bucket count (the reader uses a default of one).
@@ -946,6 +983,47 @@ pub async fn copy_with_resolved_schema(
         return resolved.copy_with_resolved_schema(schema, branch);
     }
     table.copy_with_resolved_schema(schema, branch)
+}
+
+/// Use the captured schema for a read. The read builder supplies the snapshot
+/// and full-scan mode separately, just as it does for the current schema.
+pub async fn with_snapshot_schema(
+    table: &Table,
+    snapshot: &crate::spec::Snapshot,
+) -> crate::Result<Table> {
+    let mut view = table.with_snapshot_schema(snapshot).await?;
+    view.time_traveled |= snapshot.schema_id() != table.schema().id();
+    // The builder replaces the point selector. Keep independent startup windows
+    // and modes so they can still be validated before the full scan.
+    if view.schema().core_options().has_time_travel_selector() {
+        let options = view.schema().options();
+        let mut removals: std::collections::HashMap<_, _> = crate::spec::TIME_TRAVEL_KEYS
+            .iter()
+            .copied()
+            .filter(|key| options.contains_key(*key))
+            .map(|key| (key.to_owned(), None))
+            .collect();
+        if options.get("scan.mode").is_some_and(|mode| {
+            matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "from-snapshot" | "from-snapshot-full" | "from-timestamp"
+            )
+        }) {
+            removals.insert("scan.mode".into(), None);
+        }
+        view = copy_without_time_travel(&view, removals).await?;
+    }
+    // Reuse only the original session's proof for the same captured read.
+    view.travel_snapshot = table
+        .travel_snapshot
+        .as_ref()
+        .filter(|known| {
+            known
+                .snapshot()
+                .is_some_and(|s| s.has_same_read_metadata(snapshot))
+        })
+        .cloned();
+    Ok(view)
 }
 
 /// Apply Java's dynamic options, including removals, and resolve the selected schema.
@@ -1087,4 +1165,29 @@ fn check_immutable_options(
     }
 
     Ok(())
+}
+
+/// Add rows and report retained input positions if buffered upsert rows were
+/// compacted. Callers can release resources attached to superseded rows.
+pub fn add_upsert_batch(
+    writer: &mut super::TableUpsert,
+    batch: arrow_array::RecordBatch,
+) -> crate::Result<Option<Vec<usize>>> {
+    writer.add_batch_with_selection(batch)
+}
+
+/// Complete the key pass and borrow the surviving key batches in source order.
+pub fn select_upsert_keys(
+    writer: &mut super::TableUpsert,
+) -> crate::Result<(&[arrow_array::RecordBatch], Option<Vec<usize>>)> {
+    writer.select_keys()
+}
+
+/// Attach payloads without changing the selected keys or their order. Splitting
+/// a batch by supplied fields preserves absent columns versus explicit NULLs.
+pub fn attach_upsert_payloads(
+    writer: &mut super::TableUpsert,
+    batches: Vec<arrow_array::RecordBatch>,
+) -> crate::Result<()> {
+    writer.attach_payloads(batches)
 }

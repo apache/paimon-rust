@@ -58,6 +58,10 @@ def test_format_files_survive_worker_transfer(tmp_path):
         assert rows == 1
         assert size > 0
         assert restored[0].file_stats() == (rows, size)
+        written, = restored[0].written_files()
+        assert written.file_name == Path(message.target_path()).name
+        assert (written.row_count, written.file_size) == (rows, size)
+        assert restored[0].new_files_row_count() == rows
         return restored
 
     messages = prepare()

@@ -45,6 +45,7 @@ use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning,
     PlanProperties, ReplaceChildrenOptions, StatisticsArgs,
@@ -850,6 +851,59 @@ fn position_scores(
     )?)
 }
 
+/// Read a single ranked partition, applying any outer fetch only after fusion or ranking.
+pub(crate) fn position_hits_exec(
+    result: GlobalIndexResult,
+    schema: ArrowSchemaRef,
+    score_column: &'static str,
+    limit: Option<usize>,
+) -> DFResult<Arc<dyn ExecutionPlan>> {
+    let hits = PositionHits {
+        result: Arc::new(result),
+        schema: schema.clone(),
+        score_column,
+    };
+    Ok(Arc::new(StreamingTableExec::try_new(
+        schema,
+        vec![Arc::new(hits)],
+        None,
+        [],
+        false,
+        limit,
+    )?))
+}
+
+/// Keep the ranked positions and their snapshot together until execution.
+#[derive(Debug)]
+struct PositionHits {
+    result: Arc<GlobalIndexResult>,
+    schema: ArrowSchemaRef,
+    score_column: &'static str,
+}
+
+impl PartitionStream for PositionHits {
+    fn schema(&self) -> &ArrowSchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let result = self.result.clone();
+        let schema = self.schema.clone();
+        let score_column = self.score_column;
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.schema.clone(),
+            stream::once(async move {
+                await_with_runtime(read_position_hits_with_score(
+                    &result,
+                    &schema,
+                    score_column,
+                ))
+                .await
+            }),
+        ))
+    }
+}
+
 /// PK results carry file-local positions. The core reader resolves these on
 /// the search snapshot, restores rank order and appends the score column.
 pub(crate) async fn read_position_hits(
@@ -860,7 +914,7 @@ pub(crate) async fn read_position_hits(
 }
 
 /// Map the core score to the table function's output name without reading it from storage.
-pub(crate) async fn read_position_hits_with_score(
+async fn read_position_hits_with_score(
     result: &GlobalIndexResult,
     schema: &ArrowSchemaRef,
     score_column: &str,

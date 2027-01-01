@@ -115,24 +115,24 @@ def transport(monkeypatch):
 def test_typed_metadata_retains_snapshot_and_catalog_statistics(transport):
     server, native = transport
     snapshot = native.load_snapshot(("db.name", "table$branch_dev /一"))
-    assert snapshot.snapshot().id() == 7
-    assert snapshot.snapshot().uuid() == "snapshot-uuid"
-    assert snapshot.snapshot().properties() == {"source": "test"}
-    assert (snapshot.record_count(), snapshot.file_count(), snapshot.file_size_in_bytes(),
-            snapshot.last_file_creation_time()) == (0, 2, 123, 456)
+    assert snapshot.snapshot.id == 7
+    assert snapshot.snapshot.uuid == "snapshot-uuid"
+    assert snapshot.snapshot.properties == {"source": "test"}
+    assert (snapshot.record_count, snapshot.file_count, snapshot.file_size_in_bytes,
+            snapshot.last_file_creation_time) == (0, 2, 123, 456)
     assert json.loads(snapshot.to_json())["snapshot"]["baseManifestList"] == "base"
     assert json.loads(snapshot.to_json())["snapshot"]["baseManifestListSize"] == 321
     assert json.loads(snapshot.to_json())["snapshot"]["deltaManifestListSize"] == 0
     tag = native.get_tag("db.table", "release")
-    assert tag.tag_name() == "release"
-    assert tag.snapshot().id() == 7
-    assert tag.tag_create_time() == 123
-    assert tag.tag_time_retained() == "2 d"
+    assert tag.tag_name == "release"
+    assert tag.snapshot.id == 7
+    assert tag.tag_create_time == 123
+    assert tag.tag_time_retained == "2 d"
     assert json.loads(tag.to_json())["snapshot"]["properties"] == {"source": "test"}
     assert json.loads(tag.to_json())["snapshot"]["baseManifestListSize"] == 321
     assert json.loads(tag.to_json())["snapshot"]["deltaManifestListSize"] == 0
     # Direct catalog calls retain the lightweight, uncached REST contract.
-    assert native.get_tag("db.table", "release").snapshot().id() == 7
+    assert native.get_tag("db.table", "release").snapshot.id == 7
     paths = [urlsplit(path).path for _, path, _ in server.requests]
     assert sum(path.endswith("/tags/release") for path in paths) == 2
     assert not any(path.endswith("/tables/table") for path in paths)
@@ -183,7 +183,7 @@ def rollback_table(transport, tmp_path):
 def test_commit_prepared_snapshot_uses_rest_branch_identity(transport, tmp_path):
     server, catalog = transport
     branch = "t$branch_dev"
-    snapshot = catalog.load_snapshot(("db", branch)).snapshot()
+    snapshot = catalog.load_snapshot(("db", branch)).snapshot
     server.body = dict(id="dev-id", name=branch, schemaId=2, path=str(tmp_path), isExternal=False,
                        schema=dict(fields=[dict(id=0, name="id", type="INT")],
                                    partitionKeys=[], primaryKeys=[], options={}))
@@ -628,9 +628,9 @@ def test_rest_resolved_schema_keeps_source_identity_and_query_auth(transport, tm
                        schema=dict(fields=[dict(id=0, name="id", type="INT")],
                                    partitionKeys=[], primaryKeys=[], options={"query-auth.enabled": " on "}))
     table = catalog.get_table(source)
-    assert table.schema().options()["query-auth.enabled"] == " on "
+    assert table.schema().options["query-auth.enabled"] == " on "
     bound = table._with_catalog(catalog, branch="dev")
-    assert bound.schema().options()["query-auth.enabled"] == "true"
+    assert bound.schema().options["query-auth.enabled"] == "true"
     assert bound._with_catalog(catalog, branch="dev") is bound
     assert len(server.requests) == 1
     schema = json.loads(table.schema_json())
@@ -639,8 +639,8 @@ def test_rest_resolved_schema_keeps_source_identity_and_query_auth(transport, tm
     assert view.identifier_parts() == source
     assert view.uuid() == "table-id"
     assert view.branch() == "dev"
-    assert view.schema().options()["query-auth.enabled"] == "true"
-    assert view.schema().options()["read.batch-size"] == "128"
+    assert view.schema().options["query-auth.enabled"] == "true"
+    assert view.schema().options["read.batch-size"] == "128"
     assert len(server.requests) == 2
     with pytest.raises(RuntimeError, match="different table location"):
         catalog.table_from_resolved_schema(source, str(tmp_path / "other"), json.dumps(schema))
@@ -707,8 +707,8 @@ def test_function_metadata_round_trip(transport):
     stored = catalog.get_function(name)
     assert stored == function
     assert stored.input_params[0].data_type() == field["type"]
-    assert stored.input_params[0].description() == "items"
-    assert native.DataField(1, "a", "INT", default_value="5").default_value() == "5"
+    assert stored.input_params[0].description == "items"
+    assert native.DataField(1, "a", "INT", default_value="5").default_value == "5"
     assert stored.definitions["spark"].language == "java"
     server.body = {"functionDetails": [body], "nextPageToken": "more"}
     assert catalog.list_function_details_paged("db") == ([stored], "more")

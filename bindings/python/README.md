@@ -163,11 +163,68 @@ limit, option and filter changes affect later `route.execute()` calls. All
 returned routes keep the snapshot captured by `route_builders()`, including
 a captured empty table, even if later writes publish a newer snapshot.
 
+Use `paths = table.path_factory()` to resolve paths with the selected table
+schema. Pass partition values in partition-key order or a serialized partition
+row to `paths.partition_spec(partition)` and `paths.bucket_path(partition, bucket)`.
+Use `paths.index_file_path(file)` for global indexes and
+`paths.bucket_index_path(partition, bucket, file)` for bucket-local indexes.
+Both honor the external path recorded in the index metadata.
+
 Use `table.new_system_read("physical_files_size").read()` to count manifest,
 data and index files and their bytes on storage, including files outside the
 current snapshot. This reads the storage inventory for the table.
 
 ### Native Read / Write
+
+Use `table.new_system_read("files").read()` for live file metadata. To inspect
+files selected by a scan, call `split.data_files()` on each split returned by
+`scan.plan().splits()`. Use `scan.plan(all_files=True)` to include level-zero files,
+pending buckets and all matching Data Evolution column files. This requires
+unrestricted access and applies only to that call.
+Both modes respect the scan limit. Explicit incremental scans created with
+`new_incremental_scan()` accept only `plan()` with the default file selection.
+
+Use `builder.with_snapshot(snapshot)` to keep the current schema and bind a
+read to a captured snapshot. Passing `None` selects an empty batch. Chain
+`with_full_scan()` to ignore startup windows. System reads and searches accept
+the same snapshot through their own `with_snapshot()` methods.
+
+`builder.with_read_type(fields)` accepts SDK fields, field dictionaries or
+objects with `to_dict()`. The reader allows missing values during schema evolution.
+Pass a ROW JSON string to specify the exact reader type. Filters accept
+predicate dictionaries or objects with `method`, `field` and `literals`. Compound
+objects store their children in `literals` and nested fields can specify the full
+source path in `field_path`.
+
+Use `builder.with_partition_filter(spec={"pt": "10"})` to select partitions by
+value. Rust converts each value to the partition column's type. `None` and
+the configured default partition name match NULL. Pass a predicate dictionary
+as the first argument for other comparisons. `with_partition_filter(None)`
+or `with_partition_filter(spec={})` clears the selector.
+
+Use `scan.with_shard(index, count, balanced=True)` to divide an append scan
+into contiguous row ranges. Configure `with_chunk_shuffle()` first to distribute
+whole shuffled chunks. Primary-key tables keep the default file or bucket
+sharding rules.
+
+For physical file groups on a row-tracked table, start with an unlimited
+`plan(all_files=True)`. Each file covers `first_row_id` through
+`first_row_id + row_count - 1`, inclusive. Merge overlapping ranges across
+splits and keep adjacent ranges separate. A dedicated column file can span
+multiple anchor groups returned by `RowIdPlan.groups()`.
+
+Use `table.new_system_read("manifests").read()`
+for manifest file metadata and `table.new_system_read("table_indexes").read()`
+for index files. Both read builders and system reads accept
+`with_snapshot(snapshot)` to select a captured snapshot.
+
+For raw file diagnostics, `table.list_manifests(snapshot, kind="all", limit=None)`
+keeps the source list name and type (`base`, `delta` or `changelog`) with each
+manifest. Pass a single type as `kind` to read just that list.
+`table.inspect_manifest(name)` reads a file by name in the table's manifest
+directory. It preserves ADD and DELETE records in file order and decodes
+statistics with each file's schema. Both operations require a table without
+query authorization enabled.
 
 `table.new_system_read("audit_log")` exposes current-state rows with their
 `rowkind`. The batch `binlog` view wraps each data column in a singleton array
@@ -265,8 +322,9 @@ with that snapshot ID. Restoring or closing a scan discards pending progress.
 
 ### Split parallelism
 
-By default, `read()` and `read_arrow()` use one worker except for eligible
-filtered Data Evolution BLOB batch reads without `LIMIT`. These use up to
+By default, `read()`, `read_arrow()` and `read_row_ids()` use one worker.
+Eligible Data Evolution BLOB batch reads without `LIMIT` can run in parallel
+when a filter is set or every split has a row selection. These use up to
 64 workers for descriptors or 32 for budgeted payloads and BLOB view lookups.
 Set `parallelism` to override the worker count and `ordered=True` to preserve
 split order.
@@ -374,7 +432,7 @@ ranges and can be serialized like ordinary indexed splits.
 ```python
 from pypaimon_rust import RowIdPlan
 
-routing = RowIdPlan(table.new_read_builder().new_scan().plan_all())
+routing = RowIdPlan(table.new_read_builder().new_scan().plan(all_files=True))
 first_row_ids = routing.route(row_ids)  # row_ids is an Arrow Int64Array
 delete_groups = routing.route_by_bucket(row_ids)
 selected = routing.select(row_ids)
@@ -391,8 +449,9 @@ for reading. It does not check row liveness or authorize file access; readers
 and mutation workers retain those checks. The selected plan is only for reading.
 
 Batch and stream updates accept integer Arrow arrays and chunked arrays through
-`delete_by_row_id`, as well as integer sequences. Arrow chunks and slices are
-imported directly; nulls and values outside Int64 are rejected before writing.
+`delete_by_row_id`, as well as integer iterables. Arrow chunks and slices are
+imported directly. Nulls and values outside Int64 are rejected before writing.
+Strings, booleans and floating-point IDs are rejected without conversion.
 
 ### Incremental row-ID updates
 
@@ -453,10 +512,11 @@ messages with the matching builder's committer.
 
 `builder.new_update().upsert_by_key(data, keys)` accepts an Arrow table, one
 record batch, one dictionary or an iterable of batches or dictionaries. The
-last input row for a key wins across batches. For tables without BLOB fields,
-the binding converts dictionary iterators in groups of 4096 rows and releases
-the Python rows as it goes. Core receives batches incrementally and periodically
-discards superseded rows. Memory still grows with the number of distinct keys.
+last input row for a key wins across batches. The binding converts dictionary
+iterators in groups of 4096 rows, including rows with BLOB fields. Core receives
+batches incrementally and periodically discards superseded rows. The binding
+releases the corresponding live BLOB references at the same time. Memory still
+grows with the number of distinct keys.
 Omit the update projection to update all columns. An explicit empty projection
 and invalid key names are rejected before opening the input iterator.
 Use `builder.new_update(update_cols=["v"])` to derive a projected updater
@@ -465,13 +525,18 @@ accept dictionaries and positional rows with `get_field(index)`. A projected
 row supplies `fields` with column names. A full-width row can supply its length
 and use table order.
 
-A live BLOB supplies `new_input_stream()`. The binding validates keys and lets
-core select the winning rows before opening streams. Optional `blob_source`
+A live BLOB supplies `new_input_stream()`. For row inputs with BLOB columns,
+the binding validates all match and partition keys before converting payloads.
+Only winning rows consume BLOB iterators or open streams. Optional `blob_source`
 metadata can expose literal bytes or a portable URI descriptor with `uri`,
 `offset` and `length`. Inline descriptor and view columns retain their references.
 Arrow batches continue to use their existing input path.
 
-### Prepared MERGE operations
+For distributed postpone writes, `new_bucket_planner()` transfers the
+builder's writer metadata directly to the Rust planner. The coordinator
+uses `statistics_schema()` to stream worker statistics to `plan()`.
+
+### MERGE operations
 
 `MergePlan.normalize_on` preserves the order of key names and mappings.
 Pass `on_pairs=[("source_id", "id")]` to the matched batch executor when
@@ -488,6 +553,51 @@ mapping or `"*"`. A missing matched spec denotes DELETE. It expands wildcards,
 skips identity assignments without dropping their conditions, fills missing
 INSERT keys from the join mapping and returns the typed actions and required
 source columns. Use the same actions with `merge_into` or `MergePlan.for_join`.
+
+For distributed execution, `actions = MergePlan.resolve(table, on,
+when_matched=matched, when_not_matched=inserts)` validates the target and resolves
+clauses before reading source rows. Call `actions.plan(source_columns)` to
+validate the source and compute projections. For a Paimon source, pass
+`source_read=source.new_read_builder()` to `resolve`. When `actions.self_merge`
+is true, call `actions.plan()` and reuse the target scan. Otherwise keep the
+source scan and pass its columns to `actions.plan(source_columns)`.
+
+For a self-merge with updates, send `plan.self_merge_execution` to the worker
+and call it on batches read from `plan.updates.target_columns`. It returns
+updates and deleted row IDs. For a delete-only self-merge, run the same
+operator on `plan.deletes.target_columns` to get a table of row IDs.
+Pass `read_columns` to `resolve` to restrict callback inputs. The planner
+preserves the requested order and appends `_ROW_ID`. Without this restriction,
+callbacks see the sorted, qualified columns.
+
+Here `copy_price` sees only `price` and `_ROW_ID`. The scan also reads
+`active` for the condition.
+
+```python
+from pypaimon_rust import MergeAssignment, MergePlan
+
+def copy_price(rows):
+    return rows["price"]
+
+actions = MergePlan.resolve(
+    table, ["_ROW_ID"], source_read=table.new_read_builder(),
+    when_matched=[("t.active", {"last_price": MergeAssignment.function(copy_price)})],
+    read_columns=["price"],
+)
+plan = actions.plan()
+worker = plan.self_merge_execution
+# scan_batch contains the unqualified fields in plan.updates.target_columns.
+updates, deleted_ids = worker(scan_batch)
+```
+
+For local execution, call `update.merge_from(source, on=keys,
+when_matched=matched, when_not_matched=inserts)` with the same clause pairs.
+The SDK obtains the schemas from the target and any source read builder.
+Only an exact `_ROW_ID` join on unrestricted reads of the same table location
+and branch can reuse the target scan. Pinned and incremental reads keep their
+own source scan.
+Matched callbacks see the target key type under both join aliases.
+For streams, pass the checkpoint identifier to the committer.
 
 Batch and stream update objects expose `merge_into` to prepare data-evolution
 updates, deletion vectors and inserts without publishing a snapshot. Rust core
@@ -636,6 +746,8 @@ finally:
 builder.new_commit().commit(messages)
 ```
 
+Use `builder.new_write(bucket_plan=plan)` to override the plan for one worker.
+Other writers and metadata requests on the same builder keep its original plan.
 The plan contains partition columns in table order and an `int32` count.
 Every input partition must be present. Workers may share a plan, but all rows
 for a partition and bucket must have a single writer owner. Both duplicate
@@ -660,7 +772,7 @@ array in input order. It accepts reordered columns and ignores unused payload
 fields. It performs no catalog access or file writes:
 
 ```python
-from pypaimon_rust import BucketRouter, PostponeBucketPlanner
+from pypaimon_rust import BucketRouter
 
 buckets = BucketRouter(table.schema()).route(batch)  # Fixed-bucket table
 ```
@@ -671,8 +783,7 @@ counts. The planner retains no input batches:
 
 ```python
 builder = table.new_postpone_fixed_bucket_write_builder()
-known = builder.resolve_bucket_plan()
-planner = PostponeBucketPlanner(table.schema(), known)
+planner = builder.new_bucket_planner()
 statistics = planner.input_statistics(batch)
 plan = planner.plan(statistics)
 buckets = BucketRouter(table.schema()).with_bucket_plan(plan).route(batch)
@@ -774,6 +885,12 @@ Use `catalog.list_partitions_paged(identifier)` for partition metadata, includin
 the bucket count and last file creation time. A filesystem catalog returns one
 page from manifests. A REST catalog falls back to manifests on HTTP 501 unless
 the catalog manages the table's partitions.
+
+Use `table.new_system_read("partitions").with_snapshot(snapshot).read()` for
+partition statistics at a specific snapshot. This system table includes
+level-zero files and renders partition names for display. Use the catalog
+for structured partition specs, or `split.partition()` on `scan.plan().splits()`
+for the partitions selected by a read.
 
 A REST catalog returns a table from a single lookup by name or ID. The
 resolved schema includes the registration path, audit fields and any branch

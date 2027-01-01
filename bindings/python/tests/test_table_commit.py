@@ -104,26 +104,33 @@ def test_dynamic_sequence_fields(tmp_path, options, message):
             builder.new_write()
 
 
-def test_batch_file_filters_apply_independently(tmp_path):
-    # Keep the first write at level zero instead of compacting it on commit.
+def test_all_files_includes_level_zero_for_one_plan_and_respects_limit(tmp_path):
     table = _table(tmp_path, primary_key=True, options={
         "bucket": "1", "merge-engine": "first-row", "write-only": "true",
     })
     _append(table, [1], [2])
-    scan = table.new_read_builder().new_scan()
-    assert [entry.file.level for entry in scan.plan_files().files()] == [0]
-    assert not scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
-    assert len(scan.with_file_filters(skip_level0=False).plan_files().files()) == 1
+    _append(table, [1], [3])
+    builder = table.new_read_builder()
+    scan = builder.new_scan()
+    assert not scan.plan().splits()
+    files = [file for split in scan.plan(all_files=True).splits() for file in split.data_files()]
+    assert [file.level for file in files] == [0, 0]
+    assert not scan.plan().splits()
+    assert not builder.new_scan().plan().splits()
+    assert not builder.with_limit(0).new_scan().plan(all_files=True).splits()
 
     delta = table.copy({"scan.mode": "latest-delta"})
-    assert len(delta.new_read_builder().new_scan().with_file_filters().plan_files().files()) == 1
+    assert len(delta.new_read_builder().new_scan().plan().splits()) == 1
 
-    postpone = _table(tmp_path / "postpone", primary_key=True, options={"bucket": "-2"})
-    _append(postpone, [1], [2])
-    scan = postpone.new_read_builder().new_scan()
-    assert not scan.with_file_filters(skip_level0=False).plan_files().files()
-    files = scan.with_file_filters(only_read_real_buckets=False).plan_files().files()
-    assert [entry.bucket for entry in files] == [-2]
+
+def test_all_files_includes_pending_buckets_for_one_plan(tmp_path):
+    table = _table(tmp_path, primary_key=True, options={"bucket": "-2"})
+    _append(table, [1], [2])
+    scan = table.new_read_builder().new_scan()
+    assert not scan.plan().splits()
+    split, = scan.plan(all_files=True).splits()
+    assert split.bucket() == -2
+    assert not scan.plan().splits()
 
 
 def test_plan_pickle_and_direct_read(tmp_path):
@@ -190,7 +197,7 @@ def _rows(table):
 
 def _snapshot(table):
     return json.loads((Path(table.location()) / "snapshot" /
-                       f"snapshot-{table.latest_snapshot().id()}").read_text())
+                       f"snapshot-{table.latest_snapshot().id}").read_text())
 
 
 def test_public_api_separates_batch_and_stream(tmp_path):
@@ -242,7 +249,7 @@ def test_serialized_stream_commit_and_grouped_retry(tmp_path):
     assert snapshot["commitUser"] == "python-job"
     assert snapshot["commitIdentifier"] == 9
     assert restored.filter_and_commit({7: first, 8: second, 9: third}) == 0
-    assert table.latest_snapshot().id() == snapshot["id"]
+    assert table.latest_snapshot().id == snapshot["id"]
     assert restored.filter_and_commit({}) == 0
 
 
@@ -456,7 +463,7 @@ def test_batch_empty_commit_honors_option(tmp_path, ignore):
     commit = table.new_batch_write_builder().new_commit()
     commit.commit([])
     assert (table.latest_snapshot() is None) == (ignore.strip().lower() in ("true", "on", "yes"))
-    assert table.schema().options()["snapshot.ignore-empty-commit"] == ignore
+    assert table.schema().options["snapshot.ignore-empty-commit"] == ignore
     with pytest.raises(RuntimeError, match="one-time"):
         commit.commit([])
 
@@ -469,7 +476,7 @@ def test_write_options_are_local_to_the_resolved_branch(tmp_path):
     worker = pickle.loads(pickle.dumps(view))
     _append(worker, [1], [10])
     assert _rows(worker) == [1]
-    assert worker.schema().options()[key] == " off "
+    assert worker.schema().options[key] == " off "
     assert table.latest_snapshot() is None
     with pytest.raises(ValueError, match=key):
         worker.copy({key: "invalid"}).new_batch_write_builder()
@@ -583,13 +590,13 @@ def test_snapshot_lookups_preserve_order_gaps_and_branch(tmp_path):
     table.create_tag("base")
     table.create_branch("dev", "base")
     _append(table, [2], [20])
-    assert table.latest_snapshot().id() == 2
-    assert table.latest_snapshot(branch="dev").id() == 1
+    assert table.latest_snapshot().id == 2
+    assert table.latest_snapshot(branch="dev").id == 1
     assert table.list_snapshot_ids() == [1, 2]
     assert table.list_snapshot_ids(branch="dev") == [1]
-    assert [s.id() for s in table.list_snapshots(branch="dev")] == [1]
+    assert [s.id for s in table.list_snapshots(branch="dev")] == [1]
     snapshots = table.snapshots_by_id([2, 3, 1, 2], max_workers=2)
-    assert [s.id() if s else None for s in snapshots] == [2, None, 1, 2]
+    assert [s.id if s else None for s in snapshots] == [2, None, 1, 2]
     assert table.snapshots_by_id([2], branch="dev") == [None]
     assert table.snapshots_by_id([]) == []
     with pytest.raises(ValueError, match="max_workers"):
@@ -606,7 +613,7 @@ def test_stream_empty_checkpoint_is_recorded(tmp_path):
     assert _snapshot(table)["commitIdentifier"] == 1
     assert commit.filter_and_commit({3: [], 1: [], 2: []}) == 2
     assert _snapshot(table)["commitIdentifier"] == 3
-    assert table.latest_snapshot().id() == 3
+    assert table.latest_snapshot().id == 3
     assert _rows(table) == []
 
 
@@ -701,7 +708,7 @@ def test_prepared_message_pickle_keeps_partition_keys_and_callback_bounds(tmp_pa
     entry, = contexts[0].commit_entries
     assert entry.file.key_stats.fields == [key]
     assert (entry.file.min_key, entry.file.max_key) == (file.min_key, file.max_key)
-    assert table.data_file_paths([entry]) == [restored.bucket_path() + "/" + file.file_name]
+    assert entry.file.file_path == restored.bucket_path() + "/" + file.file_name
 
 
 def test_imported_partition_cannot_commit_to_an_unpartitioned_table(tmp_path):
@@ -802,12 +809,12 @@ def test_integer_partition_spec_accepts_java_unicode_digits(tmp_path):
 def test_partition_spec_validation_precedes_mutation(tmp_path, spec):
     table = _table(tmp_path, partitioned=True)
     _append(table, [1], [10])
-    snapshot_id = table.latest_snapshot().id()
+    snapshot_id = table.latest_snapshot().id
     with pytest.raises(ValueError):
         table.new_batch_write_builder().with_overwrite(spec)
     with pytest.raises(ValueError):
         table.new_batch_write_builder().new_commit().truncate_partitions([spec])
-    assert table.latest_snapshot().id() == snapshot_id
+    assert table.latest_snapshot().id == snapshot_id
     assert _rows(table) == [1]
 
 
@@ -834,7 +841,7 @@ def test_recovery_skips_file_check_for_committed_checkpoints(tmp_path):
     for path in tmp_path.rglob("data-*.parquet"):
         path.unlink()
     assert commit.filter_and_commit({1: messages}) == 0
-    assert table.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id == 1
 
 
 @pytest.mark.parametrize("operation", ["overwrite", "truncate"])
@@ -943,7 +950,7 @@ def test_commit_callback_bridge_preserves_error_and_publication(tmp_path, stream
 
     def callback(context):
         assert isinstance(context, pypaimon_rust.CommitCallbackContext)
-        assert context.snapshot.id() == 1
+        assert context.snapshot.id == 1
         assert context.identifier == (7 if stream else (2 ** 63 - 1))
         assert len(context.commit_entries) == 1
         entry = context.commit_entries[0]
@@ -965,7 +972,7 @@ def test_commit_callback_bridge_preserves_error_and_publication(tmp_path, stream
     assert raised.value is error
     assert len(seen) == 1
     assert _rows(table) == [1]
-    assert table.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id == 1
     commit.close()
 
 
@@ -980,14 +987,50 @@ def test_commit_context_and_pinned_mutation_plan(tmp_path):
     commit.commit(_prepare(builder, [1, 2], [10, 20]))
     commit.close()
     assert ids == [1]
-    plan = empty.new_scan().plan_all()
+    plan = empty.new_scan().plan(all_files=True)
     assert plan.snapshot() is None and plan.snapshot_id() is None and len(plan) == 0
     captured = table.new_read_builder().with_snapshot(table.latest_snapshot())
     builder = table.new_batch_write_builder()
     builder.new_commit().commit(_prepare(builder, [3], [30]))
-    plan = captured.new_scan().plan_all()
-    assert plan.snapshot().id() == plan.snapshot_id() == 1
+    plan = captured.new_scan().plan(all_files=True)
+    assert plan.snapshot().id == plan.snapshot_id() == 1
     assert len(plan) == 1
+
+
+@pytest.mark.parametrize("layout", ["partitioned", "external", "bucketed"])
+def test_commit_callback_resolves_overwrite_paths(tmp_path, layout):
+    options = {"bucket": "-1", "data-file.path-directory": "data"}
+    if layout == "external":
+        options = {"bucket": "-1", "data-file.external-paths": (tmp_path / "external").as_uri(),
+                   "data-file.external-paths.strategy": "round-robin"}
+    elif layout == "bucketed":
+        options["bucket"] = "2"
+        options["write-only"] = "true"
+    table = _table(tmp_path.as_uri(), partitioned=layout != "bucketed",
+                   primary_key=layout == "bucketed", options=options)
+    _append(table, [1, 2], [10, 20])
+    builder = table.new_batch_write_builder().with_overwrite()
+    contexts = []
+    commit = builder.new_commit()
+    commit.add_commit_callback(contexts.append)
+    commit.commit(_prepare(builder, [3, 4], [10, 20]))
+    commit.close()
+    context, = contexts
+    entries = context.commit_entries
+    if layout == "bucketed":
+        assert {entry.bucket for entry in entries} == {0, 1}
+    else:
+        assert sorted(entry.kind for entry in entries) == [0, 0, 1, 1]
+    for entry in entries:
+        path = entry.file.file_path
+        assert entry.partition_spec == dict(table.partition_spec(entry.partition))
+        if layout == "external":
+            assert path == entry.file.external_path
+        else:
+            assert path.startswith("file:/") and not path.startswith("file:///")
+            parent = table.bucket_path(entry.partition, entry.bucket)
+            assert "/data/" in parent
+            assert path == parent + "/" + entry.file.file_name
 
 
 def test_commit_callback_rejects_non_callable_before_publication(tmp_path):
@@ -1024,17 +1067,17 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
     context = contexts[0]
     assert isinstance(context, pypaimon_rust.CommitCallbackContext)
     assert isinstance(context.snapshot, pypaimon_rust.Snapshot)
-    assert context.snapshot.id() == 1
-    assert context.snapshot.schema_id() == 0
-    assert context.snapshot.commit_identifier() == context.identifier
-    assert context.snapshot.next_row_id() == 2
-    assert context.snapshot.properties() == {'source': 'typed-callback'}
+    assert context.snapshot.id == 1
+    assert context.snapshot.schema_id == 0
+    assert context.snapshot.commit_identifier == context.identifier
+    assert context.snapshot.next_row_id == 2
+    assert context.snapshot.properties == {'source': 'typed-callback'}
     if stream:
-        assert context.snapshot.commit_user() == 'callback-user'
+        assert context.snapshot.commit_user == 'callback-user'
     entry = context.commit_entries[0]
     file = entry.file
     assert entry.partition_spec == {}
-    assert file.file_path.endswith('/' + file.file_name)
+    assert file.file_path == table.bucket_path(entry.partition, entry.bucket) + "/" + file.file_name
     assert isinstance(entry.partition, bytes)
     assert file.row_count == 2
     assert file.file_size > 0
@@ -1058,10 +1101,10 @@ def test_public_commit_callback_retains_typed_core_context(tmp_path, stream):
         file.row_count = 99
     context.commit_entries.clear()
     file.extra_files.append('not-a-real-file')
-    context.snapshot.properties()['source'] = 'changed'
+    context.snapshot.properties['source'] = 'changed'
     assert len(context.commit_entries) == 1
     assert file.extra_files == []
-    assert context.snapshot.properties() == {'source': 'typed-callback'}
+    assert context.snapshot.properties == {'source': 'typed-callback'}
     assert _rows(table) == [1, 2]
 
 
@@ -1078,9 +1121,9 @@ def test_commit_prepared_snapshot_on_table_branch(tmp_path):
     assert branch.latest_snapshot() is None
     assert branch.commit_snapshot(None, snapshot)
     assert not branch.commit_snapshot(None, snapshot)
-    assert branch.latest_snapshot().id() == snapshot.id()
-    assert branch.commit_snapshot(snapshot.uuid(), following)
-    assert branch.latest_snapshot().id() == following.id()
+    assert branch.latest_snapshot().id == snapshot.id
+    assert branch.commit_snapshot(snapshot.uuid, following)
+    assert branch.latest_snapshot().id == following.id
     assert table.list_snapshot_ids() == [1, 2]
     historical = table.copy({"scan.snapshot-id": "1"})
     with pytest.raises(ValueError, match="historical"):
@@ -1101,7 +1144,7 @@ def test_prepared_snapshot_cannot_republish_expired_id(tmp_path):
     assert not table.commit_snapshot(None, expired)
     assert table.list_snapshot_ids() == [3]
     assert (directory / "LATEST").read_text().strip() == "3"
-    assert table.latest_snapshot().id() == 3
+    assert table.latest_snapshot().id == 3
     assert _rows(table) == [1, 2, 3]
 
 
@@ -1113,8 +1156,8 @@ def test_prepared_snapshot_requires_schema_on_target_branch(tmp_path):
     table.schema_manager().commit_changes(change)
     _append(table, [1], [2])
     snapshot = table.latest_snapshot()
-    assert snapshot.id() == 1
-    assert snapshot.schema_id() == 1
+    assert snapshot.id == 1
+    assert snapshot.schema_id == 1
     assert branch.schema_manager().list_all_ids() == [0]
 
     with pytest.raises(ValueError, match="Branch 'dev' does not contain schema 1"):
@@ -1152,3 +1195,93 @@ def test_prepared_snapshot_requires_writable_file_store(tmp_path, options, reaso
     view = table.copy_with_resolved_schema(json.dumps(schema))
     with pytest.raises(NotImplementedError, match=reason):
         view.commit_snapshot(None, table.latest_snapshot())
+
+
+def test_pickle_write_configuration(tmp_path):
+    table = _table(tmp_path, partitioned=True)
+    _append(table, [1, 2], [0, 1])
+    batch = table.new_batch_write_builder().with_commit_user("batch").with_overwrite({"pt": 1})
+    worker = pickle.loads(pickle.dumps(batch))
+    assert worker.commit_user() == "batch"
+    worker.new_commit().commit(_prepare(worker, [3], [1]))
+    assert _rows(table) == [1, 3]
+    stream = table.new_stream_write_builder().with_commit_user("stream")
+    assert pickle.loads(pickle.dumps(stream)).commit_user() == "stream"
+
+
+def test_fixed_builder_pickle_preserves_explicit_bucket_plan(tmp_path):
+    ctx = SQLContext()
+    ctx.register_catalog("paimon", {"warehouse": str(tmp_path)})
+    ctx.sql("CREATE SCHEMA paimon.db")
+    ctx.sql("""CREATE TABLE paimon.db.t (id INT, pt INT, PRIMARY KEY (id, pt))
+            PARTITIONED BY (pt) WITH ('bucket' = '-2', 'postpone.default-bucket-num' = '3')""")
+    table = PaimonCatalog({"warehouse": str(tmp_path)}).get_table("db.t")
+    builder = table.new_postpone_fixed_bucket_write_builder().with_commit_user("fixed")
+    plan = pa.record_batch([pa.array([1], type=pa.int32()), pa.array([7], type=pa.int32())],
+                           names=["pt", "total_buckets"])
+    builder.with_bucket_plan(plan)
+    worker = pickle.loads(pickle.dumps(builder))
+    assert worker.commit_user() == "fixed"
+    messages = _prepare(worker, [1], [1])
+    assert {message.total_buckets() for message in messages} == {7}
+    worker.new_commit().commit(messages)
+    assert _rows(table) == [1]
+
+
+def test_branch_scoped_managers_return_native_metadata(tmp_path):
+    from datetime import timedelta
+    from pypaimon_rust import Consumer, Snapshot, TableSchema, Tag
+
+    table = _table(tmp_path)
+    _append(table, [1], [0])
+    snapshots = table.snapshot_manager()
+    snapshot = snapshots.get_latest_snapshot()
+    assert snapshot.id == 1
+    assert snapshots.list_snapshot_ids() == [1]
+    assert snapshots.get_snapshots_batch([1, 2])[2] is None
+    assert snapshots.read_latest_file() == "1"
+    with table.new_snapshot_commit() as publisher:
+        assert not publisher.commit(None, snapshot)
+    tags = table.tag_manager()
+    tags.create_tag(snapshot, "one")
+    assert isinstance(snapshot, Snapshot)
+    assert isinstance(tags.get_or_throw("one"), Tag)
+    assert tags.get_or_throw("one").trim_to_snapshot() == snapshot
+    with pytest.raises(ValueError, match="sub-microsecond"):
+        tags.replace_tag(snapshot, "one", "1ns")
+    assert tags.get("one").tag_time_retained is None
+    tags.replace_tag(snapshot, "one", "1500 microseconds")
+    tag = table.get_tag("one")
+    assert tag.tag_time_retained == timedelta(microseconds=1500)
+    assert tag.to_dict()["tagTimeRetained"] == 0.0015
+    restored = pickle.loads(pickle.dumps(tag))
+    assert isinstance(restored, Tag)
+    assert restored.tag_create_time == tag.tag_create_time
+    assert restored.tag_time_retained == tag.tag_time_retained
+    assert restored.trim_to_snapshot() == snapshot
+    branches = table.branch_manager(pinned=True)
+    with pytest.raises(ValueError, match="branch head"):
+        branches.create_branch("dev")
+    with pytest.raises(ValueError, match="branch head"):
+        branches.fast_forward("dev")
+    branches.create_branch("dev", "one")
+    _append(table, [2], [1])
+    assert [s.id for s in snapshots.list_snapshots()] == [1, 2]
+    assert snapshots.copy_with_branch("dev").list_snapshots() == [snapshot]
+    schema = table.schema_manager()
+    assert isinstance(schema.latest(), TableSchema)
+    assert schema.copy_with_branch("dev").latest() == schema.get_schema(0)
+    consumers = table.consumer_manager()
+    consumers.with_branch("dev").reset_consumer("job", Consumer(2))
+    assert consumers.consumer("job") is None
+    dev = consumers.with_branch("dev")
+    assert dev.consumer("job") == Consumer(2)
+    assert dev.with_branch("dev").consumer("job").next_snapshot == 2
+    consumers.reset_consumer("job", Consumer(5))
+    assert dev.with_branch(None).consumer("job") == Consumer(5)
+    logs = table.changelog_manager()
+    logs.commit_changelog(snapshot, 1)
+    assert list(logs.changelogs()) == [snapshot]
+    assert logs.try_get_changelog(1) == snapshot
+    with pytest.raises(FileNotFoundError):
+        logs.try_get_changelog(2)
