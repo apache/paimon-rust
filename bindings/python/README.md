@@ -207,6 +207,21 @@ into contiguous row ranges. Configure `with_chunk_shuffle()` first to distribute
 whole shuffled chunks. Primary-key tables keep the default file or bucket
 sharding rules.
 
+Use `scan.with_slice(start_pos, end_pos)` for a half-open interval of append
+row positions. On data evolution tables, `scan.with_row_ranges([(10, 20)])`
+selects row IDs 10 through 20 inclusive. It also accepts Arrow int64 arrays
+and chunked arrays of individual IDs. An empty list selects no rows.
+Use `plan, stats = scan.scan_with_stats()` to capture counters for that plan.
+
+A reader accepts a plan or a list of splits. `read.to_arrow(plan)` collects
+a PyArrow table in split order. `read.to_arrow_batch_reader(plan)` streams
+batches in readiness order and can be used as a context manager.
+`read.to_iterator(plan)` yields tuples lazily. `read.to_pandas(plan)` and
+`read.to_duckdb(plan, "items")` use the installed pandas and DuckDB packages.
+PyPaimon supplies its own row conversion, Ray and Torch adapters and worker
+serialization through the optional builder context. Readers created by
+PyPaimon yield its row objects and support `to_ray` and `to_torch`.
+
 For physical file groups on a row-tracked table, start with an unlimited
 `plan(all_files=True)`. Each file covers `first_row_id` through
 `first_row_id + row_count - 1`, inclusive. Merge overlapping ranges across

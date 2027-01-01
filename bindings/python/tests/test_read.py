@@ -378,6 +378,47 @@ def _make_table_with_data(warehouse):
     return catalog.get_table("rdb.t")
 
 
+def test_scan_and_reader_convenience_methods(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder().with_projection(["id"])
+    scan, read = builder.new_scan(), builder.new_read()
+    assert scan.with_slice(1, 3) is scan
+    plan, stats = scan.scan_with_stats()
+    assert stats.final_splits == len(plan.splits())
+    assert scan.explain()[1]["native_planned"]
+    assert read.to_arrow(plan, parallelism=2).to_pydict() == {"id": [2, 3]}
+    assert list(read.to_iterator(plan.splits())) == [(2,), (3,)]
+    with read.to_arrow_batch_reader(plan.splits()) as batches:
+        assert batches.read_all().equals(read.to_arrow(plan))
+        assert batches.schema.equals(read.to_arrow([]).schema, check_metadata=True)
+    with pytest.raises(ValueError, match="blob_parallelism"):
+        read.to_arrow([], blob_parallelism=0)
+    with pytest.raises(ValueError):
+        scan.with_slice(3, 2)
+    assert read.to_arrow(scan.plan()).num_rows == 2
+
+
+def test_arrow_collection_propagates_missing_file_error(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    plan = builder.new_scan().plan()
+    next(tmp_path.rglob("*.parquet")).unlink()
+    # An exception raised during stream polling must stay a Python error.
+    with pytest.raises((OSError, RuntimeError, ValueError), match="parquet"):
+        builder.new_read().to_arrow(plan)
+
+
+def test_balanced_shards_and_python_integer_shuffle(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    read = builder.new_read()
+
+    def ids(scan):
+        return read.to_arrow(scan.plan())["id"].to_pylist()
+
+    assert ids(builder.new_scan().with_shard(0, 2, balanced=True)) == [1, 2]
+    seed = 2 ** 90 + 37
+    assert ids(builder.new_scan().with_chunk_shuffle(seed, 1)) == ids(
+        builder.new_scan().with_chunk_shuffle(str(seed), 1))
+
+
 def test_python_read_options_are_resolved_by_the_reader(tmp_path):
     table = _make_table_with_data(str(tmp_path))
     with pytest.raises(ValueError, match="latest-delta"):
@@ -1236,6 +1277,14 @@ def test_with_row_ranges():
         ctx.sql("""INSERT INTO paimon.rdb.de (id, name)
             VALUES (1, 'a'), (2, 'b'), (3, 'c')""")
         table = PaimonCatalog({"warehouse": warehouse}).get_table("rdb.de")
+        reader = table.new_read_builder().new_read()
+        scan = table.new_read_builder().new_scan()
+        ids = pa.chunked_array([[2, 0], [0]], type=pa.int64())
+        assert scan.with_row_ranges(ids) is scan
+        with pytest.raises(ValueError):
+            scan.with_row_ranges([(0, 1), (2, 1)])
+        assert reader.to_arrow(scan.plan())["id"].to_pylist() == [1, 3]
+        assert scan.with_row_ranges([]).plan().splits() == []
         builder = table.new_read_builder().with_row_ranges([(0, 1)])
         plan = builder.new_scan().plan()
         batches = builder.new_read().read(plan.splits())

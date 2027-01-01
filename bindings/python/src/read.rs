@@ -327,6 +327,7 @@ impl PyReadBuilder {
     /// scans resolve themselves.
     fn table_scan(&self) -> PyTableScan {
         PyTableScan {
+            context: None,
             update_read: self.update_read,
             full_scan: self.full_scan,
             table: Arc::clone(&self.table),
@@ -545,27 +546,7 @@ impl PyReadBuilder {
         py: Python<'py>,
         ranges: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let ranges = if ranges.hasattr("num_chunks")? {
-            // Routing also accepts narrower integers. Scans require int64,
-            // including for a ChunkedArray with no chunks.
-            use arrow::datatypes::DataType as ArrowType;
-            if ArrowType::from_pyarrow_bound(&ranges.getattr("type")?)? != ArrowType::Int64 {
-                return Err(PyTypeError::new_err(
-                    "Row-ID routing requires an Int64Array",
-                ));
-            }
-            let chunks =
-                crate::arrow_input::row_id_chunks(ranges, crate::arrow_input::RowIdInput::Arrow)?;
-            py.detach(|| row_id_ranges(&chunks))
-        } else if ranges.hasattr("__arrow_c_array__")? {
-            let ids = row_id_array(ranges)?;
-            if ids.null_count() != 0 {
-                return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
-            }
-            py.detach(|| row_id_ranges(&[ids]))
-        } else {
-            read_row_ranges(ranges.extract()?)?
-        };
+        let ranges = parse_row_ranges(py, ranges)?;
         slf.row_ranges = Some(ranges);
         Ok(slf)
     }
@@ -577,9 +558,12 @@ impl PyReadBuilder {
     }
 
     /// Raises if a time-travel selector resolves to no snapshot.
-    fn new_scan(&self, py: Python<'_>) -> PyResult<PyTableScan> {
+    #[pyo3(signature = (*, context=None))]
+    fn new_scan(&self, py: Python<'_>, context: Option<Py<PyAny>>) -> PyResult<PyTableScan> {
         self.ensure_time_travel_resolved(py)?;
-        Ok(self.table_scan())
+        let mut scan = self.table_scan();
+        scan.context = context;
+        Ok(scan)
     }
 
     /// Create a stateful Java-compatible stream scan. Its first plan resolves
@@ -625,7 +609,7 @@ impl PyReadBuilder {
                 "Update reads require a snapshot scan",
             ));
         }
-        let mut scan = self.new_scan(py)?;
+        let mut scan = self.new_scan(py, None)?;
         scan.incremental_scan = Some(PyIncrementalScan {
             start_snapshot_id,
             end_snapshot_id,
@@ -637,8 +621,15 @@ impl PyReadBuilder {
         Ok(scan)
     }
 
-    fn new_read(&self) -> PyTableRead {
+    #[pyo3(signature = (*, context=None, columns=None))]
+    fn new_read(
+        &self,
+        context: Option<Py<PyAny>>,
+        columns: Option<Vec<(String, Vec<String>)>>,
+    ) -> PyTableRead {
         PyTableRead {
+            context,
+            columns,
             raw_projection: Mutex::new(None),
             update_read: self.update_read,
             full_scan: self.full_scan,
@@ -659,6 +650,8 @@ type PySplitMinMax<'py> = Vec<Option<(Bound<'py, PyAny>, Bound<'py, PyAny>)>>;
 
 #[pyclass(name = "TableScan", module = "pypaimon_rust")]
 pub struct PyTableScan {
+    // Optional integration metadata for Python result types and worker reconstruction.
+    context: Option<Py<PyAny>>,
     update_read: bool,
     full_scan: bool,
     snapshot: Option<ReadSnapshot>,
@@ -727,7 +720,13 @@ impl PyTableScan {
         if let Some(chunk_shuffle) = &self.chunk_shuffle {
             scan = scan
                 .with_chunk_shuffle(&chunk_shuffle.seed, chunk_shuffle.chunk_size)
-                .map_err(to_py_err)?;
+                .map_err(|error| {
+                    if self.context.is_some() {
+                        PyValueError::new_err(error.to_string())
+                    } else {
+                        to_py_err(error)
+                    }
+                })?;
         }
         match self.shard {
             Some(PyShard::Standard(index, count)) => scan.with_shard(index, count),
@@ -781,7 +780,11 @@ impl PyTableScan {
         apply_read_config(
             &mut builder,
             PyReadProjection {
-                columns: &self.projection,
+                columns: if self.chunk_shuffle.is_some() && self.context.is_some() {
+                    &None
+                } else {
+                    &self.projection
+                },
                 read_type: &self.read_type,
             },
             self.limit,
@@ -1063,9 +1066,27 @@ impl PyTableScan {
     /// Supply an evaluated selection; validation and authorization stay in core.
     fn with_global_index_result<'py>(
         mut slf: PyRefMut<'py, Self>,
-        result: PyRef<'py, PyGlobalIndexResult>,
+        result: &Bound<'py, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let result = result.current(None)?.into_owned();
+        if slf.row_ranges.is_some() {
+            return Err(PyValueError::new_err(
+                "with_global_index_result and with_row_ranges are mutually exclusive",
+            ));
+        }
+        let converted;
+        let result = match &slf.context {
+            Some(context) if !result.is_instance_of::<PyGlobalIndexResult>() => {
+                converted = context
+                    .bind(slf.py())
+                    .call_method1("index_result", (result,))?;
+                &converted
+            }
+            _ => result,
+        };
+        let result = result
+            .extract::<PyRef<'_, PyGlobalIndexResult>>()?
+            .current(None)?
+            .into_owned();
         if let Some(incremental) = slf.incremental_scan {
             slf.core_incremental_scan(
                 incremental.start_snapshot_id,
@@ -1099,43 +1120,245 @@ impl PyTableScan {
     /// Deterministically shuffle fixed-live-row chunks. `seed` is a decimal
     /// Python integer string so arbitrarily large seeds retain Python's
     /// `random.Random` semantics.
-    fn with_chunk_shuffle(
-        mut slf: PyRefMut<'_, Self>,
-        seed: String,
-        chunk_size: u64,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        // Validate every combination immediately, not only when plan() runs.
-        slf.core_scan()?
-            .with_chunk_shuffle(&seed, chunk_size)
-            .map_err(to_py_err)?;
+    fn with_chunk_shuffle<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        seed: &Bound<'_, PyAny>,
+        chunk_size: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let seed = if seed.is_instance_of::<pyo3::types::PyInt>() {
+            seed.str()?.to_string()
+        } else if slf.context.is_none() {
+            seed.extract::<String>()?
+        } else {
+            return Err(PyValueError::new_err("chunk_shuffle seed must be an int"));
+        };
+        let chunk_size = chunk_size
+            .extract::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| {
+                PyValueError::new_err("chunk_shuffle chunk_size must be a positive int")
+            })?;
+        if slf.context.is_none() {
+            slf.core_scan()?
+                .with_chunk_shuffle(&seed, chunk_size)
+                .map_err(to_py_err)?;
+        }
+        // Shuffling distributes whole chunks, even if the shard was set first.
+        if let Some(PyShard::RowPosition(i, n)) = slf.shard {
+            slf.shard = Some(PyShard::Standard(i as usize, n as usize));
+        }
         slf.chunk_shuffle = Some(PyChunkShuffle { seed, chunk_size });
         Ok(slf)
     }
 
     /// Select a file or bucket shard. With balanced=True, append tables use
     /// contiguous row positions. Shuffled scans always distribute whole chunks.
-    #[pyo3(signature = (index, count, *, balanced=false))]
-    fn with_shard(
-        mut slf: PyRefMut<'_, Self>,
-        index: usize,
-        count: usize,
-        balanced: bool,
-    ) -> PyResult<PyRefMut<'_, Self>> {
-        let scan = slf.core_scan()?;
-        let shard = if balanced
+    #[pyo3(signature = (index, count, *, balanced=None))]
+    fn with_shard<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        index: &Bound<'_, PyAny>,
+        count: &Bound<'_, PyAny>,
+        balanced: Option<bool>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let count = count.extract::<usize>().ok().filter(|n| *n > 0)
+            .ok_or_else(|| PyValueError::new_err("shard count must be positive (number_of_para_subtasks must be a positive integer)"))?;
+        let index = index.extract::<usize>().map_err(|_| {
+            PyValueError::new_err("idx_of_this_subtask must be a non-negative integer")
+        })?;
+        if index >= count {
+            return Err(PyValueError::new_err("shard index out of range: idx_of_this_subtask must be less than number_of_para_subtasks"));
+        }
+        if slf.context.is_some() && slf.row_position_slice.is_some() {
+            return Err(PyValueError::new_err(
+                "with_shard and with_slice cannot be used simultaneously",
+            ));
+        }
+        let shard = if balanced.unwrap_or(slf.context.is_some())
             && slf.chunk_shuffle.is_none()
             && slf.table.schema().primary_keys().is_empty()
         {
             let (index, count) = (index as u64, count as u64);
-            scan.with_row_position_shard(index, count)
-                .map_err(to_py_err)?;
             PyShard::RowPosition(index, count)
         } else {
-            scan.with_shard(index, count).map_err(to_py_err)?;
             PyShard::Standard(index, count)
         };
+        if slf.context.is_none() {
+            let scan = slf.core_scan()?;
+            match shard {
+                PyShard::Standard(i, n) => scan.with_shard(i, n),
+                PyShard::RowPosition(i, n) => scan.with_row_position_shard(i, n),
+            }
+            .map_err(to_py_err)?;
+        }
         slf.shard = Some(shard);
         Ok(slf)
+    }
+
+    /// Restrict a data evolution scan to inclusive row ID ranges or Arrow int64 IDs.
+    fn with_row_ranges<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        row_ranges: &Bound<'py, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        if !slf.table.schema().core_options().data_evolution_enabled() {
+            return Err(PyValueError::new_err(
+                "Row ranges are only supported for data evolution tables",
+            ));
+        }
+        if row_ranges.is_none() {
+            return Err(PyValueError::new_err("row_ranges cannot be None"));
+        }
+        if slf.global_index_result.is_some() {
+            return Err(PyValueError::new_err(
+                "with_row_ranges and with_global_index_result are mutually exclusive",
+            ));
+        }
+        let ranges = parse_row_ranges(slf.py(), row_ranges)?;
+        slf.row_ranges = Some(ranges);
+        Ok(slf)
+    }
+
+    /// Select a half-open range of append-table positions.
+    fn with_slice<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        start_pos: &Bound<'_, PyAny>,
+        end_pos: &Bound<'_, PyAny>,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        let bounds = start_pos
+            .extract::<u64>()
+            .ok()
+            .zip(end_pos.extract::<u64>().ok())
+            .filter(|(start, end)| start < end)
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "start_pos must be non-negative and less than end_pos; both must be integers",
+                )
+            })?;
+        if !slf.table.schema().primary_keys().is_empty() {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "Primary key tables do not support with_slice(); use with_shard instead",
+            ));
+        }
+        if slf.shard.is_some() {
+            return Err(PyValueError::new_err(
+                "with_shard and with_slice cannot be used simultaneously",
+            ));
+        }
+        slf.row_position_slice = Some(bounds);
+        Ok(slf)
+    }
+
+    fn group_by_bucket(&self, py: Python<'_>) -> PyResult<HashMap<i32, PyPlan>> {
+        self.plan(py, false)?.group_by_bucket(py)
+    }
+
+    fn group_by_range(
+        &self,
+        py: Python<'_>,
+        other: &Self,
+        key: &str,
+        other_key: &str,
+        count: Option<usize>,
+        maximum: usize,
+    ) -> PyResult<Vec<PyRangeGroup>> {
+        let left = self.plan(py, false)?;
+        let right = other.plan(py, false)?;
+        let (l, r) = (left.inner.splits().len(), right.inner.splits().len());
+        if l == 0 || r == 0 {
+            return Ok(Vec::new());
+        }
+        left.group_by_range(
+            py,
+            &right,
+            key,
+            other_key,
+            maximum.min(count.filter(|n| *n != 0).unwrap_or(l.max(r))),
+        )
+    }
+
+    fn scan_with_stats(&self, py: Python<'_>) -> PyResult<(PyPlan, Py<PyAny>)> {
+        let plan = self.plan(py, false)?;
+        let stats = Py::new(py, plan.stats())?;
+        let stats = match &self.context {
+            Some(context) => context
+                .bind(py)
+                .call_method1("scan_stats", (stats,))?
+                .unbind(),
+            None => stats.into_any(),
+        };
+        Ok((plan, stats))
+    }
+
+    fn explain(&self, py: Python<'_>) -> PyResult<(PyPlan, Py<PyAny>)> {
+        let plan = self.plan(py, false)?;
+        let summary = Py::new(py, plan.summary(py)?)?
+            .bind(py)
+            .call_method0("to_dict")?;
+        summary.set_item("native_planned", true)?;
+        summary.set_item("planning_counters", plan.stats().to_dict(py)?)?;
+        Ok((plan, summary.unbind()))
+    }
+
+    #[getter]
+    fn table(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.context
+            .as_ref()
+            .ok_or_else(|| PyTypeError::new_err("No Python table context"))?
+            .getattr(py, "table")
+    }
+
+    #[getter]
+    fn update_read(&self) -> bool {
+        self.update_read
+    }
+
+    #[getter]
+    fn shard(&self) -> Option<(usize, usize)> {
+        self.shard.map(|s| match s {
+            PyShard::Standard(i, n) => (i, n),
+            PyShard::RowPosition(i, n) => (i as usize, n as usize),
+        })
+    }
+
+    #[getter]
+    fn row_slice(&self) -> Option<(u64, u64)> {
+        self.row_position_slice
+    }
+
+    #[getter]
+    fn row_ranges(&self) -> Option<Vec<(i64, i64)>> {
+        self.row_ranges
+            .as_ref()
+            .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.context)
+    }
+    fn __clear__(&mut self) {
+        self.context = None;
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| PyTypeError::new_err("Scan has no worker context"))?;
+        let shuffle = self.chunk_shuffle.as_ref().map(|c| (&c.seed, c.chunk_size));
+        let result = self
+            .global_index_result
+            .clone()
+            .map(PyGlobalIndexResult::new);
+        context.bind(py).call_method1(
+            "reduce_scan",
+            (
+                self.row_ranges(),
+                result,
+                shuffle,
+                self.shard(),
+                self.row_slice(),
+            ),
+        )
     }
 
     /// Plan a read. With all_files=True, include level-zero files, pending buckets
@@ -1293,6 +1516,8 @@ impl PyScanStats {
 
 #[pyclass(name = "TableRead", module = "pypaimon_rust")]
 pub struct PyTableRead {
+    context: Option<Py<PyAny>>,
+    columns: Option<Vec<(String, Vec<String>)>>,
     raw_projection: Mutex<Option<paimon::table::internal::RawFileProjection>>,
     full_scan: bool,
     snapshot: Option<ReadSnapshot>,
@@ -1468,8 +1693,285 @@ impl PyTableRead {
     }
 }
 
+fn workers(name: &str, value: Option<isize>) -> PyResult<Option<usize>> {
+    match value {
+        Some(n) if n < 1 => Err(PyValueError::new_err(format!(
+            "{name} must be >= 1, got {n}"
+        ))),
+        _ => Ok(value.map(|n| n as usize)),
+    }
+}
+
+fn collect_arrow(py: Python<'_>, reader: PyRecordBatchReader) -> PyResult<Bound<'_, PyAny>> {
+    // Consume directly so PyErr stays in PyO3. PyArrow can poll a C stream
+    // without the GIL, where formatting a Python exception is unsafe.
+    let schema = reader.schema.to_pyarrow(py)?;
+    let batches = pyo3::types::PyList::empty(py);
+    while let Some(batch) = reader.next_batch(py)? {
+        batches.append(batch)?;
+    }
+    py.import("pyarrow")?
+        .getattr("Table")?
+        .call_method1("from_batches", (batches, schema))
+}
+
+impl PyTableRead {
+    fn options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.context
+            .as_ref()
+            .map(|c| c.bind(py).clone())
+            .ok_or_else(|| PyTypeError::new_err("This operation requires a Python table context"))
+    }
+
+    fn project_output(&self, reader: &mut PyRecordBatchReader, internal: bool) -> PyResult<()> {
+        let kind = if internal {
+            Some("rowkind")
+        } else if self.include_row_kind {
+            Some("_row_kind")
+        } else {
+            None
+        };
+        if self.columns.is_none() && (internal || kind.is_none()) {
+            return Ok(());
+        }
+        let mut columns = self.columns.clone().unwrap_or_else(|| {
+            reader
+                .schema
+                .fields()
+                .iter()
+                .skip(1)
+                .map(|f| (f.name().clone(), vec![f.name().clone()]))
+                .collect()
+        });
+        if let Some(kind) = kind {
+            columns.insert(0, (kind.to_owned(), vec!["rowkind".to_owned()]));
+        }
+        reader.project_columns(columns)
+    }
+
+    fn batches(
+        &self,
+        py: Python<'_>,
+        splits: &Bound<'_, PyAny>,
+        parallelism: Option<isize>,
+        blob_parallelism: Option<isize>,
+        ordered: bool,
+        internal: bool,
+    ) -> PyResult<PyRecordBatchReader> {
+        let workers_count = workers("parallelism", parallelism)?;
+        let blob_workers = workers("blob_parallelism", blob_parallelism)?;
+        let adapted;
+        let splits = match &self.context {
+            Some(context) if !splits.is_instance_of::<PyPlan>() => {
+                adapted = context.bind(py).call_method1("read_splits", (splits,))?;
+                &adapted
+            }
+            _ => splits,
+        };
+        let mut reader = self.read_arrow(
+            py,
+            splits,
+            workers_count,
+            ordered,
+            blob_workers,
+            Some(internal || self.include_row_kind),
+        )?;
+        self.project_output(&mut reader, internal)?;
+        Ok(reader)
+    }
+}
+
 #[pymethods]
 impl PyTableRead {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.context)
+    }
+    fn __clear__(&mut self) {
+        self.context = None;
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.options(py)?.call_method0("reduce_read")
+    }
+
+    #[getter]
+    fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+    #[getter]
+    fn include_row_kind(&self) -> bool {
+        self.include_row_kind
+    }
+    #[getter]
+    fn update_read(&self) -> bool {
+        self.update_read
+    }
+
+    #[getter]
+    fn table<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.options(py)?.getattr("table")
+    }
+    #[getter]
+    fn predicate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.options(py)?.getattr("predicate")
+    }
+    #[getter]
+    fn read_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.options(py)?.getattr("read_type")
+    }
+    #[getter]
+    fn output_projection<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.options(py)?.getattr("output_projection")
+    }
+
+    /// Stream batches in readiness order, without collecting the plan.
+    #[pyo3(signature = (splits, blob_parallelism=None, parallelism=None))]
+    fn to_arrow_batch_reader<'py>(
+        &self,
+        py: Python<'py>,
+        splits: &Bound<'py, PyAny>,
+        blob_parallelism: Option<isize>,
+        parallelism: Option<isize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let reader = self.batches(py, splits, parallelism, blob_parallelism, false, false)?;
+        py.import("pyarrow")?
+            .getattr("RecordBatchReader")?
+            .call_method1("from_stream", (reader,))
+    }
+
+    #[pyo3(signature = (splits, blob_parallelism=None, parallelism=None))]
+    fn _to_managed_arrow_batch_reader<'py>(
+        &self,
+        py: Python<'py>,
+        splits: &Bound<'py, PyAny>,
+        blob_parallelism: Option<isize>,
+        parallelism: Option<isize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.to_arrow_batch_reader(py, splits, blob_parallelism, parallelism)
+    }
+
+    /// Materialize a plan or a split list in the supplied order.
+    #[pyo3(signature = (splits, parallelism=None, blob_parallelism=None))]
+    fn to_arrow<'py>(
+        &self,
+        py: Python<'py>,
+        splits: &Bound<'py, PyAny>,
+        parallelism: Option<isize>,
+        blob_parallelism: Option<isize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let reader = self.batches(py, splits, parallelism, blob_parallelism, true, false)?;
+        collect_arrow(py, reader)
+    }
+
+    #[pyo3(signature = (splits, parallelism=None))]
+    fn to_pandas<'py>(
+        &self,
+        py: Python<'py>,
+        splits: &Bound<'py, PyAny>,
+        parallelism: Option<isize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.to_arrow(py, splits, parallelism, None)?
+            .call_method0("to_pandas")
+    }
+
+    #[pyo3(signature = (splits, table_name, connection=None, parallelism=None))]
+    fn to_duckdb<'py>(
+        &self,
+        py: Python<'py>,
+        splits: &Bound<'py, PyAny>,
+        table_name: &str,
+        connection: Option<Bound<'py, PyAny>>,
+        parallelism: Option<isize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let connection = match connection {
+            Some(connection) => connection,
+            None => py.import("duckdb")?.call_method0("connect")?,
+        };
+        connection.call_method1(
+            "register",
+            (table_name, self.to_arrow(py, splits, parallelism, None)?),
+        )?;
+        Ok(connection)
+    }
+
+    /// Iterate lazily, retaining the physical row kind for row adapters.
+    #[pyo3(signature = (splits, *, parallelism=1))]
+    fn to_iterator<'py>(
+        slf: &Bound<'py, Self>,
+        splits: &Bound<'py, PyAny>,
+        parallelism: isize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let py = slf.py();
+        let options = slf.try_borrow()?.context.as_ref().map(|c| c.clone_ref(py));
+        py.import("pypaimon_rust.reading")?
+            .call_method1("rows", (slf, splits, parallelism, options))
+    }
+
+    fn _row_batches(
+        &self,
+        py: Python<'_>,
+        splits: &Bound<'_, PyAny>,
+        parallelism: isize,
+    ) -> PyResult<PyRecordBatchReader> {
+        self.batches(
+            py,
+            splits,
+            Some(parallelism),
+            Some(1),
+            true,
+            self.context.is_some(),
+        )
+    }
+
+    fn _output_arrow_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.options(py)?.call_method0("output_schema")
+    }
+
+    #[pyo3(signature = (plan, row_ids, *, blob_parallelism=None))]
+    fn _read_row_ids<'py>(
+        &self,
+        py: Python<'py>,
+        plan: &PyPlan,
+        row_ids: &Bound<'py, PyAny>,
+        blob_parallelism: Option<isize>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let workers = workers("blob_parallelism", blob_parallelism)?;
+        let ids = self.options(py)?.call_method1("row_ids", (row_ids,))?;
+        let mut reader = self.read_row_ids(py, plan, &ids, None, workers)?;
+        self.project_output(&mut reader, false)?;
+        collect_arrow(py, reader)
+    }
+
+    /// Build a dataset with the caller's Torch adapter, passing this reader unchanged.
+    #[pyo3(signature = (splits, *args, **kwargs))]
+    fn to_torch<'py>(
+        slf: &Bound<'py, Self>,
+        splits: &Bound<'py, PyAny>,
+        args: &Bound<'py, pyo3::types::PyTuple>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let context = slf.try_borrow()?.options(slf.py())?;
+        let args = pyo3::types::PyTuple::new(
+            slf.py(),
+            [slf.as_any().clone(), splits.clone()]
+                .into_iter()
+                .chain(args.iter())
+                .collect::<Vec<_>>(),
+        )?;
+        context.call_method("torch", args, kwargs)
+    }
+
+    #[pyo3(signature = (splits, **kwargs))]
+    fn to_ray<'py>(
+        slf: &Bound<'py, Self>,
+        splits: &Bound<'py, PyAny>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        slf.try_borrow()?
+            .options(slf.py())?
+            .call_method("ray", (slf, splits), kwargs)
+    }
+
     /// Complete files for an external reader that binds columns by name.
     /// Cache schema compatibility for this projection, never the split decision.
     fn raw_files(&self, split: &PySplit) -> PyResult<Option<Vec<PySplitFile>>> {
@@ -2219,13 +2721,56 @@ fn row_id_positions<T: Copy>(
 
 // Read ranges can extend past either file boundary. Search inputs have
 // stricter requirements because they reference actual row IDs.
+fn parse_row_ranges(py: Python<'_>, ranges: &Bound<'_, PyAny>) -> PyResult<Vec<RowRange>> {
+    let ranges = if ranges.hasattr("num_chunks")? {
+        // Routing also accepts narrower integers. Scans require int64,
+        // including for a ChunkedArray with no chunks.
+        use arrow::datatypes::DataType as ArrowType;
+        if ArrowType::from_pyarrow_bound(&ranges.getattr("type")?)? != ArrowType::Int64 {
+            return Err(PyTypeError::new_err(
+                "Row-ID routing requires an Int64Array",
+            ));
+        }
+        let chunks =
+            crate::arrow_input::row_id_chunks(ranges, crate::arrow_input::RowIdInput::Arrow)?;
+        py.detach(|| row_id_ranges(&chunks))
+    } else if ranges.hasattr("__arrow_c_array__")? {
+        let ids = row_id_array(ranges)?;
+        if ids.null_count() != 0 {
+            return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
+        }
+        py.detach(|| row_id_ranges(&[ids]))
+    } else {
+        let pairs = ranges
+            .try_iter()?
+            .map(|value| {
+                let value = value?;
+                if value.hasattr("from_")? {
+                    Ok((
+                        value.getattr("from_")?.extract()?,
+                        value.getattr("to")?.extract()?,
+                    ))
+                } else {
+                    let pair = value.extract::<Vec<i64>>()?;
+                    match pair.as_slice() {
+                        [start, end] => Ok((*start, *end)),
+                        _ => Err(PyValueError::new_err("Expected pairs of row IDs")),
+                    }
+                }
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        read_row_ranges(pairs)?
+    };
+    Ok(ranges)
+}
+
 pub(crate) fn read_row_ranges(ranges: Vec<(i64, i64)>) -> PyResult<Vec<RowRange>> {
     ranges
         .into_iter()
         .map(|(from, to)| {
             if from > to {
                 return Err(PyValueError::new_err(format!(
-                    "row range start {from} exceeds end {to}"
+                    "Invalid range: row range start {from} exceeds end {to}"
                 )));
             }
             Ok(RowRange::new(from, to))
@@ -3410,7 +3955,7 @@ assert reference() is None
                 TableSchema::new(0, &schema),
                 None,
             ));
-            let read = Py::new(py, PyReadBuilder::new(table).new_read()).unwrap();
+            let read = Py::new(py, PyReadBuilder::new(table).new_read(None, None)).unwrap();
             for method in ["read", "read_arrow"] {
                 for ordered in [false, true] {
                     let kwargs = PyDict::new(py);
