@@ -19,7 +19,7 @@ mod common;
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, StringArray};
+use arrow_array::{Array, ArrayRef, Int32Array, Int8Array, RecordBatch, StringArray};
 use futures::TryStreamExt;
 use paimon::spec::{DataType, Datum, IntType, PredicateBuilder, Schema, TableSchema, VarCharType};
 use paimon::table::{CommitMessage, Table, TableCommit};
@@ -210,6 +210,40 @@ async fn dv_merge_engines_fold_inputs_and_restore_across_commits() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn dv_merge_engines_restart_after_removing_delete() {
+    for engine in ["partial-update", "aggregation"] {
+        let table =
+            table(engine, "1", false)
+                .await
+                .copy_with_options(std::collections::HashMap::from([
+                    (format!("{engine}.remove-record-on-delete"), "true".into()),
+                    ("deletion-vectors.merge-on-read".into(), "true".into()),
+                ]));
+        write(
+            &table,
+            vec![batch(vec![1], vec![Some(10)], vec![Some("old")])],
+            1,
+        )
+        .await;
+        let delete = batch(vec![1], vec![Some(10)], vec![Some("old")]);
+        let delete = RecordBatch::try_from_iter(
+            ["id", "value", "text"]
+                .into_iter()
+                .zip(delete.columns().iter().cloned())
+                .chain([(
+                    "_VALUE_KIND",
+                    Arc::new(Int8Array::from(vec![3])) as ArrayRef,
+                )]),
+        )
+        .unwrap();
+        write(&table, vec![delete], 2).await;
+        assert!(rows(&table).await.is_empty(), "{engine}");
+        write(&table, vec![batch(vec![1], vec![Some(3)], vec![None])], 3).await;
+        assert_eq!(rows(&table).await, vec![(1, Some(3), None)], "{engine}");
     }
 }
 

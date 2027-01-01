@@ -377,6 +377,70 @@ async fn aggregation_restarts_after_removing_delete() {
 }
 
 #[tokio::test]
+async fn null_retract_keeps_the_accumulator() {
+    for function in ["sum", "product", "last_non_null_value"] {
+        for kind in [1, 3] {
+            let table = partial(&[
+                ("merge-engine", "aggregation"),
+                ("fields.value.aggregate-function", function),
+            ])
+            .await;
+            write_batch(&table, &update(None, Some(10), None, 0)).await;
+            write_batch(&table, &update(None, None, None, kind)).await;
+            let expected = vec![(None, Some(10), None)];
+            assert_eq!(state(&table).await, expected, "{function} {kind}");
+            compact(&table).await;
+            assert_eq!(state(&table).await, expected, "{function} {kind}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn aggregation_update_pair_replaces_last_values_across_commits() {
+    for function in ["last_value", "last_non_null_value"] {
+        let table = partial(&[
+            ("merge-engine", "aggregation"),
+            ("aggregation.remove-record-on-delete", "true"),
+            ("fields.value.aggregate-function", function),
+            ("fields.other.aggregate-function", function),
+        ])
+        .await;
+        write_batch(&table, &update(None, Some(2), Some(2), 0)).await;
+        write_batch(&table, &update(None, Some(2), Some(2), 1)).await;
+        assert_eq!(state(&table).await, vec![(None, None, None)], "{function}");
+        write_batch(&table, &update(None, Some(2), Some(3), 2)).await;
+        assert_eq!(
+            state(&table).await,
+            vec![(None, Some(2), Some(3))],
+            "{function}"
+        );
+        write_batch(&table, &update(None, Some(2), Some(3), 3)).await;
+        assert!(state(&table).await.is_empty(), "{function}");
+        write_batch(&table, &update(None, None, Some(4), 0)).await;
+        assert_eq!(
+            state(&table).await,
+            vec![(None, None, Some(4))],
+            "{function}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sequence_group_sum_retracts_an_older_delete() {
+    let table = partial(&[
+        ("fields.version.sequence-group", "value"),
+        ("fields.value.aggregate-function", "sum"),
+    ])
+    .await;
+    write_batch(&table, &update(Some(1), Some(10), None, 0)).await;
+    write_batch(&table, &update(Some(3), Some(5), None, 0)).await;
+    write_batch(&table, &update(Some(2), Some(10), None, 3)).await;
+    assert_eq!(state(&table).await, vec![(Some(3), Some(5), None)]);
+    compact(&table).await;
+    assert_eq!(state(&table).await, vec![(Some(3), Some(5), None)]);
+}
+
+#[tokio::test]
 async fn first_row_legacy_retract_is_rejected_or_ignored_without_leaking_files() {
     for ignore in [false, true] {
         let table = table(&[
