@@ -71,9 +71,7 @@ impl PyShardTableUpdator {
         let Output::PyArrow(projection) = &mut self.output else {
             return Ok(Py::new(py, reader)?.into_any());
         };
-        if let Some(columns) = projection.take() {
-            reader.project_columns(columns)?;
-        }
+        reader.apply_projection(projection.take(), None)?;
         py.import("pyarrow")?
             .getattr("RecordBatchReader")?
             .call_method1("from_stream", (reader,))

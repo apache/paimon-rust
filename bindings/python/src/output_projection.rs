@@ -20,7 +20,7 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::compute::{is_null, nullif, take};
-use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -74,7 +74,7 @@ enum Step {
     MapKey(String),
 }
 
-fn resolve<'a>(fields: &'a Fields, name: &str) -> Result<(usize, &'a Field), ArrowError> {
+fn resolve<'a>(fields: &'a [FieldRef], name: &str) -> Result<(usize, &'a Field), ArrowError> {
     let mut matches = fields.iter().enumerate().filter(|(_, f)| f.name() == name);
     let (index, field) = matches
         .next()
@@ -90,15 +90,23 @@ impl OutputProjection {
     pub(crate) fn new(
         schema: &Schema,
         columns: Vec<(String, Vec<String>)>,
+        row_kind_name: Option<&str>,
     ) -> Result<Self, ArrowError> {
-        let mut fields = Vec::with_capacity(columns.len());
-        let mut paths = Vec::with_capacity(columns.len());
+        // A data field can also be named rowkind. Keep the leading transport
+        // field outside the namespace used to resolve the projection.
+        let offset = usize::from(row_kind_name.is_some());
+        let mut fields = Vec::with_capacity(columns.len() + offset);
+        let mut paths = Vec::with_capacity(columns.len() + offset);
+        if let Some(name) = row_kind_name {
+            fields.push(schema.field(0).clone().with_name(name));
+            paths.push((0, Vec::new()));
+        }
         for (alias, path) in columns {
             let mut names = path.into_iter();
             let first = names
                 .next()
                 .ok_or_else(|| ArrowError::SchemaError("Empty column path".into()))?;
-            let (index, mut field) = resolve(schema.fields(), &first)?;
+            let (index, mut field) = resolve(&schema.fields()[offset..], &first)?;
             let mut nullable = field.is_nullable();
             let mut steps = Vec::with_capacity(names.len());
             for name in names {
@@ -125,7 +133,7 @@ impl OutputProjection {
                 nullable |= field.is_nullable();
             }
             fields.push(field.clone().with_name(alias).with_nullable(nullable));
-            paths.push((index, steps));
+            paths.push((index + offset, steps));
         }
         Ok(Self {
             schema: Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
@@ -203,7 +211,7 @@ mod tests {
             true,
         )]);
         let columns = vec![("alias".into(), vec!["record".into(), "value".into()])];
-        let result = OutputProjection::new(&schema, columns);
+        let result = OutputProjection::new(&schema, columns, None);
         assert!(
             matches!(result, Err(ArrowError::SchemaError(message)) if message.contains("Ambiguous column value"))
         );

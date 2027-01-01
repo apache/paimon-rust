@@ -671,11 +671,8 @@ pub struct PyTableScan {
     balanced_shards: bool,
 }
 
-#[derive(Clone, Copy)]
-enum PyShard {
-    Standard(usize, usize),
-    RowPosition(u64, u64),
-}
+// (index, count, balanced) as requested by the caller and restored on workers.
+type PyShard = (usize, usize, bool);
 
 #[derive(Clone)]
 struct PyChunkShuffle {
@@ -732,8 +729,10 @@ impl PyTableScan {
                 .map_err(|error| PyValueError::new_err(error.to_string()))?;
         }
         match shard {
-            Some(PyShard::Standard(index, count)) => scan.with_shard(index, count),
-            Some(PyShard::RowPosition(index, count)) => scan.with_row_position_shard(index, count),
+            Some((index, count, true)) if shuffle.is_none() => {
+                scan.with_row_position_shard(index as u64, count as u64)
+            }
+            Some((index, count, _)) => scan.with_shard(index, count),
             None => Ok(scan),
         }
         .map_err(to_py_err)
@@ -741,11 +740,13 @@ impl PyTableScan {
 
     fn core_incremental_scan(
         &self,
-        start: i64,
-        end: i64,
-        mode: IncrementalScanMode,
+        range: PyIncrementalScan,
     ) -> PyResult<paimon::table::IncrementalScan<'_>> {
-        let mut scan = self.read_builder()?.new_incremental_scan(mode, start, end);
+        let mut scan = self.read_builder()?.new_incremental_scan(
+            range.mode,
+            range.start_snapshot_id,
+            range.end_snapshot_id,
+        );
         if let Some(result) = &self.global_index_result {
             scan = scan
                 .with_global_index_result(result.clone())
@@ -756,14 +757,17 @@ impl PyTableScan {
                 .with_row_position_slice(start, end)
                 .map_err(to_py_err)?;
         }
-        if let Some(chunk_shuffle) = &self.chunk_shuffle {
+        let shuffle = self.chunk_shuffle.as_ref();
+        if let Some(chunk_shuffle) = shuffle {
             scan = scan
                 .with_chunk_shuffle(&chunk_shuffle.seed, chunk_shuffle.chunk_size)
                 .map_err(to_py_err)?;
         }
         match self.shard {
-            Some(PyShard::Standard(index, count)) => scan.with_shard(index, count),
-            Some(PyShard::RowPosition(index, count)) => scan.with_row_position_shard(index, count),
+            Some((index, count, true)) if shuffle.is_none() => {
+                scan.with_row_position_shard(index as u64, count as u64)
+            }
+            Some((index, count, _)) => scan.with_shard(index, count),
             None => Ok(scan),
         }
         .map_err(to_py_err)
@@ -1068,13 +1072,9 @@ impl PyTableScan {
             .current(None)?
             .into_owned();
         if let Some(incremental) = slf.incremental_scan {
-            slf.core_incremental_scan(
-                incremental.start_snapshot_id,
-                incremental.end_snapshot_id,
-                incremental.mode,
-            )?
-            .with_global_index_result(result.clone())
-            .map_err(to_py_err)?;
+            slf.core_incremental_scan(incremental)?
+                .with_global_index_result(result.clone())
+                .map_err(to_py_err)?;
         } else {
             slf.core_scan()?
                 .with_global_index_result(result.clone())
@@ -1135,13 +1135,8 @@ impl PyTableScan {
                 PyValueError::new_err("chunk_shuffle chunk_size must be a positive int")
             })?;
         // Validate the whole candidate before replacing a usable selection.
-        let shard = match slf.shard {
-            Some(PyShard::RowPosition(i, n)) => Some(PyShard::Standard(i as usize, n as usize)),
-            shard => shard,
-        };
         let shuffle = PyChunkShuffle { seed, chunk_size };
-        slf.configured_scan(Some(&shuffle), shard)?;
-        slf.shard = shard;
+        slf.configured_scan(Some(&shuffle), slf.shard)?;
         slf.chunk_shuffle = Some(shuffle);
         Ok(slf)
     }
@@ -1166,15 +1161,9 @@ impl PyTableScan {
         if index >= count {
             return Err(PyValueError::new_err("shard index out of range"));
         }
-        let shard = if balanced.unwrap_or(slf.balanced_shards)
-            && slf.chunk_shuffle.is_none()
-            && slf.config.table.schema().primary_keys().is_empty()
-        {
-            let (index, count) = (index as u64, count as u64);
-            PyShard::RowPosition(index, count)
-        } else {
-            PyShard::Standard(index, count)
-        };
+        let balanced = balanced.unwrap_or(slf.balanced_shards)
+            && slf.config.table.schema().primary_keys().is_empty();
+        let shard = (index, count, balanced);
         slf.configured_scan(slf.chunk_shuffle.as_ref(), Some(shard))?;
         slf.shard = Some(shard);
         Ok(slf)
@@ -1239,10 +1228,7 @@ impl PyTableScan {
                     .map(|rs| rs.iter().map(|r| (r.from(), r.to())).collect::<Vec<_>>()),
                 result,
                 shuffle,
-                self.shard.map(|s| match s {
-                    PyShard::Standard(i, n) => (i, n, false),
-                    PyShard::RowPosition(i, n) => (i as usize, n as usize, true),
-                }),
+                self.shard,
                 self.row_position_slice,
             ),
         )
@@ -1261,13 +1247,7 @@ impl PyTableScan {
                         "all_files=True is unsupported for new_incremental_scan(). Use plan() for the selected range",
                     )),
                     Some(incremental) => {
-                        self.core_incremental_scan(
-                            incremental.start_snapshot_id,
-                            incremental.end_snapshot_id,
-                            incremental.mode,
-                        )?
-                        .plan_combined()
-                        .await
+                        self.core_incremental_scan(incremental)?.plan_combined().await
                     }
                     None if all_files => self.core_scan()?.plan_all().await,
                     None => self.core_scan()?.plan().await,
@@ -1745,15 +1725,6 @@ impl PyTableRead {
         self.config.limit
     }
     #[getter]
-    fn include_row_kind(&self) -> bool {
-        self.include_row_kind
-    }
-    #[getter]
-    fn update_read(&self) -> bool {
-        self.config.update_read
-    }
-
-    #[getter]
     fn _read_options(&self, py: Python<'_>) -> Option<Py<PyAny>> {
         self.context.as_ref().map(|c| c.clone_ref(py))
     }
@@ -1800,10 +1771,6 @@ impl PyTableRead {
             true,
             self.context.is_some(),
         )
-    }
-
-    fn _output_arrow_schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.options(py)?.call_method0("output_schema")
     }
 
     #[pyo3(signature = (plan, row_ids, *, blob_parallelism=None))]
@@ -1972,7 +1939,7 @@ impl PyRecordBatchReader {
         }
     }
 
-    fn apply_projection(
+    pub(crate) fn apply_projection(
         &mut self,
         columns: Option<Vec<(String, Vec<String>)>>,
         row_kind_name: Option<&str>,
@@ -1986,11 +1953,13 @@ impl PyRecordBatchReader {
         {
             return Err(PyValueError::new_err("Expected a leading rowkind column"));
         }
-        if let Some(mut columns) = columns {
-            if let Some(name) = row_kind_name {
-                columns.insert(0, (name.to_owned(), vec!["rowkind".to_owned()]));
-            }
-            return self.project_columns(columns);
+        if let Some(columns) = columns {
+            let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
+            let projection =
+                OutputProjection::new(&self.schema, columns, row_kind_name).map_err(error)?;
+            return self.map_batches(projection.schema.clone(), move |batch, _| {
+                projection.project(&batch).map_err(error)
+            });
         }
         if let Some(name) = row_kind_name.filter(|name| *name != "rowkind") {
             let mut names: Vec<_> = self
@@ -2027,14 +1996,6 @@ impl PyRecordBatchReader {
             let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
             RecordBatch::try_new_with_options(output.clone(), batch.columns().to_vec(), &options)
                 .map_err(|err| PyValueError::new_err(err.to_string()))
-        })
-    }
-
-    pub(crate) fn project_columns(&mut self, columns: Vec<(String, Vec<String>)>) -> PyResult<()> {
-        let error = |err| PyValueError::new_err(format!("Cannot project read output: {err}"));
-        let projection = OutputProjection::new(&self.schema, columns).map_err(error)?;
-        self.map_batches(projection.schema.clone(), move |batch, _| {
-            projection.project(&batch).map_err(error)
         })
     }
 

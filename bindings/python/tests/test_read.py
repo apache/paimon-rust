@@ -494,6 +494,21 @@ def test_read_projection_rejects_empty_paths_and_preserves_duplicate_names(tmp_p
         assert result.column(2).to_pylist() == (["a", "b", "c"] if splits else [])
 
 
+def test_row_kind_is_separate_from_renamed_data_fields(tmp_path):
+    table = _make_table_with_data(str(tmp_path))
+    fields = table.schema().fields
+    builder = table.new_read_builder().with_include_row_kind(True)
+    builder.with_read_type(json.dumps({"type": "ROW", "fields": [
+        {"id": fields[0].id, "name": "rowkind", "type": "INT"},
+        {"id": fields[1].id, "name": "name", "type": "STRING"},
+    ]}))
+    reader = builder.new_read(columns={"value": "rowkind"})
+    plan = builder.new_scan().plan()
+    assert reader.to_arrow(plan).to_pydict() == {"_row_kind": ["+I"] * 3, "value": [1, 2, 3]}
+    assert reader.read_arrow([]).schema.names == ["rowkind", "value"]
+    assert builder.new_read(columns=["name"]).to_arrow(plan).column_names == ["_row_kind", "name"]
+
+
 def test_chunk_shuffle_validates_before_replacing_selection(tmp_path):
     class Seed(int):
         def __str__(self):

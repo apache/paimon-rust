@@ -35,8 +35,8 @@ engine = types.ModuleType('pypaimon_rust.pypaimon_rust')
 engine._TABLE_TYPES = ['table']
 engine.datafusion = types.ModuleType('pypaimon_rust.datafusion')
 engine.__all__ = ['datafusion']
-# The package also imports the search protocols, whose aliases use native types.
-for name in ('IndexVectorSearchSplit', 'RawVectorSearchSplit', 'PrimaryKeyVectorSearchSplit',
+# Bootstrap attaches conversions to TableRead and builds search protocol aliases.
+for name in ('TableRead', 'IndexVectorSearchSplit', 'RawVectorSearchSplit', 'PrimaryKeyVectorSearchSplit',
              'SearchTask', 'SearchTaskResult'):
     setattr(engine, name, type(name, (), {}))
     engine.__all__.append(name)
