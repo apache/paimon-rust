@@ -143,10 +143,6 @@ pub(crate) fn oss_config_build(cfg: &OssStorageConfig, path: &str) -> Result<Ope
     })?;
 
     let builder = cfg.service.clone().into_builder().bucket(bucket);
-    let retry = RetryLayer::default()
-        .with_min_delay(cfg.retry_interval)
-        .with_max_times(cfg.retry_count)
-        .with_jitter();
     // Legacy OSS builds the operator before presigning. Preserve configuration
     // errors without exposing the endpoint from OpenDAL's error context.
     let operator = Operator::new(builder).map_err(|err| match err.kind() {
@@ -155,7 +151,24 @@ pub(crate) fn oss_config_build(cfg: &OssStorageConfig, path: &str) -> Result<Ope
         },
         _ => err.into(),
     })?;
-    Ok(super::with_http_transport(operator, &cfg.user_agent).layer(retry))
+    Ok(cfg.configure_operator(operator))
+}
+
+impl OssStorageConfig {
+    pub(crate) fn configure_operator(&self, operator: Operator) -> Operator {
+        let operator = super::with_http_transport(operator, &self.user_agent);
+        // Omit the layer entirely so a caller's own retry policy can still
+        // observe temporary errors instead of exhausted (persistent) errors.
+        if self.retry_count == 0 {
+            return operator;
+        }
+        operator.layer(
+            RetryLayer::default()
+                .with_min_delay(self.retry_interval)
+                .with_max_times(self.retry_count)
+                .with_jitter(),
+        )
+    }
 }
 
 #[cfg(test)]

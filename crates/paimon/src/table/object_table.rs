@@ -71,6 +71,7 @@ pub struct ObjectTable {
     identifier: Identifier,
     location: String,
     schema: Arc<TableSchema>,
+    pub(super) rest_uuid: Option<String>,
 }
 
 /// Keep generic file-store managers away from the object directory.
@@ -160,6 +161,7 @@ impl ObjectTable {
             identifier,
             location,
             schema: Arc::new(schema),
+            rest_uuid: None,
         })
     }
 
@@ -169,6 +171,36 @@ impl ObjectTable {
 
     pub fn file_io(&self) -> &FileIO {
         &self.file_io
+    }
+
+    /// Returns a reusable OpenDAL operator rooted at this managed DLF Object Table.
+    ///
+    /// Credentials are automatically refreshed, including during multipart uploads.
+    /// Retry settings follow FileIO. Set `fs.oss.retry.count` to `0` to disable retries.
+    ///
+    /// Use table-relative paths. OpenDAL normalizes `ckpt/./x` and `ckpt//x` to
+    /// `ckpt/x`, so writing to either can overwrite the same object.
+    /// Direct writes do not commit Paimon snapshots.
+    /// `if_not_exists(true)` prevents overwrites only on OSS buckets that have never
+    /// enabled versioning. Conditional writes with `if_match(etag)` are unsupported.
+    #[cfg(feature = "storage-oss")]
+    pub async fn operator(&self) -> Result<opendal::Operator> {
+        let provider = self
+            .file_io
+            .provider_arc::<crate::catalog::RESTTokenFileIO>()
+            .ok_or_else(|| Error::Unsupported {
+                message: "ObjectTable::operator requires REST data tokens".into(),
+            })?;
+        let uuid = self
+            .rest_uuid
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Error::Unsupported {
+                message: "ObjectTable::operator requires a REST table ID".into(),
+            })?;
+        provider
+            .object_operator(&self.identifier, &self.location, uuid)
+            .await
     }
 
     pub(super) fn metadata_file_io(&self) -> FileIO {
