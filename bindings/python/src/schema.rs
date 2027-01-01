@@ -230,15 +230,14 @@ fn runtime_type(ty: &DataType, nullable: bool) -> paimon::Result<DataType> {
     })
 }
 
+pub(crate) fn runtime_field(field: &DataField) -> paimon::Result<DataField> {
+    Ok(field
+        .clone()
+        .with_data_type(runtime_type(field.data_type(), true)?))
+}
+
 pub(crate) fn runtime_fields(fields: &[DataField]) -> paimon::Result<Vec<DataField>> {
-    fields
-        .iter()
-        .map(|field| {
-            Ok(field
-                .clone()
-                .with_data_type(runtime_type(field.data_type(), true)?))
-        })
-        .collect()
+    fields.iter().map(runtime_field).collect()
 }
 
 pub(crate) fn read_fields(value: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> {
