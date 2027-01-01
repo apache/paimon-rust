@@ -59,9 +59,19 @@ pub(crate) enum Origin {
     Rest(Py<PaimonCatalog>, bool),
 }
 
-enum TableSource {
+#[derive(Clone)]
+pub(crate) enum TableSource {
     Native(Arc<paimon::table::Table>),
-    Metadata(Box<RestTableMetadata>),
+    Metadata(Arc<RestTableMetadata>),
+}
+
+impl TableSource {
+    pub(crate) fn schema(&self) -> &TableSchema {
+        match self {
+            TableSource::Native(table) => table.schema(),
+            TableSource::Metadata(metadata) => &metadata.schema,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -109,8 +119,7 @@ impl PySchemaManager {
     }
 
     fn schema(&self, py: Python<'_>, schema_id: i64) -> PyResult<Option<PyTableSchema>> {
-        Ok(execute(py, self.inner.schema_if_exists(schema_id))?
-            .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
+        Ok(execute(py, self.inner.schema_if_exists(schema_id))?.map(PyTableSchema::from))
     }
 
     fn get_schema(&self, py: Python<'_>, schema_id: i64) -> PyResult<Option<PyTableSchema>> {
@@ -118,7 +127,7 @@ impl PySchemaManager {
     }
 
     fn latest(&self, py: Python<'_>) -> PyResult<Option<PyTableSchema>> {
-        Ok(execute(py, self.inner.latest())?.map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s))))
+        Ok(execute(py, self.inner.latest())?.map(PyTableSchema::from))
     }
 
     fn list_all_ids(&self, py: Python<'_>) -> PyResult<Vec<i64>> {
@@ -134,7 +143,7 @@ impl PySchemaManager {
         let limit = limit.map(|n| n.max(0) as usize).unwrap_or(usize::MAX);
         Ok(execute(py, self.inner.list_all_with_limit(limit))?
             .into_iter()
-            .map(|s| PyTableSchema::new(Arc::unwrap_or_clone(s)))
+            .map(PyTableSchema::from)
             .collect())
     }
 
@@ -175,7 +184,7 @@ impl PySchemaManager {
             ));
         }
         let schema = execute(py, self.inner.commit_changes(changes))?;
-        Ok(PyTableSchema::new(Arc::unwrap_or_clone(schema)))
+        Ok(PyTableSchema::from(schema))
     }
 }
 
@@ -241,7 +250,7 @@ impl PyTable {
             .map_err(crate::error::to_catalog_py_err)?;
         let external = metadata.is_external;
         let source = if kind.requires_table_engine() && kind != TableType::ObjectTable {
-            TableSource::Metadata(Box::new(metadata))
+            TableSource::Metadata(Arc::new(metadata))
         } else {
             let table = execute(
                 py,
@@ -290,7 +299,7 @@ impl PyTable {
     fn boolean_changes(&self, keys: &[&str]) -> PyResult<HashMap<String, Option<String>>> {
         let mut changes = HashMap::new();
         for &key in keys {
-            if let Some(value) = self.table_schema().options().get(key) {
+            if let Some(value) = self.source.schema().options().get(key) {
                 if !matches!(value.as_str(), "true" | "false") {
                     let enabled = boolean_option(self.native()?, key, false)?;
                     changes.insert(key.to_owned(), Some(enabled.to_string()));
@@ -396,7 +405,8 @@ impl PyTable {
         match self.origin.as_ref() {
             Origin::Rest(catalog, false) => {
                 let kind = self
-                    .table_schema()
+                    .source
+                    .schema()
                     .core_options()
                     .table_type()
                     .map_err(to_py_err)?;
@@ -433,13 +443,6 @@ impl PyTable {
         match &self.source {
             TableSource::Native(table) => table.identifier(),
             TableSource::Metadata(metadata) => &metadata.identifier,
-        }
-    }
-
-    fn table_schema(&self) -> &TableSchema {
-        match &self.source {
-            TableSource::Native(table) => table.schema(),
-            TableSource::Metadata(metadata) => &metadata.schema,
         }
     }
 
@@ -734,12 +737,12 @@ impl PyTable {
         options: HashMap<String, Option<String>>,
     ) -> PyResult<Self> {
         if let TableSource::Metadata(metadata) = &self.source {
-            let mut metadata = metadata.clone();
+            let mut metadata = (**metadata).clone();
             metadata.schema =
                 paimon::table::internal::copy_schema_with_options(&metadata.schema, options)
                     .map_err(copy_error)?;
             return Ok(Self {
-                source: TableSource::Metadata(metadata),
+                source: TableSource::Metadata(Arc::new(metadata)),
                 write_table: PyOnceLock::new(),
                 origin: self.origin.clone(),
             });
@@ -758,7 +761,8 @@ impl PyTable {
     /// The declared type, defaulting to TableType.TABLE for a file-store table.
     fn table_type<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let kind = self
-            .table_schema()
+            .source
+            .schema()
             .core_options()
             .table_type()
             .map_err(to_py_err)?;
@@ -881,12 +885,12 @@ impl PyTable {
 
     /// Full Java TableSchema, including version, schema ID, field IDs and time.
     fn schema_json(&self) -> PyResult<String> {
-        serde_json::to_string(self.table_schema())
+        serde_json::to_string(self.source.schema())
             .map_err(|err| PyValueError::new_err(err.to_string()))
     }
 
     fn schema(&self) -> PyTableSchema {
-        PyTableSchema::new(self.table_schema().clone())
+        PyTableSchema::from(self.source.clone())
     }
 
     /// Refresh this branch's schema, retaining the current options and FileIO.
@@ -1456,7 +1460,7 @@ impl PyTable {
     fn drop_branch(&self, py: Python<'_>, name: &str) -> PyResult<()> {
         if let Some(owner) = self.branch_catalog()? {
             paimon::table::BranchManager::ensure_branch_deletable(
-                self.table_schema().options(),
+                self.source.schema().options(),
                 name,
             )
             .map_err(to_py_err)?;
@@ -1502,5 +1506,36 @@ impl PyTable {
             .block_on(self.native()?.partition_stats())
             .map_err(to_py_err)?;
         Ok(stats.into_iter().map(PyPartitionStat::from).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paimon::io::FileIOBuilder;
+    use paimon::spec::{DataType, IntType, Schema};
+
+    #[test]
+    fn schema_views_borrow_the_original_table_schema() {
+        let schema = Schema::builder()
+            .column("id", DataType::Int(IntType::new()))
+            .build()
+            .unwrap();
+        let table = PyTable::new(Arc::new(paimon::Table::new(
+            FileIOBuilder::new("memory").build().unwrap(),
+            Identifier::new("default", "events"),
+            "memory:/events".into(),
+            TableSchema::new(0, &schema),
+            None,
+        )));
+        let first = table.schema();
+        let second = table.schema();
+        assert!(std::ptr::eq(
+            &*first.inner,
+            table.native().unwrap().schema()
+        ));
+        assert!(std::ptr::eq(&*first.inner, &*second.inner));
+        drop(table);
+        assert_eq!(first.inner.fields()[0].name(), "id");
     }
 }

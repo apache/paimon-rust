@@ -1581,6 +1581,20 @@ def test_copy_replaces_selected_snapshot_without_changing_source(branch_tables):
     assert selected.resolve_snapshot().id == 2
 
 
+def test_schema_views_keep_options_local_and_outlive_the_table(branch_tables):
+    import pickle
+    table = branch_tables[0].copy({"read.batch-size": "7"})
+    first = table.schema()
+    second = table.schema()
+    first.options["read.batch-size"] = "23"
+    assert second.options["read.batch-size"] == "7"
+    assert table.schema().options["read.batch-size"] == "7"
+    del table
+    assert first.field_names == ["id", "dt"]
+    assert pickle.loads(pickle.dumps(first)).options["read.batch-size"] == "23"
+    assert second.to_arrow_schema().names == first.field_names
+
+
 def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
     main, blue, _ = branch_tables
     root = Path(main.location())

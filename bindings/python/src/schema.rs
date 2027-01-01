@@ -16,6 +16,8 @@
 // under the License.
 
 use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 use arrow::pyarrow::ToPyArrow;
 use paimon::spec::{ArrayType, DataField, DataType, MapType, RowType, TableSchema};
@@ -23,18 +25,53 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
 
+use crate::table::TableSource;
+
+// A schema can outlive the handle it came from. Share its immutable Rust
+// owner while keeping the mutable Python options local to each view.
+pub(crate) enum SchemaSource {
+    Table(TableSource),
+    Stored(Arc<TableSchema>),
+}
+
+impl Deref for SchemaSource {
+    type Target = TableSchema;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Table(table) => table.schema(),
+            Self::Stored(schema) => schema,
+        }
+    }
+}
+
 #[pyclass(name = "TableSchema", module = "pypaimon_rust")]
 pub struct PyTableSchema {
-    pub(crate) inner: TableSchema,
+    pub(crate) inner: SchemaSource,
     options: PyOnceLock<Py<PyDict>>,
+}
+
+impl From<TableSource> for PyTableSchema {
+    fn from(table: TableSource) -> Self {
+        Self {
+            inner: SchemaSource::Table(table),
+            options: PyOnceLock::new(),
+        }
+    }
+}
+
+impl From<Arc<TableSchema>> for PyTableSchema {
+    fn from(schema: Arc<TableSchema>) -> Self {
+        Self {
+            inner: SchemaSource::Stored(schema),
+            options: PyOnceLock::new(),
+        }
+    }
 }
 
 impl PyTableSchema {
     pub fn new(inner: TableSchema) -> Self {
-        Self {
-            inner,
-            options: PyOnceLock::new(),
-        }
+        Self::from(Arc::new(inner))
     }
 
     fn resolved(&self, py: Python<'_>) -> PyResult<TableSchema> {
