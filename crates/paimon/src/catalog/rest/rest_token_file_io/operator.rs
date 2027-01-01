@@ -122,6 +122,7 @@ impl TableCredentials {
         let mut cached = self.cached.lock().await;
         if RESTTokenFileIO::expires_within(&cached, validity_ms) {
             let token = self.io.refresh_token().await?;
+            self.io.validate_token_path(&token)?;
             self.validate_identity().await?;
             let credential = self.scope.credential(&token)?;
             *cached = token;
@@ -197,6 +198,17 @@ fn for_signer_cache(mut credential: Credential) -> Credential {
 }
 
 impl RESTTokenFileIO {
+    fn validate_token_path(&self, token: &RESTToken) -> Result<()> {
+        if token
+            .token
+            .get("fs.oss.table.path")
+            .is_some_and(|path| path != &self.path)
+        {
+            return Err(invalid("DLF token path does not match the Object Table"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn object_operator(
         self: &Arc<Self>,
         id: &Identifier,
@@ -222,6 +234,7 @@ impl RESTTokenFileIO {
             .as_ref()
             .map(|s| s.token.clone())
             .ok_or_else(|| invalid("Missing REST table token"))?;
+        self.validate_token_path(&token)?;
         let scope = Scope::new(&token)?;
         if !RESTTokenFileIO::expires_within(&token, 0) {
             scope.credential(&token)?;

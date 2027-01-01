@@ -481,6 +481,49 @@ async fn rejects_ambiguous_table_roots_before_building_operator() {
 }
 
 #[tokio::test]
+async fn rejects_mismatched_token_paths_on_creation_and_refresh() {
+    use axum::{routing::get, Json};
+    let (io, server) = mock_table(get(|| async {
+        let mut fresh = grant();
+        fresh
+            .token
+            .insert("fs.oss.table.path".into(), "oss://bucket/other".into());
+        Json(crate::api::GetTableTokenResponse {
+            token: fresh.token,
+            expires_at_millis: Some(fresh.expire_at_millis),
+        })
+    }))
+    .await;
+    io.build_file_io().await.unwrap();
+    let mut initial = grant();
+    initial
+        .token
+        .insert("fs.oss.table.path".into(), io.path.clone());
+    let mut provider = super::TableCredentials {
+        io: io.clone(),
+        uuid: "original".into(),
+        scope: Scope::new(&initial).unwrap(),
+        cached: tokio::sync::Mutex::new(initial),
+    };
+    provider.credential_for(Duration::ZERO).await.unwrap();
+    provider.cached.get_mut().expire_at_millis = 0;
+    let err = provider.credential_for(Duration::ZERO).await.unwrap_err();
+    assert!(err.to_string().contains("DLF token path"));
+    assert_eq!(provider.cached.get_mut().expire_at_millis, 0);
+
+    io.state.write().await.as_mut().unwrap().token.token.insert(
+        "fs.oss.table.path".into(),
+        "oss://bucket/table-other".into(),
+    );
+    let err = io
+        .object_operator(&io.identifier, &io.path, "original")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("DLF token path"));
+    server.abort();
+}
+
+#[tokio::test]
 async fn first_presign_uses_real_expiry_and_refreshes_for_longer_urls() {
     use axum::{routing::get, Json};
     use std::sync::atomic::{AtomicUsize, Ordering};
