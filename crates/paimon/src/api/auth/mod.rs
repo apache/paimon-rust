@@ -17,8 +17,21 @@
 
 //! Authentication module for REST API.
 
+#[cfg(feature = "storage-oss")]
+mod assume_role;
+#[cfg(feature = "storage-oss")]
+pub use assume_role::DLFAssumeRoleTokenLoader;
+
+/// Capability probe for the language bindings.
+#[cfg(feature = "internal-api")]
+pub const fn supports_dlf_assume_role() -> bool {
+    cfg!(feature = "storage-oss")
+}
+
 mod base;
 mod bearer_provider;
+mod dlf_endpoint;
+mod dlf_factory;
 mod dlf_openapi_actions;
 mod dlf_openapi_v4_signer;
 mod dlf_provider;
@@ -27,7 +40,9 @@ mod factory;
 
 pub use base::{AuthProvider, RESTAuthFunction, RESTAuthParameter};
 pub use bearer_provider::BearerTokenAuthProvider;
+pub use dlf_factory::DLFAuthProviderFactory;
 pub use dlf_provider::{
     DLFAuthProvider, DLFECSTokenLoader, DLFLocalFileTokenLoader, DLFToken, DLFTokenLoader,
+    DLFTokenRefreshPolicy,
 };
-pub use factory::{AuthProviderFactory, DLFAuthProviderFactory};
+pub use factory::AuthProviderFactory;

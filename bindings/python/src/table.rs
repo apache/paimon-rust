@@ -30,7 +30,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::PyBytes;
 use pyo3::types::PyDict;
 
-use crate::catalog::{execute, resolved_table_identifier, PaimonCatalog};
+use crate::catalog::{check_transfer, execute, resolved_table_identifier, PaimonCatalog};
 use crate::catalog_version::PyInstant;
 use crate::error::to_py_err;
 use crate::partition::PyPartitionStat;
@@ -368,6 +368,7 @@ impl PyTable {
                 branch,
                 options,
             } => {
+                check_transfer(&options)?;
                 if let Some(catalog) = catalog {
                     Self::from_catalog_schema(catalog, id, location, schema, branch)?
                 } else {
@@ -660,7 +661,7 @@ impl PyTable {
             RestTableMetadata::from_response(&identifier, response).map_err(to_py_err)?;
         let mut options = rest_options;
         options.insert("metastore".into(), "rest".into());
-        let catalog = Py::new(py, PaimonCatalog::_from_options(py, options)?)?;
+        let catalog = Py::new(py, PaimonCatalog::from_merged_rest_options(py, options)?)?;
         let token = initial_data_token.map(|(token, expires_at)| RESTToken::new(token, expires_at));
         Self::from_rest(py, catalog, metadata, token)
     }
@@ -817,8 +818,14 @@ impl PyTable {
         let table = slf.borrow();
         let py = slf.py();
         let catalog = match table.origin.as_ref() {
-            Origin::Rest(catalog, _) | Origin::Filesystem(catalog) => Some(catalog.clone_ref(py)),
-            Origin::Path(_) => None,
+            Origin::Rest(catalog, _) | Origin::Filesystem(catalog) => {
+                catalog.get().check_transfer()?;
+                Some(catalog.clone_ref(py))
+            }
+            Origin::Path(options) => {
+                check_transfer(options)?;
+                None
+            }
         };
         let state =
             serde_json::to_vec(&table.state()).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -835,6 +842,9 @@ impl PyTable {
         state: &[u8],
         catalog: Option<Py<PaimonCatalog>>,
     ) -> PyResult<Self> {
+        if let Some(catalog) = &catalog {
+            catalog.get().check_transfer()?;
+        }
         let state =
             serde_json::from_slice(state).map_err(|e| PyValueError::new_err(e.to_string()))?;
         Self::from_state(py, state, catalog)
@@ -1496,4 +1506,32 @@ impl PyTable {
             .map_err(to_py_err)?;
         Ok(stats.into_iter().map(PyPartitionStat::from).collect())
     }
+}
+
+#[test]
+fn inline_assume_role_catalog_cannot_cross_worker_boundaries() {
+    Python::attach(|py| {
+        let options = [
+            ("metastore", "rest"),
+            ("warehouse", "warehouse"),
+            ("uri", "https://cn-hangzhou-vpc.dlf.aliyuncs.com"),
+            ("token.provider", "dlf"),
+            ("dlf.token-loader", "assume_role"),
+            ("dlf.role-arn", "acs:ram::1234567890123456:role/test-reader"),
+            ("dlf.access-key-id", "caller-id"),
+            ("dlf.access-key-secret", "caller-secret"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+        let local = PaimonCatalog::from_merged_rest_options(py, options).unwrap();
+        let catalog = Py::new(py, local).unwrap();
+        let serialize = catalog.bind(py).call_method0("__reduce__").unwrap_err();
+        let restore = PyTable::_restore(py, b"{}", Some(catalog)).err().unwrap();
+        for error in [serialize, restore] {
+            assert!(error.is_instance_of::<PyValueError>(py));
+            assert!(error.to_string().contains("local only"));
+            assert!(!error.to_string().contains("caller-"));
+        }
+    });
 }

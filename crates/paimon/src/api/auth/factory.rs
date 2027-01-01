@@ -17,100 +17,41 @@
 
 //! Authentication provider factory.
 
-use super::dlf_signer::{DLFDefaultSigner, DLFOpenApiSigner};
-use crate::api::auth::dlf_provider::DLFTokenLoaderFactory;
-use crate::api::auth::{BearerTokenAuthProvider, DLFAuthProvider, DLFToken};
-use crate::api::AuthProvider;
-use crate::common::{CatalogOptions, Options};
-use crate::Error;
-use regex::Regex;
-
-/// Factory for creating DLF authentication providers.
-pub struct DLFAuthProviderFactory;
-
-impl DLFAuthProviderFactory {
-    /// Region pattern for parsing from URI.
-    const REGION_PATTERN: &'static str = r"(?:pre-)?([a-z]+-[a-z]+(?:-\d+)?)";
-
-    /// Parse region from DLF endpoint URI.
-    pub fn parse_region_from_uri(uri: Option<&str>) -> Option<String> {
-        let uri = uri?;
-        let re = Regex::new(Self::REGION_PATTERN).ok()?;
-        let caps = re.captures(uri)?;
-        caps.get(1).map(|m| m.as_str().to_string())
-    }
-
-    /// Parse signing algorithm from URI.
-    ///
-    /// Returns "openapi" for public endpoints (dlfnext in host),
-    /// otherwise returns "default".
-    pub fn parse_signing_algo_from_uri(uri: Option<&str>) -> &'static str {
-        if let Some(uri) = uri {
-            let host = uri.to_lowercase();
-            let host = host
-                .strip_prefix("http://")
-                .unwrap_or(host.strip_prefix("https://").unwrap_or(&host));
-            let host = host.split('/').next().unwrap_or("");
-            let host = host.split(':').next().unwrap_or("");
-
-            if host.starts_with("dlfnext") {
-                return DLFOpenApiSigner::IDENTIFIER;
-            }
-        }
-        DLFDefaultSigner::IDENTIFIER
-    }
-
-    /// Create a DLF authentication provider from options.
-    ///
-    /// # Arguments
-    /// * `options` - The configuration options.
-    ///
-    /// # Returns
-    /// A boxed AuthProvider trait object.
-    ///
-    /// # Errors
-    /// Returns an error if required configuration is missing.
-    pub fn create_provider(options: &Options) -> Result<Box<dyn AuthProvider>, Error> {
-        let uri = options
-            .get(CatalogOptions::URI)
-            .ok_or_else(|| Error::ConfigInvalid {
-                message: "URI is required for DLF authentication".to_string(),
-            })?
-            .clone();
-
-        // Get region from options or parse from URI
-        let region = options
-            .get(CatalogOptions::DLF_REGION)
-            .cloned()
-            .or_else(|| Self::parse_region_from_uri(Some(&uri)))
-            .ok_or_else(|| Error::ConfigInvalid {
-                message: "Could not get region from config or URI. Please set 'dlf.region' or use a standard DLF endpoint URI.".to_string(),
-            })?;
-
-        // Get signing algorithm from options, or auto-detect from URI
-        let signing_algorithm = options
-            .get(CatalogOptions::DLF_SIGNING_ALGORITHM)
-            .map(|s| s.as_str())
-            .filter(|s| *s != DLFDefaultSigner::IDENTIFIER)
-            .unwrap_or_else(|| Self::parse_signing_algo_from_uri(Some(&uri)))
-            .to_string();
-
-        let token_loader = DLFTokenLoaderFactory::create_token_loader(options)?;
-        let token = token_loader
-            .is_none()
-            .then(|| DLFToken::from_options(options))
-            .flatten();
-        let dlf_provider =
-            DLFAuthProvider::new(uri, region, signing_algorithm, token, token_loader)?;
-
-        Ok(Box::new(dlf_provider))
-    }
-}
+use super::{AuthProvider, BearerTokenAuthProvider, DLFAuthProviderFactory};
+use crate::{CatalogOptions, Error, Options};
 
 /// Factory for creating authentication providers.
 pub struct AuthProviderFactory;
 
 impl AuthProviderFactory {
+    // Preserve existing override semantics unless a client or server selects
+    // a role or supplies individual role options, including null overrides.
+    pub(crate) fn protect_auth_options(
+        options: &Options,
+        config: &crate::api::ConfigResponse,
+    ) -> bool {
+        DLFAuthProviderFactory::uses_assume_role(options)
+            || config
+                .defaults
+                .iter()
+                .any(|(k, v)| DLFAuthProviderFactory::is_role_setting(k, Some(v)))
+            || config
+                .overrides
+                .iter()
+                .any(|(k, v)| DLFAuthProviderFactory::is_role_setting(k, v.as_deref()))
+    }
+
+    pub(crate) fn is_auth_option(key: &str) -> bool {
+        matches!(key, CatalogOptions::TOKEN | CatalogOptions::TOKEN_PROVIDER)
+            || DLFAuthProviderFactory::is_auth_option(key)
+    }
+
+    // Existing providers rely on reconstruction after config, including token
+    // files that may have rotated during the request.
+    pub(crate) fn reuse_after_config(options: &Options) -> bool {
+        DLFAuthProviderFactory::uses_assume_role(options)
+    }
+
     /// Create an authentication provider based on the given options.
     ///
     /// # Arguments
@@ -122,6 +63,7 @@ impl AuthProviderFactory {
     /// # Errors
     /// Returns an error if the provider type is unknown or required configuration is missing.
     pub fn create_auth_provider(options: &Options) -> Result<Box<dyn AuthProvider>, Error> {
+        DLFAuthProviderFactory::validate_options(options)?;
         let provider = options.get(CatalogOptions::TOKEN_PROVIDER);
 
         match provider.map(|s| s.as_str()) {
@@ -221,32 +163,5 @@ mod tests {
 
         let result = AuthProviderFactory::create_auth_provider(&options);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_parse_region_from_uri() {
-        let region = DLFAuthProviderFactory::parse_region_from_uri(Some(
-            "http://cn-hangzhou-vpc.dlf.aliyuncs.com",
-        ));
-        assert_eq!(region, Some("cn-hangzhou".to_string()));
-    }
-
-    #[test]
-    fn test_parse_signing_algo_from_uri() {
-        let algo = DLFAuthProviderFactory::parse_signing_algo_from_uri(Some(
-            "http://dlfnext.cn-hangzhou.aliyuncs.com",
-        ));
-        assert_eq!(algo, DLFOpenApiSigner::IDENTIFIER);
-
-        let algo = DLFAuthProviderFactory::parse_signing_algo_from_uri(Some(
-            "http://cn-hangzhou-vpc.dlf.aliyuncs.com",
-        ));
-        assert_eq!(algo, DLFDefaultSigner::IDENTIFIER);
-    }
-
-    #[test]
-    fn test_parse_signing_algo_from_uri_defaults_when_missing() {
-        let algo = DLFAuthProviderFactory::parse_signing_algo_from_uri(None);
-        assert_eq!(algo, DLFDefaultSigner::IDENTIFIER);
     }
 }

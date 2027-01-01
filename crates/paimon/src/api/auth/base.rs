@@ -131,6 +131,10 @@ impl RESTAuthFunction {
         }
     }
 
+    pub(crate) fn set_base_headers(&mut self, headers: HashMap<String, String>) {
+        self.init_header = headers;
+    }
+
     /// Apply authentication to get headers for a request.
     ///
     /// # Arguments

@@ -30,6 +30,8 @@ from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .search import SearchTaskExecutor as SearchTaskExecutor, VectorSearchSplit as VectorSearchSplit
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
 
+def supports_dlf_assume_role() -> bool: ...
+
 def temporal_interpolate(
     before: pyarrow.Array, after: pyarrow.Array, targets: pyarrow.Array,
     left: pyarrow.Array, right: pyarrow.Array,

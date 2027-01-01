@@ -131,7 +131,41 @@ fn function_page_limit(max_results: Option<i64>) -> PyResult<Option<u32>> {
         .map_err(|_| PyOverflowError::new_err("max_results exceeds the unsigned 32-bit range"))
 }
 
+pub(crate) fn check_transfer(options: &Properties) -> PyResult<()> {
+    use paimon::CatalogOptions as Opt;
+    if options
+        .get(Opt::DLF_TOKEN_LOADER)
+        .is_some_and(|v| v == "assume_role")
+        && (options.contains_key(Opt::DLF_ACCESS_KEY_ID)
+            || options.contains_key(Opt::DLF_ACCESS_KEY_SECRET)
+            || options.contains_key(Opt::DLF_ACCESS_SECURITY_TOKEN))
+    {
+        return Err(PyValueError::new_err(
+            "DLF AssumeRole inline credentials are local only. Omit both AccessKeys for ECS or create the catalog on each worker.",
+        ));
+    }
+    Ok(())
+}
+
 impl PaimonCatalog {
+    pub(crate) fn check_transfer(&self) -> PyResult<()> {
+        check_transfer(&self.options)
+    }
+
+    pub(crate) fn from_merged_rest_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
+        // The driver already merged the server configuration.
+        py.detach(|| {
+            let options = Options::from_map(complete_storage_options(options));
+            let rest = runtime()
+                .block_on(RESTCatalog::new(options, false))
+                .map_err(to_catalog_py_err)?;
+            let options = rest.options().clone();
+            let catalog = paimon::catalog::CachingCatalog::wrap(Arc::new(rest), &options)
+                .map_err(to_catalog_py_err)?;
+            Ok(Self::from_catalog(catalog, options.to_map().clone()))
+        })
+    }
+
     pub(crate) fn fast_forward_table(
         &self,
         py: Python<'_>,
@@ -330,6 +364,7 @@ impl PaimonCatalog {
     // Pickle memoizes this loader across tables. Workers open one client from the
     // merged options, without another config request or inherited runtime handles.
     fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<(Py<PyAny>, (Properties,))> {
+        slf.get().check_transfer()?;
         Ok((
             slf.get_type().getattr("_from_options")?.unbind(),
             (slf.get().options.clone(),),
@@ -337,21 +372,12 @@ impl PaimonCatalog {
     }
 
     #[staticmethod]
-    pub(crate) fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
+    fn _from_options(py: Python<'_>, options: Properties) -> PyResult<Self> {
+        check_transfer(&options)?;
         if options.get("metastore").map(String::as_str) != Some("rest") {
             return Self::new(py, options);
         }
-        // The driver already merged the server configuration.
-        py.detach(|| {
-            let options = Options::from_map(complete_storage_options(options));
-            let rest = runtime()
-                .block_on(RESTCatalog::new(options, false))
-                .map_err(to_catalog_py_err)?;
-            let options = rest.options().clone();
-            let catalog = paimon::catalog::CachingCatalog::wrap(Arc::new(rest), &options)
-                .map_err(to_catalog_py_err)?;
-            Ok(Self::from_catalog(catalog, options.to_map().clone()))
-        })
+        Self::from_merged_rest_options(py, options)
     }
 
     /// Effective catalog properties, including any server defaults and overrides.

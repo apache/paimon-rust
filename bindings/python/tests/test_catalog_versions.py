@@ -894,6 +894,36 @@ def test_semantic_view_page_and_validation(transport):
     assert len(server.requests) == 2
 
 
+@pytest.mark.parametrize("remote", [
+    {"defaults": {"dlf.role-arn": "remote-role"}},
+    {"overrides": {"dlf.external-id": "remote-id"}},
+    {"overrides": {"metastore": "filesystem"}},
+    {"overrides": {"metastore": None, "dlf.token-loader": "assume_role"}},
+])
+def test_server_config_preserves_rest_identity_on_worker_restore(transport, tmp_path, remote):
+    server, _ = transport
+    server.body = remote
+    catalog = PaimonCatalog({**server.options, "warehouse": str(tmp_path)})
+    restored = pickle.loads(pickle.dumps(catalog))
+    for client in (catalog, restored):
+        options = client.rest_options()
+        assert options["metastore"] == "rest"
+        assert options["token.provider"] == "bear"
+        assert not {"dlf.role-arn", "dlf.external-id", "dlf.token-loader"}.intersection(options)
+    server.body = {"databases": ["db"]}
+    assert restored.list_databases() == ["db"]
+    assert len(server.requests) == 2
+
+
+def test_non_role_config_keeps_bearer_override_on_worker_restore(transport):
+    server, _ = transport
+    server.body = {"overrides": {"token": "replacement", "dlf.region": "cn-shanghai"}}
+    catalog = PaimonCatalog(server.options)
+    for client in (catalog, pickle.loads(pickle.dumps(catalog))):
+        assert client.rest_options()["token"] == "replacement"
+        assert client.rest_options()["dlf.region"] == "cn-shanghai"
+
+
 @pytest.mark.parametrize("prefix,segment", [("/tenant/", "%2Ftenant%2F"), ("..", "%2E%2E")])
 def test_semantic_view_config_prefix_is_one_opaque_segment(transport, prefix, segment):
     server, _ = transport

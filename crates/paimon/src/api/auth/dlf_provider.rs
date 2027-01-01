@@ -37,7 +37,7 @@ use crate::Result;
 // ============================================================================
 
 /// DLF Token containing access credentials for Alibaba Cloud Data Lake Formation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DLFToken {
     /// Access key ID for Alibaba Cloud.
     #[serde(rename = "AccessKeyId")]
@@ -58,6 +58,14 @@ pub struct DLFToken {
         skip_serializing_if = "Option::is_none"
     )]
     pub expiration: Option<String>,
+}
+
+impl std::fmt::Debug for DLFToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DLFToken")
+            .field("expiration_at_millis", &self.expiration_at_millis)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DLFToken {
@@ -147,6 +155,20 @@ impl DLFToken {
         Ok(token)
     }
 }
+
+/// Renewal behavior for a DLF credential source.
+///
+/// A loader supplies this policy so direct users of `DLFAuthProvider::new`
+/// and catalog clients renew credentials on the same schedule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DLFTokenRefreshPolicy {
+    /// Existing metadata and file loaders refresh one hour early.
+    Standard,
+    /// Short-lived STS sessions use a smaller window and bounded retries.
+    AssumeRole,
+}
+
 /// Trait for DLF token loaders.
 #[async_trait]
 pub trait DLFTokenLoader: Send + Sync {
@@ -155,6 +177,11 @@ pub trait DLFTokenLoader: Send + Sync {
 
     /// Get a description of the loader.
     fn description(&self) -> &str;
+
+    /// Existing loaders keep the standard renewal window by default.
+    fn refresh_policy(&self) -> DLFTokenRefreshPolicy {
+        DLFTokenRefreshPolicy::Standard
+    }
 }
 
 /// Loads DLF credentials from a local JSON file.
@@ -283,10 +310,19 @@ impl DLFTokenLoaderFactory {
     /// Explicit loaders and paths take precedence over inline credentials.
     /// Only fall back to `DLF_TOKEN_PATH` when none of these are configured.
     pub fn create_token_loader(options: &Options) -> Result<Option<Arc<dyn DLFTokenLoader>>> {
+        super::DLFAuthProviderFactory::validate_options(options)?;
         match options
             .get(CatalogOptions::DLF_TOKEN_LOADER)
             .map(String::as_str)
         {
+            #[cfg(feature = "storage-oss")]
+            Some("assume_role") => Ok(Some(Arc::new(
+                super::DLFAssumeRoleTokenLoader::from_options(options)?,
+            ))),
+            #[cfg(not(feature = "storage-oss"))]
+            Some("assume_role") => Err(Error::ConfigInvalid {
+                message: "DLF AssumeRole requires the storage-oss feature".into(),
+            }),
             Some("ecs") => {
                 let ecs_metadata_url = options
                     .get(CatalogOptions::DLF_TOKEN_ECS_METADATA_URL)
@@ -347,6 +383,46 @@ impl DLFTokenLoaderFactory {
 /// Token will be refreshed if it expires within this time.
 const TOKEN_EXPIRATION_SAFE_TIME_MILLIS: i64 = 3_600_000;
 
+#[derive(Debug)]
+pub(super) struct TransientRoleError;
+impl std::fmt::Display for TransientRoleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("temporary credential service failure")
+    }
+}
+impl std::error::Error for TransientRoleError {}
+
+const ROLE_REFRESH_MS: i64 = 5 * 60_000;
+const CLOCK_SKEW_MS: i64 = 30_000;
+
+#[derive(Default)]
+struct TokenState {
+    token: Option<DLFToken>,
+    retry_at: i64,
+    failures: u32,
+    last_warning_ms: Option<i64>,
+}
+
+impl TokenState {
+    // Reset on session replacement. Never log response bodies or credentials.
+    fn should_warn(&mut self, now: i64) -> bool {
+        if self
+            .last_warning_ms
+            .is_some_and(|last| now.saturating_sub(last) < 60_000)
+        {
+            return false;
+        }
+        self.last_warning_ms = Some(now);
+        true
+    }
+
+    fn valid_for(&self, now: i64, margin: i64) -> Option<&DLFToken> {
+        self.token
+            .as_ref()
+            .filter(|t| t.expiration_at_millis.is_some_and(|end| end > now + margin))
+    }
+}
+
 /// DLF Authentication Provider for Alibaba Cloud Data Lake Formation.
 ///
 /// This provider implements authentication for Alibaba Cloud DLF service,
@@ -354,7 +430,10 @@ const TOKEN_EXPIRATION_SAFE_TIME_MILLIS: i64 = 3_600_000;
 /// (ROA v2 HMAC-SHA1 or explicit OpenAPI V4 ACS4-HMAC-SHA256).
 pub struct DLFAuthProvider {
     uri: String,
-    token: tokio::sync::Mutex<Option<DLFToken>>,
+    token: tokio::sync::Mutex<TokenState>,
+    owner_pid: u32,
+    #[cfg(test)]
+    pub(crate) clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     token_loader: Option<Arc<dyn DLFTokenLoader>>,
     signer: Box<dyn DLFRequestSigner>,
 }
@@ -389,42 +468,123 @@ impl DLFAuthProvider {
 
         Ok(Self {
             uri,
-            token: tokio::sync::Mutex::new(token),
+            owner_pid: std::process::id(),
+            token: tokio::sync::Mutex::new(TokenState {
+                token,
+                ..Default::default()
+            }),
+            #[cfg(test)]
+            clock: None,
             token_loader,
             signer,
         })
     }
 
-    /// Get or refresh the token.
-    ///
-    /// If token_loader is configured, this method will:
-    /// - Load a new token if current token is None
-    /// - Refresh the token if it's about to expire (within TOKEN_EXPIRATION_SAFE_TIME_MILLIS)
+    fn now_ms(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Utc::now().timestamp_millis()
+    }
+
+    /// Serialize credential acquisition and recheck time after waiting for the lock.
     async fn get_or_refresh_token(&self) -> Result<DLFToken> {
-        let mut token_guard = self.token.lock().await;
-
+        // A fork inherits both the parent's credentials and potentially locked mutexes.
+        if self.token_loader.as_ref().is_some_and(|loader| {
+            loader.refresh_policy() == DLFTokenRefreshPolicy::AssumeRole
+                && self.owner_pid != std::process::id()
+        }) {
+            return Err(Error::ConfigInvalid {
+                message: "Recreate the DLF AssumeRole catalog in the child process".into(),
+            });
+        }
+        let mut state = self.token.lock().await;
         if let Some(loader) = &self.token_loader {
-            let need_reload = match &*token_guard {
-                None => true,
-                Some(token) => match token.expiration_at_millis {
-                    Some(expiration_at_millis) => {
-                        let now = chrono::Utc::now().timestamp_millis();
-                        expiration_at_millis - now < TOKEN_EXPIRATION_SAFE_TIME_MILLIS
-                    }
-                    None => false,
-                },
-            };
-
-            if need_reload {
-                let new_token = loader.load_token().await?;
-                *token_guard = Some(new_token);
+            if loader.refresh_policy() == DLFTokenRefreshPolicy::AssumeRole {
+                return self.role_token(&mut state, loader.as_ref()).await;
+            }
+            let now = self.now_ms();
+            if state.token.as_ref().is_none_or(|token| {
+                token.expiration_at_millis.is_some_and(|expiry| {
+                    expiry.saturating_sub(now) < TOKEN_EXPIRATION_SAFE_TIME_MILLIS
+                })
+            }) {
+                state.token = Some(loader.load_token().await?);
             }
         }
-
-        token_guard.clone().ok_or_else(|| Error::DataInvalid {
+        state.token.clone().ok_or_else(|| Error::DataInvalid {
             message: "Either token or token_loader must be provided".to_string(),
             source: None,
         })
+    }
+
+    async fn role_token(
+        &self,
+        state: &mut TokenState,
+        loader: &dyn DLFTokenLoader,
+    ) -> Result<DLFToken> {
+        let now = self.now_ms();
+        if let Some(token) = state.valid_for(now, ROLE_REFRESH_MS) {
+            return Ok(token.clone());
+        }
+        if now < state.retry_at {
+            return state.valid_for(now, CLOCK_SKEW_MS).cloned().ok_or_else(|| {
+                Error::UnexpectedError {
+                    message: "DLF AssumeRole temporarily unavailable, waiting to retry".into(),
+                    source: None,
+                }
+            });
+        }
+        let result = loader.load_token().await;
+        // A slow STS response may have crossed the safety cutoff.
+        let now = self.now_ms();
+        match result {
+            Ok(token) => {
+                if token
+                    .expiration_at_millis
+                    .is_none_or(|end| end <= now + CLOCK_SKEW_MS)
+                {
+                    *state = TokenState::default();
+                    return Err(Error::DataInvalid {
+                        message: "DLF AssumeRole session missing expiry or too close to expiration"
+                            .into(),
+                        source: None,
+                    });
+                }
+                *state = TokenState {
+                    token: Some(token.clone()),
+                    ..Default::default()
+                };
+                Ok(token)
+            }
+            Err(err) => {
+                if matches!(&err, Error::UnexpectedError { source: Some(cause), .. } if cause.is::<TransientRoleError>())
+                {
+                    use rand::Rng;
+                    let delay = (1000i64 << state.failures.min(5)).min(30_000);
+                    state.failures = state.failures.saturating_add(1);
+                    state.retry_at =
+                        now + rand::thread_rng().gen_range((delay / 2).max(1000)..=delay);
+                    if let Some(token) = state.valid_for(now, CLOCK_SKEW_MS).cloned() {
+                        if state.should_warn(now) {
+                            let remaining = token
+                                .expiration_at_millis
+                                .unwrap_or(now)
+                                .saturating_sub(now);
+                            log::warn!(
+                                "DLF AssumeRole refresh failed temporarily. Using the cached session for this request ({}s remaining, next retry in {}ms)",
+                                remaining / 1000, state.retry_at - now
+                            );
+                        }
+                        return Ok(token);
+                    }
+                } else {
+                    *state = TokenState::default();
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Extract host from URI.
@@ -537,6 +697,15 @@ impl TokenHTTPClient {
 mod tests {
     use super::super::AuthProviderFactory;
     use super::*;
+
+    #[test]
+    fn warning_interval_is_per_session() {
+        let mut state = TokenState::default();
+        assert!(state.should_warn(0));
+        assert!(!state.should_warn(59_999));
+        assert!(state.should_warn(60_000));
+        assert!(TokenState::default().should_warn(60_001));
+    }
 
     const TOKEN_PATH_TEST_CHILD: &str = "PAIMON_DLF_TOKEN_PATH_TEST_CHILD";
 

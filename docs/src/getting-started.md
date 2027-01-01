@@ -485,6 +485,68 @@ refreshes those credentials before expiration, so callers do not need to load
 the table again. Static `dlf.access-key-id`, `dlf.access-key-secret`, and
 `dlf.security-token` values are not rotated.
 
+Teams in separate accounts may need the same read-only access to shared
+reference data, such as product codes and exchange rates. Each team can use
+its own instance role to assume a shared reader role. Workers can then use
+temporary credentials without storing long-lived access keys.
+
+To use the shared role, replace the `DLF_TOKEN_LOADER` and
+`DLF_TOKEN_ECS_ROLE_NAME` lines above with the following settings before
+creating the catalog. This requires `storage-oss`, enabled by default.
+
+```rust
+options.set(CatalogOptions::DLF_TOKEN_LOADER, "assume_role");
+options.set(CatalogOptions::DLF_ROLE_ARN, "acs:ram::1234567890123456:role/reference-data-reader");
+```
+
+Grant the caller `sts:AssumeRole` for the target role, configure that role to
+trust the caller, and grant the target role the required DLF API and data
+permissions. The target role is always selected by `dlf.role-arn`.
+
+- Omit both AccessKey options to use the ECS instance role through IMDSv2.
+  Set `dlf.token-ecs-role-name` only to specify the attached source role.
+- Supply both `dlf.access-key-id` and `dlf.access-key-secret` to use an AccessKey.
+  A partial or blank pair fails validation. Omit `dlf.token-ecs-role-name` in this case.
+  The loader never reads AccessKeys from the environment automatically.
+  The `dlf_assume_role` Rust example reads them explicitly in the application.
+
+Keep AccessKey options private. The Python binding refuses to pickle or restore
+AssumeRole catalogs and tables containing inline keys, including keys read
+from environment variables. This also applies when passing these options to
+`Table.from_path` or `Table.from_resolved_schema`. Use ECS or construct the
+catalog separately on each worker.
+
+The loader selects the regional VPC endpoint for STS when it recognizes a
+DLF VPC hostname. Otherwise, it uses the regional public STS endpoint.
+Set `dlf.region` to specify the region explicitly, especially for a custom URI.
+A blank `dlf.region` falls back to the URI for both DLF signing and STS.
+
+To override the network and region for STS only, set `dlf.sts-endpoint`
+to a regional hostname such as `sts-vpc.cn-hangzhou.aliyuncs.com` or an
+HTTPS URL with no path other than an optional trailing slash.
+STS and ECS metadata requests bypass environment proxies,
+including `HTTPS_PROXY`. Ensure direct connectivity to the selected STS host.
+
+The REST client keeps its catalog type when applying server configuration.
+If either side specifies AssumeRole or a role option, the client also keeps its
+own URI, host and authentication settings. The server cannot activate AssumeRole.
+Other clients retain their usual authentication overrides. Settings such as
+`prefix`, `data-token.enabled` and `dlf.oss-endpoint` still merge normally.
+
+Catalog clients must set `token.provider=dlf`. Rust callers that construct
+`DLFAuthProviderFactory::create_provider` or `DLFAssumeRoleTokenLoader::from_options`
+directly may omit the provider. A conflicting provider is rejected.
+Use `dlf.role-session-name` to identify a job in audit logs and `dlf.external-id`
+when required by the role's trust policy. Omit token files and static STS tokens.
+
+The DLF client caches the assumed session in memory and renews it on the first
+request within five minutes of expiration. After temporary STS failures it retries
+on subsequent requests with backoff. The old session remains usable only while
+more than 30 seconds remain. While using cached credentials after a failed
+refresh, the client logs the remaining lifetime and retry delay at most once
+per minute per session. Permission errors fail immediately. Table storage
+credentials issued by DLF still refresh independently.
+
 With `storage-fs`, internal REST tables can access an existing FUSE mount:
 
 ```rust

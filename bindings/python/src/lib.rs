@@ -71,9 +71,16 @@ mod tag;
 mod temporal;
 mod temporal_interpolation;
 
+/// Whether the linked Rust crate includes DLF AssumeRole support.
+#[pyfunction]
+fn supports_dlf_assume_role() -> bool {
+    paimon::api::auth::supports_dlf_assume_role()
+}
+
 #[pymodule]
 fn pypaimon_rust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register_module(py, m)?;
+    m.add_function(wrap_pyfunction!(supports_dlf_assume_role, m)?)?;
     register_native_classes(m)?;
     context::register_module(py, m)?;
     m.add_class::<temporal::TemporalIndex>()?;
