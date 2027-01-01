@@ -178,7 +178,9 @@ impl ObjectTable {
     /// Credentials are automatically refreshed, including during multipart uploads.
     /// Retry settings follow FileIO. Set `fs.oss.retry.count` to `0` to disable retries.
     ///
-    /// Use table-relative paths. Direct writes do not commit Paimon snapshots.
+    /// Use table-relative paths. OpenDAL normalizes `ckpt/./x` and `ckpt//x` to
+    /// `ckpt/x`, so writing to either can overwrite the same object.
+    /// Direct writes do not commit Paimon snapshots.
     /// `if_not_exists(true)` prevents overwrites only on OSS buckets that have never
     /// enabled versioning. Conditional writes with `if_match(etag)` are unsupported.
     #[cfg(feature = "storage-oss")]
