@@ -111,11 +111,11 @@ pub(super) fn preload(
     index: &RowIdReadIndex,
     max_bytes: usize,
 ) -> PyResult<Py<PyAny>> {
-    let options = read.table.schema().core_options();
-    if read.filter.is_some()
-        || read.limit.is_some()
+    let options = read.config.table.schema().core_options();
+    if read.config.filter.is_some()
+        || read.config.limit.is_some()
         || read.include_row_kind
-        || read.update_read
+        || read.config.update_read
         || !options.data_evolution_enabled()
         || !options.row_tracking_enabled()
         || options.query_auth_enabled()
@@ -134,7 +134,7 @@ pub(super) fn preload(
         return Err(unsupported());
     }
     let count = index.position_count().ok_or_else(unsupported)?;
-    let table = read.table.copy_with_options(HashMap::from([(
+    let table = read.config.table.copy_with_options(HashMap::from([(
         "blob-as-descriptor".into(),
         "true".into(),
     )]));

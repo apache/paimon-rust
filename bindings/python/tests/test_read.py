@@ -381,10 +381,9 @@ def _make_table_with_data(warehouse):
 def test_scan_and_reader_convenience_methods(tmp_path):
     builder = _make_table_with_data(str(tmp_path)).new_read_builder().with_projection(["id"])
     scan, read = builder.new_scan(), builder.new_read()
-    assert scan.with_slice(1, 3) is scan
-    plan, stats = scan.scan_with_stats()
-    assert stats.final_splits == len(plan.splits())
-    assert scan.explain()[1]["native_planned"]
+    assert scan.with_row_position_slice(1, 3) is scan
+    plan = scan.plan()
+    assert plan.stats().final_splits == len(plan)
     assert read.to_arrow(plan, parallelism=2).to_pydict() == {"id": [2, 3]}
     assert list(read.to_iterator(plan.splits())) == [(2,), (3,)]
     with read.to_arrow_batch_reader(plan.splits()) as batches:
@@ -393,8 +392,54 @@ def test_scan_and_reader_convenience_methods(tmp_path):
     with pytest.raises(ValueError, match="blob_parallelism"):
         read.to_arrow([], blob_parallelism=0)
     with pytest.raises(ValueError):
-        scan.with_slice(3, 2)
+        scan.with_row_position_slice(3, 2)
     assert read.to_arrow(scan.plan()).num_rows == 2
+
+
+@pytest.mark.parametrize("kind", [False, True])
+def test_reader_projection_is_consistent_across_entry_points(tmp_path, kind):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder().with_include_row_kind(kind)
+    plan = builder.new_scan().plan()
+    read = builder.new_read(columns=[("key", ["id"]), ("copy", ["id"])])
+    assert read.raw_files(plan.splits()[0]) is None
+    for source in (plan, plan[:0]):
+        expected = read.to_arrow(source)
+        assert expected.column_names == (["_row_kind"] if kind else []) + ["key", "copy"]
+        assert expected["key"].to_pylist() == ([1, 2, 3] if source else [])
+        assert expected["key"].equals(expected["copy"])
+        with read.to_arrow_batch_reader(source) as reader:
+            assert reader.read_all().equals(expected)
+        if kind:
+            expected = expected.rename_columns(["rowkind", "key", "copy"])
+        for reader in (read.read_arrow(source), *read.read_plans([source])):
+            assert pa.Table.from_batches(list(reader), schema=reader.schema).equals(expected)
+        assert pa.Table.from_batches(read.read(source), schema=expected.schema).equals(expected)
+        assert read.read_arrow(source, include_row_kind=False).schema.names == ["key", "copy"]
+
+
+def test_standalone_reader_and_framework_adapters(tmp_path):
+    builder = _make_table_with_data(str(tmp_path)).new_read_builder()
+    plan = builder.new_scan().plan()
+    standalone = builder.new_read()
+    for name in ("table", "predicate", "read_type", "output_projection"):
+        assert not hasattr(standalone, name)
+    with pytest.raises(TypeError, match="context"):
+        standalone.to_torch(plan)
+    with pytest.raises(TypeError, match="context"):
+        standalone.to_ray(plan)
+
+    class Adapters:
+        @staticmethod
+        def torch(reader, splits, *args, **kwargs):
+            return reader, splits, args, kwargs
+
+        @staticmethod
+        def ray(reader, splits, **kwargs):
+            return reader, splits, kwargs
+
+    reader = builder.new_read(context=Adapters())
+    assert reader.to_torch(plan, 4, streaming=True) == (reader, plan, (4,), {"streaming": True})
+    assert reader.to_ray(plan, concurrency=2) == (reader, plan, {"concurrency": 2})
 
 
 def test_arrow_collection_propagates_missing_file_error(tmp_path):
@@ -414,6 +459,12 @@ def test_balanced_shards_and_python_integer_shuffle(tmp_path):
         return read.to_arrow(scan.plan())["id"].to_pylist()
 
     assert ids(builder.new_scan().with_shard(0, 2, balanced=True)) == [1, 2]
+    for context in (None, object()):
+        scan = builder.new_scan(context=context)
+        assert ids(scan.with_shard(0, 2)) == ids(builder.new_scan().with_shard(0, 2))
+        scan = builder.new_scan(context=context, balanced_shards=True)
+        assert ids(scan.with_shard(0, 2)) == [1, 2]
+        assert ids(scan.with_shard(0, 2, balanced=False)) == ids(builder.new_scan().with_shard(0, 2))
     seed = 2 ** 90 + 37
     assert ids(builder.new_scan().with_chunk_shuffle(seed, 1)) == ids(
         builder.new_scan().with_chunk_shuffle(str(seed), 1))
@@ -434,6 +485,8 @@ def test_read_projection_rejects_empty_paths_and_preserves_duplicate_names(tmp_p
     plain = builder.new_read().to_arrow(plan)
     reader = builder.with_include_row_kind(True).new_read()
     for splits in (plan, []):
+        with pytest.raises(ValueError, match="Ambiguous.*same"):
+            builder.new_read(columns=[("one", ["same"]), ("two", ["same"])]).to_arrow(splits)
         result = reader.to_arrow(splits)
         assert result.column_names == ["_row_kind", "same", "same"]
         assert result.schema.types[1:] == plain.schema.types
@@ -458,6 +511,10 @@ def test_chunk_shuffle_validates_before_replacing_selection(tmp_path):
         assert ids(before) == ids(after)
 
     for context in (None, object()):
+        with pytest.raises((ValueError, RuntimeError), match="missing"):
+            (builder.with_projection(["missing"]).new_scan(context=context)
+             .with_chunk_shuffle(7, 1).plan())
+        builder.with_projection(["id", "name"])
         scan = builder.new_scan(context=context).with_chunk_shuffle(7, 1)
         expected = ids(scan)
         for seed, size in [(True, 1), (False, 1), (8, 2 ** 63)]:
@@ -465,9 +522,9 @@ def test_chunk_shuffle_validates_before_replacing_selection(tmp_path):
                 scan.with_chunk_shuffle(seed, size)
             assert ids(scan) == expected
         with pytest.raises(ValueError, match="chunk_shuffle"):
-            scan.with_slice(0, 1)
+            scan.with_row_position_slice(0, 1)
         assert ids(scan) == expected
-        scan = builder.new_scan(context=context).with_slice(0, 1)
+        scan = builder.new_scan(context=context).with_row_position_slice(0, 1)
         with pytest.raises((ValueError, NotImplementedError), match="chunk_shuffle"):
             scan.with_chunk_shuffle(7, 1)
         assert ids(scan) == [1]
@@ -1207,6 +1264,10 @@ def test_index_captured_row_id_selections():
         ids = pa.array([1, 3, 2, 0, 2]).slice(1)
         result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index.select(ids, exact=True), ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
+        projected = table.new_read_builder().new_read(columns={"alias": "name"})
+        assert pa.Table.from_batches(list(projected.read_row_ids(plan, ids))).to_pydict() == {
+            "alias": ["d", "c", "a", "c"]}
+        assert projected.read_row_ids(plan, ids.slice(0, 0)).schema.names == ["alias"]
         assert list(reader.read_row_ids(plan, ids.slice(0, 0), blob_parallelism=2)) == []
         with pytest.raises(ValueError, match="must be greater than zero"):
             reader.read_row_ids(index.select(ids, exact=True), ids, blob_parallelism=0)

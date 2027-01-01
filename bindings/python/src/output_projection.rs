@@ -20,7 +20,7 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::compute::{is_null, nullif, take};
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -64,76 +64,104 @@ pub(crate) fn projection_columns(
         .collect()
 }
 
-/// Derive fields from the authorized input, including nullability introduced
-/// by a parent ROW or a missing MAP key. Renaming retains the leaf metadata.
-pub(crate) fn project_schema(
-    schema: &Schema,
-    columns: &[(String, Vec<String>)],
-) -> Result<SchemaRef, ArrowError> {
-    let mut fields = Vec::with_capacity(columns.len());
-    for (alias, path) in columns {
-        let mut field = schema.field_with_name(&path[0])?;
-        let mut nullable = field.is_nullable();
-        for name in &path[1..] {
-            field = match field.data_type() {
-                DataType::Struct(children) => children
-                    .find(name)
-                    .map(|(_, f)| f.as_ref())
-                    .ok_or_else(|| ArrowError::SchemaError(format!("Unknown ROW field {name}")))?,
-                DataType::Map(entries, _) => {
-                    let DataType::Struct(pair) = entries.data_type() else {
-                        return Err(ArrowError::SchemaError("Expected MAP entries".into()));
-                    };
-                    nullable = true;
-                    pair[1].as_ref()
-                }
-                ty => {
-                    return Err(ArrowError::SchemaError(format!(
-                        "Cannot select {name} from {ty}"
-                    )))
-                }
-            };
-            nullable |= field.is_nullable();
-        }
-        fields.push(field.clone().with_name(alias).with_nullable(nullable));
-    }
-    Ok(Arc::new(Schema::new_with_metadata(
-        fields,
-        schema.metadata().clone(),
-    )))
+pub(crate) struct OutputProjection {
+    pub(crate) schema: SchemaRef,
+    paths: Vec<(usize, Vec<Step>)>,
 }
 
-pub(crate) fn project_batch(
-    batch: &RecordBatch,
-    columns: &[(String, Vec<String>)],
-    schema: &SchemaRef,
-) -> Result<RecordBatch, ArrowError> {
-    let mut arrays = Vec::with_capacity(columns.len());
-    for (_, path) in columns {
-        let mut array = batch
-            .column_by_name(&path[0])
-            .ok_or_else(|| ArrowError::SchemaError(format!("Unknown column {}", path[0])))?
-            .clone();
-        for name in &path[1..] {
-            array = child(&array, name)?;
-        }
-        arrays.push(array);
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    RecordBatch::try_new_with_options(schema.clone(), arrays, &options)
+enum Step {
+    Field(usize),
+    MapKey(String),
 }
 
-fn child(parent: &ArrayRef, name: &str) -> Result<ArrayRef, ArrowError> {
-    if let Some(rows) = parent.as_any().downcast_ref::<StructArray>() {
-        let field = rows
-            .column_by_name(name)
-            .ok_or_else(|| ArrowError::SchemaError(format!("Unknown ROW field {name}")))?;
-        return if rows.null_count() == 0 {
-            Ok(field.clone())
-        } else {
-            nullif(field, &is_null(rows)?)
-        };
+fn resolve<'a>(fields: &'a Fields, name: &str) -> Result<(usize, &'a Field), ArrowError> {
+    let mut matches = fields.iter().enumerate().filter(|(_, f)| f.name() == name);
+    let (index, field) = matches
+        .next()
+        .ok_or_else(|| ArrowError::SchemaError(format!("Unknown column {name}")))?;
+    if matches.next().is_some() {
+        return Err(ArrowError::SchemaError(format!("Ambiguous column {name}")));
     }
+    Ok((index, field))
+}
+
+impl OutputProjection {
+    /// Resolve names once against the authorized schema, even for empty streams.
+    pub(crate) fn new(
+        schema: &Schema,
+        columns: Vec<(String, Vec<String>)>,
+    ) -> Result<Self, ArrowError> {
+        let mut fields = Vec::with_capacity(columns.len());
+        let mut paths = Vec::with_capacity(columns.len());
+        for (alias, path) in columns {
+            let mut names = path.into_iter();
+            let first = names
+                .next()
+                .ok_or_else(|| ArrowError::SchemaError("Empty column path".into()))?;
+            let (index, mut field) = resolve(schema.fields(), &first)?;
+            let mut nullable = field.is_nullable();
+            let mut steps = Vec::with_capacity(names.len());
+            for name in names {
+                field = match field.data_type() {
+                    DataType::Struct(children) => {
+                        let (child, field) = resolve(children, &name)?;
+                        steps.push(Step::Field(child));
+                        field
+                    }
+                    DataType::Map(entries, _) => {
+                        let DataType::Struct(pair) = entries.data_type() else {
+                            return Err(ArrowError::SchemaError("Expected MAP entries".into()));
+                        };
+                        steps.push(Step::MapKey(name));
+                        nullable = true;
+                        pair[1].as_ref()
+                    }
+                    ty => {
+                        return Err(ArrowError::SchemaError(format!(
+                            "Cannot select {name} from {ty}"
+                        )))
+                    }
+                };
+                nullable |= field.is_nullable();
+            }
+            fields.push(field.clone().with_name(alias).with_nullable(nullable));
+            paths.push((index, steps));
+        }
+        Ok(Self {
+            schema: Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            paths,
+        })
+    }
+
+    pub(crate) fn project(&self, batch: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+        let mut arrays = Vec::with_capacity(self.paths.len());
+        for (index, steps) in &self.paths {
+            let mut array = batch.column(*index).clone();
+            for step in steps {
+                array = match step {
+                    Step::Field(index) => {
+                        let rows = array
+                            .as_any()
+                            .downcast_ref::<StructArray>()
+                            .ok_or_else(|| ArrowError::SchemaError("Expected ROW column".into()))?;
+                        let child = rows.column(*index);
+                        if rows.null_count() == 0 {
+                            child.clone()
+                        } else {
+                            nullif(child, &is_null(rows)?)?
+                        }
+                    }
+                    Step::MapKey(key) => map_value(&array, key)?,
+                };
+            }
+            arrays.push(array);
+        }
+        let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+        RecordBatch::try_new_with_options(self.schema.clone(), arrays, &options)
+    }
+}
+
+fn map_value(parent: &ArrayRef, name: &str) -> Result<ArrayRef, ArrowError> {
     if let Some(map) = parent.as_any().downcast_ref::<MapArray>() {
         let keys = map
             .keys()
@@ -157,4 +185,27 @@ fn child(parent: &ArrayRef, name: &str) -> Result<ArrayRef, ArrowError> {
         "Cannot select {name} from {}",
         parent.data_type()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_ambiguous_nested_fields_before_reading() {
+        let children = vec![
+            Field::new("value", DataType::Int32, true),
+            Field::new("value", DataType::Utf8, true),
+        ];
+        let schema = Schema::new(vec![Field::new(
+            "record",
+            DataType::Struct(children.into()),
+            true,
+        )]);
+        let columns = vec![("alias".into(), vec!["record".into(), "value".into()])];
+        let result = OutputProjection::new(&schema, columns);
+        assert!(
+            matches!(result, Err(ArrowError::SchemaError(message)) if message.contains("Ambiguous column value"))
+        );
+    }
 }

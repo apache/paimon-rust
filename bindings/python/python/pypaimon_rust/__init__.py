@@ -20,6 +20,7 @@ from enum import Enum as _Enum
 from .pypaimon_rust import *
 from .pypaimon_rust import _TABLE_TYPES
 from .pypaimon_rust import datafusion as datafusion
+from . import reading as _reading
 from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .search import SearchTaskExecutor as SearchTaskExecutor, VectorSearchSplit as VectorSearchSplit
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
@@ -42,3 +43,10 @@ TableType = _TableType(
 # Preserve the original import paths for the Python stream protocols too.
 datafusion.UriReader = UriReader
 datafusion.UriReaderFactory = UriReaderFactory
+
+# Keep the native reader as the single public type across all conversions.
+TableRead.to_iterator = _reading.to_iterator
+TableRead.to_pandas = _reading.to_pandas
+TableRead.to_duckdb = _reading.to_duckdb
+TableRead.to_torch = _reading.to_torch
+TableRead.to_ray = _reading.to_ray

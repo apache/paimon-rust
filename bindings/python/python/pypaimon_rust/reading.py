@@ -15,10 +15,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Lazy row iteration over a native reader."""
+"""Python conversions for the SDK TableRead. Optional frameworks load on demand."""
 
 
-def rows(read, splits, parallelism, context):
+def to_iterator(read, splits, *, parallelism=1):
+    """Iterate lazily, retaining the physical row kind for row adapters."""
+    context = read._read_options
     if read.limit == 0:
         return
     batches = read._row_batches(splits, parallelism)
@@ -41,3 +43,29 @@ def rows(read, splits, parallelism, context):
         raise
     else:
         batches.close()
+
+
+def to_pandas(read, splits, parallelism=None):
+    return read.to_arrow(splits, parallelism).to_pandas()
+
+
+def to_duckdb(read, splits, table_name, connection=None, parallelism=None):
+    if connection is None:
+        import duckdb
+        connection = duckdb.connect()
+    connection.register(table_name, read.to_arrow(splits, parallelism))
+    return connection
+
+
+def _adapter(read):
+    if read._read_options is None:
+        raise TypeError("This operation requires a Python table context")
+    return read._read_options
+
+
+def to_torch(read, splits, *args, **kwargs):
+    return _adapter(read).torch(read, splits, *args, **kwargs)
+
+
+def to_ray(read, splits, **kwargs):
+    return _adapter(read).ray(read, splits, **kwargs)

@@ -202,16 +202,21 @@ the configured default partition name match NULL. Pass a predicate dictionary
 as the first argument for other comparisons. `with_partition_filter(None)`
 or `with_partition_filter(spec={})` clears the selector.
 
-Use `scan.with_shard(index, count, balanced=True)` to divide an append scan
-into contiguous row ranges. Configure `with_chunk_shuffle()` first to distribute
-whole shuffled chunks. Primary-key tables keep the default file or bucket
-sharding rules.
+By default, `scan.with_shard(index, count)` follows Java file or bucket
+sharding. On append tables, use `balanced=True` to divide rows into contiguous
+ranges. Set `builder.new_scan(balanced_shards=True)` to make that the default
+for a scan. Shuffled scans distribute whole chunks in either mode.
 
-Use `scan.with_slice(start_pos, end_pos)` for a half-open interval of append
+Use `scan.with_row_position_slice(start, end)` for a half-open interval of append
 row positions. On data evolution tables, `scan.with_row_ranges([(10, 20)])`
 selects row IDs 10 through 20 inclusive. It also accepts Arrow int64 arrays
 and chunked arrays of individual IDs. An empty list selects no rows.
-Use `plan, stats = scan.scan_with_stats()` to capture counters for that plan.
+Use `plan.stats()` to inspect counters for that plan.
+
+Use `builder.new_read(columns={"key": "id"})` to name the output of a read.
+All read methods apply this mapping after filtering. Ambiguous paths raise
+`ValueError` even for empty plans. Omit `columns` to keep the configured
+read type in field order, including duplicate names.
 
 A reader accepts a plan or a list of splits. `read.to_arrow(plan)` collects
 a PyArrow table in split order. `read.to_arrow_batch_reader(plan)` streams
