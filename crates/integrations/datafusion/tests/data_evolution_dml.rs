@@ -415,7 +415,117 @@ async fn insert_without_columns_reads_from_a_data_evolution_table() {
         "INSERT INTO paimon.test_db.t SELECT * FROM paimon.test_db.narrow",
     )
     .await;
-    assert!(error.contains("Column count doesn't match"), "{error}");
+    assert!(error.contains(ROW_ID_ERROR), "{error}");
+}
+
+const ROW_ID_ERROR: &str = "of the INSERT source contains the virtual _ROW_ID";
+
+#[tokio::test]
+async fn insert_without_columns_never_writes_the_virtual_row_id() {
+    let (_tmp, ctx) = setup_sql_context().await;
+    for (table, columns) in [
+        ("t", "item INT, id INT, value BIGINT"),
+        ("narrow", "id INT"),
+        ("wide", "id INT, value BIGINT"),
+    ] {
+        let sql = format!("CREATE TABLE paimon.test_db.{table} ({columns}) {DATA_EVOLUTION}");
+        exec(&ctx, &sql).await;
+    }
+    for sql in [
+        "INSERT INTO paimon.test_db.narrow (id) VALUES (9), (10)",
+        "INSERT INTO paimon.test_db.wide (id, value) VALUES (1, 10), (2, 20)",
+        "INSERT INTO paimon.test_db.t (item, id, value) VALUES (7, 7, 70)",
+    ] {
+        exec(&ctx, sql).await;
+    }
+    let count = |filter: &str| format!("SELECT item FROM paimon.test_db.t WHERE {filter}");
+    let original = count("item = 7 AND id = 7 AND value = 70");
+
+    let too_many = "Column count doesn't match insert query!";
+    for insert in ["INSERT INTO", "INSERT OVERWRITE"] {
+        for (source, message) in [
+            // As many columns as the target, one of them the virtual `_ROW_ID`.
+            (
+                "SELECT unnest([1, 2]) AS item, n.* FROM paimon.test_db.narrow n",
+                ROW_ID_ERROR,
+            ),
+            (
+                "SELECT 1 AS item, n.* FROM paimon.test_db.narrow n",
+                ROW_ID_ERROR,
+            ),
+            (
+                "SELECT n.*, 200 AS value FROM paimon.test_db.narrow n",
+                ROW_ID_ERROR,
+            ),
+            (
+                "SELECT 1 AS item, n.* FROM paimon.test_db.narrow n UNION ALL SELECT 2, 20, 200",
+                ROW_ID_ERROR,
+            ),
+            // The name of the last column is that of the first branch.
+            (
+                "SELECT 2, 20, 200 UNION ALL SELECT 1, n.* FROM paimon.test_db.narrow n",
+                ROW_ID_ERROR,
+            ),
+            (
+                "SELECT 2, 20, CAST(200 AS INT) UNION SELECT 1, n.* FROM paimon.test_db.narrow n",
+                ROW_ID_ERROR,
+            ),
+            (
+                "SELECT * FROM (SELECT 1, n.* FROM paimon.test_db.narrow n) s(item, id, value)",
+                ROW_ID_ERROR,
+            ),
+            // One more column than the target, but not a plain `_ROW_ID` at the end.
+            (
+                "SELECT 1 AS item, w.* FROM paimon.test_db.wide w UNION ALL SELECT 2, 20, 200, 3",
+                too_many,
+            ),
+            (
+                "SELECT a.*, b.* FROM paimon.test_db.narrow a CROSS JOIN paimon.test_db.narrow b",
+                too_many,
+            ),
+            ("SELECT 1, 2, 3, unnest([33]) AS \"_ROW_ID\"", too_many),
+        ] {
+            let sql = format!("{insert} paimon.test_db.t {source}");
+            let error = plan_error(&ctx, &sql).await;
+            assert!(error.contains(message), "{sql}: {error}");
+        }
+    }
+    assert_eq!(common::row_count(&ctx, &original).await, 1);
+    assert_eq!(common::row_count(&ctx, &count("true")).await, 1);
+
+    // With the source's stored columns matching the target, `_ROW_ID` is left out.
+    for (source, rows) in [
+        (
+            "SELECT unnest([1, 2]) AS item, w.* FROM paimon.test_db.wide w",
+            4,
+        ),
+        (
+            "SELECT 1 AS item, w.* FROM paimon.test_db.wide w
+             UNION ALL SELECT 2, w.* FROM paimon.test_db.wide w",
+            4,
+        ),
+        // Computed from `_ROW_ID`, and listed columns, are both on purpose.
+        (
+            "SELECT 1, id, \"_ROW_ID\" * 0 + id * 10 FROM paimon.test_db.wide",
+            2,
+        ),
+    ] {
+        exec(&ctx, &format!("INSERT OVERWRITE paimon.test_db.t {source}")).await;
+        let copied = count("item IN (1, 2) AND value = id * 10");
+        assert_eq!(common::row_count(&ctx, &copied).await, rows, "{source}");
+        assert_eq!(
+            common::row_count(&ctx, &count("true")).await,
+            rows,
+            "{source}"
+        );
+    }
+    exec(
+        &ctx,
+        "INSERT OVERWRITE paimon.test_db.t (item, id, value)
+         SELECT 1, id, \"_ROW_ID\" FROM paimon.test_db.wide",
+    )
+    .await;
+    assert_eq!(common::row_count(&ctx, &count("value IN (0, 1)")).await, 2);
 }
 
 #[tokio::test]
