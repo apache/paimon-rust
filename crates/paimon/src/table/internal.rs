@@ -1017,15 +1017,6 @@ pub async fn copy_with_dynamic_options(
     view.resolve_time_travel(false).await
 }
 
-/// Replay only explicit overrides on a newly loaded schema, including removals.
-pub fn dynamic_options(table: &Table) -> impl Iterator<Item = (String, Option<String>)> + '_ {
-    let options = table.schema().options();
-    table
-        .applied_dynamic_option_keys
-        .iter()
-        .map(move |key| (key.clone(), options.get(key).cloned()))
-}
-
 /// Like Java FileStoreTable.copyWithoutTimeTravel, apply dynamic options to
 /// the branch schema without resolving a new snapshot or replacing its fields.
 pub async fn copy_without_time_travel(
@@ -1040,8 +1031,10 @@ pub async fn copy_without_time_travel(
         // The target schema is checked below. Validate the source before switching.
         check_immutable_options(table.schema(), &changes)?;
         let target = table.copy_with_branch(branch).await?;
-        for (key, value) in dynamic_options(table) {
-            changes.entry(key).or_insert(value);
+        for key in &table.applied_dynamic_option_keys {
+            changes
+                .entry(key.clone())
+                .or_insert_with(|| current.get(key).cloned());
         }
         Some(target)
     } else {

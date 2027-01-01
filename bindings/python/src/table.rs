@@ -890,18 +890,7 @@ impl PyTable {
     }
 
     /// Refresh this branch's schema, retaining the current options and FileIO.
-    /// With a freshly loaded catalog table, replay only this view's explicit overrides.
-    #[pyo3(signature = (latest=None))]
-    fn copy_with_latest_schema(&self, py: Python<'_>, latest: Option<&Self>) -> PyResult<Self> {
-        if let Some(latest) = latest {
-            self.require_branch_head()?;
-            latest.require_branch_head()?;
-            if self.branch() != latest.branch() || self.location() != latest.location() {
-                return Err(PyValueError::new_err("Expected the same table and branch"));
-            }
-            let options = paimon::table::internal::dynamic_options(self.native()?).collect();
-            return latest.copy_without_time_travel(py, options);
-        }
+    fn copy_with_latest_schema(&self, py: Python<'_>) -> PyResult<Self> {
         let table = execute(py, self.native()?.copy_with_latest_schema())?;
         self.with_table(table)
     }
