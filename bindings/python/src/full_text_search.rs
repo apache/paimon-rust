@@ -19,9 +19,7 @@
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::{
-    dict_to_partition_predicate, dict_to_search_predicate, validate_full_text_filter,
-};
+use crate::predicate::{partition_predicate, search_predicate, validate_full_text_filter};
 use crate::search_plan::{full_text_splits_from_python, full_text_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -33,7 +31,7 @@ use paimon::table::{
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 use std::sync::Arc;
 
 #[pyclass(name = "FullTextSearchBuilder", module = "pypaimon_rust")]
@@ -112,18 +110,18 @@ impl PyFullTextSearchBuilder {
     }
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (filter, has_data) = dict_to_search_predicate(predicate, slf.table.schema())?;
+        let (filter, has_data) = search_predicate(predicate, slf.table.schema())?;
         validate_full_text_filter(has_data)?;
         slf.inner.with_filter(filter);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_partition_predicate(predicate, slf.table.schema())?;
+        let filter = partition_predicate(predicate, slf.table.schema())?;
         slf.inner.with_partition_filter(filter).map_err(to_py_err)?;
         Ok(slf)
     }

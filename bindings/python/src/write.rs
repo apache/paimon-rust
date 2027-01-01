@@ -42,7 +42,7 @@ use crate::blob_uri_reader::{
 };
 use crate::commit_callback::{PyCommitCallbackContext, PyDataFileMeta};
 use crate::error::to_py_err;
-use crate::predicate::{dict_to_table_predicate, py_to_datum};
+use crate::predicate::{py_to_datum, table_predicate};
 use crate::search_plan::{file_values as index_files, PyIndexFileMeta};
 use crate::table::boolean_option;
 
@@ -1160,13 +1160,13 @@ impl UpdateContext {
     fn update_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         assignments: &Bound<'_, PyDict>,
         read_columns: Option<Vec<String>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let predicate = predicate
-            .map(|predicate| dict_to_table_predicate(predicate, self.builder.table.schema(), true))
+            .map(|predicate| table_predicate(predicate, self.builder.table.schema(), true))
             .transpose()?;
         let callback_error = Arc::new(Mutex::new(None));
         let assignments = crate::update_assignment::from_python(
@@ -1313,11 +1313,11 @@ impl UpdateContext {
     fn delete_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let predicate = predicate
-            .map(|predicate| dict_to_table_predicate(predicate, self.builder.table.schema(), true))
+            .map(|predicate| table_predicate(predicate, self.builder.table.schema(), true))
             .transpose()?;
         let messages = py
             .detach(|| runtime().block_on(self.inner.delete_by_predicate(predicate)))
@@ -1863,7 +1863,7 @@ impl PyStreamTableUpdate {
     fn update_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         assignments: &Bound<'_, PyDict>,
         commit_identifier: i64,
         read_columns: Option<Vec<String>>,
@@ -1953,7 +1953,7 @@ impl PyStreamTableUpdate {
     fn delete_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         commit_identifier: i64,
     ) -> PyResult<Vec<PyCommitMessage>> {
         let _ = commit_identifier;
@@ -2000,7 +2000,7 @@ impl PyBatchTableUpdate {
     fn delete_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.context.delete_by_predicate(py, predicate)
     }
@@ -2050,7 +2050,7 @@ impl PyBatchTableUpdate {
     fn update_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         assignments: &Bound<'_, PyDict>,
         read_columns: Option<Vec<String>>,
     ) -> PyResult<Vec<PyCommitMessage>> {

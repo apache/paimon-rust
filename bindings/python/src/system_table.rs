@@ -23,7 +23,6 @@ use arrow::pyarrow::ToPyArrow;
 use paimon::table::SystemRead;
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
 #[pyclass(name = "SystemRead", module = "pypaimon_rust")]
 pub struct PySystemRead {
@@ -71,12 +70,10 @@ impl PySystemRead {
 
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = crate::predicate::dict_to_system_predicate(
-            predicate,
-            slf.inner.full_row_type().fields(),
-        )?;
+        let predicate =
+            crate::predicate::system_predicate(predicate, slf.inner.full_row_type().fields())?;
         slf.inner.with_filter(predicate).map_err(to_py_err)?;
         Ok(slf)
     }

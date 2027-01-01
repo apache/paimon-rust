@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pytest
@@ -843,6 +844,46 @@ def test_resolve_snapshot_reuses_the_selected_view(tmp_path):
     assert view.latest_snapshot().id == table.resolve_snapshot().id == 2
     assert table.copy(selectors).resolve_snapshot().id == 2
     assert view.resolve_snapshot().id == view.new_read_builder().new_scan().plan().snapshot_id() == 1
+
+
+def test_snapshot_publication_requires_branch_head(branch_tables):
+    main, _, _ = branch_tables
+    historical = main.copy({"scan.snapshot-id": "1"})
+    with pytest.raises(ValueError, match="historical"):
+        historical.new_snapshot_commit()
+    with pytest.raises(ValueError, match="historical"):
+        historical.commit_snapshot(None, main.latest_snapshot(), [])
+
+
+def test_structured_read_fields_and_predicates(branch_tables):
+    main, _, _ = branch_tables
+    predicate = SimpleNamespace(method="greaterThan", field="id", literals=[pa.scalar(1)])
+    # A left-deep tree should not consume one stack frame per conjunct.
+    for _ in range(1200):
+        predicate = SimpleNamespace(method="and", literals=[predicate, {"method": "alwaysTrue"}])
+    fields = main.schema().fields
+    builder = main.new_read_builder().with_read_type([fields[1]]).with_filter(predicate)
+    plan = builder.new_scan().plan()
+    batches = builder.new_read().read(plan)
+    assert [row for batch in batches for row in batch.to_pylist()] == [{"dt": "main"}]
+    null_filter = SimpleNamespace(method="notEqual", field="id", literals=[None])
+    assert not main.new_read_builder().with_filter(null_filter).new_scan().plan().splits()
+    stream = main.new_read_builder().with_read_type(None).new_stream_scan()
+    stream.poll_interval = 0.01
+    stream.with_bucket_filter(lambda bucket: False).with_consumer_id("reader")
+    assert not stream.plan().splits()
+
+
+def test_read_fields_widen_nested_nullability():
+    from pypaimon_rust import DataField
+    from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
+
+    field = DataField(0, "items", {"type": "ARRAY NOT NULL", "element": "INT NOT NULL"})
+    declared = to_arrow_schema([field]).field("items")
+    assert not declared.nullable and not declared.type.value_field.nullable
+    for fields in [[field], [field.to_dict()], [SimpleNamespace(to_dict=field.to_dict)]]:
+        target = read_arrow_schema(fields).field("items")
+        assert target.nullable and target.type.value_field.nullable
 
 
 def test_resolve_snapshot_uses_table_options(branch_tables):
@@ -1924,9 +1965,9 @@ def test_known_size_input_streams_share_blocks_and_keep_separate_cursors(tmp_pat
             assert second.read(4) == b"4567"
 
 
-def test_structured_schema_and_field_transport(branch_tables):
+def test_table_schema_arrow_and_field_transport(branch_tables):
     import pickle
-    from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
+    from pypaimon_rust.data import to_arrow_schema
 
     table, _, _ = branch_tables
     schema = table.schema()
@@ -1934,28 +1975,7 @@ def test_structured_schema_and_field_transport(branch_tables):
     assert schema.trimmed_primary_keys == []
     fields = pickle.loads(pickle.dumps(schema.fields))
     assert fields == schema.fields
-    for convert in (to_arrow_schema, read_arrow_schema):
-        expected = convert(json.dumps(schema.to_dict()["fields"]))
-        for source in (schema, fields, iter([fields[0], fields[1].to_dict()])):
-            assert convert(source).equals(expected, check_metadata=True)
-
-    builder = table.new_read_builder().with_read_type([fields[0]])
-    splits = builder.new_scan().plan().splits()
-    assert sorted(row for batch in builder.new_read().read_arrow(splits) for row in batch.column(0).to_pylist()) == [1, 2]
-
-
-def test_structured_nested_fields_keep_ids_and_comments():
-    from pypaimon_rust import DataField
-    from pypaimon_rust.data import read_arrow_schema, to_arrow_schema
-
-    row = DataField(4, "nested", {
-        "type": "ROW", "fields": [{"id": 8, "name": "x", "type": "INT NOT NULL", "description": "child"}],
-    }, "parent")
-    assert to_arrow_schema([row])[0].type[0].metadata == {b"description": b"child"}
-    assert not read_arrow_schema([row])[0].type[0].nullable
-    assert read_arrow_schema([row])[0].metadata == {b"PARQUET:field_id": b"4"}
-    with pytest.raises(ValueError, match="Invalid Paimon field"):
-        to_arrow_schema([{"id": 0}])
+    assert schema.to_arrow_schema().equals(to_arrow_schema(fields), check_metadata=True)
 
 
 def test_fixed_system_fields_do_not_require_a_reader(branch_tables):

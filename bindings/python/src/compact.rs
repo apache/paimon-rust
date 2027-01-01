@@ -23,10 +23,9 @@ use paimon::table::{CompactMetrics, Table};
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyRuntimeWarning;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
 
 use crate::error::to_py_err;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::table_predicate;
 
 /// One-shot table compaction, mirroring the `CALL sys.compact` procedure:
 /// plan the tasks, execute all of them, then submit everything in a single
@@ -73,9 +72,9 @@ impl PyCompactBuilder {
     /// Repeated calls combine the filters with AND.
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = table_predicate(predicate, slf.table.schema(), true)?;
         // Validation belongs to the core builder; each filter is checked alone.
         slf.table
             .new_compact_builder()

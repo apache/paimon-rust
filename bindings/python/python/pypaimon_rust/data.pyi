@@ -19,7 +19,6 @@ from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Mapping, Optio
 
 import pyarrow
 
-from . import _SchemaFields
 from .uri_reader import UriReaderFactory
 
 _T = TypeVar("_T")
@@ -155,11 +154,11 @@ class VideoFormatWriter:
 
 def iter_rows(batch: pyarrow.RecordBatch) -> Iterator[tuple[Any, ...]]: ...
 
-def to_arrow_schema(fields: _SchemaFields) -> pyarrow.Schema:
-    """Convert Paimon fields, a table schema or field JSON to an Arrow schema with nested column comments."""
+def to_arrow_schema(fields: Union[str, Sequence[object]]) -> pyarrow.Schema:
+    """Convert Paimon fields or field JSON to an Arrow schema with nested column comments."""
     ...
 
-def read_arrow_schema(fields: _SchemaFields) -> pyarrow.Schema:
+def read_arrow_schema(fields: Union[str, Sequence[object]]) -> pyarrow.Schema:
     """Build the reader's Arrow schema with storage field IDs and generation expressions."""
     ...
 

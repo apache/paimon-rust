@@ -1084,8 +1084,9 @@ impl PyTable {
         })
     }
 
-    fn new_snapshot_commit(slf: Py<Self>) -> metadata::PySnapshotCommit {
-        metadata::PySnapshotCommit { table: slf }
+    fn new_snapshot_commit(slf: PyRef<'_, Self>) -> PyResult<metadata::PySnapshotCommit> {
+        slf.require_branch_head()?;
+        Ok(metadata::PySnapshotCommit { table: slf.into() })
     }
 
     fn tag_manager(slf: Py<Self>) -> metadata::PyTagManager {
@@ -1252,6 +1253,7 @@ impl PyTable {
         snapshot: &PySnapshot,
         statistics: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
+        self.require_branch_head()?;
         let statistics = statistics
             .map(crate::catalog::records)
             .transpose()?

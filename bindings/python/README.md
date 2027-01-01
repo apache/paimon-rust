@@ -184,6 +184,18 @@ unrestricted access and applies only to that call.
 Both modes respect the scan limit. Explicit incremental scans created with
 `new_incremental_scan()` accept only `plan()` with the default file selection.
 
+Use `builder.with_snapshot(snapshot)` to keep the current schema and bind a
+read to a captured snapshot. Passing `None` selects an empty batch. Chain
+`with_full_scan()` to ignore startup windows. System reads and searches accept
+the same snapshot through their own `with_snapshot()` methods.
+
+`builder.with_read_type(fields)` accepts SDK fields, field dictionaries or
+objects with `to_dict()`. The reader allows missing values during schema evolution.
+Pass a ROW JSON string to specify the exact reader type. Filters accept
+predicate dictionaries or objects with `method`, `field` and `literals`. Compound
+objects store their children in `literals` and nested fields can specify the full
+source path in `field_path`.
+
 Use `builder.with_partition_filter(spec={"pt": "10"})` to select partitions by
 value. Rust converts each value to the partition column's type. `None` and
 the configured default partition name match NULL. Pass a predicate dictionary
