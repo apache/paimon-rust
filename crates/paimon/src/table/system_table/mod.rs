@@ -65,6 +65,13 @@ const NAMES: &[&str] = &[
     "tags",
 ];
 
+fn canonical_name(name: &str) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(name))
+}
+
 /// Reads a system table in one batch using the resolved table environment.
 #[derive(Debug, Clone)]
 pub struct SystemRead {
@@ -91,15 +98,11 @@ impl SystemRead {
             return Err(invalid("System tables require a Paimon table"));
         }
         options.ensure_read_authorized()?;
-        let name = NAMES
-            .iter()
-            .copied()
-            .find(|candidate| candidate.eq_ignore_ascii_case(name))
-            .ok_or_else(|| {
-                invalid(format!(
-                    "System table '{name}' requires a catalog or is unknown"
-                ))
-            })?;
+        let name = canonical_name(name).ok_or_else(|| {
+            invalid(format!(
+                "System table '{name}' requires a catalog or is unknown"
+            ))
+        })?;
         if name == "row_ranges" && !options.data_evolution_enabled() {
             return Err(invalid(
                 "System table 'row_ranges' requires a Data Evolution table.",
@@ -129,6 +132,7 @@ impl SystemRead {
     /// Static metadata only. No table, snapshot, or read authorization is acquired.
     /// Audit and binlog schemas depend on the source table and require a reader.
     pub fn declared_fields(name: &str) -> Result<Vec<DataField>> {
+        let name = canonical_name(name).unwrap_or(name);
         logical_fields(&schema_for_name(name)?)
     }
 

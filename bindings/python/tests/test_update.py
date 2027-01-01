@@ -1784,14 +1784,26 @@ def test_shard_projection_widens_required_nested_fields(tmp_path):
     builder = table.new_batch_write_builder()
     writer = builder.new_write()
     value = pa.struct([pa.field("x", pa.int32(), nullable=False)])
-    writer.write_arrow(pa.table({"id": pa.array([1], pa.int32()), "value": pa.array([{"x": 2}], value)}))
+    values = [{"x": 2}, None]
+    writer.write_arrow(pa.table({"id": pa.array([1, 2], pa.int32()), "value": pa.array(values, value)}))
     builder.new_commit().commit(writer.prepare_commit())
 
-    update = table.new_batch_write_builder().new_update().with_update_type(["value"])
+    builder = table.new_batch_write_builder()
+    update = builder.new_update().with_update_type(["value"])
     shard = update.new_shard_updator(0, 1, projection=["value"]).with_pyarrow_reader()
     try:
         with shard.arrow_reader() as reader:
             assert reader.schema.field("value").type[0].nullable
-            assert reader.read_all().to_pylist() == [{"value": {"x": 2}}]
+            batch, = reader
+            assert batch.column("value").to_pylist() == values
+        invalid = pa.array([{"x": None}, None], batch.column("value").type)
+        with pytest.raises(ValueError, match="non-nullable"):
+            shard.update_by_arrow_batch(pa.record_batch([invalid], schema=batch.schema))
+        shard.update_by_arrow_batch(batch)
+        builder.new_commit().commit(shard.prepare_commit())
     finally:
         shard.close()
+
+    read = table.new_read_builder()
+    result = pa.Table.from_batches(read.new_read().read(read.new_scan().plan().splits()))
+    assert result.column("value").to_pylist() == values

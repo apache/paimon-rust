@@ -1982,8 +1982,8 @@ def test_fixed_system_fields_do_not_require_a_reader(branch_tables):
     from pypaimon_rust import SystemRead
 
     table, _, _ = branch_tables
-    for name in ("options", "snapshots", "schemas", "table_indexes"):
+    for name in ("options", "snapshots", "schemas", "table_indexes", "SNAPSHOTS", "TaBlE_InDeXeS"):
         assert SystemRead.declared_fields(name) == table.new_system_read(name).read_type()
-    for name in ("audit_log", "binlog", "not_a_system_table"):
+    for name in ("audit_log", "binlog", "AuDiT_LoG", "BINLOG", "not_a_system_table"):
         with pytest.raises(ValueError, match="no static schema"):
             SystemRead.declared_fields(name)
