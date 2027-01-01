@@ -61,19 +61,6 @@ impl PyTableSchema {
             .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
-    /// Apply options to the supplied schema without opening the table's storage.
-    #[staticmethod]
-    fn copy_with_options(
-        schema_json: &str,
-        options: HashMap<String, Option<String>>,
-    ) -> PyResult<Self> {
-        let schema: TableSchema = serde_json::from_str(schema_json)
-            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
-        paimon::table::internal::copy_schema_with_options(&schema, options)
-            .map(Self::new)
-            .map_err(crate::table::copy_error)
-    }
-
     fn __eq__(&self, py: Python<'_>, other: &Self) -> PyResult<bool> {
         Ok(self.resolved(py)? == other.resolved(py)?)
     }

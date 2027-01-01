@@ -62,6 +62,7 @@ use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
     TableWrite, VectorRead, VectorScanPlan,
 };
+use crate::spec::TableType;
 
 /// The resolved view travels with a table, while authorization and snapshot verification
 /// always belong to the receiving process.
@@ -1016,23 +1017,31 @@ pub async fn copy_with_dynamic_options(
     view.resolve_time_travel(false).await
 }
 
+/// Replay only explicit overrides on a newly loaded schema, including removals.
+pub fn dynamic_options(table: &Table) -> impl Iterator<Item = (String, Option<String>)> + '_ {
+    let options = table.schema().options();
+    table
+        .applied_dynamic_option_keys
+        .iter()
+        .map(move |key| (key.clone(), options.get(key).cloned()))
+}
+
 /// Like Java FileStoreTable.copyWithoutTimeTravel, apply dynamic options to
 /// the branch schema without resolving a new snapshot or replacing its fields.
 pub async fn copy_without_time_travel(
     table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
-    check_immutable_options(table.schema(), &changes)?;
     let current = table.schema().options();
     let branch = changes
         .get("branch")
         .map(|name| name.as_deref().unwrap_or("main"));
     let switched = if let Some(branch) = branch.filter(|name| *name != table.branch()) {
+        // The target schema is checked below. Validate the source before switching.
+        check_immutable_options(table.schema(), &changes)?;
         let target = table.copy_with_branch(branch).await?;
-        for key in &table.applied_dynamic_option_keys {
-            changes
-                .entry(key.clone())
-                .or_insert_with(|| current.get(key).cloned());
+        for (key, value) in dynamic_options(table) {
+            changes.entry(key).or_insert(value);
         }
         Some(target)
     } else {
@@ -1098,6 +1107,33 @@ fn check_immutable_options(
     changes: &std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<()> {
     let current = schema.options();
+    let kind = schema.core_options().table_type()?;
+    if !matches!(kind, TableType::Table | TableType::MaterializedTable) {
+        if changes.get("branch").is_some_and(Option::is_some) {
+            return Err(crate::Error::Unsupported {
+                message: format!("{kind} does not support branches"),
+            });
+        }
+        for key in crate::spec::scan_selectors() {
+            let value = changes
+                .get(key)
+                .map(Option::as_ref)
+                .unwrap_or_else(|| current.get(key));
+            if let Some(value) = value {
+                if key == "scan.mode"
+                    && matches!(
+                        value.as_str(),
+                        "default" | "latest-full" | "full" | "latest"
+                    )
+                {
+                    continue;
+                }
+                return Err(crate::Error::Unsupported {
+                    message: format!("{kind} does not support time travel or incremental scans"),
+                });
+            }
+        }
+    }
     for (key, value) in changes {
         if current.get(key) == value.as_ref() {
             continue;

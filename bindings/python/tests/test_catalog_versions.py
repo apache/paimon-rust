@@ -621,6 +621,33 @@ def test_table_lookup_and_worker_restore(transport, tmp_path, by_id, kind, exter
     assert len(server.requests) == 1
 
 
+@pytest.mark.parametrize("kind", ["format-table", "object-table", "iceberg-table", "lance-table"])
+def test_copy_table_options_without_snapshot_support(transport, tmp_path, kind):
+    server, catalog = transport
+    fields = [] if kind == "object-table" else [dict(id=0, name="id", type="INT")]
+    server.body = dict(id="table-id", name="t", schemaId=7, path=str(tmp_path), isExternal=False,
+                       schema=dict(fields=fields, partitionKeys=[], primaryKeys=[],
+                                   options={"type": kind, "file.format": "parquet", "custom": "base"}))
+    table = catalog.get_table(("db", "t"))
+    server.body = None
+    for copy in (table.copy, table.copy_without_time_travel):
+        view = copy({"custom": None, "read.batch-size": "7"})
+        worker = pickle.loads(pickle.dumps(view))
+        assert worker.identifier_parts() == table.identifier_parts()
+        assert worker.location() == table.location()
+        assert worker.uuid() == table.uuid()
+        assert worker.schema().options["read.batch-size"] == "7"
+        assert "custom" not in worker.schema().options
+        assert table.schema().options["custom"] == "base"
+        for key, value in [("branch", "dev"), ("scan.snapshot-id", "1"), ("scan.mode", "latest-delta"),
+                           ("scan.file-creation-time-millis", "0"), ("incremental-between", "1,2")]:
+            with pytest.raises(NotImplementedError):
+                copy({key: value})
+        with pytest.raises(ValueError, match="table type"):
+            copy({"type": "table"})
+    assert len(server.requests) == 1
+
+
 def test_rest_resolved_schema_keeps_source_identity_and_query_auth(transport, tmp_path):
     server, catalog = transport
     source = ("db.one", "t.two$branch_dev")

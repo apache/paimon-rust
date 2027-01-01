@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pyarrow as pa
 import pytest
 
-from pypaimon_rust import CatalogError, Instant, PaimonCatalog, RowIdPlan, Table, TableSchema
+from pypaimon_rust import CatalogError, Instant, PaimonCatalog, RowIdPlan, Table
 from pypaimon_rust.datafusion import SQLContext
 
 
@@ -1485,7 +1485,7 @@ def test_invalid_identifier_types(tmp_path, identifier):
 def test_dynamic_options_across_branch_copies(branch_tables):
     main, _, _ = branch_tables
     assert main.copy({"type": "TABLE"}).schema_json() == main.schema_json()
-    schema = TableSchema.copy_with_options(main.schema_json(), {"read.batch-size": "42"})
+    schema = main.copy({"read.batch-size": "42"}).schema()
     assert schema.options["read.batch-size"] == "42"
     view = main.copy({"read.batch-size": "7", "read.parallelism": "2"})
     updated = view.copy({"read.parallelism": None}).copy({"branch": "blue"})
@@ -1519,7 +1519,7 @@ def test_time_travel_keeps_current_options_and_uses_historical_field_names(tmp_p
     ]))
     table = catalog.get_table("default.t")
     options = {"scan.snapshot-id": "1"}
-    schema = TableSchema.copy_with_options(table.schema_json(), options)
+    schema = table.copy_without_time_travel(options).schema()
     assert schema.options["scan.snapshot-id"] == "1"
     assert schema.options["sequence.field"] == "rev"
     assert schema.fields[1].name == "rev"
@@ -1598,6 +1598,16 @@ def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
     assert refreshed.schema().options["read.batch-size"] == "7"
     assert "read.parallelism" not in current.schema().options
     assert refreshed.schema().options["read.parallelism"] == "4"
+    # A catalog reload must preserve explicit removals while picking up new defaults.
+    latest = PaimonCatalog({"warehouse": str(root.parent.parent)}).get_table("bdb.t")
+    reloaded = current.copy_with_latest_schema(latest)
+    assert reloaded.schema().comment == "new schema"
+    assert reloaded.schema().options["read.batch-size"] == "7"
+    assert "read.parallelism" not in reloaded.schema().options
+    assert reloaded.schema().options["partition.default-name"] == "LATEST"
+    assert latest.schema().options["read.parallelism"] == "4"
+    with pytest.raises(ValueError, match="same table and branch"):
+        current.copy_with_latest_schema(blue)
     assert refreshed.schema().options["sequence.field.sort-order"] == "descending"
     assert blue.copy_with_latest_schema().branch() == "blue"
     assert json.loads(blue.copy_with_latest_schema().schema_json())["id"] == 0
@@ -1607,6 +1617,10 @@ def test_copy_with_latest_schema_preserves_options_and_branch(branch_tables):
     selected = refreshed.copy({"scan.snapshot-id": "1"}).copy_with_latest_schema()
     assert selected.schema().comment == "new schema"
     assert selected.new_read_builder().new_scan().plan().snapshot_id() == 1
+    with pytest.raises(ValueError, match="historical"):
+        selected.copy_with_latest_schema(latest)
+    with pytest.raises(ValueError, match="historical"):
+        current.copy_with_latest_schema(selected)
 
 
 def test_snapshot_read_does_not_change_incremental_table_options(branch_tables):
