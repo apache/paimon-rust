@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use paimon::spec::{DataField, TableSchema};
+use paimon::spec::{ArrayType, DataField, DataType, MapType, RowType, TableSchema};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::PyDict;
@@ -165,6 +165,69 @@ impl PyTableSchema {
     fn comment(&self) -> Option<String> {
         self.inner.comment().map(str::to_string)
     }
+}
+
+/// Read fields directly from the SDK or from an object exposing the Paimon
+/// field representation. Only the latter crosses the Python object boundary.
+pub(crate) fn fields_from_python(fields: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> {
+    fields
+        .try_iter()?
+        .map(|item| {
+            let item = item?;
+            if let Ok(field) = item.cast::<PyDataField>() {
+                return Ok(field.borrow().inner.clone());
+            }
+            let value = if item.is_instance_of::<PyDict>() {
+                item
+            } else {
+                item.call_method0("to_dict")?
+            };
+            Ok(pythonize::depythonize(&value)?)
+        })
+        .collect()
+}
+
+// Missing columns and casts can produce NULL even for required fields.
+// Arrow map keys keep their declared nullability.
+fn runtime_type(ty: &DataType, nullable: bool) -> paimon::Result<DataType> {
+    Ok(match ty {
+        DataType::Row(row) => DataType::Row(RowType::with_nullable(
+            nullable,
+            runtime_fields(row.fields())?,
+        )),
+        DataType::Array(array) => DataType::Array(ArrayType::with_nullable(
+            nullable,
+            runtime_type(array.element_type(), true)?,
+        )),
+        DataType::Map(map) => DataType::Map(MapType::with_nullable(
+            nullable,
+            runtime_type(map.key_type(), map.key_type().is_nullable())?,
+            runtime_type(map.value_type(), true)?,
+        )),
+        _ => ty.copy_with_nullable(nullable)?,
+    })
+}
+
+pub(crate) fn runtime_fields(fields: &[DataField]) -> paimon::Result<Vec<DataField>> {
+    fields
+        .iter()
+        .map(|field| {
+            Ok(field
+                .clone()
+                .with_data_type(runtime_type(field.data_type(), true)?))
+        })
+        .collect()
+}
+
+pub(crate) fn read_fields(value: &Bound<'_, PyAny>) -> PyResult<Vec<DataField>> {
+    if let Ok(json) = value.extract::<String>() {
+        return serde_json::from_str::<RowType>(&json)
+            .map(|row| row.fields().to_vec())
+            .map_err(|err| {
+                pyo3::exceptions::PyValueError::new_err(format!("invalid Paimon read type: {err}"))
+            });
+    }
+    runtime_fields(&fields_from_python(value)?).map_err(crate::error::to_py_err)
 }
 
 #[pyclass(name = "DataField", module = "pypaimon_rust", from_py_object, eq)]

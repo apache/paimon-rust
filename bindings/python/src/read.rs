@@ -27,7 +27,7 @@ use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
-use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
+use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, TableType};
 use paimon::table::internal::{
     blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
 };
@@ -44,7 +44,7 @@ use tokio::sync::Notify;
 
 use crate::error::to_py_err;
 use crate::output_projection::{project_batch, project_schema, projection_columns};
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::table_predicate;
 use crate::snapshot::PySnapshot;
 
 pub(crate) mod blob_descriptors;
@@ -83,6 +83,32 @@ pub(crate) fn extract_options(options: &Bound<'_, PyDict>) -> PyResult<HashMap<S
         out.insert(key, val);
     }
     Ok(out)
+}
+
+pub(crate) fn selects_snapshot(options: &HashMap<String, Option<String>>) -> bool {
+    options.keys().any(|key| {
+        TIME_TRAVEL_SELECTORS.contains(&key.as_str())
+            || matches!(
+                key.as_str(),
+                "scan.file-creation-time-millis"
+                    | "scan.creation-time-millis"
+                    | "incremental-between"
+                    | "incremental-between-timestamp"
+                    | "incremental-to-auto-tag"
+                    | "branch"
+                    | "scan.mode"
+            )
+    })
+}
+
+pub(crate) fn capture_snapshot(
+    py: Python<'_>,
+    table: &Table,
+    snapshot: Option<&crate::snapshot::PySnapshot>,
+) -> PyResult<ReadSnapshot> {
+    py.detach(|| runtime().block_on(paimon::table::internal::validate_read_snapshot(table)))
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok(snapshot.map_or_else(|| ReadSnapshot::new(None), |s| s.read_snapshot()))
 }
 
 /// Return the first configured time-travel selector as (name, value), if any.
@@ -205,8 +231,8 @@ impl PyIndexedLookup {
 pub struct PyReadBuilder {
     origin: Arc<Origin>,
     update_read: bool,
-    full_scan: bool,
-    snapshot: Option<ReadSnapshot>,
+    pub(crate) full_scan: bool,
+    pub(crate) snapshot: Option<ReadSnapshot>,
     table: Arc<Table>,
     projection: Option<Vec<String>>,
     read_type: Option<Vec<DataField>>,
@@ -362,13 +388,7 @@ impl PyReadBuilder {
         py: Python<'_>,
         snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let table = Arc::clone(&slf.table);
-        py.detach(|| runtime().block_on(paimon::table::internal::validate_read_snapshot(&table)))
-            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-        slf.snapshot = Some(match snapshot {
-            Some(snapshot) => snapshot.read_snapshot(),
-            None => ReadSnapshot::new(None),
-        });
+        slf.snapshot = Some(capture_snapshot(py, &slf.table, snapshot.as_deref())?);
         Ok(slf)
     }
 
@@ -395,21 +415,44 @@ impl PyReadBuilder {
         slf
     }
 
-    /// Set the complete Paimon ROW read type, including nested field metadata.
-    /// The JSON representation is the same as RowType in a Paimon schema.
+    /// Project a sequence of logical fields, or an explicit Paimon ROW JSON type.
+    /// A default read widens the table fields without converting them in Python.
+    #[pyo3(signature = (read_type_json))]
     fn with_read_type<'py>(
         mut slf: PyRefMut<'py, Self>,
-        read_type_json: &str,
+        read_type_json: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let read_type: RowType = serde_json::from_str(read_type_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid Paimon read type: {e}")))?;
-        for field in read_type.fields() {
-            let source = slf
-                .table
-                .schema()
-                .fields()
-                .iter()
-                .find(|source| source.id() == field.id());
+        let fields = if read_type_json.is_none() {
+            crate::schema::runtime_fields(slf.table.schema().fields()).map_err(to_py_err)?
+        } else {
+            crate::schema::read_fields(read_type_json)?
+        };
+        let schema = slf.table.schema();
+        let sources: HashMap<_, _> = schema.fields().iter().map(|f| (f.id(), f)).collect();
+        if !read_type_json.is_instance_of::<pyo3::types::PyString>() {
+            // Object tables expose a fixed, required metadata schema. A plain
+            // projection also suffices for unchanged top-level fields.
+            let object =
+                schema.core_options().table_type().map_err(to_py_err)? == TableType::ObjectTable;
+            let mut names = std::collections::HashSet::new();
+            let plain = !fields.is_empty()
+                && fields.iter().all(|f| {
+                    names.insert(f.name())
+                        && !matches!(
+                            f.data_type(),
+                            DataType::Row(_) | DataType::Map(_) | DataType::Array(_)
+                        )
+                        && sources.get(&f.id()) == Some(&f)
+                });
+            if object || plain {
+                slf.projection = (!read_type_json.is_none() || object)
+                    .then(|| fields.iter().map(|field| field.name().to_owned()).collect());
+                slf.read_type = None;
+                return Ok(slf);
+            }
+        }
+        for field in &fields {
+            let source = sources.get(&field.id());
             if let (Some(source), DataType::Row(row)) = (source, field.data_type()) {
                 if matches!(source.data_type(), DataType::Variant(_))
                     && is_variant_extraction_row(row)
@@ -424,7 +467,7 @@ impl PyReadBuilder {
                 }
             }
         }
-        slf.read_type = Some(read_type.fields().to_vec());
+        slf.read_type = Some(fields);
         slf.projection = None;
         Ok(slf)
     }
@@ -473,9 +516,9 @@ impl PyReadBuilder {
     /// time. Repeated calls overwrite the previously stored filter.
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), slf.case_sensitive)?;
+        let filter = table_predicate(predicate, slf.table.schema(), slf.case_sensitive)?;
         slf.filter = Some(filter);
         Ok(slf)
     }
@@ -485,14 +528,14 @@ impl PyReadBuilder {
     #[pyo3(signature = (predicate=None, *, spec=None))]
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         spec: Option<crate::write::PythonPartitionSpec>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let filter = match (predicate, spec) {
             (Some(_), Some(_)) => {
                 return Err(PyValueError::new_err("Specify either predicate or spec"));
             }
-            (Some(predicate), None) => Some(dict_to_table_predicate(
+            (Some(predicate), None) => Some(table_predicate(
                 predicate,
                 slf.table.schema(),
                 slf.case_sensitive,
@@ -561,7 +604,14 @@ impl PyReadBuilder {
 
     /// Create a stateful Java-compatible stream scan. Its first plan resolves
     /// the start from `scan.mode`, so selectors need not resolve here.
-    pub(crate) fn new_stream_scan(&self) -> PyResult<PyStreamTableScan> {
+    #[pyo3(signature = (*, poll_interval_ms=1000, bucket_filter=None, consumer_id=None))]
+    pub(crate) fn new_stream_scan(
+        &self,
+        py: Python<'_>,
+        poll_interval_ms: u64,
+        bucket_filter: Option<Py<PyAny>>,
+        consumer_id: Option<String>,
+    ) -> PyResult<PyStreamTableScan> {
         // The Python streaming API rejects batch-only scans at construction,
         // even when a later restore would skip startup option resolution.
         if self.table.schema().core_options().latest_delta() {
@@ -569,7 +619,7 @@ impl PyReadBuilder {
                 "scan.mode 'latest-delta' is only supported for batch reads.",
             ));
         }
-        Ok(PyStreamTableScan {
+        let mut result = PyStreamTableScan {
             scan: self
                 .table_scan()
                 .read_builder()?
@@ -577,12 +627,19 @@ impl PyReadBuilder {
                 .map_err(to_py_err)?,
             table: self.table.clone(),
             bucket_filter: Arc::new(Mutex::new(PyBucketFilterState::default())),
-            poll_interval: 1.0,
+            poll_interval: poll_interval_ms as f64 / 1000.0,
             _pending: None,
             closed: false,
             planning: false,
             generation: 0,
-        })
+        };
+        if let Some(filter) = bucket_filter {
+            result.set_bucket_filter(py, Some(filter))?;
+        }
+        if let Some(id) = consumer_id {
+            result.scan.with_consumer_id(id).map_err(to_py_err)?;
+        }
+        Ok(result)
     }
 
     /// Plan physical changes in (start_snapshot_id, end_snapshot_id] as one
@@ -818,6 +875,20 @@ impl PyStreamTableScan {
         Ok(())
     }
 
+    fn set_bucket_filter(&mut self, py: Python<'_>, filter: Option<Py<PyAny>>) -> PyResult<()> {
+        if filter
+            .as_ref()
+            .is_some_and(|filter| !filter.bind(py).is_callable())
+        {
+            return Err(PyTypeError::new_err("bucket filter must be callable"));
+        }
+        let previous_filter =
+            std::mem::replace(&mut self.bucket_filter.lock().unwrap().filter, filter);
+        drop(previous_filter);
+        self.install_bucket_filter();
+        Ok(())
+    }
+
     fn install_bucket_filter(&mut self) {
         if self.bucket_filter.lock().unwrap().filter.is_none() {
             self.scan.with_bucket_filter(|_| Ok(true));
@@ -910,16 +981,8 @@ impl PyStreamTableScan {
         filter: Option<Py<PyAny>>,
     ) -> PyResult<PyRefMut<'_, Self>> {
         slf.require_idle()?;
-        if filter
-            .as_ref()
-            .is_some_and(|filter| !filter.bind(slf.py()).is_callable())
-        {
-            return Err(PyTypeError::new_err("bucket filter must be callable"));
-        }
-        let previous_filter =
-            std::mem::replace(&mut slf.bucket_filter.lock().unwrap().filter, filter);
-        drop(previous_filter);
-        slf.install_bucket_filter();
+        let py = slf.py();
+        slf.set_bucket_filter(py, filter)?;
         Ok(slf)
     }
 
@@ -1447,6 +1510,47 @@ impl PyTableRead {
 
 #[pymethods]
 impl PyTableRead {
+    /// Return payloads by column. Ordinary BLOBs already contain bytes after
+    /// a payload read. Only video-frame columns still carry descriptors.
+    #[pyo3(signature = (batch, columns, *, parallelism=None))]
+    fn materialize_blobs<'py>(
+        &self,
+        py: Python<'py>,
+        batch: &Bound<'py, PyAny>,
+        columns: &Bound<'py, PyDict>,
+        parallelism: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let videos = self.table.schema().core_options().video_frame_fields();
+        let result = PyDict::new(py);
+        let mut frames = Vec::new();
+        let mut names = Vec::new();
+        for (key, index) in columns.iter() {
+            let name = key.extract::<String>()?;
+            let column = batch.call_method1("column", (index.extract::<usize>()?,))?;
+            if videos.contains(&name) {
+                let column = if column.hasattr("combine_chunks")? {
+                    column.call_method0("combine_chunks")?
+                } else {
+                    column
+                };
+                frames.push(column);
+                names.push(name);
+            } else {
+                result.set_item(name, column.call_method0("to_pylist")?)?;
+            }
+        }
+        if !frames.is_empty() {
+            let io = crate::file_io::PyFileIO(self.table.file_io().clone());
+            let frames = pyo3::types::PyList::new(py, frames)?;
+            let values = io.read_blobs(py, &frames, parallelism, None)?;
+            let rows = batch.getattr("num_rows")?.extract::<usize>()?;
+            for (i, name) in names.iter().enumerate() {
+                result.set_item(name, values.get_slice(i * rows, (i + 1) * rows))?;
+            }
+        }
+        Ok(result)
+    }
+
     /// Complete files for an external reader that binds columns by name.
     /// Cache schema compatibility for this projection, never the split decision.
     fn raw_files(&self, split: &PySplit) -> PyResult<Option<Vec<PySplitFile>>> {
@@ -3327,8 +3431,13 @@ assert routing.plan().snapshot_id() == 2
                     TableSchema::new(0, &schema),
                     None,
                 ));
-                let scan =
-                    Py::new(py, PyReadBuilder::new(table).new_stream_scan().unwrap()).unwrap();
+                let scan = Py::new(
+                    py,
+                    PyReadBuilder::new(table)
+                        .new_stream_scan(py, 1000, None, None)
+                        .unwrap(),
+                )
+                .unwrap();
                 let globals = PyDict::new(py);
                 globals.set_item("scan", scan).unwrap();
                 globals.set_item("bound_method", bound_method).unwrap();

@@ -28,10 +28,10 @@ use paimon::table::{
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict};
+use pyo3::types::PyBytes;
 
 use crate::error::to_py_err;
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::table_predicate;
 use crate::write::{MessageOrigin, PyCommitMessage};
 
 enum PyIndexColumns {
@@ -226,9 +226,9 @@ impl PyGlobalIndexDropBuilder {
 
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let filter = table_predicate(predicate, slf.table.schema(), true)?;
         let mut builder = slf.builder().map_err(to_py_err)?;
         builder
             .with_partition_filter(filter.clone())
@@ -284,9 +284,9 @@ impl PyGlobalIndexBuildBuilder {
 
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let filter = table_predicate(predicate, slf.table.schema(), true)?;
         // Validation and conjunction belong to the core builder.
         let mut builder = slf.builder().map_err(to_py_err)?;
         builder

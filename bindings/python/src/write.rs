@@ -22,7 +22,7 @@ use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use paimon::spec::{
-    BlobConsumer, BlobDescriptor, CoreOptions, DataFileMeta, DataType, Datum, RowType, TableSchema,
+    BlobConsumer, BlobDescriptor, CoreOptions, DataFileMeta, DataType, Datum, TableSchema,
 };
 use paimon::table::internal::{BucketPaths, FileColumns};
 use paimon::table::{
@@ -42,7 +42,7 @@ use crate::blob_uri_reader::{
 };
 use crate::commit_callback::{PyCommitCallbackContext, PyDataFileMeta};
 use crate::error::to_py_err;
-use crate::predicate::{dict_to_table_predicate, py_to_datum};
+use crate::predicate::{py_to_datum, table_predicate};
 use crate::search_plan::{file_values as index_files, PyIndexFileMeta};
 use crate::table::boolean_option;
 
@@ -1160,13 +1160,13 @@ impl UpdateContext {
     fn update_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         assignments: &Bound<'_, PyDict>,
         read_columns: Option<Vec<String>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let predicate = predicate
-            .map(|predicate| dict_to_table_predicate(predicate, self.builder.table.schema(), true))
+            .map(|predicate| table_predicate(predicate, self.builder.table.schema(), true))
             .transpose()?;
         let callback_error = Arc::new(Mutex::new(None));
         let assignments = crate::update_assignment::from_python(
@@ -1240,7 +1240,7 @@ impl UpdateContext {
         py: Python<'_>,
         shard: usize,
         count: usize,
-        read_type: Option<&str>,
+        read_type: Option<&Bound<'_, PyAny>>,
         projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         let read_type = if let Some(names) = projection {
@@ -1264,15 +1264,7 @@ impl UpdateContext {
             }
             Some(columns)
         } else {
-            read_type
-                .map(|json| {
-                    serde_json::from_str::<RowType>(json)
-                        .map(|row| row.fields().to_vec())
-                        .map_err(|e| {
-                            PyValueError::new_err(format!("invalid Paimon read type: {e}"))
-                        })
-                })
-                .transpose()?
+            read_type.map(crate::schema::read_fields).transpose()?
         };
         let inner = py
             .detach(|| runtime().block_on(self.inner.new_shard_updater(shard, count, read_type)))
@@ -1321,11 +1313,11 @@ impl UpdateContext {
     fn delete_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let predicate = predicate
-            .map(|predicate| dict_to_table_predicate(predicate, self.builder.table.schema(), true))
+            .map(|predicate| table_predicate(predicate, self.builder.table.schema(), true))
             .transpose()?;
         let messages = py
             .detach(|| runtime().block_on(self.inner.delete_by_predicate(predicate)))
@@ -1871,7 +1863,7 @@ impl PyStreamTableUpdate {
     fn update_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         assignments: &Bound<'_, PyDict>,
         commit_identifier: i64,
         read_columns: Option<Vec<String>>,
@@ -1906,7 +1898,7 @@ impl PyStreamTableUpdate {
         py: Python<'_>,
         shard_num: usize,
         total_shard_count: usize,
-        read_type: Option<&str>,
+        read_type: Option<&Bound<'_, PyAny>>,
         projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         self.context
@@ -1961,7 +1953,7 @@ impl PyStreamTableUpdate {
     fn delete_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         commit_identifier: i64,
     ) -> PyResult<Vec<PyCommitMessage>> {
         let _ = commit_identifier;
@@ -2008,7 +2000,7 @@ impl PyBatchTableUpdate {
     fn delete_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.context.delete_by_predicate(py, predicate)
     }
@@ -2058,7 +2050,7 @@ impl PyBatchTableUpdate {
     fn update_by_predicate(
         &self,
         py: Python<'_>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         assignments: &Bound<'_, PyDict>,
         read_columns: Option<Vec<String>>,
     ) -> PyResult<Vec<PyCommitMessage>> {
@@ -2092,7 +2084,7 @@ impl PyBatchTableUpdate {
         py: Python<'_>,
         shard_num: usize,
         total_shard_count: usize,
-        read_type: Option<&str>,
+        read_type: Option<&Bound<'_, PyAny>>,
         projection: Option<Vec<String>>,
     ) -> PyResult<crate::shard_update::PyShardTableUpdator> {
         self.context

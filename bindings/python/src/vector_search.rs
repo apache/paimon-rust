@@ -27,11 +27,11 @@ use paimon::table::{
 use paimon_datafusion::runtime::runtime;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 
 use crate::error::to_py_err;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::{dict_to_partition_predicate, dict_to_table_predicate};
+use crate::predicate::{partition_predicate, table_predicate};
 use crate::search_plan::{vector_splits_from_python, vector_splits_to_python};
 use crate::search_state::{SearchPickle, SearchSource};
 use crate::snapshot::PySnapshot;
@@ -103,7 +103,7 @@ impl SearchConfig {
 pub struct PyVectorSearchBuilder {
     table: Arc<Table>,
     origin: Arc<crate::table::Origin>,
-    inner: VectorSearchBuilder<'static>,
+    pub(crate) inner: VectorSearchBuilder<'static>,
 }
 
 impl PyVectorSearchBuilder {
@@ -217,17 +217,17 @@ impl PyVectorSearchBuilder {
     }
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = table_predicate(predicate, slf.table.schema(), true)?;
         slf.inner.with_filter(predicate);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_partition_predicate(predicate, slf.table.schema())?;
+        let predicate = partition_predicate(predicate, slf.table.schema())?;
         slf.inner
             .with_partition_filter(predicate)
             .map_err(to_py_err)?;
@@ -276,6 +276,10 @@ pub struct PyBatchVectorSearchBuilder {
 }
 
 impl PyBatchVectorSearchBuilder {
+    pub(crate) fn pin_snapshot(&mut self, head: paimon::table::ReadSnapshot) {
+        self.config.snapshot = Some(head);
+    }
+
     pub(crate) fn new(table: Arc<Table>, origin: Arc<crate::table::Origin>) -> Self {
         Self {
             table,
@@ -336,17 +340,17 @@ impl PyBatchVectorSearchBuilder {
     }
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_table_predicate(predicate, slf.table.schema(), true)?;
+        let predicate = table_predicate(predicate, slf.table.schema(), true)?;
         slf.config.filters.push(predicate);
         Ok(slf)
     }
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let predicate = dict_to_partition_predicate(predicate, slf.table.schema())?;
+        let predicate = partition_predicate(predicate, slf.table.schema())?;
         slf.config
             .batch(&slf.table)
             .map_err(to_py_err)?
@@ -754,7 +758,7 @@ mod source_plan_tests {
                     )]),
                 },
             ];
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", &module).unwrap();
             locals
                 .set_item("snapshot", PySnapshot::new(snapshot()))
@@ -822,7 +826,7 @@ assert restored.splits()[0].row_ranges_by_file() == {'data-1.parquet': [(1, 2)]}
     #[test]
     fn python_source_plan_constructors_capture_typed_snapshot_and_splits() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item("snapshot", PySnapshot::new(snapshot()))
@@ -869,7 +873,7 @@ for cls, raw_cls, indexed in (
     #[test]
     fn source_plan_constructors_reject_wire_values_and_wrong_source_types() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item("snapshot", PySnapshot::new(snapshot()))
@@ -936,7 +940,7 @@ rejects(ValueError, sdk.Split.deserialize, b'bad')
             None,
         ));
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item("table", crate::table::PyTable::new(table))

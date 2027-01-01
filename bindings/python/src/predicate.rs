@@ -336,6 +336,26 @@ fn is_arrow_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
         && value.is_instance(ARROW_SCALAR.import(value.py(), "pyarrow", "Scalar")?)?)
 }
 
+// Keep the integer ticks of encoded timestamps. A custom extension scalar
+// can assign a different meaning to its storage, so only unwrap exact types.
+fn unwrap_arrow_scalar(mut value: Bound<'_, PyAny>) -> PyResult<Bound<'_, PyAny>> {
+    let arrow = value.py().import("pyarrow")?;
+    while value.getattr("is_valid")?.is_truthy()? {
+        let ty = value.get_type();
+        let name = ty.name()?;
+        let name = name.to_str()?;
+        if !matches!(
+            name,
+            "DictionaryScalar" | "UnionScalar" | "ExtensionScalar" | "RunEndEncodedScalar"
+        ) || !ty.is(arrow.getattr(name)?)
+        {
+            break;
+        }
+        value = value.getattr("value")?;
+    }
+    Ok(value)
+}
+
 fn is_timestamp_scalar(value: &Bound<'_, PyAny>) -> PyResult<bool> {
     value.is_instance(TIMESTAMP_SCALAR.import(value.py(), "pyarrow", "TimestampScalar")?)
 }
@@ -532,15 +552,15 @@ const METHOD_NOT_SUPPORTED: &[&str] = &["not"];
 ///   `literals`/`children`.
 /// - `NotImplementedError` for unsupported operators or unsupported literal types.
 fn dict_to_predicate(
-    node: &Bound<'_, PyDict>,
+    node: &Bound<'_, PyAny>,
     fields: &[DataField],
     case_sensitive: bool,
 ) -> PyResult<Predicate> {
     parse_predicate(node, fields, PredicateSource::Table { case_sensitive })
 }
 
-pub(crate) fn dict_to_system_predicate(
-    node: &Bound<'_, PyDict>,
+pub(crate) fn system_predicate(
+    node: &Bound<'_, PyAny>,
     fields: &[DataField],
 ) -> PyResult<Predicate> {
     parse_predicate(node, fields, PredicateSource::System)
@@ -554,22 +574,31 @@ enum PredicateSource<'a> {
     System,
 }
 
+// SDK dictionaries and structured predicates share the same type resolution,
+// pushdown checks and literal conversion. Objects store children in literals.
+fn part<'py>(node: &Bound<'py, PyAny>, key: &str) -> PyResult<Option<Bound<'py, PyAny>>> {
+    if let Ok(dict) = node.cast::<PyDict>() {
+        return dict.get_item(key);
+    }
+    let name = if key == "children" { "literals" } else { key };
+    Ok(node.getattr_opt(name)?.filter(|v| !v.is_none()))
+}
+
 fn parse_predicate(
-    node: &Bound<'_, PyDict>,
+    node: &Bound<'_, PyAny>,
     fields: &[DataField],
     source: PredicateSource<'_>,
 ) -> PyResult<Predicate> {
-    let method: String = node
-        .get_item("method")?
+    let method: String = part(node, "method")?
         .ok_or_else(|| PyValueError::new_err("predicate dict missing 'method'"))?
         .extract()?;
 
     match method.as_str() {
         "alwaysTrue" | "alwaysFalse" => {
-            if let Some(field) = node.get_item("field")?.filter(|field| !field.is_none()) {
+            if let Some(field) = part(node, "field")?.filter(|field| !field.is_none()) {
                 validate_field(source, &field.extract::<String>()?)?;
             }
-            ensure_no_literals(&method, node.get_item("literals")?)?;
+            ensure_no_literals(&method, part(node, "literals")?)?;
             Ok(if method == "alwaysTrue" {
                 Predicate::AlwaysTrue
             } else {
@@ -577,24 +606,33 @@ fn parse_predicate(
             })
         }
         "and" | "or" => {
-            let children = node
-                .get_item("children")?
-                .ok_or_else(|| PyValueError::new_err(format!("'{method}' requires 'children'")))?;
-            let list = children
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("'children' must be a list"))?;
-            if list.is_empty() {
-                return Err(PyValueError::new_err(format!(
-                    "'{method}' requires non-empty 'children'"
-                )));
-            }
-            let mut preds = Vec::with_capacity(list.len());
-            for child in list.iter() {
-                let child_dict = child
-                    .cast::<PyDict>()
-                    .map_err(|_| PyValueError::new_err("each child must be a dict"))?;
-                // Unsupported child propagates → no partial pushdown.
-                preds.push(parse_predicate(child_dict, fields, source)?);
+            // Flatten long chains of the same connective without recursive calls.
+            let mut preds = Vec::new();
+            let mut pending = vec![node.clone()];
+            while let Some(child) = pending.pop() {
+                if !child.is_instance_of::<PyDict>() && !child.hasattr("method")? {
+                    return Err(PyValueError::new_err(
+                        "each child must be a dict or predicate",
+                    ));
+                }
+                let op = part(&child, "method")?
+                    .ok_or_else(|| PyValueError::new_err("predicate dict missing 'method'"))?;
+                if !op.eq(method.as_str())? {
+                    preds.push(parse_predicate(&child, fields, source)?);
+                    continue;
+                }
+                let children = part(&child, "children")?.ok_or_else(|| {
+                    PyValueError::new_err(format!("'{method}' requires 'children'"))
+                })?;
+                let list = children
+                    .cast::<PyList>()
+                    .map_err(|_| PyValueError::new_err("'children' must be a list"))?;
+                if list.is_empty() {
+                    return Err(PyValueError::new_err(format!(
+                        "'{method}' requires non-empty 'children'"
+                    )));
+                }
+                pending.extend(list.iter().rev());
             }
             Ok(if method == "and" {
                 Predicate::and(preds)
@@ -610,8 +648,8 @@ fn parse_predicate(
 }
 
 /// Use the core read schema, including only metadata the table provides.
-pub(crate) fn dict_to_table_predicate(
-    node: &Bound<'_, PyDict>,
+pub(crate) fn table_predicate(
+    node: &Bound<'_, PyAny>,
     schema: &TableSchema,
     case_sensitive: bool,
 ) -> PyResult<Predicate> {
@@ -620,12 +658,12 @@ pub(crate) fn dict_to_table_predicate(
 
 /// Classify PK filters before simplification. A hybrid query may add a
 /// full-text route after the filter, including after it folds to a constant.
-pub(crate) fn dict_to_search_predicate(
-    node: &Bound<'_, PyDict>,
+pub(crate) fn search_predicate(
+    node: &Bound<'_, PyAny>,
     schema: &TableSchema,
 ) -> PyResult<(Predicate, bool)> {
     if schema.primary_keys().is_empty() {
-        return Ok((dict_to_table_predicate(node, schema, true)?, false));
+        return Ok((table_predicate(node, schema, true)?, false));
     }
     let keys = schema.partition_keys();
     // Without partition keys Java treats every filter as a data filter.
@@ -649,8 +687,8 @@ pub(crate) fn validate_full_text_filter(has_pk_data_filter: bool) -> PyResult<()
 
 /// Validate each original field before IN/NOT IN or a compound expression
 /// can fold away its references. A folded constant may still name its original field.
-pub(crate) fn dict_to_partition_predicate(
-    node: &Bound<'_, PyDict>,
+pub(crate) fn partition_predicate(
+    node: &Bound<'_, PyAny>,
     schema: &TableSchema,
 ) -> PyResult<Predicate> {
     parse_predicate(
@@ -679,22 +717,55 @@ fn validate_field(source: PredicateSource<'_>, field_name: &str) -> PyResult<boo
     Ok(case_sensitive)
 }
 
-/// Convert a single leaf dict (already known not to be `and`/`or`) into a
+/// Convert a single leaf (already known not to be `and`/`or`) into a
 /// [`Predicate`], resolving the field type from the schema.
 fn leaf_to_predicate(
     method: &str,
-    node: &Bound<'_, PyDict>,
+    node: &Bound<'_, PyAny>,
     fields: &[DataField],
     source: PredicateSource<'_>,
 ) -> PyResult<Predicate> {
-    let field_name: String = node
-        .get_item("field")?
+    let structured = !node.is_instance_of::<PyDict>();
+    let mut field_name: String = part(node, "field")?
         .ok_or_else(|| PyValueError::new_err(format!("'{method}' leaf requires 'field'")))?
         .extract()?;
+    let values = part(node, "literals")?;
+    if structured {
+        // Comparisons to NULL are never true, including negated comparisons.
+        let arity = match method {
+            "between" | "notBetween" => 2,
+            "equal" | "notEqual" | "lessThan" | "lessOrEqual" | "greaterThan"
+            | "greaterOrEqual" | "startsWith" | "endsWith" | "contains" | "like" | "notLike" => 1,
+            _ => 0,
+        };
+        if arity > 0 {
+            let null = values.as_ref().map_or(Ok(true), |v| -> PyResult<bool> {
+                let args = v.cast::<PyList>()?;
+                Ok(args.len() < arity || args.iter().take(arity).any(|v| v.is_none()))
+            })?;
+            if null {
+                validate_field(source, &field_name)?;
+                return Ok(Predicate::AlwaysFalse);
+            }
+        }
+    }
+    let path = if structured {
+        let mut path = part(node, "field_path")?
+            .map(|v| v.extract::<Vec<String>>())
+            .transpose()?
+            .unwrap_or_default();
+        if !path.is_empty() {
+            field_name = path.remove(0);
+        }
+        (!path.is_empty()).then_some(path)
+    } else {
+        part(node, "nested_path")?
+            .map(|v| v.extract::<Vec<String>>())
+            .transpose()?
+    };
     let case_sensitive = validate_field(source, &field_name)?;
     let pb = PredicateBuilder::new_with_case_sensitive(fields, case_sensitive);
-    let field = if let Some(path) = node.get_item("nested_path")? {
-        let path = path.extract::<Vec<String>>()?;
+    let field = if let Some(path) = &path {
         let names = path.iter().map(String::as_str).collect::<Vec<_>>();
         pb.nested_field(&field_name, &names)
     } else {
@@ -718,13 +789,14 @@ fn leaf_to_predicate(
     // Keep TimestampScalar intact so sub-microsecond ticks are not truncated.
     let system = matches!(source, PredicateSource::System);
     let mut literals_obj = Vec::new();
-    if let Some(values) = node.get_item("literals")? {
+    if let Some(values) = &values {
         let values = values
             .cast::<PyList>()
             .map_err(|_| PyValueError::new_err("'literals' must be a list"))?;
         literals_obj.reserve(values.len());
         for value in values.iter() {
             let value = if is_arrow_scalar(&value)? {
+                let value = unwrap_arrow_scalar(value)?;
                 if !value.getattr("is_valid")?.is_truthy()? {
                     node.py().None().into_bound(node.py())
                 } else if is_timestamp_scalar(&value)? {
@@ -777,7 +849,7 @@ fn leaf_to_predicate(
 
     let result = match method {
         "matchAny" | "matchAll" => {
-            if node.contains("nested_path")? {
+            if path.is_some() {
                 return Err(PyValueError::new_err("MATCH requires a direct text column"));
             }
             let items = to_datums(literals_obj)?;
@@ -827,15 +899,15 @@ fn leaf_to_predicate(
         "greaterThan" => pb.greater_than(&field, one(to_datums(literals_obj)?)?),
         "greaterOrEqual" => pb.greater_or_equal(&field, one(to_datums(literals_obj)?)?),
         "isNaN" => {
-            ensure_no_literals(method, node.get_item("literals")?)?;
+            ensure_no_literals(method, values)?;
             pb.is_nan(&field)
         }
         "isNull" => {
-            ensure_no_literals(method, node.get_item("literals")?)?;
+            ensure_no_literals(method, values)?;
             pb.is_null(&field)
         }
         "isNotNull" => {
-            ensure_no_literals(method, node.get_item("literals")?)?;
+            ensure_no_literals(method, values)?;
             pb.is_not_null(&field)
         }
         "in" => pb.is_in_with_nulls(&field, to_nullable_datums(literals_obj)?),
