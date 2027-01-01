@@ -80,7 +80,12 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         restored = pickle.loads(pickle.dumps(worker))
         with pytest.raises(ValueError, match="different table, branch or schema"):
             other.new_batch_write_builder().new_update().with_plan(restored)
-        table.new_batch_write_builder().new_update().with_plan(restored)
+        builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+        worker_update = builder.new_update(update_cols=["value"]).with_plan(restored)
+        transported = pickle.loads(pickle.dumps(worker_update))
+        assert transported.update_columns == ["value"]
+        with pytest.raises(ValueError, match="with_plan"):
+            transported.upsert_by_key(pa.table({}), ["id"])
     assert len(routing) == 2
     assert routing.bucket_count() == 1
     assert plan.stats().manifest_entries_read > 0
@@ -101,17 +106,17 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
     assert routing.first_row_ids() == [0, 2]
     from copy import copy
     head = plan.snapshot()
-    assert head.id() == plan.snapshot_id()
-    assert plan[:1].snapshot().id() == head.id()
+    assert head.id == plan.snapshot_id()
+    assert plan[:1].snapshot().id == head.id
     # A local view keeps the snapshot. Workers transport the snapshot ID and
     # counters with their splits, while the pinned table carries the read head.
-    assert captured.group_plan(1, 2).snapshot().id() == head.id()
+    assert captured.group_plan(1, 2).snapshot().id == head.id
     group_plan = routing.group_plan(1, 2)
     assert group_plan.snapshot() is None
-    assert group_plan.snapshot_id() == head.id()
+    assert group_plan.snapshot_id() == head.id
     assert group_plan.stats().final_files == 1
     assert group_plan.stats().manifest_entries_read == plan.stats().manifest_entries_read
-    assert table.new_read_builder().new_scan().plan().snapshot().id() == head.id()
+    assert table.new_read_builder().new_scan().plan().snapshot().id == head.id
     for builder in (table.new_batch_write_builder(), table.new_stream_write_builder()):
         configured = builder.new_update().with_update_type(['value', 'value'])
         assert configured.update_columns == ['value']
@@ -121,7 +126,7 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         assert bound.update_columns is None
         assert configured.update_columns == ['value']
     worker = pickle.loads(pickle.dumps(captured.for_groups(1, 2)))
-    assert worker.snapshot_id() == head.id()
+    assert worker.snapshot_id() == head.id
     assert worker.first_row_ids() == [2]
     assert worker.route_by_bucket(pa.array([2])).to_pylist() == [2]
     assert len(captured.for_groups(2, 2)) == 0
@@ -236,11 +241,11 @@ def test_arrow_row_id_deletes_preserve_captured_bucket_vectors(tmp_path, stream)
     assert rows() == [11, 30]
     # A second preparation from the captured snapshot cannot replace its old
     # index again after the first publication.
-    snapshot = table.latest_snapshot().id()
+    snapshot = table.latest_snapshot().id
     with pytest.raises(RuntimeError, match='missing deletion vector index') as error:
         commit(stale, 42)
     assert not isinstance(error.value, pypaimon_rust.RowIdExistenceConflict)
-    assert table.latest_snapshot().id() == snapshot
+    assert table.latest_snapshot().id == snapshot
     assert rows() == [11, 30]
 
 
@@ -297,7 +302,7 @@ def test_arrow_row_id_delete_input_validation(tmp_path, stream):
         with pytest.raises(error):
             update.delete_by_row_id(ids, **options)
     assert index_files() == prepared_indexes
-    assert table.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id == 1
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -834,11 +839,11 @@ def test_row_id_update_after_compaction(tmp_path, scenario):
         other.new_commit().commit(other.new_update().with_update_type(['name']).update_by_arrow_with_row_id(
             pa.table({'_ROW_ID': [1], 'name': ['other']})))
 
-    before = table.latest_snapshot().id()
+    before = table.latest_snapshot().id
     commit = builder.new_commit()
     if scenario in ('batch', 'stream'):
         commit.commit(7, messages) if stream else commit.commit(messages)
-        assert table.latest_snapshot().id() == before + 1
+        assert table.latest_snapshot().id == before + 1
         expected = 'B'
     else:
         if scenario == 'disabled':
@@ -849,7 +854,7 @@ def test_row_id_update_after_compaction(tmp_path, scenario):
             with pytest.raises((ValueError, RuntimeError), match=reason) as exc:
                 commit.commit(messages)
             assert not isinstance(exc.value, pypaimon_rust.RowIdExistenceConflict)
-        assert table.latest_snapshot().id() == before
+        assert table.latest_snapshot().id == before
         expected = 'other' if scenario == 'concurrent' else 'b'
     result = pa.Table.from_batches(context.sql('SELECT name FROM paimon.updates.t ORDER BY id'))
     assert result.column('name').to_pylist() == ['a', expected, 'c', 'd']
@@ -940,6 +945,25 @@ def update_rows_table(tmp_path):
     context.sql("INSERT INTO paimon.rows.t (id, name, v) VALUES (1, 'a', 1), (2, 'b', 2), (3, 'c', 3)")
     table = PaimonCatalog({'warehouse': str(tmp_path)}).get_table('rows.t')
     return context, table
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_pickled_update_keeps_snapshot_and_projection(update_rows_table, stream, empty):
+    import pickle
+
+    context, table = update_rows_table
+    builder = table.new_stream_write_builder() if stream else table.new_batch_write_builder()
+    update = builder.new_update(update_cols=["v"]).with_snapshot(None if empty else table.latest_snapshot())
+    context.sql("INSERT INTO paimon.rows.t (id, name, v) VALUES (4, 'd', 4)")
+    worker = pickle.loads(pickle.dumps(update))
+    assert worker.update_columns == ["v"]
+    shard = worker.new_shard_updator(0, 1, projection=["id"])
+    try:
+        ids = [value for batch in shard.arrow_reader() for value in batch.column("id").to_pylist()]
+        assert sorted(ids) == ([] if empty else [1, 2, 3])
+    finally:
+        shard.close()
 
 
 @pytest.mark.parametrize('as_dict', [False, True])
@@ -1036,7 +1060,7 @@ def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):
         'grouped_updates.t')
 
     before = set(tmp_path.rglob('*.parquet'))
-    snapshot_id = table.latest_snapshot().id()
+    snapshot_id = table.latest_snapshot().id
     overlap = table.new_batch_write_builder().new_update()
     with pytest.raises(ValueError, match='overlapping first_row_ids.*0'):
         overlap.update_by_arrow_batches_with_row_id(iter([
@@ -1044,7 +1068,7 @@ def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):
             pa.table({'_ROW_ID': [1], 'name': ['B']}),
         ]))
     assert set(tmp_path.rglob('*.parquet')) > before
-    assert table.latest_snapshot().id() == snapshot_id
+    assert table.latest_snapshot().id == snapshot_id
     before = set(tmp_path.rglob('*.parquet'))
 
     def failing_tables():
@@ -1054,7 +1078,7 @@ def test_grouped_batch_update_checks_input_table_file_overlap(tmp_path):
     with pytest.raises(RuntimeError, match='input failed'):
         overlap.update_by_arrow_batches_with_row_id(failing_tables())
     assert set(tmp_path.rglob('*.parquet')) > before
-    assert table.latest_snapshot().id() == snapshot_id
+    assert table.latest_snapshot().id == snapshot_id
     unchanged = pa.Table.from_batches(context.sql(
         'SELECT id, name FROM paimon.grouped_updates.t')).sort_by('id').to_pydict()
     assert unchanged == {'id': [1, 2, 3, 4], 'name': ['a', 'b', 'c', 'd']}
@@ -1175,7 +1199,7 @@ def test_predicate_update_owns_scan_callbacks_and_preserves_prepared_files(tmp_p
                       'score': [100, 999, 999, 999]}
 
     before = set(tmp_path.rglob('*.parquet'))
-    snapshot_id = table.latest_snapshot().id()
+    snapshot_id = table.latest_snapshot().id
     seen.clear()
 
     def fail_second(rows):
@@ -1188,7 +1212,7 @@ def test_predicate_update_owns_scan_callbacks_and_preserves_prepared_files(tmp_p
         update.update_by_predicate(None, {'value': fail_second}, read_columns=['value'])
     assert len(seen) == 2
     assert set(tmp_path.rglob('*.parquet')) > before
-    assert table.latest_snapshot().id() == snapshot_id
+    assert table.latest_snapshot().id == snapshot_id
     unchanged = pa.Table.from_batches(context.sql(
         'SELECT id, value, score FROM paimon.pred_updates.t')).sort_by('id').to_pydict()
     assert unchanged == actual
@@ -1642,8 +1666,8 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, mode):
         schema = json.loads((Path(source.location()) / 'schema' / 'schema-0').read_text())
         schema['options']['scan.snapshot-id'] = '2'
         source = source.copy_with_resolved_schema(json.dumps(schema))
-    source_snapshot = source.latest_snapshot().id()
-    target_snapshot = target.latest_snapshot().id()
+    source_snapshot = source.latest_snapshot().id
+    target_snapshot = target.latest_snapshot().id
     builder = (target.new_stream_write_builder().with_commit_user('source-merge')
                if stream else target.new_batch_write_builder())
     kwargs = dict(commit_identifier=42) if stream else {}
@@ -1659,8 +1683,8 @@ def test_prepared_merge_accepts_native_table_sources(tmp_path, stream, mode):
             'id': MergeAssignment.source_column('source_id'),
             'value': MergeAssignment.source_column('amount'),
         }, condition)], **kwargs)
-    assert target.latest_snapshot().id() == target_snapshot
-    assert source.latest_snapshot().id() == source_snapshot
+    assert target.latest_snapshot().id == target_snapshot
+    assert source.latest_snapshot().id == source_snapshot
     commit = builder.new_commit()
     commit.commit(42, messages) if stream else commit.commit(messages)
     actual = pa.Table.from_batches(context.sql(
@@ -1732,7 +1756,7 @@ def test_distributed_merge_reads_original_row_ids_from_transported_splits(tmp_pa
     builder = table.new_read_builder().with_projection(['_ROW_ID', 'id'])
     builder.for_update()
     plan = builder.new_scan().plan()
-    assert builder.new_scan().plan(all_files=True).snapshot().id() == plan.snapshot_id()
+    assert builder.new_scan().plan(all_files=True).snapshot().id == plan.snapshot_id()
     with pytest.raises(ValueError, match="snapshot scan"):
         builder.new_incremental_scan(0, 1)
     with pytest.raises(ValueError, match="snapshot scan"):

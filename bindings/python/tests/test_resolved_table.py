@@ -102,11 +102,11 @@ def test_copy_without_time_travel_keeps_fields_and_applies_removals(evolved_tabl
     assert _read(selected) == (1, [{"id": 1, "name": "a"}])
     resumed = selected.copy_without_time_travel({"scan.snapshot-id": None, "read.batch-size": None})
     assert json.loads(resumed.schema_json())["fields"] == json.loads(selected.schema_json())["fields"]
-    assert "read.batch-size" not in resumed.schema().options()
-    assert "scan.snapshot-id" not in resumed.schema().options()
+    assert "read.batch-size" not in resumed.schema().options
+    assert "scan.snapshot-id" not in resumed.schema().options
     assert _read(pickle.loads(pickle.dumps(resumed)))[0] == 2
     assert _read(selected)[0] == 1
-    assert table.schema().options()["read.batch-size"] == "123"
+    assert table.schema().options["read.batch-size"] == "123"
 
 
 @pytest.mark.parametrize("changes", [
@@ -142,7 +142,7 @@ def test_resolved_schema_preserves_field_ids_and_names(resolved_source):
     table = Table.from_resolved_schema(str(root), json.dumps(schema), database="db", table="t")
     assert table.identifier() == "db.t"
     assert table.location() == str(root)
-    assert [field.name() for field in table.schema().fields()] == ["id", "renamed"]
+    assert [field.name for field in table.schema().fields] == ["id", "renamed"]
     assert _read(table, {"method": "equal", "field": "renamed", "literals": ["b"]}) == (
         2, [{"id": 2, "renamed": "b"}])
     builder = table.new_read_builder().with_projection(["renamed"])
@@ -156,7 +156,7 @@ def test_resolved_options_replace_persisted_options(resolved_source):
     persisted["options"]["scan.mode"] = "latest-delta"
     (root / "schema" / "schema-0").write_text(json.dumps(persisted))
     latest = Table.from_resolved_schema(str(root), json.dumps(schema))
-    assert "scan.mode" not in latest.schema().options()
+    assert "scan.mode" not in latest.schema().options
     assert _read(latest)[0] == 2
     assert sorted(row["id"] for row in _read(latest)[1]) == [1, 2]
     schema["options"]["scan.snapshot-id"] = "1"
@@ -166,7 +166,7 @@ def test_resolved_options_replace_persisted_options(resolved_source):
     missing = Table.from_resolved_schema(str(root), json.dumps(schema))
     with pytest.raises(ValueError, match="scan.snapshot-id=3 did not resolve"):
         missing.new_read_builder().new_scan()
-    assert "scan.snapshot-id" not in latest.schema().options()
+    assert "scan.snapshot-id" not in latest.schema().options
 
 
 def test_resolved_branch_snapshot_tag_and_empty_plan(resolved_source):
@@ -179,7 +179,7 @@ def test_resolved_branch_snapshot_tag_and_empty_plan(resolved_source):
     # Construction/planning need no catalog or latest schema file in the branch.
     table = Table.from_resolved_schema(str(root), json.dumps(schema), branch="dev")
     assert table.branch() == "dev"
-    assert table.latest_snapshot().id() == 1
+    assert table.latest_snapshot().id == 1
     assert table.new_read_builder().new_scan().plan().snapshot_id() == 1
     schema["options"]["scan.tag-name"] = "release"
     tagged = Table.from_resolved_schema(str(root), json.dumps(schema), branch="dev")
@@ -287,7 +287,7 @@ def test_catalog_schema_copy_replaces_options_and_keeps_branch(resolved_source):
     assert file.physical_columns is None
     assert file.value_stats.fields is None
     assert branch.copy_with_resolved_schema(json.dumps(schema)).branch() == "dev"
-    assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id() == 2
+    assert branch.copy_with_resolved_schema(json.dumps(schema), branch="main").latest_snapshot().id == 2
 
 
 def test_bind_view_switches_branch_before_applying_the_schema(resolved_source):
@@ -299,9 +299,9 @@ def test_bind_view_switches_branch_before_applying_the_schema(resolved_source):
     schema["options"]["read.batch-size"] = "16"
     view = table._with_catalog(catalog, branch="dev", schema_json=json.dumps(schema))
     assert view.branch() == "dev"
-    assert view.schema().options()["read.batch-size"] == "16"
-    assert view.latest_snapshot().id() == 1
-    assert table.latest_snapshot().id() == 2
+    assert view.schema().options["read.batch-size"] == "16"
+    assert view.latest_snapshot().id == 1
+    assert table.latest_snapshot().id == 2
     assert table._with_catalog(catalog, branch="main") is table
 
 

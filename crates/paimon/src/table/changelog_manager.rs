@@ -36,7 +36,11 @@ impl ChangelogManager {
         }
     }
 
-    fn path(&self, id: i64) -> String {
+    pub fn directory(&self) -> &str {
+        &self.directory
+    }
+
+    pub fn path(&self, id: i64) -> String {
         format!("{}/changelog-{id}", self.directory)
     }
 

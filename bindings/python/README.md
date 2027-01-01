@@ -163,6 +163,13 @@ limit, option and filter changes affect later `route.execute()` calls. All
 returned routes keep the snapshot captured by `route_builders()`, including
 a captured empty table, even if later writes publish a newer snapshot.
 
+Use `paths = table.path_factory()` to resolve paths with the selected table
+schema. Pass partition values in partition-key order or a serialized partition
+row to `paths.partition_spec(partition)` and `paths.bucket_path(partition, bucket)`.
+Use `paths.index_file_path(file)` for global indexes and
+`paths.bucket_index_path(partition, bucket, file)` for bucket-local indexes.
+Both honor the external path recorded in the index metadata.
+
 Use `table.new_system_read("physical_files_size").read()` to count manifest,
 data and index files and their bytes on storage, including files outside the
 current snapshot. This reads the storage inventory for the table.
@@ -198,6 +205,14 @@ Use `table.new_system_read("manifests").read()`
 for manifest file metadata and `table.new_system_read("table_indexes").read()`
 for index files. Both read builders and system reads accept
 `with_snapshot(snapshot)` to select a captured snapshot.
+
+For raw file diagnostics, `table.list_manifests(snapshot, kind="all", limit=None)`
+keeps the source list name and type (`base`, `delta` or `changelog`) with each
+manifest. Pass a single type as `kind` to read just that list.
+`table.inspect_manifest(name)` reads a file by name in the table's manifest
+directory. It preserves ADD and DELETE records in file order and decodes
+statistics with each file's schema. Both operations require a table without
+query authorization enabled.
 
 `table.new_system_read("audit_log")` exposes current-state rows with their
 `rowkind`. The batch `binlog` view wraps each data column in a singleton array

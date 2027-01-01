@@ -64,7 +64,10 @@ fn row_layout(data: ArrayData) -> PyResult<ArrayData> {
         .map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-fn values<'py>(py: Python<'py>, column: &dyn arrow::array::Array) -> PyResult<Bound<'py, PyAny>> {
+pub(crate) fn values<'py>(
+    py: Python<'py>,
+    column: &dyn arrow::array::Array,
+) -> PyResult<Bound<'py, PyAny>> {
     macro_rules! scalar {
         ($ty:ty) => {
             if let Some(array) = column.as_any().downcast_ref::<$ty>() {

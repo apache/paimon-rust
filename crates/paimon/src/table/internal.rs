@@ -23,6 +23,7 @@
 //! identifiers through the same bridge. This module is available only with `internal-api`.
 
 mod manifest;
+pub use super::system_table::manifests::manifest_list_rows;
 pub use manifest::FileColumns;
 
 mod raw_files;
@@ -46,12 +47,14 @@ pub use super::chunk_shuffle::PythonRandom;
 pub use super::data_file_path_factory::BucketPaths;
 pub use super::full_text_search_builder::FullTextSearchState;
 pub use super::global_index_build_plan::index_build_source;
+pub use super::index_file_path::IndexFileLocation;
 pub use super::postpone_bucket_planner::postpone_input_statistics;
 pub use super::search_task::{SearchTask, SearchTaskExecutor, SearchTaskResult};
 pub use super::source::row_id_plan_for_scan;
 pub use super::stats_filter::split_min_max;
 pub use super::table_merge_into::can_self_merge;
 pub use super::table_read::index_batch::read_plans;
+pub use super::tag_manager::parse_tag_time_retained;
 pub use super::update_input::parse_timestamp_text;
 pub use super::vector_search_builder::VectorSearchState;
 pub use super::write_builder::new_commit_user;
@@ -806,28 +809,6 @@ pub use super::data_file_path_factory::validate_unpartitioned_input;
 pub fn partition_spec(table: &Table, partition: &[u8]) -> crate::Result<Vec<(String, String)>> {
     super::data_file_path_factory::BucketPaths::for_schema(table.location(), table.schema())?
         .values(partition)
-}
-
-/// Resolve a serialized partition using the same path factory as manifest entries.
-pub fn bucket_path(
-    table: &Table,
-    partition: &[u8],
-    bucket: i32,
-    relative: bool,
-) -> crate::Result<String> {
-    use super::data_file_path_factory::{java_file_path, BucketPaths};
-    let paths = BucketPaths::for_schema(table.location(), table.schema())?;
-    if relative {
-        paths.relative(
-            partition,
-            bucket,
-            table.schema().core_options().data_file_path_directory(),
-        )
-    } else {
-        paths
-            .resolve(partition, bucket)
-            .map(|path| java_file_path(&path))
-    }
 }
 
 /// Java split frames carry the binary row without partition field names or types.

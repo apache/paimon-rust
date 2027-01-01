@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 pub(crate) struct SearchSource<C> {
     pub table: Arc<Table>,
-    origin: Arc<Origin>,
+    pub origin: Arc<Origin>,
     pub config: C,
 }
 

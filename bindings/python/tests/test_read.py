@@ -416,7 +416,7 @@ def test_bucket_join_plans_only_matching_bucket_counts(tmp_path):
     assert sorted(path for part in buckets.values() for path in part.file_paths()) == sorted(plan.file_paths())
     for bucket, part in buckets.items():
         assert part.snapshot_id() == plan.snapshot_id()
-        assert part.snapshot().id() == plan.snapshot_id()
+        assert part.snapshot().id == plan.snapshot_id()
         assert part.stats().final_splits == len(part)
         assert part.stats().split_candidates_built == plan.stats().split_candidates_built
         assert all(split.bucket() == bucket for split in part.splits())
@@ -667,7 +667,7 @@ def test_combined_incremental_scan_statistics(start, entry_count):
 
 def _variant_read_type(table, columns, paths, fail_on_error=False):
     fields = []
-    by_name = {field.name(): field for field in table.schema().fields()}
+    by_name = {field.name: field for field in table.schema().fields}
     for name in columns:
         field = by_name[name]
         data_type = field.field_type()
@@ -687,7 +687,7 @@ def _variant_read_type(table, columns, paths, fail_on_error=False):
                     for index, path in enumerate(paths)
                 ],
             }
-        fields.append({"id": field.id(), "name": name, "type": data_type})
+        fields.append({"id": field.id, "name": name, "type": data_type})
     return json.dumps({"type": "ROW", "fields": fields})
 
 
@@ -718,11 +718,11 @@ def test_with_projection():
 def test_with_read_type_plain_projection():
     with tempfile.TemporaryDirectory() as warehouse:
         table = _make_table_with_data(warehouse)
-        field = next(field for field in table.schema().fields() if field.name() == "id")
+        field = next(field for field in table.schema().fields if field.name == "id")
         read_type = json.dumps({
             "type": "ROW",
             "fields": [{
-                "id": field.id(), "name": field.name(),
+                "id": field.id, "name": field.name,
                 "type": field.field_type(),
             }],
         })
@@ -832,7 +832,7 @@ def test_with_read_type_replaces_variant_extraction():
         table = _make_variant_table_with_data(warehouse)
         builder = table.new_read_builder().with_read_type(_variant_read_type(
             table, ["payload"], ["$.age"])).with_read_type(json.dumps({"type": "ROW", "fields": [{
-                "id": table.schema().fields()[0].id(), "name": "id", "type": "INT"}]}))
+                "id": table.schema().fields[0].id, "name": "id", "type": "INT"}]}))
         plan = builder.new_scan().plan()
         result = pa.Table.from_batches(builder.new_read().read(plan.splits()))
         assert result.schema.names == ["id"]
@@ -3315,7 +3315,7 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     lookup = table.new_read_builder().new_indexed_lookup(key)
     import pickle
     payload = pickle.dumps(lookup)
-    pinned = lookup.snapshot().id()
+    pinned = lookup.snapshot().id
     assert not lookup.plan([]).splits()
     assert lookup.plan([needle]).used_global_index()
     assert not lookup.plan([42 if key == "id" else "absent"]).splits()
@@ -3323,7 +3323,7 @@ def test_indexed_lookup_requires_exact_snapshot_coverage(tmp_path, kind, key, ne
     with pytest.raises(ValueError, match="incomplete"):
         table.new_read_builder().new_indexed_lookup(key)
     worker_lookup = pickle.loads(payload)
-    assert worker_lookup.snapshot().id() == pinned
+    assert worker_lookup.snapshot().id == pinned
     assert worker_lookup.plan([needle]).file_paths() == lookup.plan([needle]).file_paths()
     assert pickle.loads(pickle.dumps(worker_lookup)).plan([needle]).snapshot_id() == pinned
     restored = table.new_read_builder().with_snapshot(lookup.snapshot()).new_indexed_lookup(key)
@@ -3394,7 +3394,7 @@ def test_indexed_lookup_restores_only_valid_state_for_its_table(tmp_path):
         view = table.new_read_builder(options).with_snapshot(lookup.snapshot()).new_indexed_lookup("id")
         for reader in (view, pickle.loads(pickle.dumps(view))):
             assert reader.plan([1]).file_paths() == lookup.plan([1]).file_paths()
-            assert reader.plan([1]).snapshot_id() == lookup.snapshot().id()
+            assert reader.plan([1]).snapshot_id() == lookup.snapshot().id
 
 
 @pytest.mark.parametrize("kind", ["btree", "bitmap"])

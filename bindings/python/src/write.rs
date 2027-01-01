@@ -50,7 +50,9 @@ type PartitionSpec = HashMap<String, Option<Datum>>;
 pub(crate) type PythonPartitionSpec = HashMap<String, Py<PyAny>>;
 
 /// Shared implementation state; public builders keep batch and stream contracts separate.
+#[derive(Clone)]
 struct WriteContext {
+    source: Option<Arc<Py<crate::table::PyTable>>>,
     table: Arc<Table>,
     commit_user: std::sync::OnceLock<String>,
     restore_snapshot_id: Option<i64>,
@@ -60,9 +62,29 @@ impl WriteContext {
     fn new(table: Arc<Table>) -> Self {
         Self {
             table,
+            source: None,
             commit_user: Default::default(),
             restore_snapshot_id: None,
         }
+    }
+
+    fn factory(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        self.source
+            .as_ref()
+            .ok_or_else(|| PyTypeError::new_err("Missing source table"))?
+            .getattr(py, name)
+    }
+
+    fn state(&self) -> (String, Option<i64>) {
+        (self.commit_user().to_owned(), self.restore_snapshot_id)
+    }
+
+    fn restore(&mut self, (user, snapshot): (String, Option<i64>)) -> PyResult<()> {
+        self.set_commit_user(user)?;
+        if let Some(id) = snapshot {
+            self.with_restore_snapshot(id)?;
+        }
+        Ok(())
     }
 
     fn commit_user(&self) -> &str {
@@ -173,6 +195,12 @@ pub struct PyBatchWriteBuilder {
 }
 
 impl PyBatchWriteBuilder {
+    pub(crate) fn from_table(table: &Bound<'_, crate::table::PyTable>) -> PyResult<Self> {
+        let mut builder = Self::new(table.borrow().write_table(table.py())?.clone());
+        builder.context.source = Some(Arc::new(table.clone().unbind()));
+        Ok(builder)
+    }
+
     pub fn new(table: Arc<Table>) -> Self {
         Self {
             context: WriteContext::new(table),
@@ -181,8 +209,41 @@ impl PyBatchWriteBuilder {
     }
 }
 
+type BuilderPickle<S> = (Py<PyAny>, Py<pyo3::types::PyTuple>, S);
+type BatchState = ((String, Option<i64>), String);
+type FixedState = (BatchState, Option<Py<PyAny>>);
+
+impl PyBatchWriteBuilder {
+    fn state(&self) -> PyResult<BatchState> {
+        Ok((
+            self.context.state(),
+            serde_json::to_string(&self.static_partition)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        ))
+    }
+
+    fn restore(&mut self, (context, partition): BatchState) -> PyResult<()> {
+        self.context.restore(context)?;
+        self.static_partition =
+            serde_json::from_str(&partition).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(())
+    }
+}
+
 #[pymethods]
 impl PyBatchWriteBuilder {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<BuilderPickle<BatchState>> {
+        Ok((
+            self.context.factory(py, "new_batch_write_builder")?,
+            pyo3::types::PyTuple::empty(py).unbind(),
+            self.state()?,
+        ))
+    }
+
+    fn __setstate__(&mut self, state: BatchState) -> PyResult<()> {
+        self.restore(state)
+    }
+
     fn commit_user(&self) -> &str {
         self.context.commit_user()
     }
@@ -264,6 +325,12 @@ pub struct PyStreamWriteBuilder {
 }
 
 impl PyStreamWriteBuilder {
+    pub(crate) fn from_table(table: &Bound<'_, crate::table::PyTable>) -> PyResult<Self> {
+        let mut builder = Self::new(table.borrow().write_table(table.py())?.clone());
+        builder.context.source = Some(Arc::new(table.clone().unbind()));
+        Ok(builder)
+    }
+
     pub fn new(table: Arc<Table>) -> Self {
         Self {
             context: WriteContext::new(table),
@@ -273,6 +340,18 @@ impl PyStreamWriteBuilder {
 
 #[pymethods]
 impl PyStreamWriteBuilder {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<BuilderPickle<(String, Option<i64>)>> {
+        Ok((
+            self.context.factory(py, "new_stream_write_builder")?,
+            pyo3::types::PyTuple::empty(py).unbind(),
+            self.context.state(),
+        ))
+    }
+
+    fn __setstate__(&mut self, state: (String, Option<i64>)) -> PyResult<()> {
+        self.context.restore(state)
+    }
+
     fn commit_user(&self) -> &str {
         self.context.commit_user()
     }
@@ -410,6 +489,12 @@ pub struct PyPostponeFixedBucketWriteBuilder {
 }
 
 impl PyPostponeFixedBucketWriteBuilder {
+    pub(crate) fn from_table(table: &Bound<'_, crate::table::PyTable>) -> PyResult<Self> {
+        let mut builder = Self::new(table.borrow().write_table(table.py())?.clone())?;
+        builder.batch.context.source = Some(Arc::new(table.clone().unbind()));
+        Ok(builder)
+    }
+
     pub fn new(table: Arc<Table>) -> PyResult<Self> {
         table
             .new_postpone_fixed_bucket_write_builder()
@@ -457,6 +542,40 @@ impl PyPostponeFixedBucketWriteBuilder {
 
 #[pymethods]
 impl PyPostponeFixedBucketWriteBuilder {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<BuilderPickle<FixedState>> {
+        let context = &self.batch.context;
+        let plan = self
+            .plan
+            .as_ref()
+            .map(|plan| {
+                plan.to_arrow(context.table.schema())
+                    .map_err(to_py_err)?
+                    .to_pyarrow(py)
+                    .map(Bound::unbind)
+            })
+            .transpose()?;
+        Ok((
+            context.factory(py, "new_postpone_fixed_bucket_write_builder")?,
+            pyo3::types::PyTuple::empty(py).unbind(),
+            (self.batch.state()?, plan),
+        ))
+    }
+
+    fn __setstate__(&mut self, py: Python<'_>, state: FixedState) -> PyResult<()> {
+        self.batch.restore(state.0)?;
+        self.plan = state
+            .1
+            .map(|batch| {
+                PostponeBucketPlan::from_arrow(
+                    self.batch.context.table.schema(),
+                    &RecordBatch::from_pyarrow_bound(batch.bind(py))?,
+                )
+                .map_err(to_py_err)
+            })
+            .transpose()?;
+        Ok(())
+    }
+
     fn commit_user(&self) -> &str {
         self.batch.commit_user()
     }
@@ -774,12 +893,69 @@ fn with_update_blobs<T>(
 struct UpdateContext {
     blobs: Option<Arc<BlobSources>>,
     inner: TableUpdate,
-    planned: bool,
-    table: Arc<Table>,
+    builder: WriteContext,
+    selection: Option<Arc<Py<PyAny>>>,
+    reader_factory: Option<Arc<Py<PyAny>>>,
     origin: Arc<MessageOrigin>,
 }
 
+type UpdateState = (Option<Vec<String>>, Option<(Py<PyAny>,)>, Option<Py<PyAny>>);
+
 impl UpdateContext {
+    fn reduce(&self, py: Python<'_>, builder: Py<PyAny>) -> PyResult<BuilderPickle<UpdateState>> {
+        let state = (
+            self.inner.update_columns().map(<[String]>::to_vec),
+            self.selection
+                .as_ref()
+                .map(|selection| (selection.clone_ref(py),)),
+            self.reader_factory
+                .as_ref()
+                .map(|factory| factory.clone_ref(py)),
+        );
+        Ok((
+            builder.getattr(py, "new_update")?,
+            pyo3::types::PyTuple::empty(py).unbind(),
+            state,
+        ))
+    }
+
+    fn restore(
+        &mut self,
+        py: Python<'_>,
+        (columns, selection, factory): UpdateState,
+    ) -> PyResult<()> {
+        if let Some(columns) = columns {
+            self.inner.with_update_type(columns).map_err(to_py_err)?;
+        }
+        if let Some((value,)) = selection {
+            if value.is_none(py)
+                || value
+                    .bind(py)
+                    .is_instance_of::<crate::snapshot::PySnapshot>()
+            {
+                self.set_snapshot(value.bind(py))?;
+            } else {
+                self.with_plan(value.bind(py))?;
+            }
+        }
+        if factory.is_some() {
+            self.with_blob_uri_reader_factory(factory, py)?;
+        }
+        Ok(())
+    }
+
+    fn set_snapshot(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let snapshot = value.extract::<Option<PyRef<'_, crate::snapshot::PySnapshot>>>()?;
+        self.inner
+            .with_snapshot(match snapshot {
+                Some(snapshot) => snapshot.read_snapshot(),
+                None => paimon::table::ReadSnapshot::new(None),
+            })
+            .map_err(to_py_err)?;
+        self.selection = Some(Arc::new(value.clone().unbind()));
+        Ok(())
+    }
+
     fn with_plan(&mut self, plan: &Bound<'_, PyAny>) -> PyResult<()> {
         if let Ok(routing) = plan.extract::<PyRef<crate::read::PyRowIdPlan>>() {
             self.inner.with_row_id_plan(routing.inner.clone())
@@ -788,14 +964,14 @@ impl UpdateContext {
             self.inner.with_plan(plan.inner.clone())
         }
         .map_err(to_py_err)?;
-        self.planned = true;
+        self.selection = Some(Arc::new(plan.clone().unbind()));
         Ok(())
     }
 
     // Reject a mismatched operation before consuming a Python input iterator
     // or converting callbacks. Core independently enforces the same contract.
     fn ensure_unplanned(&self) -> PyResult<()> {
-        if self.planned {
+        if self.inner.has_plan() {
             return Err(PyValueError::new_err(
                 "with_plan supports only row-ID update, delete and shard operations",
             ));
@@ -808,8 +984,13 @@ impl UpdateContext {
         factory: Option<Py<PyAny>>,
         py: Python<'_>,
     ) -> PyResult<()> {
-        let factory = update_uri_reader_factory(self.blobs.as_ref(), factory, py)?;
-        self.inner.with_blob_uri_reader_factory(factory);
+        let reader = update_uri_reader_factory(
+            self.blobs.as_ref(),
+            factory.as_ref().map(|f| f.clone_ref(py)),
+            py,
+        )?;
+        self.inner.with_blob_uri_reader_factory(reader);
+        self.reader_factory = factory.map(Arc::new);
         Ok(())
     }
 
@@ -825,9 +1006,10 @@ impl UpdateContext {
         }
         Ok(Self {
             blobs,
-            planned: false,
+            selection: None,
+            reader_factory: None,
             inner,
-            table: context.table.clone(),
+            builder: context.clone(),
             origin: MessageOrigin::for_table(&context.table)?,
         })
     }
@@ -839,7 +1021,7 @@ impl UpdateContext {
         let table = match source {
             paimon::table::MergeSource::Batches(batches) => return Ok(batches[0].schema()),
             paimon::table::MergeSource::Table { table, .. } => table,
-            paimon::table::MergeSource::SelfTable => &self.table,
+            paimon::table::MergeSource::SelfTable => &self.builder.table,
         };
         // Compile conditions against the same metadata schema that core uses
         // when projecting a table source, including independently pinned views.
@@ -860,7 +1042,7 @@ impl UpdateContext {
         let py = source.py();
         let table_source = Self::table_source(source)?;
         let actions = crate::merge_plan::PyMergeActions::resolve(
-            &self.table,
+            &self.builder.table,
             on,
             when_matched,
             when_not_matched,
@@ -958,7 +1140,7 @@ impl UpdateContext {
         let errors = Arc::new(Mutex::new(None));
         let (mut matched, mut not_matched) = crate::merge_into::compile(
             py,
-            &self.table,
+            &self.builder.table,
             source_schema,
             when_matched,
             when_not_matched,
@@ -984,13 +1166,13 @@ impl UpdateContext {
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let predicate = predicate
-            .map(|predicate| dict_to_table_predicate(predicate, self.table.schema(), true))
+            .map(|predicate| dict_to_table_predicate(predicate, self.builder.table.schema(), true))
             .transpose()?;
         let callback_error = Arc::new(Mutex::new(None));
         let assignments = crate::update_assignment::from_python(
             py,
             assignments,
-            self.table.schema().fields(),
+            self.builder.table.schema().fields(),
             callback_error.clone(),
         )?;
         let result = py.detach(|| {
@@ -1067,7 +1249,7 @@ impl UpdateContext {
                     "Specify either projection or read_type",
                 ));
             }
-            let fields = self.table.schema().fields_with_read_metadata();
+            let fields = self.builder.table.schema().fields_with_read_metadata();
             let fields: HashMap<_, _> = fields.iter().map(|f| (f.name(), f)).collect();
             let mut columns = Vec::with_capacity(names.len());
             for name in names {
@@ -1109,7 +1291,7 @@ impl UpdateContext {
             inner,
             blobs: self.blobs.clone(),
             origin: self.origin.clone(),
-            table: self.table.clone(),
+            table: self.builder.table.clone(),
         })
     }
 
@@ -1122,7 +1304,13 @@ impl UpdateContext {
         self.ensure_unplanned()?;
         let mut writer = self.inner.new_upsert(keys.clone()).map_err(to_py_err)?;
         let mut objects = Vec::new();
-        add_upsert_input(self.table.schema(), data, &keys, &mut writer, &mut objects)?;
+        add_upsert_input(
+            self.builder.table.schema(),
+            data,
+            &keys,
+            &mut writer,
+            &mut objects,
+        )?;
         let messages = with_update_blobs(self.blobs.as_deref(), objects, || {
             py.detach(|| runtime().block_on(writer.prepare_commit()))
         })
@@ -1137,7 +1325,7 @@ impl UpdateContext {
     ) -> PyResult<Vec<PyCommitMessage>> {
         self.ensure_unplanned()?;
         let predicate = predicate
-            .map(|predicate| dict_to_table_predicate(predicate, self.table.schema(), true))
+            .map(|predicate| dict_to_table_predicate(predicate, self.builder.table.schema(), true))
             .transpose()?;
         let messages = py
             .detach(|| runtime().block_on(self.inner.delete_by_predicate(predicate)))
@@ -1603,19 +1791,27 @@ pub struct PyStreamTableUpdate {
 
 #[pymethods]
 impl PyStreamTableUpdate {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<BuilderPickle<UpdateState>> {
+        let builder = Py::new(
+            py,
+            PyStreamWriteBuilder {
+                context: self.context.builder.clone(),
+            },
+        )?;
+        self.context.reduce(py, builder.into_any())
+    }
+
+    fn __setstate__(&mut self, py: Python<'_>, state: UpdateState) -> PyResult<()> {
+        self.context.restore(py, state)
+    }
+
     /// Match rows at this snapshot without changing the table used for publication.
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
-        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+        snapshot: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.context
-            .inner
-            .with_snapshot(match snapshot {
-                Some(snapshot) => snapshot.read_snapshot(),
-                None => paimon::table::ReadSnapshot::new(None),
-            })
-            .map_err(to_py_err)?;
+        slf.context.set_snapshot(snapshot)?;
         Ok(slf)
     }
 
@@ -1775,19 +1971,28 @@ impl PyStreamTableUpdate {
 
 #[pymethods]
 impl PyBatchTableUpdate {
+    fn __reduce__(&self, py: Python<'_>) -> PyResult<BuilderPickle<UpdateState>> {
+        let builder = Py::new(
+            py,
+            PyBatchWriteBuilder {
+                context: self.context.builder.clone(),
+                static_partition: None,
+            },
+        )?;
+        self.context.reduce(py, builder.into_any())
+    }
+
+    fn __setstate__(&mut self, py: Python<'_>, state: UpdateState) -> PyResult<()> {
+        self.context.restore(py, state)
+    }
+
     /// Match rows at this snapshot without changing the table used for publication.
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
-        snapshot: Option<PyRef<'_, crate::snapshot::PySnapshot>>,
+        snapshot: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        slf.context
-            .inner
-            .with_snapshot(match snapshot {
-                Some(snapshot) => snapshot.read_snapshot(),
-                None => paimon::table::ReadSnapshot::new(None),
-            })
-            .map_err(to_py_err)?;
+        slf.context.set_snapshot(snapshot)?;
         Ok(slf)
     }
 
@@ -4294,6 +4499,15 @@ impl PyCommitMessage {
     }
 
     fn written_files(&self) -> Vec<PyWrittenFile> {
+        if let Some(path) = paimon::table::internal::format_target_path(&self.inner) {
+            let (row_count, file_size) = paimon::table::internal::format_file_stats(&self.inner)
+                .expect("the staged file holds both path and stats");
+            return vec![PyWrittenFile {
+                file_name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+                row_count,
+                file_size,
+            }];
+        }
         self.inner
             .new_files
             .iter()
@@ -4306,7 +4520,10 @@ impl PyCommitMessage {
     }
 
     fn new_files_row_count(&self) -> i128 {
-        self.inner.new_files_row_count()
+        paimon::table::internal::format_file_stats(&self.inner).map_or_else(
+            || self.inner.new_files_row_count(),
+            |(rows, _)| i128::from(rows),
+        )
     }
 
     fn added_index_count(&self) -> usize {

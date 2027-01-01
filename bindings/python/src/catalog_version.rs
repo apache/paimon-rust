@@ -52,15 +52,19 @@ pub(crate) struct PyGetTagResponse {
 
 #[pymethods]
 impl PyGetTagResponse {
+    #[getter]
     fn tag_name(&self) -> &str {
         &self.inner.tag_name
     }
+    #[getter]
     fn snapshot(&self) -> PySnapshot {
         PySnapshot::new(self.inner.snapshot.clone())
     }
+    #[getter]
     fn tag_create_time(&self) -> Option<i64> {
         self.inner.tag_create_time
     }
+    #[getter]
     fn tag_time_retained(&self) -> Option<&str> {
         self.inner.tag_time_retained.as_deref()
     }
@@ -76,18 +80,23 @@ pub(crate) struct PyTableSnapshot {
 
 #[pymethods]
 impl PyTableSnapshot {
+    #[getter]
     fn snapshot(&self) -> PySnapshot {
         PySnapshot::new(self.inner.snapshot.clone())
     }
+    #[getter]
     fn record_count(&self) -> Option<i64> {
         self.inner.record_count
     }
+    #[getter]
     fn file_size_in_bytes(&self) -> Option<i64> {
         self.inner.file_size_in_bytes
     }
+    #[getter]
     fn file_count(&self) -> Option<i64> {
         self.inner.file_count
     }
+    #[getter]
     fn last_file_creation_time(&self) -> Option<i64> {
         self.inner.last_file_creation_time
     }

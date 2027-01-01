@@ -140,6 +140,12 @@ impl TableUpdate {
         Ok(self)
     }
 
+    /// Whether this request targets a specific set of file groups.
+    #[cfg(feature = "internal-api")]
+    pub fn has_plan(&self) -> bool {
+        self.plan.is_some()
+    }
+
     fn ensure_unplanned(&self) -> crate::Result<()> {
         if self.plan.is_some() {
             return Err(crate::Error::Unsupported {

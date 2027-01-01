@@ -723,17 +723,29 @@ assert branch_table.branch() == "blue"
 inspect the selected branch, including returning empty metadata for an empty
 branch.
 
+Metadata objects expose fields as attributes. Use `snapshot.id`, `schema.fields`,
+and `field.name` in place of the earlier method calls. The table and its
+managers return the same SDK types. Changelog entries use the snapshot
+format, and a tag retains its creation time and retention interval.
+
 ```python
+schema = table.schema()
+print(schema.id, schema.version, [field.name for field in schema.fields])
+
+consumer = table.consumer_manager().consumer("reader")
+if consumer is not None:
+    print(consumer.next_snapshot)
+
 # Latest snapshot
 snap = table.latest_snapshot()
 if snap:
-    print(f"Snapshot {snap.id()} at {snap.commit_time_ms()}")
-    print(f"  commit kind: {snap.commit_kind()}")
-    print(f"  total records: {snap.total_record_count()}")
+    print(f"Snapshot {snap.id} at {snap.time_millis}")
+    print(f"  commit kind: {snap.commit_kind}")
+    print(f"  total records: {snap.total_record_count}")
 
 # All snapshots (newest first)
 for snap in table.list_snapshots():
-    print(snap.id(), snap.commit_kind())
+    print(snap.id, snap.commit_kind)
 
 # Tags pinned on this table/branch
 for tag in table.list_tags():
@@ -760,7 +772,7 @@ identifier = ("my_db", "users")
 # Pin the latest snapshot, or pass snapshot_id=... for an explicit snapshot.
 catalog.create_tag(identifier, "release-1.0")
 tag = catalog.get_tag(identifier, "release-1.0")
-print(tag.tag_name(), tag.snapshot().id())
+print(tag.tag_name, tag.snapshot.id)
 
 catalog.delete_tag(identifier, "release-1.0")
 ```

@@ -130,6 +130,27 @@ impl PyVectorSearchBuilder {
 
 #[pymethods]
 impl PyVectorSearchBuilder {
+    fn __reduce__(slf: &Bound<'_, Self>) -> PyResult<SearchPickle> {
+        let builder = slf.borrow();
+        SearchSource::new(
+            &builder.table,
+            &builder.origin,
+            VectorSearchState::capture(&builder.inner, false),
+        )
+        .reduce(slf.get_type())
+    }
+
+    #[staticmethod]
+    fn _restore(table: &crate::table::PyTable, state: &[u8]) -> PyResult<Self> {
+        let source: SearchSource<VectorSearchState> = SearchSource::restore(table, state)?;
+        let inner = source.config.bind(&source.table).into_owned();
+        Ok(Self {
+            table: source.table,
+            origin: source.origin,
+            inner,
+        })
+    }
+
     #[pyo3(signature = (snapshot))]
     fn with_snapshot<'py>(
         mut slf: PyRefMut<'py, Self>,
@@ -238,7 +259,7 @@ impl PyVectorSearchBuilder {
             ),
         })
     }
-    fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
+    pub(crate) fn execute(&self, py: Python<'_>) -> PyResult<PyGlobalIndexResult> {
         let results = py
             .detach(|| runtime().block_on(self.inner.execute()))
             .map_err(to_py_err)?;
@@ -785,7 +806,7 @@ assert pk.data_split().serialize() == split_bytes
 rebuilt = pk_cls(pk.data_split(), pk.payloads(), pk.uncovered_data_files(), pk.row_ranges_by_file())
 plan = cls([rebuilt], snapshot)
 restored = pickle.loads(pickle.dumps(plan))
-assert restored.snapshot().id() == 7
+assert restored.snapshot().id == 7
 assert restored.splits()[0].data_split().serialize() == split_bytes
 assert restored.splits()[0].payloads()[0]._serialize() == index_bytes
 assert restored.splits()[0].row_ranges_by_file() == {'data-1.parquet': [(1, 2)]}
@@ -826,7 +847,7 @@ for cls, raw_cls, indexed in (
     plan = cls(sources, snapshot)
     sources.clear()
     ranges.clear()
-    assert plan.snapshot().id() == 7
+    assert plan.snapshot().id == 7
     assert len(plan.splits()) == 2
     assert plan.splits()[1].row_ranges() == [(2, 4)]
     plan.splits().clear()

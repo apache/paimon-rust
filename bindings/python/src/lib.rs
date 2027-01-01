@@ -65,6 +65,7 @@ mod write;
 mod write_routing;
 // ---- #285: observability ----
 mod partition;
+mod paths;
 mod snapshot;
 mod tag;
 mod temporal;
@@ -98,6 +99,7 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
         paimon::spec::TableType::ALL.map(|kind| kind.as_str()),
     )?;
     m.add_class::<table::PyTable>()?;
+    m.add_class::<paths::PyFileStorePathFactory>()?;
     m.add_class::<file_io::PyFileIO>()?;
     m.add_class::<file_io::PyFileStatus>()?;
     m.add_class::<file_io::PyPresignedBlob>()?;
@@ -156,9 +158,14 @@ fn register_native_classes(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::PySplitFile>()?;
     m.add_class::<schema::PyTableSchema>()?;
     m.add_class::<table::PySchemaManager>()?;
+    m.add_class::<table::metadata::PyTagManager>()?;
+    m.add_class::<table::metadata::PySnapshotManager>()?;
+    m.add_class::<table::metadata::PySnapshotCommit>()?;
+    m.add_class::<table::metadata::PyBranchManager>()?;
     m.add_class::<schema::PyDataField>()?;
     m.add_class::<write::PyBatchWriteBuilder>()?;
     m.add_class::<changelog::PyChangelogManager>()?;
+    m.add_class::<consumer::PyConsumer>()?;
     m.add_class::<consumer::PyConsumerManager>()?;
     m.add_class::<compact::PyCompactBuilder>()?;
     m.add_class::<write::PyPostponeFixedBucketWriteBuilder>()?;

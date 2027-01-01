@@ -55,7 +55,30 @@ pub(super) async fn read(
     _predicate: Option<&crate::spec::Predicate>,
 ) -> Result<RecordBatch> {
     let metas = collect_manifests(table).await?;
+    manifest_batch(metas, &table.schema().partition_fields(), projection)
+}
 
+/// A diagnostic read keeps the source list separate and can stop before the next list.
+#[cfg(feature = "internal-api")]
+pub async fn manifest_list_rows(
+    table: &crate::table::Table,
+    name: &str,
+    size: Option<i64>,
+    limit: Option<usize>,
+) -> Result<RecordBatch> {
+    let path = table.snapshot_manager().manifest_path(name);
+    let mut metas = ManifestList::read_with_size(table.file_io(), &path, size).await?;
+    if let Some(limit) = limit {
+        metas.truncate(limit);
+    }
+    manifest_batch(metas, &table.schema().partition_fields(), None)
+}
+
+fn manifest_batch(
+    metas: Vec<ManifestFileMeta>,
+    partition_fields: &[DataField],
+    projected_columns: Option<&[usize]>,
+) -> Result<RecordBatch> {
     let n = metas.len();
     let mut file_names: Vec<String> = Vec::with_capacity(n);
     let mut file_sizes = Vec::with_capacity(n);
@@ -66,8 +89,6 @@ pub(super) async fn read(
     let mut max_partition_stats: Vec<Option<String>> = Vec::with_capacity(n);
     let mut min_row_ids: Vec<Option<i64>> = Vec::with_capacity(n);
     let mut max_row_ids: Vec<Option<i64>> = Vec::with_capacity(n);
-    let partition_fields = table.schema().partition_fields();
-    let projected_columns = projection;
     let materialize_min_partition_stats =
         should_materialize_column(projected_columns, MIN_PARTITION_STATS_INDEX);
     let materialize_max_partition_stats =
@@ -84,13 +105,13 @@ pub(super) async fn read(
             materialize_min_partition_stats,
             stats.min_values(),
             stats.null_counts(),
-            &partition_fields,
+            partition_fields,
         )?);
         max_partition_stats.push(materialize_partition_stats_value(
             materialize_max_partition_stats,
             stats.max_values(),
             stats.null_counts(),
-            &partition_fields,
+            partition_fields,
         )?);
         min_row_ids.push(meta.min_row_id());
         max_row_ids.push(meta.max_row_id());
