@@ -20,9 +20,7 @@
 use crate::error::to_py_err;
 use crate::full_text_search::PyFullTextSearchBuilder;
 use crate::global_index_result::PyGlobalIndexResult;
-use crate::predicate::{
-    dict_to_partition_predicate, dict_to_search_predicate, validate_full_text_filter,
-};
+use crate::predicate::{partition_predicate, search_predicate, validate_full_text_filter};
 use crate::snapshot::PySnapshot;
 use crate::vector_search::PyVectorSearchBuilder;
 use paimon::spec::{Predicate, Snapshot};
@@ -32,7 +30,7 @@ use paimon::table::{
 };
 use paimon_datafusion::runtime::runtime;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::PyTuple;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -479,9 +477,9 @@ impl PyHybridSearchBuilder {
 
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let (filter, has_data) = dict_to_search_predicate(predicate, slf.table.schema())?;
+        let (filter, has_data) = search_predicate(predicate, slf.table.schema())?;
         if slf
             .routes
             .iter()
@@ -496,9 +494,9 @@ impl PyHybridSearchBuilder {
 
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_partition_predicate(predicate, slf.table.schema())?;
+        let filter = partition_predicate(predicate, slf.table.schema())?;
         slf.builder()
             .with_partition_filter(filter.clone())
             .map_err(to_py_err)?;
@@ -611,7 +609,7 @@ mod tests {
     #[test]
     fn hybrid_rankers_fuse_typed_external_results_without_a_table() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             py.run(
                 cr#"
@@ -676,7 +674,7 @@ else:
     #[test]
     fn hybrid_route_results_are_immutable_and_validate_result_families() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             py.run(
                 cr#"
@@ -739,7 +737,7 @@ else:
     #[test]
     fn hybrid_phases_return_configured_search_builders_on_one_empty_view() {
         Python::attach(|py| {
-            let locals = PyDict::new(py);
+            let locals = pyo3::types::PyDict::new(py);
             locals.set_item("sdk", module(py)).unwrap();
             locals
                 .set_item(

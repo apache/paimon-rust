@@ -27,7 +27,7 @@ use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow::record_batch::RecordBatch;
 use futures::stream::BoxStream;
 use futures::TryStreamExt;
-use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, RowType};
+use paimon::spec::{is_variant_extraction_row, DataField, DataType, Predicate, TableType};
 use paimon::table::internal::{
     blob_read_layout, split_output_requirements, BlobReadLayout, SplitOutputRequirements,
 };
@@ -44,7 +44,7 @@ use tokio::sync::Notify;
 
 use crate::error::to_py_err;
 use crate::output_projection::{project_batch, project_schema, projection_columns};
-use crate::predicate::dict_to_table_predicate;
+use crate::predicate::table_predicate;
 use crate::snapshot::PySnapshot;
 
 pub(crate) mod blob_descriptors;
@@ -395,21 +395,44 @@ impl PyReadBuilder {
         slf
     }
 
-    /// Set the complete Paimon ROW read type, including nested field metadata.
-    /// The JSON representation is the same as RowType in a Paimon schema.
+    /// Project a sequence of logical fields, or an explicit Paimon ROW JSON type.
+    /// A default read widens the table fields without converting them in Python.
+    #[pyo3(signature = (read_type_json))]
     fn with_read_type<'py>(
         mut slf: PyRefMut<'py, Self>,
-        read_type_json: &str,
+        read_type_json: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let read_type: RowType = serde_json::from_str(read_type_json)
-            .map_err(|e| PyValueError::new_err(format!("invalid Paimon read type: {e}")))?;
-        for field in read_type.fields() {
-            let source = slf
-                .table
-                .schema()
-                .fields()
-                .iter()
-                .find(|source| source.id() == field.id());
+        let fields = if read_type_json.is_none() {
+            crate::schema::runtime_fields(slf.table.schema().fields()).map_err(to_py_err)?
+        } else {
+            crate::schema::read_fields(read_type_json)?
+        };
+        let schema = slf.table.schema();
+        let sources: HashMap<_, _> = schema.fields().iter().map(|f| (f.id(), f)).collect();
+        if !read_type_json.is_instance_of::<pyo3::types::PyString>() {
+            // Object tables expose a fixed, required metadata schema. A plain
+            // projection also suffices for unchanged top-level fields.
+            let object =
+                schema.core_options().table_type().map_err(to_py_err)? == TableType::ObjectTable;
+            let mut names = std::collections::HashSet::new();
+            let plain = !fields.is_empty()
+                && fields.iter().all(|f| {
+                    names.insert(f.name())
+                        && !matches!(
+                            f.data_type(),
+                            DataType::Row(_) | DataType::Map(_) | DataType::Array(_)
+                        )
+                        && sources.get(&f.id()) == Some(&f)
+                });
+            if object || plain {
+                slf.projection = (!read_type_json.is_none() || object)
+                    .then(|| fields.iter().map(|field| field.name().to_owned()).collect());
+                slf.read_type = None;
+                return Ok(slf);
+            }
+        }
+        for field in &fields {
+            let source = sources.get(&field.id());
             if let (Some(source), DataType::Row(row)) = (source, field.data_type()) {
                 if matches!(source.data_type(), DataType::Variant(_))
                     && is_variant_extraction_row(row)
@@ -424,7 +447,7 @@ impl PyReadBuilder {
                 }
             }
         }
-        slf.read_type = Some(read_type.fields().to_vec());
+        slf.read_type = Some(fields);
         slf.projection = None;
         Ok(slf)
     }
@@ -473,9 +496,9 @@ impl PyReadBuilder {
     /// time. Repeated calls overwrite the previously stored filter.
     fn with_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: &Bound<'_, PyDict>,
+        predicate: &Bound<'_, PyAny>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let filter = dict_to_table_predicate(predicate, slf.table.schema(), slf.case_sensitive)?;
+        let filter = table_predicate(predicate, slf.table.schema(), slf.case_sensitive)?;
         slf.filter = Some(filter);
         Ok(slf)
     }
@@ -485,14 +508,14 @@ impl PyReadBuilder {
     #[pyo3(signature = (predicate=None, *, spec=None))]
     fn with_partition_filter<'py>(
         mut slf: PyRefMut<'py, Self>,
-        predicate: Option<&Bound<'_, PyDict>>,
+        predicate: Option<&Bound<'_, PyAny>>,
         spec: Option<crate::write::PythonPartitionSpec>,
     ) -> PyResult<PyRefMut<'py, Self>> {
         let filter = match (predicate, spec) {
             (Some(_), Some(_)) => {
                 return Err(PyValueError::new_err("Specify either predicate or spec"));
             }
-            (Some(predicate), None) => Some(dict_to_table_predicate(
+            (Some(predicate), None) => Some(table_predicate(
                 predicate,
                 slf.table.schema(),
                 slf.case_sensitive,
