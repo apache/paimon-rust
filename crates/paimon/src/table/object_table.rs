@@ -173,25 +173,12 @@ impl ObjectTable {
         &self.file_io
     }
 
-    /// Return a reusable OpenDAL operator rooted at this managed DLF Object Table.
+    /// Returns a reusable OpenDAL operator rooted at this managed DLF Object Table.
     ///
-    /// Requires REST data tokens and a regional OSS endpoint. OSS enforces
-    /// the permissions of each token, including read-only grants.
-    /// The first request within one hour of expiry triggers a refresh,
-    /// including between parts of an open multipart writer. Grants inside that
-    /// window are not reused. Presigned URLs may span the refresh window
-    /// but cannot outlive the STS grant. Pass table-relative keys, for example
-    /// `table.operator().await?.write("checkpoint/model.bin", bytes).await?`.
-    /// OpenDAL normalizes relative keys before dispatch, so callers must avoid
-    /// standalone `.` segments. These operations do not commit snapshots.
-    /// Use `write_with(key, bytes).if_not_exists(true)` to prevent overwrites
-    /// on OSS buckets that have never enabled versioning. Conditional writes
-    /// with `if_match(etag)` are unsupported.
+    /// Credentials are automatically refreshed, including during multipart uploads.
+    /// Retry settings follow FileIO. Set `fs.oss.retry.count` to `0` to disable retries.
     ///
-    /// Temporary storage failures use the OSS FileIO retry policy. Catalog option
-    /// `fs.oss.retry.count` sets additional attempts (default 10). Set it to 0
-    /// to omit the built-in retry layer before adding a custom one. The initial
-    /// backoff is `fs.oss.retry.interval.millisecond` (default 500), with jitter.
+    /// Use table-relative paths. Direct writes do not commit Paimon snapshots.
     #[cfg(feature = "storage-oss")]
     pub async fn operator(&self) -> Result<opendal::Operator> {
         let provider = self
