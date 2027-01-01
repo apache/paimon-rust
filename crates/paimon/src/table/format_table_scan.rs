@@ -27,6 +27,7 @@ use super::format_partition::{
 use super::format_partition_location::FormatPartitionLocations;
 use super::{Plan, RESTEnv, ScanStats, Table};
 use crate::api::RestError;
+use crate::btree::key_serde::normalize_key_literal;
 use crate::spec::stats::BinaryTableStats;
 use crate::spec::{
     escape_path_name, extract_datum, unescape_path_name, BinaryRow, BinaryRowBuilder, CoreOptions,
@@ -726,11 +727,16 @@ fn leading_equality_values_from_predicate(
 
     let mut values = Vec::new();
     for (field, datum) in partition_fields.iter().zip(pinned) {
-        let Some(datum) = datum else {
+        let Some(mut datum) = datum.cloned() else {
             break;
         };
+        // A directory is named after a value of the column's type. A literal that has no
+        // such value must not pick a directory, so the filter decides instead.
+        if !normalize_key_literal(&mut datum, field.data_type()) {
+            break;
+        }
         let Some(value) = format_partition_value(
-            datum,
+            &datum,
             field.data_type(),
             default_partition_name,
             legacy_partition_name,
@@ -1662,5 +1668,49 @@ mod tests {
         );
         assert_eq!(path("中文", false).as_deref(), Some("memory:/t/dt=中文"));
         assert_eq!(path("中文", true).as_deref(), Some("memory:/t/中文"));
+    }
+
+    #[test]
+    fn test_leading_equality_path_spells_decimals_in_the_column_type() {
+        use crate::spec::{DecimalType, PredicateBuilder};
+
+        for precision in [10, 20, 40] {
+            let decimal = DataType::Decimal(DecimalType::new(precision, 2).unwrap());
+            let fields = vec![
+                DataField::new(0, "r".to_string(), DataType::Int(IntType::new())),
+                DataField::new(1, "p".to_string(), decimal),
+            ];
+            let keys = vec!["r".to_string(), "p".to_string()];
+            let builder = PredicateBuilder::new(&fields);
+            let path = |unscaled, scale| {
+                let p = Datum::Decimal {
+                    unscaled,
+                    precision: 38,
+                    scale,
+                };
+                let predicate = Predicate::and(vec![
+                    builder.equal("r", Datum::Int(7)).unwrap(),
+                    builder.equal("p", p).unwrap(),
+                ]);
+                leading_equality_partition_path(
+                    "memory:/t",
+                    &keys,
+                    &fields,
+                    &predicate,
+                    "__DEFAULT_PARTITION__",
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+
+            assert_eq!(path(150, 2), "memory:/t/r=7/p=1.50");
+            assert_eq!(path(15, 1), "memory:/t/r=7/p=1.50");
+            assert_eq!(path(-1500, 3), "memory:/t/r=7/p=-1.50");
+            assert_eq!(path(2, 0), "memory:/t/r=7/p=2.00");
+            assert_eq!(path(0, 0), "memory:/t/r=7/p=0.00");
+            // 1.505 is not a value of the column, so only `r` picks a directory.
+            assert_eq!(path(1505, 3), "memory:/t/r=7");
+        }
     }
 }
