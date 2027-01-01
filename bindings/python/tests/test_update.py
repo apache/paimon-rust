@@ -174,7 +174,9 @@ def test_shard_updates_reuse_transported_worker_plans(tmp_path, stream):
         update = builder.new_update().with_update_type(['value']).with_plan(worker_plan)
         shard = update.new_shard_updator(0, 1, projection=['id', 'value'])
         if stream:
-            shard.with_pyarrow_reader({'key': 'id', 'value': 'value'})
+            with pytest.raises(TypeError):
+                shard.with_pyarrow_reader({"key": "id"})
+            shard.with_pyarrow_reader([("key", ["id"]), ("value", ["value"])])
         reader = shard.arrow_reader()
         assert isinstance(reader, pa.RecordBatchReader if stream else pypaimon_rust.RecordBatchReader)
         schema = reader.schema

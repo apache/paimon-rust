@@ -213,19 +213,26 @@ selects row IDs 10 through 20 inclusive. It also accepts Arrow int64 arrays
 and chunked arrays of individual IDs. An empty list selects no rows.
 Use `plan.stats()` to inspect counters for that plan.
 
-Use `builder.new_read(columns={"key": "id"})` to name the output of a read.
-All read methods apply this mapping after filtering. Ambiguous paths raise
-`ValueError` even for empty plans. Omit `columns` to keep the configured
-read type in field order, including duplicate names.
+Use `builder.new_read(columns=[("key", ["id"])])` to name the output of a read.
+Each pair gives an alias and a path of literal field names or string map keys.
+Pairs preserve order and duplicate aliases. All read methods apply the
+projection after filtering. Ambiguous paths raise `ValueError` even for empty plans.
+Omit `columns` to keep the configured
+read type in field order, including duplicate names. An empty list selects
+no data columns.
 
-A reader accepts a plan or a list of splits. `read.to_arrow(plan)` collects
-a PyArrow table in split order. `read.to_arrow_batch_reader(plan)` streams
-batches in readiness order and can be used as a context manager.
+A reader accepts a plan or an iterable of splits.
+`read.to_arrow(plan)` collects a PyArrow table in split order.
+`read.to_arrow_batch_reader(plan)` streams batches in readiness order and
+can be used as a context manager.
 `read.to_iterator(plan)` yields tuples lazily. `read.to_pandas(plan)` and
 `read.to_duckdb(plan, "items")` use the installed pandas and DuckDB packages.
-PyPaimon supplies its own row conversion, Ray and Torch adapters and worker
-serialization through the optional builder context. Readers created by
-PyPaimon yield its row objects and support `to_ray` and `to_torch`.
+PyPaimon supplies row conversion and worker serialization through the
+optional builder context. Its readers also support `to_ray` and `to_torch`.
+
+On a row-tracked table, `read.read_row_ids(plan, ids)` accepts integer sequences
+and Arrow integer arrays or chunked arrays. It preserves request order and
+duplicates. A missing or filtered row raises `KeyError`.
 
 For physical file groups on a row-tracked table, start with an unlimited
 `plan(all_files=True)`. Each file covers `first_row_id` through

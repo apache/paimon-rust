@@ -55,17 +55,3 @@ def to_duckdb(read, splits, table_name, connection=None, parallelism=None):
         connection = duckdb.connect()
     connection.register(table_name, read.to_arrow(splits, parallelism))
     return connection
-
-
-def _adapter(read):
-    if read._read_options is None:
-        raise TypeError("This operation requires a Python table context")
-    return read._read_options
-
-
-def to_torch(read, splits, *args, **kwargs):
-    return _adapter(read).torch(read, splits, *args, **kwargs)
-
-
-def to_ray(read, splits, **kwargs):
-    return _adapter(read).ray(read, splits, **kwargs)

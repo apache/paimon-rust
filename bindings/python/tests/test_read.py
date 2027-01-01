@@ -417,29 +417,31 @@ def test_reader_projection_is_consistent_across_entry_points(tmp_path, kind):
         assert read.read_arrow(source, include_row_kind=False).schema.names == ["key", "copy"]
 
 
-def test_standalone_reader_and_framework_adapters(tmp_path):
+def test_only_foreign_splits_call_the_adapter(tmp_path):
     builder = _make_table_with_data(str(tmp_path)).new_read_builder()
     plan = builder.new_scan().plan()
     standalone = builder.new_read()
-    for name in ("table", "predicate", "read_type", "output_projection"):
+    for name in ("table", "predicate", "read_type", "output_projection", "to_torch", "to_ray"):
         assert not hasattr(standalone, name)
-    with pytest.raises(TypeError, match="context"):
-        standalone.to_torch(plan)
-    with pytest.raises(TypeError, match="context"):
-        standalone.to_ray(plan)
 
-    class Adapters:
-        @staticmethod
-        def torch(reader, splits, *args, **kwargs):
-            return reader, splits, args, kwargs
+    splits = plan.splits()
+    foreign = object()
+    calls = []
 
-        @staticmethod
-        def ray(reader, splits, **kwargs):
-            return reader, splits, kwargs
+    class Adapter:
+        def read_split(self, split):
+            assert split is foreign
+            calls.append(split)
+            return splits[0]
 
-    reader = builder.new_read(context=Adapters())
-    assert reader.to_torch(plan, 4, streaming=True) == (reader, plan, (4,), {"streaming": True})
-    assert reader.to_ray(plan, concurrency=2) == (reader, plan, {"concurrency": 2})
+    reader = builder.new_read(context=Adapter())
+    expected = standalone.to_arrow(plan)
+    for source in (plan, splits, tuple(splits), iter(splits)):
+        assert reader.to_arrow(source).equals(expected)
+    assert not calls
+    mixed = iter([splits[0], foreign, *splits[1:]])
+    assert reader.to_arrow(mixed).equals(standalone.to_arrow([splits[0], *splits]))
+    assert calls == [foreign]
 
 
 def test_arrow_collection_propagates_missing_file_error(tmp_path):
@@ -475,8 +477,12 @@ def test_read_projection_rejects_empty_paths_and_preserves_duplicate_names(tmp_p
     builder = table.new_read_builder()
     with pytest.raises(ValueError, match="non-empty column path"):
         builder.new_read(columns=[("x", [])])
+    for invalid in (["id"], {"x": "id"}, [("x", "id")]):
+        with pytest.raises(TypeError):
+            builder.new_read(columns=invalid)
 
     plan = builder.new_scan().plan()
+    assert builder.new_read(columns=[]).to_arrow(plan).shape == (3, 0)
     fields = table.schema().fields
     builder.with_read_type(json.dumps({"type": "ROW", "fields": [
         {"id": fields[0].id, "name": "same", "type": "INT"},
@@ -502,11 +508,11 @@ def test_row_kind_is_separate_from_renamed_data_fields(tmp_path):
         {"id": fields[0].id, "name": "rowkind", "type": "INT"},
         {"id": fields[1].id, "name": "name", "type": "STRING"},
     ]}))
-    reader = builder.new_read(columns={"value": "rowkind"})
+    reader = builder.new_read(columns=[("value", ["rowkind"])])
     plan = builder.new_scan().plan()
     assert reader.to_arrow(plan).to_pydict() == {"_row_kind": ["+I"] * 3, "value": [1, 2, 3]}
     assert reader.read_arrow([]).schema.names == ["rowkind", "value"]
-    assert builder.new_read(columns=["name"]).to_arrow(plan).column_names == ["_row_kind", "name"]
+    assert builder.new_read(columns=[("name", ["name"])]).to_arrow(plan).column_names == ["_row_kind", "name"]
 
 
 def test_chunk_shuffle_validates_before_replacing_selection(tmp_path):
@@ -1053,7 +1059,7 @@ def test_read_options_and_output_columns_are_local_to_each_stream(tmp_path):
     plan = builder.new_scan().plan()
     read = builder.new_read()
     projected = read.read_arrow(plan, include_row_kind=True, blob_parallelism=2)
-    projected.project([("same", ["id"]), ("same", ("name",))], row_kind_name="_row_kind")
+    projected.project([("same", ["id"]), ("same", ["name"])], row_kind_name="_row_kind")
     assert projected.schema.names == ["_row_kind", "same", "same"]
     plain = read.read_arrow(plan)
     assert plain.schema.names == ["id", "name"]
@@ -1279,9 +1285,19 @@ def test_index_captured_row_id_selections():
         ids = pa.array([1, 3, 2, 0, 2]).slice(1)
         result = pa.RecordBatchReader.from_stream(reader.read_row_ids(index.select(ids, exact=True), ids)).read_all()
         assert result.to_pydict() == {"name": ["d", "c", "a", "c"], "_ROW_ID": [3, 2, 0, 2]}
-        projected = table.new_read_builder().new_read(columns={"alias": "name"})
+        projected = table.new_read_builder().new_read(columns=[("alias", ["name"])])
         assert pa.Table.from_batches(list(projected.read_row_ids(plan, ids))).to_pydict() == {
             "alias": ["d", "c", "a", "c"]}
+        chunks = pa.chunked_array([[3, 2], [], [0, 2]], type=pa.int32())
+        for request in (chunks, [3, 2, 0, 2]):
+            assert projected._read_row_ids(plan, request).to_pydict() == {"alias": ["d", "c", "a", "c"]}
+        assert projected._read_row_ids(plan, pa.chunked_array([], type=pa.int64())).num_rows == 0
+        with pytest.raises(pa.ArrowInvalid, match="Int64"):
+            projected.read_row_ids(plan, pa.array([2**63], type=pa.uint64()))
+        with pytest.raises(ValueError, match="null"):
+            projected._read_row_ids(plan, pa.array([2, None]))
+        with pytest.raises(TypeError, match="integer"):
+            projected._read_row_ids(plan, [True])
         assert projected.read_row_ids(plan, ids.slice(0, 0)).schema.names == ["alias"]
         assert list(reader.read_row_ids(plan, ids.slice(0, 0), blob_parallelism=2)) == []
         with pytest.raises(ValueError, match="must be greater than zero"):
@@ -1637,23 +1653,23 @@ def test_output_projection_is_applied_after_filtering():
         schema = pa.schema([("a", pa.int32()), ("again", pa.int32())])
         read = builder.new_read()
         source = read.read_arrow(splits)
-        reader = source.project(columns={"a": "id", "again": "id"})
+        reader = source.project(columns=[("a", ["id"]), ("again", ["id"])])
         assert reader is source and reader.schema == schema
         assert reader.schema.field("a").metadata == reader.schema.field("again").metadata
         batch = next(reader)
         assert batch.schema == reader.schema == schema
         assert batch.to_pylist() == [{"a": 1, "again": 1}]
         assert next(read.read_arrow(splits).project([])).num_rows == 1
-        repeated = next(read.read_arrow(splits).project(["name", "name"]))
+        repeated = next(read.read_arrow(splits).project([("name", ["name"])] * 2))
         assert repeated.schema.names == ["name", "name"]
         assert repeated.column(0).to_pylist() == repeated.column(1).to_pylist() == ["a"]
         other = read.read_arrow(splits)
-        for invalid in ([("x", [0])], ["id", ("alias", "name")], ("id",), {"alias": ["name"]}):
+        for invalid in ([("x", [0])], ["id"], [("alias", "name")], {"alias": "name"}):
             with pytest.raises(TypeError):
                 other.project(invalid)
         with pytest.raises(ValueError, match="path"):
-            other.project({"alias": ()})
-        other.project({"alias": "name"}).close()
+            other.project([("alias", [])])
+        other.project([("alias", ["name"])]).close()
         assert other.read_next_batch() is None
         assert read.read(splits)[0].schema.names == ["id", "name"]
 
@@ -1672,7 +1688,7 @@ def test_table_reader_schema_precedes_batches_and_survives_empty_plans(tmp_path,
     reader.close()
     for empty in (read.read_arrow([]), builder.with_limit(0).new_read().read_arrow(plan)):
         assert empty.schema.equals(schema, check_metadata=True)
-        empty.project(["name", "name"])
+        empty.project([("name", ["name"])] * 2)
         assert empty.schema.names == ["name", "name"]
         assert list(empty) == []
 
@@ -1697,7 +1713,7 @@ def test_output_projection_nested_row_and_map(tmp_path):
         writer.close()
     builder = table.new_read_builder()
     splits = builder.new_scan().plan().splits()
-    reader = builder.new_read().read_arrow(splits).project({"v": ("r", "m", "k")})
+    reader = builder.new_read().read_arrow(splits).project([("v", ["r", "m", "k"])])
     assert reader.schema == pa.schema([("v", pa.int32())])
     batch = next(reader)
     assert batch.schema == pa.schema([("v", pa.int32())])
@@ -3884,7 +3900,7 @@ def test_export_arrow_stream(tmp_path):
     builder = table.new_read_builder()
     plan = builder.new_scan().plan()
     for splits in [plan, []]:
-        reader = builder.new_read().read_arrow(splits).project({"alias": "id"})
+        reader = builder.new_read().read_arrow(splits).project([("alias", ["id"])])
         with pytest.raises(NotImplementedError):
             reader.__arrow_c_stream__(object())
         with pa.RecordBatchReader.from_stream(reader) as stream:
@@ -3902,7 +3918,7 @@ def test_export_arrow_stream_renames_by_position(tmp_path):
     table = _make_table_with_data(str(tmp_path))
     builder = table.new_read_builder().with_include_row_kind(True)
     for splits in [builder.new_scan().plan(), []]:
-        reader = builder.new_read().read_arrow(splits).project(["rowkind", "id", "id"])
+        reader = builder.new_read().read_arrow(splits).project([("rowkind", ["rowkind"]), ("id", ["id"]), ("id", ["id"])])
         with pytest.raises(ValueError, match="one name"):
             reader.rename_columns(["id"])
         assert reader.rename_columns(["_row_kind", "id", "id"]) is reader

@@ -48,5 +48,3 @@ datafusion.UriReaderFactory = UriReaderFactory
 TableRead.to_iterator = _reading.to_iterator
 TableRead.to_pandas = _reading.to_pandas
 TableRead.to_duckdb = _reading.to_duckdb
-TableRead.to_torch = _reading.to_torch
-TableRead.to_ray = _reading.to_ray

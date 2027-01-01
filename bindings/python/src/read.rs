@@ -43,7 +43,7 @@ use pyo3::{PyTraverseError, PyVisit};
 use tokio::sync::Notify;
 
 use crate::error::to_py_err;
-use crate::output_projection::{projection_columns, OutputProjection};
+use crate::output_projection::{validate_columns, OutputColumns, OutputProjection};
 use crate::predicate::table_predicate;
 use crate::snapshot::PySnapshot;
 
@@ -87,21 +87,34 @@ fn find_time_travel_selector(opts: &HashMap<String, String>) -> Option<(&str, &s
         .find_map(|&name| opts.get(name).map(|v| (name, v.as_str())))
 }
 
-/// Extract a sequence of Python `Split` objects into core `DataSplit`s. Accepts
-/// any iterable (list/tuple/generator). Runs under the GIL since it touches
-/// Python objects. A non-iterable argument or a non-`Split` element raises
-/// `TypeError`.
-pub(crate) fn extract_splits(splits: &Bound<'_, PyAny>) -> PyResult<Vec<DataSplit>> {
-    let iter = splits
-        .try_iter()
-        .map_err(|_| PyTypeError::new_err("read() expects a sequence of Split objects"))?;
+/// Consume each input once, including mixed and single-pass iterables. Only
+/// non-native elements need the Python table's selector/transport adapter.
+pub(crate) fn extract_splits(
+    splits: &Bound<'_, PyAny>,
+    context: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Vec<DataSplit>> {
+    let items;
+    let splits = if context.is_some() && splits.hasattr("splits")? {
+        items = splits.call_method0("splits")?;
+        &items
+    } else {
+        splits
+    };
     let mut out = Vec::new();
-    for item in iter {
+    for item in splits.try_iter()? {
         let item = item?;
-        let split: PyRef<PySplit> = item
-            .extract()
-            .map_err(|_| PyTypeError::new_err("read() expects a sequence of Split objects"))?;
-        out.push(split.inner.clone());
+        let converted;
+        let split = match item.cast::<PySplit>() {
+            Ok(split) => split,
+            Err(error) => {
+                let Some(context) = context else {
+                    return Err(error.into());
+                };
+                converted = context.call_method1("read_split", (item,))?;
+                converted.cast::<PySplit>()?
+            }
+        };
+        out.push(split.try_borrow()?.inner.clone());
     }
     Ok(out)
 }
@@ -641,11 +654,12 @@ impl PyReadBuilder {
     fn new_read(
         &self,
         context: Option<Py<PyAny>>,
-        columns: Option<&Bound<'_, PyAny>>,
+        columns: Option<OutputColumns>,
     ) -> PyResult<PyTableRead> {
+        validate_columns(&columns)?;
         Ok(PyTableRead {
             context,
-            columns: columns.map(projection_columns).transpose()?,
+            columns,
             raw_projection: Mutex::new(None),
             config: self.config.clone(),
             blob_parallelism: self.blob_parallelism,
@@ -1220,8 +1234,8 @@ impl PyTableScan {
             .global_index_result
             .clone()
             .map(PyGlobalIndexResult::new);
-        context.bind(py).call_method1(
-            "reduce_scan",
+        Ok((
+            context.bind(py),
             (
                 self.row_ranges
                     .as_ref()
@@ -1232,6 +1246,8 @@ impl PyTableScan {
                 self.row_position_slice,
             ),
         )
+            .into_pyobject(py)?
+            .into_any())
     }
 
     /// Plan a read. With all_files=True, include level-zero files, pending buckets
@@ -1384,7 +1400,7 @@ impl PyScanStats {
 #[pyclass(name = "TableRead", module = "pypaimon_rust")]
 pub struct PyTableRead {
     context: Option<Py<PyAny>>,
-    columns: Option<Vec<(String, Vec<String>)>>,
+    columns: Option<OutputColumns>,
     raw_projection: Mutex<Option<paimon::table::internal::RawFileProjection>>,
     config: ReadConfig,
     blob_parallelism: Option<usize>,
@@ -1484,7 +1500,7 @@ impl PyTableRead {
             plan = value.try_borrow()?;
             plan.inner.splits()
         } else {
-            owned = extract_splits(splits)?;
+            owned = extract_splits(splits, self.context.as_ref().map(|ctx| ctx.bind(py)))?;
             owned.as_slice()
         };
         let stream = self.read_splits(
@@ -1565,11 +1581,9 @@ impl PyTableRead {
         parallelism: Option<usize>,
         blob_parallelism: Option<usize>,
     ) -> PyResult<PyRecordBatchReader> {
-        let requested = row_id_array(row_ids)?;
-        if requested.null_count() != 0 {
-            return Err(PyValueError::new_err("Row IDs cannot contain nulls"));
-        }
-        let splits = if requested.is_empty() {
+        let requested =
+            crate::arrow_input::row_id_chunks(row_ids, crate::arrow_input::RowIdInput::Integers)?;
+        let splits = if requested.iter().all(Array::is_empty) {
             &[][..]
         } else {
             plan.inner.splits()
@@ -1663,19 +1677,12 @@ impl PyTableRead {
         ))
     }
 
-    fn options<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.context
-            .as_ref()
-            .map(|c| c.bind(py).clone())
-            .ok_or_else(|| PyTypeError::new_err("This operation requires a Python table context"))
-    }
-
     fn project_output(
         &self,
         mut reader: PyRecordBatchReader,
         row_kind: Option<&str>,
     ) -> PyResult<PyRecordBatchReader> {
-        reader.apply_projection(self.columns.clone(), row_kind)?;
+        reader.apply_projection(self.columns.as_ref(), row_kind)?;
         Ok(reader)
     }
 
@@ -1690,14 +1697,6 @@ impl PyTableRead {
     ) -> PyResult<PyRecordBatchReader> {
         let workers_count = workers("parallelism", parallelism)?;
         let blob_workers = workers("blob_parallelism", blob_parallelism)?;
-        let adapted;
-        let splits = match &self.context {
-            Some(context) if !splits.is_instance_of::<PyPlan>() => {
-                adapted = context.bind(py).call_method1("read_splits", (splits,))?;
-                &adapted
-            }
-            _ => splits,
-        };
         let kind = if internal {
             Some("rowkind")
         } else {
@@ -1717,7 +1716,13 @@ impl PyTableRead {
     }
 
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.options(py)?.call_method0("reduce_read")
+        let context = self
+            .context
+            .as_ref()
+            .ok_or_else(|| PyTypeError::new_err("Reader has no worker context"))?;
+        Ok((context.bind(py), pyo3::types::PyTuple::empty(py))
+            .into_pyobject(py)?
+            .into_any())
     }
 
     #[getter]
@@ -1782,8 +1787,7 @@ impl PyTableRead {
         blob_parallelism: Option<isize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let workers = workers("blob_parallelism", blob_parallelism)?;
-        let ids = self.options(py)?.call_method1("row_ids", (row_ids,))?;
-        let reader = self.gather_row_ids(py, plan, &ids, None, workers)?;
+        let reader = self.gather_row_ids(py, plan, row_ids, None, workers)?;
         collect_arrow(
             py,
             self.project_output(reader, self.include_row_kind.then_some("_row_kind"))?,
@@ -1941,7 +1945,7 @@ impl PyRecordBatchReader {
 
     pub(crate) fn apply_projection(
         &mut self,
-        columns: Option<Vec<(String, Vec<String>)>>,
+        columns: Option<&OutputColumns>,
         row_kind_name: Option<&str>,
     ) -> PyResult<()> {
         if row_kind_name.is_some()
@@ -2122,15 +2126,10 @@ impl PyRecordBatchReader {
     #[pyo3(signature = (columns, *, row_kind_name=None))]
     fn project<'py>(
         mut slf: PyRefMut<'py, Self>,
-        columns: &Bound<'_, PyAny>,
+        columns: Option<OutputColumns>,
         row_kind_name: Option<String>,
     ) -> PyResult<PyRefMut<'py, Self>> {
-        let columns = if columns.is_none() {
-            None
-        } else {
-            Some(projection_columns(columns)?)
-        };
-        slf.apply_projection(columns, row_kind_name.as_deref())?;
+        slf.apply_projection(columns.as_ref(), row_kind_name.as_deref())?;
         Ok(slf)
     }
 
@@ -2434,7 +2433,7 @@ pub struct PyRowIdPlan {
 }
 
 fn row_id_positions<T: Copy>(
-    requested: &Int64Array,
+    requested: &[Int64Array],
     found: impl Iterator<Item = (Option<i64>, T)>,
 ) -> PyResult<Vec<T>> {
     let mut positions = HashMap::with_capacity(found.size_hint().0);
@@ -2444,16 +2443,13 @@ fn row_id_positions<T: Copy>(
             return Err(PyRuntimeError::new_err(format!("Duplicate row id {id}")));
         }
     }
-    requested
-        .values()
-        .iter()
+    let ids = || requested.iter().flat_map(|chunk| chunk.values().iter());
+    ids()
         .map(|id| positions.get(id).copied())
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| {
             let mut seen = std::collections::HashSet::new();
-            let missing: Vec<_> = requested
-                .values()
-                .iter()
+            let missing: Vec<_> = ids()
                 .copied()
                 .filter(|id| !positions.contains_key(id) && seen.insert(*id))
                 .collect();
@@ -2557,13 +2553,18 @@ pub struct PyRowIdReadIndex {
 #[pymethods]
 impl PyRowIdReadIndex {
     #[new]
-    fn new(py: Python<'_>, splits: &Bound<'_, PyAny>) -> PyResult<Self> {
+    #[pyo3(signature = (splits, *, _context=None))]
+    fn new(
+        py: Python<'_>,
+        splits: &Bound<'_, PyAny>,
+        _context: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
         let splits = if let Ok(plan) = splits.cast::<PyPlan>() {
             let plan = plan.try_borrow()?;
             let data = plan.inner.splits();
             py.detach(|| data.to_vec())
         } else {
-            extract_splits(splits)?
+            extract_splits(splits, _context)?
         };
         Ok(Self {
             inner: py.detach(|| paimon::table::RowIdReadIndex::new(splits)),

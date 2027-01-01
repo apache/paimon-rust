@@ -24,44 +24,16 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow::error::ArrowError;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 use std::sync::Arc;
 
-/// A list preserves column order and repetitions. A dict names each output.
-pub(crate) fn projection_columns(
-    columns: &Bound<'_, PyAny>,
-) -> PyResult<Vec<(String, Vec<String>)>> {
-    if let Ok(names) = columns.cast::<PyList>() {
-        return names
-            .iter()
-            .map(|name| {
-                if name.is_instance_of::<PyTuple>() {
-                    let (alias, path): (String, Vec<String>) = name.extract()?;
-                    if path.is_empty() {
-                        return Err(PyValueError::new_err("Expected a non-empty column path"));
-                    }
-                    return Ok((alias, path));
-                }
-                let name = name.extract::<String>()?;
-                Ok((name.clone(), vec![name]))
-            })
-            .collect();
+/// Ordered output aliases and literal source paths. An empty request keeps row counts.
+pub(crate) type OutputColumns = Vec<(String, Vec<String>)>;
+
+pub(crate) fn validate_columns(columns: &Option<OutputColumns>) -> PyResult<()> {
+    if columns.iter().flatten().any(|(_, path)| path.is_empty()) {
+        return Err(PyValueError::new_err("Expected a non-empty column path"));
     }
-    columns
-        .cast::<PyDict>()?
-        .iter()
-        .map(|(alias, path)| {
-            let path = if path.is_instance_of::<PyString>() {
-                vec![path.extract()?]
-            } else {
-                path.cast::<PyTuple>()?.extract::<Vec<String>>()?
-            };
-            if path.is_empty() {
-                return Err(PyValueError::new_err("Expected a non-empty column path"));
-            }
-            Ok((alias.extract()?, path))
-        })
-        .collect()
+    Ok(())
 }
 
 pub(crate) struct OutputProjection {
@@ -89,7 +61,7 @@ impl OutputProjection {
     /// Resolve names once against the authorized schema, even for empty streams.
     pub(crate) fn new(
         schema: &Schema,
-        columns: Vec<(String, Vec<String>)>,
+        columns: &OutputColumns,
         row_kind_name: Option<&str>,
     ) -> Result<Self, ArrowError> {
         // A data field can also be named rowkind. Keep the leading transport
@@ -102,17 +74,17 @@ impl OutputProjection {
             paths.push((0, Vec::new()));
         }
         for (alias, path) in columns {
-            let mut names = path.into_iter();
-            let first = names
-                .next()
-                .ok_or_else(|| ArrowError::SchemaError("Empty column path".into()))?;
-            let (index, mut field) = resolve(&schema.fields()[offset..], &first)?;
+            let mut names = path.iter();
+            let first = names.next().ok_or_else(|| {
+                ArrowError::SchemaError("Expected a non-empty column path".into())
+            })?;
+            let (index, mut field) = resolve(&schema.fields()[offset..], first)?;
             let mut nullable = field.is_nullable();
             let mut steps = Vec::with_capacity(names.len());
             for name in names {
                 field = match field.data_type() {
                     DataType::Struct(children) => {
-                        let (child, field) = resolve(children, &name)?;
+                        let (child, field) = resolve(children, name)?;
                         steps.push(Step::Field(child));
                         field
                     }
@@ -120,7 +92,7 @@ impl OutputProjection {
                         let DataType::Struct(pair) = entries.data_type() else {
                             return Err(ArrowError::SchemaError("Expected MAP entries".into()));
                         };
-                        steps.push(Step::MapKey(name));
+                        steps.push(Step::MapKey(name.clone()));
                         nullable = true;
                         pair[1].as_ref()
                     }
@@ -211,7 +183,7 @@ mod tests {
             true,
         )]);
         let columns = vec![("alias".into(), vec!["record".into(), "value".into()])];
-        let result = OutputProjection::new(&schema, columns, None);
+        let result = OutputProjection::new(&schema, &columns, None);
         assert!(
             matches!(result, Err(ArrowError::SchemaError(message)) if message.contains("Ambiguous column value"))
         );
