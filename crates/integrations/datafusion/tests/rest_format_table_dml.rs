@@ -468,3 +468,35 @@ async fn test_static_partition_overwrite_with_empty_source_keeps_other_data() {
         .unwrap();
     assert_eq!(ids(&context, &table_name).await, [3]);
 }
+
+#[cfg(not(windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_null_partition_overwrite_replaces_only_the_default_directory() {
+    let managed_dir = tempfile::tempdir().unwrap();
+    let (managed, _server) = catalog_managed_format_table(&managed_dir).await;
+    let warehouse = tempfile::tempdir().unwrap();
+    let (_table_dir, unmanaged) = directory_partitioned_format_table(&warehouse).await;
+    let unmanaged_name = format!("paimon.{DATABASE}.{TABLE}");
+
+    for (context, table_name) in [(managed, TABLE_NAME), (unmanaged, unmanaged_name.as_str())] {
+        for (statement, expected) in [
+            (
+                "INSERT INTO {t} (dt, id) VALUES (NULL, 9)",
+                vec![1, 2, 3, 9],
+            ),
+            (
+                "INSERT OVERWRITE {t} PARTITION (dt = NULL) VALUES (10)",
+                vec![1, 2, 3, 10],
+            ),
+            (
+                "INSERT OVERWRITE {t} PARTITION (dt = NULL) \
+                 SELECT CAST(0 AS BIGINT) AS id WHERE FALSE",
+                vec![1, 2, 3],
+            ),
+        ] {
+            let sql = statement.replace("{t}", table_name);
+            context.sql(&sql).await.unwrap().collect().await.unwrap();
+            assert_eq!(ids(&context, table_name).await, expected, "{sql}");
+        }
+    }
+}

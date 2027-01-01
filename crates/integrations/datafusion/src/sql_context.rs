@@ -5037,8 +5037,8 @@ fn parse_partition_values(
         let field = field_map.get(col_name.as_str()).ok_or_else(|| {
             DataFusionError::Plan(format!("Column '{col_name}' not found in table schema"))
         })?;
-        let datum = sql_expr_to_datum(val_expr, field.data_type(), state)?;
-        partition.insert(col_name, Some(datum));
+        let datum = partition_value_to_datum(val_expr, field.data_type(), state)?;
+        partition.insert(col_name, datum);
     }
 
     let missing: Vec<&str> = partition_keys
@@ -5126,7 +5126,7 @@ fn parse_static_partitions(
         {
             // Use the same literal text as ADD PARTITION. Going through Float64 can
             // round a decimal to a different partition before the overwrite.
-            crate::format_partition_ddl::partition_literal_to_string(val_expr)?
+            let datum = crate::format_partition_ddl::partition_literal_to_string(val_expr)?
                 .and_then(|text| {
                     paimon::table::parse_format_partition_value(text.trim(), data_type)
                 })
@@ -5134,11 +5134,12 @@ fn parse_static_partitions(
                     DataFusionError::Plan(format!(
                         "Invalid partition value {val_expr} for type {data_type:?}"
                     ))
-                })?
+                })?;
+            Some(datum)
         } else {
-            sql_expr_to_datum(val_expr, data_type, state)?
+            partition_value_to_datum(val_expr, data_type, state)?
         };
-        result.insert(col_name, Some(datum));
+        result.insert(col_name, datum);
     }
 
     Ok(result)
@@ -5155,6 +5156,19 @@ fn is_untyped_numeric_literal(expr: &SqlExpr) -> bool {
         other => other,
     };
     matches!(value, SqlExpr::Value(v) if matches!(v.value, SqlValue::Number(..)))
+}
+
+/// Convert the value of a `column = value` partition spec. `None` is the NULL partition, and
+/// only a bare `NULL` means that: a value that cannot be converted is an error.
+fn partition_value_to_datum(
+    expr: &SqlExpr,
+    data_type: &PaimonDataType,
+    state: &SessionState,
+) -> DFResult<Option<Datum>> {
+    if matches!(expr, SqlExpr::Value(v) if matches!(v.value, SqlValue::Null)) {
+        return Ok(None);
+    }
+    sql_expr_to_datum(expr, data_type, state).map(Some)
 }
 
 /// Convert a SQL literal expression to a Paimon Datum.
@@ -12318,6 +12332,206 @@ mod tests {
         for (index, (data_type, value, other, spec)) in cases.iter().enumerate() {
             let table = format!("paimon.test_db.insert_semantics_{index}");
             check_partition_spec(&sql_context, &table, data_type, value, other, spec).await;
+        }
+    }
+
+    async fn run(sql_context: &SQLContext, sql: &str) {
+        sql_context.sql(sql).await.unwrap().collect().await.unwrap();
+    }
+
+    /// The other partition holds the value closest to an unset one, so a NULL that is read as
+    /// zero or as an empty string would pick it.
+    #[tokio::test]
+    async fn test_null_partition_spec_matches_only_the_null_partition() {
+        let (_tmp, sql_context) = setup_fs_sql_context().await;
+        let cases = [
+            ("VARCHAR", "''"),
+            ("VARCHAR", "'NULL'"),
+            // The directory name of the NULL partition, here as an ordinary string.
+            ("VARCHAR", "'__DEFAULT_PARTITION__'"),
+            ("CHAR(3)", "'ab'"),
+            ("BOOLEAN", "false"),
+            ("TINYINT", "0"),
+            ("SMALLINT", "0"),
+            ("INT", "0"),
+            ("BIGINT", "0"),
+            ("FLOAT", "1.5"),
+            ("DOUBLE", "1.5"),
+            ("DECIMAL(10, 2)", "0"),
+            ("DECIMAL(30, 2)", "0"),
+            ("DATE", "DATE '1970-01-01'"),
+            ("TIMESTAMP(3)", "TIMESTAMP '1970-01-01 00:00:00'"),
+            ("TIMESTAMP(6)", "TIMESTAMP '1970-01-01 00:00:00'"),
+            (
+                "TIMESTAMP WITH TIME ZONE",
+                "TIMESTAMP '1970-01-01 00:00:00'",
+            ),
+        ];
+        for (index, (data_type, other)) in cases.iter().enumerate() {
+            let table = format!("paimon.test_db.null_spec_{index}");
+            check_partition_spec(&sql_context, &table, data_type, "NULL", other, "NULL").await;
+
+            // A static overwrite stores NULL, and an empty source only clears that partition.
+            run(
+                &sql_context,
+                &format!("INSERT OVERWRITE {table} PARTITION (k = NULL) VALUES (4), (5)"),
+            )
+            .await;
+            let nulls = format!("(SELECT id FROM {table} WHERE k IS NULL)");
+            assert_eq!(ordered_ids(&sql_context, &nulls).await, [4, 5]);
+            run(
+                &sql_context,
+                &format!("INSERT OVERWRITE {table} PARTITION (k = NULL) SELECT 1 WHERE false"),
+            )
+            .await;
+            assert_eq!(ordered_ids(&sql_context, &table).await, [2], "{data_type}");
+
+            // Nothing is left to match, so the other partition has to stay.
+            for sql in [
+                format!("TRUNCATE TABLE {table} PARTITION (k = NULL)"),
+                format!("ALTER TABLE {table} DROP PARTITION (k = NULL)"),
+            ] {
+                run(&sql_context, &sql).await;
+                assert_eq!(ordered_ids(&sql_context, &table).await, [2], "{sql}");
+            }
+        }
+    }
+
+    /// Recreates `t` partitioned by `(a, b)`, with one commit for each mix of NULL and a value.
+    async fn reset_null_partition_table(sql_context: &SQLContext) {
+        run(sql_context, "DROP TABLE IF EXISTS paimon.test_db.t").await;
+        run(
+            sql_context,
+            "CREATE TABLE paimon.test_db.t (id INT, a VARCHAR, b INT) PARTITIONED BY (a, b)",
+        )
+        .await;
+        for row in ["1, NULL, NULL", "2, NULL, 1", "3, 'x', NULL", "4, 'x', 1"] {
+            run(
+                sql_context,
+                &format!("INSERT INTO paimon.test_db.t VALUES ({row})"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_null_values_in_multi_column_partition_specs() {
+        let (_tmp, sql_context) = setup_fs_sql_context().await;
+        let table = "paimon.test_db.t";
+        for (spec, left) in [
+            ("a = NULL, b = NULL", [2, 3, 4]),
+            ("b = 1, a = NULL", [1, 3, 4]),
+            ("a = 'x', b = NULL", [1, 2, 4]),
+        ] {
+            for sql in [
+                format!("ALTER TABLE {table} DROP PARTITION ({spec})"),
+                format!("TRUNCATE TABLE {table} PARTITION ({spec})"),
+                format!("INSERT OVERWRITE {table} PARTITION ({spec}) SELECT 1 WHERE false"),
+            ] {
+                reset_null_partition_table(&sql_context).await;
+                run(&sql_context, &sql).await;
+                assert_eq!(ordered_ids(&sql_context, table).await, left, "{sql}");
+            }
+        }
+
+        reset_null_partition_table(&sql_context).await;
+        run(
+            &sql_context,
+            &format!(
+                "ALTER TABLE {table} DROP PARTITION (a = NULL, b = 1), \
+                 DROP PARTITION (a = 'x', b = NULL)"
+            ),
+        )
+        .await;
+        assert_eq!(ordered_ids(&sql_context, table).await, [1, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_with_a_null_and_a_dynamic_partition_column() {
+        let (_tmp, sql_context) = setup_fs_sql_context().await;
+        let table = "paimon.test_db.t";
+        for (spec, source, left) in [
+            // The same as for any other value: all of a = NULL is replaced.
+            ("a = NULL", "VALUES (9, 7)", vec![3, 4, 9]),
+            ("a = NULL, b", "VALUES (9, 7)", vec![3, 4, 9]),
+            ("a = NULL, b", "VALUES (9, NULL)", vec![3, 4, 9]),
+            ("a = NULL", "SELECT 1, 2 WHERE false", vec![3, 4]),
+            ("b = NULL", "VALUES (9, 'x')", vec![2, 4, 9]),
+            // Fully dynamic: only the written partition is replaced.
+            ("a, b", "VALUES (9, NULL, 1)", vec![1, 3, 4, 9]),
+        ] {
+            reset_null_partition_table(&sql_context).await;
+            let sql = format!("INSERT OVERWRITE {table} PARTITION ({spec}) {source}");
+            run(&sql_context, &sql).await;
+            assert_eq!(ordered_ids(&sql_context, table).await, left, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rejected_null_partition_specs_keep_the_data() {
+        let (_tmp, sql_context) = setup_fs_sql_context().await;
+        let table = "paimon.test_db.t";
+        reset_null_partition_table(&sql_context).await;
+        for (spec, message) in [
+            ("a = NULL", "Incomplete partition spec"),
+            ("b = NULL", "Incomplete partition spec"),
+            ("a = NULL, a = NULL, b = 1", "Duplicate partition column"),
+            ("a = NULL, id = NULL", "is not a partition column"),
+            ("a = NULL, b = -NULL", "Cannot negate"),
+            ("a = NULL, b = CAST(NULL AS INT)", "Unsupported partition"),
+            ("a = NULL, b = 'NULL'", "Cannot convert"),
+        ] {
+            for sql in [
+                format!("ALTER TABLE {table} DROP PARTITION ({spec})"),
+                format!("TRUNCATE TABLE {table} PARTITION ({spec})"),
+            ] {
+                let err = sql_context.sql(&sql).await.unwrap_err().to_string();
+                assert!(err.contains(message), "{sql}: {err}");
+            }
+        }
+        assert_eq!(ordered_ids(&sql_context, table).await, [1, 2, 3, 4]);
+
+        // A primary key makes its partition column NOT NULL.
+        run(
+            &sql_context,
+            "CREATE TABLE paimon.test_db.pk (id INT, k INT, PRIMARY KEY (id, k)) \
+             PARTITIONED BY (k) WITH ('bucket' = '1')",
+        )
+        .await;
+        run(
+            &sql_context,
+            "INSERT INTO paimon.test_db.pk VALUES (1, 0), (2, 1)",
+        )
+        .await;
+        let err = sql_context
+            .sql("INSERT OVERWRITE paimon.test_db.pk PARTITION (k = NULL) VALUES (9)")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-null column(k)"), "{err}");
+        run(
+            &sql_context,
+            "ALTER TABLE paimon.test_db.pk DROP PARTITION (k = NULL)",
+        )
+        .await;
+        assert_eq!(ordered_ids(&sql_context, "paimon.test_db.pk").await, [1, 2]);
+
+        // INSERT INTO takes a PARTITION clause on a sparse-update table.
+        run(
+            &sql_context,
+            "CREATE TABLE paimon.test_db.sparse (id INT, v INT, k INT, PRIMARY KEY (id, k)) \
+             PARTITIONED BY (k) WITH ('bucket' = '1', 'merge-engine' = 'sparse-update')",
+        )
+        .await;
+        for source in ["VALUES (9, 1)", "SELECT 9, 1"] {
+            let sql =
+                format!("INSERT INTO paimon.test_db.sparse PARTITION (k = NULL) (id, v) {source}");
+            let result = match sql_context.sql(&sql).await {
+                Ok(df) => df.collect().await.map(|_| ()),
+                Err(err) => Err(err),
+            };
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("non-null"), "{sql}: {err}");
         }
     }
 
