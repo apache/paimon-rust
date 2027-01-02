@@ -602,6 +602,19 @@ impl Table {
         &self.file_io
     }
 
+    /// Commits only need the schema ID, while system reads consume the full statistics.
+    async fn read_statistics_file<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
+        let path = format!(
+            "{}/statistics/{name}",
+            self.location().trim_end_matches('/')
+        );
+        let bytes = self.file_io().new_input(&path)?.read().await?;
+        serde_json::from_slice(&bytes).map_err(|error| crate::Error::DataInvalid {
+            message: format!("Invalid statistics metadata: {path}"),
+            source: Some(Box::new(error)),
+        })
+    }
+
     /// Get the SchemaManager for this table.
     pub fn schema_manager(&self) -> &SchemaManager {
         &self.schema_manager
