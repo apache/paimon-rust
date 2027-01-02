@@ -1373,6 +1373,13 @@ INSERT OVERWRITE paimon.my_db.events PARTITION (dt = '2024-01-01')
 VALUES ('us', 10, 'alice'), ('eu', 20, 'bob');
 ```
 
+`NULL` names the partition of the rows whose partition column is NULL, here and in `TRUNCATE TABLE` and `DROP PARTITION`:
+
+```sql
+INSERT OVERWRITE paimon.my_db.events PARTITION (dt = NULL)
+SELECT id, name FROM source_table;
+```
+
 ### UPDATE
 
 For append-only tables (no primary key), updates are executed using Copy-on-Write:
