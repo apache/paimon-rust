@@ -21,6 +21,7 @@ from .pypaimon_rust import *
 from .pypaimon_rust import _TABLE_TYPES
 from .pypaimon_rust import datafusion as datafusion
 from . import reading as _reading
+from .reading import ReadContext as ReadContext, ScanContext as ScanContext
 from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .search import SearchTaskExecutor as SearchTaskExecutor, VectorSearchSplit as VectorSearchSplit
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory

@@ -15,7 +15,42 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Python conversions for the SDK TableRead. Optional frameworks load on demand."""
+"""Integration contracts and Python conversions for native scans and readers."""
+
+from collections.abc import Callable, Iterable, Mapping
+from types import MethodType
+from typing import Any, Protocol, runtime_checkable
+
+from . import GlobalIndexResult, RecordBatchReader, Split, TableRead, TableScan
+
+
+@runtime_checkable
+class ScanContext(Protocol):
+    """Rebuild a table-bound scan on a worker. The SDK restores its selectors."""
+
+    def __call__(self) -> TableScan: ...
+
+    def index_result(self, result: Any) -> GlobalIndexResult:
+        """Convert a non-native index result for this table."""
+        ...
+
+
+@runtime_checkable
+class ReadContext(Protocol):
+    """Rebuild a reader on a worker and adapt splits and rows for an integration."""
+
+    reader_methods: Mapping[str, Callable[..., Any]]
+    """Extra methods bound to this reader. Each callable receives the reader first."""
+
+    def __call__(self) -> TableRead: ...
+
+    def read_split(self, split: Any) -> Split:
+        """Convert one non-native split, preserving its selection."""
+        ...
+
+    def rows(self, batches: RecordBatchReader) -> Iterable[Any]:
+        """Yield integration-specific rows from the native batch stream."""
+        ...
 
 
 def reader_method(read, name):
@@ -23,7 +58,7 @@ def reader_method(read, name):
     methods = getattr(read._read_options, "reader_methods", {})
     if name not in methods:
         raise AttributeError(name)
-    return methods[name].__get__(read)
+    return MethodType(methods[name], read)
 
 
 def reader_dir(read):

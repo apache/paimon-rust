@@ -19,13 +19,14 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import (
     Any, AsyncGenerator, BinaryIO, Callable, ClassVar, Dict, Generator, Iterable, Iterator, List, Literal,
-    Mapping, Optional, Protocol, Sequence, Tuple,
+    Mapping, Optional, Sequence, Tuple,
     Generic, TypeAlias, TypeVar, Union, overload,
 )
 
 import pyarrow
 
 from . import data as data, datafusion as datafusion
+from .reading import ReadContext as ReadContext, ScanContext as ScanContext
 from .row_input import PositionalRow as PositionalRow, UpdateRow as UpdateRow
 from .search import SearchTaskExecutor as SearchTaskExecutor, VectorSearchSplit as VectorSearchSplit
 from .uri_reader import UriReader as UriReader, UriReaderFactory as UriReaderFactory
@@ -771,8 +772,6 @@ class BlobBatchReader:
         """Cancel pending reads and discard queued batches."""
         ...
 
-_OutputColumns: TypeAlias = List[Tuple[str, List[str]]]
-
 class RecordBatchReader:
     def __arrow_c_stream__(self, requested_schema: None = None) -> Any:
         """Transfer the remaining batches once. close() still cancels outstanding reads."""
@@ -786,7 +785,7 @@ class RecordBatchReader:
         ...
     def project(
         self,
-        columns: _OutputColumns | None,
+        columns: list[tuple[str, list[str]]] | None,
         *, row_kind_name: Optional[str] = None,
     ) -> "RecordBatchReader":
         """Project the remaining batches in place and return this reader.
@@ -856,16 +855,6 @@ class TableRead:
              ordered: bool = False) -> List[pyarrow.RecordBatch]:
         """Collect read_arrow() batches into a list."""
         ...
-
-class _ScanContext(Protocol):
-    def __call__(self) -> TableScan: ...
-    def index_result(self, result: Any) -> GlobalIndexResult: ...
-
-class _ReadContext(Protocol):
-    reader_methods: Mapping[str, Callable[..., Any]]
-    def read_split(self, split: Any) -> Split: ...
-    def __call__(self) -> TableRead: ...
-    def rows(self, batches: RecordBatchReader) -> Iterable[Any]: ...
 
 class ReadBuilder:
     def with_full_scan(self) -> "ReadBuilder": ...
@@ -937,7 +926,7 @@ class ReadBuilder:
     def for_update(self) -> "ReadBuilder":
         """Read original rows for mutations. Planning and reading require unrestricted table access."""
         ...
-    def new_scan(self, *, context: _ScanContext | None = None, balanced_shards: bool = False) -> TableScan:
+    def new_scan(self, *, context: ScanContext | None = None, balanced_shards: bool = False) -> TableScan:
         """Default to file or bucket sharding unless balanced append shards are requested."""
         ...
     def new_stream_scan(self) -> StreamTableScan:
@@ -965,7 +954,9 @@ class ReadBuilder:
         combined delta batch as their position space.
         """
         ...
-    def new_read(self, *, context: _ReadContext | None = None, columns: _OutputColumns | None = None) -> "TableRead": ...
+    def new_read(
+        self, *, context: ReadContext | None = None, columns: list[tuple[str, list[str]]] | None = None,
+    ) -> TableRead: ...
 
 # ---- #285: observability ----
 class Snapshot:
@@ -2764,7 +2755,7 @@ class FullTextRead:
 
 class ShardTableUpdator:
     def with_pyarrow_reader(
-        self, projection: Optional[_OutputColumns] = None,
+        self, projection: list[tuple[str, list[str]]] | None = None,
     ) -> ShardTableUpdator:
         """Return a PyArrow reader from arrow_reader(), optionally applying a final output projection."""
         ...

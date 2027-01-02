@@ -228,8 +228,14 @@ can be used as a context manager. Both Arrow methods take `parallelism` and
 `blob_parallelism` as keyword-only arguments.
 `read.to_iterator(plan)` yields tuples lazily. `read.to_pandas(plan)` and
 `read.to_duckdb(plan, "items")` use the installed pandas and DuckDB packages.
-PyPaimon supplies row conversion and worker serialization through the
-optional builder context. Its readers also support `to_ray` and `to_torch`.
+
+Integrations can import `ScanContext` and `ReadContext` from `pypaimon_rust`
+and pass them to `new_scan(context=...)` and `new_read(context=...)`.
+Both protocols describe callable objects that rebuild a scan or reader on a
+worker. The SDK restores scan selectors. The scan context converts external
+index results. The read context adapts external splits and rows and supplies
+extra methods through `reader_methods`. PyPaimon uses this to bind `to_ray`
+and `to_torch` to its readers.
 
 On a row-tracked table, `read.read_row_ids(plan, ids)` accepts integer sequences
 and Arrow integer arrays or chunked arrays. It preserves request order and

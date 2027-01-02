@@ -420,12 +420,26 @@ def test_reader_projection_is_consistent_across_entry_points(tmp_path, kind):
         assert read.read_arrow(source, include_row_kind=False).schema.names == ["key", "copy"]
 
 
+def test_public_context_annotations_resolve_to_sdk_types():
+    from typing import get_type_hints
+
+    from pypaimon_rust import ReadContext, ScanContext, TableRead, TableScan
+    from pypaimon_rust.reading import ReadContext as Reader, ScanContext as Scanner
+
+    assert ReadContext is Reader and ScanContext is Scanner
+    assert get_type_hints(ScanContext.__call__)["return"] is TableScan
+    assert get_type_hints(ReadContext.__call__)["return"] is TableRead
+    assert get_type_hints(ReadContext.read_split)["return"] is Split
+
+
 def test_integration_methods_belong_to_their_reader(tmp_path):
+    from functools import partial
+
     builder = _make_table_with_data(str(tmp_path)).new_read_builder()
     standalone = builder.new_read()
 
     class Adapter:
-        reader_methods = {"get_reader": lambda reader: reader}
+        reader_methods = {"get_reader": partial(lambda reader: reader)}
 
     reader = builder.new_read(context=Adapter())
     assert reader.get_reader() is reader
