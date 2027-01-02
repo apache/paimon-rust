@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use super::metadata::PyIdentifier;
 use super::Properties;
-use crate::schema::PyDataField;
+use crate::schema::{fields_from_python, PyDataField};
 
 #[pyclass(
     name = "FunctionFileResource",
@@ -140,18 +140,17 @@ impl PyFunction {
     #[pyo3(signature = (identifier, input_params=None, return_params=None, deterministic=false, definitions=None, comment=None, options=None))]
     fn new(
         identifier: PyIdentifier,
-        input_params: Option<Vec<PyDataField>>,
-        return_params: Option<Vec<PyDataField>>,
+        input_params: Option<&Bound<'_, PyAny>>,
+        return_params: Option<&Bound<'_, PyAny>>,
         deterministic: bool,
         definitions: Option<HashMap<String, PyFunctionDefinition>>,
         comment: Option<String>,
         options: Option<Properties>,
-    ) -> Self {
-        let fields = |fields: Vec<PyDataField>| fields.into_iter().map(|f| f.inner).collect();
-        Self(Function::new(
+    ) -> PyResult<Self> {
+        Ok(Self(Function::new(
             identifier.0,
-            input_params.map(fields),
-            return_params.map(fields),
+            input_params.map(fields_from_python).transpose()?,
+            return_params.map(fields_from_python).transpose()?,
             deterministic,
             definitions
                 .unwrap_or_default()
@@ -160,7 +159,7 @@ impl PyFunction {
                 .collect(),
             comment,
             options.unwrap_or_default(),
-        ))
+        )))
     }
 
     #[getter]

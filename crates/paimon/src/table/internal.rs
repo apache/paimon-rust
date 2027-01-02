@@ -62,6 +62,7 @@ use super::{
     BatchVectorRead, CommitMessage, GlobalIndexResult, HybridSearchBuilder, SystemRead, Table,
     TableWrite, VectorRead, VectorScanPlan,
 };
+use crate::spec::TableType;
 
 /// The resolved view travels with a table, while authorization and snapshot verification
 /// always belong to the receiving process.
@@ -985,47 +986,6 @@ pub async fn copy_with_resolved_schema(
     table.copy_with_resolved_schema(schema, branch)
 }
 
-/// Use the captured schema for a read. The read builder supplies the snapshot
-/// and full-scan mode separately, just as it does for the current schema.
-pub async fn with_snapshot_schema(
-    table: &Table,
-    snapshot: &crate::spec::Snapshot,
-) -> crate::Result<Table> {
-    let mut view = table.with_snapshot_schema(snapshot).await?;
-    view.time_traveled |= snapshot.schema_id() != table.schema().id();
-    // The builder replaces the point selector. Keep independent startup windows
-    // and modes so they can still be validated before the full scan.
-    if view.schema().core_options().has_time_travel_selector() {
-        let options = view.schema().options();
-        let mut removals: std::collections::HashMap<_, _> = crate::spec::TIME_TRAVEL_KEYS
-            .iter()
-            .copied()
-            .filter(|key| options.contains_key(*key))
-            .map(|key| (key.to_owned(), None))
-            .collect();
-        if options.get("scan.mode").is_some_and(|mode| {
-            matches!(
-                mode.to_ascii_lowercase().as_str(),
-                "from-snapshot" | "from-snapshot-full" | "from-timestamp"
-            )
-        }) {
-            removals.insert("scan.mode".into(), None);
-        }
-        view = copy_without_time_travel(&view, removals).await?;
-    }
-    // Reuse only the original session's proof for the same captured read.
-    view.travel_snapshot = table
-        .travel_snapshot
-        .as_ref()
-        .filter(|known| {
-            known
-                .snapshot()
-                .is_some_and(|s| s.has_same_read_metadata(snapshot))
-        })
-        .cloned();
-    Ok(view)
-}
-
 /// Apply Java's dynamic options, including removals, and resolve the selected schema.
 pub async fn copy_with_dynamic_options(
     table: &Table,
@@ -1063,12 +1023,13 @@ pub async fn copy_without_time_travel(
     table: &Table,
     mut changes: std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<Table> {
-    check_immutable_options(table.schema(), &changes)?;
     let current = table.schema().options();
     let branch = changes
         .get("branch")
         .map(|name| name.as_deref().unwrap_or("main"));
     let switched = if let Some(branch) = branch.filter(|name| *name != table.branch()) {
+        // The target schema is checked below. Validate the source before switching.
+        check_immutable_options(table.schema(), &changes)?;
         let target = table.copy_with_branch(branch).await?;
         for key in &table.applied_dynamic_option_keys {
             changes
@@ -1139,6 +1100,33 @@ fn check_immutable_options(
     changes: &std::collections::HashMap<String, Option<String>>,
 ) -> crate::Result<()> {
     let current = schema.options();
+    let kind = schema.core_options().table_type()?;
+    if !matches!(kind, TableType::Table | TableType::MaterializedTable) {
+        if changes.get("branch").is_some_and(Option::is_some) {
+            return Err(crate::Error::Unsupported {
+                message: format!("{kind} does not support branches"),
+            });
+        }
+        for key in crate::spec::scan_selectors() {
+            let value = changes
+                .get(key)
+                .map(Option::as_ref)
+                .unwrap_or_else(|| current.get(key));
+            if let Some(value) = value {
+                if key == "scan.mode"
+                    && matches!(
+                        value.as_str(),
+                        "default" | "latest-full" | "full" | "latest"
+                    )
+                {
+                    continue;
+                }
+                return Err(crate::Error::Unsupported {
+                    message: format!("{kind} does not support time travel or incremental scans"),
+                });
+            }
+        }
+    }
     for (key, value) in changes {
         if current.get(key) == value.as_ref() {
             continue;

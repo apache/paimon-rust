@@ -19,7 +19,7 @@
 
 use crate::arrow_input::array_from_pyarrow;
 use crate::error::{to_catalog_py_err, to_py_err};
-use crate::schema::PyTableSchema;
+use crate::schema::{PyTableSchema, SchemaSource};
 use crate::table::PyTable;
 use crate::write::routing_batches;
 use arrow::array::{Array, Int32Array};
@@ -51,7 +51,7 @@ fn join_ids(mut parts: Vec<Int32Array>) -> Int32Array {
 
 #[pyclass(name = "BucketRouter", module = "pypaimon_rust")]
 pub struct PyBucketRouter {
-    schema: TableSchema,
+    schema: SchemaSource,
     inner: BucketRouter,
     plan: Option<PostponeBucketPlan>,
 }
@@ -69,7 +69,7 @@ impl PyBucketRouter {
     }
 
     fn __getnewargs__(&self) -> (PyTableSchema,) {
-        (PyTableSchema::new(self.schema.clone()),)
+        (PyTableSchema::new(TableSchema::clone(&self.schema)),)
     }
 
     fn __getstate__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
